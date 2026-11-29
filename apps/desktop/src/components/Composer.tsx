@@ -17,8 +17,8 @@ export const Composer = memo(ComposerView)
 
 function ComposerView() {
   const reducedMotion = useReducedMotion()
-  const state = useAppStore(['drafts', 'pendingActions', 'bootstrap', 'bootstrapLoad', 'selectedSessionId', 'selectedWorkspaceRoot', 'session', 'liveSessions', 'sessionLoad', 'lastModelSelection'])
-  const { text: draft, images: imageDraft, files: fileDraft, annotations: annotationDraft, disabledModules } = appStore.inputDraft()
+  const state = useAppStore(['drafts', 'pendingActions', 'bootstrap', 'bootstrapLoad', 'selectedSessionId', 'selectedWorkspaceRoot', 'session', 'liveSessions', 'sessionLoad', 'lastModelSelection', 'disabledModules'])
+  const { text: draft, images: imageDraft, files: fileDraft, annotations: annotationDraft } = appStore.inputDraft()
   const sessionId = state.selectedSessionId
   const draftKey = appStore.draftKey()
   const pendingQuestion = state.session?.runtime.pendingQuestion
@@ -29,7 +29,7 @@ function ComposerView() {
   const busy = phase === 'running' || phase === 'compacting' || phase === 'stopping'
   const [caret, setCaret] = useState(draft.length)
   const skillsModule = state.session?.context?.find(module => module.id === 'skills')
-  const skillsEnabled = sessionId === null ? !(disabledModules ?? []).includes('skills') : (skillsModule?.enabled ?? true)
+  const skillsEnabled = sessionId === null ? !state.disabledModules.includes('skills') : (skillsModule?.enabled ?? true)
   const trigger = pendingQuestion || !skillsEnabled ? null : inputTrigger(draft, caret)
   const skills = useSkillCandidates(trigger !== null, state)
   const suggestions = trigger !== null && skills.status === 'ready'

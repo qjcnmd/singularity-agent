@@ -19,6 +19,7 @@ export interface PersistedView {
   selectedWorkspaceRoot: string | null
   selectedSessionId: string | null
   lastModelSelection: ModelSelection | null
+  disabledModules: string[]
   sidebarWidth: number
   filePanelWidth: number
   sidebarCollapsed: boolean
@@ -43,6 +44,7 @@ export function loadPersisted(): PersistedView {
     selectedWorkspaceRoot: null,
     selectedSessionId: null,
     lastModelSelection: null,
+    disabledModules: [],
     sidebarWidth: 268,
     filePanelWidth: 480,
     sidebarCollapsed: false,
@@ -68,6 +70,9 @@ export function loadPersisted(): PersistedView {
         ? stored.selectedSessionId
         : fallback.selectedSessionId,
       lastModelSelection: parseModelSelection(stored.lastModelSelection),
+      disabledModules: Array.isArray(stored.disabledModules)
+        ? [...new Set(stored.disabledModules.filter((item): item is string => typeof item === 'string'))]
+        : fallback.disabledModules,
       sidebarWidth: typeof stored.sidebarWidth === 'number' && Number.isFinite(stored.sidebarWidth)
         ? clampSidebarWidth(stored.sidebarWidth)
         : fallback.sidebarWidth,
@@ -90,8 +95,8 @@ export function loadPersisted(): PersistedView {
 }
 
 export function persistView(value: PersistedView): void {
-  const { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors } = value
-  const view: PersistedView = { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors }
+  const { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors } = value
+  const view: PersistedView = { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors }
   localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify(view))
 }
 

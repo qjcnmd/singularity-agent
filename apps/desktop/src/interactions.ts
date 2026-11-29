@@ -55,10 +55,18 @@ export function useBodyCollapse(collapse: (() => void) | undefined, beforeCollap
 export function usePopoverFocus(
   open: boolean,
   container: RefObject<HTMLElement | null>,
-  initialFocus = 'button:not(:disabled)',
+  initialFocus: string | readonly string[] = 'button:not(:disabled)',
 ) {
   useLayoutEffect(() => {
-    if (open) container.current!.querySelector<HTMLElement>(initialFocus)?.focus({ preventScroll: true })
+    if (!open || !container.current) return
+    const selectors = typeof initialFocus === 'string' ? [initialFocus] : initialFocus
+    for (const selector of selectors) {
+      const target = container.current.querySelector<HTMLElement>(selector)
+      if (target) {
+        target.focus({ preventScroll: true })
+        return
+      }
+    }
   }, [open, container, initialFocus])
 }
 
