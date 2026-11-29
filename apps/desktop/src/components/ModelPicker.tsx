@@ -1,6 +1,6 @@
 import { EffortSlider } from './EffortSlider'
 import { ExpandChevron } from './ExpandChevron'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Check } from 'lucide-react'
 import { usePopoverFocus, focusableElements, navigateList } from '../interactions'
 import { sortReasoningVariants, selectedModel } from '../models'
@@ -29,6 +29,14 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
   const popupId = useId()
   const popup = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
+  const groupsInner = useRef<HTMLDivElement>(null)
+  const wasPillVisible = useRef(false)
+  const [pill, setPill] = useState<{ top: number; height: number; visible: boolean; animate: boolean }>({
+    top: 0,
+    height: 0,
+    visible: false,
+    animate: false,
+  })
   const placePopover = (node: HTMLElement) => {
     const rect = trigger.current?.getBoundingClientRect()
     if (!rect) return
@@ -78,6 +86,40 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
   const modelLabel = currentChoice?.model.modelId ?? '选择模型'
   const effortLabel = resolvedEffort
   const providers = catalog?.providers ?? []
+  const hasAnyVariants = providers.some(provider => provider.models.some(model => (model.reasoningVariants?.length ?? 0) > 0))
+  const selectedProviderId = currentChoice?.provider.providerId
+  const selectedModelId = currentChoice?.model.modelId
+
+  useLayoutEffect(() => {
+    const inner = groupsInner.current
+    if (!open || !inner) {
+      wasPillVisible.current = false
+      setPill(current => current.visible ? { ...current, visible: false, animate: false } : current)
+      return
+    }
+    const measure = () => {
+      const target = inner.querySelector<HTMLElement>('.sg-option[aria-pressed="true"]')
+      if (!target) {
+        wasPillVisible.current = false
+        setPill(current => current.visible ? { ...current, visible: false, animate: false } : current)
+        return
+      }
+      let top = 0
+      for (let el: HTMLElement | null = target; el && el !== inner; el = el.offsetParent as HTMLElement | null) {
+        top += el.offsetTop
+      }
+      const height = target.offsetHeight
+      const animate = wasPillVisible.current
+      wasPillVisible.current = true
+      setPill(current => current.top === top && current.height === height && current.visible && current.animate === animate
+        ? current
+        : { top, height, visible: true, animate })
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(inner)
+    return () => observer.disconnect()
+  }, [open, selectedProviderId, selectedModelId, catalog?.providers])
 
   return (
     <div className="sg-root" onKeyDown={event => {
@@ -95,7 +137,10 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
         aria-expanded={open}
       >
         <span className="sg-triggerLabel">{modelLabel}</span>
-        {effortLabel !== null && <span className="sg-triggerEffort">· {effortLabel}</span>}
+        {effortLabel !== null && <>
+          <span className="sg-triggerDot" aria-hidden="true">·</span>
+          <span className="sg-triggerEffort">{effortLabel}</span>
+        </>}
         <ExpandChevron expanded={open} size={12} />
       </button>
 
@@ -104,35 +149,62 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
         onToggle={event => setOpen(event.newState === 'open')}><div>
         <div className="sg-menu" role="dialog" aria-label="模型与推理等级">
           <div className="sg-groups">
-            {providers.length === 0 && <p className="candidate-message">尚未配置模型</p>}
-            {providers.map((provider) => (
-              <section key={provider.providerId}>
-                <div className="sg-groupTitle">{provider.displayName ?? provider.providerId}</div>
-                {provider.models.map((model) => {
-                  const isSelected =
-                    provider.providerId === currentChoice?.provider.providerId &&
-                    model.modelId === currentChoice.model.modelId
-                  return (
-                    <button
-                      key={model.modelId}
-                      type="button"
-                      aria-pressed={isSelected}
-                      disabled={pending}
-                      className="sg-option"
-                      onClick={() => { void chooseModel({ provider, model }) }}
-                    >
-                      <span className="sg-modelName">{model.modelId}</span>
-                      <span className="sg-check">{isSelected && <Check size={16} strokeWidth={2.2} aria-hidden="true" />}</span>
-                    </button>
-                  )
-                })}
-              </section>
-            ))}
+            <div ref={groupsInner} className="sg-groupsInner">
+              <span
+                className="sg-activePill"
+                aria-hidden="true"
+                style={{
+                  transform: `translateY(${pill.top}px)`,
+                  height: pill.height,
+                  opacity: pill.visible ? 1 : 0,
+                  transition: pill.animate ? undefined : 'none',
+                }}
+              />
+              {providers.length === 0 && <p className="candidate-message">尚未配置模型</p>}
+              {providers.map((provider) => (
+                <section key={provider.providerId} className="sg-group">
+                  <div className="sg-groupTitle">{provider.displayName ?? provider.providerId}</div>
+                  <div className="sg-groupItems">
+                    {provider.models.map((model) => {
+                      const isSelected =
+                        provider.providerId === currentChoice?.provider.providerId &&
+                        model.modelId === currentChoice.model.modelId
+                      return (
+                        <button
+                          key={model.modelId}
+                          type="button"
+                          aria-pressed={isSelected}
+                          disabled={pending}
+                          className="sg-option"
+                          onClick={() => { void chooseModel({ provider, model }) }}
+                        >
+                          <span className="sg-modelName">{model.modelId}</span>
+                          <span className="sg-check">{isSelected && <Check size={14} strokeWidth={2.3} aria-hidden="true" />}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </section>
+              ))}
+            </div>
           </div>
-          {variants.length > 0 && <div className="sg-divider" />}
-          {variants.length > 0 && <fieldset className="effort-field" disabled={pending || (variants.length === 1 && resolvedIndex === 0)}>
-            <EffortSlider variants={variants} selectedIndex={sliderIndex} onCommit={index => { void chooseEffort(index) }} />
-          </fieldset>}
+          {hasAnyVariants && (
+            <fieldset className="effort-field" disabled={pending || variants.length === 0 || (variants.length === 1 && resolvedIndex === 0)}>
+              {variants.length > 0
+                ? <EffortSlider variants={variants} selectedIndex={sliderIndex} onCommit={index => { void chooseEffort(index) }} />
+                : (
+                  <div className="effort">
+                    <div className="effort-head">
+                      <span className="effort-label">思考程度</span>
+                      <span className="effort-value is-empty">不支持</span>
+                    </div>
+                    <div className="track-wrap">
+                      <div className="track is-empty" aria-hidden="true" />
+                    </div>
+                  </div>
+                )}
+            </fieldset>
+          )}
 
         </div>
       </div></div>

@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { animate, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from 'motion/react'
 
-const thumbSize = 24
-const thumbInset = 2
-const edge = thumbSize / 2 + thumbInset
-const sliderSpring = { type: 'spring', stiffness: 420, damping: 30, mass: 0.8 } as const
+const thumbSize = 26
+const trackHeight = 22
+const edge = trackHeight / 2
+const sliderSpring = { type: 'spring', stiffness: 520, damping: 36, mass: 0.7 } as const
 const instantTransition = { duration: 0 } as const
 const clamp = (value: number) => Math.min(1, Math.max(0, value))
 const along = (ratio: number) => `calc((100% - ${edge * 2}px) * ${ratio} + ${edge}px)`
@@ -39,7 +39,7 @@ export function EffortSlider({ variants, selectedIndex, onCommit }: {
     if (!drag.current) animate(ratio, selectedIndex / last, transition)
   }, [selectedIndex, last, ratio, transition])
 
-  const fillX = useTransform([ratio, travel], ([r, t]: number[]) => (r - 1) * t)
+  const fillX = useTransform([ratio, travel], ([r, t]: number[]) => (r - 1) * t - edge)
   const thumbX = useTransform([ratio, travel], ([r, t]: number[]) => r * t)
 
   const ratioAt = (clientX: number, grabOffset: number) => {
@@ -84,34 +84,41 @@ export function EffortSlider({ variants, selectedIndex, onCommit }: {
     onCommit(index)
   }
 
+  const safeIndex = Math.min(variants.length - 1, Math.max(0, liveIndex))
+
   return (
     <div className="effort">
-      <div className="effort-head">{variants[liveIndex]}</div>
-      <div ref={track} className="track" onPointerDown={press} onPointerMove={move} onPointerUp={release} onPointerCancel={release}>
-        <div className="track-clip" aria-hidden="true">
-          <motion.div className="track-fill" style={{ x: fillX }} />
+      <div className="effort-head">
+        <span className="effort-label">思考程度</span>
+        <span className="effort-value">{variants[safeIndex]}</span>
+      </div>
+      <div className="track-wrap">
+        <div ref={track} className="track" onPointerDown={press} onPointerMove={move} onPointerUp={release} onPointerCancel={release}>
+          <div className="track-clip" aria-hidden="true">
+            <motion.div className="track-fill" style={{ x: fillX }} />
+          </div>
+          <div className="track-stops" aria-hidden="true">
+            {variants.map((variant, index) => (
+              <span
+                key={variant}
+                className="track-stop"
+                data-covered={index < liveIndex}
+                style={{ left: along(index / last) }}
+              />
+            ))}
+          </div>
+          <motion.div className="track-thumb" style={{ x: thumbX }} data-pressed={pressed} />
+          <input
+            type="range"
+            min={0}
+            max={variants.length - 1}
+            step={1}
+            value={selectedIndex}
+            aria-label="思考程度"
+            aria-valuetext={variants[selectedIndex]}
+            onChange={event => onCommit(Number(event.target.value))}
+          />
         </div>
-        <div className="track-stops" aria-hidden="true">
-          {variants.map((variant, index) => (
-            <span
-              key={variant}
-              className="track-stop"
-              data-covered={index < liveIndex}
-              style={{ left: along(index / last) }}
-            />
-          ))}
-        </div>
-        <motion.div className="track-thumb" style={{ x: thumbX }} data-pressed={pressed} />
-        <input
-          type="range"
-          min={0}
-          max={variants.length - 1}
-          step={1}
-          value={selectedIndex}
-          aria-label="思考程度"
-          aria-valuetext={variants[selectedIndex]}
-          onChange={event => onCommit(Number(event.target.value))}
-        />
       </div>
     </div>
   )
