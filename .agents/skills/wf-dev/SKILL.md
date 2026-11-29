@@ -40,7 +40,7 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
    * 第 2 轮另附：R1 已修复的阻断项与驳回理由，严禁将非阻断项带入复审。
    * 审查准则、证据等级与输出格式统一定义在 [review-rubric.md](review-rubric.md)（`scripts/codex-review.ps1` 按 `-Round` 自动附加；子代理通道直接读取该文件）。
 2. **执行并归档 `.reviews/`**：
-   * **Codex 通道**：简报写 `$env:TEMP` 唯一 UTF-8 无 BOM 文件 `$promptFile`，运行（默认 `-Effort high` 且禁桌面 hooks，自动记真实 model/effort 并归档 `.reviews/`；仅需深度核查时显式传 `-Effort xhigh`）：
+   * **Codex 通道**：简报写 `$env:TEMP` 唯一 UTF-8 无 BOM 文件 `$promptFile`，运行（默认 `-Model codex/gpt-6.2-sol -Effort medium` 且禁桌面 hooks，自动记真实 model/effort 并归档 `.reviews/`；仅需深度核查时显式传 `-Effort high` 或 `-Effort xhigh`）：
      ```powershell
      pwsh -File scripts/codex-review.ps1 -PromptFile $promptFile -Kind wf-dev -Round <1|2> -DeletePrompt
      # 附多图时改用表达式调用：& ./scripts/codex-review.ps1 -PromptFile $promptFile -Kind wf-dev -Round <1|2> -Images @('<图1>','<图2>') -DeletePrompt

@@ -9,9 +9,9 @@ param(
 
     [string[]]$Images = @(),
 
-    [string]$Model = '',
+    [string]$Model = 'codex/gpt-6.2-sol',
 
-    [string]$Effort = 'high',
+    [string]$Effort = 'medium',
 
     [switch]$AllowWebSearch,
 
