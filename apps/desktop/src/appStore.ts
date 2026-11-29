@@ -81,11 +81,8 @@ class AppStore extends SessionStore {
   }
 
   setModuleEnabled(id: string, enabled: boolean): void {
-    const key = this.draftKey()
-    if (key === null) return
-    const draft = this.inputDraft()
-    const rest = (draft.disabledModules ?? []).filter(disabled => disabled !== id)
-    void this.drafts.set(key, { ...draft, disabledModules: enabled ? rest : [...rest, id] })
+    const rest = this.state.disabledModules.filter(disabled => disabled !== id)
+    this.saveView({ disabledModules: enabled ? rest : [...rest, id] })
   }
 
   modelSelection(): ModelSelection | null {
@@ -132,13 +129,14 @@ class AppStore extends SessionStore {
     if (!canSubmit || workspaceRoot === null || key === null) return false
     const draft = this.inputDraft()
     const selection = this.modelSelection()
+    const disabledModules = this.state.disabledModules
     const navigation = this.selectionRequest
     this.setViewportAnchor(defaultAnchor())
     return this.action('session.submit', actionOrigin.session(sessionId), async () => {
       const input = { text: draft.text, images: await Promise.all(draft.images.map(imageUpload)), files: draft.files }
       if (sessionId === null) {
         if (selection === null) throw new Error('请选择模型')
-        await this.startSession({ ...input, workspaceRoot, selection, disabledModules: draft.disabledModules ?? [] }, navigation)
+        await this.startSession({ ...input, workspaceRoot, selection, disabledModules }, navigation)
       } else {
         const annotations = draft.annotations.map(({ messageId, quote, comment }) => ({ messageId, quote, comment }))
         await this.transport.rpc('session.submit', { ...input, sessionId, annotations })

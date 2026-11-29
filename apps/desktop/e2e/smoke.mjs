@@ -522,9 +522,12 @@ async function runStage5PersistenceAndSettings(page) {
   )
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark')
 
-  const globalInstructionsCapsule = page.getByRole('switch', { name: /全局指令/ })
-  await globalInstructionsCapsule.waitFor({ state: 'visible', timeout: 10_000 })
-  assert.equal(await globalInstructionsCapsule.locator('.capsule-tokens').count(), 0, 'global instructions should start with 0 tokens')
+  const instructionsTrigger = page.getByRole('button', { name: /^指令/ })
+  await instructionsTrigger.waitFor({ state: 'visible', timeout: 10_000 })
+  await instructionsTrigger.click()
+  const globalInstructionsSwitch = page.getByRole('switch', { name: /全局指令/ })
+  await globalInstructionsSwitch.waitFor({ state: 'visible', timeout: 10_000 })
+  await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '设置' }).click()
   const settingsDialog = page.getByRole('dialog', { name: '设置' })
   await settingsDialog.getByRole('button', { name: '模型', exact: true }).click()
@@ -559,9 +562,14 @@ async function runStage5PersistenceAndSettings(page) {
   await settingsDialog.getByRole('button', { name: 'MCP', exact: true }).click()
   await settingsDialog.getByRole('heading', { name: /MCP/ }).first().waitFor({ state: 'visible', timeout: 10_000 })
   await settingsDialog.getByRole('button', { name: '关闭设置' }).click()
+  const toolsTrigger = page.getByRole('button', { name: /^工具/ })
+  await toolsTrigger.click()
   await page.getByRole('switch', { name: /web_\*/ }).waitFor({ state: 'visible', timeout: 10_000 })
-  await globalInstructionsCapsule.locator('.capsule-tokens').waitFor({ state: 'visible', timeout: 10_000 })
-  assert.match(await globalInstructionsCapsule.getAttribute('title') ?? '', /AGENTS\.md/i)
+  await page.keyboard.press('Escape')
+  await instructionsTrigger.click()
+  await globalInstructionsSwitch.waitFor({ state: 'visible', timeout: 10_000 })
+  assert.match(await globalInstructionsSwitch.getAttribute('title') ?? '', /AGENTS\.md/i)
+  await page.keyboard.press('Escape')
 }
 
 async function runFullSmoke(initialApp, initialPage, env, mock) {

@@ -17,7 +17,6 @@ export interface Draft {
   images: File[]
   files: string[]
   annotations: DraftAnnotation[]
-  disabledModules?: string[]
 }
 export const emptyDraft: Draft = { text: '', images: [], files: [], annotations: [] }
 export const hasDraftContent = (draft: Pick<Draft, 'text' | 'images' | 'files' | 'annotations'>) =>
@@ -28,7 +27,6 @@ const hasDraft = (draft: Draft | undefined) => draft !== undefined && (
   || draft.images.length > 0
   || draft.files.length > 0
   || draft.annotations.length > 0
-  || (draft.disabledModules?.length ?? 0) > 0
 )
 
 export type DraftSnapshot = Readonly<Record<string, Draft>>
