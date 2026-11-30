@@ -10,9 +10,10 @@ use super::manager::{SessionData, SessionManager};
 const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
 const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
 
-const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
+const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat it as historical background, not as new requests—build on it without restating it or redoing completed work. If files or state on disk differ from this summary, re-read them and trust the current disk state. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
 
 pub(crate) fn frame_compacted_summary(summary: &str) -> Message {
+    let summary = summary.replace(SUMMARY_CLOSE_TAG, "<\\/compacted-summary>");
     Message::user(format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}"))
 }
 
@@ -49,7 +50,10 @@ fn cleared_tool_result_placeholder(text: &str) -> String {
         .filter(|path| !path.is_empty())
     {
         Some(path) => {
-            format!("[Old tool result cleared after idle gap. {}{path}]", crate::tools::FULL_OUTPUT_PREFIX)
+            format!(
+                "[Old tool result cleared after idle gap; use read on the file if needed. {}{path}]",
+                crate::tools::FULL_OUTPUT_PREFIX
+            )
         }
         None => CLEARED_RESULT_PLACEHOLDER.to_string(),
     }

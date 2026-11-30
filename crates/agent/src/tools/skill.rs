@@ -13,7 +13,7 @@ pub(crate) struct SkillArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: SKILL_TOOL_NAME.to_string(),
-        description: "Load the complete instructions of an available skill by name. The result includes the skill's base directory, from which its relative resources are resolved.".to_string(),
+        description: "Load the complete instructions of an available skill by name. The result includes the skill's base directory, from which its relative resources are resolved. Skip calling this if a <skill> block for the same skill is already present in this turn.".to_string(),
         parameters_schema: json!({
             "type": "object",
             "properties": {

@@ -39,16 +39,16 @@ impl QuestionArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: QUESTION_TOOL_NAME.to_string(),
-        description: "Ask for missing information or a decision that only the user can provide. Execution waits until the user submits answers or stops the task. Ask concise, self-contained questions. Options are optional; users can always enter their own text. Use multiSelect for choices that can coexist. Do not use this tool for facts you can inspect yourself or routine implementation decisions. Put a recommended option first and mark its label when useful.".to_string(),
+        description: "Ask the user for missing information or a decision that genuinely requires their input. Execution pauses until the user submits answers or stops the task. Ask concise, self-contained questions; options are optional and users can always enter custom text (do not add a manual \"Other\" option). Put a recommended option first and label it when useful. Use multiSelect for choices that can coexist. Do not use this tool for facts you can inspect yourself or routine implementation decisions. An answer with skipped: true means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission or agreement.".to_string(),
         parameters_schema: json!({
             "type": "object", "additionalProperties": false, "required": ["questions"],
             "properties": { "questions": { "type": "array", "minItems": 1, "items": {
                 "type": "object", "additionalProperties": false, "required": ["id", "question"],
                 "properties": {
                     "id": {"type": "string", "description": "Unique identifier within this request"},
-                    "question": {"type": "string"},
-                    "multiSelect": {"type": "boolean", "default": false},
-                    "options": {"type": "array", "items": {
+                    "question": {"type": "string", "description": "Concise, self-contained question for the user"},
+                    "multiSelect": {"type": "boolean", "default": false, "description": "Allow selecting multiple options when choices can coexist"},
+                    "options": {"type": "array", "description": "Optional choices (users can always enter custom text)", "items": {
                         "type": "object", "additionalProperties": false, "required": ["label"],
                         "properties": {"label": {"type": "string"}, "description": {"type": "string"}}
                     }}

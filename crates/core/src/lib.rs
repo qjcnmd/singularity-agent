@@ -29,9 +29,15 @@ pub fn duration_millis(duration: std::time::Duration) -> u64 {
 
 const ISO_FORMAT: &[time::format_description::FormatItem<'static>] =
     time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
+const DATE_FORMAT: &[time::format_description::FormatItem<'static>] =
+    time::macros::format_description!("[year]-[month]-[day]");
 
 pub fn now_iso() -> String {
     time::OffsetDateTime::now_utc().format(ISO_FORMAT).expect("utc timestamp always formats")
+}
+
+pub fn today_utc() -> String {
+    time::OffsetDateTime::now_utc().format(DATE_FORMAT).expect("utc date always formats")
 }
 
 pub fn iso_minus_millis(timestamp: &str, millis: u64) -> Option<String> {
