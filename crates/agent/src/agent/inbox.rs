@@ -127,11 +127,14 @@ impl UserInput {
             } else {
                 text.push_str("\n\n");
             }
-            text.push_str("附件：");
+            text.push_str(
+                "<attached-files>\nThe user attached these local file paths. Read them with read or view_image when their contents are needed; do not claim to have inspected them before reading.",
+            );
             for path in &self.files {
                 text.push_str("\n- ");
-                text.push_str(path);
+                text.push_str(&path.replace("</attached-files>", "<\\/attached-files>"));
             }
+            text.push_str("\n</attached-files>");
         }
         text
     }

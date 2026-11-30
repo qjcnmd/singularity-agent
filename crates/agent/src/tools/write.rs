@@ -18,7 +18,7 @@ pub(crate) struct WriteArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: WRITE_TOOL_NAME.into(),
-        description: "Create a new UTF-8 text file or overwrite an existing text file with full content. Automatically creates missing parent directories and writes atomically. Read an existing file first before overwriting it; prefer edit for targeted changes to existing files.".into(),
+        description: "Create a new UTF-8 text file or overwrite an existing text file with complete content. Automatically creates missing parent directories and writes atomically. Read an existing file first before overwriting it; prefer edit for targeted changes. Provide the complete file content without omission placeholders (such as \"// ... rest of code\").".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {

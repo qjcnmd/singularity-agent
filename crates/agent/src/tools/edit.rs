@@ -26,17 +26,28 @@ struct Replacement {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: EDIT_TOOL_NAME.into(),
-        description: "Edit an existing UTF-8 text file using one or more replacements. Exact match runs first; if it misses, matching falls back to ignoring trailing whitespace, common Unicode quote/dash/space variants, or line indentation differences. Each old_text must be nonempty and match uniquely in the original file; edits must not overlap. All replacements are checked before writing once. Read the relevant content first. LF and CRLF match equivalently. Use an empty new_text to delete text. Keep enough context to identify each location. Combine independent changes to one file in a single call; do not issue dependent edits concurrently.".into(),
+        description: "Edit an existing UTF-8 text file using one or more exact replacements.\n\
+                      - Read the file in this session before editing it. Omit the line-number prefix (e.g., \"1| \") from read output in old_text and new_text.\n\
+                      - Exact match runs first, with fallbacks for trailing whitespace, common Unicode quote/dash/space variants, and outer indentation; LF and CRLF match equivalently and existing line endings are preserved.\n\
+                      - Each old_text must be nonempty and match uniquely in the original file; edits must not overlap and are all validated before writing once.\n\
+                      - Combine independent changes to one file in a single call. Keep matches concise and non-overlapping—merge nearby changes rather than wrapping large unchanged regions. Use an empty new_text to delete text."
+            .into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Existing text file, relative to the working directory or absolute" },
                 "edits": {
-                    "type": "array", "minItems": 1,
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "One or more non-overlapping text replacements applied atomically",
                     "items": {
                         "type": "object",
-                        "properties": { "old_text": { "type": "string", "minLength": 1 }, "new_text": { "type": "string" } },
-                        "required": ["old_text", "new_text"], "additionalProperties": false
+                        "properties": {
+                            "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace (without line-number prefixes from read)" },
+                            "new_text": { "type": "string", "description": "Replacement text (empty string to delete the matched text)" }
+                        },
+                        "required": ["old_text", "new_text"],
+                        "additionalProperties": false
                     }
                 }
             },

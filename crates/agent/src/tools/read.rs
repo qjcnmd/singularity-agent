@@ -25,7 +25,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: READ_TOOL_NAME.to_string(),
         description: format!(
-            "Read a text file. Each output line is prefixed with its 1-indexed line number (e.g. \"1| ...\"). Text output is limited to {} (whichever is hit first). Use the returned offset to continue with unread lines. A line larger than {}KB is explicitly marked incomplete; use bash to read that line in byte ranges.",
+            "Read a text file. Each output line is prefixed with its 1-indexed line number (e.g., \"1| \"); this prefix is for reference only and is not part of the file content. Output is limited to {} (whichever is hit first). Prefer reading a larger contiguous range over many tiny slices, and use the returned offset to continue with unread lines. A line larger than {}KB is explicitly marked incomplete; use bash to read that line in byte ranges.",
             default_cap_summary(),
             default_max_kb()
         ),
@@ -61,7 +61,10 @@ pub(crate) fn execute(
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     match reader.fill_buf() {
         Ok(bytes) if looks_like_image(bytes) => {
-            return error_result(format!("{} is an image file, not text.", args.path));
+            return error_result(format!(
+                "{} is an image file, not text. Use view_image instead.",
+                args.path
+            ));
         }
         Ok(bytes) if bytes.contains(&0) => {
             return error_result(format!("{} is a binary file, not text.", args.path));

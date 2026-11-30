@@ -127,12 +127,12 @@ impl BashTasks {
 
     pub(crate) fn completion_message(&self, task_id: &str) -> Result<String, String> {
         let task = self.task(task_id)?;
+        let command = task.command.replace("</background-task>", "<\\/background-task>");
+        let output = output_text(&task.model_output).replace("</background-task>", "<\\/background-task>");
         Ok(format!(
-            "<background-task>\nCommand: {}\nTask {}: {}\n{}\n</background-task>",
-            task.command,
+            "<background-task>\nCommand: {command}\nTask {}: {}\n{output}\n</background-task>",
             task.task_id,
             state_text(&task.state),
-            output_text(&task.model_output),
         ))
     }
 
@@ -280,7 +280,7 @@ impl BashTasks {
             .await
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
-        result.content.push_str("\n\nThe command continues in the background. Completion will deliver its status and new output automatically. Continue independent work; if nothing can proceed, give a brief status message and finish this response; you will resume when it finishes. Do not poll, sleep, or repeatedly read its log to wait. Use task_output only when current output helps you act now.");
+        result.content.push_str("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use task_output only when current output helps you act now.");
         let manager = self.clone();
         tokio::spawn(async move {
             manager.run_background(entry, process).await;

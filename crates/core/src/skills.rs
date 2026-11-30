@@ -23,9 +23,9 @@ impl Skill {
         let content = fs::read_to_string(&self.path).map_err(|error| {
             format!("无法加载技能 /{}（{}）：{error}", self.name, crate::display_path(&self.path))
         })?;
-        let content = crate::strip_utf8_bom(&content);
+        let content = crate::strip_utf8_bom(&content).replace("</skill>", "<\\/skill>");
         Ok(format!(
-            "<skill>\nName: {}\nPath: {}\nBase directory: {}\nSkill instructions follow. Already loaded; do not read SKILL.md again to activate it. Resolve relative resources from the base directory using absolute tool paths.\n\n{content}\n</skill>",
+            "<skill>\nName: {}\nPath: {}\nBase directory: {}\nSkill instructions follow. Already loaded; do not call skill or read SKILL.md again to activate it. Resolve relative resources from the base directory using absolute tool paths.\n\n{content}\n</skill>",
             self.name,
             crate::display_path(&self.path),
             crate::display_path(directory),
@@ -200,7 +200,11 @@ impl SkillCatalog {
         if lines.is_empty() {
             return String::new();
         }
-        lines.insert(0, "Available skills: when a skill matches the user's task, call the skill tool with its name to load the complete instructions.".into());
+        lines.insert(
+            0,
+            "Available skills: when a skill matches the user's task, call the skill tool with its name to load the complete instructions. If a <skill> block for that skill is already included in the user's message, follow it directly without calling the skill tool again."
+                .into(),
+        );
         lines.join("\n")
     }
 }
