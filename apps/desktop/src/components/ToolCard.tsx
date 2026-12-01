@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { CircleAlert, CircleX, LoaderCircle, FileText, FolderSearch, SquareTerminal, Image, ListTodo, MessageCircleQuestion, Search, Globe } from 'lucide-react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { useReducedMotion } from 'motion/react'
 import { appStore, useAppStore } from '../appStore'
 import { factStatusText } from '../copy'
 import { useSelectionGuard } from '../interactions'
@@ -13,7 +13,6 @@ import { Disclosure } from './Disclosure'
 import { EditDiff } from './EditDiff'
 import { ExpandChevron } from './ExpandChevron'
 import { AttachedImages } from './Images'
-import { StepCheckIcon } from './StepCheckIcon'
 import { TodoList } from './TodoList'
 
 type ToolItem = Extract<HistoryItem, { type: 'tool' }>
@@ -25,7 +24,6 @@ interface ToolPresentation {
   diffOutput?: boolean
   background?: boolean
   tracksLiveTasks?: boolean
-  icon?: typeof FileText
   argument?: (input: ArgRecord) => string | null
   summary?: (input: ArgRecord) => string
 }
@@ -43,7 +41,6 @@ const toolPresentations: Record<string, ToolPresentation> = {
   bash: {
     background: true,
     tracksLiveTasks: true,
-    icon: SquareTerminal,
     argument: textField('command'),
     summary: input => {
       const description = typeof input.description === 'string' ? input.description.trim() : ''
@@ -55,7 +52,6 @@ const toolPresentations: Record<string, ToolPresentation> = {
   task_stop: { background: true, summary: () => '停止后台命令' },
   read: fileToolSpec(),
   grep: {
-    icon: Search,
     argument: input => {
       const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
       const scope = [input.path, input.glob]
@@ -67,7 +63,6 @@ const toolPresentations: Record<string, ToolPresentation> = {
     },
   },
   glob: {
-    icon: FolderSearch,
     argument: input => {
       const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
       const path = typeof input.path === 'string' ? input.path.trim() : ''
@@ -77,13 +72,12 @@ const toolPresentations: Record<string, ToolPresentation> = {
   },
   edit: fileToolSpec({ diffOutput: true }),
   write: fileToolSpec({ diffOutput: true }),
-  view_image: fileToolSpec({ icon: Image }),
-  web_search: { title: '联网搜索', icon: Search, argument: textField('query') },
-  web_fetch: { title: '读取网页', icon: Globe, argument: textField('url') },
+  view_image: fileToolSpec(),
+  web_search: { title: '联网搜索', argument: textField('query') },
+  web_fetch: { title: '读取网页', argument: textField('url') },
   skill: { title: '读取技能', argument: textField('name') },
   todo: {
     title: '待办',
-    icon: ListTodo,
     summary: input => {
       const todos = parseTodos(input)
       return todos !== null ? todoSummary(todos) : ''
@@ -91,7 +85,6 @@ const toolPresentations: Record<string, ToolPresentation> = {
   },
   ask_user_question: {
     title: '询问用户',
-    icon: MessageCircleQuestion,
     summary: input => {
       const questions = input.questions
       const question = Array.isArray(questions) ? asRecord(questions[0]).question : undefined
@@ -158,13 +151,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   return (
     <article className="timeline-item activity-step" data-item-id={itemKey} aria-label={`${title}，${factStatusText[status]}`}>
       <button type="button" className="activity-toggle" {...selectionGuard(() => setExpanded(value => !value))} aria-expanded={expanded}>
-        <span className="step-label">
-          <span className="step-icon" aria-hidden="true"><StepStatusIcon name={item.name} status={status} /></span>
-          <span className="step-title">{title}</span>
-        </span>
-        <span className="step-summary">{summary}</span>
-        {status === 'interrupted' && <span className="item-status">{factStatusText.interrupted}</span>}
-        {status === 'pending' && <span className="item-status">{factStatusText.pending}</span>}
+        <StepText title={title} summary={summary} status={status} revealOnMount={status === 'running' || status === 'pending'} />
         <ExpandChevron expanded={expanded} />
       </button>
       <Disclosure open={expanded}><div className="activity-expanded">
@@ -256,22 +243,72 @@ function ToolSection({ label, children }: { label: string; children: ReactNode }
   </section>
 }
 
-export function StepStatusIcon({ name, status }: { name: string; status: ToolStatus }) {
-  const prevStatus = useRef<ToolStatus>(status)
-  const [justCompleted, setJustCompleted] = useState(false)
-  useLayoutEffect(() => {
-    const prev = prevStatus.current
-    prevStatus.current = status
-    if (status === 'completed' && (prev === 'running' || prev === 'pending')) setJustCompleted(true)
-    else if (status !== 'completed') setJustCompleted(false)
-  }, [status])
+const stepGrowCapMs = 260
+const stepGrowCharMaxMs = 15
+const stepGrowFadeMs = 120
 
-  if (status === 'running') return <LoaderCircle size={14} className="spinner step-spinner" aria-hidden="true" />
-  if (status === 'completed') return <StepCheckIcon fresh={justCompleted} />
-  if (status === 'failed') return <CircleAlert size={14} className="bad" aria-hidden="true" />
-  if (status === 'interrupted') return <CircleX size={14} className="bad" aria-hidden="true" />
-  const Icon = toolPresentations[name]?.icon ?? FileText
-  return <Icon size={14} aria-hidden="true" />
+export function stepToneClass(status: ToolStatus): string {
+  if (status === 'running') return 'is-running'
+  if (status === 'completed') return 'is-completed'
+  return 'is-faint'
+}
+
+export function StepText({ title, summary, status, revealOnMount = false, role }: {
+  title: string
+  summary?: string
+  status: ToolStatus
+  revealOnMount?: boolean
+  role?: 'status'
+}) {
+  const reduced = useReducedMotion()
+  const active = status === 'running' || status === 'pending'
+  const [snapshot] = useState(() => (revealOnMount && active && !reduced ? { title, summary: summary ?? '' } : null))
+  const [revealing, setRevealing] = useState(() => snapshot !== null)
+
+  useEffect(() => {
+    if (!revealing || snapshot === null) return
+    if (!active) {
+      setRevealing(false)
+      return
+    }
+    const totalChars = Array.from(snapshot.title).length + Array.from(snapshot.summary).length
+    const perChar = totalChars <= 1 ? 0 : Math.min(stepGrowCharMaxMs, stepGrowCapMs / (totalChars - 1))
+    const duration = Math.round(Math.max(0, totalChars - 1) * perChar) + stepGrowFadeMs + 10
+    const timer = window.setTimeout(() => setRevealing(false), duration)
+    return () => window.clearTimeout(timer)
+  }, [revealing, snapshot, active])
+
+  const tone = stepToneClass(status)
+  if (revealing && active && snapshot !== null) {
+    const titleChars = Array.from(snapshot.title)
+    const summaryChars = Array.from(snapshot.summary)
+    const totalChars = titleChars.length + summaryChars.length
+    const perChar = totalChars <= 1 ? 0 : Math.min(stepGrowCharMaxMs, stepGrowCapMs / (totalChars - 1))
+    let index = 0
+    return (
+      <span className={`step-text step-grow-line ${tone}`} role={role}>
+        <span className="step-title">
+          {titleChars.map((ch, i) => (
+            <span key={i} className="step-grow-char" style={{ animationDelay: `${Math.round(index++ * perChar)}ms` }}>{ch}</span>
+          ))}
+        </span>
+        {summaryChars.length > 0 && (
+          <span className="step-summary">
+            {summaryChars.map((ch, i) => (
+              <span key={i} className="step-grow-char" style={{ animationDelay: `${Math.round(index++ * perChar)}ms` }}>{ch}</span>
+            ))}
+          </span>
+        )}
+      </span>
+    )
+  }
+
+  return (
+    <span className={`step-text ${tone}`} role={role}>
+      <span className="step-title">{title}</span>
+      {summary ? <span className="step-summary">{summary}</span> : null}
+    </span>
+  )
 }
 
 function firstLine(text: string): string {

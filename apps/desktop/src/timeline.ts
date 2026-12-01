@@ -4,7 +4,6 @@ import type { HistoryItem, PendingQuestion, SessionModelUsage, SessionRuntime, T
 
 type ToolItem = Extract<HistoryItem, { type: 'tool' }>
 export type ToolGroup = { type: 'tool_group'; name: string; rows: Array<{ key: string; item: ToolItem }> }
-type TurnDurationInfo = { startedAt: string; finishedAt?: string }
 type TerminalItem = { type: 'terminal'; status: 'failed' | 'interrupted'; text: string; at?: string }
 type TypingItem = { type: 'typing' }
 type TurnStatsItem = { type: 'stats'; at: string }
@@ -18,16 +17,14 @@ export type ActivityRowItem =
 export type ActivityGroup = {
   type: 'activity_group'
   rows: Array<{ key: string; item: ActivityRowItem }>
-  duration?: TurnDurationInfo
 }
 
 type TimelineContent = HistoryItem | ToolGroup | ActivityGroup
-  | ({ type: 'duration' } & TurnDurationInfo)
   | TerminalItem
   | TypingItem
   | TurnChangesItem
   | TurnStatsItem
-  | { type: 'question'; request: PendingQuestion; duration?: TurnDurationInfo }
+  | { type: 'question'; request: PendingQuestion }
 
 type RawTimelineRow = {
   key: string
@@ -104,21 +101,14 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
   const grouped: TimelineRow[] = []
   for (let start = 0; start < rows.length;) {
     const first = rows[start]
-    const durationItem = first.item.type === 'duration' ? first.item : undefined
-    const headIndex = durationItem ? start + 1 : start
-    const head = rows[headIndex]
-    const activity = head && isActivityItem(head.item)
-    const question = durationItem && head?.item.type === 'question' ? head.item : undefined
-    if (!activity && !question) {
+    if (!isActivityItem(first.item)) {
       grouped.push(first as TimelineRow)
       start++
       continue
     }
 
-    let end = headIndex + 1
-    if (activity) {
-      while (end < rows.length && isActivityItem(rows[end].item)) end++
-    }
+    let end = start + 1
+    while (end < rows.length && isActivityItem(rows[end].item)) end++
     const cached = groupedRowCache.get(first)
     if (cached?.sources.length === end - start && cached.sources.every((row, index) => row === rows[start + index])) {
       grouped.push(cached.row)
@@ -126,21 +116,15 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
       continue
     }
 
-    const duration = durationItem && {
-      startedAt: durationItem.startedAt, finishedAt: durationItem.finishedAt,
-    }
     const sources = rows.slice(start, end)
-    const row: TimelineRow = question
-      ? { ...head, item: { ...question, duration } }
-      : {
-        key: `activity:${head.key}`,
-        stable: sources.every((row, index) => (duration && index === 0) || row.stable),
-        item: {
-          type: 'activity_group',
-          rows: (duration ? sources.slice(1) : sources).map(({ key, item }) => ({ key, item: item as ActivityRowItem })),
-          ...(duration && { duration }),
-        },
-      }
+    const row: TimelineRow = {
+      key: `activity:${first.key}`,
+      stable: sources.every(row => row.stable),
+      item: {
+        type: 'activity_group',
+        rows: sources.map(({ key, item }) => ({ key, item: item as ActivityRowItem })),
+      },
+    }
     groupedRowCache.set(first, { sources, row })
     grouped.push(row)
     start = end
@@ -230,20 +214,15 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
     }
   })
   const trailingCompactions = result.splice(lastStepIndex + 1)
-  if (turn.finishedAt || turn.status === 'running') {
-    const workStartIndex = items.findIndex(item => item.type !== 'message' || item.role !== 'user')
-    result.splice(workStartIndex < 0 ? result.length : Math.min(workStartIndex, result.length), 0, {
-      key: `content:${turn.turnId}:duration`, stable: true,
-      item: { type: 'duration', startedAt: turn.startedAt, finishedAt: turn.finishedAt },
-    })
-  }
   const working = turn.items.some(item => 'status' in item && (item.status === 'running' || item.status === 'pending'))
+  const pushInterruptedTerminal = turn.status === 'interrupted' && !turn.manuallyStopped
+  const pushFailedTerminal = turn.status === 'failed' && !hasErrorItem(turn, turn.error) && (turn.error || !failureFromRuntime)
   if (turn.status === 'running' && !working) result.push({ key: `content:${turn.turnId}:typing`, stable: false, item: { type: 'typing' } })
-  if (turn.status === 'interrupted') result.push({
+  if (pushInterruptedTerminal) result.push({
     key: `content:${turn.turnId}:terminal`, stable: true,
-    item: { type: 'terminal', status: 'interrupted', text: turn.manuallyStopped ? '已停止' : '已中断', at: terminalAt },
+    item: { type: 'terminal', status: 'interrupted', text: '已中断', at: terminalAt },
   })
-  if (turn.status === 'failed' && !hasErrorItem(turn, turn.error) && (turn.error || !failureFromRuntime)) {
+  if (pushFailedTerminal) {
     result.push({ key: `content:${turn.turnId}:terminal`, stable: true,
       item: { type: 'terminal', status: 'failed', text: turn.error?.message ?? '执行失败', at: terminalAt } })
   }
@@ -323,7 +302,7 @@ export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = [])
 
 export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBackgroundTask[] | undefined) {
   let stepCount = 0
-  let failedToolCount = 0
+  let hasFailedTool = false
   let runningKind: ActivityRowItem['type'] | null = null
   let hasTyping = false
   let turnFailed = false
@@ -345,7 +324,7 @@ export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBac
       for (const sub of item.rows) {
         const status = toolDisplay(sub.item, tasks).status
         if (status === 'running') runningKind = 'tool_group'
-        else if (status === 'failed') failedToolCount += 1
+        else if (status === 'failed') hasFailedTool = true
         else if (status === 'interrupted') hasInterrupted = true
         else if (status === 'completed') hasCompleted = true
       }
@@ -359,38 +338,40 @@ export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBac
         : item.status
     if (status === 'running') runningKind = item.type
     else if (status === 'failed') {
-      if (item.type === 'tool') failedToolCount += 1
+      if (item.type === 'tool') hasFailedTool = true
       else turnFailed = true
     } else if (status === 'interrupted') hasInterrupted = true
     else if (status === 'completed') hasCompleted = true
   }
+  const multi = stepCount > 1
   const status: ToolStatus = runningKind !== null || hasTyping ? 'running'
-    : turnFailed ? 'failed'
+    : turnFailed || (!multi && hasFailedTool) ? 'failed'
     : terminalText !== null ? 'interrupted'
     : hasInterrupted ? 'interrupted'
-    : hasCompleted || failedToolCount > 0 ? 'completed'
+    : hasCompleted || hasFailedTool ? 'completed'
     : 'pending'
   let label: string
   if (runningKind !== null) {
-    if (stepCount === 1 && runningKind === 'thinking') label = '思考中'
-    else if (stepCount === 1 && runningKind === 'compaction_result') label = compactionText.running
-    else if (runningKind === 'thinking') label = `思考中 · 共 ${stepCount} 步`
-    else label = `执行中 · 共 ${stepCount} 步`
+    if (runningKind === 'thinking') label = '思考中'
+    else if (!multi && runningKind === 'compaction_result') label = compactionText.running
+    else label = '执行中'
   } else if (hasTyping) {
-    label = stepCount > 0 ? `等待回复 · 共 ${stepCount} 步` : '等待模型回复…'
+    label = stepCount > 0 ? '等待回复' : '等待模型回复…'
   } else if (status === 'failed') {
-    label = stepCount > 0 ? `执行失败 · ${stepCount} 个步骤` : '执行失败'
+    label = '执行失败'
   } else if (status === 'interrupted') {
-    const title = terminalText ?? '已中断'
-    label = stepCount > 0 ? `${title} · ${stepCount} 个步骤` : title
+    if (terminalText !== null) label = terminalText
+    else if (!multi && rows[0]?.item.type === 'thinking') label = '思考过程'
+    else if (!multi && rows[0]?.item.type === 'compaction_result') label = compactionText.unfinished
+    else label = multi ? '执行了多个步骤' : '执行过程'
   } else if (status === 'completed') {
-    label = failedToolCount > 0
-      ? `已完成 ${stepCount} 个步骤 · ${failedToolCount} 步失败`
-      : stepCount === 1 && rows[0]?.item.type === 'thinking'
-        ? '思考过程'
-        : `已完成 ${stepCount} 个步骤`
+    label = !multi && rows[0]?.item.type === 'thinking'
+      ? '思考过程'
+      : multi
+        ? '执行了多个步骤'
+        : '已完成'
   } else {
-    label = `等待执行 · ${stepCount} 个步骤`
+    label = '等待执行'
   }
   return { status, label, stepCount }
 }

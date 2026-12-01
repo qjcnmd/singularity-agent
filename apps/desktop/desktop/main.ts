@@ -43,8 +43,8 @@ function readSavedTheme(): 'light' | 'dark' {
 function titleBarOverlay(theme: 'light' | 'dark'): Electron.TitleBarOverlayOptions {
   return {
     color: '#00000000',
-    symbolColor: theme === 'dark' ? '#ededed' : '#141413',
-    height: 30,
+    symbolColor: theme === 'dark' ? '#ececec' : '#171717',
+    height: 44,
   }
 }
 protocol.registerSchemesAsPrivileged([{ scheme: APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } }])
@@ -92,7 +92,7 @@ async function start(): Promise<void> {
   const initialTheme = readSavedTheme()
   window = new BrowserWindow({
     title: APP_NAME, width: 1440, height: 960, minWidth: 720, minHeight: 480,
-    show: false, backgroundColor: initialTheme === 'dark' ? '#181818' : '#f6f6f8', icon,
+    show: false, backgroundColor: initialTheme === 'dark' ? '#141414' : '#f5f5f7', icon,
     titleBarStyle: 'hidden',
     titleBarOverlay: titleBarOverlay(initialTheme),
     webPreferences: { preload: join(fileURLToPath(new URL('.', import.meta.url)), 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },
@@ -125,7 +125,7 @@ async function start(): Promise<void> {
       mkdirSync(userDataDir, { recursive: true })
       writeFileSync(themeFile, next, 'utf8')
     } catch {}
-    window.setBackgroundColor(next === 'dark' ? '#181818' : '#f6f6f8')
+    window.setBackgroundColor(next === 'dark' ? '#141414' : '#f5f5f7')
     window.setTitleBarOverlay(titleBarOverlay(next))
   })
   ipcMain.handle(IPC_CHANNELS.rpc, async (event, request): Promise<RpcResponse> => {

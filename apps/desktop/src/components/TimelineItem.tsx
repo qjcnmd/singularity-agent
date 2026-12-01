@@ -7,16 +7,16 @@ import { QuestionPanel } from './QuestionPanel'
 import { Disclosure } from './Disclosure'
 import { TurnChangesCard } from './EditDiff'
 import { ToolGroupRow } from './ToolGroupRow'
-import { StepStatusIcon, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
+import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { CircleAlert, CircleX, LoaderCircle, Pencil } from 'lucide-react'
+import { CircleAlert, Pencil } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { pop } from '../motion'
 import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interactions'
 import { MarkdownBody } from './MarkdownBody'
 import { compactionText, factStatusText } from '../copy'
-import { formatClock, compactionResultText, formatTurnDuration, summarizeActivity, type ActivityGroup, type ActivityRowItem, type TimelineRow } from '../timeline'
+import { formatClock, compactionResultText, summarizeActivity, type ActivityGroup, type ActivityRowItem, type TimelineRow } from '../timeline'
 import type { HistoryItem } from '../protocol'
 
 const previewLineCount = 8
@@ -47,7 +47,6 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
   if (item.type === 'activity_group') {
     return <ActivityCard group={item} itemKey={itemKey} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
   }
-  if (item.type === 'duration') return <TurnDuration itemKey={itemKey} {...item} />
   if (item.type === 'turn_changes') {
     return (
       <TurnChangesCard
@@ -70,11 +69,7 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
       data-item-id={itemKey}
       aria-label="询问用户"
     >
-      <QuestionPanel
-        key={item.request.itemId}
-        request={item.request}
-        headerMeta={item.duration && <TurnDuration inline {...item.duration} />}
-      />
+      <QuestionPanel key={item.request.itemId} request={item.request} />
     </motion.section>
   )
 
@@ -238,11 +233,6 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, onDisclosureCh
   const soloRow = group.rows.length === 1 ? group.rows[0].item : null
   const headerOnly = soloRow !== null && (soloRow.type === 'typing' || (soloRow.type === 'terminal' && soloRow.status === 'interrupted'))
   const collapsible = stepCount > 0
-  const meta = group.duration
-    ? <TurnDuration inline {...group.duration} />
-    : soloRow?.type === 'terminal' && soloRow.at
-      ? <time className="activity-card-meta" dateTime={soloRow.at} title="结束时间">{formatClock(soloRow.at, true)}</time>
-      : null
 
   return (
     <motion.section
@@ -256,16 +246,12 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, onDisclosureCh
       <div className="activity-card-head">
         {collapsible ? (
           <button type="button" className="activity-card-header" aria-expanded={!collapsed} {...guard(() => setCollapsed(value => !value))}>
-            <StepStatusIcon name="activity" status={status} />
-            <span className={`activity-card-title${status === 'running' ? ' activity-shimmer' : ''}`}>{label}</span>
-            {meta}
+            <span className={`activity-card-title step-text ${stepToneClass(status)}`}>{label}</span>
             <ExpandChevron expanded={!collapsed} size={14} />
           </button>
         ) : (
           <div className="activity-card-header is-static">
-            <StepStatusIcon name="activity" status={status} />
-            <span className={`activity-card-title${status === 'running' ? ' activity-shimmer' : ''}`}>{label}</span>
-            {meta}
+            <span className={`activity-card-title step-text ${stepToneClass(status)}`}>{label}</span>
           </div>
         )}
       </div>
@@ -277,12 +263,11 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, onDisclosureCh
                 <motion.div
                   key={row.key}
                   className="activity-card-row"
-                  initial={reduced ? false : { opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
+                  initial={reduced ? false : { height: 0 }}
+                  animate={{ height: 'auto' }}
                   exit={reduced || row.item.type === 'typing' ? undefined : { opacity: 0, height: 0 }}
                   transition={reduced ? { duration: 0 } : {
-                    height: { duration: 0.24, ease: [0.22, 1, 0.36, 1] },
-                    opacity: { duration: 0.18, ease: 'easeOut', delay: 0.04 },
+                    height: { duration: 0.2, ease: [0.23, 1, 0.32, 1] },
                   }}
                 >
                   <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
@@ -300,8 +285,7 @@ const ActivityStepRow = memo(function ActivityStepRow({ item, itemKey, cwd, user
   if (item.type === 'typing') {
     return (
       <div className="activity-status-row" data-item-id={itemKey} aria-label="正在等待模型回复">
-        <LoaderCircle size={14} className="spinner step-spinner" aria-hidden="true" />
-        <span className="step-title activity-shimmer">等待模型回复…</span>
+        <StepText title="等待模型回复…" status="running" revealOnMount />
       </div>
     )
   }
@@ -317,8 +301,7 @@ const ActivityStepRow = memo(function ActivityStepRow({ item, itemKey, cwd, user
     }
     return (
       <div className="activity-status-row" data-item-id={itemKey}>
-        <CircleX size={14} className="bad" aria-hidden="true" />
-        <span className="step-title">{item.text}</span>
+        <StepText title={item.text} status="interrupted" />
         {item.at && <time className="activity-row-time" dateTime={item.at} title="结束时间">{formatClock(item.at, true)}</time>}
       </div>
     )
@@ -333,34 +316,6 @@ const ActivityStepRow = memo(function ActivityStepRow({ item, itemKey, cwd, user
   return <ToolCard item={item} itemKey={itemKey} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
 })
 
-function TurnDuration({ itemKey, startedAt, finishedAt, inline = false }: {
-  itemKey?: string; startedAt: string; finishedAt?: string; inline?: boolean
-}) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (finishedAt) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [finishedAt])
-  const elapsed = (finishedAt ? Date.parse(finishedAt) : now) - Date.parse(startedAt)
-  if (inline) {
-    return (
-      <span className="activity-card-meta" role={finishedAt ? undefined : 'timer'} aria-label="本轮开始时间与耗时">
-        <time dateTime={startedAt} title="开始时间">{formatClock(startedAt, true)}</time>
-        {' · '}
-        <span title="耗时">{formatTurnDuration(elapsed)}</span>
-      </span>
-    )
-  }
-  return (
-    <div className="timeline-item turn-duration" data-item-id={itemKey} role={finishedAt ? undefined : 'timer'} aria-label="本轮开始时间与耗时">
-      <time dateTime={startedAt} title="开始时间">{formatClock(startedAt, true)}</time>
-      <span aria-hidden="true">·</span>
-      <span title="耗时">{formatTurnDuration(elapsed)}</span>
-    </div>
-  )
-}
-
 function ReasoningRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemKey' | 'onDisclosureChange'> & { item: Extract<HistoryItem, { type: 'thinking' }> }) {
   const [expanded, setExpanded] = useState(false)
   const guard = useSelectionGuard(onDisclosureChange)
@@ -370,9 +325,8 @@ function ReasoningRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemKe
   const ticker = running && !expanded
   return <article className="timeline-item activity-step reasoning-row" data-item-id={itemKey}>
     <button type="button" className="activity-toggle" aria-expanded={expanded} {...guard(() => setExpanded(value => !value))}>
-      <StepStatusIcon name="thinking" status={item.status} />
-      <span className={`step-title${running ? ' activity-shimmer' : ''}`}>{running ? '思考中' : '思考'}</span>
-      <span className={`step-summary reasoning-summary${ticker ? ' is-ticker' : ''}`}>
+      <span className={`step-title step-text is-inline ${stepToneClass(item.status)}`}>{running ? '思考中' : '思考'}</span>
+      <span className={`step-summary reasoning-summary${ticker ? ' is-ticker' : ''}${item.status === 'completed' ? ' is-completed' : ''}`}>
         {ticker ? <span>{text.replace(/\s+/g, ' ').slice(-400)}</span> : text.split('\n')[0]}
       </span>
       <ExpandChevron expanded={expanded} size={13} />
@@ -392,8 +346,7 @@ function CompactionRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemK
   return <article className="timeline-item activity-step" data-item-id={itemKey}>
     <button type="button" className="activity-toggle" aria-expanded={canExpand ? expanded : undefined} aria-disabled={!canExpand}
       {...guard(canExpand ? () => setExpanded(value => !value) : undefined)}>
-      <StepStatusIcon name="compaction" status={status} />
-      <span role="status">{title}</span>
+      <StepText title={title} status={status} revealOnMount={status === 'running'} role="status" />
       {canExpand && <ExpandChevron expanded={expanded} size={14} />}
     </button>
     <Disclosure open={expanded}><div className="activity-expanded compaction-summary" {...collapseBody}><MarkdownBody text={content} /></div></Disclosure>

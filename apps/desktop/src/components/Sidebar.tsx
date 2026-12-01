@@ -1,6 +1,7 @@
 import { SelectionSlider } from './SelectionSlider'
+import { APP_NAME } from '../identity'
 import { workspaceKey } from '../workspace'
-import { X, Minus, Plus, PanelLeft } from 'lucide-react'
+import { Folder, FolderOpen, Minus, Plus, PanelLeft, Settings as SettingsIcon, SquarePen, X } from 'lucide-react'
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import type { ThreadSummary, Workspace } from '../protocol'
@@ -11,7 +12,6 @@ import { sessionState } from '../sessionState'
 import { ConfirmDialog, Dialog } from './Dialog'
 import { Menu } from './Menu'
 import { Disclosure } from './Disclosure'
-import { ExpandChevron } from './ExpandChevron'
 
 type PendingDialog =
   | { kind: 'none' }
@@ -48,11 +48,18 @@ function SidebarView() {
     <>
       <aside className={`sidebar-shell${state.sidebarCollapsed ? ' is-collapsed' : ''}`} aria-label="项目与任务导航">
         <div id="left-sidebar" className="sidebar sidebar-expanded" inert={state.sidebarCollapsed} aria-hidden={state.sidebarCollapsed}>
-          <div className="sidebar-topbar" />
+          <div className="sidebar-topbar">
+            <span className="sidebar-wordmark">{APP_NAME}</span>
+            <SidebarToggle
+              expanded={!state.sidebarCollapsed}
+              controls="left-sidebar"
+              onClick={() => appStore.toggleSidebar()}
+            />
+          </div>
           <div className="sidebar-body">
             <header className="sidebar-brand">
               <button className={`sidebar-new-task${state.selectedSessionId === null ? ' is-active' : ''}`} type="button" onClick={() => appStore.newTask()}>
-                <span className="sidebar-new-plus" aria-hidden="true">+</span>
+                <SquarePen size={15} strokeWidth={1.65} className="sidebar-nav-icon" aria-hidden="true" />
                 <span>新建任务</span>
               </button>
             </header>
@@ -74,6 +81,7 @@ function SidebarView() {
                       workspace={item}
                       selected={root === state.selectedWorkspaceRoot && state.selectedSessionId === null}
                       expanded={expanded}
+                      hasSessions={sessions.length > 0}
                       onToggle={() => {
                         const next = new Set(collapsed)
                         if (next.has(root)) {
@@ -96,7 +104,7 @@ function SidebarView() {
                       {sessions.length > 5 && (
                         <button
                           type="button"
-                          className="quiet-button"
+                          className="quiet-button sidebar-more-btn"
                           onClick={() => setShowAll(previous => {
                             const next = new Set(previous)
                             if (next.has(root)) next.delete(root)
@@ -120,7 +128,10 @@ function SidebarView() {
                   appStore.setSettingsOpen(true)
                   if (isCompactViewport()) appStore.toggleSidebar()
                 }}
-              >设置</button>
+              >
+                <SettingsIcon size={15} strokeWidth={1.65} className="sidebar-nav-icon" aria-hidden="true" />
+                <span>设置</span>
+              </button>
             </footer>
           </div>
         </div>
@@ -130,7 +141,7 @@ function SidebarView() {
   )
 }
 
-function WorkspaceButton({ workspace, selected, expanded, onToggle, onRemove }: { workspace: Workspace; selected: boolean; expanded: boolean; onToggle: () => void; onRemove: () => void }) {
+function WorkspaceButton({ workspace, selected, expanded, hasSessions, onToggle, onRemove }: { workspace: Workspace; selected: boolean; expanded: boolean; hasSessions: boolean; onToggle: () => void; onRemove: () => void }) {
   const name = workspaceName(workspace)
   return (
     <div className={`workspace-row${selected ? ' is-selected' : ''}`}>
@@ -140,11 +151,13 @@ function WorkspaceButton({ workspace, selected, expanded, onToggle, onRemove }: 
         onClick={onToggle}
         aria-expanded={expanded}
       >
-        <ExpandChevron expanded={expanded} size={13} className="workspace-chevron" />
+        {hasSessions && expanded
+          ? <FolderOpen size={13.5} strokeWidth={1.65} className="workspace-folder" aria-hidden="true" />
+          : <Folder size={13.5} strokeWidth={1.65} className={`workspace-folder${hasSessions ? '' : ' is-empty'}`} aria-hidden="true" />}
         <span className="workspace-name"><strong>{name}</strong></span>
       </button>
+      <button type="button" className="icon-button workspace-remove" onClick={onRemove} aria-label={`移除项目 ${name}`} aria-haspopup="dialog"><Minus size={14} strokeWidth={1.7} aria-hidden="true" /></button>
       <button type="button" className="icon-button workspace-new" onClick={() => appStore.newTask(workspaceKey(workspace.root))} aria-label={`在 ${name} 新建任务`}><Plus size={14} strokeWidth={1.7} aria-hidden="true" /></button>
-      <button type="button" className="icon-button workspace-remove" onClick={onRemove} aria-label={`移除项目 ${name}`} aria-haspopup="dialog"><Minus size={15} strokeWidth={1.7} aria-hidden="true" /></button>
     </div>
   )
 }
@@ -179,7 +192,7 @@ function SessionButton({
       }}>
         <span className={`session-status status-${statusClass}`} aria-hidden="true" />
         <span className="session-label">
-          <strong className={live && live.phase !== 'idle' ? 'activity-shimmer' : undefined}>{title}</strong>
+          <strong className={live && live.phase !== 'idle' && !selected ? 'activity-shimmer' : undefined}>{title}</strong>
           {session.status !== null && <time dateTime={session.updatedAt}>{relativeTime(session.updatedAt)}</time>}
         </span>
         <span className="sr-only">{status.label}</span>
