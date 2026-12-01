@@ -1,5 +1,4 @@
 import { workspaceKey } from './workspace'
-import { APP_NAME } from './identity'
 import { workspaceName } from './copy'
 import { pop } from './motion'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
@@ -18,9 +17,11 @@ import { sessionTitles } from './sessionTitle'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 
 export function App() {
-  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth'])
-  const [, setViewportWidth] = useState(() => window.innerWidth)
+  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth', 'backgroundOpen'])
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const filePanelOpen = state.fileTabs.length > 0
+  const compact = viewportWidth <= 760
+  const compactDrawerOpen = compact && !state.sidebarCollapsed
   const variables = bubbleVariables(state.accentColor)
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = state.theme
@@ -31,11 +32,25 @@ export function App() {
     for (const [name, value] of Object.entries(variables)) document.documentElement.style.setProperty(name, value)
   }, [variables])
   useEffect(() => {
-    if (!filePanelOpen) return
     const onResize = () => setViewportWidth(window.innerWidth)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
-  }, [filePanelOpen])
+  }, [])
+  useEffect(() => {
+    if (compactDrawerOpen && state.backgroundOpen) appStore.setBackgroundOpen(false)
+  }, [compactDrawerOpen, state.backgroundOpen])
+  useEffect(() => {
+    if (!compactDrawerOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector(':modal, :popover-open')) return
+      event.preventDefault()
+      appStore.toggleSidebar()
+      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.sidebar-fixed-toggle')?.focus())
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [compactDrawerOpen])
   const clampedFilePanelWidth = clampFilePanelWidth(state.filePanelWidth)
   const style = {
     gridTemplateColumns: `${state.sidebarCollapsed ? 0 : state.sidebarWidth}px 0 minmax(0, 1fr) ${filePanelOpen ? 8 : 0}px ${filePanelOpen ? clampedFilePanelWidth : 0}px`,
@@ -43,27 +58,27 @@ export function App() {
     '--file-panel-width': `${clampedFilePanelWidth}px`,
   } as CSSProperties
   return <div className="app-frame">
-    <div className="window-titlebar">
-      <span className="window-titlebar-name">{APP_NAME}</span>
-    </div>
     <div className="app-shell" style={style}>
       <Sidebar />
+      {compactDrawerOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => appStore.toggleSidebar()} />}
       {!state.sidebarCollapsed ? <ResizeSeparator label="调整侧栏宽度" value={state.sidebarWidth} onChange={value => appStore.setSidebarWidth(value)} /> : <div />}
-      <MainContent filePanelOpen={filePanelOpen} />
+      <MainContent filePanelOpen={filePanelOpen} inertBackground={compactDrawerOpen} />
       {filePanelOpen ? <ResizeSeparator label="调整文件栏宽度" reversed value={clampedFilePanelWidth} onChange={value => appStore.setFilePanelWidth(value)} /> : <div />}
-      <FilePanel />
-      <SidebarToggle
-        className="sidebar-fixed-toggle"
-        expanded={!state.sidebarCollapsed}
-        controls="left-sidebar"
-        onClick={() => appStore.toggleSidebar()}
-      />
+      <FilePanel hiddenForDrawer={compactDrawerOpen} />
+      {state.sidebarCollapsed && (
+        <SidebarToggle
+          className="sidebar-fixed-toggle"
+          expanded={false}
+          controls="left-sidebar"
+          onClick={() => appStore.toggleSidebar()}
+        />
+      )}
       <Settings />
     </div>
   </div>
 }
 
-const MainContent = memo(function MainContent({ filePanelOpen }: { filePanelOpen: boolean }) {
+const MainContent = memo(function MainContent({ filePanelOpen, inertBackground }: { filePanelOpen: boolean; inertBackground: boolean }) {
   const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'sidebarCollapsed', 'backgroundOpen', 'actionErrors', 'actionErrorOrigin'])
   const facts = state.session?.facts
   const runtime = state.session?.runtime
@@ -109,12 +124,18 @@ const MainContent = memo(function MainContent({ filePanelOpen }: { filePanelOpen
   return (
     <div
       className="main-column"
+      inert={inertBackground}
       onPointerDownCapture={() => {
         if (!state.sidebarCollapsed && isCompactViewport()) appStore.toggleSidebar()
       }}
     >
       <header className="conversation-header">
-        {state.selectedSessionId && <h1>{sessionTitle}{workspace && <small>{workspaceName(workspace)}</small>}</h1>}
+        {state.selectedSessionId && (
+          <h1 title={sessionTitle}>
+            <span>{sessionTitle}</span>
+            {workspace && <small>{workspaceName(workspace)}</small>}
+          </h1>
+        )}
         {sessionMetrics && (
           <span className="session-metrics" title="平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率">
             {sessionMetrics}

@@ -12,9 +12,9 @@
 
 @keyframes fade-in { from { opacity: 0; } }
 
-.context-menu { min-width: 160px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; padding: 5px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-floating); animation: menu-enter var(--spring-dur) var(--spring); }
+.context-menu { min-width: 160px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; overscroll-behavior: contain; padding: 5px; border: 0; border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-floating); animation: menu-enter 160ms var(--ease-out); }
 .context-menu button { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; height: 32px; padding: 0 10px; border: 0; text-align: left; background: transparent; color: var(--ink); border-radius: 7px; font-size: 13.5px; cursor: pointer; }
-.context-menu button:hover, .context-menu button:focus-visible { background: var(--selected); }
+.context-menu button:hover, .context-menu button:focus-visible { background: var(--soft-fill); }
 .context-menu, .protocol-dropdown {
   position: fixed;
   position-anchor: auto;
@@ -31,8 +31,8 @@
 .content-disclosure > div { overflow: hidden; }
 .expand-chevron { display: block; flex: none; color: var(--ink-faint); transition: transform var(--disclosure-duration) var(--smooth); }
 .expand-chevron.is-open { transform: rotate(90deg); }
-.sg-trigger .expand-chevron, .protocol-trigger .expand-chevron { transform: rotate(90deg); }
-.sg-trigger .expand-chevron.is-open, .protocol-trigger .expand-chevron.is-open { transform: rotate(270deg); }
+.protocol-trigger .expand-chevron { transform: rotate(90deg); }
+.protocol-trigger .expand-chevron.is-open { transform: rotate(270deg); }
 .picker-disclosure {
   display: none;
   opacity: 0;

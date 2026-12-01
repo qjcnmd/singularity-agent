@@ -1,11 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { CircleX } from 'lucide-react'
 import { useSelectionGuard } from '../interactions'
 import { toolDisplay, type ToolGroup } from '../timeline'
 import type { ToolStatus } from '../protocol'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
-import { StepStatusIcon, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
+import { StepText, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 
 export function ToolGroupRow({ group, itemKey, sessionId, onDisclosureChange, children }: {
   group: ToolGroup; itemKey: string; sessionId?: string; onDisclosureChange: (element: HTMLElement) => void; children: ReactNode
@@ -24,15 +23,21 @@ export function ToolGroupRow({ group, itemKey, sessionId, onDisclosureChange, ch
         : counts.completed > 0
           ? 'completed'
           : 'pending'
-  return <article className="timeline-item tool-group" data-item-id={itemKey}>
+  const statusDetails = [
+    counts.completed > 0 ? `成功 ${counts.completed} 次` : '',
+    counts.failed > 0 ? `失败 ${counts.failed} 次` : '',
+    counts.interrupted > 0 ? `中断 ${counts.interrupted} 次` : '',
+    counts.running > 0 ? `运行中 ${counts.running} 次` : '',
+    counts.pending > 0 ? `等待 ${counts.pending} 次` : '',
+  ].filter(Boolean).join('，')
+  return <article className="timeline-item tool-group" data-item-id={itemKey} aria-label={`${group.name} ×${group.rows.length}${statusDetails ? `，${statusDetails}` : ''}`}>
     <button type="button" className="activity-toggle tool-group-toggle" aria-expanded={expanded} {...guard(() => setExpanded(value => !value))}>
-      <StepStatusIcon name={group.name} status={groupStatus} />
-      <span className="step-title">{group.name}</span>
-      {counts.completed > 0 && <span aria-label={`成功 ${counts.completed} 次`}>×{counts.completed}</span>}
-      {counts.failed > 0 && <span className="step-label" aria-label={`失败 ${counts.failed} 次`}><CircleX size={13} className="bad" aria-hidden="true" />×{counts.failed}</span>}
-      {counts.interrupted > 0 && <span className="step-label" aria-label={`中断 ${counts.interrupted} 次`}><CircleX size={13} className="bad" aria-hidden="true" />中断 ×{counts.interrupted}</span>}
-      {counts.running > 0 && <span aria-label={`运行中 ${counts.running} 次`}>×{counts.running}</span>}
-      {counts.pending > 0 && <span>等待 ×{counts.pending}</span>}
+      <StepText
+        title={group.name}
+        summary={`×${group.rows.length}`}
+        status={groupStatus}
+        revealOnMount={groupStatus === 'running' || groupStatus === 'pending'}
+      />
       <ExpandChevron expanded={expanded} size={14} />
     </button>
     <Disclosure open={expanded}><div className="tool-group-items">{children}</div></Disclosure>

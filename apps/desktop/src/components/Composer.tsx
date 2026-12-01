@@ -1,7 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp, LoaderCircle, Plus } from 'lucide-react'
 import { actionOrigin, appStore, useAppStore, pendingKey } from '../appStore'
-import { formatTokenCount } from '../copy'
 import { hasDraftContent } from '../drafts'
 import { ModelPicker } from './ModelPicker'
 import { ContextCapsules } from './ContextCapsules'
@@ -11,7 +10,7 @@ import { isPlainEnter } from '../interactions'
 import { smooth } from '../motion'
 import { DraftImages, FileChips, useAttachmentInput } from './Images'
 import { DraftAnnotationsTray } from './Annotations'
-import { contextUsageStats, selectedSessionPhase } from '../sessionState'
+import { selectedSessionPhase } from '../sessionState'
 
 export const Composer = memo(ComposerView)
 
@@ -42,8 +41,6 @@ function ComposerView() {
   const candidateList = useRef<HTMLDivElement>(null)
   const candidateRetry = useRef<HTMLButtonElement>(null)
   const sessionOrigin = actionOrigin.session(sessionId)
-  const contextUsage = state.session?.runtime.contextUsage
-  const { percent, tone: ringTone } = contextUsageStats(contextUsage)
   useEffect(() => {
     setCaret(textarea.current?.selectionStart ?? draft.length)
   }, [draft, state.selectedSessionId, state.selectedWorkspaceRoot])
@@ -99,10 +96,6 @@ function ComposerView() {
   const compacting = phase === 'compacting'
   const actionEnabled = showsStop ? !stopping : canSubmit
   const actionLabel = showsStop ? phase === 'stopping' ? '正在停止当前回合' : '停止当前回合' : blockedReason ?? '发送消息'
-  const usageTip = contextUsage
-    ? `上下文用量 ${percent}% (${formatTokenCount(contextUsage.used).toLowerCase()} / ${formatTokenCount(contextUsage.capacity).toLowerCase()})`
-    : null
-  const actionTitle = usageTip ? `${actionLabel} · ${usageTip}` : actionLabel
   const sendMode = !showsStop && actionEnabled ? 'send' : compacting || stopping ? 'busy' : showsStop && actionEnabled ? 'stop' : 'idle'
   const sendButton = (
     <button
@@ -110,21 +103,9 @@ function ComposerView() {
       className={`send-button is-${sendMode}`}
       aria-label={actionLabel}
       aria-disabled={!actionEnabled}
-      title={actionTitle}
+      title={actionLabel}
       onClick={() => { if (actionEnabled) { if (showsStop) void appStore.stopActive(); else void appStore.submitDraft() } }}
     >
-      <svg className="send-ring" width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
-        <circle className={`send-ring-track${percent === 0 ? ' is-empty' : ''}`} cx="20" cy="20" r="18.2" />
-        <circle
-          className={`send-ring-arc${ringTone ? ` is-${ringTone}` : ''}${percent === 0 ? ' is-empty' : ''}`}
-          cx="20"
-          cy="20"
-          r="18.2"
-          pathLength={100}
-          strokeDasharray={`${percent} 100`}
-          transform="rotate(-90 20 20)"
-        />
-      </svg>
       <span className="send-button-core" aria-hidden="true">
         {sendMode === 'busy'
           ? <LoaderCircle size={15} strokeWidth={2} className="spinner" />

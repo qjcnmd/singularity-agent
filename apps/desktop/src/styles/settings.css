@@ -39,7 +39,7 @@ dialog.sg-settings-modal { background: var(--canvas); width: min(880px, calc(100
   .settings-close { top: 10px; right: 12px; }
   .settings-pane-inner { padding: 18px 18px 24px; }
 }
-.settings-group { border-radius: 14px; background: var(--card); border: 1px solid var(--line); overflow: hidden; }
+.settings-group { border-radius: 16px; background: var(--card); border: 0; box-shadow: var(--shadow-card); overflow: hidden; }
 .settings-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; min-height: 48px; padding: 8px 14px; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
 .settings-group > * + * { border-top: 1px solid var(--line); }
 .settings-add { color: var(--accent-ink); cursor: pointer; }
@@ -58,7 +58,7 @@ dialog.sg-settings-modal { background: var(--canvas); width: min(880px, calc(100
 .sg-provider-list { display: grid; gap: 10px; }
 .sg-add-card-btn { display: flex; align-items: center; gap: 8px; width: 100%; height: 42px; margin-top: 10px; padding: 0 14px; border: 1px dashed var(--line-strong); border-radius: 14px; background: transparent; color: var(--accent-ink); font-weight: 400; cursor: pointer; transition: background var(--dur-fast), border-color var(--dur-fast); }
 .sg-add-card-btn:hover:not(:disabled) { background: var(--soft-fill); border-color: var(--accent); }
-.sg-row-card { border-radius: 14px; background: var(--card); border: 1px solid var(--card-border); box-shadow: var(--shadow-card); overflow: hidden; }
+.sg-row-card { border-radius: 16px; background: var(--card); border: 0; box-shadow: var(--shadow-card); overflow: hidden; }
 .sg-row-head { display: flex; align-items: center; gap: 6px; padding: 4px 10px 4px 6px; }
 .sg-provider-toggle:hover { background: var(--surface-hover); }
 .row-card-title { flex: 1; min-width: 0; display: grid; gap: 1px; }
@@ -101,7 +101,7 @@ dialog.mcp-editor-modal .mcp-editor-scroll { max-height: calc(100vh - 220px); }
 .candidate-row em { color: var(--accent-ink); font-size: 12px; font-style: normal; }
 
 .modal:not([open]) { display: none; }
-.modal { padding: 0; border: 1px solid var(--line); border-radius: 16px; background: var(--raised); color: inherit; box-shadow: var(--shadow-floating); max-width: calc(100vw - 48px); max-height: calc(100vh - 48px); overflow: hidden; margin: auto; display: flex; flex-direction: column; font-size: 14px; }
+.modal { padding: 0; border: 0; border-radius: 16px; background: var(--raised); color: inherit; box-shadow: var(--shadow-floating); max-width: calc(100vw - 48px); max-height: calc(100vh - 48px); overflow: hidden; margin: auto; display: flex; flex-direction: column; font-size: 14px; }
 .sg-provider-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 6px 8px; border: 0; border-radius: 12px; background: transparent; cursor: pointer; text-align: left; color: inherit; }
 .sg-row-actions { display: flex; align-items: center; gap: 4px; }
 .sg-editor { padding: 4px 18px 18px; }

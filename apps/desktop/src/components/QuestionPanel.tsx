@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type FormEvent, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, type FormEvent } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { smooth } from '../motion'
 import { ChevronLeft, ChevronRight, Pencil } from 'lucide-react'
@@ -6,7 +6,7 @@ import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '
 import { isPlainEnter } from '../interactions'
 import type { PendingQuestion, UserQuestionAnswer } from '../protocol'
 
-export function QuestionPanel({ request, headerMeta }: { request: PendingQuestion; headerMeta?: ReactNode }) {
+export function QuestionPanel({ request }: { request: PendingQuestion }) {
   const state = useAppStore(['selectedSessionId', 'questionDrafts', 'pendingActions', 'actionErrors'])
   const reducedMotion = useReducedMotion()
   const sessionId = state.selectedSessionId!
@@ -67,7 +67,6 @@ export function QuestionPanel({ request, headerMeta }: { request: PendingQuestio
       <div className="activity-card-header is-static">
         <span className="question-waiting-dot" aria-hidden="true" />
         <span className="activity-card-title">询问用户</span>
-        {headerMeta}
         <span className="question-badge">待回答</span>
       </div>
       <form className="question-panel" aria-label="回答问题" onSubmit={submit} onKeyDown={event => {

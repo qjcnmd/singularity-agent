@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { formatTokenCount } from '../copy'
 import { actionOrigin, appStore, pendingKey, type AppState } from '../appStore'
 import type { ProviderConfigurationInput, RedactedProvider } from '../protocol'
-import { blankModel } from '../models'
+import { blankModel, sortReasoningVariants } from '../models'
 import { errorMessage } from '../rpcClient'
 import { ModelEditor } from './ModelEditor'
 import { Dialog } from './Dialog'
@@ -132,7 +132,7 @@ export function ProviderEditor({ state, provider, active, onDone }: ProviderEdit
                   <div key={index}>
                     <div className="sg-model-row">
                       <span className="catalog-id">{model.modelId}</span>
-                      <small>{model.maxContextTokens === null ? '' : `${formatTokenCount(model.maxContextTokens)} 上下文`}{model.reasoningVariants?.length ? ` · ${model.reasoningVariants.join(' / ')}` : ''}</small>
+                      <small>{model.maxContextTokens === null ? '' : `${formatTokenCount(model.maxContextTokens)} 上下文`}{model.reasoningVariants?.length ? ` · ${sortReasoningVariants(model.reasoningVariants).join(' / ')}` : ''}</small>
                       <button type="button" className="quiet-button" onClick={() => setModelEditor({ index, draft: model })}>编辑</button>
                       <button type="button" className="icon-button small danger" aria-label={`删除模型 ${model.modelId}`} onClick={() => setModels(rows => rows.filter((_, at) => at !== index))}><X size={14} /></button>
                     </div>

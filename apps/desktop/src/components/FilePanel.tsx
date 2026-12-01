@@ -49,7 +49,7 @@ function disambiguateWorkspaceLabel(cwd: string, allCwds: readonly string[]): st
   return selfSegments.join('/')
 }
 
-export function FilePanel() {
+export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boolean }) {
   const state = useAppStore(['fileTabs', 'activeFileTab', 'bootstrap', 'liveSessions', 'session'], (previous, next) => {
     if (previous.fileTabs !== next.fileTabs || previous.activeFileTab !== next.activeFileTab) return false
     const tab = next.fileTabs.find(item => item.id === next.activeFileTab) ?? null
@@ -110,7 +110,7 @@ export function FilePanel() {
     setAttempt(value => value + 1)
   }
   const changesCwds = state.fileTabs.filter(tab => tab.mode === 'changes').map(tab => tab.cwd)
-  return <div className="file-panel-shell"><aside className="file-panel" aria-label="文件">
+  return <div className={`file-panel-shell${hiddenForDrawer ? ' is-drawer-hidden' : ''}`} inert={hiddenForDrawer} aria-hidden={hiddenForDrawer}><aside className="file-panel" aria-label="文件">
     <div className="file-tabs" role="tablist" aria-label="打开的文件">
       {state.fileTabs.map(tab => <TabButton key={tab.id} tab={tab} selected={tab.id === active.id} changesCwds={changesCwds} />)}
     </div>

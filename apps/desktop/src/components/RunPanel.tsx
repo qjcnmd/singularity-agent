@@ -72,6 +72,8 @@ export function RunPanel({ overlay = false }: { overlay?: boolean }) {
       aria-expanded={backgroundOpen} aria-controls="run-panel"
       onClick={() => appStore.setBackgroundOpen(!backgroundOpen)}>
       <ContextRing percent={percent} tone={tone} hasUsage={Boolean(usage)} />
+      {usage && <span className="run-panel-pct">{percent}%</span>}
+      <ExpandChevron expanded={backgroundOpen} size={12} className="run-panel-chevron" />
     </button>
     <AnimatePresence>{backgroundOpen && <motion.aside id="run-panel" className={`float-panel${overlay ? ' is-overlay' : ''}`} aria-label="运行状态"
       initial={reduced ? false : { opacity: 0, scale: .96, y: -4 }}
