@@ -27,6 +27,7 @@ const DEFAULT_GREP_LIMIT: usize = 100;
 const MAX_GREP_LIMIT: usize = 500;
 const MAX_GREP_CONTEXT: usize = 10;
 const MAX_LINE_CHARS: usize = 500;
+const MAX_COLLECT_FILES: usize = 10_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,11 +44,11 @@ pub(crate) struct GrepArgs {
     pub(crate) pattern: String,
     pub(crate) path: Option<String>,
     pub(crate) glob: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
     pub(crate) ignore_case: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
     pub(crate) literal: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
     pub(crate) output_mode: GrepOutputMode,
     pub(crate) context: Option<u64>,
     pub(crate) limit: Option<u64>,
@@ -69,7 +70,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: GREP_TOOL_NAME.to_string(),
         description: format!(
-            "Search file contents using regex (including multiline patterns) or literal matching, respecting .gitignore and skipping binary files and .git. Supports output_mode: 'content' (default, 'path:line: content'), 'files_with_matches' (matching file paths only), or 'count' ('path:count'). Capped at {DEFAULT_GREP_LIMIT} matches/files by default (max {MAX_GREP_LIMIT}), {MAX_LINE_CHARS} chars per line, and {}KB total.",
+            "Search file contents using regex (including multiline patterns) or literal matching, respecting .gitignore and skipping binary files, .git, and hidden dotfiles/directories (e.g. .github/, .agents/) unless targeted via path or a dot-prefixed glob. Supports output_mode: 'content' (default, 'path:line: content'), 'files_with_matches' (matching file paths only), or 'count' ('path:count'). Capped at {DEFAULT_GREP_LIMIT} matches/files by default (max {MAX_GREP_LIMIT}), {MAX_LINE_CHARS} chars per line, and {}KB total.",
             default_max_kb()
         ),
         parameters_schema: json!({
@@ -156,16 +157,14 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
         let static_prefix = file_glob.as_ref().map_or(&[][..], |g| g.static_prefix.as_slice());
         let active_matcher = file_glob.as_ref().map(|g| &g.matcher);
         let shared = Mutex::new(CollectedSearch::default());
-        let parallel_cap = limit.saturating_mul(4).max(400);
-        let total_units = AtomicUsize::new(0);
+        let matched_files = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let run = GrepRun {
             walk_root: &search_path,
             cwd,
             opts,
             file_matcher: active_matcher,
-            parallel_cap,
-            total_units: &total_units,
+            matched_files: &matched_files,
             stop_flag: &stop_flag,
             shared: &shared,
         };
@@ -276,10 +275,16 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
             "\n\n[Output truncated at {}KB after {emitted_units} matches. Narrow the path or glob filter.]",
             default_max_kb()
         );
-    } else if hit_match_limit || stopped_early {
+    } else if hit_match_limit {
         let _ = write!(
             output,
             "\n\n[Stopped at match limit ({limit}). Narrow the path or glob filter, or increase limit.]"
+        );
+    }
+    if stopped_early {
+        let _ = write!(
+            output,
+            "\n\n[Stopped scanning after {MAX_COLLECT_FILES} matching files; results may be incomplete. Narrow the path or glob filter.]"
         );
     }
     if let Some((path, err)) = first_read_error {
@@ -361,8 +366,7 @@ struct GrepRun<'a> {
     cwd: &'a Path,
     opts: FileSearchOpts<'a>,
     file_matcher: Option<&'a GlobMatcher>,
-    parallel_cap: usize,
-    total_units: &'a AtomicUsize,
+    matched_files: &'a AtomicUsize,
     stop_flag: &'a AtomicBool,
     shared: &'a Mutex<CollectedSearch>,
 }
@@ -425,12 +429,13 @@ impl ParallelVisitor for GrepVisitor<'_> {
         let display = format_display_path(entry.path(), run.cwd);
         match search_single_file(&mut self.searcher, &run.opts, entry.path(), &display) {
             Ok(Some(hit)) => {
-                let added = match run.opts.mode {
-                    GrepOutputMode::Content => hit.match_count,
-                    GrepOutputMode::FilesWithMatches | GrepOutputMode::Count => 1,
-                };
+                let prev = run.matched_files.fetch_add(1, Ordering::Relaxed);
+                if prev >= MAX_COLLECT_FILES {
+                    run.stop_flag.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
                 self.local.hits.push(hit);
-                if run.total_units.fetch_add(added, Ordering::Relaxed) + added >= run.parallel_cap {
+                if prev + 1 >= MAX_COLLECT_FILES {
                     run.stop_flag.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
                 }

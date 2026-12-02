@@ -43,7 +43,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: GLOB_TOOL_NAME.to_string(),
         description: format!(
-            "Find files matching a glob pattern, respecting .gitignore and skipping .git. Patterns without path separators match filenames at any depth (e.g. '*.rs'). Results are sorted by newest modification time first, capped at {DEFAULT_GLOB_LIMIT} by default (max {MAX_GLOB_LIMIT}) and {}KB.",
+            "Find files matching a glob pattern, respecting .gitignore and skipping .git and hidden dotfiles/directories (e.g. .github/, .agents/) unless targeted via path or a dot-prefixed pattern. Patterns without path separators match filenames at any depth (e.g. '*.rs'). Results are sorted by newest modification time first, capped at {DEFAULT_GLOB_LIMIT} by default (max {MAX_GLOB_LIMIT}) and {}KB.",
             default_max_kb()
         ),
         parameters_schema: json!({

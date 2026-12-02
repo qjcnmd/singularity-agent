@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::file_ops::{FileReadTracker, format_diff_result, read_opened_text_file};
+use super::file_ops::{FileReadTracker, format_write_result, read_opened_text_file};
 use super::registry::{ABORTED_MESSAGE, ToolExecution, WRITE_TOOL_NAME, error_result};
 
 #[derive(Debug, Deserialize)]
@@ -34,7 +34,6 @@ pub(crate) fn spec() -> model::ToolDefinition {
 pub(crate) async fn execute(
     args: WriteArgs,
     cwd: PathBuf,
-    output_directory: PathBuf,
     file_reads: Arc<FileReadTracker>,
     signal: CancellationToken,
 ) -> ToolExecution {
@@ -49,7 +48,7 @@ pub(crate) async fn execute(
     }
     let target = cwd.join(&args.path);
     tokio::task::spawn_blocking(move || {
-        execute_locked(&args, &target, &output_directory, &file_reads, &signal).unwrap_or_else(error_result)
+        execute_locked(&args, &target, &file_reads, &signal).unwrap_or_else(error_result)
     })
     .await
     .expect("tool worker completes while the runtime is running")
@@ -58,7 +57,6 @@ pub(crate) async fn execute(
 fn execute_locked(
     args: &WriteArgs,
     target: &Path,
-    output_directory: &Path,
     file_reads: &FileReadTracker,
     signal: &CancellationToken,
 ) -> Result<ToolExecution, String> {
@@ -110,8 +108,5 @@ fn execute_locked(
     {
         file_reads.record_metadata(app_core::workspace_key(&canonical), &updated_meta);
     }
-    let verb = if existed { "Wrote" } else { "Created" };
-    let mut execution = format_diff_result(verb, &args.path, &before, &content, output_directory);
-    execution.file_created = Some(!existed);
-    Ok(execution)
+    Ok(format_write_result(existed, &args.path, &before, &content))
 }

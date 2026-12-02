@@ -89,13 +89,15 @@ pub(super) fn read_opened_text_file(file: File, display_path: &str) -> Result<St
     String::from_utf8(bytes).map_err(|error| format!("Could not read {display_path} as UTF-8 text: {error}"))
 }
 
-pub(super) fn format_diff_result(
-    verb: &str,
-    path: &str,
-    before: &str,
-    after: &str,
-    output_directory: &Path,
-) -> ToolExecution {
+struct DiffReport {
+    added: usize,
+    deleted: usize,
+    summary: String,
+    patch: String,
+    display_output: String,
+}
+
+fn compute_diff(before: &str, after: &str) -> DiffReport {
     let before = app_core::strip_utf8_bom(before).replace("\r\n", "\n");
     let after = app_core::strip_utf8_bom(after).replace("\r\n", "\n");
     let diff = TextDiff::from_lines(&before, &after);
@@ -118,10 +120,43 @@ pub(super) fn format_diff_result(
         display_output.push_str(line);
         display_output.push('\n');
     }
-    let llm_diff = super::output::format_diff_head_tail(&summary, &patch, output_directory);
+    DiffReport {
+        added,
+        deleted,
+        summary,
+        patch,
+        display_output,
+    }
+}
+
+pub(super) fn format_diff_result(
+    verb: &str,
+    path: &str,
+    before: &str,
+    after: &str,
+    output_directory: &Path,
+) -> ToolExecution {
+    let report = compute_diff(before, after);
+    let llm_diff = super::output::format_diff_head_tail(&report.summary, &report.patch, output_directory);
     let mut execution = ToolExecution::text(format!("{verb} {path}.\n{llm_diff}"));
     execution.display = Some(Box::new(ToolDisplay {
-        output: display_output,
+        output: report.display_output,
+        background_task_id: None,
+    }));
+    execution
+}
+
+pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
+    let report = compute_diff(before, after);
+    let message = if existed {
+        format!("Wrote {path} (+{} -{} lines).", report.added, report.deleted)
+    } else {
+        format!("Created {path} ({} lines, {} bytes).", report.added, after.len())
+    };
+    let mut execution = ToolExecution::text(message);
+    execution.file_created = Some(!existed);
+    execution.display = Some(Box::new(ToolDisplay {
+        output: report.display_output,
         background_task_id: None,
     }));
     execution

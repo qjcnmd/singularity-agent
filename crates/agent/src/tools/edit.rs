@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::file_ops::{FileReadTracker, format_diff_result, read_opened_text_file};
 use super::registry::{ABORTED_MESSAGE, EDIT_TOOL_NAME, ToolExecution, error_result};
+
+const SNIPPET_RADIUS: usize = 3;
+const SNIPPET_MAX_LINE_CHARS: usize = 200;
+const MAX_ANCHOR_CANDIDATES: usize = 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +26,8 @@ pub(crate) struct EditArgs {
 struct Replacement {
     old_text: String,
     new_text: String,
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
+    replace_all: bool,
 }
 
 pub(crate) fn spec() -> model::ToolDefinition {
@@ -29,7 +36,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
         description: "Edit an existing UTF-8 text file using one or more exact replacements.\n\
                       - Read the file in this session before editing it. Omit the line-number prefix (e.g., \"1| \") from read output in old_text and new_text.\n\
                       - Exact match runs first, with fallbacks for trailing whitespace, common Unicode quote/dash/space variants, and outer indentation; LF and CRLF match equivalently and existing line endings are preserved.\n\
-                      - Each old_text must be nonempty and match uniquely in the original file; edits must not overlap and are all validated before writing once.\n\
+                      - Each old_text must be nonempty and match uniquely in the original file (or set replace_all=true to replace every non-overlapping occurrence); edits must not overlap and are all validated before writing once.\n\
                       - Combine independent changes to one file in a single call. Keep matches concise and non-overlapping—merge nearby changes rather than wrapping large unchanged regions. Use an empty new_text to delete text."
             .into(),
         parameters_schema: json!({
@@ -44,7 +51,8 @@ pub(crate) fn spec() -> model::ToolDefinition {
                         "type": "object",
                         "properties": {
                             "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace (without line-number prefixes from read)" },
-                            "new_text": { "type": "string", "description": "Replacement text (empty string to delete the matched text)" }
+                            "new_text": { "type": "string", "description": "Replacement text (empty string to delete the matched text)" },
+                            "replace_all": { "type": "boolean", "default": false, "description": "Replace all non-overlapping occurrences of old_text instead of requiring a unique match (default false)" }
                         },
                         "required": ["old_text", "new_text"],
                         "additionalProperties": false
@@ -118,26 +126,43 @@ fn apply_edits(content: &str, display_path: &str, edits: &[Replacement]) -> Resu
         .collect();
     let source_offset = |offset| offset + removed.partition_point(|removed| *removed < offset);
     let mut matches = Vec::with_capacity(edits.len());
+    let mut errors = Vec::new();
     let mut cache = MatchCache::default();
     for (index, edit) in edits.iter().enumerate() {
         if edit.new_text.contains('\0') {
-            return Err(format!("edits[{index}].new_text must not contain NUL bytes"));
+            errors.push(format!("edits[{index}].new_text must not contain NUL bytes"));
         }
         let old = edit.old_text.replace("\r\n", "\n");
         if old.is_empty() {
-            return Err(format!("edits[{index}].old_text must not be empty"));
+            errors.push(format!("edits[{index}].old_text must not be empty"));
+            continue;
         }
-        let plan = find_unique_match(&view, &old, index, display_path, &mut cache)?;
-        matches.push((source_offset(plan.start), source_offset(plan.end), index, plan.reindent));
+        match find_matches(&view, &old, edit.replace_all, index, display_path, &mut cache) {
+            Ok(plans) => {
+                for plan in plans {
+                    matches.push((source_offset(plan.start), source_offset(plan.end), index, plan.reindent));
+                }
+            }
+            Err(error) => errors.push(error),
+        }
     }
     matches.sort_unstable_by_key(|(start, end, index, _)| (*start, *end, *index));
-    for pair in matches.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(format!(
-                "edits[{}] and edits[{}] overlap. Merge them into one replacement.",
-                pair[0].2, pair[1].2
-            ));
+    let mut reported_overlaps = HashSet::new();
+    let mut active: Vec<(usize, usize)> = Vec::new();
+    for &(start, end, index, _) in &matches {
+        active.retain(|(active_end, _)| *active_end > start);
+        for &(_, prev_index) in &active {
+            let key = (prev_index.min(index), prev_index.max(index));
+            if reported_overlaps.insert(key) {
+                errors.push(format!(
+                    "edits[{prev_index}] and edits[{index}] overlap. Merge them into one replacement."
+                ));
+            }
         }
+        active.push((end, index));
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n\n"));
     }
     let mut updated = String::with_capacity(content.len());
     if content.starts_with('\u{feff}') {
@@ -216,23 +241,36 @@ impl MatchCache<'_> {
     }
 }
 
-fn find_unique_match<'a>(
+fn find_matches<'a>(
     view: &'a str,
     old: &str,
+    replace_all: bool,
     index: usize,
     path: &str,
     cache: &mut MatchCache<'a>,
-) -> Result<MatchPlan, String> {
-    if let Some(start) = view.find(old) {
+) -> Result<Vec<MatchPlan>, String> {
+    if replace_all {
+        let plans: Vec<MatchPlan> = view
+            .match_indices(old)
+            .map(|(start, _)| MatchPlan {
+                start,
+                end: start + old.len(),
+                reindent: None,
+            })
+            .collect();
+        if !plans.is_empty() {
+            return Ok(plans);
+        }
+    } else if let Some(start) = view.find(old) {
         let next = start + old.chars().next().expect("old text is nonempty").len_utf8();
         if view[next..].contains(old) {
             return Err(ambiguous_error(index, path, None));
         }
-        return Ok(MatchPlan {
+        return Ok(vec![MatchPlan {
             start,
             end: start + old.len(),
             reindent: None,
-        });
+        }]);
     }
     if !old.chars().any(|ch| !ch.is_whitespace()) {
         return Err(not_found_error(view, old, index, path, &mut cache.lines));
@@ -242,29 +280,36 @@ fn find_unique_match<'a>(
         (true, "normalizing Unicode punctuation/spaces"),
     ] {
         let normalized = cache.normalized(view, unicode);
-        if let Some(plan) = find_normalized_unique(view, normalized, old, unicode, label, index, path)? {
-            return Ok(plan);
+        let plans = find_normalized_matches(view, normalized, old, unicode, replace_all, label, index, path)?;
+        if !plans.is_empty() {
+            return Ok(plans);
         }
     }
     let lines = cache.lines.get_or_insert_with(|| split_line_spans(view));
-    if let Some(plan) = find_line_block_unique(lines, old, "ignoring outer indentation", index, path)? {
-        return Ok(plan);
+    let plans = find_line_block_matches(lines, old, replace_all, "ignoring outer indentation", index, path)?;
+    if !plans.is_empty() {
+        return Ok(plans);
     }
     Err(not_found_error(view, old, index, path, &mut cache.lines))
 }
 
-fn find_normalized_unique(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal match helper keeps view/normalization state explicit"
+)]
+fn find_normalized_matches(
     view: &str,
     normalized: &NormalizedView,
     old: &str,
     unicode: bool,
+    replace_all: bool,
     mode_label: &str,
     index: usize,
     path: &str,
-) -> Result<Option<MatchPlan>, String> {
+) -> Result<Vec<MatchPlan>, String> {
     let (norm_old, _, _) = normalize_with_map(old, unicode);
     if !norm_old.chars().any(|ch| !ch.is_whitespace()) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let last_line_trimmed = !old.ends_with('\n')
         && old
@@ -274,17 +319,17 @@ fn find_normalized_unique(
             .is_some_and(|ch| matches!(normalize_char(ch, unicode), ' ' | '\t'));
     let (norm_view, byte_start, byte_end) =
         (normalized.norm.as_str(), &normalized.byte_start, &normalized.byte_end);
-    let mut matched: Option<MatchPlan> = None;
+    let mut matched = Vec::new();
     let mut offset = 0usize;
     while let Some(rel) = norm_view[offset..].find(&norm_old) {
         let ns = offset + rel;
         let ne = ns + norm_old.len();
-        offset = ns + norm_view[ns..].chars().next().expect("nonempty match").len_utf8();
         let at_eol = ne == norm_view.len() || norm_view.as_bytes()[ne] == b'\n';
         if last_line_trimmed && !at_eol {
+            offset = ns + norm_view[ns..].chars().next().expect("nonempty match").len_utf8();
             continue;
         }
-        if matched.is_some() {
+        if !replace_all && !matched.is_empty() {
             return Err(ambiguous_error(index, path, Some(mode_label)));
         }
         let orig_end = if ne == norm_view.len() {
@@ -294,11 +339,16 @@ fn find_normalized_unique(
         } else {
             byte_end[ne]
         };
-        matched = Some(MatchPlan {
+        matched.push(MatchPlan {
             start: byte_start[ns],
             end: orig_end,
             reindent: None,
         });
+        offset = if replace_all {
+            ne
+        } else {
+            ns + norm_view[ns..].chars().next().expect("nonempty match").len_utf8()
+        };
     }
     Ok(matched)
 }
@@ -398,24 +448,28 @@ fn common_indent<'a>(lines: impl Iterator<Item = &'a str>) -> &'a str {
     common.unwrap_or("")
 }
 
-fn find_line_block_unique(
+fn find_line_block_matches(
     lines: &[LineSpan<'_>],
     old: &str,
+    replace_all: bool,
     mode_label: &str,
     index: usize,
     path: &str,
-) -> Result<Option<MatchPlan>, String> {
+) -> Result<Vec<MatchPlan>, String> {
     let (old_body, old_has_nl) = old.strip_suffix('\n').map_or((old, false), |body| (body, true));
     let old_lines: Vec<&str> = old_body.split('\n').collect();
     if old_lines.is_empty() || old_lines.len() > lines.len() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let old_indent = common_indent(old_lines.iter().copied());
     let old_norm: Vec<String> = old_lines.iter().map(|line| normalize_line(line, old_indent)).collect();
-    let mut matched: Option<MatchPlan> = None;
-    for window in lines.windows(old_lines.len()) {
+    let mut matched = Vec::new();
+    let mut idx = 0usize;
+    while idx + old_lines.len() <= lines.len() {
+        let window = &lines[idx..idx + old_lines.len()];
         let last = window.last().expect("nonempty window");
         if old_has_nl && !last.has_nl {
+            idx += 1;
             continue;
         }
         let file_indent = common_indent(window.iter().map(|span| span.text));
@@ -424,15 +478,17 @@ fn find_line_block_unique(
             .zip(&old_norm)
             .all(|(span, expected)| normalize_line(span.text, file_indent) == *expected)
         {
+            idx += 1;
             continue;
         }
-        if matched.is_some() {
+        if !replace_all && !matched.is_empty() {
             return Err(ambiguous_error(index, path, Some(mode_label)));
         }
         let start = window.first().expect("nonempty window").start;
         let end = last.end + usize::from(old_has_nl);
         let reindent = (file_indent != old_indent).then(|| (old_indent.to_string(), file_indent.to_string()));
-        matched = Some(MatchPlan { start, end, reindent });
+        matched.push(MatchPlan { start, end, reindent });
+        idx += if replace_all { old_lines.len() } else { 1 };
     }
     Ok(matched)
 }
@@ -460,6 +516,13 @@ fn reindent_replacement(replacement: &str, old_indent: &str, file_indent: &str) 
         .join("\n")
 }
 
+fn truncate_snippet_line(text: &str) -> String {
+    match text.char_indices().nth(SNIPPET_MAX_LINE_CHARS) {
+        Some((byte_idx, _)) => format!("{}…[truncated]", &text[..byte_idx]),
+        None => text.to_owned(),
+    }
+}
+
 fn not_found_error<'a>(
     view: &'a str,
     old: &str,
@@ -467,21 +530,40 @@ fn not_found_error<'a>(
     path: &str,
     cached_lines: &mut Option<Vec<LineSpan<'a>>>,
 ) -> String {
-    if let Some(anchor) = old.split('\n').map(str::trim).find(|line| !line.is_empty()) {
-        let lines = cached_lines.get_or_insert_with(|| split_line_spans(view));
-        let hits: Vec<String> = lines
+    let lines = cached_lines.get_or_insert_with(|| split_line_spans(view));
+    let mut best_hits: Vec<usize> = Vec::new();
+    for anchor in old.split('\n').map(str::trim).filter(|line| !line.is_empty()).take(MAX_ANCHOR_CANDIDATES) {
+        let hits: Vec<usize> = lines
             .iter()
             .enumerate()
             .filter(|(_, span)| span.text.trim() == anchor)
-            .take(3)
-            .map(|(idx, _)| (idx + 1).to_string())
+            .take(4)
+            .map(|(idx, _)| idx)
             .collect();
-        if !hits.is_empty() {
-            return format!(
-                "edits[{index}].old_text was not found in {path} (anchor line found near line {}). Read the current text and retry.",
-                hits.join(", ")
-            );
+        if hits.is_empty() {
+            continue;
         }
+        if hits.len() == 1 {
+            best_hits = hits;
+            break;
+        }
+        if best_hits.is_empty() || hits.len() < best_hits.len() {
+            best_hits = hits;
+        }
+    }
+    if let Some(&first_idx) = best_hits.first() {
+        let hit_list =
+            best_hits.iter().take(3).map(|idx| (idx + 1).to_string()).collect::<Vec<_>>().join(", ");
+        let start = first_idx.saturating_sub(SNIPPET_RADIUS);
+        let end = (first_idx + SNIPPET_RADIUS + 1).min(lines.len());
+        let snippet = (start..end)
+            .map(|idx| format!("{}| {}", idx + 1, truncate_snippet_line(lines[idx].text)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return format!(
+            "edits[{index}].old_text was not found in {path} (anchor line found near line {hit_list}). Current lines around line {}:\n{snippet}\nRetry with exact text or read the file.",
+            first_idx + 1,
+        );
     }
     format!("edits[{index}].old_text was not found in {path}. Read the current text and retry.")
 }

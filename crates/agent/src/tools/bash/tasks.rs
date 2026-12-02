@@ -281,6 +281,7 @@ impl BashTasks {
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
         result.content.push_str("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use task_output only when current output helps you act now.");
+        result.yielded_to_background = true;
         let manager = self.clone();
         tokio::spawn(async move {
             manager.run_background(entry, process).await;

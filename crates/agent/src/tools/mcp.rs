@@ -95,19 +95,20 @@ pub(crate) fn lookup_tools(
     Ok(resolved)
 }
 
+pub(super) fn format_schema_section(name: &str, description: &str, schema: &Map<String, Value>) -> String {
+    let schema = serde_json::to_string(schema).expect("tool schema is JSON");
+    let description = if description.trim().is_empty() {
+        "(no description)"
+    } else {
+        description.trim()
+    };
+    format!("Tool: {name}\nDescription: {description}\nInput schema:\n{schema}")
+}
+
 pub(crate) fn execute_schema(tools: &[McpTool], output_directory: &std::path::Path) -> ToolExecution {
     let sections: Vec<String> = tools
         .iter()
-        .map(|tool| {
-            let schema =
-                serde_json::to_string_pretty(tool.parameters_schema.as_ref()).expect("tool schema is JSON");
-            let description = if tool.description.trim().is_empty() {
-                "(no description)"
-            } else {
-                tool.description.trim()
-            };
-            format!("Tool: {}\nDescription: {description}\nInput schema:\n{schema}", tool.name)
-        })
+        .map(|tool| format_schema_section(&tool.name, &tool.description, tool.parameters_schema.as_ref()))
         .collect();
     let joined = sections.join("\n\n---\n\n");
     ToolExecution::text(super::output::format_head_bounded(&joined, output_directory))
