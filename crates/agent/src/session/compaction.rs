@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use app_core::estimate_tokens_of;
 use model::{ContentBlock, Message, ModelConfigurationSnapshot};
@@ -10,6 +11,7 @@ use super::context::{
 };
 use super::format::SessionEntry;
 use super::manager::SessionData;
+use crate::tools::{TODO_TOOL_NAME, TodoArgs, TodoStatus};
 
 pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 {
     let message_budget = model.context_window().saturating_sub(u64::from(model.max_output_tokens));
@@ -54,7 +56,10 @@ pub(crate) fn select_compactable_split(
         }
     }
     if keep_unit == 0 {
-        return None;
+        if units.len() < 2 {
+            return None;
+        }
+        keep_unit = 1;
     }
     let split_idx = units[keep_unit].start;
     Some((split_idx, active[split_idx].id().to_owned()))
@@ -90,6 +95,70 @@ pub(crate) struct PlannedCompactionStep {
     pub(crate) raw_prefix_tokens: u64,
     pub(crate) estimated_request_input: u64,
     pub(crate) image_directory: std::path::PathBuf,
+    pub(crate) todo_snapshot: Option<String>,
+}
+
+fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> Option<TodoArgs> {
+    let mut latest = None;
+    let mut remaining = entries.into_iter().peekable();
+    while let Some(entry) = remaining.next() {
+        let Some(ContextEntry::Message(message @ Message::Assistant { .. })) = context_entry(entry) else {
+            continue;
+        };
+        let todo_calls: Vec<_> =
+            message.tool_calls().filter(|call| call.tool_name == TODO_TOOL_NAME).collect();
+        if todo_calls.is_empty() {
+            continue;
+        }
+        let mut succeeded = HashSet::new();
+        while let Some(next_entry) = remaining.peek().copied() {
+            let Some(ContextEntry::Message(Message::ToolResult { tool_call_id, is_error, .. })) =
+                context_entry(next_entry)
+            else {
+                break;
+            };
+            remaining.next();
+            if !is_error {
+                succeeded.insert(tool_call_id.as_str());
+            }
+        }
+        for call in todo_calls {
+            if succeeded.contains(call.tool_call_id.as_str())
+                && let Ok(args) = serde_json::from_value::<TodoArgs>(call.arguments.clone())
+            {
+                latest = Some(args);
+            }
+        }
+    }
+    latest
+}
+
+pub(crate) fn unfinished_todo_snapshot(
+    data: &SessionData,
+    active: &[&SessionEntry],
+    split_idx: usize,
+) -> Option<String> {
+    if latest_successful_todo(active[split_idx..].iter().copied()).is_some() {
+        return None;
+    }
+    let kept_pos = active
+        .get(split_idx)
+        .and_then(|entry| data.entries().iter().rposition(|e| e.id() == entry.id()))
+        .unwrap_or(data.entries().len());
+    let todo = latest_successful_todo(data.entries()[..kept_pos].iter())?;
+    if !todo.todos.iter().any(|item| item.status != TodoStatus::Completed) {
+        return None;
+    }
+    let mut section = String::from("\n\n## Active Todo Snapshot");
+    for item in &todo.todos {
+        let status = match item.status {
+            TodoStatus::Pending => "pending",
+            TodoStatus::InProgress => "in_progress",
+            TodoStatus::Completed => "completed",
+        };
+        let _ = write!(section, "\n- [{status}] {}", item.content.trim());
+    }
+    Some(section)
 }
 
 fn compaction_input_limit(
@@ -98,9 +167,12 @@ fn compaction_input_limit(
     instruction_tokens: u64,
     overflow_input_tokens: Option<u64>,
 ) -> Option<u64> {
+    let window = model.context_window();
     let min_out = crate::request_execution::min_compaction_output_tokens(model);
     let min_req = definition_tokens.saturating_add(instruction_tokens);
-    let window_limit = model.context_window().saturating_sub(min_out);
+    let base_limit = window.saturating_sub(min_out);
+    let margin = crate::request_execution::input_safety_margin(window, base_limit);
+    let window_limit = base_limit.saturating_sub(margin);
     let limit = match overflow_input_tokens {
         Some(overflow) if overflow <= min_req.saturating_add(1) => return None,
         Some(overflow) => {
@@ -150,6 +222,7 @@ pub(crate) fn plan_compaction_step(
             return Err(NO_HEADROOM);
         }
     }
+    let todo_snapshot = unfinished_todo_snapshot(data, &active, split_idx);
     Ok(Some(PlannedCompactionStep {
         session_id: data.session_id().to_owned(),
         messages,
@@ -159,6 +232,7 @@ pub(crate) fn plan_compaction_step(
             .saturating_add(projected)
             .saturating_add(instruction_tokens),
         image_directory,
+        todo_snapshot,
     }))
 }
 
@@ -277,28 +351,28 @@ fn trim_text_to_tokens(text: &mut String, max_tokens: u64) {
 }
 
 fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(4);
-    let (mut quarters, mut end) = (0u64, 0usize);
+    let limit = max_tokens.saturating_mul(6);
+    let (mut sixths, mut end) = (0u64, 0usize);
     for (idx, ch) in text.char_indices() {
-        let cost = if ch.is_ascii() { 1 } else { 4 };
-        if quarters + cost > limit {
+        let cost = if ch.is_ascii() { 2 } else { 9 };
+        if sixths + cost > limit {
             break;
         }
-        quarters += cost;
+        sixths += cost;
         end = idx + ch.len_utf8();
     }
     &text[..end]
 }
 
 fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(4);
-    let (mut quarters, mut start) = (0u64, text.len());
+    let limit = max_tokens.saturating_mul(6);
+    let (mut sixths, mut start) = (0u64, text.len());
     for (idx, ch) in text.char_indices().rev() {
-        let cost = if ch.is_ascii() { 1 } else { 4 };
-        if quarters + cost > limit {
+        let cost = if ch.is_ascii() { 2 } else { 9 };
+        if sixths + cost > limit {
             break;
         }
-        quarters += cost;
+        sixths += cost;
         start = idx;
     }
     &text[start..]

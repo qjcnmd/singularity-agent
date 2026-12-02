@@ -45,6 +45,7 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
         READ_TOOL_NAME
             | BASH_TOOL_NAME
             | TASK_OUTPUT_TOOL_NAME
+            | VIEW_IMAGE_TOOL_NAME
             | WEB_SEARCH_TOOL_NAME
             | WEB_FETCH_TOOL_NAME
             | MCP_SCHEMA_TOOL_NAME

@@ -22,7 +22,9 @@ const IDLE_CLEAR_THRESHOLD_SECS: i64 = 600;
 const KEEP_RECENT_CLEARABLE_RESULTS: usize = 5;
 const CLEAR_MIN_TEXT_BYTES: usize = 2048;
 const CLEARED_RESULT_PLACEHOLDER: &str =
-    "[Old tool result cleared after idle gap; re-read or re-run if needed.]";
+    "[Old tool result cleared to free context; re-read or re-run if needed.]";
+const CLEARED_BACKGROUND_PLACEHOLDER: &str =
+    "[Old background task output cleared to free context; re-run or check task output if needed.]";
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 const CONTENT_BLOCK_OVERHEAD_TOKENS: u64 = 4;
 const TOOL_RESULT_OVERHEAD_TOKENS: u64 = 4;
@@ -41,34 +43,81 @@ pub(crate) fn cleared_tool_result_ids(session: &SessionData) -> HashSet<&str> {
     cleared
 }
 
-fn cleared_tool_result_placeholder(text: &str) -> String {
-    match text
+fn is_background_task_notification(message: &Message) -> bool {
+    matches!(message, Message::Notification { .. })
+        && message.content_text().trim_start().starts_with("<background-task>")
+}
+
+fn is_background_task_state(state: &str) -> bool {
+    matches!(state, "running" | "stopped" | "interrupted")
+        || state.starts_with("exited (code ")
+        || state.starts_with("failed: ")
+}
+
+fn background_task_header(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<background-task>") {
+        return None;
+    }
+    let mut offset = 0usize;
+    for line in trimmed.split_inclusive('\n') {
+        offset += line.len();
+        let content = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = content.strip_prefix("Task ")
+            && let Some((id, state)) = rest.split_once(": ")
+            && uuid::Uuid::parse_str(id).is_ok()
+            && is_background_task_state(state)
+        {
+            return Some(trimmed[..offset].trim_end_matches(['\r', '\n']));
+        }
+    }
+    None
+}
+
+fn cleared_entry_placeholder(text: &str, is_background: bool) -> String {
+    let body = match text
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix(crate::tools::FULL_OUTPUT_PREFIX))
         .map(str::trim)
         .filter(|path| !path.is_empty())
     {
-        Some(path) => {
-            format!(
-                "[Old tool result cleared after idle gap; use read on the file if needed. {}{path}]",
-                crate::tools::FULL_OUTPUT_PREFIX
-            )
-        }
+        Some(path) if is_background => format!(
+            "[Old background task output cleared to free context; use read on the file if needed. {}{path}]",
+            crate::tools::FULL_OUTPUT_PREFIX
+        ),
+        Some(path) => format!(
+            "[Old tool result cleared to free context; use read on the file if needed. {}{path}]",
+            crate::tools::FULL_OUTPUT_PREFIX
+        ),
+        None if is_background => CLEARED_BACKGROUND_PLACEHOLDER.to_string(),
         None => CLEARED_RESULT_PLACEHOLDER.to_string(),
+    };
+    if is_background && let Some(header) = background_task_header(text) {
+        return format!("{header}\n{body}\n</background-task>");
     }
+    body
 }
 
-fn cleared_tool_result_message(message: &Message) -> Message {
-    let Message::ToolResult { tool_call_id, is_error, .. } = message else {
-        unreachable!("only tool results can be cleared");
-    };
-    Message::ToolResult {
-        content: vec![ContentBlock::text(cleared_tool_result_placeholder(
-            &message.content_text(),
-        ))],
-        tool_call_id: tool_call_id.clone(),
-        is_error: *is_error,
+fn cleared_entry_message(message: &Message) -> Option<Message> {
+    match message {
+        Message::ToolResult { tool_call_id, is_error, .. } => Some(Message::ToolResult {
+            content: vec![ContentBlock::text(cleared_entry_placeholder(
+                &message.content_text(),
+                false,
+            ))],
+            tool_call_id: tool_call_id.clone(),
+            is_error: *is_error,
+        }),
+        Message::Notification { .. } if is_background_task_notification(message) => {
+            Some(Message::Notification {
+                content: vec![ContentBlock::text(cleared_entry_placeholder(
+                    &message.content_text(),
+                    true,
+                ))],
+            })
+        }
+        _ => None,
     }
 }
 
@@ -85,19 +134,20 @@ pub(crate) fn is_session_idle_cold(session: &SessionData, now_iso: &str) -> bool
         .is_some_and(|elapsed| elapsed >= IDLE_CLEAR_THRESHOLD_SECS)
 }
 
-pub(crate) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &str) -> Vec<String> {
-    if !is_session_idle_cold(session, now_iso) {
-        return Vec::new();
-    }
-
-    let active = resolve_context_entries(session);
-    let already_cleared = cleared_tool_result_ids(session);
-    let mut whitelist_results: Vec<(&str, &Message)> = Vec::new();
+pub(crate) fn select_pressure_clearable_entry_ids(
+    active: &[&SessionEntry],
+    already_cleared: &HashSet<&str>,
+) -> Vec<String> {
+    let mut candidates: Vec<(&str, &Message)> = Vec::new();
     let mut remaining = active.iter().copied().peekable();
     while let Some(entry) = remaining.next() {
-        let SessionEntry::Message { message, .. } = entry else {
+        let SessionEntry::Message { id, message, .. } = entry else {
             continue;
         };
+        if is_background_task_notification(message) {
+            candidates.push((id.as_str(), message));
+            continue;
+        }
         let mut calls = message.tool_calls().peekable();
         if calls.peek().is_none() {
             continue;
@@ -115,13 +165,13 @@ pub(crate) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &s
                 .get(tool_call_id.as_str())
                 .is_some_and(|name| crate::tools::is_clearable_tool(name))
             {
-                whitelist_results.push((id.as_str(), result));
+                candidates.push((id.as_str(), result));
             }
         }
     }
 
-    let eligible_end = whitelist_results.len().saturating_sub(KEEP_RECENT_CLEARABLE_RESULTS);
-    whitelist_results[..eligible_end]
+    let eligible_end = candidates.len().saturating_sub(KEEP_RECENT_CLEARABLE_RESULTS);
+    candidates[..eligible_end]
         .iter()
         .filter(|(id, message)| {
             !already_cleared.contains(id)
@@ -129,6 +179,28 @@ pub(crate) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &s
         })
         .map(|(id, _)| (*id).to_owned())
         .collect()
+}
+
+pub(crate) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &str) -> Vec<String> {
+    if !is_session_idle_cold(session, now_iso) {
+        return Vec::new();
+    }
+    let active = resolve_context_entries(session);
+    let already_cleared = cleared_tool_result_ids(session);
+    select_pressure_clearable_entry_ids(&active, &already_cleared)
+}
+
+pub(crate) fn estimate_tokens_after_clearing(
+    session: &SessionData,
+    entries: &[&SessionEntry],
+    identity: (&str, &str),
+    definition_tokens: u64,
+    already_cleared: &HashSet<&str>,
+    extra_cleared: &[String],
+) -> u64 {
+    let mut simulated = already_cleared.clone();
+    simulated.extend(extra_cleared.iter().map(String::as_str));
+    context_token_estimate_for(entries, session, Some(identity), &simulated).saturating_add(definition_tokens)
 }
 
 pub(crate) fn clear_idle_tool_results(writer: &mut SessionManager) -> SessionResult<bool> {
@@ -239,8 +311,12 @@ fn entry_token_estimate_for(
     cleared: &HashSet<&str>,
 ) -> u64 {
     match context_entry(entry) {
-        Some(ContextEntry::Message(message @ Message::ToolResult { .. })) if cleared.contains(entry.id()) => {
-            message_token_estimate_for(&cleared_tool_result_message(message), target)
+        Some(ContextEntry::Message(message)) if cleared.contains(entry.id()) => {
+            if let Some(cleared_msg) = cleared_entry_message(message) {
+                message_token_estimate_for(&cleared_msg, target)
+            } else {
+                message_with_captions_tokens(message, &session.image_directory(), target)
+            }
         }
         Some(ContextEntry::Message(message)) => {
             message_with_captions_tokens(message, &session.image_directory(), target)
@@ -360,8 +436,8 @@ impl PreparedContext {
 
 fn model_message(entry: &SessionEntry, cleared: &HashSet<&str>) -> Message {
     match context_entry(entry).expect("context contains messages and compaction summaries") {
-        ContextEntry::Message(message @ Message::ToolResult { .. }) if cleared.contains(entry.id()) => {
-            cleared_tool_result_message(message)
+        ContextEntry::Message(message) if cleared.contains(entry.id()) => {
+            cleared_entry_message(message).unwrap_or_else(|| message.clone())
         }
         ContextEntry::Message(message) => message.clone(),
         ContextEntry::Summary(summary) => frame_compacted_summary(summary),

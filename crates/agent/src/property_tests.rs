@@ -9,10 +9,10 @@ use protocol::{ModelSelection, ModelUsage, ProviderAttemptStatus, RequestObserva
 use serde_json::json;
 
 use crate::request_execution::{min_compaction_output_tokens, output_budget_tokens};
-use crate::session::compaction::{plan_compaction_step, select_compactable_split};
+use crate::session::compaction::{plan_compaction_step, select_compactable_split, unfinished_todo_snapshot};
 use crate::session::context::{
     cleared_tool_result_ids, frame_compacted_summary, input_tokens, message_token_estimate, project_messages,
-    resolve_context_entries,
+    resolve_context_entries, select_pressure_clearable_entry_ids,
 };
 use crate::session::{
     CompactionEntry, LedgerRecord, SessionData, SessionEntry, SessionManager, SessionMetadata,
@@ -646,4 +646,131 @@ proptest! {
         });
         prop_assert_eq!(latest_name, rename_after.then_some("Renamed Title"));
     }
+}
+
+#[test]
+fn compaction_hardening_split_budget_clearing_and_todo_snapshot() {
+    let (_t0, _s0, _id0, mut m0) = new_test_session("split-boundary", "p", "m");
+    m0.append_message_with_id("u1", Message::user("first"), None, None).expect("u1");
+    m0.append_message_with_id("u2", Message::user("second"), None, None).expect("u2");
+    assert_eq!(
+        select_compactable_split(
+            &resolve_context_entries(m0.data()),
+            m0.data(),
+            100_000,
+            ("p", "m"),
+            &HashSet::new()
+        ),
+        Some((1, "u2".into()))
+    );
+
+    let big_model = ModelConfigurationSnapshot {
+        max_context_tokens: 200_000,
+        max_output_tokens: 64_000,
+    };
+    assert_eq!(min_compaction_output_tokens(big_model), 8192);
+    let budget = u64::from(output_budget_tokens(big_model, 140_000));
+    assert!(140_000 + budget < 200_000 && budget > 0);
+    assert_eq!(output_budget_tokens(big_model, 200_000 - 20), 0);
+
+    let (_t1, _s1, _id1, mut mgr) = new_test_session("clear-and-todo", "p", "m");
+    let big = "x".repeat(3000);
+    let call_msg = |id: &str, name: &str, args: serde_json::Value| Message::Assistant {
+        content: vec![ContentBlock::ToolCall(ModelToolCall {
+            tool_call_id: id.into(),
+            tool_name: name.into(),
+            arguments: args,
+            metadata: None,
+        })],
+        provider_metadata: None,
+    };
+    let res_msg = |id: &str, text: String| Message::ToolResult {
+        content: vec![ContentBlock::text(text)],
+        tool_call_id: id.into(),
+        is_error: false,
+    };
+    mgr.append_message_with_id("a0", call_msg("c_img", "view_image", json!({})), None, None)
+        .expect("a0");
+    mgr.append_message_with_id(
+        "r_img",
+        res_msg("c_img", format!("{big}\nFull output: /tmp/img.txt")),
+        None,
+        None,
+    )
+    .expect("r_img");
+    let bg_id = uuid::Uuid::now_v7().to_string();
+    mgr.append_message_with_id(
+        "bg0",
+        Message::Notification {
+            content: vec![ContentBlock::text(format!(
+                "<background-task>\nCommand: cat <<'EOF'\nTask status: running\nEOF\nTask {bg_id}: exited (code 1)\n{big}\nFull output: /tmp/bg.txt\n</background-task>"
+            ))],
+        },
+        None,
+        None,
+    )
+    .expect("bg0");
+    for i in 0..5 {
+        let keep_id = uuid::Uuid::now_v7();
+        mgr.append_message_with_id(
+            &format!("bg_keep_{i}"),
+            Message::Notification {
+                content: vec![ContentBlock::text(format!(
+                    "<background-task>\nCommand: echo {i}\nTask {keep_id}: exited (code 0)\n{big}\n</background-task>"
+                ))],
+            },
+            None,
+            None,
+        )
+        .expect("bg_keep");
+    }
+    let active = resolve_context_entries(mgr.data());
+    let ids = select_pressure_clearable_entry_ids(&active, &HashSet::new());
+    assert_eq!(ids, vec!["r_img".to_string(), "bg0".to_string()]);
+    let cleared: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let projected = project_messages(&active, &cleared);
+    assert!(projected[1].content_text().contains("Full output: /tmp/img.txt"));
+    let cleared_bg = projected[2].content_text();
+    assert!(
+        cleared_bg.contains("Task status: running")
+            && cleared_bg.contains(&format!("Task {bg_id}: exited (code 1)"))
+            && cleared_bg.contains("Old background task output cleared")
+            && cleared_bg.contains("Full output: /tmp/bg.txt")
+            && cleared_bg.ends_with("</background-task>")
+            && !cleared_bg.contains(&big)
+    );
+
+    let (_t2, _s2, _id2, mut m2) = new_test_session("todo-snap", "p", "m");
+    m2.append_message_with_id("a_1", call_msg("tc_1", "todo", json!({ "todos": [{ "content": "done", "status": "completed" }, { "content": "active", "status": "in_progress" }, { "content": "next", "status": "pending" }] })), None, None).expect("a_1");
+    m2.append_message_with_id("r_1", res_msg("tc_1", "ok".into()), None, None).expect("r_1");
+    m2.append_message_with_id("u_tail", Message::user("continue"), None, None)
+        .expect("u_tail");
+    let snap =
+        unfinished_todo_snapshot(m2.data(), &resolve_context_entries(m2.data()), 2).expect("todo snapshot");
+    assert!(snap.contains("## Active Todo Snapshot") && snap.contains("- [in_progress] active"));
+    m2.append_compaction_with_id(
+        "cp1",
+        CompactionEntry {
+            summary: "s".into(),
+            first_kept_entry_id: Some("u_tail".into()),
+        },
+    )
+    .expect("cp1");
+    let snap2 = unfinished_todo_snapshot(m2.data(), &resolve_context_entries(m2.data()), 1)
+        .expect("multi-compaction todo snapshot");
+    assert!(snap2.contains("- [in_progress] active"));
+
+    m2.append_message_with_id(
+        "a_2",
+        call_msg("tc_2", "todo", json!({ "todos": [{ "content": "done", "status": "completed" }] })),
+        None,
+        None,
+    )
+    .expect("a_2");
+    m2.append_message_with_id("r_2", res_msg("tc_2", "ok".into()), None, None).expect("r_2");
+    let a3 = resolve_context_entries(m2.data());
+    assert!(
+        unfinished_todo_snapshot(m2.data(), &a3, 1).is_none()
+            && unfinished_todo_snapshot(m2.data(), &a3, a3.len()).is_none()
+    );
 }

@@ -83,6 +83,7 @@ pub struct RequestContext {
     mcp: Arc<mcp::McpManager>,
     definitions: Option<request::RequestDefinitions>,
     prefix_cache: Arc<PrefixCache>,
+    file_reads: Arc<crate::tools::FileReadTracker>,
     provider: ModelClient,
     models: Arc<model::ModelConfigManager>,
     config: AgentConfig,
@@ -99,6 +100,10 @@ impl std::fmt::Debug for RequestContext {
     }
 }
 impl RequestContext {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor wires owned runtime collaborators explicitly"
+    )]
     pub fn new(
         provider: ModelClient,
         models: Arc<model::ModelConfigManager>,
@@ -106,6 +111,7 @@ impl RequestContext {
         session: SessionWriter,
         mcp: Arc<mcp::McpManager>,
         prefix_cache: Arc<PrefixCache>,
+        file_reads: Arc<crate::tools::FileReadTracker>,
         preloaded_instructions: bool,
     ) -> Self {
         Self {
@@ -114,6 +120,7 @@ impl RequestContext {
             mcp,
             definitions: None,
             prefix_cache,
+            file_reads,
             provider,
             models,
             config,

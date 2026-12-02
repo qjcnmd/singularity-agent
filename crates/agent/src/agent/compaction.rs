@@ -6,6 +6,7 @@ use protocol::{HistoryItem, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
 const AUTO_COMPACTION_TRIGGER_PERCENT: u64 = 90;
+const PRESSURE_CLEAR_TARGET_PERCENT: u64 = 75;
 
 const COMPACTION_INSTRUCTION: &str = r#"You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
 
@@ -59,14 +60,42 @@ fn precheck_manual_compaction(
     writer: &mut crate::session::SessionManager,
     retain_tokens: u64,
     identity: (&str, &str),
-) -> Result<bool> {
-    context::clear_idle_tool_results(writer)?;
-    Ok(compaction::has_compactable_prefix(writer.data(), retain_tokens, identity))
+) -> Result<(bool, bool)> {
+    let cleared = context::clear_idle_tool_results(writer)?;
+    Ok((cleared, compaction::has_compactable_prefix(writer.data(), retain_tokens, identity)))
+}
+
+enum PressureInspection {
+    Ready(context::PreparedContext),
+    PressureCleared,
+    NeedsCompaction,
 }
 
 impl RequestContext {
     fn trigger_tokens(&self) -> u64 {
         self.context_window() * AUTO_COMPACTION_TRIGGER_PERCENT / 100
+    }
+
+    fn pressure_clear_target_tokens(&self) -> u64 {
+        self.context_window() * PRESSURE_CLEAR_TARGET_PERCENT / 100
+    }
+
+    async fn build_prepared_context(&self) -> Result<context::PreparedContext> {
+        let target = self.model_identity();
+        let overhead_tokens = self.request_definitions().estimated_tokens;
+        let session = std::sync::Arc::clone(&self.session);
+        tokio::task::spawn_blocking(move || -> Result<context::PreparedContext> {
+            with_writer(&session, |writer| {
+                let data = writer.data();
+                let entries = context::resolve_context_entries(data);
+                let cleared = context::cleared_tool_result_ids(data);
+                let tokens =
+                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
+                Ok(context::PreparedContext::new(data, &entries, tokens, &cleared))
+            })
+        })
+        .await
+        .expect("prepared context lookup completes while the runtime is running")
     }
 
     pub(super) async fn prepare_before_request(
@@ -89,6 +118,7 @@ impl RequestContext {
             .await
             .expect("idle tool clearing completes while the runtime is running")?;
             if idle_cleared {
+                self.file_reads.clear();
                 self.prefix_cache.invalidate();
                 self.definitions = None;
             }
@@ -98,33 +128,59 @@ impl RequestContext {
         let overhead_tokens = self.request_definitions().estimated_tokens;
         let session = std::sync::Arc::clone(&self.session);
         let trigger = self.trigger_tokens();
-        let prepared = tokio::task::spawn_blocking(move || -> Result<Option<context::PreparedContext>> {
+        let pressure_clear_target = self.pressure_clear_target_tokens();
+        let inspection = tokio::task::spawn_blocking(move || -> Result<PressureInspection> {
             with_writer(&session, |writer| {
                 let data = writer.data();
                 let entries = context::resolve_context_entries(data);
                 let cleared = context::cleared_tool_result_ids(data);
                 let tokens =
                     context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
-                if allow_auto_compact && tokens >= trigger {
-                    return Ok(None);
+                if !allow_auto_compact || tokens < trigger {
+                    return Ok(PressureInspection::Ready(context::PreparedContext::new(
+                        data, &entries, tokens, &cleared,
+                    )));
                 }
-                Ok(Some(context::PreparedContext::new(data, &entries, tokens, &cleared)))
+                let to_clear = context::select_pressure_clearable_entry_ids(&entries, &cleared);
+                if !to_clear.is_empty() {
+                    let post_clear = context::estimate_tokens_after_clearing(
+                        data,
+                        &entries,
+                        (&target.0, &target.1),
+                        overhead_tokens,
+                        &cleared,
+                        &to_clear,
+                    );
+                    if post_clear <= pressure_clear_target {
+                        writer.append_record(crate::session::LedgerRecord::ToolResultsCleared {
+                            entry_ids: to_clear,
+                        })?;
+                        return Ok(PressureInspection::PressureCleared);
+                    }
+                }
+                Ok(PressureInspection::NeedsCompaction)
             })
         })
         .await
         .expect("pre-request context pressure inspection completes while the runtime is running")?;
 
-        match prepared {
-            Some(context) => Ok(PreRequestOutcome::Ready(context)),
-            None => match self.compact_now(on_event, cancellation, CompactionMode::Auto).await {
-                Ok(_) => Ok(PreRequestOutcome::AutoAttempted),
-                Err(AgentError::Aborted) => Err(AgentError::Aborted),
-                Err(error) if error.is_session_failure() => Err(error),
-                Err(error) => {
-                    tracing::warn!(error = %error, "automatic context compaction failed; continuing turn");
-                    Ok(PreRequestOutcome::AutoAttempted)
+        match inspection {
+            PressureInspection::Ready(context) => Ok(PreRequestOutcome::Ready(context)),
+            PressureInspection::PressureCleared => {
+                self.file_reads.clear();
+                Ok(PreRequestOutcome::Ready(self.build_prepared_context().await?))
+            }
+            PressureInspection::NeedsCompaction => {
+                match self.compact_now(on_event, cancellation, CompactionMode::Auto).await {
+                    Ok(_) => Ok(PreRequestOutcome::AutoAttempted),
+                    Err(AgentError::Aborted) => Err(AgentError::Aborted),
+                    Err(error) if error.is_session_failure() => Err(error),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "automatic context compaction failed; continuing turn");
+                        Ok(PreRequestOutcome::AutoAttempted)
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -136,13 +192,18 @@ impl RequestContext {
         let retain_tokens = compaction::retention_budget_tokens(self.provider.model_configuration());
         let identity = self.model_identity();
         let session = std::sync::Arc::clone(&self.session);
-        let has_prefix = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let (idle_cleared, has_prefix) = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
             with_writer(&session, |writer| {
                 precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
             })
         })
         .await
         .expect("compaction precheck completes while the runtime is running")?;
+        if idle_cleared {
+            self.file_reads.clear();
+            self.prefix_cache.invalidate();
+            self.definitions = None;
+        }
         if !has_prefix {
             compaction_unneeded(on_event, cancellation);
             return Ok(());
@@ -205,12 +266,12 @@ impl RequestContext {
                 max_output_tokens: output_budget_tokens(model, step.estimated_request_input),
                 prompt_cache_key: Some(step.session_id),
             };
-            Ok(Some((request, step.first_kept_entry_id, step.raw_prefix_tokens)))
+            Ok(Some((request, step.first_kept_entry_id, step.raw_prefix_tokens, step.todo_snapshot)))
         })
         .await
         .expect("compaction preparation completes while the runtime is running");
 
-        let (request, first_kept_entry_id, raw_prefix_tokens) = match prepared {
+        let (request, first_kept_entry_id, raw_prefix_tokens, todo_snapshot) = match prepared {
             Ok(Some(step)) => step,
             Ok(None) => {
                 if cancellation.is_cancelled() {
@@ -238,7 +299,7 @@ impl RequestContext {
                 protocol::RequestPurpose::Compaction,
             )
             .await?;
-            let summary = validate_summary(&response, raw_prefix_tokens)?;
+            let summary = validate_summary(&response, raw_prefix_tokens, todo_snapshot.as_deref())?;
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
@@ -255,6 +316,7 @@ impl RequestContext {
 
         match step_result {
             Ok(summary) => {
+                self.file_reads.clear();
                 self.prefix_cache.invalidate();
                 self.definitions = None;
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
@@ -324,16 +386,23 @@ fn compaction_unneeded(on_event: &mut (dyn FnMut(AgentEvent) + Send), cancellati
     }
 }
 
-fn validate_summary(response: &ModelTurnResponse, prefix_estimated_tokens: u64) -> Result<String> {
+fn validate_summary(
+    response: &ModelTurnResponse,
+    prefix_estimated_tokens: u64,
+    todo_snapshot: Option<&str>,
+) -> Result<String> {
     if response.is_length_truncated() {
         return Err(AgentError::InvalidCompaction("上下文压缩达到输出上限，摘要不完整。".into()));
     }
     if response.is_refusal() {
         return Err(AgentError::InvalidCompaction("上下文压缩请求被模型拒绝。".into()));
     }
-    let text = response.assistant_message.content_text();
+    let mut text = response.assistant_message.content_text();
     if text.trim().is_empty() {
         return Err(AgentError::InvalidCompaction("上下文压缩没有返回摘要正文。".into()));
+    }
+    if let Some(snapshot) = todo_snapshot {
+        text.push_str(snapshot);
     }
     let framed = context::message_token_estimate(&context::frame_compacted_summary(&text));
     if framed >= prefix_estimated_tokens {

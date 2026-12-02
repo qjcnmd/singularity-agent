@@ -254,11 +254,11 @@ pub(crate) fn openai_responses_input(
     let mut items = Vec::new();
     for message in rest {
         match message {
-            Message::ToolResult { tool_call_id, .. } => {
+            Message::ToolResult { tool_call_id, is_error, .. } => {
                 items.push(json!({
                     "type": "function_call_output",
                     "call_id": tool_call_id,
-                    "output": responses_content(message, images)?,
+                    "output": responses_content(message, images, *is_error)?,
                 }));
             }
             Message::Assistant { content, .. } => {
@@ -276,7 +276,7 @@ pub(crate) fn openai_responses_input(
                             metadata.as_ref(),
                         ),
                         ContentBlock::Thinking { thinking, metadata }
-                            if same_provider && metadata.is_some() =>
+                            if same_provider && has_replayable_reasoning(metadata.as_ref()) =>
                         {
                             let summary = if thinking.is_empty() {
                                 vec![]
@@ -319,7 +319,7 @@ pub(crate) fn openai_responses_input(
                 items.push(json!({
                     "type": "message",
                     "role": role,
-                    "content": responses_content(message, images)?,
+                    "content": responses_content(message, images, false)?,
                 }));
             }
         }
@@ -327,14 +327,39 @@ pub(crate) fn openai_responses_input(
     Ok((instructions, items))
 }
 
+fn has_replayable_reasoning(metadata: Option<&ProviderBlockMetadata>) -> bool {
+    let Some(meta) = metadata else {
+        return false;
+    };
+    let has_encrypted =
+        meta.0.get("encrypted_content").and_then(Value::as_str).is_some_and(|enc| !enc.is_empty());
+    let has_content = match meta.0.get("content") {
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    };
+    has_encrypted || has_content
+}
+
 fn responses_content(
     message: &Message,
     images: &std::collections::HashMap<String, String>,
+    is_tool_error: bool,
 ) -> Result<Value, ProviderError> {
+    let text = message.content_text();
+    let text = if is_tool_error {
+        if text.is_empty() {
+            "[Tool error]".to_string()
+        } else {
+            format!("[Tool error]\n{text}")
+        }
+    } else {
+        text
+    };
     if message.images().next().is_none() {
-        return Ok(json!(message.content_text()));
+        return Ok(json!(text));
     }
-    let mut parts = vec![json!({"type": "input_text", "text": message.content_text()})];
+    let mut parts = vec![json!({"type": "input_text", "text": text})];
     for image in message.images() {
         let url = image_data_url(images, &image.id)?;
         parts.push(json!({"type": "input_image", "image_url": url}));

@@ -19,8 +19,8 @@ pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
 }
 
 pub fn estimate_tokens_of(text: &str) -> u64 {
-    let quarters: u64 = text.chars().map(|ch| if ch.is_ascii() { 1 } else { 4 }).sum();
-    quarters.div_ceil(4)
+    let sixths: u64 = text.chars().map(|ch| if ch.is_ascii() { 2 } else { 9 }).sum();
+    sixths.div_ceil(6)
 }
 
 pub fn duration_millis(duration: std::time::Duration) -> u64 {

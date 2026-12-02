@@ -437,3 +437,148 @@ proptest! {
         prop_assert_eq!(calls, outputs, "function_call/output mismatch");
     }
 }
+
+#[test]
+fn wire_replay_filters_unsigned_thinking_caches_instructions_and_prefixes_errors() {
+    let meta_block = |v: Value| Some(ProviderBlockMetadata(v.as_object().expect("json object").clone()));
+    let claude_sel = SelectedModel {
+        model_name: "claude-sonnet-4".into(),
+        protocol: ProviderApiProtocol::Messages,
+        max_context_tokens: 64_000,
+        max_output_tokens: 4096,
+        reasoning_variant: Some("high".into()),
+    };
+    let make_msg_req = |model: &str, endpoint: &str| ModelTurnRequest {
+        messages: vec![
+            Message::Developer { content: vec![ContentBlock::text("sys")] },
+            Message::user("<file-instructions>\nAGENTS\n</file-instructions>"),
+            Message::user("hello"),
+            Message::Assistant {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "unsigned".into(),
+                        metadata: None,
+                    },
+                    ContentBlock::Thinking {
+                        thinking: String::new(),
+                        metadata: meta_block(json!({ "type": "redacted_thinking", "data": "" })),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "signed".into(),
+                        metadata: meta_block(json!({ "signature": "sig-ok" })),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: String::new(),
+                        metadata: meta_block(json!({ "type": "redacted_thinking", "data": "opaque" })),
+                    },
+                    ContentBlock::text("reply"),
+                ],
+                provider_metadata: Some(ProviderMessageMetadata {
+                    protocol: ProviderApiProtocol::Messages,
+                    provider_name: "p".into(),
+                    model_name: model.into(),
+                    endpoint: endpoint.into(),
+                    reasoning: Some("high".into()),
+                }),
+            },
+            Message::user("follow-up"),
+        ],
+        images: HashMap::new(),
+        tools: vec![crate::ToolDefinition {
+            name: "read".into(),
+            description: "read".into(),
+            parameters_schema: json!({ "type": "object" }),
+        }],
+        max_output_tokens: 1024,
+        prompt_cache_key: None,
+    };
+    let claude_ep = "https://api.anthropic.com/v1/messages";
+    let claude_payload = messages_stream_request_payload(
+        &make_msg_req("claude-sonnet-4", claude_ep),
+        &claude_sel,
+        "p",
+        claude_ep,
+    )
+    .expect("encode claude messages");
+    assert_eq!(count_cache_control(&claude_payload), 4);
+    assert!(claude_payload.pointer("/messages/0/content/0/cache_control").is_some());
+    assert_eq!(
+        claude_payload
+            .pointer("/messages/1/content")
+            .and_then(Value::as_array)
+            .expect("blocks")
+            .len(),
+        3
+    );
+    assert!(!claude_payload.to_string().contains("unsigned"));
+
+    let ds_sel = SelectedModel {
+        model_name: "deepseek-reasoner".into(),
+        ..claude_sel
+    };
+    let ds_ep = "https://api.deepseek.com/anthropic/v1/messages";
+    let ds_payload =
+        messages_stream_request_payload(&make_msg_req("deepseek-reasoner", ds_ep), &ds_sel, "p", ds_ep)
+            .expect("encode deepseek messages");
+    assert!(ds_payload.to_string().contains("unsigned"));
+
+    let resp_sel = SelectedModel {
+        model_name: "demo".into(),
+        protocol: ProviderApiProtocol::Responses,
+        ..ds_sel
+    };
+    let resp_req = ModelTurnRequest {
+        messages: vec![
+            Message::user("hi"),
+            Message::Assistant {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "drop-me".into(),
+                        metadata: meta_block(json!({ "id": "rs_1" })),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "keep-enc".into(),
+                        metadata: meta_block(json!({ "id": "rs_2", "encrypted_content": "enc-ok" })),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "keep-ds".into(),
+                        metadata: meta_block(
+                            json!({ "id": "rs_3", "content": [{ "type": "reasoning_text", "text": "ds-reason" }] }),
+                        ),
+                    },
+                    ContentBlock::ToolCall(ModelToolCall {
+                        tool_call_id: "c1".into(),
+                        tool_name: "bash".into(),
+                        arguments: json!({}),
+                        metadata: None,
+                    }),
+                ],
+                provider_metadata: Some(ProviderMessageMetadata {
+                    protocol: ProviderApiProtocol::Responses,
+                    provider_name: "p".into(),
+                    model_name: "demo".into(),
+                    endpoint: "https://p.example/v1/responses".into(),
+                    reasoning: Some("high".into()),
+                }),
+            },
+            Message::ToolResult {
+                content: vec![ContentBlock::text("exit 1")],
+                tool_call_id: "c1".into(),
+                is_error: true,
+            },
+        ],
+        images: HashMap::new(),
+        tools: Vec::new(),
+        max_output_tokens: 1024,
+        prompt_cache_key: None,
+    };
+    let resp_payload =
+        openai_responses_stream_request_payload(&resp_req, &resp_sel, "p", "https://p.example/v1/responses")
+            .expect("encode responses");
+    let text = resp_payload.to_string();
+    assert!(!text.contains("drop-me") && text.contains("keep-enc") && text.contains("ds-reason"));
+    let output = resp_payload["input"].as_array().expect("input").last().expect("tool output")["output"]
+        .as_str()
+        .expect("output text");
+    assert_eq!(output, "[Tool error]\nexit 1");
+}
