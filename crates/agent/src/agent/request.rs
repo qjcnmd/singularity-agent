@@ -73,14 +73,19 @@ impl RequestContext {
         if self.definitions.is_some() {
             return Ok(());
         }
-        let idle_cold = with_writer_async(&self.session, |writer| {
+        let (idle_cold, idle_cleared) = with_writer_async(&self.session, |writer| {
             let cold = context::is_session_idle_cold(writer.data(), &app_core::now_iso());
-            if cold {
-                context::clear_idle_tool_results(writer)?;
-            }
-            Ok(cold)
+            let cleared = if cold {
+                context::clear_idle_tool_results(writer)?
+            } else {
+                false
+            };
+            Ok((cold, cleared))
         })
         .await?;
+        if idle_cleared {
+            self.file_reads.clear();
+        }
         if idle_cold {
             self.prefix_cache.invalidate();
         }

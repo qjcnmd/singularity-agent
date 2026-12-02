@@ -253,6 +253,7 @@ impl Conversation {
             Arc::clone(&self.writer),
             Arc::clone(&self.mcp),
             Arc::clone(&self.prefix_cache),
+            Arc::clone(&self.file_reads),
             preloaded,
         ))
     }

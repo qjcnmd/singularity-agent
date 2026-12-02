@@ -22,7 +22,9 @@ pub(crate) use mcp::{call_spec as mcp_call_schema, schema_spec as mcp_schema_sch
 pub(crate) use output::FULL_OUTPUT_PREFIX;
 #[cfg(test)]
 pub(crate) use output::{CaptureState, format_head_bounded};
-pub(crate) use registry::{ABORTED_MESSAGE, ToolContext, ToolExecution, error_result, is_clearable_tool};
+pub(crate) use registry::{
+    ABORTED_MESSAGE, TODO_TOOL_NAME, ToolContext, ToolExecution, error_result, is_clearable_tool,
+};
 #[cfg(test)]
 pub(crate) use registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, WEB_MAX_BYTES, WEB_MAX_LINES};
 pub(crate) use registry::{
@@ -30,4 +32,5 @@ pub(crate) use registry::{
     task_tools, todo_tool, view_image_tool, write_tool,
 };
 pub(crate) use skill::spec as skill_schema;
+pub(crate) use todo::{TodoArgs, TodoStatus};
 pub(crate) use web::{fetch_spec as web_fetch_schema, search_spec as web_search_schema};

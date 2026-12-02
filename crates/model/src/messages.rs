@@ -119,7 +119,8 @@ fn encode_messages(
             Message::Assistant { .. } => {
                 let same_provider =
                     message_metadata_for(message, selection, provider_name, endpoint).is_some();
-                encode_assistant_blocks(message.content(), same_provider)
+                let require_signature = requires_thinking_signature(selection, endpoint);
+                encode_assistant_blocks(message.content(), same_provider, require_signature)
             }
             Message::Developer { .. } | Message::User { .. } | Message::Notification { .. } => {
                 encode_user_blocks(message, images)?
@@ -144,6 +145,20 @@ fn apply_rolling_message_cache_control(messages: &mut [Value]) {
         Some("image" | "tool_use" | "tool_result") => true,
         _ => false,
     };
+    if let Some(first) = messages.first_mut()
+        && first.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(block) = first.get_mut("content").and_then(Value::as_array_mut).and_then(|blocks| {
+            blocks.iter_mut().find(|block| {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.starts_with("<file-instructions>"))
+            })
+        })
+    {
+        block["cache_control"] = json!({ "type": "ephemeral" });
+    }
     if let Some(block) = messages
         .last_mut()
         .and_then(|message| message.get_mut("content"))
@@ -180,7 +195,16 @@ fn encode_tool_result_content(
     Ok(json!(encode_user_blocks(message, images)?))
 }
 
-fn encode_assistant_blocks(content: &[ContentBlock], same_provider: bool) -> Vec<Value> {
+fn requires_thinking_signature(selection: &SelectedModel, endpoint: &str) -> bool {
+    endpoint.to_ascii_lowercase().contains("anthropic.com")
+        || selection.model_name.to_ascii_lowercase().contains("claude")
+}
+
+fn encode_assistant_blocks(
+    content: &[ContentBlock],
+    same_provider: bool,
+    require_signature: bool,
+) -> Vec<Value> {
     let mut blocks = Vec::new();
     for block in content {
         match block {
@@ -188,12 +212,21 @@ fn encode_assistant_blocks(content: &[ContentBlock], same_provider: bool) -> Vec
                 if let Some(meta) = metadata
                     && meta.0.get("type").and_then(Value::as_str) == Some("redacted_thinking")
                 {
-                    blocks.push(Value::Object(meta.0.clone()));
-                } else if !thinking.is_empty() || metadata.is_some() {
-                    let mut map = metadata.as_ref().map(|meta| meta.0.clone()).unwrap_or_default();
-                    map.insert("type".to_string(), json!("thinking"));
-                    map.insert("thinking".to_string(), json!(thinking));
-                    blocks.push(Value::Object(map));
+                    if meta.0.get("data").and_then(Value::as_str).is_some_and(|data| !data.is_empty()) {
+                        blocks.push(Value::Object(meta.0.clone()));
+                    }
+                } else {
+                    let has_signature = metadata
+                        .as_ref()
+                        .and_then(|meta| meta.0.get("signature"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|sig| !sig.is_empty());
+                    if has_signature || (!require_signature && !thinking.is_empty()) {
+                        let mut map = metadata.as_ref().map(|meta| meta.0.clone()).unwrap_or_default();
+                        map.insert("type".to_string(), json!("thinking"));
+                        map.insert("thinking".to_string(), json!(thinking));
+                        blocks.push(Value::Object(map));
+                    }
                 }
             }
             ContentBlock::Text { text, .. } if !text.is_empty() => {

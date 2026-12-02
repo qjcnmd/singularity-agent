@@ -11,12 +11,30 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
-const MIN_COMPACTION_OUTPUT_FLOOR: u64 = 1024;
-const MIN_COMPACTION_OUTPUT_CEIL: u64 = 2048;
+const MIN_COMPACTION_OUTPUT_FLOOR: u64 = 4096;
+const MIN_COMPACTION_OUTPUT_CEIL: u64 = 8192;
+const OUTPUT_BUDGET_SAFETY_FLOOR: u64 = 512;
+const OUTPUT_BUDGET_SAFETY_CEIL: u64 = 4096;
+const MIN_OUTPUT_BUDGET_TOKENS: u64 = 16;
+
+pub(crate) fn input_safety_margin(context_window: u64, input_tokens: u64) -> u64 {
+    let cap = (context_window / 10).min(OUTPUT_BUDGET_SAFETY_CEIL);
+    (input_tokens / 20).clamp(OUTPUT_BUDGET_SAFETY_FLOOR.min(cap), cap)
+}
 
 pub(crate) fn output_budget_tokens(model: ModelConfigurationSnapshot, input_tokens: u64) -> u32 {
-    let room = model.context_window().saturating_sub(input_tokens);
-    model.max_output_tokens.min(u32::try_from(room).unwrap_or(u32::MAX))
+    let window = model.context_window();
+    let room = window.saturating_sub(input_tokens);
+    if room == 0 {
+        return 0;
+    }
+    let margin = input_safety_margin(window, input_tokens).min(room / 2);
+    let budgeted = room.saturating_sub(margin);
+    let min_budget = MIN_OUTPUT_BUDGET_TOKENS.min(u64::from(model.max_output_tokens));
+    if budgeted < min_budget {
+        return 0;
+    }
+    model.max_output_tokens.min(u32::try_from(budgeted).unwrap_or(u32::MAX))
 }
 
 pub(crate) fn min_compaction_output_tokens(model: ModelConfigurationSnapshot) -> u64 {
