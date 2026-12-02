@@ -661,6 +661,22 @@ fn compaction_hardening_split_budget_clearing_and_todo_snapshot() {
             ("p", "m"),
             &HashSet::new()
         ),
+        None
+    );
+
+    let (_t0b, _s0b, _id0b, mut m0b) = new_test_session("split-giant-first", "p", "m");
+    m0b.append_message_with_id("u1", Message::user("a".repeat(30_000)), None, None)
+        .expect("u1");
+    m0b.append_message_with_id("u2", Message::user("b".repeat(3_000)), None, None)
+        .expect("u2");
+    assert_eq!(
+        select_compactable_split(
+            &resolve_context_entries(m0b.data()),
+            m0b.data(),
+            5_000,
+            ("p", "m"),
+            &HashSet::new()
+        ),
         Some((1, "u2".into()))
     );
 

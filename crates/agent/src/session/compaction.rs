@@ -47,16 +47,20 @@ pub(crate) fn select_compactable_split(
 
     let mut accumulated = 0u64;
     let mut keep_unit = units.len();
+    let mut first_unit_tokens = 0u64;
     for (idx, range) in units.iter().enumerate().rev() {
         let unit_tokens = context_token_estimate_for(&active[range.clone()], session, Some(target), cleared);
         accumulated = accumulated.saturating_add(unit_tokens);
         keep_unit = idx;
+        if idx == 0 {
+            first_unit_tokens = unit_tokens;
+        }
         if accumulated >= retain_tokens {
             break;
         }
     }
     if keep_unit == 0 {
-        if units.len() < 2 {
+        if units.len() < 2 || accumulated < retain_tokens || first_unit_tokens < retain_tokens / 2 {
             return None;
         }
         keep_unit = 1;
