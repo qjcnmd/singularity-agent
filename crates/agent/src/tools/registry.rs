@@ -83,6 +83,7 @@ pub(crate) struct ToolExecution {
     pub duration_ms: Option<u64>,
     pub read_source: Option<protocol::ReadSource>,
     pub file_created: Option<bool>,
+    pub yielded_to_background: bool,
 }
 
 #[derive(Debug)]
@@ -101,6 +102,7 @@ impl ToolExecution {
             duration_ms: None,
             read_source: None,
             file_created: None,
+            yielded_to_background: false,
         }
     }
 
@@ -177,9 +179,7 @@ impl PreparedTool {
             Self::Edit(args) => {
                 Box::pin(edit::execute(args, cwd, output_directory, file_reads, signal)).await
             }
-            Self::Write(args) => {
-                Box::pin(write::execute(args, cwd, output_directory, file_reads, signal)).await
-            }
+            Self::Write(args) => Box::pin(write::execute(args, cwd, file_reads, signal)).await,
             Self::Todo(args) => todo::execute(&args),
             Self::Mcp(tool, args) => Box::pin(mcp::execute(tool, args, output_directory, &signal)).await,
             Self::WebSearch(args, access) => {

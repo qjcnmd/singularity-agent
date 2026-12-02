@@ -189,9 +189,7 @@ impl Process {
             };
             outcome = Outcome::CleanupFailed(format!("{primary}{}", failures.join("; ")));
         }
-        let mut model_output = self.capture.snapshot();
-        model_output.incomplete = truncated;
-        let (content, spill_note) = self.capture.finish();
+        let (content, spill_note, model_output) = self.capture.finish_with_snapshot(truncated);
         let mut execution =
             ToolExecution::text(finished_output(content, spill_note.as_deref(), &outcome, truncated));
         execution.is_error = !matches!(outcome, Outcome::Exited(0));

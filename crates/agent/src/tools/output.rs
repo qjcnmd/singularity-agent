@@ -191,31 +191,64 @@ impl CaptureState {
         }
     }
 
-    pub(super) fn snapshot(&self) -> protocol::CommandOutputSnapshot {
-        protocol::CommandOutputSnapshot {
-            text: self.tail.clone(),
-            total_bytes: self.total_bytes as u64,
-            full_output: self
-                .spill
-                .as_ref()
-                .and_then(|spill| spill.as_ref().ok().map(|spill| spill.path.to_string_lossy().into_owned())),
-            file_error: self.spill.as_ref().and_then(|spill| spill.as_ref().err().map(ToString::to_string)),
-            incomplete: false,
-        }
-    }
-
-    pub(crate) fn finish(mut self) -> (String, Option<String>) {
+    fn flush(&mut self) {
         if let Some(Ok(spill)) = &mut self.spill
             && let Err(error) = spill.flush()
         {
             self.spill = Some(Err(error));
         }
+    }
+
+    fn spill_path(&self) -> Option<String> {
+        self.spill
+            .as_ref()
+            .and_then(|spill| spill.as_ref().ok().map(|spill| spill.path.to_string_lossy().into_owned()))
+    }
+
+    fn spill_error(&self) -> Option<String> {
+        self.spill.as_ref().and_then(|spill| spill.as_ref().err().map(ToString::to_string))
+    }
+
+    pub(super) fn snapshot(&self) -> protocol::CommandOutputSnapshot {
+        protocol::CommandOutputSnapshot {
+            text: self.final_output(),
+            total_bytes: self.total_bytes as u64,
+            full_output: self.spill_path(),
+            file_error: self.spill_error(),
+            incomplete: false,
+        }
+    }
+
+    pub(super) fn finish_with_snapshot(
+        mut self,
+        incomplete: bool,
+    ) -> (String, Option<String>, protocol::CommandOutputSnapshot) {
+        self.flush();
+        let total_bytes = self.total_bytes as u64;
+        let full_output = self.spill_path();
+        let file_error = self.spill_error();
         let note = self.spill_note();
         let content = if self.is_truncated() {
             self.final_output()
         } else {
             self.tail
         };
+        let snapshot = protocol::CommandOutputSnapshot {
+            text: content.clone(),
+            total_bytes,
+            full_output,
+            file_error,
+            incomplete,
+        };
+        (content, note, snapshot)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by property tests for direct CaptureState bounds")
+    )]
+    pub(crate) fn finish(self) -> (String, Option<String>) {
+        let (content, note, _) = self.finish_with_snapshot(false);
         (content, note)
     }
 
@@ -310,6 +343,35 @@ fn format_head_tail_parts(
 ) -> String {
     let marker = head_tail_marker(head, tail, total_bytes, total_lines);
     format!("{}\n\n{marker}\n\n{}", head.content, tail.content)
+}
+
+pub(super) fn is_bounded_head_tail(text: &str) -> bool {
+    const SEP: &str = "\n\n[... ";
+    const END: &str = " ...]\n\n";
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(SEP) {
+        let marker_start = search_from + rel;
+        let body_start = marker_start + SEP.len();
+        if let Some(end_rel) = text[body_start..].find(END) {
+            let marker = &text[body_start..body_start + end_rel];
+            let valid_marker = !marker.contains('\n')
+                && (marker.contains(" omitted; showing lines 1-")
+                    || marker.contains(" omitted; showing first "));
+            if valid_marker {
+                let head = &text[..marker_start];
+                let tail = &text[body_start + end_rel + END.len()..];
+                if head.len() <= COMMAND_HEAD_BYTES
+                    && tail.len() <= COMMAND_TAIL_BYTES
+                    && count_lines(head) <= COMMAND_HEAD_LINES
+                    && count_lines(tail) <= COMMAND_TAIL_LINES
+                {
+                    return true;
+                }
+            }
+        }
+        search_from = body_start;
+    }
+    false
 }
 
 pub(super) fn format_diff_head_tail(summary: &str, patch: &str, output_directory: &Path) -> String {

@@ -5,6 +5,8 @@ mod glob;
 mod grep;
 mod mcp;
 mod output;
+#[cfg(test)]
+mod property_tests;
 mod question;
 mod read;
 mod registry;

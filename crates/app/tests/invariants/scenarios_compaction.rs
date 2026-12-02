@@ -578,7 +578,7 @@ async fn responses_protocol_compaction_invariants() {
         Some(("round 1 synthesis", "enc_r1_done")),
         Some("RESP_ROUND_1_ANSWER"),
         vec![],
-        6500,
+        8500,
         400,
         60,
         false,

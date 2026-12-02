@@ -2,12 +2,14 @@ use std::fmt::Write as _;
 
 use protocol::{BackgroundTask, BackgroundTaskState, CommandOutputSnapshot};
 
-use crate::tools::output::{format_size, format_spill_note};
+use crate::tools::output::{format_size, format_spill_note, is_bounded_head_tail};
 use crate::tools::registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution};
 
-pub(super) fn output_text(output: &CommandOutputSnapshot) -> String {
+pub(in crate::tools) fn output_text(output: &CommandOutputSnapshot) -> String {
     let mut result = if output.text.is_empty() {
         "(no output)".to_owned()
+    } else if is_bounded_head_tail(&output.text) {
+        output.text.clone()
     } else {
         let byte_start = output.text.ceil_char_boundary(output.text.len().saturating_sub(COMMAND_MAX_BYTES));
         let line_start = output
