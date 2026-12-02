@@ -1,9 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    Run an ephemeral local Codex CLI review with file redirection, hang/stall recovery, and .reviews/ archiving.
+    Run an ephemeral local Codex CLI task (generic subagent mode or structured review mode) with file redirection and hang/stall recovery.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
+    [ValidateSet('run', 'review')]
+    [string]$Mode = 'run',
+
     [Parameter(Mandatory)]
     [string]$PromptFile,
 
@@ -13,11 +16,15 @@ param(
 
     [string]$Effort = 'medium',
 
+    [string]$WorkingDirectory = '',
+
     [switch]$AllowWebSearch,
 
     [switch]$DeletePrompt,
 
     [switch]$NoRubric,
+
+    [switch]$WarnOnWorkspaceChange,
 
     [ValidateRange(30, 3600)]
     [int]$StallSeconds = 480,
@@ -87,9 +94,9 @@ function Invoke-GitQuiet([string[]]$GitArgs) {
     }
 }
 
-function Get-RepoRoot {
+function Get-RepoRoot([string]$WorkDir) {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $null }
-    $r = Invoke-GitQuiet @('rev-parse', '--show-toplevel')
+    $r = Invoke-GitQuiet @('-C', $WorkDir, 'rev-parse', '--show-toplevel')
     if (-not $r.Ok -or $r.Lines.Count -eq 0 -or -not $r.Lines[0]) { return $null }
     return [System.IO.Path]::GetFullPath($r.Lines[0].Trim())
 }
@@ -197,22 +204,34 @@ function Write-ReviewArchive([hashtable]$Meta, [string]$PromptText, [string]$Rep
 if (-not (Test-Path -LiteralPath $PromptFile -PathType Leaf)) {
     throw "PromptFile must be an existing file: $PromptFile"
 }
+$resolvedWorkDir = if ($WorkingDirectory) {
+    if (-not (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) {
+        throw "WorkingDirectory must be an existing directory: $WorkingDirectory"
+    }
+    (Resolve-Path -LiteralPath $WorkingDirectory).ProviderPath
+} else {
+    (Get-Location).ProviderPath
+}
+
+$isReview = ($Mode -eq 'review')
+$checkWorkspace = $isReview -or [bool]$WarnOnWorkspaceChange
+
 $resolvedPrompt = (Resolve-Path -LiteralPath $PromptFile).ProviderPath
 $promptText = [System.IO.File]::ReadAllText($resolvedPrompt, $utf8)
 $runId = [guid]::NewGuid().ToString('N')
-$composedPromptFile = Join-Path $env:TEMP "codex-review-$runId.prompt.md"
-$outFile = Join-Path $env:TEMP "codex-review-$runId.md"
-$stdoutFile = Join-Path $env:TEMP "codex-review-$runId.out"
-$logFile = Join-Path $env:TEMP "codex-review-$runId.log"
+$composedPromptFile = Join-Path $env:TEMP "codex-run-$runId.prompt.md"
+$outFile = Join-Path $env:TEMP "codex-run-$runId.md"
+$stdoutFile = Join-Path $env:TEMP "codex-run-$runId.out"
+$logFile = Join-Path $env:TEMP "codex-run-$runId.log"
 
-$repoRoot = Get-RepoRoot
-$archiveBase = if ($repoRoot) { $repoRoot } else { (Get-Location).ProviderPath }
-$rubricText = if ($NoRubric) { '' } else { Get-ReviewRubricText $repoRoot $Round }
+$repoRoot = Get-RepoRoot $resolvedWorkDir
+$archiveBase = if ($repoRoot) { $repoRoot } else { $resolvedWorkDir }
+$rubricText = if ($isReview -and (-not $NoRubric)) { Get-ReviewRubricText $repoRoot $Round } else { '' }
 if ($rubricText -and $promptText -notmatch '## 固定审查准则') {
     $promptText = $promptText.TrimEnd() + "`n`n" + $rubricText + "`n"
 }
 [System.IO.File]::WriteAllText($composedPromptFile, $promptText, $utf8)
-$before = Get-WorkspaceSnapshot $repoRoot
+$before = if ($checkWorkspace) { Get-WorkspaceSnapshot $repoRoot } else { $null }
 $proc = $null; $stopwatch = $null; $startedAt = $null; $attempted = $false
 $exitCode = $null; $recovered = $false; $stalled = $false; $workspaceChanged = $null
 $report = ''; $runError = $null
@@ -239,7 +258,7 @@ try {
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $attempted = $true
     $proc = Start-Process -FilePath $inv.FilePath -ArgumentList $argLine `
-        -WorkingDirectory (Get-Location).ProviderPath `
+        -WorkingDirectory $resolvedWorkDir `
         -RedirectStandardInput $composedPromptFile -RedirectStandardOutput $stdoutFile -RedirectStandardError $logFile `
         -NoNewWindow -PassThru
     $null = $proc.Handle # Ensure ExitCode stays populated on Windows PowerShell 5.1.
@@ -290,18 +309,18 @@ try {
     }
     if ($null -ne $stopwatch) { $stopwatch.Stop() }
 
-    if ($repoRoot -and $null -ne $before.Sig) {
+    if ($checkWorkspace -and $repoRoot -and $null -ne $before -and $null -ne $before.Sig) {
         $after = Get-WorkspaceSnapshot $repoRoot
         if ($before.Sig -cne $after.Sig) {
             $workspaceChanged = $true
             $headNote = if ($before.Head -cne $after.Head) { "HEAD: $($before.Head) -> $($after.Head)`n" } else { '' }
-            Write-Warning "Workspace changed during review.`n$headNote$($after.Status)"
+            Write-Warning "Workspace changed during codex run.`n$headNote$($after.Status)"
         } else {
             $workspaceChanged = $false
         }
     }
 
-    if ($attempted) {
+    if ($isReview -and $attempted) {
         try {
             if ($null -eq $exitCode -and $null -eq $runError) { $runError = 'review interrupted before completion' }
             $stderrTail = if ($runError -and (Test-Path -LiteralPath $logFile -PathType Leaf)) {

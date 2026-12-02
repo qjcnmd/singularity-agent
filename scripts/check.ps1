@@ -117,12 +117,28 @@ function Invoke-SizeCheck {
     $hasBusinessChange = $false; $hasWorkflowChange = $false
 
     if (Get-Command git -ErrorAction SilentlyContinue) {
-        $null = & git rev-parse --verify HEAD 2>$null
-        if ($LASTEXITCODE -eq 0) {
+        $headRef = (& git rev-parse --verify HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $headRef) {
+            $headSha = ([string]$headRef).Trim()
+            $diffBase = 'HEAD'
+            $deltaLabel = 'Working-tree delta vs HEAD'
+            $testDeltaRef = 'HEAD'
+            $null = & git rev-parse --verify origin/main 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $mb = (& git merge-base origin/main HEAD 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $mb) {
+                    $mbSha = ([string]$mb).Trim()
+                    if ($mbSha -cne $headSha) {
+                        $diffBase = $mbSha
+                        $deltaLabel = 'Branch/unpushed delta vs origin/main'
+                        $testDeltaRef = 'origin/main'
+                    }
+                }
+            }
             $gitOpts = @('-c', 'core.quotepath=false', '-c', 'core.safecrlf=false')
             $ins = 0; $del = 0; $newFiles = 0
             $testIns = 0; $testDel = 0; $newTestFiles = 0
-            foreach ($line in @(& git @gitOpts diff --numstat --no-renames HEAD)) {
+            foreach ($line in @(& git @gitOpts diff --numstat --no-renames $diffBase)) {
                 $parts = $line -split "`t", 3
                 if ($parts.Count -ne 3) { continue }
                 $rel = $parts[2]
@@ -137,7 +153,7 @@ function Invoke-SizeCheck {
                     }
                 }
             }
-            foreach ($rel in @(& git @gitOpts diff --name-only --diff-filter=A HEAD)) {
+            foreach ($rel in @(& git @gitOpts diff --name-only --diff-filter=A $diffBase)) {
                 if (Test-ProdSourcePath $rel) { $newFiles++; $null = $changedProdFiles.Add($rel) }
                 elseif (Test-TestSourcePath $rel) { $newTestFiles++ }
             }
@@ -155,11 +171,11 @@ function Invoke-SizeCheck {
             }
             $net = $ins - $del
             $netText = if ($net -gt 0) { "+$net" } else { "$net" }
-            Write-Host "  Working-tree delta vs HEAD: +$ins / -$del (net $netText), touched prod files: $($changedProdFiles.Count), new files: $newFiles"
+            Write-Host "  ${deltaLabel}: +$ins / -$del (net $netText), touched prod files: $($changedProdFiles.Count), new files: $newFiles"
 
             $testNet = $testIns - $testDel
             $testNetText = if ($testNet -gt 0) { "+$testNet" } else { "$testNet" }
-            Write-Host "  Test delta vs HEAD: +$testIns / -$testDel (net $testNetText), new test files: $newTestFiles"
+            Write-Host "  Test delta vs ${testDeltaRef}: +$testIns / -$testDel (net $testNetText), new test files: $newTestFiles"
         }
         $global:LASTEXITCODE = 0
     }

@@ -8,7 +8,7 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 ## 1. 开工对齐、子代理分工与 UI/UX 迭代
 
 * **干净基线与范围对齐**：动工前工作区有无关未提交改动先提醒拆分；从开放调研转入写代码前，先用 5 行列清「做什么 / 复用哪些现有模块 / 哪些平行入口要同步 / 不做什么」；涉及跨模块共享状态或新交互方案，先用 3 行讲清实现思路与耦合代价再写代码。
-* **子代理分工**：只读调研/排查鼓励派子代理；同一批写代码最多配 1 个实现子代理（简报包含本次目标、`docs/decisions.md` 与复用/平行入口清单），局部小改由主代理直接完成；送审前主代理核查 `git diff --stat` 与新增函数，确认复用、平行入口与测试增量。调研、实现、QA 与审查各环节按场景选用模型与工具，不固定绑定。
+* **子代理分工**：只读调研/排查鼓励派子代理；同一批写代码最多配 1 个实现子代理（简报包含本次目标、`docs/decisions.md` 与复用/平行入口清单），局部小改由主代理直接完成；送审前主代理核查 `git diff --stat` 与新增函数，确认复用、平行入口与测试增量。调研、实现、QA 与审查各环节按场景选用模型与工具，不固定绑定；调用本机 Codex（调研、实现或审查）统一经 `scripts/codex-run.ps1`（默认 `-Mode run`，审查传 `-Mode review`）。
 * **单主题小批**：每批只包含一个独立主题；互不依赖的变更（如功能新增与存量清理）拆分为独立 commit，确保单笔可回滚。
 * **阶段收口清零**：独立后端能力全绿后，若接下来要大改界面或改工作流，先提醒用户“先审/先合入清零，再换主题或开新会话”，避免跨主题滚雪球与长会话反复压缩。
 
@@ -25,7 +25,7 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 按受影响范围运行 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|all>`（排错先跑最小 Scope 如 `-Scope rust` / `-Scope desktop -SkipE2E`，全绿后补跑完整 Scope）；若 `size` 亮出**测试增量、巨批或业务/规则混装黄灯**，先向用户说明原因。
 
 * **送审前先自测**：送审前对本次新增或改动的核心路径与边界做最小验证（用户可见改动按下条执行 `wf-qa`）。
-* **用户可见改动自动实机 QA**：涉及用户可见功能且门禁全绿后，按 [wf-qa](../wf-qa/SKILL.md) 模式 A 派 1 个独立空白上下文 QA 子代理做 1 轮真实模型隔离探索验收（覆盖本次改动、关联老路径、控制台/日志与关键截图），修完确认的功能缺陷后再进入收口确认。
+* **用户可见改动自动实机 QA**：涉及用户可见功能且门禁全绿后，按 [wf-qa](../wf-qa/SKILL.md) 模式 A 派 1 个独立空白上下文 QA 子代理做 1 轮真实模型隔离探索验收（覆盖本次改动、关联老路径、控制台/日志与关键截图），修完确认的功能缺陷后再进入收口确认；即使自主推进，用户可见改动未完成 `wf-qa` 也不得合入或更新桌面运行包。
 * 门禁与实机验收通过后，简要汇报改动行为、实测发现与手测项。若用户未在开场指定审查方式，**在同一次收口确认中**请用户选定：
   * **Codex 独立审查**（默认推荐：核心业务代码、大改动、需要跨模型复核时）；
   * **空白上下文子代理审查**（默认推荐：改工作流/脚本/规则自身、当前已在 Codex 会话内、或反过度设计体检时）；
@@ -38,12 +38,12 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
    * `## 审查范围`：基准（如 `git diff origin/main`）与关键文件；
    * `## 已跑验证`：已通过的 `check.ps1` Scope 与实机/运行验证项；
    * 第 2 轮另附：R1 已修复的阻断项与驳回理由，严禁将非阻断项带入复审。
-   * 审查准则、证据等级与输出格式统一定义在 [review-rubric.md](review-rubric.md)（`scripts/codex-review.ps1` 按 `-Round` 自动附加；子代理通道直接读取该文件）。
+   * 审查准则、证据等级与输出格式统一定义在 [review-rubric.md](review-rubric.md)（`scripts/codex-run.ps1 -Mode review` 按 `-Round` 自动附加；子代理通道直接读取该文件）。
 2. **执行并归档 `.reviews/`**：
    * **Codex 通道**：简报写 `$env:TEMP` 唯一 UTF-8 无 BOM 文件 `$promptFile`，运行（默认 `-Model codex/gpt-6.2-sol -Effort medium` 且禁桌面 hooks，自动记真实 model/effort 并归档 `.reviews/`；仅需深度核查时显式传 `-Effort high` 或 `-Effort xhigh`）：
      ```powershell
-     pwsh -File scripts/codex-review.ps1 -PromptFile $promptFile -Kind wf-dev -Round <1|2> -DeletePrompt
-     # 附多图时改用表达式调用：& ./scripts/codex-review.ps1 -PromptFile $promptFile -Kind wf-dev -Round <1|2> -Images @('<图1>','<图2>') -DeletePrompt
+     pwsh -File scripts/codex-run.ps1 -Mode review -PromptFile $promptFile -Kind wf-dev -Round <1|2> -DeletePrompt
+     # 附多图时改用表达式调用：& ./scripts/codex-run.ps1 -Mode review -PromptFile $promptFile -Kind wf-dev -Round <1|2> -Images @('<图1>','<图2>') -DeletePrompt
      ```
      后台等待超时提醒设 10 分钟。
    * **空白上下文子代理通道**：以同一 4 段简报启动全新只读子代理，收回后主代理写入 `.reviews/<yyyy-MM-dd_HHmmss>_wf-dev_r<N>_<shortHead>.md`（YAML 含 `ts, reviewer: "subagent", model, kind, round, head, verdict`，正文同用 `# Review Brief` 与 `# Review Report`）。
