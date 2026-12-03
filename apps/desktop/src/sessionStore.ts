@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { reduceUnread, initialSyncState, acceptSessionStart, acceptSessionRead, resetBaseline, reduceStream, pruneStaleSelection, type SyncState } from './sync'
 import { loadPersisted, persistedView, type PersistedView } from './viewPersistence'
 import { errorMessage, RpcClient } from './rpcClient'
@@ -13,6 +15,7 @@ export const actionOrigin = {
   control: (sessionId: string | null, controlId: string) => `control:${sessionId}:${controlId}`,
   inline: (method: string, id: string | null) => `inline:${method}:${id}`,
   directoryPicker: 'directory:picker',
+  attachments: 'attachments',
 }
 
 export function hasInlineActionError(origin: string): boolean {
@@ -86,8 +89,16 @@ export class SessionStore {
   readonly getSnapshot = (): AppState => this.state
 
   start(): void {
-    window.desktop.onFlushPersistence(() => this.flushPersistence())
-    window.addEventListener('pagehide', () => { void this.flushPersistence() })
+    const flushListener = listen<number>('desktop-flush-persistence', ({ payload: id }) => {
+      void this.flushPersistence().then(() => invoke('desktop_flushed', { id })).catch(() => {})
+    }).catch(error => {
+      console.error('无法监听工作台持久化请求', error)
+      return undefined
+    })
+    window.addEventListener('pagehide', () => {
+      void flushListener.then(unlisten => unlisten?.())
+      void this.flushPersistence()
+    })
     this.transport.start()
   }
 
@@ -282,7 +293,7 @@ export class SessionStore {
     }
   }
 
-  protected reportError(error: unknown, origin: string): void {
+  reportError(error: unknown, origin: string): void {
     this.patch({
       actionErrors: { ...this.state.actionErrors, [origin]: this.toActionError(error) },
       actionErrorOrigin: origin,

@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use std::sync::Arc;
 
-pub(super) async fn handle(
+pub(crate) async fn handle(
     app: &Arc<AppServer>,
     request: RpcRequest,
     shutdown: &tokio_util::sync::CancellationToken,
@@ -41,7 +41,7 @@ async fn dispatch(
         RpcRequest::SessionContext(params) => {
             Ok(value(app.inspect_context(&params.session_id, shutdown).await?))
         }
-        RpcRequest::DirectoryPick(_) => Err(RpcError::new("目录选择由 Electron 处理。")),
+        RpcRequest::DirectoryPick(_) => Err(RpcError::new("目录选择仅在桌面窗口中可用。")),
         RpcRequest::AppBootstrap(_) => Ok(value(app.bootstrap().await?)),
         RpcRequest::AppSaveDraft(params) => blocking(move || app.save_draft(&params)).await,
         RpcRequest::AppRemoveDrafts(params) => blocking(move || app.remove_drafts(&params)).await,

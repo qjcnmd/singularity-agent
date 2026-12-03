@@ -29,27 +29,6 @@
   },
   "overrides": [
     {
-      "files": ["desktop/**/*.ts", "desktop/**/*.cts"],
-      "rules": {
-        "no-restricted-imports": [
-          "error",
-          {
-            "patterns": [
-              {
-                "group": [
-                  "../src/*",
-                  "../src/**",
-                  "!../src/identity.js",
-                  "!../src/protocol.generated.js"
-                ],
-                "message": "Electron desktop/ modules may only import ../src/identity.js or ../src/protocol.generated.js."
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
       "files": ["src/**/*.ts", "src/**/*.tsx"],
       "excludeFiles": ["src/protocol.ts"],
       "rules": {
@@ -57,10 +36,6 @@
           "error",
           {
             "patterns": [
-              {
-                "group": ["./desktop", "./desktop/**", "../desktop", "../desktop/**", "../../desktop", "../../desktop/**"],
-                "message": "Renderer src/ modules must not import Electron desktop/ modules."
-              },
               {
                 "group": [
                   "./protocol.generated",
@@ -85,10 +60,6 @@
           {
             "patterns": [
               {
-                "group": ["./desktop", "./desktop/**", "../desktop", "../desktop/**"],
-                "message": "Renderer src/ modules must not import Electron desktop/ modules."
-              },
-              {
                 "group": ["./components", "./components/**"],
                 "message": "Core src/ modules must not import UI components from ./components/."
               }
@@ -105,10 +76,6 @@
           "error",
           {
             "patterns": [
-              {
-                "group": ["./desktop", "./desktop/**", "../desktop", "../desktop/**"],
-                "message": "Renderer src/ modules must not import Electron desktop/ modules."
-              },
               {
                 "group": ["./protocol.generated", "./protocol.generated.*"],
                 "message": "Import wire types through src/protocol.ts instead of protocol.generated directly."
@@ -129,10 +96,6 @@
           "error",
           {
             "patterns": [
-              {
-                "group": ["./desktop", "./desktop/**", "../desktop", "../desktop/**", "../../desktop", "../../desktop/**"],
-                "message": "Renderer src/ modules must not import Electron desktop/ modules."
-              },
               {
                 "group": [
                   "./protocol.generated",
@@ -157,8 +120,6 @@
   "ignorePatterns": [
     "src/protocol.generated.ts",
     "dist/**",
-    "desktop-dist/**",
-    "desktop-runtime/**",
     "release/**"
   ]
 }

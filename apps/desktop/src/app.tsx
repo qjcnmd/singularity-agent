@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core'
 import { workspaceKey } from './workspace'
 import { workspaceName } from './copy'
 import { pop } from './motion'
@@ -24,10 +25,16 @@ export function App() {
   const compactDrawerOpen = compact && !state.sidebarCollapsed
   const variables = bubbleVariables(state.accentColor)
   const hydrated = state.bootstrapLoad.status === 'idle'
+  const readyToShow = state.bootstrapLoad.status !== 'loading'
+  const shown = useRef(false)
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = state.theme
-    if (hydrated) void window.desktop.setTheme(state.theme)
-  }, [state.theme, hydrated])
+    if (hydrated) void invoke('desktop_set_theme', { theme: state.theme })
+    if (readyToShow && !shown.current) {
+      shown.current = true
+      void invoke('desktop_show')
+    }
+  }, [state.theme, hydrated, readyToShow])
   useLayoutEffect(() => { document.documentElement.style.setProperty('--message-font-size', `${state.messageFontSize}px`) }, [state.messageFontSize])
   useLayoutEffect(() => {
     for (const [name, value] of Object.entries(variables)) document.documentElement.style.setProperty(name, value)

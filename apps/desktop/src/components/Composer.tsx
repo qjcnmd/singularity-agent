@@ -160,7 +160,7 @@ function ComposerView() {
           </div>
         </div></div>
       </div>
-      <div {...attachmentInput.handlers} className="composer-card">
+      <div ref={attachmentInput.card} onPaste={attachmentInput.onPaste} className="composer-card">
         <DraftAnnotationsTray
           annotations={annotationDraft}
           remove={id => appStore.removeAnnotation(id)}
@@ -219,7 +219,6 @@ function ComposerView() {
         />
         <div className="composer-toolbar">
           <div className="composer-context">
-            {attachmentInput.picker}
             <button type="button" className="attach-button" aria-label="添加附件" title="添加附件" disabled={attachmentInput.disabled} onClick={attachmentInput.open}>
               <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
             </button>

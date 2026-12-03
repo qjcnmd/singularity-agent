@@ -1,0 +1,24 @@
+{
+  "productName": "Singularity",
+  "version": "0.1.0",
+  "identifier": "app.singularity.desktop",
+  "build": {
+    "frontendDist": "../../apps/desktop/dist"
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src ipc: https://ipc.localhost",
+      "capabilities": [
+        {
+          "identifier": "main",
+          "windows": ["main"],
+          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../../apps/desktop/resources/icon.ico"]
+  }
+}

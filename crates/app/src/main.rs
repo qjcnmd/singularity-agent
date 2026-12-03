@@ -1,68 +1,7 @@
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-mod desktop;
-mod logging;
-mod runtime;
-
-use crate::desktop::AppServer;
-use agent::session::SessionStore;
-use model::ModelConfigManager;
-
-pub(crate) const PROGRAM_NAME: &str = env!("CARGO_BIN_NAME");
-pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 4096;
-
 fn main() {
-    if let Err(message) = run() {
+    if let Err(message) = app::run_headless() {
         tracing::error!(error = %message, "backend exited with error");
-        eprintln!("{PROGRAM_NAME}: {message}");
+        eprintln!("{}: {message}", env!("CARGO_BIN_NAME"));
         std::process::exit(1);
     }
-}
-
-fn run() -> Result<(), String> {
-    let (home, _data_lock) = lock_data_directory()?;
-    logging::init(&home);
-    tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "backend starting");
-    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let result = runtime.block_on(async {
-        let (app, events) = prepare_desktop(&home)?;
-        desktop::run(app, events).await
-    });
-    runtime.shutdown_background();
-    tracing::info!(ok = result.is_ok(), app = app_core::identity::APP_NAME, "backend stopped");
-    result
-}
-
-fn lock_data_directory() -> Result<(PathBuf, std::fs::File), String> {
-    let home = app_core::resolve_home()?;
-    std::fs::create_dir_all(&home)
-        .map_err(|error| format!("failed to create {}: {error}", home.display()))?;
-    let lock_path = home.join("instance.lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-    file.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => {
-            format!("数据目录已被另一个 {} 程序使用：{}", app_core::identity::APP_NAME, home.display())
-        }
-        std::fs::TryLockError::Error(e) => {
-            format!("cannot lock data directory {}: {e}", home.display())
-        }
-    })?;
-    Ok((home, file))
-}
-
-fn prepare_desktop(
-    home: &Path,
-) -> Result<(Arc<AppServer>, tokio::sync::mpsc::Receiver<protocol::StreamEnvelope>), String> {
-    let models = Arc::new(ModelConfigManager::open(home.to_path_buf()));
-    let mcp = Arc::new(mcp::McpManager::open(home.to_path_buf()));
-    let store = SessionStore::open(home).map_err(|error| error.to_string())?;
-    let (stream, events) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-    Ok((AppServer::new(store, models, mcp, home.to_path_buf(), stream), events))
 }
