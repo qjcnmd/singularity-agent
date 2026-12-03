@@ -5,7 +5,7 @@ use tokio::sync::Notify;
 
 use crate::harness::{
     BackendClient, DEFAULT_TIMEOUT, MockModelServer, ScriptedResponse, TINY_PNG_DATA_URL, TestEnv,
-    messages_text_sse, messages_tools_sse,
+    messages_text_sse, messages_tools_sse, write_test_mcp_script,
 };
 
 #[tokio::test]
@@ -462,6 +462,57 @@ async fn session_cache_lru_eviction_invariants() {
         .flatten()
         .count();
     assert_eq!(listed_count, 1 + idle_ids.len(), "bootstrap must retain all 17 sessions");
+
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspace_remove_reclaims_cached_mcp_child_invariants() {
+    let env = TestEnv::new("ws-remove-mcp");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+    let mcp_script = write_test_mcp_script(&env.home);
+    let exit_file = env.home.join("ws-remove-mcp.exited");
+
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("c_ping", "mcp_call", json!({ "server": "cached", "tool": "ping", "arguments": {} }))],
+        100,
+        25,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "CACHED_MCP_OK", 140, 0, 20, "end_turn")));
+
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .await;
+    let cfg = json!({
+        "serverId": "cached", "startupTimeoutSec": 20, "toolTimeoutSec": 20,
+        "transport": {
+            "type": "stdio", "command": "node", "args": [mcp_script.to_string_lossy()],
+            "cwd": ws, "env": {
+                "TEST_MCP_EXIT_FILE": exit_file.to_string_lossy(),
+                "TEST_MCP_EXIT_DELAY_MS": "400"
+            }
+        }
+    });
+    client.rpc_ok("mcp.save", json!({ "workspaceRoot": ws, "server": cfg })).await;
+
+    let session_id = client.start_session(&ws, "local", "demo", None, "cache mcp", vec![], vec![]).await;
+    assert_eq!(
+        client.wait_settled(&session_id).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    assert!(server.model_requests()[1].body.to_string().contains("PONG"));
+    assert!(
+        !exit_file.exists(),
+        "MCP child must stay alive while session prefix cache holds connection"
+    );
+
+    client.rpc_ok("workspace.remove", json!({ "workspaceRoot": ws })).await;
+    assert!(exit_file.exists(), "workspace.remove must reclaim cached MCP child before RPC returns");
 
     server.assert_no_protocol_violations();
     client.shutdown().await;

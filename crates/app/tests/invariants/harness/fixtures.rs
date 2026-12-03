@@ -260,8 +260,10 @@ function markExit() {
   }
 }
 rl.on('close', () => {
-  markExit();
-  process.exit(0);
+  const delayMs = Number(process.env.TEST_MCP_EXIT_DELAY_MS || '0');
+  const finish = () => { markExit(); process.exit(0); };
+  if (delayMs > 0) setTimeout(finish, delayMs);
+  else finish();
 });
 process.on('exit', markExit);
 rl.on('line', async (line) => {
