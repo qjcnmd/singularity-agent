@@ -295,7 +295,13 @@ try {
         throw "codex exec stalled (no stderr progress for ${StallSeconds}s)."
     }
     if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($report)) {
-        Get-Content -LiteralPath $logFile -Tail 60 -Encoding UTF8 -ErrorAction SilentlyContinue | Write-Host
+        $tailLines = @(Get-Content -LiteralPath $logFile -Tail 60 -Encoding UTF8 -ErrorAction SilentlyContinue)
+        $tailLines | Write-Host
+        $tailJoined = $tailLines -join "`n"
+        if ($tailJoined -match '(?i)\b401\b.*(unauthorized|auth|token)|token[_\s-]*expired|invalid[_\s-]*token|refresh_token|authentication\s+failed|not\s+authenticated') {
+            Write-Host 'AUTH_EXPIRED=true'
+            throw "AUTH_EXPIRED: codex authentication failed (exit=$exitCode); re-authenticate codex or fall back to a blank-context subagent."
+        }
         throw "codex exec failed (exit=$exitCode)."
     }
     Write-Output $report

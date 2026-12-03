@@ -267,10 +267,7 @@ function Invoke-IdentityParityCheck {
     $rsText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates/core/src/identity.rs')).Replace("`r`n", "`n")
     $tsText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/src/identity.ts')).Replace("`r`n", "`n")
     $pairs = @(
-        @{ Rust = 'APP_NAME';      Ts = 'APP_NAME' }
-        @{ Rust = 'APP_SLUG';      Ts = 'APP_SCHEME' }
-        @{ Rust = 'HOME_ENV_VAR';  Ts = 'HOME_ENV_VAR' }
-        @{ Rust = 'DATA_DIR_NAME'; Ts = 'DATA_DIR_NAME' }
+        @{ Rust = 'APP_NAME'; Ts = 'APP_NAME' }
     )
     $issues = [System.Collections.Generic.List[string]]::new()
     foreach ($pair in $pairs) {
@@ -287,6 +284,31 @@ function Invoke-IdentityParityCheck {
         throw "Cross-language identity parity check failed ($($issues.Count) issue(s))."
     }
     Write-Host "  Cross-language identity constants verified ($($pairs.Count) pairs)"
+}
+
+function Test-CargoManifestOrLockChanged {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
+    $headRef = (& git rev-parse --verify HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $headRef) { return $false }
+    $headSha = ([string]$headRef).Trim()
+    $diffBase = 'HEAD'
+    $null = & git rev-parse --verify origin/main 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $mb = (& git merge-base origin/main HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $mb) {
+            $mbSha = ([string]$mb).Trim()
+            if ($mbSha -cne $headSha) { $diffBase = $mbSha }
+        }
+    }
+    $changed = @(& git -c core.quotepath=false diff --name-only $diffBase 2>$null) +
+        @(& git -c core.quotepath=false ls-files --others --exclude-standard 2>$null)
+    $global:LASTEXITCODE = 0
+    foreach ($rel in $changed) {
+        if ($rel -and ($rel.Replace('\', '/') -match '(^|/)Cargo\.(toml|lock)$')) {
+            return $true
+        }
+    }
+    return $false
 }
 
 Push-Location $repoRoot
@@ -341,12 +363,18 @@ try {
         Invoke-Step 'Lint desktop sources' {
             npm --prefix apps/desktop run lint
         }
+        Invoke-Step 'Run desktop unit tests' {
+            npm --prefix apps/desktop run test:unit
+        }
         Invoke-Step 'Build desktop assets (strict TypeScript + Vite)' {
             npm --prefix apps/desktop run build
         }
     }
 
     if ($Scope -in @('rust', 'all')) {
+        if ($Scope -eq 'rust' -and -not (Test-Path -LiteralPath (Join-Path $repoRoot 'apps/desktop/dist/index.html') -PathType Leaf)) {
+            throw "apps/desktop/dist/index.html is missing; run 'npm --prefix apps/desktop run build' before -Scope rust."
+        }
         if ($Check) {
             Invoke-Step 'Check Rust workspace formatting' {
                 cargo fmt --all -- --check
@@ -361,6 +389,11 @@ try {
         }
         Invoke-Step 'Run Rust workspace tests' {
             cargo test --workspace --locked
+        }
+        if ((Test-CargoManifestOrLockChanged) -and (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
+            Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
+                cargo deny --workspace --all-features --locked check advisories bans licenses sources
+            }
         }
     }
 

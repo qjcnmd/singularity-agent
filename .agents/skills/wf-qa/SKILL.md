@@ -13,7 +13,7 @@ description: Singularity 真实模型探索式实机 QA：派独立空白上下�
 
 ## 2. 隔离启动与清理（零污染真实数据）
 
-1. **搭建临时环境**：在 `$env:TEMP\singularity-qa-<id>` 下建 `home/` 与 `workspace/`；在 `workspace/` 初始化极简 Git 仓库（放 1～2 个含可测小缺陷的示例文件）；**仅复制** `~/.singularity/config.json` 到 `$qaHome\config.json`（工作区统一存在 `singularity.db`，待应用启动连上 CDP 后通过 `window.desktop.rpc({ method: 'workspace.add', params: { root: qaWs } })` 写入，避开系统文件夹弹窗）。
+1. **搭建临时环境**：在 `$env:TEMP\singularity-qa-<id>` 下建 `home/` 与 `workspace/`；在 `workspace/` 初始化极简 Git 仓库（放 1～2 个含可测小缺陷的示例文件）；**仅复制** `~/.singularity/config.json` 到 `$qaHome\config.json`（工作区统一存在 `singularity.db`，待应用启动连上 CDP 后通过 `window.__TAURI_INTERNALS__.invoke('desktop_rpc', { request: { method: 'workspace.add', params: { root: qaWs } } })` 写入，避开系统文件夹弹窗）。
 2. **后台常驻拉起桌面端并落盘状态**：设 `SINGULARITY_HOME=$qaHome` 与 `SINGULARITY_CDP_PORT=<随机空闲端口>`，在 `run_command` 中设 **`IsDaemon: true`** 启动 `<target_dir>\debug\singularity-desktop.exe`（Windows 非常驻命令退出会自动杀子进程；隔离 `SINGULARITY_HOME` 会派生独立单实例锁与 `$qaHome\webview`，无需关闭用户日常实例，且不触碰 `%APPDATA%`）。轮询 `http://127.0.0.1:<port>/json/list` 确认出现 `https://tauri.localhost/` 页面后，将 `{ pid, port, qaRoot, qaHome, qaWs }` 写入 `$env:TEMP\singularity-qa-state.json`，再 `Wait-Process`。
 3. **收尾必做（完成判据）**：清理前先用 `read_file` 看完关键截图；随后用 `manage_task(kill)` 结束 `singularity-desktop.exe` 常驻任务，强制删除 `$qaRoot`（若 WebView2 Crashpad 短暂占锁则重试最多 5s）与 `singularity-qa-state.json`，最后检查仓库 `git status -s` 无 `.playwright-cli` 或临时残留。
 

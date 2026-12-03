@@ -10,9 +10,6 @@ node_modules/
 *.tsbuildinfo
 /dist/
 /apps/desktop/dist/
-/apps/desktop/release/
-/apps/desktop/release-audit/
-/apps/desktop/release-ui/
 
 *.log
 *.tmp

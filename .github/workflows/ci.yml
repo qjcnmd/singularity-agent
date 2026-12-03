@@ -109,6 +109,9 @@ jobs:
       - name: Lint desktop sources
         run: npm --prefix apps/desktop run lint
 
+      - name: Run desktop unit tests
+        run: npm --prefix apps/desktop run test:unit
+
       - name: Build desktop assets
         run: npm --prefix apps/desktop run build
 
