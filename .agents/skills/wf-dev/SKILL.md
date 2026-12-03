@@ -12,12 +12,12 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 * **单主题小批**：每批只包含一个独立主题；互不依赖的变更（如功能新增与存量清理）拆分为独立 commit，确保单笔可回滚。
 * **阶段收口清零**：独立后端能力全绿后，若接下来要大改界面或改工作流，先提醒用户“先审/先合入清零，再换主题或开新会话”，避免跨主题滚雪球与长会话反复压缩。
 
-涉及界面或交互改动时，按轻量开发态迭代（**迭代期不反复跑 Release 与 `electron-builder` 打包**）：
+涉及界面或交互改动时，按轻量开发态迭代（**迭代期不反复跑 Release 打包**）：
 
 1. **视觉比选与真实前端预览**：多方案视觉/大布局比选优先用轻量内联 HTML 交互对比（1 轮拍板）；定案后一律直接改 `apps/desktop/src/` 真实前端（后端未完先最小占位，不动 `crates/`），明显布局/视觉改动先渲染截图自检对齐、换行与截断。
-2. **开发态启动与 `Ctrl + R` 刷新**：代理退出占锁实例、确认 Debug 后端就绪并运行 `npm --prefix apps/desktop run build`。
-   * 首次预览：**请用户在本机终端运行 `npm --prefix apps/desktop start`**（连真实后端与 `~/.singularity/`；Antigravity 无交互终端勿盲拉 GUI 窗口以免不可见并占锁）。
-   * 后续微调：纯前端改动只重跑 `build` 通知用户在窗口按 `Ctrl + R` 刷新；改了 Rust 后端则增量编 Debug + `prepare:runtime` 请用户重启。
+2. **开发态启动与 `Ctrl + R` 刷新**：先运行 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked`。
+   * 首次预览：**请用户在本机终端运行 `npm --prefix apps/desktop start`**（连真实数据目录 `~/.singularity/`；Antigravity 无交互终端勿盲拉 GUI 窗口以免不可见并占锁）。
+   * 后续微调：重跑 `npm --prefix apps/desktop run build` 与增量 Debug 构建后重启预览（若接 Vite 开发服可直接 `Ctrl + R` 刷新）。
 3. **确认闸门**：用户确认界面与交互满意后，再接通剩余后端/协议导出并进入门禁。
 
 ## 2. 本地检查与收口确认

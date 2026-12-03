@@ -1,6 +1,6 @@
 # Singularity 仓库指令
 
-Windows 本地单用户桌面 AI 编程工作台：Electron 前端（`apps/desktop/`）+ Rust stdio JSON-RPC 后端（`crates/`）。
+Windows 本地单用户桌面 AI 编程工作台：单进程 Rust + Tauri v2（Evergreen WebView2）+ React 前端（`apps/desktop/`）+ Rust 后端与无头 stdio JSON-RPC（`crates/`）。
 
 ## 按需阅读
 
@@ -26,8 +26,8 @@ Windows 本地单用户桌面 AI 编程工作台：Electron 前端（`apps/deskt
   * **架构图改版**：`architecture.html` 为单画布连通大图（源码位置仅悬停显示）；拆图、分页或加工具栏/标签页须用户明确要求。
   * **测试、结构大改与取舍**：常驻套件新增独立场景或新测试依赖、大块删改/重写既有机制，或引入新状态机/配置项/抽象层前先说明代价；用户接受限制时询问是否写入 `docs/decisions.md`。
 * **直接执行**：
-  * **版本固定**：包版本固定 `0.1.0`，会话日志格式固定 `1`；改日志格式后直接退出应用并清空 `~/.singularity/sessions/`（含附件），不写旧格式迁移。
-  * **验收准备**：实机 QA 按 `wf-qa` 隔离 `SINGULARITY_HOME` 并直接调用真实模型（无需关闭用户日常实例）；仅更新桌面运行包或改日志格式时先退出占锁实例。
+  * **版本固定**：包版本固定 `0.1.0`，本地 SQLite 数据库 schema 固定 v1；改存储格式后直接退出应用并清空 `~/.singularity/singularity.db*` 与 `sessions/`（含附件），不写旧格式迁移。
+  * **验收准备**：实机 QA 按 `wf-qa` 隔离 `SINGULARITY_HOME` 并直接调用真实模型（无需关闭用户日常实例）；仅更新桌面运行包或改存储格式时先退出占锁实例。
 
 ## 工程约定与改动后同步
 
