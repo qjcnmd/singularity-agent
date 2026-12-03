@@ -1,8 +1,9 @@
 pub(crate) mod compaction;
 pub(crate) mod context;
-mod file;
 mod format;
 mod manager;
+mod search;
+mod store;
 
 use format::Result;
 
@@ -12,11 +13,8 @@ pub use format::{
     is_streaming_item_of,
 };
 pub(crate) use format::{text_item_id, thinking_item_id, tool_item_id};
-pub use manager::{SessionData, SessionManager, scan_session_entries};
-
-pub fn session_file_name(session_id: &str) -> String {
-    format!("{session_id}.jsonl")
-}
+pub use manager::{SessionData, SessionManager};
+pub use store::SessionStore;
 
 pub fn session_images_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
     sessions_dir.join("images").join(session_id)

@@ -1,10 +1,11 @@
 import { SelectionSlider } from './SelectionSlider'
 import { APP_NAME } from '../identity'
 import { workspaceKey } from '../workspace'
-import { Folder, FolderOpen, Minus, Plus, PanelLeft, Settings as SettingsIcon, SquarePen, X } from 'lucide-react'
+import { Folder, FolderOpen, Minus, Plus, PanelLeft, Search, Settings as SettingsIcon, SquarePen, X } from 'lucide-react'
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
-import type { ThreadSummary, Workspace } from '../protocol'
+import type { SessionSearchHit, ThreadSummary, Workspace } from '../protocol'
+import { errorMessage } from '../rpcClient'
 import { sessionTitles } from '../sessionTitle'
 import { workspaceName } from '../copy'
 import { isCompactViewport } from '../interactions'
@@ -36,6 +37,9 @@ function sameSidebarState(previous: SidebarState, next: SidebarState): boolean {
 
 function SidebarView() {
   const state = useAppStore(sidebarFields, sameSidebarState)
+  const [query, setQuery] = useState('')
+  const trimmedQuery = query.trim()
+  const searchInput = useRef<HTMLInputElement>(null)
   const [dialog, setDialog] = useState<PendingDialog>({ kind: 'none' })
   const [, setTimeTick] = useState(0)
   useEffect(() => {
@@ -64,7 +68,33 @@ function SidebarView() {
               </button>
             </header>
 
-            <section className="sidebar-section">
+            <div className="sidebar-search" role="search">
+              <Search size={14} className="sidebar-nav-icon" aria-hidden="true" />
+              <input
+                ref={searchInput}
+                type="search"
+                aria-label="搜索任务"
+                placeholder="搜索任务"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={query}
+                onChange={event => setQuery(event.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Escape' && query && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    setQuery('')
+                  }
+                }}
+              />
+              {query && <button type="button" className="user-meta-button" aria-label="清除搜索" onClick={() => {
+                setQuery('')
+                searchInput.current?.focus()
+              }}><X size={13} aria-hidden="true" /></button>}
+            </div>
+            {trimmedQuery && <SessionSearchResults query={trimmedQuery} selectedSessionId={state.selectedSessionId} />}
+            {!trimmedQuery && <section className="sidebar-section">
               <div className="section-heading">
                 <span>项目</span>
                 <button type="button" className="icon-button small" onClick={() => appStore.openDirectoryPicker()} aria-label="添加项目"><Plus size={14} strokeWidth={1.7} /></button>
@@ -119,7 +149,7 @@ function SidebarView() {
                   </section>
                 })}
               </div>
-            </section>
+            </section>}
             <footer className="sidebar-footer">
               <button
                 type="button"
@@ -138,6 +168,53 @@ function SidebarView() {
       </aside>
       {dialog.kind !== 'none' && <SidebarDialog state={dialog} onClose={() => setDialog(current => current === dialog ? { kind: 'none' } : current)} />}
     </>
+  )
+}
+
+function SessionSearchResults({ query, selectedSessionId }: { query: string; selectedSessionId: string | null }) {
+  const [result, setResult] = useState<{ query: string; hits: SessionSearchHit[]; error?: string } | null>(null)
+  const request = useRef(0)
+  useEffect(() => {
+    const id = ++request.current
+    const timer = setTimeout(() => {
+      void appStore.transport.rpc('session.search', { query }).then(
+        hits => { if (id === request.current) setResult({ query, hits }) },
+        error => { if (id === request.current) setResult({ query, hits: [], error: errorMessage(error) }) },
+      )
+    }, 150)
+    return () => {
+      request.current += 1
+      clearTimeout(timer)
+    }
+  }, [query])
+
+  const current = result?.query === query ? result : null
+  return (
+    <section className="sidebar-section" aria-label="搜索结果">
+      <div className="workspace-list sidebar-search-results" aria-busy={current === null}>
+        {current !== null && current.hits.length === 0 && (
+          <span className="sidebar-search-empty" role="status">{current.error ?? '没有匹配的任务'}</span>
+        )}
+        {current?.hits.map(hit => (
+          <button
+            type="button"
+            key={hit.sessionId}
+            className="sidebar-search-hit"
+            aria-current={hit.sessionId === selectedSessionId || undefined}
+            onClick={() => {
+              void appStore.openSearchHit(hit.sessionId, hit.entryId)
+              if (isCompactViewport()) appStore.toggleSidebar()
+            }}
+          >
+            <span className="sidebar-search-hit-head">
+              <span className="sidebar-search-title">{hit.title || '新任务'}</span>
+              <span className="sidebar-search-workspace" title={hit.workspaceRoot}>{workspaceName({ root: hit.workspaceRoot })}</span>
+            </span>
+            <span className="sidebar-search-snippet">{hit.snippet}</span>
+          </button>
+        ))}
+      </div>
+    </section>
   )
 }
 

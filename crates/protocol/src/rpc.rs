@@ -1,7 +1,8 @@
 #[cfg(feature = "typescript")]
 use crate::{
     AppBootstrap, ChangedFile, ContextModule, DirectoryPickResult, McpServerState, ModelCatalogResult,
-    SessionFileDiffResult, SessionReadResult, SessionStartResult, SkillCatalog, TextDocument, Workspace,
+    SessionFileDiffResult, SessionReadResult, SessionSearchHit, SessionStartResult, SkillCatalog,
+    TextDocument, Workspace,
 };
 use crate::{
     ImageUpload, McpListParams, McpSaveParams, McpServerParams, ModelSelection, ProviderApiProtocol,
@@ -232,6 +233,45 @@ pub struct SessionRewindParams {
     pub keep_image_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionSearchParams {
+    pub query: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionSwitchBranchParams {
+    pub session_id: String,
+    pub entry_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveDraftParams {
+    pub session_key: String,
+    pub draft_json: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoveDraftsParams {
+    pub session_keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SavePrefsParams {
+    pub prefs_json: serde_json::Value,
+}
+
 macro_rules! rpc_methods {
     ($($variant:ident => $wire:literal ($params:ty) -> $result:ty),* $(,)?) => {
         #[derive(Debug, Deserialize)]
@@ -253,6 +293,9 @@ macro_rules! rpc_methods {
 }
 rpc_methods! {
     AppBootstrap => "app.bootstrap" (EmptyParams) -> AppBootstrap,
+    AppSaveDraft => "app.saveDraft" (SaveDraftParams) -> (),
+    AppRemoveDrafts => "app.removeDrafts" (RemoveDraftsParams) -> (),
+    AppSavePrefs => "app.savePrefs" (SavePrefsParams) -> (),
     DirectoryPick => "directory.pick" (EmptyParams) -> DirectoryPickResult,
     FileRead => "file.read" (FileReadParams) -> TextDocument,
     SkillsList => "skills.list" (WorkspaceParams) -> SkillCatalog,
@@ -285,5 +328,7 @@ rpc_methods! {
     SessionUpdateSettings => "session.updateSettings" (UpdateSettingsParams) -> (),
     SessionChangedFiles => "session.changedFiles" (SessionChangedFilesParams) -> Vec<ChangedFile>,
     SessionFileDiff => "session.fileDiff" (SessionFileDiffParams) -> SessionFileDiffResult,
+    SessionSearch => "session.search" (SessionSearchParams) -> Vec<SessionSearchHit>,
+    SessionSwitchBranch => "session.switchBranch" (SessionSwitchBranchParams) -> SessionReadResult,
     SessionRewind => "session.rewind" (SessionRewindParams) -> SessionReadResult,
 }

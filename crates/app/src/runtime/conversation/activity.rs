@@ -33,6 +33,7 @@ impl Activity {
                             text: delta.clone(),
                             at: None,
                             stats: None,
+                            branch: None,
                             role: HistoryMessageRole::Assistant,
                             images: Vec::new(),
                             files: Vec::new(),

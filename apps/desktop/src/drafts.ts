@@ -1,5 +1,5 @@
-import { DRAFTS_DB_NAME } from './identity'
-import type { ImageUpload } from './protocol'
+import type { ImageUpload, JsonValue } from './protocol'
+import type { RpcClient } from './rpcClient'
 
 export interface DraftAnnotation {
   id: string
@@ -31,49 +31,43 @@ const hasDraft = (draft: Draft | undefined) => draft !== undefined && (
 
 export type DraftSnapshot = Readonly<Record<string, Draft>>
 
+type SavedDraft = Omit<Draft, 'images'> & { images: ImageUpload[] }
+
 export class DraftStore {
-  private snapshot: DraftSnapshot | null = null
-  private loading: Promise<DraftSnapshot> | null = null
-  private pendingSaves = new Map<string, { timer: ReturnType<typeof setTimeout>; draft: Draft }>()
+  private snapshot: DraftSnapshot = {}
+  private pendingSaves = new Map<string, ReturnType<typeof setTimeout>>()
+  private writes = Promise.resolve()
 
-  constructor(private readonly onChange: (drafts: DraftSnapshot) => void) {
-    if (typeof window !== 'undefined') {
-      window.addEventListener('pagehide', () => this.flushAll())
+  constructor(private readonly transport: RpcClient, private readonly onChange: (drafts: DraftSnapshot) => void) {}
+
+  hydrate(saved: Record<string, JsonValue>): void {
+    const drafts: Array<[string, Draft]> = []
+    for (const [key, value] of Object.entries(saved)) {
+      try {
+        const draft = value as unknown as SavedDraft
+        if (typeof draft.text !== 'string' || !Array.isArray(draft.images)
+          || !Array.isArray(draft.files) || !Array.isArray(draft.annotations)) continue
+        drafts.push([key, { ...draft, images: draft.images.map(restoreImage) }])
+      } catch {}
     }
-  }
-
-  load(): Promise<DraftSnapshot> {
-    if (this.snapshot !== null) return Promise.resolve(this.snapshot)
-    return this.loading ??= loadDrafts().catch(() => ({})).then(drafts => {
-      this.publish(drafts)
-      return drafts
-    }).finally(() => { this.loading = null })
+    this.publish(Object.fromEntries(drafts))
   }
 
   get(sessionId: string): Draft {
-    return this.snapshot?.[sessionId] ?? emptyDraft
+    return this.snapshot[sessionId] ?? emptyDraft
   }
 
-  async set(sessionId: string, draft: Draft): Promise<boolean> {
-    if (this.snapshot === null) return false
+  set(sessionId: string, draft: Draft): void {
     const drafts = { ...this.snapshot }
     if (hasDraft(draft)) drafts[sessionId] = draft
     else delete drafts[sessionId]
     this.publish(drafts)
-    const previous = this.pendingSaves.get(sessionId)
-    if (previous) clearTimeout(previous.timer)
-    const timer = setTimeout(() => {
-      this.pendingSaves.delete(sessionId)
-      void persistDraft(sessionId, draft).catch(() => {})
-    }, 250)
-    this.pendingSaves.set(sessionId, { timer, draft })
-    return true
+    this.cancelPending(sessionId)
+    this.pendingSaves.set(sessionId, setTimeout(() => { void this.flush(sessionId) }, 250))
   }
 
   async clearIfUnchanged(sessionId: string, submitted: Draft): Promise<void> {
-    const snapshot = this.snapshot
-    if (snapshot === null) return
-    const current = snapshot[sessionId]
+    const current = this.snapshot[sessionId]
     if (current !== submitted) {
       if (!current || submitted.annotations.length === 0) return
       const submittedComments = new Map(submitted.annotations.map(item => [item.id, item.comment]))
@@ -81,44 +75,55 @@ export class DraftStore {
       if (remaining.length === current.annotations.length) return
       const next = { ...current, annotations: remaining }
       if (hasDraft(next)) {
-        await this.set(sessionId, next)
+        this.set(sessionId, next)
+        await this.flush(sessionId)
         return
       }
     }
-    this.cancelPending([sessionId])
-    const drafts = { ...snapshot }
-    delete drafts[sessionId]
-    this.publish(drafts)
-    await persistDraft(sessionId, emptyDraft).catch(() => {})
+    await this.remove([sessionId])
   }
 
-  async remove(sessionIds: string[]): Promise<void> {
-    this.cancelPending(sessionIds)
-    await removeDrafts(sessionIds).catch(() => {})
-    if (this.snapshot !== null) {
-      const drafts = { ...this.snapshot }
-      for (const id of sessionIds) delete drafts[id]
-      this.publish(drafts)
-    }
-  }
-
-  private cancelPending(sessionIds: string[]): void {
+  remove(sessionIds: string[]): Promise<void> {
+    const drafts = { ...this.snapshot }
     for (const id of sessionIds) {
-      const pending = this.pendingSaves.get(id)
-      if (!pending) continue
-      clearTimeout(pending.timer)
-      this.pendingSaves.delete(id)
+      this.cancelPending(id)
+      delete drafts[id]
     }
+    this.publish(drafts)
+    return this.enqueue(() => this.transport.rpc('app.removeDrafts', { sessionKeys: sessionIds }))
   }
 
-  private flushAll(): void {
-    if (this.pendingSaves.size === 0) return
-    const entries = [...this.pendingSaves.entries()].map(([id, pending]): [string, Draft] => {
-      clearTimeout(pending.timer)
-      return [id, pending.draft]
+  flush(sessionId: string): Promise<void> {
+    if (!this.cancelPending(sessionId)) return this.writes
+    const draft = this.snapshot[sessionId]
+    if (!draft) return this.enqueue(() => this.transport.rpc('app.removeDrafts', { sessionKeys: [sessionId] }))
+    return this.enqueue(async () => {
+      const draftJson = {
+        text: draft.text,
+        images: await Promise.all(draft.images.map(imageUpload)),
+        files: draft.files,
+        annotations: draft.annotations.map(item => ({ ...item })),
+      }
+      await this.transport.rpc('app.saveDraft', { sessionKey: sessionId, draftJson })
     })
-    this.pendingSaves.clear()
-    void persistDrafts(entries).catch(() => {})
+  }
+
+  flushAll(): Promise<void> {
+    for (const id of this.pendingSaves.keys()) void this.flush(id)
+    return this.writes
+  }
+
+  private cancelPending(id: string): boolean {
+    const timer = this.pendingSaves.get(id)
+    if (timer === undefined) return false
+    clearTimeout(timer)
+    this.pendingSaves.delete(id)
+    return true
+  }
+
+  private enqueue(operation: () => Promise<unknown>): Promise<void> {
+    this.writes = this.writes.then(operation).then(() => {}, () => {})
+    return this.writes
   }
 
   private publish(drafts: DraftSnapshot): void {
@@ -127,84 +132,26 @@ export class DraftStore {
   }
 }
 
-let openDb: IDBDatabase | undefined
-let database: Promise<IDBDatabase> | undefined
-function openDatabase(): Promise<IDBDatabase> {
-  return database ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open(DRAFTS_DB_NAME, 1)
-    request.onupgradeneeded = () => request.result.createObjectStore('drafts')
-    request.onsuccess = () => {
-      const db = request.result
-      const detach = () => {
-        if (openDb !== db) return
-        openDb = undefined
-        database = undefined
-      }
-      db.onclose = detach
-      db.onversionchange = () => { detach(); db.close() }
-      openDb = db
-      resolve(db)
-    }
-    request.onerror = () => { database = undefined; reject(request.error) }
-  })
+function restoreImage({ name, dataUrl }: ImageUpload): File {
+  const match = /^data:([^;]+);base64,(.*)$/.exec(dataUrl)
+  if (!match) throw new Error('草稿图片格式无效。')
+  const bytes = Uint8Array.fromBase64(match[2])
+  return new File([bytes], name, { type: match[1] })
 }
 
-function complete(transaction: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error)
-    transaction.onerror = () => reject(transaction.error)
-  })
-}
-
-async function persistDrafts(entries: Array<[string, Draft]>): Promise<void> {
-  const db = openDb ?? await openDatabase()
-  const transaction = db.transaction('drafts', 'readwrite')
-  const store = transaction.objectStore('drafts')
-  for (const [id, draft] of entries) {
-    if (hasDraft(draft)) store.put(draft, id)
-    else store.delete(id)
-  }
-  await complete(transaction)
-}
-
-function persistDraft(id: string, draft: Draft): Promise<void> {
-  return persistDrafts([[id, draft]])
-}
-
-async function removeDrafts(ids: string[]): Promise<void> {
-  const db = openDb ?? await openDatabase()
-  const transaction = db.transaction('drafts', 'readwrite')
-  const store = transaction.objectStore('drafts')
-  for (const id of ids) store.delete(id)
-  await complete(transaction)
-}
-
-async function loadDrafts(): Promise<Record<string, Draft>> {
-  const db = openDb ?? await openDatabase()
-  const transaction = db.transaction('drafts', 'readonly')
-  const result: Record<string, Draft> = {}
-  const request = transaction.objectStore('drafts').openCursor()
-  request.onsuccess = () => {
-    const cursor = request.result
-    if (!cursor) return
-    const saved = cursor.value as Partial<Draft>
-    result[String(cursor.key)] = {
-      ...saved as Draft,
-      files: saved.files ?? [],
-      annotations: saved.annotations ?? [],
-    }
-    cursor.continue()
-  }
-  await complete(transaction)
-  return result
-}
-
+const imageUploads = new WeakMap<File, Promise<ImageUpload>>()
 export function imageUpload(file: File): Promise<ImageUpload> {
-  return new Promise((resolve, reject) => {
+  const saved = imageUploads.get(file)
+  if (saved) return saved
+  const upload = new Promise<ImageUpload>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve({ name: file.name, dataUrl: String(reader.result) })
-    reader.onerror = () => reject(new Error(`无法读取 ${file.name}：${reader.error?.message}`))
+    reader.onerror = () => {
+      imageUploads.delete(file)
+      reject(new Error(`无法读取 ${file.name}：${reader.error?.message}`))
+    }
     reader.readAsDataURL(file)
   })
+  imageUploads.set(file, upload)
+  return upload
 }

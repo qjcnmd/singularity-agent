@@ -41,7 +41,7 @@ impl Conversation {
         let phase = inner.state.phase();
         let writer = lock_writer(&self.writer);
         protocol::SessionStartResult {
-            summary: crate::runtime::history::summarize_thread(writer.data()),
+            summary: writer.data().summary().clone(),
             status: protocol::SessionStatus {
                 phase,
                 failure: inner.view.failure.clone(),
@@ -102,7 +102,7 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn read(&self) -> Result<SessionReadResult, crate::runtime::CatalogError> {
+    pub(crate) fn read(&self) -> Result<SessionReadResult, agent::session::SessionError> {
         let inner = self.lock_inner();
         let (context_usage, history) = {
             let writer = lock_writer(&self.writer);
@@ -112,9 +112,7 @@ impl Conversation {
                 &inner.state.model,
                 inner.state.last_context_window,
             );
-            let history = crate::runtime::history::read_thread_history(data).map_err(|source| {
-                crate::runtime::CatalogError::Session { path: data.path().to_path_buf(), source }
-            })?;
+            let history = crate::runtime::history::read_thread_history(data)?;
             (context_usage, history)
         };
         Ok(self.finish_read(&inner, context_usage, history))
@@ -154,7 +152,7 @@ impl Conversation {
     }
 
     pub(super) fn publish_summary(&self, inner: &mut ConversationInner) {
-        let summary = crate::runtime::history::summarize_thread(lock_writer(&self.writer).data());
+        let summary = lock_writer(&self.writer).data().summary().clone();
         self.publish(inner, StreamEvent::SessionSummaryChanged { summary });
     }
 
@@ -172,6 +170,19 @@ impl Conversation {
 
     pub(super) fn publish_event(&self, inner: &mut ConversationInner, mut event: TurnEvent) {
         match &mut event {
+            TurnEvent::ItemUpdated {
+                item:
+                    protocol::HistoryItem::Message {
+                        id,
+                        branch,
+                        role: protocol::HistoryMessageRole::User,
+                        ..
+                    },
+            } => {
+                if let Some(entry_id) = id.strip_suffix(":text:0") {
+                    *branch = lock_writer(&self.writer).data().branch_info(entry_id).cloned();
+                }
+            }
             TurnEvent::MessageFinished { items, .. } => {
                 agent::message::attach_usage(items, &inner.view.usage);
             }

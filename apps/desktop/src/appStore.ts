@@ -132,6 +132,7 @@ class AppStore extends SessionStore {
     const disabledModules = this.state.disabledModules
     const navigation = this.selectionRequest
     this.setViewportAnchor(defaultAnchor())
+    void this.drafts.flush(key)
     return this.action('session.submit', actionOrigin.session(sessionId), async () => {
       const input = { text: draft.text, images: await Promise.all(draft.images.map(imageUpload)), files: draft.files }
       if (sessionId === null) {
@@ -180,6 +181,7 @@ class AppStore extends SessionStore {
 
   async deleteSession(sessionId: string): Promise<boolean> {
     return this.action('session.delete', actionOrigin.inline('session.delete', sessionId), async () => {
+      await this.drafts.flush(sessionId)
       await this.transport.rpc('session.delete', { sessionId })
       this.clearSessionAnchors([sessionId])
       this.clearQuestionDrafts([sessionId])
@@ -214,6 +216,23 @@ class AppStore extends SessionStore {
       if (this.state.selectedSessionId === sessionId) this.setViewportAnchor(defaultAnchor())
       else this.clearSessionAnchors([sessionId])
     })
+  }
+
+  async switchBranch(sessionId: string, entryId: string): Promise<boolean> {
+    return this.action('session.switchBranch', actionOrigin.session(sessionId), async () => {
+      const result = await this.transport.rpc('session.switchBranch', { sessionId, entryId })
+      this.applyRewoundSession(result)
+      if (this.state.selectedSessionId === sessionId) this.setViewportAnchor(defaultAnchor())
+      else this.clearSessionAnchors([sessionId])
+    })
+  }
+
+  async openSearchHit(sessionId: string, entryId: string): Promise<void> {
+    await this.selectSession(sessionId)
+    const session = this.state.session
+    if (session?.summary.threadId !== sessionId) return
+    const active = session.facts.some(turn => turn.items.some(item => item.id.startsWith(`${entryId}:`)))
+    if (!active) await this.switchBranch(sessionId, entryId)
   }
 
   async updateSettings(selection: ModelSelection): Promise<boolean> {

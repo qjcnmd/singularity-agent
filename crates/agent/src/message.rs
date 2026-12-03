@@ -62,6 +62,7 @@ pub fn public_items(
                         text: text.to_string(),
                         at: Some(saved_at.to_owned()),
                         stats: None,
+                        branch: None,
                         images: std::mem::take(&mut images),
                         files: std::mem::take(&mut files),
                         annotations: std::mem::take(&mut annotations),

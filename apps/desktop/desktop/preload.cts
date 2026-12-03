@@ -13,4 +13,11 @@ contextBridge.exposeInMainWorld('desktop', {
   onFrame: (listener: (frame: StreamEnvelope) => void) => {
     ipcRenderer.on('desktop:frame' satisfies (typeof IPC_CHANNELS)['frame'], (_event: Electron.IpcRendererEvent, frame: StreamEnvelope) => listener(frame))
   },
+  onFlushPersistence: (listener: () => Promise<void>) => {
+    ipcRenderer.on('desktop:flush-persistence' satisfies (typeof IPC_CHANNELS)['flushPersistence'], (_event: Electron.IpcRendererEvent, id: number) => {
+      void listener().then(() => {
+        ipcRenderer.send('desktop:persistence-flushed' satisfies (typeof IPC_CHANNELS)['persistenceFlushed'], id)
+      }).catch(() => {})
+    })
+  },
 })

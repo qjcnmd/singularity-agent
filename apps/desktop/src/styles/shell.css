@@ -59,6 +59,19 @@
 .nav-item { position: relative; display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: 0; border-radius: 10px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 400; cursor: pointer; text-align: left; transition: background var(--dur-fast), color var(--dur-fast), transform var(--dur-fast) var(--ease-out); }
 .nav-item:hover { background: var(--soft-fill); color: var(--ink); }
 .nav-item:active { transform: scale(.98); transition-duration: var(--dur-press); }
+.sidebar-search { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; padding: 0 7px 0 10px; min-height: 32px; border: 1px solid var(--line); border-radius: 9px; }
+.sidebar-search:focus-within { outline: 2px solid var(--accent); outline-offset: -1px; }
+.sidebar-search input { flex: 1; min-width: 0; padding: 5px 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; }
+.sidebar-search input::placeholder { color: var(--ink-faint); }
+.sidebar-search input::-webkit-search-cancel-button { appearance: none; }
+.sidebar-search-hit { display: grid; gap: 4px; width: 100%; min-width: 0; padding: 8px 10px; border: 0; border-radius: 9px; background: transparent; color: var(--ink); text-align: left; font: inherit; cursor: pointer; }
+.sidebar-search-hit:hover, .sidebar-search-hit[aria-current=true] { background: var(--soft-fill); }
+.sidebar-search-hit-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.sidebar-search-title, .sidebar-search-workspace { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-search-title { font-weight: 550; }
+.sidebar-search-workspace { flex-shrink: 0; max-width: 42%; color: var(--ink-faint); font-size: 11px; }
+.sidebar-search-snippet { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--ink-soft); font-size: 12px; }
+.sidebar-search-empty { padding: 8px 10px; color: var(--ink-faint); font-size: 12px; }
 .sidebar-footer { flex: none; display: grid; padding-top: 8px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; padding: 6px 2px 6px 10px; color: var(--ink-faint); font-size: 12px; font-weight: 400; }
 .workspace-list { flex: 1; overflow-y: auto; margin: 0 -10px; padding: 0 10px 14px; display: flex; flex-direction: column; gap: 6px; }

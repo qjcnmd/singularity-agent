@@ -140,7 +140,7 @@ async fn stream_fault_recovery_and_truncation_invariants() {
 }
 
 #[tokio::test]
-async fn abort_delete_corruption_and_focus_invariants() {
+async fn abort_delete_persistence_and_focus_invariants() {
     let env = TestEnv::new("lifecycle-invariants");
     let server = MockModelServer::start().await;
     let ws = env.workspace_str();
@@ -256,13 +256,12 @@ async fn abort_delete_corruption_and_focus_invariants() {
         )
         .await;
     server.wait_for_request_count(expected_del_reqs).await;
-    let del_jsonl = env.home.join("sessions").join(format!("{s_del}.jsonl"));
     let del_images = env.home.join("sessions").join("images").join(&s_del);
-    assert!(del_jsonl.exists(), "session log must exist before delete");
+    assert!(del_images.exists(), "session images must be persisted before model I/O");
 
     client.rpc_ok("session.delete", json!({ "sessionId": s_del })).await;
     delete_gate.notify_one();
-    assert!(!del_jsonl.exists(), "deleted session JSONL must be removed");
+    client.rpc_err("session.read", json!({ "sessionId": s_del })).await;
     assert!(!del_images.exists(), "deleted session images directory must be removed");
 
     let focus_gate = Arc::new(Notify::new());
@@ -293,8 +292,7 @@ async fn abort_delete_corruption_and_focus_invariants() {
         boot_removed.get("workspaces").and_then(Value::as_array).is_some_and(Vec::is_empty),
         "removed workspace must disappear from bootstrap"
     );
-    let preserved_log = env.home.join("sessions").join(format!("{s_abort}.jsonl"));
-    assert!(preserved_log.exists(), "removing a workspace must preserve session logs on disk");
+    client.rpc_ok("session.read", json!({ "sessionId": s_abort })).await;
 
     client.rpc_ok("workspace.add", json!({ "root": ws })).await;
     let boot_readded = client.rpc_ok("app.bootstrap", json!({})).await;
@@ -303,32 +301,26 @@ async fn abort_delete_corruption_and_focus_invariants() {
         "re-adding workspace must restore historical sessions in bootstrap"
     );
 
+    client.rpc_ok("app.saveDraft", json!({
+        "sessionKey": s_abort, "draftJson": {"text": "unsent", "images": [], "files": [], "annotations": []}
+    })).await;
+    client
+        .rpc_ok("app.savePrefs", json!({ "prefsJson": {"theme": "dark", "selectedSessionId": s_abort} }))
+        .await;
     server.assert_no_protocol_violations();
     client.shutdown().await;
 
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&preserved_log).expect("open log");
-        f.write_all(b"{\"type\":\"message\",\"truncated\":true").expect("append partial tail");
-    }
-
-    let mut repaired_client = BackendClient::spawn(&env.home).await;
-    let repaired = repaired_client.rpc_ok("session.read", json!({ "sessionId": s_abort })).await;
-    assert!(
-        repaired.to_string().contains("CONTINUED_AFTER_TOOL_AND_QUESTION_ABORTS"),
-        "trailing partial line without newline must auto-repair"
-    );
-    repaired_client.shutdown().await;
-
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&preserved_log).expect("open log");
-        f.write_all(b"{corrupt json line}\n").expect("append corrupt complete line");
-    }
-    let mut corrupt_client = BackendClient::spawn(&env.home).await;
-    let err = corrupt_client.rpc_err("app.bootstrap", json!({})).await;
-    assert!(!err.is_empty(), "corrupt complete session line must surface explicit error");
-    corrupt_client.shutdown().await;
+    let mut restarted = BackendClient::spawn(&env.home).await;
+    let history = restarted.rpc_ok("session.read", json!({ "sessionId": s_abort })).await;
+    assert!(history.to_string().contains("CONTINUED_AFTER_TOOL_AND_QUESTION_ABORTS"));
+    let boot = restarted.rpc_ok("app.bootstrap", json!({})).await;
+    assert_eq!(boot["drafts"][&s_abort]["text"], "unsent");
+    assert_eq!(boot["uiPrefs"]["theme"], "dark");
+    assert_eq!(boot["uiPrefs"]["selectedSessionId"], s_abort);
+    restarted.rpc_ok("app.removeDrafts", json!({ "sessionKeys": [s_abort] })).await;
+    let boot = restarted.rpc_ok("app.bootstrap", json!({})).await;
+    assert!(boot["drafts"][&s_abort].is_null());
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
@@ -376,7 +368,14 @@ async fn git_diff_and_rewind_invariants() {
         30,
         "tool_use",
     )));
-    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN_2_MUTATED", 100, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(
+        None,
+        "TURN_2_MUTATED 压缩报错 \"quoted\"",
+        100,
+        0,
+        15,
+        "end_turn",
+    )));
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
@@ -393,7 +392,15 @@ async fn git_diff_and_rewind_invariants() {
     let s_git = client.start_session(&ws, "local", "demo", None, "baseline turn", vec![], vec![]).await;
     client.wait_settled(&s_git).await;
 
-    client.submit(&s_git, "mutate tracked files").await;
+    client
+        .rpc_ok(
+            "session.submit",
+            json!({
+                "sessionId": s_git, "text": "mutate tracked files",
+                "images": [{"name": "old-branch.png", "dataUrl": TINY_PNG_DATA_URL}]
+            }),
+        )
+        .await;
     client.wait_settled(&s_git).await;
     assert_eq!(std::fs::read_to_string(&tracked).expect("read mutated file"), "v2\n");
     assert!(extra.exists(), "extra.txt must exist after turn 2");
@@ -427,17 +434,16 @@ async fn git_diff_and_rewind_invariants() {
         ],
         "write tool must accurately report fileCreated for new vs overwritten/no-op files"
     );
-    let turn2_user_msg_id = turn2_items
+    let turn2_user = turn2_items
         .iter()
         .find(|item| {
             item.get("type").and_then(Value::as_str) == Some("message")
                 && item.get("role").and_then(Value::as_str) == Some("user")
         })
-        .and_then(|item| item.get("id").and_then(Value::as_str))
-        .expect("turn 2 user message id")
-        .to_string();
+        .expect("turn 2 user message");
+    let turn2_user_msg_id = turn2_user["id"].as_str().expect("user message id");
+    let old_image = turn2_user["images"][0]["id"].as_str().expect("old branch image id");
 
-    // Exercise git mv + full rewrite and glob-like bracket filenames under hostile diff config.
     run_git(&env.workspace, &["mv", "mv_old.txt", "mv_new.txt"]);
     std::fs::write(&mv_new, "completely\ndifferent\nrewritten\nbody\nnow\n").expect("rewrite mv_new");
     std::fs::write(&bracket_file, "export const id = 2\n").expect("modify [id]");
@@ -470,7 +476,6 @@ async fn git_diff_and_rewind_invariants() {
         "literal pathspec must not glob src/i/page.ts: {bracket_out}"
     );
 
-    // Unborn git repo (no HEAD yet): staged-then-edited file (AM) must diff working tree against empty tree.
     let unborn_dir = env.home.join("unborn_git");
     std::fs::create_dir_all(&unborn_dir).expect("mkdir unborn");
     let unborn_ws = app_core::display_path(&unborn_dir);
@@ -529,7 +534,7 @@ async fn git_diff_and_rewind_invariants() {
         "failed turn must clear unconsumed steering input"
     );
 
-    // Atomic rewind with invalid message input (missing file attachment) must fail WITHOUT truncating history.
+    // Atomic rewind with invalid message input (missing file attachment) must fail without changing the active branch.
     let missing_file = app_core::display_path(&env.workspace.join("missing_file.txt"));
     let invalid_err = client
         .rpc_err(
@@ -542,7 +547,10 @@ async fn git_diff_and_rewind_invariants() {
             }),
         )
         .await;
-    assert!(!invalid_err.is_empty(), "missing attachment must fail rewind before truncation");
+    assert!(
+        !invalid_err.is_empty(),
+        "missing attachment must fail rewind before changing the active branch"
+    );
     let untouched = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
     assert_eq!(
         untouched.pointer("/history/turns").and_then(Value::as_array).map(Vec::len),
@@ -550,7 +558,6 @@ async fn git_diff_and_rewind_invariants() {
         "failed atomic rewind must leave session history intact"
     );
 
-    // Atomic rewind truncates history from turn 2 user message, keeps workspace files and ThreadName intact, and starts the edited turn.
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN_2_EDITED_OK", 70, 0, 15, "end_turn")));
     let tracked_abs = app_core::display_path(&tracked);
     let atomic_resubmit = client
@@ -564,16 +571,10 @@ async fn git_diff_and_rewind_invariants() {
             }),
         )
         .await;
-    assert_eq!(
-        atomic_resubmit.pointer("/runtime/phase").and_then(Value::as_str),
-        Some("running"),
-        "atomic rewind+resubmit must start the edited turn immediately"
-    );
-    assert_eq!(
-        atomic_resubmit.pointer("/history/turns").and_then(Value::as_array).map(Vec::len),
-        Some(1),
-        "rewind must truncate turn 2 and failed turn from history"
-    );
+    assert_eq!(atomic_resubmit["runtime"]["phase"], "running");
+    let running_turns = atomic_resubmit["history"]["turns"].as_array().expect("rewound turns");
+    assert_eq!(running_turns.len(), 2);
+    assert_eq!(running_turns[1]["items"][0]["text"], "edited prompt");
     client.wait_settled(&s_git).await;
     let after_edit = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
     let edited_turns = after_edit.pointer("/history/turns").and_then(Value::as_array).expect("edited turns");
@@ -581,11 +582,7 @@ async fn git_diff_and_rewind_invariants() {
     assert!(after_edit.to_string().contains("TURN_2_EDITED_OK"));
     assert!(!after_edit.to_string().contains("TURN_2_MUTATED"));
     assert_eq!(after_edit.pointer("/history/summary/title").and_then(Value::as_str), Some("Keep Title"));
-    assert_eq!(
-        std::fs::read_to_string(&tracked).expect("read tracked after rewind"),
-        "v2\n",
-        "rewind must leave workspace files untouched"
-    );
+    assert_eq!(std::fs::read_to_string(&tracked).expect("read tracked after rewind"), "v2\n");
     assert!(extra.exists(), "rewind must leave extra.txt untouched");
 
     server.assert_no_protocol_violations();
@@ -602,6 +599,44 @@ async fn git_diff_and_rewind_invariants() {
         after_restart.pointer("/history/summary/title").and_then(Value::as_str),
         Some("Keep Title")
     );
+    for query in ["压", "压缩", "压缩报错", r#""quoted""#] {
+        let hits = restarted.rpc_ok("session.search", json!({ "query": query, "workspaceRoot": ws })).await;
+        assert_eq!(hits.as_array().expect("search hits").len(), 1, "query {query}");
+        assert_eq!(hits[0]["sessionId"], s_git, "query {query}");
+        assert!(hits[0]["snippet"].as_str().is_some_and(|snippet| snippet.contains(query)));
+    }
+    let elsewhere = restarted
+        .rpc_ok("session.search", json!({"query": "压缩", "workspaceRoot": plain_ws}))
+        .await;
+    assert_eq!(elsewhere, json!([]));
+    let edited = after_restart["history"]["turns"][1]["items"].as_array().expect("edited items");
+    let family = &edited[0]["branch"];
+    assert_eq!(family["index"], 2);
+    assert_eq!(family["total"], 2);
+    let ids = &family["siblingEntryIds"];
+    let original = restarted
+        .rpc_ok("session.switchBranch", json!({"sessionId": s_git, "entryId": ids[0]}))
+        .await;
+    assert!(original["history"].to_string().contains("TURN_2_MUTATED"));
+    assert!(!original["history"].to_string().contains("TURN_2_EDITED_OK"));
+    let image = restarted
+        .rpc_ok("session.imageRead", json!({"sessionId": s_git, "imageId": old_image}))
+        .await;
+    assert_eq!(image, TINY_PNG_DATA_URL);
+    let replacement = restarted
+        .rpc_ok("session.switchBranch", json!({"sessionId": s_git, "entryId": ids[1]}))
+        .await;
+    assert_eq!(replacement["history"]["turns"], after_restart["history"]["turns"]);
+    restarted.rpc_ok("session.delete", json!({"sessionId": s_git})).await;
+    let hits = restarted.rpc_ok("session.search", json!({"query": "压缩报错"})).await;
+    assert_eq!(hits, json!([]));
+    let db = rusqlite::Connection::open(env.home.join("singularity.db")).expect("open session database");
+    let removed: i64 = db
+        .query_row("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH '压缩报错'", [], |row| {
+            row.get(0)
+        })
+        .expect("check physical FTS rows");
+    assert_eq!(removed, 0);
     restarted.shutdown().await;
 }
 

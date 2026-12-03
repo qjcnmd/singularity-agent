@@ -1,8 +1,6 @@
-use agent::session::{LedgerRecord, SessionData, SessionEntry, SessionError, SessionMetadata};
-use model::{ContentBlock, Message};
-use protocol::{
-    HistoryItem, SessionModelUsage, ThreadHistory, ThreadSummary, ThreadTurn, ToolStatus, TurnStatus,
-};
+use agent::session::{LedgerRecord, SessionData, SessionEntry, SessionError};
+use model::Message;
+use protocol::{HistoryItem, SessionModelUsage, ThreadHistory, ThreadTurn, ToolStatus, TurnStatus};
 
 struct IndexedTurn {
     turn_id: String,
@@ -60,7 +58,10 @@ impl IndexedTurn {
                         if observation.is_some() {
                             agent::message::attach_usage(&mut public, usage);
                         }
-                        for item in public {
+                        for mut item in public {
+                            if let HistoryItem::Message { branch, .. } = &mut item {
+                                *branch = session.branch_info(id).cloned();
+                            }
                             if matches!(item, HistoryItem::Tool { .. }) {
                                 let call = calls.next().expect("public tools follow message order");
                                 tool_items.insert(call.tool_call_id.clone(), items.len());
@@ -163,8 +164,6 @@ fn index_turn_history(entries: &[SessionEntry]) -> Vec<IndexedTurn> {
     turns
 }
 
-const MAX_SESSION_TITLE_CHARS: usize = 8;
-
 pub(crate) fn context_usage(
     entries: &[SessionEntry],
     selected: &protocol::ModelSelection,
@@ -188,42 +187,6 @@ pub(crate) fn context_usage(
         return Some(protocol::ContextUsage { used: usage.input_tokens, capacity });
     }
     None
-}
-
-fn default_title(entry: &SessionEntry) -> Option<String> {
-    let SessionEntry::Message {
-        message: message @ Message::User { .. },
-        display,
-        ..
-    } = entry
-    else {
-        return None;
-    };
-    let mut title = String::new();
-    let mut remaining = MAX_SESSION_TITLE_CHARS;
-    let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
-        ContentBlock::Text { text, .. } => {
-            Some(agent::message::user_text_for_display(display.as_ref(), index, text).split_whitespace())
-        }
-        ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) | ContentBlock::Image(_) => None,
-    });
-    for word in words.flatten() {
-        if remaining == 0 {
-            break;
-        }
-        if !title.is_empty() {
-            if remaining == 1 {
-                break;
-            }
-            title.push(' ');
-            remaining -= 1;
-        }
-        for character in word.chars().take(remaining) {
-            title.push(character);
-            remaining -= 1;
-        }
-    }
-    (!title.is_empty()).then_some(title)
 }
 
 pub(crate) fn session_usage(entries: &[SessionEntry]) -> SessionModelUsage {
@@ -264,88 +227,8 @@ pub(crate) fn accumulate_request_usage(
     usage.usage_present = true;
 }
 
-pub(crate) fn summarize_thread(session: &SessionData) -> ThreadSummary {
-    let mut scan = ThreadSummaryScan::default();
-    for entry in session.entries().iter().rev() {
-        scan.update(entry, SummaryOrder::NewestFirst);
-        if scan.title.is_some() && scan.updated_at.is_some() && scan.last_turn.is_some() {
-            break;
-        }
-    }
-    if scan.title.is_none() {
-        scan.title = session.entries().iter().find_map(default_title);
-    }
-    scan.finish(session.session_id(), session.cwd_string(), session.created_at().to_owned())
-}
-
-#[derive(Default)]
-pub(crate) struct ThreadSummaryScan {
-    updated_at: Option<String>,
-    title: Option<String>,
-    last_turn: Option<(TurnStatus, bool)>,
-}
-
-#[derive(Clone, Copy)]
-enum SummaryOrder {
-    OldestFirst,
-    NewestFirst,
-}
-
-impl ThreadSummaryScan {
-    pub(crate) fn observe(&mut self, entry: &SessionEntry) {
-        self.update(entry, SummaryOrder::OldestFirst);
-        if self.title.is_none() {
-            self.title = default_title(entry);
-        }
-    }
-
-    fn update(&mut self, entry: &SessionEntry, order: SummaryOrder) {
-        let should_replace = |has_value: bool| matches!(order, SummaryOrder::OldestFirst) || !has_value;
-        if let SessionEntry::Metadata { metadata, .. } = entry {
-            if let SessionMetadata::ThreadName { name } = metadata
-                && should_replace(self.title.is_some())
-            {
-                name.clone_into(self.title.get_or_insert_with(String::new));
-            }
-            return;
-        }
-        if should_replace(self.updated_at.is_some()) {
-            entry.timestamp().clone_into(self.updated_at.get_or_insert_with(String::new));
-        }
-        if !should_replace(self.last_turn.is_some()) {
-            return;
-        }
-        match entry {
-            SessionEntry::Record {
-                record: LedgerRecord::OperationStarted, ..
-            } => {
-                self.last_turn = Some((TurnStatus::Interrupted, false));
-            }
-            SessionEntry::Record {
-                record: LedgerRecord::OperationFinished { outcome, user_stopped, .. },
-                ..
-            } => {
-                self.last_turn = Some((*outcome, is_manually_stopped(*outcome, *user_stopped)));
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn finish(self, thread_id: &str, cwd: String, created_at: String) -> ThreadSummary {
-        ThreadSummary {
-            thread_id: thread_id.to_owned(),
-            cwd,
-            updated_at: self.updated_at.unwrap_or_else(|| created_at.clone()),
-            created_at,
-            title: self.title,
-            status: self.last_turn.map(|(status, _)| status),
-            manually_stopped: self.last_turn.is_some_and(|(_, manually_stopped)| manually_stopped),
-        }
-    }
-}
-
 pub(crate) fn read_thread_history(session: &SessionData) -> Result<ThreadHistory, SessionError> {
-    let summary = summarize_thread(session);
+    let summary = session.summary().clone();
     let indexed_turns = index_turn_history(session.entries());
     let mut usage = session_usage(
         &session.entries()

@@ -22,6 +22,7 @@ declare global {
       setTheme(theme: 'light' | 'dark'): Promise<void>
       connect(): Promise<StreamEnvelope>
       onFrame(listener: (frame: StreamEnvelope) => void): void
+      onFlushPersistence(listener: () => Promise<void>): void
       pathForFile(file: File): string
     }
   }

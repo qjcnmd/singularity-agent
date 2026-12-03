@@ -20,7 +20,8 @@
 .error-icon { margin-top: .32em; color: var(--danger); }
 .msg-time { color: var(--ink-faint); font-size: var(--meta-font-size); font-variant-numeric: tabular-nums; }
 .user-meta { display: inline-flex; align-items: center; gap: 2px; height: 20px; margin: 2px 2px 0 0; color: var(--ink-faint); opacity: 0; transition: opacity 150ms var(--ease-out); }
-.timeline-user:hover .user-meta, .timeline-user:focus-within .user-meta { opacity: 1; }
+.timeline-user:hover .user-meta, .timeline-user:focus-within .user-meta, .user-meta:has(.user-branches) { opacity: 1; }
+.user-branches { display: inline-flex; align-items: center; gap: 2px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .user-meta .msg-time { margin-right: 4px; }
 .user-meta-button, .user-meta .quiet-button { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--ink-faint); cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast), transform var(--spring-dur) var(--spring); }
 .user-meta-button:hover:not(:disabled), .user-meta .quiet-button:hover:not(:disabled) { background: var(--soft-fill); color: var(--ink); }

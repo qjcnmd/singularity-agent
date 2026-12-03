@@ -1,24 +1,18 @@
+use model::Message;
 use protocol::TurnStatus;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use uuid::Uuid;
 
-use model::Message;
-const CURRENT_SESSION_VERSION: u32 = 1;
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("session io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("session json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("session header is invalid: {0}")]
-    InvalidHeader(String),
-    #[error("session line {line} is invalid: {source}")]
-    InvalidEntry {
-        line: usize,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    #[error("session database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("thread {0} was not found")]
+    NotFound(String),
     #[error("{message}：{source}")]
     Context {
         message: String,
@@ -185,55 +179,4 @@ pub(crate) fn thinking_item_id(entry_id: &str, index: usize) -> String {
 
 pub(crate) fn tool_item_id(assistant_entry_id: &str, call_index: usize) -> String {
     format!("{assistant_entry_id}:tool:{call_index}")
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SessionHeader {
-    #[serde(rename = "type")]
-    pub(super) kind: String,
-    pub(super) version: u32,
-    pub(super) id: String,
-    pub(super) timestamp: String,
-    pub(super) cwd: String,
-}
-
-const SESSION_HEADER_TYPE: &str = "session";
-
-impl SessionHeader {
-    pub(super) fn new(session_id: String, cwd: String, timestamp: String) -> Self {
-        Self {
-            kind: SESSION_HEADER_TYPE.to_string(),
-            version: CURRENT_SESSION_VERSION,
-            id: session_id,
-            timestamp,
-            cwd,
-        }
-    }
-
-    pub(super) fn validate(self) -> Result<Self> {
-        if self.kind != SESSION_HEADER_TYPE {
-            return Err(SessionError::InvalidHeader("first entry is not a session header".into()));
-        }
-        Uuid::parse_str(&self.id).map_err(|_| {
-            SessionError::InvalidHeader(format!("header id must be a valid UUID: {}", self.id))
-        })?;
-        if self.version != CURRENT_SESSION_VERSION {
-            return Err(SessionError::InvalidHeader(format!(
-                "unsupported session version; expected {CURRENT_SESSION_VERSION}"
-            )));
-        }
-        if self.timestamp.trim().is_empty() {
-            return Err(SessionError::InvalidHeader("header timestamp is required".into()));
-        }
-        Ok(self)
-    }
-
-    pub(super) fn canonical_cwd(&self) -> Result<std::path::PathBuf> {
-        let path = std::path::Path::new(&self.cwd);
-        if !path.is_absolute() {
-            return Err(SessionError::InvalidHeader("saved workspace path must be absolute".into()));
-        }
-        Ok(path.components().collect())
-    }
 }

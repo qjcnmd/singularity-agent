@@ -43,6 +43,9 @@ async fn dispatch(
         }
         RpcRequest::DirectoryPick(_) => Err(RpcError::new("目录选择由 Electron 处理。")),
         RpcRequest::AppBootstrap(_) => blocking(move || app.bootstrap()).await,
+        RpcRequest::AppSaveDraft(params) => blocking(move || app.save_draft(&params)).await,
+        RpcRequest::AppRemoveDrafts(params) => blocking(move || app.remove_drafts(&params)).await,
+        RpcRequest::AppSavePrefs(params) => blocking(move || app.save_prefs(&params)).await,
         RpcRequest::SkillsList(params) => blocking(move || app.skills(&params.workspace_root)).await,
         RpcRequest::InstructionsRead(params) => {
             blocking(move || app.read_instructions(params.workspace_root.as_deref())).await
@@ -98,6 +101,10 @@ async fn dispatch(
         }
         RpcRequest::SessionChangedFiles(params) => blocking(move || app.changed_files(&params)).await,
         RpcRequest::SessionFileDiff(params) => blocking(move || app.file_diff(&params)).await,
+        RpcRequest::SessionSearch(params) => blocking(move || app.search_sessions(&params)).await,
+        RpcRequest::SessionSwitchBranch(params) => {
+            blocking(move || app.switch_branch(&params.session_id, &params.entry_id)).await
+        }
         RpcRequest::SessionRewind(params) => blocking(move || app.rewind_session(params)).await,
     }
 }
