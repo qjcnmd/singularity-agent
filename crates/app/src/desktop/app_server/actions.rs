@@ -18,8 +18,8 @@ impl AppServer {
     }
 
     pub(crate) fn submit(&self, params: protocol::SessionTextParams) -> Result<(), RpcError> {
-        let (_, input) = self.parse_session_input(&params.session_id, params.message)?;
         let conversation = self.open_conversation(&params.session_id, true)?;
+        let input = self.parse_conversation_input(&conversation, params.message, Vec::new())?;
         conversation.start(input).map_err(conversation_error)
     }
 
@@ -147,25 +147,32 @@ impl AppServer {
         &self,
         params: protocol::SessionRewindParams,
     ) -> Result<SessionReadResult, RpcError> {
-        let (cwd, input) = self.parse_session_input(&params.session_id, params.message)?;
-        app_core::load_agent_instructions(Path::new(&cwd), &self.home).map_err(RpcError::new)?;
         let conversation = self.open_conversation(&params.session_id, true)?;
+        let saved_images = conversation.saved_images(&params.keep_image_ids).map_err(catalog_error)?;
+        let retained_images = saved_images
+            .iter()
+            .map(agent::session::SavedImage::to_input_image)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(RpcError::new)?;
+        let input = self.parse_conversation_input(&conversation, params.message, retained_images)?;
+        app_core::load_agent_instructions(Path::new(&conversation.cwd), &self.home).map_err(RpcError::new)?;
         conversation
             .rewind(&params.message_id, input)
             .map(|read| *read)
             .map_err(conversation_error)
     }
 
-    fn parse_session_input(
+    fn parse_conversation_input(
         &self,
-        session_id: &str,
+        conversation: &Conversation,
         input: protocol::MessageInput,
-    ) -> Result<(String, UserInput), RpcError> {
-        let conversation = self.open_conversation(session_id, true)?;
+        retained_images: Vec<agent::agent::InputImage>,
+    ) -> Result<UserInput, RpcError> {
         let skill_expansion =
             agent::agent::SkillExpansion::from_disabled_modules(&conversation.disabled_modules);
-        let parsed = UserInput::from_uploads(
+        UserInput::from_uploads_with_retained(
             input.text,
+            retained_images,
             input.images,
             input.files,
             input.annotations,
@@ -173,8 +180,7 @@ impl AppServer {
             &self.home,
             skill_expansion,
         )
-        .map_err(RpcError::new)?;
-        Ok((conversation.cwd.clone(), parsed))
+        .map_err(RpcError::new)
     }
 }
 

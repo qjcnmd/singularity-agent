@@ -39,6 +39,32 @@ impl UserInput {
         home: &std::path::Path,
         skill_expansion: SkillExpansion,
     ) -> Result<Self, String> {
+        Self::from_uploads_with_retained(
+            text,
+            Vec::new(),
+            images,
+            files,
+            annotations,
+            cwd,
+            home,
+            skill_expansion,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepts both retained session images and newly uploaded images"
+    )]
+    pub fn from_uploads_with_retained(
+        text: String,
+        mut retained_images: Vec<crate::image::InputImage>,
+        images: Vec<protocol::ImageUpload>,
+        files: Vec<String>,
+        annotations: Vec<protocol::MessageAnnotation>,
+        cwd: &std::path::Path,
+        home: &std::path::Path,
+        skill_expansion: SkillExpansion,
+    ) -> Result<Self, String> {
         let mut clean_annotations = Vec::with_capacity(annotations.len());
         for annotation in annotations {
             let message_id = annotation.message_id.trim().to_owned();
@@ -55,7 +81,12 @@ impl UserInput {
                 comment: annotation.comment.trim().to_owned(),
             });
         }
-        if text.trim().is_empty() && images.is_empty() && files.is_empty() && clean_annotations.is_empty() {
+        if text.trim().is_empty()
+            && retained_images.is_empty()
+            && images.is_empty()
+            && files.is_empty()
+            && clean_annotations.is_empty()
+        {
             return Err("输入不能为空。".into());
         }
         let mut seen_files = std::collections::HashSet::new();
@@ -81,10 +112,13 @@ impl UserInput {
             )?,
             SkillExpansion::Disabled => String::new(),
         };
+        for upload in images {
+            retained_images.push(crate::image::InputImage::upload(upload)?);
+        }
         Ok(Self {
             skill_instructions,
             text,
-            images: images.into_iter().map(crate::image::InputImage::upload).collect::<Result<_, _>>()?,
+            images: retained_images,
             files: unique_files,
             annotations: clean_annotations,
         })

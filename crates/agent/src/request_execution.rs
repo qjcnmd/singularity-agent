@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
+const TEXT_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
+const TEXT_DELTA_COALESCE_MAX_BYTES: usize = 4096;
 const MIN_COMPACTION_OUTPUT_FLOOR: u64 = 4096;
 const MIN_COMPACTION_OUTPUT_CEIL: u64 = 8192;
 const OUTPUT_BUDGET_SAFETY_FLOOR: u64 = 512;
@@ -64,31 +66,18 @@ pub(crate) async fn execute_request(
         }
         let id = crate::session::new_entry_id();
         let started = Instant::now();
-        let mut first_token = None;
-        let response = provider
-            .complete_stream(request, cancellation, &mut |event| {
-                first_token.get_or_insert_with(Instant::now);
-                if purpose == RequestPurpose::Generation {
-                    match event {
-                        ProviderStreamEvent::OutputTextDelta { delta } => {
-                            on_event(AgentEvent::Turn(TurnEvent::TextDelta {
-                                item_id: crate::session::text_item_id(&id, 0),
-                                thinking: false,
-                                delta,
-                            }));
-                        }
-                        ProviderStreamEvent::ReasoningTextDelta { delta } => {
-                            on_event(AgentEvent::Turn(TurnEvent::TextDelta {
-                                item_id: crate::session::thinking_item_id(&id, 0),
-                                thinking: true,
-                                delta,
-                            }));
-                        }
-                        ProviderStreamEvent::ToolCallDelta => {}
-                    }
-                }
-            })
-            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut emit = move |event| {
+            let _ = tx.send((Instant::now(), event));
+        };
+        let (response, first_token) = drive_coalesced_stream(
+            provider.complete_stream(request, cancellation, &mut emit),
+            &mut rx,
+            &id,
+            purpose,
+            on_event,
+        )
+        .await;
         let finished = Instant::now();
         let error = response.error().cloned();
         let retry = attempt < 3
@@ -195,6 +184,119 @@ pub(crate) async fn execute_request(
         });
     }
     unreachable!("the last attempt returns its response or error")
+}
+
+async fn drive_coalesced_stream<T, F>(
+    stream_fut: F,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(Instant, ProviderStreamEvent)>,
+    entry_id: &str,
+    purpose: RequestPurpose,
+    on_event: &mut (dyn FnMut(AgentEvent) + Send),
+) -> (T, Option<Instant>)
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(stream_fut);
+    let mut first_token = None;
+    let mut coalescer = TextDeltaCoalescer::new(entry_id, tokio::time::Instant::now());
+    let response = loop {
+        let sleep = async {
+            match coalescer.deadline() {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            Some((at, event)) = rx.recv() => {
+                first_token.get_or_insert(at);
+                handle_stream_event(purpose, event, &mut coalescer, on_event);
+            }
+            () = sleep => coalescer.flush(on_event),
+            response = &mut stream_fut => break response,
+        }
+    };
+    while let Ok((at, event)) = rx.try_recv() {
+        first_token.get_or_insert(at);
+        handle_stream_event(purpose, event, &mut coalescer, on_event);
+    }
+    coalescer.flush(on_event);
+    (response, first_token)
+}
+
+fn handle_stream_event(
+    purpose: RequestPurpose,
+    event: ProviderStreamEvent,
+    coalescer: &mut TextDeltaCoalescer<'_>,
+    on_event: &mut (dyn FnMut(AgentEvent) + Send),
+) {
+    if purpose != RequestPurpose::Generation {
+        return;
+    }
+    match event {
+        ProviderStreamEvent::OutputTextDelta { delta } => coalescer.push(false, delta, on_event),
+        ProviderStreamEvent::ReasoningTextDelta { delta } => coalescer.push(true, delta, on_event),
+        ProviderStreamEvent::ToolCallDelta => coalescer.flush(on_event),
+    }
+}
+
+struct TextDeltaCoalescer<'a> {
+    entry_id: &'a str,
+    pending: Option<(bool, String)>,
+    emitted: [bool; 2],
+    last_flush: tokio::time::Instant,
+}
+
+impl<'a> TextDeltaCoalescer<'a> {
+    fn new(entry_id: &'a str, now: tokio::time::Instant) -> Self {
+        Self {
+            entry_id,
+            pending: None,
+            emitted: [false; 2],
+            last_flush: now,
+        }
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending.as_ref().map(|_| self.last_flush + TEXT_DELTA_COALESCE_INTERVAL)
+    }
+
+    fn push(&mut self, thinking: bool, delta: String, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.pending.as_ref().is_some_and(|(current, _)| *current != thinking) {
+            self.flush(on_event);
+        }
+        let first = !self.emitted[usize::from(thinking)];
+        let buf = match &mut self.pending {
+            Some((_, buf)) => {
+                buf.push_str(&delta);
+                buf
+            }
+            slot @ None => &mut slot.insert((thinking, delta)).1,
+        };
+        if first
+            || buf.len() >= TEXT_DELTA_COALESCE_MAX_BYTES
+            || self.last_flush.elapsed() >= TEXT_DELTA_COALESCE_INTERVAL
+        {
+            self.flush(on_event);
+        }
+    }
+
+    fn flush(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        let Some((thinking, delta)) = self.pending.take() else {
+            return;
+        };
+        self.emitted[usize::from(thinking)] = true;
+        self.last_flush = tokio::time::Instant::now();
+        let item_id = if thinking {
+            crate::session::thinking_item_id(self.entry_id, 0)
+        } else {
+            crate::session::text_item_id(self.entry_id, 0)
+        };
+        on_event(AgentEvent::Turn(TurnEvent::TextDelta { item_id, thinking, delta }));
+    }
 }
 
 fn retry_backoff_delay(attempt: u32) -> Duration {
