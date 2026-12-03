@@ -4,20 +4,19 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -b && tsc -p tsconfig.desktop.json && vite build",
-    "lint": "oxlint -c .oxlintrc.json --deny-warnings src desktop e2e",
-    "typecheck": "tsc -b && tsc -p tsconfig.desktop.json --noEmit",
-    "start": "electron .",
-    "prepare:runtime": "node desktop/prepare.mjs",
-    "package": "electron-builder --config electron-builder.json --win --dir",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint -c .oxlintrc.json --deny-warnings src e2e",
+    "typecheck": "tsc -b",
+    "start": "cargo run --locked -p app --bin singularity-desktop",
     "test:unit": "node --test e2e/unit.test.mjs",
-    "test:e2e": "node --test e2e/unit.test.mjs && node e2e/smoke.mjs"
+    "test:e2e": "node e2e/smoke.mjs"
   },
   "dependencies": {
     "@shikijs/core": "4.4.3",
     "@shikijs/engine-javascript": "4.4.3",
     "@shikijs/langs": "4.4.3",
     "@shikijs/themes": "4.4.3",
+    "@tauri-apps/api": "2.13.0",
     "katex": "0.18.7",
     "lucide-react": "1.42.0",
     "mermaid": "12.1.0",
@@ -34,8 +33,6 @@
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.1.1",
-    "electron": "44.5.0",
-    "electron-builder": "26.15.3",
     "oxlint": "^1.94.0",
     "playwright-core": "^1.65.1",
     "typescript": "7.0.2",
@@ -44,7 +41,6 @@
   "overrides": {
     "katex": "$katex"
   },
-  "main": "desktop-dist/desktop/main.js",
   "description": "Singularity desktop coding agent",
   "author": "Singularity",
   "license": "MIT"

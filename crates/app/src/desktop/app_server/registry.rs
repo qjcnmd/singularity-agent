@@ -427,7 +427,7 @@ impl RegistryActor {
 async fn stop(session: Arc<Conversation>) {
     if let Err(error) = session.stop().await {
         tracing::warn!(%error, "session shutdown reported an error");
-        eprintln!("{}: {error}", crate::PROGRAM_NAME);
+        eprintln!("{}: {error}", app_core::identity::APP_SLUG);
     }
 }
 

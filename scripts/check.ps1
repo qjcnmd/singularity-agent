@@ -4,7 +4,7 @@
 .PARAMETER Scope
     Check scope: rust, protocol, desktop, size, arch, or all (default: all).
 .PARAMETER SkipE2E
-    Skip the Electron Playwright smoke test in desktop/all scopes.
+    Skip the desktop WebView2 Playwright smoke test in desktop/all scopes.
 .PARAMETER Check
     Run in read-only mode without modifying working-tree files (cargo fmt --check, export_types --check).
 #>
@@ -41,7 +41,6 @@ function Test-ProdSourcePath([string]$RelPath) {
     $p = $RelPath.Replace('\', '/')
     if ($p -match '(^|/)(tests|e2e|node_modules|dist)(/|$)') { return $false }
     ($p -match '^crates/[^/]+/src/.+\.rs$' -and $p -notmatch '(^|/)property_tests\.rs$') -or
-        ($p -match '^apps/desktop/desktop/.+\.(ts|tsx|cts)$') -or
         ($p -match '^apps/desktop/src/.+\.(ts|tsx)$' -and $p -ne 'apps/desktop/src/protocol.generated.ts') -or
         ($p -match '^apps/desktop/src/styles/.+\.css$') -or
         ($p -match '^scripts/.+\.ps1$')
@@ -87,7 +86,7 @@ function Invoke-SizeCheck {
     $batchFileWarnCount = 20
     $batchNetWarnLines = 500
 
-    $roots = @('crates', 'apps/desktop/desktop', 'apps/desktop/src', 'scripts')
+    $roots = @('crates', 'apps/desktop/src', 'scripts')
     $files = @(Get-ChildItem -Path $roots -Recurse -File | ForEach-Object {
         $rel = Get-RepoRelativePath $repoRoot $_.FullName
         if (Test-ProdSourcePath $rel) {
@@ -338,6 +337,15 @@ try {
         }
     }
 
+    if ($Scope -in @('desktop', 'all')) {
+        Invoke-Step 'Lint desktop sources' {
+            npm --prefix apps/desktop run lint
+        }
+        Invoke-Step 'Build desktop assets (strict TypeScript + Vite)' {
+            npm --prefix apps/desktop run build
+        }
+    }
+
     if ($Scope -in @('rust', 'all')) {
         if ($Check) {
             Invoke-Step 'Check Rust workspace formatting' {
@@ -356,23 +364,12 @@ try {
         }
     }
 
-    if ($Scope -in @('desktop', 'all')) {
-        Invoke-Step 'Lint desktop sources' {
-            npm --prefix apps/desktop run lint
+    if ($Scope -in @('desktop', 'all') -and -not $SkipE2E) {
+        Invoke-Step 'Build Tauri desktop binary' {
+            cargo build -p app --bin singularity-desktop --locked
         }
-        Invoke-Step 'Build desktop assets (strict TypeScript + Vite)' {
-            npm --prefix apps/desktop run build
-        }
-        if (-not $SkipE2E) {
-            Invoke-Step 'Build Rust AppServer binary' {
-                cargo build -p app --locked
-            }
-            Invoke-Step 'Prepare desktop runtime binary' {
-                npm --prefix apps/desktop run prepare:runtime
-            }
-            Invoke-Step 'Run desktop E2E smoke suite' {
-                npm --prefix apps/desktop run test:e2e
-            }
+        Invoke-Step 'Run desktop E2E smoke suite' {
+            npm --prefix apps/desktop run test:e2e
         }
     }
 

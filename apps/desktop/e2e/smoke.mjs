@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { _electron as electron } from 'playwright-core'
+import { chromium } from 'playwright-core'
 
 import {
   createGate,
@@ -15,9 +15,6 @@ import {
   messagesToolEvents,
   startMockModelServer,
 } from './mock-model-server.mjs'
-
-const require = createRequire(import.meta.url)
-const electronExecutable = require('electron')
 
 const here = dirname(fileURLToPath(import.meta.url))
 const desktopDir = resolve(here, '..')
@@ -31,8 +28,24 @@ const customExe = packagedArg
     ? resolve(exeArg.slice('--exe='.length))
     : null
 
-function createIsolatedEnv(baseUrl) {
-  const root = mkdtempSync(join(tmpdir(), 'singularity-e2e-'))
+function desktopExecutable() {
+  if (customExe) return customExe
+  const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps', '--locked'], {
+    cwd: desktopDir,
+    encoding: 'utf8',
+  }))
+  return join(metadata.target_directory, 'debug', 'singularity-desktop.exe')
+}
+
+async function reserveCdpPort() {
+  const listener = createServer().listen(0, '127.0.0.1')
+  await once(listener, 'listening')
+  const { port } = listener.address()
+  await new Promise(resolve => listener.close(resolve))
+  return port
+}
+
+function createIsolatedEnv(root, baseUrl) {
   const home = join(root, 'home')
   const workspace = join(root, 'workspace')
   mkdirSync(home, { recursive: true })
@@ -80,49 +93,47 @@ function createIsolatedEnv(baseUrl) {
     'utf8',
   )
 
-  const appData = process.env.APPDATA || join(process.env.USERPROFILE || tmpdir(), 'AppData', 'Roaming')
-  const userDataDir = join(
-    appData,
-    'Singularity',
-    createHash('sha256').update(resolve(home).toLowerCase()).digest('hex').slice(0, 16),
-  )
-
-  return {
-    root,
-    home,
-    workspace,
-    userDataDir,
-    cleanup() {
-      for (const dir of [root, userDataDir]) {
-        for (let i = 0; i < 6; i += 1) {
-          try {
-            rmSync(dir, { recursive: true, force: true })
-            break
-          } catch {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
-          }
-        }
-      }
-    },
-  }
+  return { home, workspace }
 }
 
-async function launchWindow(home, newWorkspace) {
-  const env = { ...process.env, SINGULARITY_HOME: home, SINGULARITY_LOG: 'warn' }
-  delete env.ELECTRON_RUN_AS_NODE
-  const app = customExe
-    ? await electron.launch({ executablePath: customExe, env })
-    : await electron.launch({
-        executablePath: electronExecutable,
-        args: [desktopDir],
-        cwd: desktopDir,
-        env,
-      })
+async function launchWindow({ executable, home, cdpPort }, newWorkspace) {
+  const child = spawn(executable, {
+    cwd: dirname(executable),
+    env: { ...process.env, SINGULARITY_HOME: home, SINGULARITY_CDP_PORT: String(cdpPort), SINGULARITY_LOG: 'warn' },
+    stdio: 'inherit',
+  })
+  let exitStatus
+  const exited = new Promise(resolve => {
+    const recordExit = status => { exitStatus = status; resolve(status) }
+    child.once('error', error => recordExit({ error }))
+    child.once('exit', (code, signal) => recordExit({ code, signal }))
+  })
+  let browser
+  const dispose = async () => {
+    if (!exitStatus) child.kill()
+    await exited
+    await browser?.close()
+  }
   try {
-    const page = await app.firstWindow()
-    await page.waitForLoadState('domcontentloaded')
+    const endpoint = `http://127.0.0.1:${cdpPort}/json/version`
+    const deadline = performance.now() + 20_000
+    do {
+      if (exitStatus) throw exitStatus.error ?? new Error(`Desktop exited during launch (${exitStatus.code ?? exitStatus.signal})`)
+      const response = await fetch(endpoint, { signal: AbortSignal.timeout(1000) }).catch(() => null)
+      if (response?.ok) {
+        const { webSocketDebuggerUrl } = await response.json()
+        browser = await chromium.connectOverCDP(webSocketDebuggerUrl, { noDefaults: true, timeout: 20_000 })
+        break
+      }
+      await delay(100)
+    } while (performance.now() < deadline)
+    assert.ok(browser, `WebView2 CDP endpoint did not start at ${endpoint}`)
+
+    const context = browser.contexts()[0]
+    const page = context.pages()[0] ?? await context.waitForEvent('page', { timeout: 20_000 })
+    await page.waitForFunction(() => typeof window.__TAURI_INTERNALS__?.invoke === 'function', undefined, { timeout: 20_000 })
     if (newWorkspace) {
-      const added = await page.evaluate(root => window.desktop.rpc({ method: 'workspace.add', params: { root } }), newWorkspace)
+      const added = await desktopRpc(page, { method: 'workspace.add', params: { root: newWorkspace } })
       assert.equal(added.type, 'success', JSON.stringify(added))
     }
     await page.getByRole('button', { name: /在 workspace 新建任务/ }).waitFor({ state: 'visible', timeout: 20_000 })
@@ -130,11 +141,38 @@ async function launchWindow(home, newWorkspace) {
       await page.getByRole('button', { name: /在 workspace 新建任务/ }).click()
       await page.getByLabel('任务说明').waitFor({ state: 'visible', timeout: 20_000 })
     }
-    return { app, page }
+    return {
+      page,
+      dispose,
+      async close() {
+        let quitError
+        void page.evaluate(() => window.__TAURI_INTERNALS__.invoke('desktop_quit')).catch(error => { quitError = error })
+        try {
+          const status = await Promise.race([exited, delay(20_000, null, { ref: false })])
+          if (!status) throw new Error('Desktop did not exit after desktop_quit', { cause: quitError })
+          if (status.error) throw status.error
+          assert.equal(status.code, 0, `Desktop did not exit cleanly (${status.signal ?? status.code})`)
+        } finally {
+          await dispose()
+        }
+      },
+    }
   } catch (error) {
-    await app.close().catch(() => {})
+    await dispose().catch(() => {})
     throw error
   }
+}
+
+function desktopRpc(page, request) {
+  return page.evaluate(input => window.__TAURI_INTERNALS__.invoke('desktop_rpc', { request: input }), request)
+}
+
+async function reloadWindow(page) {
+  await Promise.all([
+    page.waitForEvent('framenavigated', { predicate: frame => frame === page.mainFrame(), timeout: 20_000 }),
+    page.keyboard.press('Control+r'),
+  ])
+  await page.waitForLoadState('domcontentloaded')
 }
 
 async function waitForIdle(page) {
@@ -157,11 +195,11 @@ async function waitForPersistence(check, description) {
 }
 
 async function waitForDraftPersisted(page, expectedText) {
-  await waitForPersistence(() => page.evaluate(async text => {
-    const response = await window.desktop.rpc({ method: 'app.bootstrap', params: {} })
+  await waitForPersistence(async () => {
+    const response = await desktopRpc(page, { method: 'app.bootstrap', params: {} })
     const draft = response.result?.drafts?.['new-task']
-    return draft?.text === text && draft.images?.[0]?.name === 'draft.png'
-  }, expectedText), 'Draft text and image were not persisted')
+    return draft?.text === expectedText && draft.images?.[0]?.name === 'draft.png'
+  }, 'Draft text and image were not persisted')
 }
 
 async function selectAssistantPhrase(page, phrase) {
@@ -201,7 +239,8 @@ async function runPackagedSmoke(page, mock) {
   )
   await submitPrompt(page, 'packaged smoke prompt')
   await page.getByText('PACKAGED_SMOKE_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
-  await page.reload()
+  await waitForIdle(page)
+  await reloadWindow(page)
   await page.getByText('PACKAGED_SMOKE_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
   mock.assertQueueDrained()
 }
@@ -290,7 +329,7 @@ async function runStage1RichRendering(page, mock) {
   await filePanel.getByRole('button', { name: '关闭 Changes' }).click()
   await filePanel.waitFor({ state: 'hidden', timeout: 10_000 })
 
-  await page.reload()
+  await reloadWindow(page)
   await page.getByText('RICH_RENDER_MARKER').waitFor({ state: 'visible', timeout: 20_000 })
 }
 
@@ -333,7 +372,7 @@ async function runStage2AnnotationAndRewind(page, mock) {
   await waitForIdle(page)
   assert.equal(await page.getByText(/ORIGINAL_REPLY_TO_REPLACE/).count(), 0, 'rewound old reply must be replaced')
 
-  await page.reload()
+  await reloadWindow(page)
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
   await page.getByText('edited user prompt after rewind').waitFor({ state: 'visible', timeout: 10_000 })
   assert.equal(await page.getByText(/ORIGINAL_REPLY_TO_REPLACE/).count(), 0)
@@ -353,11 +392,9 @@ async function runStage2AnnotationAndRewind(page, mock) {
 
 async function runStage3RestartAndRunPanel(ctx, env, mock) {
   console.log('  [3/5] cold restart & RunPanel (Context lazy load, Todos, Compact -> Confirm)')
-  await ctx.app.close()
-  const restarted = await launchWindow(env.home)
-  ctx.app = restarted.app
-  ctx.page = restarted.page
-  const { page } = ctx
+  await ctx.window.close()
+  ctx.window = await launchWindow(env)
+  const { page } = ctx.window
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.locator('.session-main').first().click()
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
@@ -432,10 +469,8 @@ async function runStage4MultiSessionAndRecovery(page, mock) {
   await page.getByText('SESSION_B_CLEAN_REPLY').waitFor({ state: 'visible', timeout: 15_000 })
   gateABeforeDelta.release()
   await deltaTransmitted.promise
-  await page.evaluate(async () => {
-    await window.desktop.rpc({ method: 'model.read', params: {} })
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-  })
+  await desktopRpc(page, { method: 'model.read', params: {} })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   assert.equal(await page.getByText('SESSION_A_STREAM_SHOULD_NOT_LEAK').count(), 0, 'session A text must not leak into session B')
 
   await page.getByRole('button', { name: /正在运行/ }).first().click()
@@ -502,10 +537,11 @@ async function runStage5PersistenceAndSettings(page) {
   await page.getByRole('button', { name: '新建任务', exact: true }).click()
   const composer = page.getByLabel('任务说明')
   await composer.fill('UNSENT_DRAFT_SURVIVES_RELOAD')
-  await page.locator('input[type=file]').setInputFiles({
-    name: 'draft.png',
-    mimeType: 'image/png',
-    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
+  await composer.evaluate(element => {
+    const bytes = Uint8Array.fromBase64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')
+    const clipboardData = new DataTransfer()
+    clipboardData.items.add(new File([bytes], 'draft.png', { type: 'image/png' }))
+    element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
   })
   await waitForDraftPersisted(page, 'UNSENT_DRAFT_SURVIVES_RELOAD')
   await page.locator('.session-main').first().click()
@@ -514,12 +550,12 @@ async function runStage5PersistenceAndSettings(page) {
 
   await page.getByRole('button', { name: '设置' }).click()
   await page.getByRole('radio', { name: '深色' }).click()
-  await waitForPersistence(() => page.evaluate(async () => {
-    const response = await window.desktop.rpc({ method: 'app.bootstrap', params: {} })
+  await waitForPersistence(async () => {
+    const response = await desktopRpc(page, { method: 'app.bootstrap', params: {} })
     return response.result?.uiPrefs?.theme === 'dark'
-  }), 'Dark theme was not persisted')
+  }, 'Dark theme was not persisted')
   await page.getByRole('button', { name: '关闭设置' }).click()
-  await page.reload()
+  await reloadWindow(page)
   await page.getByLabel('任务说明').waitFor({ state: 'visible', timeout: 20_000 })
   await page.waitForFunction(
     expected => {
@@ -582,48 +618,54 @@ async function runStage5PersistenceAndSettings(page) {
   await page.keyboard.press('Escape')
 }
 
-async function runFullSmoke(initialApp, initialPage, env, mock) {
-  const ctx = { app: initialApp, page: initialPage }
-  try {
-    await runStage1RichRendering(ctx.page, mock)
-    await runStage2AnnotationAndRewind(ctx.page, mock)
-    await runStage3RestartAndRunPanel(ctx, env, mock)
-    await runStage4MultiSessionAndRecovery(ctx.page, mock)
-    await runStage5PersistenceAndSettings(ctx.page)
-    mock.assertQueueDrained()
-    return ctx.app
-  } catch (error) {
-    await ctx.app.close().catch(() => {})
-    throw error
+async function runFullSmoke(ctx, env, mock) {
+  await runStage1RichRendering(ctx.window.page, mock)
+  await runStage2AnnotationAndRewind(ctx.window.page, mock)
+  await runStage3RestartAndRunPanel(ctx, env, mock)
+  await runStage4MultiSessionAndRecovery(ctx.window.page, mock)
+  await runStage5PersistenceAndSettings(ctx.window.page)
+  mock.assertQueueDrained()
+}
+
+async function removeDirWithRetry(dir) {
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (attempt === 24) throw error
+      await delay(200)
+    }
   }
 }
 
 async function main() {
+  const executable = desktopExecutable()
+  const cdpPort = await reserveCdpPort()
   const mock = await startMockModelServer()
-  const env = createIsolatedEnv(mock.baseUrl)
-  let app = null
+  const ctx = { window: null }
+  let root
   try {
+    root = mkdtempSync(join(tmpdir(), 'singularity-e2e-'))
+    const env = { ...createIsolatedEnv(root, mock.baseUrl), executable, cdpPort }
     console.log(
       packagedOnly
-        ? `Running packaged E2E smoke: ${customExe}`
-        : customExe
-          ? `Running full desktop E2E smoke via executable: ${customExe}`
-          : 'Running desktop E2E smoke suite...',
+        ? `Running packaged E2E smoke: ${executable}`
+        : `Running full desktop E2E smoke: ${executable}`,
     )
-    const launched = await launchWindow(env.home, env.workspace)
-    app = launched.app
+    ctx.window = await launchWindow(env, env.workspace)
     if (packagedOnly) {
-      await runPackagedSmoke(launched.page, mock)
+      await runPackagedSmoke(ctx.window.page, mock)
     } else {
-      app = await runFullSmoke(launched.app, launched.page, env, mock)
+      await runFullSmoke(ctx, env, mock)
     }
+    await ctx.window.close()
+    ctx.window = null
     console.log('Desktop E2E smoke passed.')
   } finally {
-    if (app) {
-      await app.close().catch(() => {})
-    }
+    await ctx.window?.dispose().catch(() => {})
     await mock.close().catch(() => {})
-    env.cleanup()
+    if (root) await removeDirWithRetry(root)
   }
 }
 

@@ -6,13 +6,13 @@
 
 ### 系统要求
 - **操作系统**：Windows 10 / 11 (x86-64)
+- **WebView2**：需要 Microsoft Edge WebView2 Evergreen Runtime。系统缺少时安装 [微软提供的 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download)。
 - **必备工具**：[Git for Windows](https://git-scm.com/download/win)（Agent 依赖 `bash.exe` 执行命令与搜索；请确保 `bash.exe` 或 Git `bin` 目录位于系统 `PATH`）
 - **可选依赖**：根据被开发项目的需要，安装对应语言工具链（如 Node.js、Python、Rust、`ripgrep` 等）
 
 ### 运行
-1. 把发布包解压到任意本地目录，保留完整目录，运行时不需要另装 Node.js。
-2. 双击运行 `Singularity.exe`。不需要配置端口或网络代理。
-   - **窗口行为**：点击窗口关闭按钮会最小化至系统托盘，后台任务继续执行；右键托盘图标选择“退出”可完全结束程序。
+1. 将 `singularity-desktop.exe` 放在任意本地目录并双击运行。发布文件包含界面资源和应用服务。
+   - **窗口行为**：关闭窗口将其隐藏到系统托盘，后台任务继续执行。再次启动同一数据目录会显示已有窗口。右键托盘图标选择“退出”可完全结束程序。
    - **快捷键**：<kbd>Ctrl</kbd> + <kbd>R</kbd> 重新加载界面，不会中断正在运行的任务。
 
 ## 模型配置
@@ -151,6 +151,7 @@ description: 审查代码改动并生成专业建议
 | `config.json` | 模型提供方配置、API Key、模型元数据、默认模型选择与联网搜索配置（`web_search`） |
 | `mcp.json` | MCP 服务器列表、环境变量与请求头 |
 | `singularity.db` | 已登记项目、全部会话分支与搜索索引、草稿和界面偏好。运行中 SQLite 可在旁边生成 WAL 和共享内存文件 |
+| `webview/` | 此数据目录对应的 WebView2 用户数据 |
 | `sessions/images/<id>/` | 各任务中发送或读取的图片文件 |
 | `sessions/outputs/<id>/` | 各任务的完整超长工具输出 |
 | `logs/singularity.log` | 后端结构化诊断日志（单文件 5 MiB 自动滚动保留 3 份，可用 `SINGULARITY_LOG` / `RUST_LOG` 调整级别） |

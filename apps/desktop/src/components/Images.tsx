@@ -1,36 +1,65 @@
-import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent, type Ref } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { useEffect, useEffectEvent, useId, useRef, useState, type ClipboardEvent, type Ref } from 'react'
 import { FileText, X } from 'lucide-react'
-import type { ImageAttachment } from '../protocol'
-import { appStore } from '../appStore'
+import type { ImageAttachment, ImageUpload } from '../protocol'
+import { actionOrigin, appStore } from '../appStore'
+import { restoreImage } from '../drafts'
 import { errorMessage } from '../rpcClient'
 import { pathBaseName } from '../workspace'
 import { Dialog } from './Dialog'
 
 export function useAttachmentInput(addImages: (images: File[]) => void, addFiles: (paths: string[]) => void, disabled = false) {
-  const input = useRef<HTMLInputElement>(null)
-  const receive = (files: File[]) => {
-    if (disabled) return false
-    const images = files.filter(file => file.type.startsWith('image/'))
-    const paths = files.filter(file => !file.type.startsWith('image/')).map(file => window.desktop.pathForFile(file)).filter(path => path !== '')
+  const card = useRef<HTMLDivElement>(null)
+  const report = (error: unknown) => appStore.reportError(new Error(errorMessage(error)), actionOrigin.attachments)
+  const receivePaths = async (paths: string[]) => {
+    const results = await Promise.allSettled(paths.map(async path => {
+      const image = await invoke<ImageUpload | null>('desktop_read_attachment', { path })
+      return image === null ? path : restoreImage(image)
+    }))
+    const images: File[] = []
+    const files: string[] = []
+    for (const result of results) {
+      if (result.status === 'rejected') report(result.reason)
+      else if (typeof result.value === 'string') files.push(result.value)
+      else images.push(result.value)
+    }
     if (images.length) addImages(images)
-    if (paths.length) addFiles(paths)
-    return images.length + paths.length > 0
+    if (files.length) addFiles(files)
   }
-  const handlers = {
-    onPaste(event: ClipboardEvent) {
-      if (receive([...event.clipboardData.files])) event.preventDefault()
-    },
-    onDragOver(event: DragEvent) {
-      if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = disabled ? 'none' : 'copy' }
-    },
-    onDrop(event: DragEvent) {
-      if (event.dataTransfer.files.length) { event.preventDefault(); receive([...event.dataTransfer.files]) }
-    },
+  const receiveDrop = useEffectEvent((paths: string[]) => { if (!disabled) void receivePaths(paths) })
+  useEffect(() => {
+    let active = true
+    let cleaned = false
+    const registration = getCurrentWebviewWindow().onDragDropEvent(({ payload }) => {
+      if (!active || payload.type !== 'drop') return
+      const { x, y } = payload.position
+      const scale = window.devicePixelRatio
+      if (card.current?.contains(document.elementFromPoint(x / scale, y / scale))) receiveDrop(payload.paths)
+    }).catch(error => {
+      console.error('无法监听工作台文件拖放', error)
+      return undefined
+    })
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      active = false
+      void registration.then(unlisten => unlisten?.())
+    }
+    window.addEventListener('pagehide', cleanup)
+    return () => {
+      window.removeEventListener('pagehide', cleanup)
+      cleanup()
+    }
+  }, [])
+  const onPaste = (event: ClipboardEvent) => {
+    if (disabled) return
+    const images = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'))
+    if (!images.length) return
+    event.preventDefault()
+    addImages(images)
   }
-  const picker = <input ref={input} type="file" multiple hidden disabled={disabled} onChange={event => {
-      receive([...event.currentTarget.files ?? []]); event.currentTarget.value = ''
-    }} />
-  return { handlers, picker, open: () => input.current?.click(), disabled }
+  return { card, onPaste, open: () => { void invoke<string[]>('desktop_pick_files').then(receivePaths).catch(report) }, disabled }
 }
 
 const fileKeys = new WeakMap<File, string>()

@@ -132,10 +132,12 @@ export class DraftStore {
   }
 }
 
-function restoreImage({ name, dataUrl }: ImageUpload): File {
+export function restoreImage({ name, dataUrl }: ImageUpload): File {
   const match = /^data:([^;]+);base64,(.*)$/.exec(dataUrl)
   if (!match) throw new Error('草稿图片格式无效。')
-  const bytes = Uint8Array.fromBase64(match[2])
+  const decoded = atob(match[2])
+  const bytes = new Uint8Array(decoded.length)
+  for (let index = 0; index < decoded.length; index += 1) bytes[index] = decoded.charCodeAt(index)
   return new File([bytes], name, { type: match[1] })
 }
 

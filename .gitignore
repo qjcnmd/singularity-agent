@@ -5,12 +5,11 @@ work/
 AGENTS.local.md
 
 target/
+/crates/app/gen/
 node_modules/
 *.tsbuildinfo
 /dist/
 /apps/desktop/dist/
-/apps/desktop/desktop-dist/
-/apps/desktop/desktop-runtime/
 /apps/desktop/release/
 /apps/desktop/release-audit/
 /apps/desktop/release-ui/

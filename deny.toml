@@ -17,6 +17,7 @@ allow-wildcard-paths = true
 confidence-threshold = 0.93
 unused-allowed-license = "deny"
 allow = [
+    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
@@ -24,8 +25,10 @@ allow = [
     "ISC",
     "LGPL-2.1-or-later",
     "MIT",
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
+    "Zlib",
 ]
 
 [sources]
