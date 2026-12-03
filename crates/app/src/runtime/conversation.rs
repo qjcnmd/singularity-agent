@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent::agent::{InputImage, QueuedInput, UserInput};
+use agent::agent::{QueuedInput, UserInput};
 use agent::session::{SavedImage, SessionError, lock_writer};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,7 @@ struct Operation {
     turn_id: String,
     started_at: Option<String>,
     token: CancellationToken,
+    user_stopped: Arc<AtomicBool>,
     questions: Arc<agent::agent::UserQuestions>,
     selection: protocol::ModelSelection,
 }
@@ -131,11 +132,16 @@ impl Conversation {
         self.call(|actor| actor.status()).await
     }
 
-    pub(crate) async fn start_result(&self) -> Result<protocol::SessionStartResult, ConversationError> {
-        self.ordered(|actor, reply| {
-            let _ = reply.send(actor.start_result());
-        })
-        .await
+    pub(crate) fn start_initial(
+        &self,
+        input: UserInput,
+    ) -> oneshot::Receiver<Result<protocol::SessionStartResult, ConversationError>> {
+        let (reply, response) = oneshot::channel();
+        let _ = self.mailbox.send(Command::Run(Box::new(move |actor| {
+            let result = actor.start(input).map(|()| actor.start_result());
+            let _ = reply.send(result);
+        })));
+        response
     }
 
     pub(crate) async fn read(&self) -> Result<protocol::SessionReadResult, SessionError> {
@@ -145,20 +151,16 @@ impl Conversation {
     }
 
     pub(crate) async fn pending_image_data(&self, image_id: &str) -> Option<String> {
-        let image_id = image_id.to_owned();
-        let image: InputImage = self
-            .call(move |actor| {
-                let inbox = actor.resources.steering_inbox.lock().expect("turn inbox lock poisoned");
-                inbox
-                    .pending()
-                    .iter()
-                    .filter_map(QueuedInput::user_input)
-                    .flat_map(|input| &input.images)
-                    .find(|image| image.attachment.id == image_id)
-                    .cloned()
-            })
-            .await
-            .ok()??;
+        let image = {
+            let inbox = self.resources.steering_inbox.lock().expect("turn inbox lock poisoned");
+            inbox
+                .pending()
+                .iter()
+                .filter_map(QueuedInput::user_input)
+                .flat_map(|input| &input.images)
+                .find(|image| image.attachment.id == image_id)
+                .cloned()
+        }?;
         Some(
             tokio::task::spawn_blocking(move || image.data_url())
                 .await
@@ -187,7 +189,7 @@ impl Conversation {
     ) -> Result<(), ConversationError> {
         let item_id = item_id.to_owned();
         self.call(move |actor| match &actor.state.turn {
-            TurnLifecycle::Running(token) if !token.is_cancelled() => {
+            TurnLifecycle::Running { token, .. } if !token.is_cancelled() => {
                 actor.state.questions.answer(&item_id, answers).map_err(ConversationError::Message)
             }
             _ => Err(ConversationError::Message("该任务已停止等待回答。".into())),
@@ -202,16 +204,7 @@ impl Conversation {
     pub(crate) async fn start(&self, input: UserInput) -> Result<(), ConversationError> {
         let (reply, response) = oneshot::channel();
         self.mailbox
-            .send(Command::Run(Box::new(move |actor| {
-                let start: Action = Box::new(move |actor| {
-                    let _ = reply.send(actor.start(input));
-                });
-                if actor.state.turn.is_busy() || actor.state.closing {
-                    start(actor);
-                } else {
-                    actor.order(start);
-                }
-            })))
+            .send(Command::Run(Box::new(move |actor| actor.submit(input, reply))))
             .map_err(|_| ConversationError::Busy)?;
         response.await.map_err(|_| ConversationError::Busy)?
     }
@@ -249,8 +242,8 @@ impl Conversation {
             .await?
     }
 
-    pub(crate) async fn invalidate_prefix(&self) {
-        let _ = self.call(|actor| actor.resources.prefix_cache.invalidate()).await;
+    pub(crate) fn invalidate_prefix(&self) {
+        self.resources.prefix_cache.invalidate();
     }
 
     pub(crate) async fn rewind(

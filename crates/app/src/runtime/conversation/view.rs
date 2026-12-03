@@ -74,7 +74,7 @@ impl SessionActor {
             context_usage,
             model_usage: self.view.usage.has_metrics().then(|| self.view.usage.clone()),
             pending_question: match &self.state.turn {
-                TurnLifecycle::Running(_) => self.state.questions.pending(),
+                TurnLifecycle::Running { .. } => self.state.questions.pending(),
                 TurnLifecycle::Idle => None,
             },
             pending_messages: self

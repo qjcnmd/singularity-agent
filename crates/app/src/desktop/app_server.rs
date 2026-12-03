@@ -17,7 +17,7 @@ use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEn
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use self::registry::{Command, RegistryActor, SessionLease};
+use self::registry::{Command, RegistryActor};
 use super::stream_hub::StreamHub;
 
 pub(crate) struct AppServer {
@@ -126,15 +126,13 @@ impl AppServer {
     }
 
     async fn invalidate_session_prefixes(&self) -> Result<(), RpcError> {
-        let sessions = self
-            .request(|actor, reply| {
-                let _ = reply.send(Ok(actor.sessions()));
-            })
-            .await?;
-        for conversation in sessions {
-            conversation.invalidate_prefix().await;
-        }
-        Ok(())
+        self.request(|actor, reply| {
+            for conversation in actor.sessions() {
+                conversation.invalidate_prefix();
+            }
+            let _ = reply.send(Ok(()));
+        })
+        .await
     }
 
     pub(crate) async fn save_provider(
@@ -231,7 +229,9 @@ impl AppServer {
         })
         .await?;
         let app = Arc::clone(self);
-        self.request(move |actor, reply| actor.start(app, root, params, input, reply)).await
+        let (_session, started) =
+            self.request(move |actor, reply| actor.start(app, root, params, input, reply)).await?;
+        started.await.map_err(|_| stopping())?.map_err(conversation_error)
     }
 
     pub(crate) async fn read_session(
@@ -246,7 +246,7 @@ impl AppServer {
         self: &Arc<Self>,
         session_id: &str,
         require_workspace: bool,
-    ) -> Result<SessionLease, RpcError> {
+    ) -> Result<Arc<Conversation>, RpcError> {
         let app = Arc::clone(self);
         let id = session_id.to_owned();
         let session = self.request(move |actor, reply| actor.open(app, id, reply)).await?;

@@ -390,11 +390,39 @@ async function runStage2AnnotationAndRewind(page, mock) {
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 10_000 })
 }
 
+async function assertSingleInstanceGuard(env, page) {
+  const envCopy = { ...process.env, SINGULARITY_HOME: env.home, SINGULARITY_LOG: 'warn' }
+  delete envCopy.SINGULARITY_CDP_PORT
+  const second = spawn(env.executable, {
+    cwd: dirname(env.executable),
+    env: envCopy,
+    stdio: 'ignore',
+  })
+  const exited = new Promise(resolve => {
+    second.once('error', error => resolve({ error }))
+    second.once('exit', (code, signal) => resolve({ code, signal }))
+  })
+  try {
+    const status = await Promise.race([exited, delay(10_000, null, { ref: false })])
+    assert.ok(status, 'second desktop instance must activate primary and exit promptly')
+    if (status.error) throw status.error
+    assert.equal(status.code, 0, `second instance exited abnormally (${status.signal ?? status.code})`)
+  } finally {
+    if (second.exitCode === null && second.signalCode === null) {
+      second.kill()
+      await Promise.race([exited, delay(3_000, null, { ref: false })])
+    }
+  }
+  const boot = await desktopRpc(page, { method: 'app.bootstrap', params: {} })
+  assert.equal(boot.type, 'success', 'primary instance must remain healthy after second-instance activation')
+}
+
 async function runStage3RestartAndRunPanel(ctx, env, mock) {
-  console.log('  [3/5] cold restart & RunPanel (Context lazy load, Todos, Compact -> Confirm)')
+  console.log('  [3/5] cold restart, single-instance guard & RunPanel (Context lazy load, Todos, Compact -> Confirm)')
   await ctx.window.close()
   ctx.window = await launchWindow(env)
   const { page } = ctx.window
+  await assertSingleInstanceGuard(env, page)
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.locator('.session-main').first().click()
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
@@ -474,6 +502,18 @@ async function runStage4MultiSessionAndRecovery(page, mock) {
   assert.equal(await page.getByText('SESSION_A_STREAM_SHOULD_NOT_LEAK').count(), 0, 'session A text must not leak into session B')
 
   await page.getByRole('button', { name: /正在运行/ }).first().click()
+  await page.getByRole('button', { name: '停止当前回合' }).waitFor({ state: 'visible', timeout: 10_000 })
+  await page.getByLabel('任务说明').fill('MID_STREAM_RELOAD_DRAFT')
+  await reloadWindow(page)
+  await page.waitForFunction(
+    expected => {
+      const el = document.querySelector('textarea[aria-label="任务说明"]')
+      return el instanceof HTMLTextAreaElement && el.value === expected
+    },
+    'MID_STREAM_RELOAD_DRAFT',
+    { timeout: 20_000 },
+  )
+  await page.getByLabel('任务说明').fill('')
   await page.getByRole('button', { name: '停止当前回合' }).waitFor({ state: 'visible', timeout: 10_000 })
   await page.getByRole('button', { name: '停止当前回合' }).click()
   gateAHoldAfterDelta.release()
@@ -628,12 +668,12 @@ async function runFullSmoke(ctx, env, mock) {
 }
 
 async function removeDirWithRetry(dir) {
-  for (let attempt = 0; attempt < 25; attempt += 1) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
     try {
       rmSync(dir, { recursive: true, force: true })
       return
     } catch (error) {
-      if (attempt === 24) throw error
+      if (attempt === 59) throw error
       await delay(200)
     }
   }

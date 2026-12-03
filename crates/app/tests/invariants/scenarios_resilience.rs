@@ -567,7 +567,8 @@ async fn git_diff_and_rewind_invariants() {
                 "sessionId": s_git,
                 "messageId": turn2_user_msg_id,
                 "text": "edited prompt",
-                "files": [tracked_abs]
+                "files": [tracked_abs],
+                "keepImageIds": [old_image]
             }),
         )
         .await;
@@ -576,9 +577,28 @@ async fn git_diff_and_rewind_invariants() {
     assert_eq!(running_turns.len(), 2);
     assert_eq!(running_turns[1]["items"][0]["text"], "edited prompt");
     client.wait_settled(&s_git).await;
+    let rewind_req = server.model_requests().into_iter().last().expect("rewind model request");
+    assert!(
+        rewind_req.body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_array())
+            .is_some_and(|blocks| blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image"))),
+        "session.rewind keepImageIds must forward the stored image to the model without re-uploading base64"
+    );
     let after_edit = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
     let edited_turns = after_edit.pointer("/history/turns").and_then(Value::as_array).expect("edited turns");
     assert_eq!(edited_turns.len(), 2, "edited session must contain turn 1 plus replacement turn 2");
+    let kept_img = &edited_turns[1]["items"][0]["images"][0];
+    assert_eq!(kept_img["name"].as_str(), Some("old-branch.png"));
+    assert_eq!(
+        client
+            .rpc_ok("session.imageRead", json!({ "sessionId": s_git, "imageId": kept_img["id"] }))
+            .await,
+        TINY_PNG_DATA_URL
+    );
     assert!(after_edit.to_string().contains("TURN_2_EDITED_OK"));
     assert!(!after_edit.to_string().contains("TURN_2_MUTATED"));
     assert_eq!(after_edit.pointer("/history/summary/title").and_then(Value::as_str), Some("Keep Title"));
@@ -589,7 +609,26 @@ async fn git_diff_and_rewind_invariants() {
     client.shutdown().await;
 
     let mut restarted = BackendClient::spawn(&env.home).await;
-    let after_restart = restarted.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
+    // Concurrent cold-open reads on the same session must deduplicate cleanly via RegistryActor.
+    let mut pending_reads = Vec::with_capacity(4);
+    for _ in 0..4 {
+        pending_reads.push(restarted.rpc_send("session.read", json!({ "sessionId": s_git })).await);
+    }
+    let mut cold_reads = Vec::with_capacity(4);
+    for rx in pending_reads {
+        let resp = tokio::time::timeout(DEFAULT_TIMEOUT, rx)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("concurrent cold-open timed out; stderr:\n{}", restarted.stderr_text())
+            })
+            .unwrap_or_else(|_| panic!("concurrent cold-open closed; stderr:\n{}", restarted.stderr_text()));
+        assert_eq!(resp.get("type").and_then(Value::as_str), Some("success"), "cold read failed: {resp}");
+        cold_reads.push(resp.get("result").cloned().unwrap_or(Value::Null));
+    }
+    let after_restart = cold_reads.swap_remove(0);
+    for other in &cold_reads {
+        assert_eq!(other["history"]["turns"], after_restart["history"]["turns"]);
+    }
     assert_eq!(
         after_edit.pointer("/history/turns"),
         after_restart.pointer("/history/turns"),

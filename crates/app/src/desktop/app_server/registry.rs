@@ -1,13 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    ops::Deref,
     path::Path,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
 };
 
 use agent::agent::UserInput;
@@ -16,59 +12,33 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{AppServer, blocking, conversation_error, session_busy, storage_error};
-use crate::runtime::Conversation;
-use tokio_util::sync::CancellationToken;
+use crate::runtime::{Conversation, ConversationError};
 
 const MAX_CACHED_SESSIONS: usize = 16;
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
 type Action = Box<dyn FnOnce(&mut RegistryActor) + Send>;
 type Publication = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(super) type StartedSession = (
+    Arc<Conversation>,
+    oneshot::Receiver<Result<protocol::SessionStartResult, ConversationError>>,
+);
 
 pub(super) enum Command {
     Apply(Action),
     Shutdown,
 }
 
-pub(super) struct SessionLease {
-    session: Arc<Conversation>,
-    users: Arc<AtomicUsize>,
-}
-
-impl Deref for SessionLease {
-    type Target = Conversation;
-
-    fn deref(&self) -> &Conversation {
-        &self.session
-    }
-}
-
-impl Drop for SessionLease {
-    fn drop(&mut self) {
-        self.users.fetch_sub(1, Ordering::Release);
-    }
-}
-
 struct Entry {
     session: Arc<Conversation>,
-    users: Arc<AtomicUsize>,
     last_access: u64,
-}
-
-impl Entry {
-    fn lease(&self) -> SessionLease {
-        self.users.fetch_add(1, Ordering::Relaxed);
-        SessionLease {
-            session: Arc::clone(&self.session),
-            users: Arc::clone(&self.users),
-        }
-    }
 }
 
 struct Opening {
     sequence: u64,
-    waiters: Vec<Reply<SessionLease>>,
+    waiters: Vec<Reply<Arc<Conversation>>>,
 }
 
 pub(super) struct RegistryActor {
@@ -150,15 +120,17 @@ impl RegistryActor {
         self.sequence
     }
 
-    fn insert(&mut self, session: Arc<Conversation>) -> SessionLease {
+    fn insert(&mut self, session: Arc<Conversation>) -> Arc<Conversation> {
         while self.sessions.len() >= MAX_CACHED_SESSIONS {
             let oldest = self
                 .sessions
                 .iter()
                 .filter(|(id, entry)| {
-                    entry.users.load(Ordering::Acquire) == 0
+                    Arc::strong_count(&entry.session) == 1
                         && !self.deleting_sessions.contains(*id)
-                        && !self.removing(&entry.session.cwd)
+                        && !self
+                            .removing_workspaces
+                            .contains(&app_core::workspace_key(Path::new(&entry.session.cwd)))
                         && entry.session.can_evict()
                 })
                 .min_by_key(|(_, entry)| entry.last_access)
@@ -168,17 +140,13 @@ impl RegistryActor {
             self.run_job(stop(entry.session), |_, ()| {});
         }
         let id = session.thread_id.clone();
-        let entry = Entry {
-            session,
-            users: Arc::default(),
-            last_access: self.next_sequence(),
-        };
-        let lease = entry.lease();
-        self.sessions.insert(id, entry);
-        lease
+        let handle = Arc::clone(&session);
+        let last_access = self.next_sequence();
+        self.sessions.insert(id, Entry { session, last_access });
+        handle
     }
 
-    pub(super) fn cached(&mut self, id: &str) -> Result<Option<SessionLease>, RpcError> {
+    pub(super) fn cached(&mut self, id: &str) -> Result<Option<Arc<Conversation>>, RpcError> {
         if self.deleting_sessions.contains(id) {
             return Err(session_busy());
         }
@@ -186,18 +154,18 @@ impl RegistryActor {
         let Some(entry) = self.sessions.get_mut(id) else {
             return Ok(None);
         };
-        if self.removing_workspaces.contains(&workspace_key(&entry.session.cwd)) {
+        if self.removing_workspaces.contains(&app_core::workspace_key(Path::new(&entry.session.cwd))) {
             return Err(session_busy());
         }
         entry.last_access = access;
-        Ok(Some(entry.lease()))
+        Ok(Some(Arc::clone(&entry.session)))
     }
 
-    pub(super) fn open(&mut self, app: Arc<AppServer>, id: String, reply: Reply<SessionLease>) {
+    pub(super) fn open(&mut self, app: Arc<AppServer>, id: String, reply: Reply<Arc<Conversation>>) {
         match self.cached(&id) {
             Ok(None) => {}
-            Ok(Some(lease)) => {
-                let _ = reply.send(Ok(lease));
+            Ok(Some(session)) => {
+                let _ = reply.send(Ok(session));
                 return;
             }
             Err(error) => {
@@ -228,14 +196,14 @@ impl RegistryActor {
                 }
                 let open = actor.opening.remove(&id).expect("open is current");
                 let result = result.and_then(|session| {
-                    if actor.removing(&session.cwd) {
+                    if actor.removing_workspaces.contains(&app_core::workspace_key(Path::new(&session.cwd))) {
                         return Err(session_busy());
                     }
                     Ok(actor.insert(session))
                 });
                 for waiter in open.waiters {
                     let response = match &result {
-                        Ok(lease) => Ok(actor.sessions[&lease.thread_id].lease()),
+                        Ok(session) => Ok(Arc::clone(session)),
                         Err(error) => Err(RpcError::new(&error.message)),
                     };
                     let _ = waiter.send(response);
@@ -250,9 +218,9 @@ impl RegistryActor {
         root: String,
         params: SessionStartParams,
         input: UserInput,
-        reply: Reply<protocol::SessionStartResult>,
+        reply: Reply<StartedSession>,
     ) {
-        let key = workspace_key(&root);
+        let key = app_core::workspace_key(Path::new(&root));
         if self.removing_workspaces.contains(&key) {
             let _ = reply.send(Err(workspace_busy(&root)));
             return;
@@ -278,31 +246,23 @@ impl RegistryActor {
                 .await?;
                 Ok(app.new_conversation(manager))
             },
-            move |actor, result: Result<Arc<Conversation>, RpcError>| match result {
-                Ok(session) => {
-                    let lease = actor.insert(session);
-                    actor.run_job(
-                        async move {
-                            lease.start(input).await.map_err(conversation_error)?;
-                            lease.start_result().await.map_err(conversation_error)
-                        },
-                        move |actor, result| {
-                            actor.creating_sessions.remove(&id);
-                            let _ = reply.send(result);
-                        },
-                    );
-                }
-                Err(error) => {
-                    actor.creating_sessions.remove(&id);
-                    let _ = reply.send(Err(error));
-                }
+            move |actor, result: Result<Arc<Conversation>, RpcError>| {
+                actor.creating_sessions.remove(&id);
+                let result = result.map(|session| {
+                    let session = actor.insert(session);
+                    let started = session.start_initial(input);
+                    (session, started)
+                });
+                let _ = reply.send(result);
             },
         );
     }
 
     pub(super) fn delete(&mut self, app: Arc<AppServer>, id: String, reply: Reply<()>) {
         if self.creating_sessions.contains_key(&id)
-            || self.sessions.get(&id).is_some_and(|entry| self.removing(&entry.session.cwd))
+            || self.sessions.get(&id).is_some_and(|entry| {
+                self.removing_workspaces.contains(&app_core::workspace_key(Path::new(&entry.session.cwd)))
+            })
             || !self.deleting_sessions.insert(id.clone())
         {
             let _ = reply.send(Err(session_busy()));
@@ -350,11 +310,11 @@ impl RegistryActor {
     }
 
     pub(super) fn remove_workspace(&mut self, app: Arc<AppServer>, root: String, reply: Reply<()>) {
-        let key = workspace_key(&root);
+        let key = app_core::workspace_key(Path::new(&root));
         let sessions: Vec<_> = self
             .sessions
             .values()
-            .filter(|entry| workspace_key(&entry.session.cwd) == key)
+            .filter(|entry| app_core::workspace_key(Path::new(&entry.session.cwd)) == key)
             .map(|entry| Arc::clone(&entry.session))
             .collect();
         if self.creating_sessions.values().any(|creating| creating == &key)
@@ -400,7 +360,9 @@ impl RegistryActor {
                 actor.removing_workspaces.remove(&key);
                 match result {
                     Ok(()) => {
-                        actor.sessions.retain(|_, entry| workspace_key(&entry.session.cwd) != key);
+                        actor
+                            .sessions
+                            .retain(|_, entry| app_core::workspace_key(Path::new(&entry.session.cwd)) != key);
                         actor.publish_snapshot(app, (), reply);
                     }
                     Err(error) => {
@@ -418,10 +380,6 @@ impl RegistryActor {
             let _ = reply.send(Ok(value));
         });
     }
-
-    fn removing(&self, root: &str) -> bool {
-        self.removing_workspaces.contains(&workspace_key(root))
-    }
 }
 
 async fn stop(session: Arc<Conversation>) {
@@ -429,10 +387,6 @@ async fn stop(session: Arc<Conversation>) {
         tracing::warn!(%error, "session shutdown reported an error");
         eprintln!("{}: {error}", app_core::identity::APP_SLUG);
     }
-}
-
-fn workspace_key(root: &str) -> String {
-    app_core::workspace_key(Path::new(root))
 }
 
 fn workspace_busy(root: &str) -> RpcError {

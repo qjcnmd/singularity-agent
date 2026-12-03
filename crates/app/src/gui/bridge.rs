@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use serde_json::{
     value::{RawValue, to_raw_value},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::{MAIN, TRAY, WindowTheme, show};
@@ -18,12 +18,13 @@ pub(super) struct Bridge {
     server: Arc<AppServer>,
     stream: Mutex<Option<(u64, Channel<StreamEnvelope>)>>,
     pub(super) shown: AtomicBool,
+    pub(super) stopped: AtomicBool,
     debug: bool,
-    reloading: AtomicBool,
+    // Serializes persistence flushes between reload() and quit(); the bool records whether an
+    // in-flight reload already completed the final flush after quit() was requested.
+    flush_gate: AsyncMutex<bool>,
     quitting: AtomicBool,
-    stopped: AtomicBool,
-    flush_counter: AtomicU32,
-    flush_reply: Mutex<Option<(u32, oneshot::Sender<()>)>>,
+    flush_reply: Mutex<(u32, Option<oneshot::Sender<()>>)>,
     requests: RwLock<()>,
     shutdown: CancellationToken,
 }
@@ -34,11 +35,10 @@ impl Bridge {
             server,
             stream: Mutex::default(),
             shown: AtomicBool::new(false),
-            debug,
-            reloading: AtomicBool::new(false),
-            quitting: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
-            flush_counter: AtomicU32::new(0),
+            debug,
+            flush_gate: AsyncMutex::new(false),
+            quitting: AtomicBool::new(false),
             flush_reply: Mutex::default(),
             requests: RwLock::default(),
             shutdown: CancellationToken::new(),
@@ -67,13 +67,17 @@ impl Bridge {
     }
 
     async fn flush(&self, window: &WebviewWindow) {
-        let id = self.flush_counter.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        *self.flush_reply.lock().expect("flush acknowledgement lock poisoned") = Some((id, sender));
+        let id = {
+            let mut reply = self.flush_reply.lock().expect("flush acknowledgement lock poisoned");
+            reply.0 = reply.0.wrapping_add(1);
+            reply.1 = Some(sender);
+            reply.0
+        };
         if window.emit_to(MAIN, "desktop-flush-persistence", id).is_ok() {
             let _ = tokio::time::timeout(Duration::from_millis(1500), receiver).await;
         }
-        self.flush_reply.lock().expect("flush acknowledgement lock poisoned").take();
+        self.flush_reply.lock().expect("flush acknowledgement lock poisoned").1 = None;
     }
 }
 
@@ -152,8 +156,8 @@ pub(super) fn desktop_show(window: WebviewWindow, state: State<'_, Bridge>) -> R
 )]
 pub(super) fn desktop_flushed(state: State<'_, Bridge>, id: u32) {
     let mut reply = state.flush_reply.lock().expect("flush acknowledgement lock poisoned");
-    if reply.as_ref().is_some_and(|(pending, _)| *pending == id)
-        && let Some((_, sender)) = reply.take()
+    if reply.0 == id
+        && let Some(sender) = reply.1.take()
     {
         let _ = sender.send(());
     }
@@ -166,17 +170,18 @@ pub(super) async fn desktop_reload(window: WebviewWindow) -> Result<(), String> 
 
 pub(super) async fn reload(window: &WebviewWindow) -> tauri::Result<()> {
     let state = window.state::<Bridge>();
-    if state.quitting.load(Ordering::Acquire) || state.reloading.swap(true, Ordering::AcqRel) {
+    let Ok(mut flushed_for_quit) = state.flush_gate.try_lock() else {
+        return Ok(());
+    };
+    if state.quitting.load(Ordering::Acquire) {
         return Ok(());
     }
     state.flush(window).await;
-    let result = if state.quitting.load(Ordering::Acquire) {
-        Ok(())
-    } else {
-        window.reload()
-    };
-    state.reloading.store(false, Ordering::Release);
-    result
+    if state.quitting.load(Ordering::Acquire) {
+        *flushed_for_quit = true;
+        return Ok(());
+    }
+    window.reload()
 }
 
 #[tauri::command]
@@ -200,13 +205,9 @@ pub(super) fn quit(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<Bridge>();
         if let Some(window) = app.get_webview_window(MAIN) {
-            // A concurrent reload owns the flush reply until it finishes.
-            if !state.reloading.load(Ordering::Acquire) {
+            let flushed_for_quit = state.flush_gate.lock().await;
+            if !*flushed_for_quit {
                 state.flush(&window).await;
-            } else {
-                while state.reloading.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
             }
         }
         state.shutdown.cancel();
@@ -228,8 +229,4 @@ pub(super) fn quit(app: &AppHandle) {
             app.exit(0);
         }
     });
-}
-
-pub(super) fn is_stopped(app: &AppHandle) -> bool {
-    app.state::<Bridge>().stopped.load(Ordering::Acquire)
 }

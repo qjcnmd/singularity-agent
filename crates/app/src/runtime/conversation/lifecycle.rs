@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::activity::Activity;
 use super::actor::SessionActor;
 use super::state::TurnLifecycle;
-use super::{Command, ConversationError, Mailbox, Operation};
+use super::{Command, ConversationError, Operation};
 use agent::agent::{QueuedInput, SteeringInbox, UserInput, UserQuestions};
 use agent::session::lock_writer;
 use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnStatus};
@@ -17,25 +18,20 @@ impl Operation {
             turn_id: uuid::Uuid::new_v4().to_string(),
             started_at: None,
             token: CancellationToken::new(),
+            user_stopped: Arc::new(AtomicBool::new(false)),
             questions: Arc::new(UserQuestions::default()),
             selection,
         }
-    }
-
-    pub(super) async fn user_stopped(mailbox: &Mailbox) -> bool {
-        let (reply, stopped) = oneshot::channel();
-        let _ = mailbox.send(Command::Run(Box::new(move |actor| {
-            let _ = reply.send(actor.state.user_stopped);
-        })));
-        stopped.await.unwrap_or(false)
     }
 }
 
 impl SessionActor {
     fn begin_operation(&mut self, operation: &Operation) {
-        self.state.turn = TurnLifecycle::Running(operation.token.clone());
+        self.state.turn = TurnLifecycle::Running {
+            token: operation.token.clone(),
+            user_stopped: Arc::clone(&operation.user_stopped),
+        };
         self.state.compacting = operation.source == SessionOperation::Compaction;
-        self.state.user_stopped = false;
         self.state.questions = Arc::clone(&operation.questions);
         self.view
             .begin((operation.source == SessionOperation::Turn).then(|| operation.turn_id.clone()));
@@ -56,7 +52,6 @@ impl SessionActor {
         }
         self.view.activity = Activity::default();
         self.state.compacting = false;
-        self.state.user_stopped = false;
         self.state.turn = TurnLifecycle::Idle;
         let (context_usage, summary) = {
             let writer = lock_writer(&self.resources.writer);
@@ -77,6 +72,16 @@ impl SessionActor {
             summary,
         });
         self.begin_pending_operation();
+    }
+
+    pub(super) fn submit(&mut self, input: UserInput, reply: oneshot::Sender<Result<(), ConversationError>>) {
+        if self.state.turn.is_busy() || self.state.closing || !self.is_writing() {
+            let _ = reply.send(self.start(input));
+        } else {
+            self.order(Box::new(move |actor| {
+                let _ = reply.send(actor.start(input));
+            }));
+        }
     }
 
     pub(super) fn start(&mut self, input: UserInput) -> Result<(), ConversationError> {
@@ -111,11 +116,12 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
-        let TurnLifecycle::Running(token) = &self.state.turn else {
+        let TurnLifecycle::Running { token, user_stopped } = &self.state.turn else {
             return Err(ConversationError::Busy);
         };
+        // Publish user_stopped before cancelling so workers waking on token observe it.
+        user_stopped.store(true, Ordering::Release);
         token.cancel();
-        self.state.user_stopped = true;
         self.resources.steering_inbox.lock().expect("turn inbox lock poisoned").cancel();
         self.state.auto_resume = false;
         self.publish_changed();
@@ -138,9 +144,7 @@ impl SessionActor {
             };
             let result = match source {
                 SessionOperation::Turn => resources.run_single_turn(&operation, &mailbox, &mut emit).await,
-                SessionOperation::Compaction => {
-                    resources.compact_thread(&operation, &mailbox, &mut emit).await
-                }
+                SessionOperation::Compaction => resources.compact_thread(&operation, &mut emit).await,
             };
             let _ = mailbox.send(Command::Run(Box::new(move |actor| actor.settle(source, result))));
         });
