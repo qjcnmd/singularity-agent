@@ -179,7 +179,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .build(tauri::generate_context!())?;
     app.run_return(|app, event| {
         if let RunEvent::ExitRequested { api, .. } = event
-            && !bridge::is_stopped(app)
+            && !app.state::<Bridge>().stopped.load(Ordering::Acquire)
         {
             api.prevent_exit();
             bridge::quit(app);

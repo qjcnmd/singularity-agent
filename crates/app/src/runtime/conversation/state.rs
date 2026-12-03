@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use agent::agent::SteeringInboxHandle;
 use protocol::{ModelSelection, SessionPhase};
@@ -8,7 +9,6 @@ pub(super) struct ConversationState {
     pub(super) model: ModelSelection,
     pub(super) turn: TurnLifecycle,
     pub(super) compacting: bool,
-    pub(super) user_stopped: bool,
     pub(super) questions: Arc<agent::agent::UserQuestions>,
     pub(super) last_context_window: Option<u64>,
     pub(super) auto_resume: bool,
@@ -22,7 +22,6 @@ impl ConversationState {
             model,
             turn: TurnLifecycle::Idle,
             compacting: false,
-            user_stopped: false,
             questions: Arc::new(agent::agent::UserQuestions::default()),
             last_context_window,
             auto_resume: true,
@@ -34,9 +33,9 @@ impl ConversationState {
     pub(super) fn phase(&self) -> SessionPhase {
         match &self.turn {
             TurnLifecycle::Idle => SessionPhase::Idle,
-            TurnLifecycle::Running(token) if token.is_cancelled() => SessionPhase::Stopping,
-            TurnLifecycle::Running(_) if self.compacting => SessionPhase::Compacting,
-            TurnLifecycle::Running(_) => SessionPhase::Running,
+            TurnLifecycle::Running { token, .. } if token.is_cancelled() => SessionPhase::Stopping,
+            TurnLifecycle::Running { .. } if self.compacting => SessionPhase::Compacting,
+            TurnLifecycle::Running { .. } => SessionPhase::Running,
         }
     }
 
@@ -71,7 +70,7 @@ impl ConversationState {
     pub(super) fn pause_background_resume(&mut self, steering_inbox: &SteeringInboxHandle) {
         self.auto_resume = false;
         steering_inbox.lock().expect("turn inbox lock poisoned").cancel();
-        if let TurnLifecycle::Running(token) = &self.turn {
+        if let TurnLifecycle::Running { token, .. } = &self.turn {
             token.cancel();
         }
     }
@@ -79,7 +78,10 @@ impl ConversationState {
 
 pub(super) enum TurnLifecycle {
     Idle,
-    Running(CancellationToken),
+    Running {
+        token: CancellationToken,
+        user_stopped: Arc<AtomicBool>,
+    },
 }
 
 impl TurnLifecycle {

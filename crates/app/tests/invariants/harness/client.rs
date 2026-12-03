@@ -152,7 +152,7 @@ impl BackendClient {
         self.stderr.lock().expect("stderr lock").clone()
     }
 
-    pub(crate) async fn rpc_raw(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn rpc_send(&mut self, method: &str, params: Value) -> oneshot::Receiver<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let (tx, rx) = oneshot::channel();
@@ -169,6 +169,11 @@ impl BackendClient {
         let stdin = self.stdin.as_mut().expect("stdin still open");
         stdin.write_all(&line).await.expect("write RPC line");
         stdin.flush().await.expect("flush RPC line");
+        rx
+    }
+
+    pub(crate) async fn rpc_raw(&mut self, method: &str, params: Value) -> Value {
+        let rx = self.rpc_send(method, params).await;
         tokio::time::timeout(DEFAULT_TIMEOUT, rx)
             .await
             .unwrap_or_else(|_| panic!("RPC {method} timed out; stderr:\n{}", self.stderr_text()))

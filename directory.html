@@ -346,8 +346,8 @@ pre {
     │       └── conversation/                             <span class="c"># 会话 actor、回合调度与历史视图（7 文件）</span>
     │           ├── actor.rs                              <span class="c"># SessionActor：处理命令、后台更新与操作完成；拥有运行态及视图</span>
     │           ├── state.rs                              <span class="c"># 会话运行态、取消令牌与生命周期状态机</span>
-    │           │   ├── ConversationState                 <span class="c"># compacting / user_stopped / questions / inspect_cancel 与 has_active_inbox() / has_pending_resume()</span>
-    │           │   └── TurnLifecycle                     <span class="c"># Idle / Running(CancellationToken) 排他状态机</span>
+    │           │   ├── ConversationState                 <span class="c"># compacting / questions / inspect_cancel 与 has_active_inbox() / has_pending_resume()</span>
+    │           │   └── TurnLifecycle                     <span class="c"># Idle / Running { token, user_stopped } 排他状态机</span>
     │           ├── lifecycle.rs                          <span class="c"># 排他调度、收尾结算与历史截断重发</span>
     │           │   ├── start()                           <span class="c"># 入队并调度回合</span>
     │           │   ├── compact()                         <span class="c"># 独占上下文压缩入口</span>

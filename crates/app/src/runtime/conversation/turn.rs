@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use agent::agent::{Agent, AgentConfig, AgentError, AgentEvent, RequestContext, UserQuestions};
 use agent::session::{LedgerRecord, lock_writer, with_writer_async};
@@ -32,7 +33,7 @@ impl ConversationResources {
             Ok(PreparedTurn::Ready(ready)) => *ready,
             result => {
                 let error = result.err();
-                let user_stopped = Operation::user_stopped(mailbox).await;
+                let user_stopped = operation.user_stopped.load(Ordering::Acquire);
                 let (status, error) = match error {
                     Some(error) if !user_stopped => (TurnStatus::Failed, Some(error)),
                     _ => (TurnStatus::Interrupted, None),
@@ -53,7 +54,7 @@ impl ConversationResources {
         })));
 
         let run_result = agent.run(sink, &operation.token).await;
-        let cancel_accepted = Operation::user_stopped(mailbox).await;
+        let cancel_accepted = operation.user_stopped.load(Ordering::Acquire);
         let (turn_status, error) = match run_result {
             Ok(()) if cancel_accepted => (TurnStatus::Interrupted, None),
             Ok(()) => (TurnStatus::Completed, None),
@@ -114,7 +115,6 @@ impl ConversationResources {
     pub(super) async fn compact_thread(
         self: &Arc<Self>,
         operation: &Operation,
-        mailbox: &Mailbox,
         sink: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnStatus, TurnErrorDetail> {
         let resources = Arc::clone(self);
@@ -124,11 +124,11 @@ impl ConversationResources {
             .expect("compaction preparation completes while the runtime is running");
         let mut requests = match prepared {
             Ok(requests) => requests,
-            Err(_) if Operation::user_stopped(mailbox).await => return Ok(TurnStatus::Interrupted),
+            Err(_) if operation.user_stopped.load(Ordering::Acquire) => return Ok(TurnStatus::Interrupted),
             Err(error) => return Err(error),
         };
         let result = requests.compact_manual(sink, &operation.token).await;
-        let cancelled = Operation::user_stopped(mailbox).await;
+        let cancelled = operation.user_stopped.load(Ordering::Acquire);
         match result {
             Ok(()) if cancelled => Ok(TurnStatus::Interrupted),
             Ok(()) => Ok(TurnStatus::Completed),
