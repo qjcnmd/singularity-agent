@@ -9,13 +9,13 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 
 * **干净基线与范围对齐**：动工前工作区有无关未提交改动先提醒拆分；从开放调研转入写代码前，先用 5 行列清「做什么 / 复用哪些现有模块 / 哪些平行入口要同步 / 不做什么」；涉及跨模块共享状态或新交互方案，先用 3 行讲清实现思路与耦合代价再写代码。
 * **子代理分工**：只读调研/排查鼓励派子代理；同一批写代码最多配 1 个实现子代理（简报包含本次目标、`docs/decisions.md`、复用/平行入口清单与“排错先跑最小 Scope”约束），局部小改由主代理直接完成；调用本机 Codex（调研、实现或审查）统一经 `scripts/codex-run.ps1`（默认 `-Mode run`，审查传 `-Mode review`），**派 Codex `-Mode run` 实现时简报须显式禁止其自跑 `wf-qa`/Playwright 真机验收**（留给主代理的独立空白上下文 QA 子代理）。送审前主代理必须核查 `git diff --stat` 与新增函数（净增 > 300 行或亮 `Large batch` 黄灯时，须抽读新增大文件与同步原语排查过度设计与过度防御），确认复用、平行入口与测试增量。
-* **单主题小批**：每批只包含一个独立主题；互不依赖的变更（如功能新增与存量清理）拆分为独立 commit，确保单笔可回滚。
+* **单主题小批**：每批只包含一个独立主题，不在业务提交/PR 中混入无关工作流或规则修改（互不依赖的变更拆为独立 commit，流程优化另提提交或由 `wf-retro` 集中收口）。
 * **阶段收口清零**：独立后端能力全绿后，若接下来要大改界面或改工作流，先提醒用户“先审/先合入清零，再换主题或开新会话”，避免跨主题滚雪球与长会话反复压缩。
 
 涉及界面或交互改动时，按轻量开发态迭代（**迭代期不反复跑 Release 打包**）：
 
 1. **视觉比选与真实前端预览**：多方案视觉/大布局比选优先用轻量内联 HTML 交互对比（1 轮拍板）；定案后一律直接改 `apps/desktop/src/` 真实前端（后端未完先最小占位，不动 `crates/`），明显布局/视觉改动先渲染截图自检对齐、换行与截断。
-2. **开发态启动与 `Ctrl + R` 刷新**：先运行 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked`。
+2. **开发态启动与预览**：先运行 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked`。
    * 首次预览：**请用户在本机终端运行 `npm --prefix apps/desktop start`**（连真实数据目录 `~/.singularity/`；Antigravity 无交互终端勿盲拉 GUI 窗口以免不可见并占锁）。
    * 后续微调：重跑 `npm --prefix apps/desktop run build` 与增量 Debug 构建后重启预览。
 3. **确认闸门**：用户确认界面与交互满意后，再接通剩余后端/协议导出并进入门禁。
@@ -54,7 +54,6 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 
 ## 4. 入库、PR 分流与打包
 
-* **单主题提交**：不在业务 PR 中混入无关工作流/规则修改（流程优化另提独立提交或由 `wf-retro` 集中收口）。
 * **中小改动**：确认收口后直接提交 `main` 并 `git push origin main`。
 * **大改动或依赖变更**（> 5 个代码文件、净增 > 200 行或改 `Cargo.toml`/`Cargo.lock`/`apps/desktop/package*.json`）：切分支提交推送并 `gh pr create`，待 `Supply-chain policy` 与 `Windows` 全绿后 `gh pr merge --squash --delete-branch` 并同步本地 `main`。
 * **交付摘要与运行包**：汇报检查结果、白话审查摘要（通道、轮次、修复/驳回类目与 `.reviews/` 路径）及提交/PR 链接；桌面运行包（见 `AGENTS.local.md`）仅在整批应用生产代码改动最终收口或用户要求时按 `docs/development.md §5` 更新一次。

@@ -45,11 +45,11 @@ pre {
 <article class="markdown-body">
   <h2>crates/ 结构</h2>
   <pre>crates/
-├── protocol/                                             <span class="c"># RPC 契约：前后端共享的类型定义（13 .rs）</span>
+├── protocol/                                             <span class="c"># RPC 契约：前后端共享的类型定义</span>
 │   ├── examples/                                         <span class="c"># 命令行导出前端 TypeScript 契约</span>
 │   │   └── export_types.rs                               <span class="c"># 运行导出 protocol.generated.ts 到 apps/desktop/src/</span>
 │   │       └── main()                                    <span class="c"># 调用 protocol::typescript::client_types()</span>
-│   └── src/                                              <span class="c"># 共享契约定义（12 文件）</span>
+│   └── src/                                              <span class="c"># 共享契约定义</span>
 │       ├── lib.rs                                        <span class="c"># re-export 全部 DTO 模块、RpcRequest 及可选 typescript 导出器</span>
 │       ├── rpc.rs                                        <span class="c"># 前后端 JSON-RPC 方法总表、共享 MessageInput 与 21 个请求参数体</span>
 │       │   ├── RpcRequest                                <span class="c"># Workspace/Session(含 changedFiles/fileDiff/rewind)/Model/Mcp/Skill 分发</span>
@@ -121,8 +121,8 @@ pre {
 │           ├── SkillMetadata                             <span class="c"># 技能名称、路径、作用域与简介元数据</span>
 │           └── SkillCatalog                              <span class="c"># 工作区下发现的技能清单</span>
 │
-├── core/                                                 <span class="c"># 基础设施：产品身份、数据目录与项目资源（app_core，6 .rs）</span>
-│   └── src/                                              <span class="c"># 底层公共工具集（6 文件）</span>
+├── core/                                                 <span class="c"># 基础设施：产品身份、数据目录与项目资源（app_core）</span>
+│   └── src/                                              <span class="c"># 底层公共工具集</span>
 │       ├── lib.rs                                        <span class="c"># BOM 剥离、原子写文件、Token 估算与时间路径工具</span>
 │       │   ├── strip_utf8_bom() / strip_utf8_bom_bytes() <span class="c"># 统一剥离字符串/字节流 UTF-8 BOM</span>
 │       │   ├── write_bytes_atomic()                      <span class="c"># 同目录临时文件 + flush/sync 原子替换</span>
@@ -147,8 +147,8 @@ pre {
 │           ├── Skill                                     <span class="c"># load_instructions() 仅调用时读正文</span>
 │           └── discover_skill()                          <span class="c"># 解析 SKILL.md YAML frontmatter 元数据</span>
 │
-├── model/                                                <span class="c"># 模型配置、纯 LLM 消息类型、协议无关客户端与编解码（19 .rs）</span>
-│   └── src/                                              <span class="c"># 模型层源码（19 文件）</span>
+├── model/                                                <span class="c"># 模型配置、纯 LLM 消息类型、协议无关客户端与编解码</span>
+│   └── src/                                              <span class="c"># 模型层源码</span>
 │       ├── lib.rs                                        <span class="c"># 导出 ModelClient、ModelConfigManager、ProviderError、WebSearchAccess、ToolDefinition 与消息类型</span>
 │       ├── client.rs                                     <span class="c"># ModelClient：统一入口（provider_name/model_name），按协议分发请求</span>
 │       ├── error.rs                                      <span class="c"># 4 类错误分类；redact_diagnostic() / bounded_redacted_diagnostic() 截断前全量脱敏</span>
@@ -156,7 +156,7 @@ pre {
 │       │   ├── ProviderError                             <span class="c"># is_context_overflow / is_retryable</span>
 │       │   ├── provider_error_kind_for_fields()          <span class="c"># 按错误码与 Messages 扩展超限模式识别上下文超限与可重试错误</span>
 │       │   └── provider_error_kind_for_http_status()     <span class="c"># 408 / 409 / 429 / 5xx 判 Temporary</span>
-│       ├── config/                                       <span class="c"># config.json 读写、选择解析与模型探测（5 文件）</span>
+│       ├── config/                                       <span class="c"># config.json 读写、选择解析与模型探测</span>
 │       │   ├── mod.rs                                    <span class="c"># validate_base_url / validate_provider_value / validate_identifier / validate_reasoning_variants</span>
 │       │   ├── manager.rs                                <span class="c"># ModelConfigManager：config.json 单一读写管理器（resolve_api_key 统一同源凭据复用）</span>
 │       │   │   ├── ModelConfigManager                    <span class="c"># open / resolve / validate_selection / redacted_catalog</span>
@@ -186,7 +186,7 @@ pre {
 │       ├── provider.rs                                   <span class="c"># Provider 流事件、端点拼接、续接判断、参数解析与响应终检</span>
 │       │   ├── ProviderStreamEvent                       <span class="c"># 底层增量事件抽象</span>
 │       │   └── finalize_provider_response()              <span class="c"># 终态与 ID 校验</span>
-│       ├── transport/                                    <span class="c"># 共享 HTTP 连接池/鉴权构造器与 SSE 切帧器（3 文件）</span>
+│       ├── transport/                                    <span class="c"># 共享 HTTP 连接池/鉴权构造器与 SSE 切帧器</span>
 │       │   ├── mod.rs                                    <span class="c"># re-export http 与 stream 模块</span>
 │       │   ├── http.rs                                   <span class="c"># client_builder() / apply_provider_auth() / provider_client() / retry_after_delay() / provider_future()</span>
 │       │   └── stream.rs                                 <span class="c"># SseFrameDecoder / SseStreamDecoder / read_sse_stream() 与共享 SSE 错误/解析辅助</span>
@@ -201,8 +201,8 @@ pre {
 │       ├── web.rs                                        <span class="c"># WebSearchAccess（DeepSeek 独立工具 POST JSON 客户端，禁重定向、8 MiB 上限、api_key 脱敏）与 validate_fetch_url()</span>
 │       └── property_tests.rs                             <span class="c"># proptest 协议不变量：SSE 切帧、Messages 与 Responses 编解码</span>
 │
-├── mcp/                                                  <span class="c"># MCP 连接 actor（5 .rs）</span>
-│   └── src/                                              <span class="c"># MCP 连接管理（5 文件）</span>
+├── mcp/                                                  <span class="c"># MCP 连接 actor</span>
+│   └── src/                                              <span class="c"># MCP 连接管理</span>
 │       ├── lib.rs                                        <span class="c"># McpManager 异步命令与响应</span>
 │       │   └── McpManager                                <span class="c"># list / save / remove / discover / reconnect / disconnect_directory / shutdown</span>
 │       ├── actor.rs                                      <span class="c"># McpActor：配置、连接槽位、按目录回收；每个槽位独立握手和查询工具</span>
@@ -215,8 +215,8 @@ pre {
 │           ├── McpTool / McpToolResult                   <span class="c"># 单工具 call() 入口与转换后的文本/图片结果</span>
 │           └── convert()                                 <span class="c"># 将 MCP CallToolResult 转为内部结果</span>
 │
-├── agent/                                                <span class="c"># Agent 主循环、上下文、工具、会话日志（40 .rs：src 40）</span>
-│   └── src/                                              <span class="c"># 顶层辅助、agent/ 循环、session/ 日志、tools/ 工具与属性测试（40 文件）</span>
+├── agent/                                                <span class="c"># Agent 主循环、上下文、工具、会话日志</span>
+│   └── src/                                              <span class="c"># 顶层辅助、agent/ 循环、session/ 日志、tools/ 工具与属性测试</span>
 │   │   ├── lib.rs                                        <span class="c"># 导出 agent / session / tools / message 等模块</span>
 │   │   ├── request_execution.rs                          <span class="c"># 模型请求重试、16ms/4096B 流式文本合批（TextDeltaCoalescer）、输出预算裁剪与压缩下限</span>
 │   │   │   ├── execute_request()                         <span class="c"># Temporary 最多试 3 次（Retry-After ≤ 60s），仅 Generation 合批推增量并发丢弃事件</span>
@@ -225,7 +225,7 @@ pre {
 │   │   ├── image.rs                                      <span class="c"># InputImage / SavedImage::to_input_image()：20 MiB/16384px 校验、魔数识图、落盘与原图复用</span>
 │   │   ├── message.rs                                    <span class="c"># Message 投影为公开 HistoryItem / ToolResult</span>
 │   │   ├── property_tests.rs                             <span class="c"># 纯 proptest 不变量：压缩切分与单轮规划、跨回合用量校准与异源思考、尾行修复、rewind_before_message、输出截断与 edit 容错</span>
-│   │   ├── agent/                                        <span class="c"># 主循环、模块拼装、并发调度、队列与压缩（7 文件）</span>
+│   │   ├── agent/                                        <span class="c"># 主循环、模块拼装、并发调度、队列与压缩</span>
 │   │   │   ├── mod.rs                                    <span class="c"># Agent &amp; RequestContext：模型↔工具主循环</span>
 │   │   │   │   ├── AgentError                            <span class="c"># is_session_failure() 区分持久化故障</span>
 │   │   │   │   ├── RequestContext                        <span class="c"># inspect_context() 共用模块拼装；compact_manual() 手动压缩入口</span>
@@ -264,7 +264,7 @@ pre {
 │   │   │       ├── clear_idle_tool_results()             <span class="c"># 空闲 ≥600s 清理旧白名单大工具结果（护最近 5 条）并持久化 ToolResultsCleared</span>
 │   │   │       ├── project_messages()                    <span class="c"># 检查点＋firstKeptEntryId 保留尾部、已清理结果占位替换与工具配对投影</span>
 │   │   │       └── input_tokens() / PreparedContext      <span class="c"># 跨 OperationStarted 沿用同模型实际用量直至 Compaction/ToolResultsCleared，排除异源 Thinking</span>
-│   │   └── tools/                                        <span class="c"># 内置工具集与 Bash 进程树（15 文件 + bash/ 7 文件）</span>
+│   │   └── tools/                                        <span class="c"># 内置工具集与 Bash 进程树</span>
 │   │       ├── mod.rs                                    <span class="c"># 导出全部内置工具模块</span>
 │   │       ├── registry.rs                               <span class="c"># 集中工具名/截断阈值常量、is_clearable_tool()、ToolRegistrySnapshot Schema 冻结与 preflight</span>
 │   │       │   ├── PreparedTool                          <span class="c"># Builtin / Read / Grep / Glob / Edit / Write / Todo / WebSearch / WebFetch / Skill / McpSchema / Mcp 变体</span>
@@ -283,7 +283,8 @@ pre {
 │   │       ├── question.rs                               <span class="c"># QuestionArgs::validate()：参数校验</span>
 │   │       ├── mcp.rs                                    <span class="c"># mcp_schema / mcp_call 代理与 MCP 调用结果截断/转图</span>
 │   │       ├── output.rs                                 <span class="c"># 集中输出截断边界：单轨 CaptureState::will_write_disk() + 24KB/400 行 Head+Tail 截断溢写与 format_head_bounded</span>
-│   │       └── bash/                                     <span class="c"># Windows Job Object 进程树、单轨纯文本解码与后台任务管理（7 文件）</span>
+│   │       ├── property_tests.rs                         <span class="c"># 工具属性测试：输出截断溢写、edit 容错匹配与行号分页不变量</span>
+│   │       └── bash/                                     <span class="c"># Windows Job Object 进程树、单轨纯文本解码与后台任务管理</span>
 │   │           ├── mod.rs                                <span class="c"># 导出 BashTool / BashTasks</span>
 │   │           ├── spec.rs                               <span class="c"># BashArgs::validate()：yield 默认 10s 上限 30s</span>
 │   │           ├── shell.rs                              <span class="c"># OnceLock 缓存 Windows Git Bash 路径并避 WSL 存根</span>
@@ -311,7 +312,7 @@ pre {
     │   │   ├── attachments.rs                            <span class="c"># AttachmentPaths 白名单、desktop_pick_files 与 desktop_read_attachment</span>
     │   │   └── bridge.rs                                 <span class="c"># 同进程 RPC、事件 Channel、刷新与退出前等待保存</span>
     │   ├── desktop.rs                                    <span class="c"># 串联 app_server / stream_hub / rpc / transport / file_view / git_diff / store</span>
-    │   ├── desktop/                                      <span class="c"># stdio JSON-RPC、AppServer、事件中心、只读 Git 差异与工作区存储（10 文件）</span>
+    │   ├── desktop/                                      <span class="c"># stdio JSON-RPC、AppServer、事件中心、只读 Git 差异与工作区存储</span>
     │   │   ├── transport.rs                              <span class="c"># 无界面 stdio 传输，复用 protocol::RpcResponse&lt;Box&lt;RawValue&gt;&gt;，有界 stdout 写入（512 槽）</span>
     │   │   ├── rpc.rs                                    <span class="c"># GUI 与 stdio 共用 RPC 分发，同步 IO 交给 spawn_blocking</span>
     │   │   ├── stream_hub.rs                             <span class="c"># StreamHub：单锁分配 revision、核对焦点并发送事件，仅非聚焦过滤高频帧，通道满记警告丢弃</span>
@@ -323,7 +324,7 @@ pre {
     │   │   │   ├── read_session()                        <span class="c"># 读取单任务历史并叠加瞬态 Activity</span>
     │   │   │   ├── publish_app_snapshot()                <span class="c"># 通过注册表的发布队列顺序输出应用快照</span>
     │   │   │   └── shutdown()                            <span class="c"># 等待 RegistryActor 停止会话，再关闭 MCP</span>
-    │   │   ├── app_server/                               <span class="c"># AppServer 子模块（3 文件）</span>
+    │   │   ├── app_server/                               <span class="c"># AppServer 子模块</span>
     │   │   │   ├── registry.rs                           <span class="c"># RegistryActor：LRU 借用、冷打开、删除与项目移除占位、顺序发布和并行停会话</span>
     │   │   │   ├── actions.rs                            <span class="c"># 会话控制、搜索、草稿与偏好 RPC、Git 差异和历史编辑</span>
     │   │   │   │   ├── submit()                          <span class="c"># 解码上传后向会话投递输入</span>
@@ -336,14 +337,14 @@ pre {
     │   │   ├── file_view.rs                              <span class="c"># read_text_file()：右侧文件栏只读读取</span>
     │   │   ├── git_diff.rs                               <span class="c"># changed_files() / file_diff()：并行 ls-files 与 git diff --relative 原生相对路径及按需单文件差异</span>
     │   │   └── git_diff/parse.rs                         <span class="c"># status/numstat 解析、单文件差异截断与未跟踪文件格式化</span>
-    │   └── runtime/                                      <span class="c"># 历史投影与 SessionActor（10 文件）</span>
+    │   └── runtime/                                      <span class="c"># 历史投影与 SessionActor</span>
     │       ├── mod.rs                                    <span class="c"># 导出 Conversation 与 ConversationError</span>
     │       ├── history.rs                                <span class="c"># 历史投影、回合起点标注、中断补标与上下文占有率</span>
     │       │   ├── read_thread_history()                 <span class="c"># 无终态标中断；单次遍历生成历史与统计</span>
     │       │   └── context_usage()                       <span class="c"># 计算最新同模型生成请求上下文占用率（无回合 A→B→A 保留读数）</span>
     │       ├── conversation.rs                           <span class="c"># Conversation：单会话句柄，负责发送命令与等待回包</span>
     │       │   └── Conversation                          <span class="c"># start / read / abort / rename / update_settings / stop</span>
-    │       └── conversation/                             <span class="c"># 会话 actor、回合调度与历史视图（7 文件）</span>
+    │       └── conversation/                             <span class="c"># 会话 actor、回合调度与历史视图</span>
     │           ├── actor.rs                              <span class="c"># SessionActor：处理命令、后台更新与操作完成；拥有运行态及视图</span>
     │           ├── state.rs                              <span class="c"># 会话运行态、取消令牌与生命周期状态机</span>
     │           │   ├── ConversationState                 <span class="c"># compacting / questions / inspect_cancel 与 has_active_inbox() / has_pending_resume()</span>
@@ -366,10 +367,10 @@ pre {
     │           │   ├── publish_changed()                 <span class="c"># 通知列表或快照变更通知</span>
     │           │   └── publish_event()                   <span class="c"># 发射带单调序号 TurnEventEnvelope</span>
     │           └── activity.rs                           <span class="c"># Activity / apply / merge：暂存瞬态增量</span>
-    └── tests/                                            <span class="c"># 后端不变量集成测试套件（11 文件）</span>
+    └── tests/                                            <span class="c"># 后端不变量集成测试套件</span>
         ├── invariants.rs                                 <span class="c"># 集成测试入口</span>
-        └── invariants/                                   <span class="c"># 隔离 SINGULARITY_HOME 的端到端黑盒场景与桩（10 文件）</span>
-            ├── harness/                                  <span class="c"># 共享黑盒测试桩与断言工具（5 文件）</span>
+        └── invariants/                                   <span class="c"># 隔离 SINGULARITY_HOME 的端到端黑盒场景与桩</span>
+            ├── harness/                                  <span class="c"># 共享黑盒测试桩与断言工具</span>
             │   ├── mod.rs                                <span class="c"># 导出测试客户端、夹具、模拟模型与协议检查器</span>
             │   ├── client.rs                             <span class="c"># 真实 singularity.exe stdio JSON-RPC 客户端与工作区初始化</span>
             │   ├── fixtures.rs                           <span class="c"># 共享 Git / MCP / 配置测试夹具与工具结果辅助</span>

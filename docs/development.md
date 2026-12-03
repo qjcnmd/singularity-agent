@@ -51,10 +51,10 @@ cargo run -p app --bin singularity-desktop --locked
 # 按改动范围执行：rust | protocol | desktop | size | arch | all（默认 all；可加 -Check 走只读校验，不改写工作区）
 pwsh -File scripts/check.ps1 -Scope rust
 pwsh -File scripts/check.ps1 -Scope protocol
-pwsh -File scripts/check.ps1 -Scope desktop          # 含前端构建、桌面程序编译与 E2E
-pwsh -File scripts/check.ps1 -Scope desktop -SkipE2E # 仅 lint + 严格构建
+pwsh -File scripts/check.ps1 -Scope desktop          # 含前端 lint、单测、构建、桌面程序编译与 E2E
+pwsh -File scripts/check.ps1 -Scope desktop -SkipE2E # 仅前端 lint、单测（test:unit）与严格构建
 pwsh -File scripts/check.ps1 -Scope size             # 仅生产源码行数（~600 行软参考、不机械压行 / 800 硬上限，含 styles/*.css）、测试增量与巨批/混装预警
-pwsh -File scripts/check.ps1 -Scope arch -Check      # 仅校验 Rust crate DAG 与 Rust/TS 身份常量一致
+pwsh -File scripts/check.ps1 -Scope arch -Check      # 校验 Rust crate DAG、Rust/TS 身份常量、架构/目录地图与文档链接一致
 pwsh -File scripts/check.ps1 -Scope all -Check       # 只读全量门禁（与 CI 一致）
 ```
 
@@ -131,7 +131,7 @@ cargo run -p protocol --features typescript --example export_types --locked
 - **继承完整环境**：从普通 PowerShell 启动 Playwright 的 Node 验证脚本，让桌面程序继承完整的 Windows 环境。若已安装 Git Bash 却报找不到，先检查验证进程的 `ProgramFiles`、`PATH` 与实际 `bash.exe` 路径。
 
 ### 验收范围与专项检查
-- 功能完成后，按 [wf-qa](../.agents/skills/wf-qa/SKILL.md) 模式 A 在隔离的 Tauri 工作台中由独立 QA 子代理用真实模型实际操作本次改动与关联主流程，核查控制台、`logs/singularity.log` 与关键截图；需要全应用摸底时手动触发 `/wf-qa`（模式 B）。
+- 触发条件与隔离实机验收流程见 [wf-dev §2](../.agents/skills/wf-dev/SKILL.md) 与 [wf-qa](../.agents/skills/wf-qa/SKILL.md)（全应用摸底手动触发 `/wf-qa` 模式 B）。
 - 布局和动效的观感由用户判断：交付时说明要看哪个界面、怎么操作、看什么。
 - 公式渲染和样式共用 `apps/desktop/package.json` 中指定的 KaTeX 版本（`overrides` 同时约束 Markdown 插件的传递依赖），更新时检查行内公式、独立公式、矩阵和错误公式；Mermaid 图同样固定版本，更新时检查流程图、时序图、语法错误的图和横向很宽的图；同时在系统“减少动态效果”开启时检查一次（Playwright 默认按未开启模拟，需设 `reducedMotion: 'reduce'`），这时全局过渡样式会让刚改的尺寸读回旧值。
 
@@ -149,4 +149,4 @@ Get-Item (Join-Path $targetDirectory 'release/singularity-desktop.exe')
 发布文件为嵌入前端资源的 `singularity-desktop.exe`，依赖系统 WebView2 Runtime。更新本地试用包时，从托盘退出当前实例，再替换运行目录中的该文件并从同一目录启动验证。用户数据保存在 `~/.singularity`。本机运行目录与构建缓存清理阈值见 `AGENTS.local.md`（如有）。
 
 ### CI
-- **CI 工作流** (`.github/workflows/ci.yml`)：推送到 `main`，以及目标分支为 `main` 的 pull request，运行生产源码行数检查（~600 行软参考、不机械压行，硬上限 800 行，含 CSS）、架构边界校验（Rust crate DAG 与 Rust/TS 身份常量一致）、前端 Lint（含循环与分层约束）与严格构建、Rust 格式化检查、跨端协议只读同步校验、Clippy、编译、属性测试与后端黑盒不变量测试，以及依赖安全检查。
+- **CI 工作流** (`.github/workflows/ci.yml`)：推送到 `main`，以及目标分支为 `main` 的 pull request，运行生产源码行数检查、架构/地图/链接一致性校验、前端 Lint + 单元测试（`test:unit`）+ 严格构建、Rust 格式化检查、跨端协议只读同步校验、Clippy、编译、属性测试与后端黑盒不变量测试，以及依赖安全检查。

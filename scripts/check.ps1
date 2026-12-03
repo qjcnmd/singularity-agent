@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Run local quality checks aligned with .github/workflows/ci.yml.
 .PARAMETER Scope
@@ -286,6 +286,94 @@ function Invoke-IdentityParityCheck {
     Write-Host "  Cross-language identity constants verified ($($pairs.Count) pairs)"
 }
 
+function Invoke-DocMapParityCheck {
+    $issues = [System.Collections.Generic.List[string]]::new()
+
+    $archPath = Join-Path $repoRoot 'architecture.html'
+    $archLines = [System.IO.File]::ReadAllLines($archPath)
+    $archRefCount = 0
+    $archSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $archLines.Length; $i++) {
+        foreach ($m in [regex]::Matches($archLines[$i], '(?:crates|apps/desktop|scripts|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+')) {
+            $rel = $m.Value
+            if ($archSeen.Add($rel)) { $archRefCount++ }
+            if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $rel) -PathType Leaf)) {
+                $issues.Add("architecture.html:$($i + 1) references missing file '$rel'")
+            }
+        }
+    }
+
+    $mdFiles = @((Join-Path $repoRoot 'AGENTS.md')) + @(Get-ChildItem -Path (Join-Path $repoRoot 'docs') -Filter '*.md' -File | ForEach-Object { $_.FullName })
+    foreach ($mf in $mdFiles) {
+        $baseDir = Split-Path -Parent $mf
+        $relMd = Get-RepoRelativePath $repoRoot $mf
+        $mdLines = [System.IO.File]::ReadAllLines($mf)
+        for ($i = 0; $i -lt $mdLines.Length; $i++) {
+            foreach ($m in [regex]::Matches($mdLines[$i], '\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)')) {
+                $target = $m.Groups[1].Value.Trim()
+                if ($target -match '^(?:https?://|mailto:|file://)') { continue }
+                $resolved = [System.IO.Path]::GetFullPath((Join-Path $baseDir $target))
+                if (-not (Test-Path -LiteralPath $resolved)) {
+                    $issues.Add("${relMd}:$($i + 1) has broken relative link '$target'")
+                }
+            }
+        }
+    }
+
+    $dirText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'directory.html')).Replace("`r`n", "`n")
+    $listed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($pre in [regex]::Matches($dirText, '(?s)<pre>(.*?)</pre>')) {
+        $lines = $pre.Groups[1].Value -split "`n"
+        if ($lines.Count -eq 0) { continue }
+        $stack = [System.Collections.Generic.List[string]]::new()
+        $stack.Add($lines[0].Trim())
+        for ($i = 1; $i -lt $lines.Count; $i++) {
+            $m = [regex]::Match($lines[$i], '^((?:\u2502   |    )*)(?:\u251c\u2500\u2500 |\u2514\u2500\u2500 )(.+?)(?:\s*<span|$)')
+            if (-not $m.Success) { continue }
+            $depth = [int]($m.Groups[1].Value.Length / 4) + 1
+            $entry = $m.Groups[2].Value.Trim()
+            while ($stack.Count -gt $depth) { $stack.RemoveAt($stack.Count - 1) }
+            if ($entry.EndsWith('/')) {
+                $stack.Add($entry)
+            } else {
+                $prefix = ($stack -join '')
+                foreach ($part in ($entry -split '\s+/\s+')) {
+                    $p = $part.Trim()
+                    if ($p -match '^[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|mjs|sql|html|json)$') {
+                        $null = $listed.Add($prefix + $p)
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($p in ($listed | Sort-Object)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $p) -PathType Leaf)) {
+            $issues.Add("directory.html lists missing file '$p'")
+        }
+    }
+    $diskFiles = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in (Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Recurse -File -Filter '*.rs')) {
+        $rel = Get-RepoRelativePath $repoRoot $f.FullName
+        if ($rel -match '^crates/[^/]+/(?:src|tests)/.+$') { $diskFiles.Add($rel) }
+    }
+    foreach ($f in (Get-ChildItem -Path (Join-Path $repoRoot 'apps/desktop/src') -Recurse -File)) {
+        $rel = Get-RepoRelativePath $repoRoot $f.FullName
+        if ($rel -match '\.(?:ts|tsx)$' -and $rel -ne 'apps/desktop/src/protocol.generated.ts') { $diskFiles.Add($rel) }
+    }
+    foreach ($rel in ($diskFiles | Sort-Object)) {
+        if (-not $listed.Contains($rel)) {
+            $issues.Add("directory.html is missing source/test file '$rel'")
+        }
+    }
+
+    if ($issues.Count -gt 0) {
+        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
+        throw "Documentation/map parity check failed ($($issues.Count) issue(s))."
+    }
+    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($listed.Count) directory entries)"
+}
+
 function Test-CargoManifestOrLockChanged {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
     $headRef = (& git rev-parse --verify HEAD 2>$null)
@@ -328,6 +416,12 @@ try {
     if ($Scope -in @('arch', 'protocol', 'desktop', 'all')) {
         Invoke-Step 'Verify Rust/TypeScript identity constant parity' {
             Invoke-IdentityParityCheck
+        }
+    }
+
+    if ($Scope -in @('arch', 'rust', 'desktop', 'all')) {
+        Invoke-Step 'Verify architecture/directory maps and doc links' {
+            Invoke-DocMapParityCheck
         }
     }
 
