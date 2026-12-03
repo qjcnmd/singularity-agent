@@ -1,0 +1,282 @@
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use agent::agent::{PrefixCache, SteeringInboxHandle};
+use agent::session::{SessionMetadata, SessionWriter, lock_writer};
+use agent::tools::{BashTasks, FileReadTracker};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+
+use super::state::ConversationState;
+use super::view::ConversationView;
+use super::{Action, Command, ConversationError, Mailbox};
+use crate::desktop::stream_hub::StreamHub;
+
+pub(super) struct ConversationResources {
+    pub(super) cwd: String,
+    pub(super) disabled_modules: Vec<String>,
+    pub(super) home: PathBuf,
+    pub(super) models: Arc<model::ModelConfigManager>,
+    pub(super) mcp: Arc<mcp::McpManager>,
+    pub(super) writer: SessionWriter,
+    pub(super) steering_inbox: SteeringInboxHandle,
+    pub(super) bash_tasks: Arc<BashTasks>,
+    pub(super) file_reads: Arc<FileReadTracker>,
+    pub(super) prefix_cache: Arc<PrefixCache>,
+}
+
+struct Shutdown {
+    exit: bool,
+    background: BackgroundShutdown,
+    replies: Vec<oneshot::Sender<Result<(), String>>>,
+}
+
+enum BackgroundShutdown {
+    Pending,
+    Waiting,
+    Finished(Result<(), String>),
+}
+
+pub(super) struct SessionActor {
+    pub(super) thread_id: String,
+    pub(super) state: ConversationState,
+    pub(super) view: ConversationView,
+    pub(super) resources: Arc<ConversationResources>,
+    pub(super) hub: Arc<StreamHub>,
+    pub(super) mailbox: Mailbox,
+    pub(super) workers: JoinSet<()>,
+    pub(super) background_tasks: HashSet<String>,
+    writing: bool,
+    deferred: VecDeque<Action>,
+    evictable: Arc<AtomicBool>,
+    shutdown: Option<Shutdown>,
+}
+
+impl SessionActor {
+    pub(super) fn new(
+        thread_id: String,
+        hub: Arc<StreamHub>,
+        resources: Arc<ConversationResources>,
+        mailbox: Mailbox,
+        evictable: Arc<AtomicBool>,
+        state: ConversationState,
+        view: ConversationView,
+    ) -> Self {
+        Self {
+            thread_id,
+            state,
+            view,
+            resources,
+            hub,
+            mailbox,
+            workers: JoinSet::new(),
+            evictable,
+            background_tasks: HashSet::new(),
+            writing: false,
+            deferred: VecDeque::new(),
+            shutdown: None,
+        }
+    }
+
+    pub(super) async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
+        loop {
+            let command = tokio::select! {
+                command = receiver.recv() => {
+                    let Some(command) = command else { break };
+                    command
+                }
+                Some(worker) = self.workers.join_next() => {
+                    worker.expect("session worker completes");
+                    continue;
+                }
+            };
+            self.evictable.store(false, Ordering::Release);
+            match command {
+                Command::Run(action) => action(&mut self),
+                Command::Ordered(action) => self.order(action),
+            }
+            while !self.writing
+                && let Some(action) = self.deferred.pop_front()
+            {
+                action(&mut self);
+            }
+            if self.advance_shutdown() {
+                break;
+            }
+            self.evictable.store(
+                !self.state.closing && self.view.failure.is_none() && !self.has_work(),
+                Ordering::Release,
+            );
+        }
+        while let Some(worker) = self.workers.join_next().await {
+            worker.expect("session worker completes before shutdown");
+        }
+    }
+
+    pub(super) fn order(&mut self, action: Action) {
+        if self.writing {
+            self.deferred.push_back(action);
+        } else {
+            action(self);
+        }
+    }
+
+    pub(super) fn write<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&ConversationResources) -> T + Send + 'static,
+        complete: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        self.writing = true;
+        let resources = Arc::clone(&self.resources);
+        let mailbox = self.mailbox.clone();
+        self.workers.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || work(&resources))
+                .await
+                .expect("session write completes while the runtime is running");
+            let _ = mailbox.send(Command::Run(Box::new(move |actor| {
+                actor.writing = false;
+                complete(actor, result);
+                actor.begin_pending_operation();
+            })));
+        });
+    }
+
+    pub(super) fn rename(&mut self, name: String, reply: oneshot::Sender<Result<(), ConversationError>>) {
+        if self.state.closing {
+            let _ = reply.send(Err(ConversationError::Busy));
+            return;
+        }
+        self.write(
+            move |resources| {
+                lock_writer(&resources.writer).append_metadata(SessionMetadata::ThreadName { name })
+            },
+            |actor, result| {
+                if result.is_ok() {
+                    actor.publish_summary();
+                }
+                let _ = reply.send(result.map(|_| ()).map_err(Into::into));
+            },
+        );
+    }
+
+    pub(super) fn update_settings(
+        &mut self,
+        selection: protocol::ModelSelection,
+        context_window: u64,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    ) {
+        if self.state.closing {
+            let _ = reply.send(Err(ConversationError::Busy));
+            return;
+        }
+        if self.state.model == selection {
+            let _ = reply.send(Ok(()));
+            return;
+        }
+        let saved = selection.clone();
+        self.write(
+            move |resources| {
+                lock_writer(&resources.writer)
+                    .append_metadata(SessionMetadata::ThreadSettings { selection: saved })
+            },
+            move |actor, result| {
+                if result.is_ok() {
+                    actor.state.model = selection;
+                    actor.state.last_context_window = Some(context_window);
+                    actor.resources.prefix_cache.invalidate();
+                    actor.publish_changed();
+                }
+                let _ = reply.send(result.map(|_| ()).map_err(Into::into));
+            },
+        );
+    }
+
+    pub(super) fn try_mark_closing_if_idle(&mut self) -> bool {
+        if self.state.closing || self.has_work() {
+            return false;
+        }
+        self.state.mark_closing();
+        true
+    }
+
+    fn has_work(&self) -> bool {
+        self.writing
+            || !self.background_tasks.is_empty()
+            || self.state.has_work(&self.resources.bash_tasks, &self.resources.steering_inbox)
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_some()
+    }
+
+    pub(super) fn is_writing(&self) -> bool {
+        self.writing
+    }
+
+    pub(super) fn request_shutdown(
+        &mut self,
+        exit: bool,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
+    ) {
+        self.state.mark_closing();
+        if matches!(self.state.phase(), protocol::SessionPhase::Running | protocol::SessionPhase::Compacting)
+        {
+            let _ = self.abort();
+        }
+        let shutdown = self.shutdown.get_or_insert_with(|| Shutdown {
+            exit: false,
+            background: BackgroundShutdown::Pending,
+            replies: Vec::new(),
+        });
+        shutdown.exit |= exit;
+        shutdown.replies.extend(reply);
+    }
+
+    fn advance_shutdown(&mut self) -> bool {
+        if self.state.turn.is_busy() || self.writing {
+            return false;
+        }
+        let Some(shutdown) = &mut self.shutdown else {
+            return false;
+        };
+        match &shutdown.background {
+            BackgroundShutdown::Pending => {
+                shutdown.background = BackgroundShutdown::Waiting;
+                let tasks = Arc::clone(&self.resources.bash_tasks);
+                let mailbox = self.mailbox.clone();
+                self.workers.spawn(async move {
+                    let result = tasks.shutdown().await;
+                    let _ = mailbox.send(Command::Run(Box::new(move |actor| {
+                        actor
+                            .shutdown
+                            .as_mut()
+                            .expect("background cleanup has a shutdown request")
+                            .background = BackgroundShutdown::Finished(result);
+                    })));
+                });
+                false
+            }
+            BackgroundShutdown::Waiting => false,
+            // BashTasks signals completion before sending some terminal updates.
+            BackgroundShutdown::Finished(_) if !self.background_tasks.is_empty() => false,
+            BackgroundShutdown::Finished(_) => {
+                let shutdown = self.shutdown.take().expect("shutdown request awaiting completion");
+                let BackgroundShutdown::Finished(result) = shutdown.background else {
+                    unreachable!("background shutdown already finished")
+                };
+                if let Err(message) = &result {
+                    self.background_error(message.clone());
+                }
+                if shutdown.exit {
+                    self.resources.prefix_cache.invalidate();
+                }
+                for reply in shutdown.replies {
+                    let _ = reply.send(result.clone());
+                }
+                shutdown.exit
+            }
+        }
+    }
+}

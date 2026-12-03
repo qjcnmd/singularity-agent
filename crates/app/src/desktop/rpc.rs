@@ -1,4 +1,4 @@
-use super::app_server::AppServer;
+use super::app_server::{AppServer, blocking as run_blocking};
 use protocol::{RpcError, RpcRequest};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -42,7 +42,7 @@ async fn dispatch(
             Ok(value(app.inspect_context(&params.session_id, shutdown).await?))
         }
         RpcRequest::DirectoryPick(_) => Err(RpcError::new("目录选择由 Electron 处理。")),
-        RpcRequest::AppBootstrap(_) => blocking(move || app.bootstrap()).await,
+        RpcRequest::AppBootstrap(_) => Ok(value(app.bootstrap().await?)),
         RpcRequest::AppSaveDraft(params) => blocking(move || app.save_draft(&params)).await,
         RpcRequest::AppRemoveDrafts(params) => blocking(move || app.remove_drafts(&params)).await,
         RpcRequest::AppSavePrefs(params) => blocking(move || app.save_prefs(&params)).await,
@@ -54,67 +54,59 @@ async fn dispatch(
             blocking(move || app.save_instructions(params.workspace_root.as_deref(), &params.content)).await
         }
         RpcRequest::FileRead(params) => blocking(move || app.read_text_file(&params.cwd, &params.path)).await,
-        RpcRequest::WorkspaceAdd(params) => blocking(move || app.add_workspace(&params.root)).await,
-        RpcRequest::ModelRead(_) => blocking(move || Ok(app.read_models())).await,
+        RpcRequest::WorkspaceAdd(params) => Ok(value(app.add_workspace(params.root).await?)),
+        RpcRequest::ModelRead(_) => Ok(value(app.read_models().await?)),
         RpcRequest::ModelSaveProvider(params) => {
-            blocking(move || app.save_provider(params.provider, params.api_key.as_deref())).await
+            Ok(value(app.save_provider(params.provider, params.api_key).await?))
         }
-        RpcRequest::ModelRemoveProvider(params) => {
-            blocking(move || app.remove_provider(&params.provider_id)).await
-        }
+        RpcRequest::ModelRemoveProvider(params) => Ok(value(app.remove_provider(params.provider_id).await?)),
         RpcRequest::ModelSaveWebSearch(params) => {
-            blocking(move || app.save_web_search(&params.base_url, params.api_key.as_deref())).await
+            Ok(value(app.save_web_search(params.base_url, params.api_key).await?))
         }
-        RpcRequest::McpList(params) => blocking(move || app.mcp_list(params.workspace_root.as_deref())).await,
-        RpcRequest::McpSave(params) => {
-            blocking(move || app.mcp_save(params.workspace_root.as_deref(), params.server)).await
-        }
+        RpcRequest::McpList(params) => Ok(value(app.mcp_list(params.workspace_root).await?)),
+        RpcRequest::McpSave(params) => Ok(value(app.mcp_save(params.workspace_root, params.server).await?)),
         RpcRequest::McpRemove(params) => {
-            blocking(move || app.mcp_remove(params.workspace_root.as_deref(), &params.server_id)).await
+            Ok(value(app.mcp_remove(params.workspace_root, &params.server_id).await?))
         }
-        RpcRequest::ContextPreview(params) => {
-            blocking(move || app.context_preview(&params.workspace_root)).await
-        }
-        RpcRequest::SessionStart(params) => blocking(move || app.start_session(params)).await,
+        RpcRequest::ContextPreview(params) => Ok(value(app.context_preview(params.workspace_root).await?)),
+        RpcRequest::SessionStart(params) => Ok(value(app.start_session(params).await?)),
         RpcRequest::SessionRead(params) => {
             app.set_focused_session(Some(params.session_id.clone()));
-            blocking(move || app.read_session(&params.session_id)).await
+            Ok(value(app.read_session(&params.session_id).await?))
         }
         RpcRequest::SessionFocus(params) => {
             app.set_focused_session(params.session_id);
             Ok(value(()))
         }
         RpcRequest::SessionImageRead(params) => {
-            blocking(move || app.image_data(&params.session_id, &params.image_id)).await
+            Ok(value(app.image_data(&params.session_id, &params.image_id).await?))
         }
         RpcRequest::SessionRename(params) => {
-            blocking(move || app.rename_session(&params.session_id, &params.name)).await
+            Ok(value(app.rename_session(&params.session_id, &params.name).await?))
         }
-        RpcRequest::SessionSubmit(params) => blocking(move || app.submit(params)).await,
+        RpcRequest::SessionSubmit(params) => Ok(value(app.submit(params).await?)),
         RpcRequest::SessionAnswerQuestion(params) => {
-            blocking(move || app.answer_question(&params.session_id, &params.item_id, params.answers)).await
+            Ok(value(app.answer_question(&params.session_id, &params.item_id, params.answers).await?))
         }
-        RpcRequest::SessionAbort(params) => blocking(move || app.abort(&params.session_id)).await,
-        RpcRequest::SessionCompact(params) => blocking(move || app.compact(&params.session_id)).await,
+        RpcRequest::SessionAbort(params) => Ok(value(app.abort(&params.session_id).await?)),
+        RpcRequest::SessionCompact(params) => Ok(value(app.compact(&params.session_id).await?)),
         RpcRequest::SessionUpdateSettings(params) => {
-            blocking(move || app.update_settings(&params.session_id, &params.selection)).await
+            Ok(value(app.update_settings(&params.session_id, &params.selection).await?))
         }
         RpcRequest::SessionChangedFiles(params) => blocking(move || app.changed_files(&params)).await,
         RpcRequest::SessionFileDiff(params) => blocking(move || app.file_diff(&params)).await,
         RpcRequest::SessionSearch(params) => blocking(move || app.search_sessions(&params)).await,
         RpcRequest::SessionSwitchBranch(params) => {
-            blocking(move || app.switch_branch(&params.session_id, &params.entry_id)).await
+            Ok(value(app.switch_branch(&params.session_id, &params.entry_id).await?))
         }
-        RpcRequest::SessionRewind(params) => blocking(move || app.rewind_session(params)).await,
+        RpcRequest::SessionRewind(params) => Ok(value(app.rewind_session(params).await?)),
     }
 }
 
 async fn blocking<T: Serialize>(
     operation: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
 ) -> Result<Box<RawValue>, RpcError> {
-    tokio::task::spawn_blocking(move || Ok(value(operation()?)))
-        .await
-        .expect("RPC worker completes while the backend is running")
+    run_blocking(move || operation().map(value)).await
 }
 
 fn value(output: impl Serialize) -> Box<RawValue> {
