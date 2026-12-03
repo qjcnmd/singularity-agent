@@ -366,9 +366,9 @@ pre {
     │           │   ├── publish_changed()                 <span class="c"># 通知列表或快照变更通知</span>
     │           │   └── publish_event()                   <span class="c"># 发射带单调序号 TurnEventEnvelope</span>
     │           └── activity.rs                           <span class="c"># Activity / apply / merge：暂存瞬态增量</span>
-    └── tests/                                            <span class="c"># 后端不变量集成测试套件（10 文件）</span>
+    └── tests/                                            <span class="c"># 后端不变量集成测试套件（11 文件）</span>
         ├── invariants.rs                                 <span class="c"># 集成测试入口</span>
-        └── invariants/                                   <span class="c"># 隔离 SINGULARITY_HOME 的端到端黑盒场景与桩（9 文件）</span>
+        └── invariants/                                   <span class="c"># 隔离 SINGULARITY_HOME 的端到端黑盒场景与桩（10 文件）</span>
             ├── harness/                                  <span class="c"># 共享黑盒测试桩与断言工具（5 文件）</span>
             │   ├── mod.rs                                <span class="c"># 导出测试客户端、夹具、模拟模型与协议检查器</span>
             │   ├── client.rs                             <span class="c"># 真实 singularity.exe stdio JSON-RPC 客户端与工作区初始化</span>
@@ -377,8 +377,9 @@ pre {
             │   └── protocol_checks.rs                    <span class="c"># 自动校验 Messages / Responses 请求线缆不变量</span>
             ├── scenarios_compaction.rs                   <span class="c"># 上下文压力、超窗与手动压缩、session.context 与空闲冷缓存清理场景</span>
             ├── scenarios_core.rs                         <span class="c"># 核心工具（含 grep/glob/todo）、跨源凭据拒收、会话与协议场景</span>
+            ├── scenarios_history.rs                      <span class="c"># Git diff、编辑回溯、分支切换、附件复用与 FTS5 搜索场景</span>
             ├── scenarios_runtime.rs                      <span class="c"># 运行时调度、MCP 延迟加载与脱敏、Web HTTP 边界脱敏及后台任务场景</span>
-            └── scenarios_resilience.rs                   <span class="c"># 流故障重试、停/删/聚焦/坏文件、Git diff 与回溯重发场景</span></pre>
+            └── scenarios_resilience.rs                   <span class="c"># 流故障重试、停/删/聚焦/坏文件与会话缓存 LRU 淘汰场景</span></pre>
   <h2 style="margin-top:32px">apps/desktop/ 结构</h2>
   <pre>apps/desktop/
 ├── index.html                                            <span class="c"># React 应用入口 HTML</span>

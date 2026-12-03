@@ -119,7 +119,6 @@
   ],
   "ignorePatterns": [
     "src/protocol.generated.ts",
-    "dist/**",
-    "release/**"
+    "dist/**"
   ]
 }

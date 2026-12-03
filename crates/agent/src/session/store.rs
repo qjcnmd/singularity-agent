@@ -13,7 +13,7 @@ use super::format::{Result, SessionEntry, SessionError, SessionMetadata};
 use super::manager::{SessionData, SessionManager};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
-const DATABASE_VERSION: u32 = 2;
+const DATABASE_VERSION: u32 = 1;
 const SUMMARY_COLUMNS: &str = "id, cwd, created_at, updated_at, title, status, manually_stopped";
 const ACTIVE_CHAIN: &str = "
     WITH RECURSIVE chain(id, parent_id) AS (
@@ -44,10 +44,6 @@ impl SessionStore {
         match version {
             0 => {
                 txn.execute_batch(include_str!("schema.sql"))?;
-                txn.pragma_update(None, "user_version", DATABASE_VERSION)?;
-            }
-            1 => {
-                super::search::upgrade_search_index(&txn)?;
                 txn.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             DATABASE_VERSION => {}

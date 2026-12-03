@@ -3,7 +3,7 @@ use std::path::Path;
 use app_core::workspace_key;
 use model::{ContentBlock, Message};
 use protocol::SessionSearchHit;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use super::format::{Result, SessionEntry};
 use super::store::SessionStore;
@@ -83,32 +83,6 @@ fn snippet(content: &str, folded_start: usize) -> String {
         })
         .count();
     content.chars().skip(start.saturating_sub(32)).take(66).collect()
-}
-
-pub(super) fn upgrade_search_index(txn: &Transaction<'_>) -> Result<()> {
-    txn.execute_batch(
-        "ALTER TABLE search_docs ADD COLUMN content_folded TEXT NOT NULL DEFAULT '';
-         DROP TRIGGER search_docs_insert;
-         DROP TRIGGER search_docs_delete;
-         DROP TABLE entries_fts;",
-    )?;
-    txn.execute_batch(include_str!("schema.sql"))?;
-    let mut read =
-        txn.prepare("SELECT rowid, content FROM search_docs WHERE rowid > ?1 ORDER BY rowid LIMIT 1")?;
-    let mut update = txn.prepare("UPDATE search_docs SET content_folded = ?2 WHERE rowid = ?1")?;
-    let mut rowid = 0;
-    while let Some((next, content)) = read
-        .query_row([rowid], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-        .optional()?
-    {
-        update.execute(params![next, fold(&content)])?;
-        rowid = next;
-    }
-    txn.execute(
-        "INSERT INTO entries_fts(rowid, content_folded) SELECT rowid, content_folded FROM search_docs",
-        [],
-    )?;
-    Ok(())
 }
 
 pub(super) fn index_entry(
