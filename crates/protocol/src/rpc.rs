@@ -227,6 +227,9 @@ pub struct SessionRewindParams {
     pub message_id: String,
     #[serde(flatten)]
     pub message: MessageInput,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
+    pub keep_image_ids: Vec<String>,
 }
 
 macro_rules! rpc_methods {

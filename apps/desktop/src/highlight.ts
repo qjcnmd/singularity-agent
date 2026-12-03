@@ -79,12 +79,14 @@ function loadHighlighter(): Promise<Highlighter> {
 }
 
 const languagePromises = new Map<LanguageId, Promise<Highlighter>>()
+const loadedLanguages = new Map<LanguageId, Highlighter>()
 function loadLanguage(language: LanguageId): Promise<Highlighter> {
   let pending = languagePromises.get(language)
   if (!pending) {
     pending = Promise.all([loadHighlighter(), LANGUAGE_LOADERS[language]()]).then(async ([highlighter, grammar]) => {
       await highlighter.loadLanguage(...grammar.default)
       grammarEpoch += 1
+      loadedLanguages.set(language, highlighter)
       return highlighter
     }).catch(error => {
       languagePromises.delete(language)
@@ -138,10 +140,19 @@ function tokenize(highlighter: Highlighter, code: string, lang: LanguageId, prev
 
 export function useCodeTokens(code: string, language: string) {
   const lang = languageIdFor(language)
-  const [loaded, setLoaded] = useState<{ highlighter: Highlighter; language: LanguageId } | null>(null)
+  const [loaded, setLoaded] = useState<{ highlighter: Highlighter; language: LanguageId } | null>(() => {
+    if (lang === 'text') return null
+    const cached = loadedLanguages.get(lang)
+    return cached ? { highlighter: cached, language: lang } : null
+  })
   const previous = useRef<TokenizedCode | null>(null)
   useEffect(() => {
     if (lang === 'text') return
+    const cached = loadedLanguages.get(lang)
+    if (cached) {
+      setLoaded(current => (current?.highlighter === cached && current.language === lang ? current : { highlighter: cached, language: lang }))
+      return
+    }
     let current = true
     void loadLanguage(lang).then(
       highlighter => { if (current) setLoaded({ highlighter, language: lang }) },

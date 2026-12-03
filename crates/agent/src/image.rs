@@ -26,6 +26,23 @@ impl SavedImage {
     pub fn data_url(&self) -> std::io::Result<String> {
         load_image(&self.directory, &self.attachment)
     }
+
+    pub fn to_input_image(&self) -> Result<InputImage, String> {
+        let bytes = read_saved_bytes(&self.directory, &self.attachment).map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err("图片大小超过 20 MB 上限。".into());
+        }
+        Ok(InputImage {
+            attachment: ImageAttachment {
+                id: uuid::Uuid::now_v7().to_string(),
+                name: self.attachment.name.clone(),
+                mime_type: self.attachment.mime_type.clone(),
+                width: self.attachment.width,
+                height: self.attachment.height,
+            },
+            bytes: Arc::from(bytes),
+        })
+    }
 }
 
 impl InputImage {
@@ -126,15 +143,19 @@ fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(bytes))
 }
 
-pub(crate) fn load_image(directory: &Path, attachment: &ImageAttachment) -> std::io::Result<String> {
+fn read_saved_bytes(directory: &Path, attachment: &ImageAttachment) -> std::io::Result<Vec<u8>> {
     uuid::Uuid::parse_str(&attachment.id)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let path = directory.join(&attachment.id);
-    let bytes = std::fs::read(&path).map_err(|error| {
+    std::fs::read(&path).map_err(|error| {
         std::io::Error::new(
             error.kind(),
             format!("无法读取图片 {}（{}）：{error}", attachment.name, path.display()),
         )
-    })?;
+    })
+}
+
+pub(crate) fn load_image(directory: &Path, attachment: &ImageAttachment) -> std::io::Result<String> {
+    let bytes = read_saved_bytes(directory, attachment)?;
     Ok(data_url(&attachment.mime_type, &bytes))
 }

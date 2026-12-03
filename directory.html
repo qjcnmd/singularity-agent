@@ -61,7 +61,7 @@ pre {
 │       │   ├── SessionTextParams                         <span class="c"># 已有任务继续发送参数（拍平 MessageInput）</span>
 │       │   ├── SessionChangedFilesParams                 <span class="c"># 项目工作区 Git 改动文件查询参数（必传 workspaceRoot，直返 Vec&lt;ChangedFile&gt;）</span>
 │       │   ├── SessionFileDiffParams                     <span class="c"># 项目单文件 Git 差异查询参数（必传 workspaceRoot 与 path）</span>
-│       │   ├── SessionRewindParams                       <span class="c"># 对话历史按用户消息 ID 截断并拍平必填 MessageInput 立即重发参数</span>
+│       │   ├── SessionRewindParams                       <span class="c"># 对话历史按用户消息 ID 截断、拍平必填 MessageInput 与可选 keep_image_ids 立即重发参数</span>
 │       │   ├── ProviderSaveParams                        <span class="c"># 保存模型提供方与变体配置参数</span>
 │       │   ├── WebSearchSaveParams                       <span class="c"># 保存联网搜索 API 地址与脱敏密钥参数</span>
 │       │   └── DiscoverModelsParams                      <span class="c"># 在线拉取提供方 /models 请求参数</span>
@@ -219,11 +219,11 @@ pre {
 ├── agent/                                                <span class="c"># Agent 主循环、上下文、工具、会话日志（40 .rs：src 40）</span>
 │   └── src/                                              <span class="c"># 顶层辅助、agent/ 循环、session/ 日志、tools/ 工具与属性测试（40 文件）</span>
 │   │   ├── lib.rs                                        <span class="c"># 导出 agent / session / tools / message 等模块</span>
-│   │   ├── request_execution.rs                          <span class="c"># 模型请求重试、输出预算裁剪与压缩摘要最小输出下限</span>
-│   │   │   ├── execute_request()                         <span class="c"># Temporary 最多试 3 次（Retry-After ≤ 60s），仅 Generation 发丢弃事件</span>
+│   │   ├── request_execution.rs                          <span class="c"># 模型请求重试、16ms/4096B 流式文本合批（TextDeltaCoalescer）、输出预算裁剪与压缩下限</span>
+│   │   │   ├── execute_request()                         <span class="c"># Temporary 最多试 3 次（Retry-After ≤ 60s），仅 Generation 合批推增量并发丢弃事件</span>
 │   │   │   ├── output_budget_tokens()                    <span class="c"># 按剩余上下文窗口裁剪 max_output_tokens</span>
 │   │   │   └── min_compaction_output_tokens()            <span class="c"># 计算压缩请求预留的最小摘要输出预算</span>
-│   │   ├── image.rs                                      <span class="c"># InputImage：20 MiB/16384px 上限、魔数识图、转 DataURL 与落盘</span>
+│   │   ├── image.rs                                      <span class="c"># InputImage / SavedImage::to_input_image()：20 MiB/16384px 校验、魔数识图、落盘与原图复用</span>
 │   │   ├── message.rs                                    <span class="c"># Message 投影为公开 HistoryItem / ToolResult</span>
 │   │   ├── property_tests.rs                             <span class="c"># 纯 proptest 不变量：压缩切分与单轮规划、跨回合用量校准与异源思考、尾行修复、rewind_before_message、输出截断与 edit 容错</span>
 │   │   ├── agent/                                        <span class="c"># 主循环、模块拼装、并发调度、队列与压缩（7 文件）</span>
@@ -242,7 +242,7 @@ pre {
 │   │   │   │   ├── dispatch_tools()                      <span class="c"># JoinSet 并发只读批次；遇变更/提问排空前序并按序独占执行</span>
 │   │   │   │   └── finish_tool()                         <span class="c"># 收口单工具结果、补写盘与发射完成事件</span>
 │   │   │   ├── inbox.rs                                  <span class="c"># SteeringInbox 双通道队列与 SkillExpansion 技能展开控制</span>
-│   │   │   │   ├── UserInput                             <span class="c"># from_uploads() 校验图片/批注、绝对路径去重并按 SkillExpansion 展开</span>
+│   │   │   │   ├── UserInput                             <span class="c"># from_uploads() / from_uploads_with_retained() 校验图片/批注、绝对路径去重并展开技能</span>
 │   │   │   │   └── SteeringInbox                         <span class="c"># cancel() 只清用户排队，保留后台通知</span>
 │   │   │   ├── questions.rs                              <span class="c"># UserQuestions 内存挂起提问池</span>
 │   │   │   │   └── UserQuestions                         <span class="c"># ask() 挂起；answer() 非法保留原题</span>
@@ -328,7 +328,7 @@ pre {
     │   │   │   └── workspace.rs                          <span class="c"># bootstrap / remove_workspace / preview</span>
     │   │   ├── workspace_store.rs                        <span class="c"># WorkspaceStore：workspaces.json 写盘成功才提交内存</span>
     │   │   ├── file_view.rs                              <span class="c"># read_text_file()：右侧文件栏只读读取</span>
-    │   │   ├── git_diff.rs                               <span class="c"># changed_files() / file_diff()：前置 ls-files 判仓库、git diff --relative 原生相对路径与按需单文件差异</span>
+    │   │   ├── git_diff.rs                               <span class="c"># changed_files() / file_diff()：并行 ls-files 与 git diff --relative 原生相对路径及按需单文件差异</span>
     │   │   └── git_diff/parse.rs                         <span class="c"># status/numstat 解析、单文件差异截断与未跟踪文件格式化</span>
     │   └── runtime/                                      <span class="c"># 历史索引、目录管理与 Conversation 状态机（10 文件）</span>
     │       ├── mod.rs                                    <span class="c"># 导出 history / thread_catalog / conversation</span>
@@ -339,7 +339,7 @@ pre {
     │       │   ├── context_usage()                       <span class="c"># 计算最新同模型生成请求上下文占用率（无回合 A→B→A 保留读数）</span>
     │       │   └── summarize_thread() / ThreadSummaryScan <span class="c"># 逐条聚合任务列表的标题、预览与状态，共用于内存历史与磁盘扫描</span>
     │       ├── conversation.rs                           <span class="c"># Conversation：单个会话运行实体，单一 Mutex&lt;ConversationInner&gt; 合并 view 与 state</span>
-    │       │   └── Conversation                          <span class="c"># has_work() / can_evict()（共用 has_active_work）/ abort / rename / update_settings</span>
+    │       │   └── Conversation                          <span class="c"># has_work() / can_evict() / saved_images() / abort / rename / update_settings</span>
     │       └── conversation/                             <span class="c"># Conversation 细分状态、排他调度与实时叠加（6 文件）</span>
     │           ├── state.rs                              <span class="c"># 会话运行态、取消令牌与生命周期状态机</span>
     │           │   ├── ConversationState                 <span class="c"># compacting / user_stopped / questions / inspect_cancel 与 has_active_inbox() / has_pending_resume()</span>
@@ -393,7 +393,7 @@ pre {
 └── src/                                                  <span class="c"># React 桌面工作台源码</span>
     ├── main.tsx                                          <span class="c"># 同步写入启动 data-theme、单次调用 appStore.start() 并挂 ErrorBoundary 渲染 App</span>
     ├── app.tsx                                           <span class="c"># 根布局、窗口缩放重算文件栏宽度、主题/强调色 CSS 变量同步</span>
-    ├── appStore.ts                                       <span class="c"># 操作动作：提交、editMessage（内联编辑拍平 session.rewind 截断重发，失败保草稿）、openFile/openChangedFiles、删工作区清 changes 标签</span>
+    ├── appStore.ts                                       <span class="c"># 操作动作：提交、editMessage（内联编辑借 keepImageIds 调 session.rewind 截断重发免 Base64 往返，失败保草稿）、openFile/openChangedFiles、删工作区清 changes 标签</span>
     ├── sessionStore.ts                                   <span class="c"># 会话状态树：委托 fileTabs.ts 管理文件/改动标签、applyRewoundSession 与 bootstrapLoad==='error' 停收流帧</span>
     ├── fileTabs.ts                                       <span class="c"># FileTab 领域模型与纯函数流转：openFileTab / openChangedFilesTab / retainFileTabs / closeWorkspaceTabs / closeFileTab / selectFileTab</span>
     ├── sessionState.ts                                   <span class="c"># selectedSessionPhase / sessionState：合并列表摘要与实时会话阶段</span>
@@ -410,7 +410,7 @@ pre {
     ├── todos.ts                                          <span class="c"># parseTodos / latestTodos / todoProgress / todoSummary：从会话历史派生待办清单</span>
     ├── motion.ts                                         <span class="c"># 弹簧动效预设与 CSS 变量注入（applyCssSprings）</span>
     ├── workspace.ts                                      <span class="c"># 统一路径辅助：workspaceKey / workspaceRelativePath / pathBaseName / directoryOf / resolveFileUrl</span>
-    ├── highlight.ts                                      <span class="c"># Shiki 语言按需加载，按语法版本复用流式 Token，增量异常时全量重算</span>
+    ├── highlight.ts                                      <span class="c"># Shiki 语言按需加载与同步已加载缓存，按语法版本复用流式 Token，增量异常时全量重算</span>
     ├── timeline.ts                                       <span class="c"># 排列历史与运行时尾项（运行中回合叠加 runtime.modelUsage 实时指标），聚合连续非文本步骤（ActivityGroup）与本轮文件改动，按引用缓存历史行与活动组</span>
     ├── inputCandidates.ts                                <span class="c"># / 技能输入触发与工作区候选查询</span>
     ├── identity.ts                                       <span class="c"># 主/渲染进程共用的产品外壳、持久化键与 desktop:* IPC 常量</span>

@@ -52,14 +52,19 @@ pub(crate) fn changed_files(cwd: &Path) -> io::Result<Vec<ChangedFile>> {
     let Some(git) = git_binary() else {
         return Ok(Vec::new());
     };
-    let Some(untracked_out) = ls_untracked(git, cwd, ".")? else {
+    let (untracked_res, diff_res) = std::thread::scope(|scope| {
+        let diff_handle =
+            scope.spawn(|| run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."]));
+        let untracked_res = ls_untracked(git, cwd, ".");
+        let diff_res = diff_handle.join().expect("git diff worker thread completes");
+        (untracked_res, diff_res)
+    });
+    let Some(untracked_out) = untracked_res? else {
         return Ok(Vec::new());
     };
     let mut files = BTreeMap::<String, ChangedFile>::new();
 
-    if let Some(raw_numstat) =
-        run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."])?
-    {
+    if let Some(raw_numstat) = diff_res? {
         parse_raw_numstat(&raw_numstat, &mut files);
     }
 
@@ -117,10 +122,17 @@ enum SingleDiff {
 }
 
 fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff> {
-    let Some(untracked) = ls_untracked(git, cwd, rel)? else {
+    let (untracked_res, diff_res) = std::thread::scope(|scope| {
+        let diff_handle =
+            scope.spawn(|| run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_PATCH_ARGS, &["--", rel]));
+        let untracked_res = ls_untracked(git, cwd, rel);
+        let diff_res = diff_handle.join().expect("git diff worker thread completes");
+        (untracked_res, diff_res)
+    });
+    let Some(untracked) = untracked_res? else {
         return Ok(SingleDiff::NotGitRepo);
     };
-    let Some(out) = run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_PATCH_ARGS, &["--", rel])? else {
+    let Some(out) = diff_res? else {
         return Ok(SingleDiff::NotGitRepo);
     };
     if !out.is_empty() {

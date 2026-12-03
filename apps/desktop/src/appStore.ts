@@ -198,19 +198,15 @@ class AppStore extends SessionStore {
     if (nextText.trim() === '' && !hasNonText) return false
     return this.action('session.rewind', actionOrigin.inline('session.rewind', sessionId), async () => {
       if (!this.modelAvailable()) throw new Error('请选择模型')
-      const images = message.images?.length
-        ? await Promise.all(message.images.map(async image => ({
-            name: image.name,
-            dataUrl: await this.transport.rpc('session.imageRead', { sessionId, imageId: image.id }),
-          })))
-        : []
+      const keepImageIds = message.images?.map(image => image.id) ?? []
       const files = [...(message.files ?? [])]
       const annotations = (message.annotations ?? []).map(({ messageId, quote, comment }) => ({ messageId, quote, comment }))
       const rewound = await this.transport.rpc('session.rewind', {
         sessionId,
         messageId: message.id,
         text: nextText,
-        images,
+        images: [],
+        keepImageIds,
         files,
         annotations,
       })

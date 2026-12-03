@@ -155,6 +155,25 @@ impl Conversation {
             .map_err(|source| crate::runtime::CatalogError::Session { path, source })
     }
 
+    pub(crate) fn saved_images(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<agent::session::SavedImage>, crate::runtime::CatalogError> {
+        if image_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let writer = lock_writer(&self.writer);
+        let data = writer.data();
+        let path = data.path().to_path_buf();
+        image_ids
+            .iter()
+            .map(|id| {
+                data.image_attachment(id)
+                    .map_err(|source| crate::runtime::CatalogError::Session { path: path.clone(), source })
+            })
+            .collect()
+    }
+
     pub(crate) fn answer_question(
         &self,
         item_id: &str,
