@@ -40,6 +40,7 @@ pub(crate) struct Conversation {
 struct Operation {
     source: protocol::SessionOperation,
     turn_id: String,
+    started_at: Option<String>,
     token: CancellationToken,
     questions: Arc<agent::agent::UserQuestions>,
 }
@@ -130,7 +131,7 @@ impl Conversation {
         self.lock_inner().state.phase()
     }
 
-    pub(crate) fn image_data(&self, image_id: &str) -> Result<String, crate::runtime::CatalogError> {
+    pub(crate) fn pending_image_data(&self, image_id: &str) -> Option<String> {
         let image = {
             let inner = self.lock_inner();
             let inbox = inner.state.steering_inbox.lock().expect("turn inbox lock poisoned");
@@ -142,36 +143,18 @@ impl Conversation {
                 .find(|image| image.attachment.id == image_id)
                 .cloned()
         };
-        if let Some(image) = image {
-            return Ok(image.data_url());
-        }
-        let (attachment, path) = {
-            let writer = lock_writer(&self.writer);
-            let data = writer.data();
-            (data.image_attachment(image_id), data.path().to_path_buf())
-        };
-        attachment
-            .and_then(|image| image.data_url().map_err(Into::into))
-            .map_err(|source| crate::runtime::CatalogError::Session { path, source })
+        image.map(|image| image.data_url())
     }
 
     pub(crate) fn saved_images(
         &self,
         image_ids: &[String],
-    ) -> Result<Vec<agent::session::SavedImage>, crate::runtime::CatalogError> {
+    ) -> Result<Vec<agent::session::SavedImage>, agent::session::SessionError> {
         if image_ids.is_empty() {
             return Ok(Vec::new());
         }
         let writer = lock_writer(&self.writer);
-        let data = writer.data();
-        let path = data.path().to_path_buf();
-        image_ids
-            .iter()
-            .map(|id| {
-                data.image_attachment(id)
-                    .map_err(|source| crate::runtime::CatalogError::Session { path: path.clone(), source })
-            })
-            .collect()
+        image_ids.iter().map(|id| writer.data().image_attachment(id)).collect()
     }
 
     pub(crate) fn answer_question(

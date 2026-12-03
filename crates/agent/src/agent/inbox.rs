@@ -124,7 +124,21 @@ impl UserInput {
         })
     }
 
-    pub(super) fn model_text(&self) -> String {
+    pub(crate) fn message(&self) -> (model::Message, Option<crate::session::MessageDisplay>) {
+        let model_text = self.model_text();
+        let display_text = (model_text != self.text).then(|| self.text.clone());
+        let display = (display_text.is_some() || !self.files.is_empty() || !self.annotations.is_empty())
+            .then(|| crate::session::MessageDisplay::User {
+                display_text,
+                files: self.files.clone(),
+                annotations: self.annotations.clone(),
+            });
+        let mut content = vec![model::ContentBlock::text(model_text)];
+        content.extend(self.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
+        (model::Message::User { content }, display)
+    }
+
+    fn model_text(&self) -> String {
         let mut text = String::new();
         if !self.annotations.is_empty() {
             text.push_str("<annotations>");

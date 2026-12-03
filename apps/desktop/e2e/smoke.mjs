@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { _electron as electron } from 'playwright-core'
 
@@ -30,10 +31,6 @@ const customExe = packagedArg
     ? resolve(exeArg.slice('--exe='.length))
     : null
 
-function toDisplayPath(p) {
-  return resolve(p).replace(/\\/g, '/')
-}
-
 function createIsolatedEnv(baseUrl) {
   const root = mkdtempSync(join(tmpdir(), 'singularity-e2e-'))
   const home = join(root, 'home')
@@ -57,11 +54,6 @@ function createIsolatedEnv(baseUrl) {
   runGit(['add', '-A'])
   runGit(['commit', '-q', '-m', 'baseline'])
 
-  writeFileSync(
-    join(home, 'workspaces.json'),
-    JSON.stringify({ workspaces: [{ root: toDisplayPath(workspace) }] }, null, 2),
-    'utf8',
-  )
   writeFileSync(
     join(home, 'config.json'),
     JSON.stringify(
@@ -115,7 +107,7 @@ function createIsolatedEnv(baseUrl) {
   }
 }
 
-async function launchWindow(home, openNewTask = true) {
+async function launchWindow(home, newWorkspace) {
   const env = { ...process.env, SINGULARITY_HOME: home, SINGULARITY_LOG: 'warn' }
   delete env.ELECTRON_RUN_AS_NODE
   const app = customExe
@@ -126,14 +118,23 @@ async function launchWindow(home, openNewTask = true) {
         cwd: desktopDir,
         env,
       })
-  const page = await app.firstWindow()
-  await page.waitForLoadState('domcontentloaded')
-  await page.getByRole('button', { name: /在 workspace 新建任务/ }).waitFor({ state: 'visible', timeout: 20_000 })
-  if (openNewTask) {
-    await page.getByRole('button', { name: /在 workspace 新建任务/ }).click()
-    await page.getByLabel('任务说明').waitFor({ state: 'visible', timeout: 20_000 })
+  try {
+    const page = await app.firstWindow()
+    await page.waitForLoadState('domcontentloaded')
+    if (newWorkspace) {
+      const added = await page.evaluate(root => window.desktop.rpc({ method: 'workspace.add', params: { root } }), newWorkspace)
+      assert.equal(added.type, 'success', JSON.stringify(added))
+    }
+    await page.getByRole('button', { name: /在 workspace 新建任务/ }).waitFor({ state: 'visible', timeout: 20_000 })
+    if (newWorkspace) {
+      await page.getByRole('button', { name: /在 workspace 新建任务/ }).click()
+      await page.getByLabel('任务说明').waitFor({ state: 'visible', timeout: 20_000 })
+    }
+    return { app, page }
+  } catch (error) {
+    await app.close().catch(() => {})
+    throw error
   }
-  return { app, page }
 }
 
 async function waitForIdle(page) {
@@ -146,34 +147,21 @@ async function submitPrompt(page, text) {
   await input.press('Enter')
 }
 
+async function waitForPersistence(check, description) {
+  const deadline = performance.now() + 10_000
+  do {
+    if (await check()) return
+    await delay(100)
+  } while (performance.now() < deadline)
+  assert.fail(description)
+}
+
 async function waitForDraftPersisted(page, expectedText) {
-  await page.waitForFunction(
-    text => new Promise(resolve => {
-      const req = indexedDB.open('singularity.drafts', 1)
-      req.onerror = () => resolve(false)
-      req.onsuccess = () => {
-        const db = req.result
-        if (!db.objectStoreNames.contains('drafts')) {
-          db.close()
-          resolve(false)
-          return
-        }
-        const tx = db.transaction('drafts', 'readonly')
-        const getAll = tx.objectStore('drafts').getAll()
-        getAll.onsuccess = () => {
-          const found = (getAll.result || []).some(draft => draft && draft.text === text)
-          db.close()
-          resolve(found)
-        }
-        getAll.onerror = () => {
-          db.close()
-          resolve(false)
-        }
-      }
-    }),
-    expectedText,
-    { timeout: 10_000 },
-  )
+  await waitForPersistence(() => page.evaluate(async text => {
+    const response = await window.desktop.rpc({ method: 'app.bootstrap', params: {} })
+    const draft = response.result?.drafts?.['new-task']
+    return draft?.text === text && draft.images?.[0]?.name === 'draft.png'
+  }, expectedText), 'Draft text and image were not persisted')
 }
 
 async function selectAssistantPhrase(page, phrase) {
@@ -320,9 +308,9 @@ async function runStage2AnnotationAndRewind(page, mock) {
   await draftTray.waitFor({ state: 'visible', timeout: 10_000 })
   await draftTray.getByText('1 条批注').waitFor({ state: 'visible', timeout: 10_000 })
 
-  mock.enqueue(messagesTextEvents({ text: 'ORIGINAL_REPLY_TO_REPLACE' }))
+  mock.enqueue(messagesTextEvents({ text: 'ORIGINAL_REPLY_TO_REPLACE 压缩' }))
   await submitPrompt(page, 'follow up with annotation')
-  await page.getByText('ORIGINAL_REPLY_TO_REPLACE').waitFor({ state: 'visible', timeout: 15_000 })
+  await page.getByText(/ORIGINAL_REPLY_TO_REPLACE/).waitFor({ state: 'visible', timeout: 15_000 })
   await waitForIdle(page)
   const annotatedReq = mock.requests().at(-1)?.raw ?? ''
   assert.ok(
@@ -343,18 +331,30 @@ async function runStage2AnnotationAndRewind(page, mock) {
   await page.getByRole('button', { name: '发送', exact: true }).click()
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 15_000 })
   await waitForIdle(page)
-  assert.equal(await page.getByText('ORIGINAL_REPLY_TO_REPLACE').count(), 0, 'rewound old reply must be replaced')
+  assert.equal(await page.getByText(/ORIGINAL_REPLY_TO_REPLACE/).count(), 0, 'rewound old reply must be replaced')
 
   await page.reload()
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
   await page.getByText('edited user prompt after rewind').waitFor({ state: 'visible', timeout: 10_000 })
-  assert.equal(await page.getByText('ORIGINAL_REPLY_TO_REPLACE').count(), 0)
+  assert.equal(await page.getByText(/ORIGINAL_REPLY_TO_REPLACE/).count(), 0)
+
+  const search = page.getByRole('searchbox', { name: '搜索任务' })
+  await search.fill('压缩')
+  await page.getByRole('region', { name: '搜索结果' }).getByRole('button', { name: /ORIGINAL_REPLY_TO_REPLACE/ }).click()
+  await page.getByLabel('任务内容').getByText(/ORIGINAL_REPLY_TO_REPLACE/).waitFor({ state: 'visible', timeout: 10_000 })
+  await search.press('Escape')
+  await page.getByRole('button', { name: '下一个分支' }).click()
+  await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 10_000 })
+  await page.getByRole('button', { name: '上一个分支' }).click()
+  await page.getByText(/ORIGINAL_REPLY_TO_REPLACE/).waitFor({ state: 'visible', timeout: 10_000 })
+  await page.getByRole('button', { name: '下一个分支' }).click()
+  await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 10_000 })
 }
 
 async function runStage3RestartAndRunPanel(ctx, env, mock) {
   console.log('  [3/5] cold restart & RunPanel (Context lazy load, Todos, Compact -> Confirm)')
   await ctx.app.close()
-  const restarted = await launchWindow(env.home, false)
+  const restarted = await launchWindow(env.home)
   ctx.app = restarted.app
   ctx.page = restarted.page
   const { page } = ctx
@@ -502,6 +502,11 @@ async function runStage5PersistenceAndSettings(page) {
   await page.getByRole('button', { name: '新建任务', exact: true }).click()
   const composer = page.getByLabel('任务说明')
   await composer.fill('UNSENT_DRAFT_SURVIVES_RELOAD')
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'draft.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
+  })
   await waitForDraftPersisted(page, 'UNSENT_DRAFT_SURVIVES_RELOAD')
   await page.locator('.session-main').first().click()
   await page.getByRole('button', { name: '新建任务', exact: true }).click()
@@ -509,6 +514,10 @@ async function runStage5PersistenceAndSettings(page) {
 
   await page.getByRole('button', { name: '设置' }).click()
   await page.getByRole('radio', { name: '深色' }).click()
+  await waitForPersistence(() => page.evaluate(async () => {
+    const response = await window.desktop.rpc({ method: 'app.bootstrap', params: {} })
+    return response.result?.uiPrefs?.theme === 'dark'
+  }), 'Dark theme was not persisted')
   await page.getByRole('button', { name: '关闭设置' }).click()
   await page.reload()
   await page.getByLabel('任务说明').waitFor({ state: 'visible', timeout: 20_000 })
@@ -520,6 +529,7 @@ async function runStage5PersistenceAndSettings(page) {
     'UNSENT_DRAFT_SURVIVES_RELOAD',
     { timeout: 10_000 },
   )
+  await page.getByRole('button', { name: '查看图片 draft.png' }).waitFor({ state: 'visible', timeout: 10_000 })
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark')
 
   const instructionsTrigger = page.getByRole('button', { name: /^指令/ })
@@ -600,7 +610,7 @@ async function main() {
           ? `Running full desktop E2E smoke via executable: ${customExe}`
           : 'Running desktop E2E smoke suite...',
     )
-    const launched = await launchWindow(env.home, true)
+    const launched = await launchWindow(env.home, env.workspace)
     app = launched.app
     if (packagedOnly) {
       await runPackagedSmoke(launched.page, mock)

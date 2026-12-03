@@ -1,5 +1,4 @@
 import { defaultAccentColor, resolveAccentId } from './bubbleColors'
-import { VIEW_STORAGE_KEY } from './identity'
 import type { ModelSelection, ViewportAnchor } from './protocol'
 
 export const defaultAnchor = (): ViewportAnchor => ({
@@ -36,9 +35,9 @@ function parseModelSelection(value: unknown): ModelSelection | null {
   return { provider, model, reasoning: typeof reasoning === 'string' ? reasoning : null }
 }
 
-export function loadPersisted(): PersistedView {
+export function loadPersisted(raw?: unknown): PersistedView {
   const fallback: PersistedView = {
-    theme: 'light',
+    theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
     messageFontSize: messageFontSize.default,
     accentColor: defaultAccentColor,
     selectedWorkspaceRoot: null,
@@ -53,51 +52,45 @@ export function loadPersisted(): PersistedView {
     stepsDefaultExpanded: true,
     viewportAnchors: {},
   }
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem(VIEW_STORAGE_KEY) ?? 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fallback
-    const stored = raw as Partial<PersistedView>
-    return {
-      theme: stored.theme === 'dark' || stored.theme === 'light' ? stored.theme : fallback.theme,
-      messageFontSize: typeof stored.messageFontSize === 'number'
-        ? normalizeMessageFontSize(stored.messageFontSize)
-        : fallback.messageFontSize,
-      accentColor: resolveAccentId(typeof stored.accentColor === 'string' ? stored.accentColor : undefined),
-      selectedWorkspaceRoot: typeof stored.selectedWorkspaceRoot === 'string' || stored.selectedWorkspaceRoot === null
-        ? stored.selectedWorkspaceRoot
-        : fallback.selectedWorkspaceRoot,
-      selectedSessionId: typeof stored.selectedSessionId === 'string' || stored.selectedSessionId === null
-        ? stored.selectedSessionId
-        : fallback.selectedSessionId,
-      lastModelSelection: parseModelSelection(stored.lastModelSelection),
-      disabledModules: Array.isArray(stored.disabledModules)
-        ? [...new Set(stored.disabledModules.filter((item): item is string => typeof item === 'string'))]
-        : fallback.disabledModules,
-      sidebarWidth: typeof stored.sidebarWidth === 'number' && Number.isFinite(stored.sidebarWidth)
-        ? clampSidebarWidth(stored.sidebarWidth)
-        : fallback.sidebarWidth,
-      filePanelWidth: typeof stored.filePanelWidth === 'number' && Number.isFinite(stored.filePanelWidth)
-        ? clampFilePanelWidth(stored.filePanelWidth)
-        : fallback.filePanelWidth,
-      sidebarCollapsed: typeof stored.sidebarCollapsed === 'boolean' ? stored.sidebarCollapsed : fallback.sidebarCollapsed,
-      sidebarView: stored.sidebarView && typeof stored.sidebarView === 'object' && Array.isArray(stored.sidebarView.collapsed)
-        ? { collapsed: stored.sidebarView.collapsed.filter((item): item is string => typeof item === 'string') }
-        : fallback.sidebarView,
-      backgroundOpen: typeof stored.backgroundOpen === 'boolean' ? stored.backgroundOpen : fallback.backgroundOpen,
-      stepsDefaultExpanded: typeof stored.stepsDefaultExpanded === 'boolean' ? stored.stepsDefaultExpanded : fallback.stepsDefaultExpanded,
-      viewportAnchors: stored.viewportAnchors && typeof stored.viewportAnchors === 'object' && !Array.isArray(stored.viewportAnchors)
-        ? stored.viewportAnchors
-        : fallback.viewportAnchors,
-    }
-  } catch {
-    return fallback
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fallback
+  const stored = raw as Partial<PersistedView>
+  return {
+    theme: stored.theme === 'dark' || stored.theme === 'light' ? stored.theme : fallback.theme,
+    messageFontSize: typeof stored.messageFontSize === 'number'
+      ? normalizeMessageFontSize(stored.messageFontSize)
+      : fallback.messageFontSize,
+    accentColor: resolveAccentId(typeof stored.accentColor === 'string' ? stored.accentColor : undefined),
+    selectedWorkspaceRoot: typeof stored.selectedWorkspaceRoot === 'string' || stored.selectedWorkspaceRoot === null
+      ? stored.selectedWorkspaceRoot
+      : fallback.selectedWorkspaceRoot,
+    selectedSessionId: typeof stored.selectedSessionId === 'string' || stored.selectedSessionId === null
+      ? stored.selectedSessionId
+      : fallback.selectedSessionId,
+    lastModelSelection: parseModelSelection(stored.lastModelSelection),
+    disabledModules: Array.isArray(stored.disabledModules)
+      ? [...new Set(stored.disabledModules.filter((item): item is string => typeof item === 'string'))]
+      : fallback.disabledModules,
+    sidebarWidth: typeof stored.sidebarWidth === 'number' && Number.isFinite(stored.sidebarWidth)
+      ? clampSidebarWidth(stored.sidebarWidth)
+      : fallback.sidebarWidth,
+    filePanelWidth: typeof stored.filePanelWidth === 'number' && Number.isFinite(stored.filePanelWidth)
+      ? clampFilePanelWidth(stored.filePanelWidth)
+      : fallback.filePanelWidth,
+    sidebarCollapsed: typeof stored.sidebarCollapsed === 'boolean' ? stored.sidebarCollapsed : fallback.sidebarCollapsed,
+    sidebarView: stored.sidebarView && typeof stored.sidebarView === 'object' && Array.isArray(stored.sidebarView.collapsed)
+      ? { collapsed: stored.sidebarView.collapsed.filter((item): item is string => typeof item === 'string') }
+      : fallback.sidebarView,
+    backgroundOpen: typeof stored.backgroundOpen === 'boolean' ? stored.backgroundOpen : fallback.backgroundOpen,
+    stepsDefaultExpanded: typeof stored.stepsDefaultExpanded === 'boolean' ? stored.stepsDefaultExpanded : fallback.stepsDefaultExpanded,
+    viewportAnchors: stored.viewportAnchors && typeof stored.viewportAnchors === 'object' && !Array.isArray(stored.viewportAnchors)
+      ? stored.viewportAnchors
+      : fallback.viewportAnchors,
   }
 }
 
-export function persistView(value: PersistedView): void {
+export function persistedView(value: PersistedView) {
   const { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors } = value
-  const view: PersistedView = { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors }
-  localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify(view))
+  return { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors }
 }
 
 export function clampFilePanelWidth(value: number): number {

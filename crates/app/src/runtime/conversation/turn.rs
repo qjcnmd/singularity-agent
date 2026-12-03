@@ -7,30 +7,40 @@ use model::ModelClient;
 use protocol::{TurnErrorDetail, TurnEvent, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
-use super::{Conversation, ConversationError};
+use super::{Conversation, ConversationError, Operation};
 
 impl Conversation {
     pub(super) async fn run_single_turn(
         self: &Arc<Self>,
-        turn_id: &str,
-        token: &CancellationToken,
-        questions: &Arc<UserQuestions>,
+        operation: &Operation,
         sink: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnStatus, TurnErrorDetail> {
         let conversation = Arc::clone(self);
-        let prep_turn_id = turn_id.to_owned();
-        let prep_token = token.clone();
-        let prep_questions = Arc::clone(questions);
+        let prep_turn_id = operation.turn_id.clone();
+        let prep_token = operation.token.clone();
+        let prep_questions = Arc::clone(&operation.questions);
+        let saved_start = operation.started_at.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            conversation.prepare_turn(&prep_turn_id, &prep_token, &prep_questions)
+            conversation.prepare_turn(prep_turn_id, &prep_token, &prep_questions, saved_start)
         })
         .await
         .expect("turn preparation completes while the runtime is running");
-        let ReadyTurn { mut agent, started_at, context_window } = match prepared {
+        let ready = match prepared {
             Ok(PreparedTurn::Ready(ready)) => *ready,
-            Ok(PreparedTurn::Cancelled) => return Ok(TurnStatus::Interrupted),
-            Err(error) => return self.finish_preparation_error(error),
+            result => {
+                let error = result.err();
+                let user_stopped = self.lock_inner().state.user_stopped;
+                let (status, error) = match error {
+                    Some(error) if !user_stopped => (TurnStatus::Failed, Some(error)),
+                    _ => (TurnStatus::Interrupted, None),
+                };
+                if operation.started_at.is_some() {
+                    return self.finish_turn(&operation.turn_id, status, error, user_stopped, sink).await;
+                }
+                return error.map_or(Ok(status), Err);
+            }
         };
+        let ReadyTurn { mut agent, started_at, context_window } = ready;
         self.lock_inner().state.last_context_window = Some(context_window);
         sink(AgentEvent::Turn(TurnEvent::TurnStarted { started_at }));
 
@@ -58,7 +68,7 @@ impl Conversation {
                 }
                 _ => sink(event),
             };
-            agent.run(&mut on_event, token).await
+            agent.run(&mut on_event, &operation.token).await
         };
         let cancel_accepted = self.lock_inner().state.user_stopped;
         let (turn_status, error) = match run_result {
@@ -72,11 +82,22 @@ impl Conversation {
                 (TurnStatus::Failed, Some(error.detail()))
             }
         };
+        self.finish_turn(&operation.turn_id, turn_status, error, cancel_accepted, sink).await
+    }
+
+    async fn finish_turn(
+        &self,
+        turn_id: &str,
+        turn_status: TurnStatus,
+        error: Option<TurnErrorDetail>,
+        user_stopped: bool,
+        sink: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<TurnStatus, TurnErrorDetail> {
         let record = LedgerRecord::OperationFinished {
             turn_id: turn_id.to_owned(),
             outcome: turn_status,
             error: error.clone(),
-            user_stopped: cancel_accepted,
+            user_stopped,
         };
         let finished_at =
             match with_writer_async(&self.writer, move |writer| writer.append_record(record)).await {
@@ -89,7 +110,7 @@ impl Conversation {
                     return Err(TurnErrorDetail { message, item_id: None });
                 }
             };
-        let manually_stopped = crate::runtime::history::is_manually_stopped(turn_status, cancel_accepted);
+        let manually_stopped = crate::runtime::history::is_manually_stopped(turn_status, user_stopped);
         if let Some(error) = &error {
             sink(AgentEvent::Turn(TurnEvent::TurnFailed {
                 error: error.clone(),
@@ -150,9 +171,10 @@ impl Conversation {
 
     fn prepare_turn(
         &self,
-        turn_id: &str,
+        turn_id: String,
         token: &CancellationToken,
         questions: &Arc<UserQuestions>,
+        saved_start: Option<String>,
     ) -> Result<PreparedTurn, TurnErrorDetail> {
         if token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
@@ -170,8 +192,10 @@ impl Conversation {
         if token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }
-        let mut writer = lock_writer(&self.writer);
-        let started_at = writer.append_operation_started(turn_id.to_owned()).map_err(preparation_error)?;
+        let started_at = match saved_start {
+            Some(started_at) => started_at,
+            None => lock_writer(&self.writer).append_operation_started(turn_id).map_err(preparation_error)?,
+        };
         Ok(PreparedTurn::Ready(Box::new(ReadyTurn { agent, started_at, context_window })))
     }
 

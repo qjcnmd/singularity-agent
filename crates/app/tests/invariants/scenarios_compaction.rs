@@ -48,23 +48,14 @@ fn tool_result_text(block: &Value) -> String {
     }
 }
 
-fn backdate_session_timestamps(path: &Path, iso: &str) {
-    let raw = std::fs::read_to_string(path).expect("read session jsonl");
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut entry: Value = serde_json::from_str(line).expect("parse session jsonl line");
-        if let Some(obj) = entry.as_object_mut()
-            && obj.contains_key("timestamp")
-        {
-            obj.insert("timestamp".to_string(), Value::String(iso.to_string()));
-        }
-        lines.push(serde_json::to_string(&entry).expect("serialize backdated entry"));
-    }
-    let rewritten = format!("{}\n", lines.join("\n"));
-    std::fs::write(path, rewritten).expect("write backdated session jsonl");
+fn backdate_session_timestamps(home: &Path, session_id: &str, iso: &str) {
+    let db = rusqlite::Connection::open(home.join("singularity.db")).expect("open session database");
+    db.execute(
+        "UPDATE entries SET timestamp = ?1, payload_json = json_set(payload_json, '$.timestamp', ?1)
+         WHERE session_id = ?2",
+        (iso, session_id),
+    )
+    .expect("backdate session entries");
 }
 
 #[tokio::test]
@@ -444,8 +435,7 @@ async fn idle_tool_result_clearing_app_server_invariants() {
     assert_eq!(s1.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
     client.shutdown().await;
 
-    let session_jsonl = env.home.join("sessions").join(format!("{session_id}.jsonl"));
-    backdate_session_timestamps(&session_jsonl, "2020-01-01T00:00:00.000Z");
+    backdate_session_timestamps(&env.home, &session_id, "2020-01-01T00:00:00.000Z");
 
     server.enqueue(ScriptedResponse::sse(messages_text_sse(
         None,

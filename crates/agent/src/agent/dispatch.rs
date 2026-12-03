@@ -199,7 +199,7 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::agent::{AgentConfig, PrefixCache, RequestContext, SteeringInbox, UserQuestions};
-    use crate::session::SessionManager;
+    use crate::session::SessionStore;
     use crate::tools::{
         BashTasks, FileReadTracker, ToolRegistrySnapshot, bash_tool, question_tool, read_tool, write_tool,
     };
@@ -224,7 +224,7 @@ mod tests {
 
     fn make_agent(tag: &str) -> (TempDir, PathBuf, Agent, Arc<UserQuestions>, Arc<BashTasks>) {
         let tmp = TempDir::new(tag);
-        let (home, ws, sessions) = (tmp.0.join("home"), tmp.0.join("ws"), tmp.0.join("sessions"));
+        let (home, ws) = (tmp.0.join("home"), tmp.0.join("ws"));
         std::fs::create_dir_all(&home).expect("home");
         std::fs::create_dir_all(&ws).expect("ws");
         std::fs::write(
@@ -239,7 +239,9 @@ mod tests {
             reasoning: None,
         };
         let client = model::ModelClient::new(&models, &sel).expect("model client");
-        let mgr = SessionManager::create_with_id(&ws, &sessions, uuid::Uuid::now_v7(), sel, vec![])
+        let mgr = SessionStore::open(&home)
+            .expect("session store")
+            .create(&ws, uuid::Uuid::now_v7(), sel, vec![])
             .expect("session");
         let session = Arc::new(Mutex::new(mgr));
         let inbox = Arc::new(Mutex::new(SteeringInbox::default()));

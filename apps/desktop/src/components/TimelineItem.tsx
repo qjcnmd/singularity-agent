@@ -9,7 +9,7 @@ import { TurnChangesCard } from './EditDiff'
 import { ToolGroupRow } from './ToolGroupRow'
 import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { CircleAlert, Pencil } from 'lucide-react'
+import { ChevronLeft, ChevronRight, CircleAlert, Pencil } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { pop } from '../motion'
@@ -17,7 +17,7 @@ import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interaction
 import { MarkdownBody } from './MarkdownBody'
 import { compactionText, factStatusText } from '../copy'
 import { formatClock, compactionResultText, summarizeActivity, type ActivityGroup, type ActivityRowItem, type TimelineRow } from '../timeline'
-import type { HistoryItem } from '../protocol'
+import type { BranchInfo, HistoryItem } from '../protocol'
 
 const previewLineCount = 8
 
@@ -123,6 +123,9 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
         <div className="user-meta">
           {item.at && <time className="msg-time" dateTime={item.at}>{formatClock(item.at, true)}</time>}
           {item.text !== '' && <CopyButton text={item.text} label="复制" iconOnly />}
+          {editable && sessionId && item.branch && item.branch.total > 1 && (
+            <BranchSwitcher branch={item.branch} sessionId={sessionId} />
+          )}
           {editable && (
             <button
               type="button"
@@ -140,6 +143,26 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
     </motion.article>
   )
 })
+
+function BranchSwitcher({ branch, sessionId }: { branch: BranchInfo; sessionId: string }) {
+  const { pendingActions } = useAppStore(['pendingActions'])
+  const busy = pendingActions.has(pendingKey('session.switchBranch', actionOrigin.session(sessionId)))
+  const previous = branch.siblingEntryIds[branch.index - 2]
+  const next = branch.siblingEntryIds[branch.index]
+  return (
+    <span className="user-branches" role="group" aria-label="消息分支">
+      <button type="button" className="user-meta-button" aria-label="上一个分支" disabled={busy || !previous}
+        onClick={() => void appStore.switchBranch(sessionId, previous)}>
+        <ChevronLeft size={13} aria-hidden="true" />
+      </button>
+      <span>{branch.index} / {branch.total}</span>
+      <button type="button" className="user-meta-button" aria-label="下一个分支" disabled={busy || !next}
+        onClick={() => void appStore.switchBranch(sessionId, next)}>
+        <ChevronRight size={13} aria-hidden="true" />
+      </button>
+    </span>
+  )
+}
 
 function InlineMessageEditor({ sessionId, message, attachments, onCancel }: {
   sessionId: string

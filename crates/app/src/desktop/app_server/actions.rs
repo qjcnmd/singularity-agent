@@ -4,17 +4,17 @@ use std::sync::Arc;
 use agent::agent::UserInput;
 use protocol::{ChangedFile, RpcError, SessionFileDiffResult, SessionReadResult};
 
-use super::{AppServer, SessionDeleteGuard, catalog_error, conversation_error};
+use super::{AppServer, SessionDeleteGuard, conversation_error, storage_error};
 use crate::desktop::git_diff;
 use crate::runtime::Conversation;
 
 impl AppServer {
     pub(crate) fn image_data(&self, session_id: &str, image_id: &str) -> Result<String, RpcError> {
         let conversation = self.lock_sessions().get(session_id);
-        if let Some(conversation) = conversation {
-            return conversation.image_data(image_id).map_err(catalog_error);
+        if let Some(image) = conversation.and_then(|conversation| conversation.pending_image_data(image_id)) {
+            return Ok(image);
         }
-        self.catalog.image_data(session_id, image_id).map_err(catalog_error)
+        self.store.image_data(session_id, image_id).map_err(storage_error)
     }
 
     pub(crate) fn submit(&self, params: protocol::SessionTextParams) -> Result<(), RpcError> {
@@ -87,7 +87,7 @@ impl AppServer {
         let app = Arc::clone(self);
         let id = session_id.to_string();
         tokio::task::spawn_blocking(move || {
-            app.catalog.delete(&id).map_err(catalog_error)?;
+            app.store.delete(&id).map_err(storage_error)?;
             {
                 let mut sessions = app.lock_sessions();
                 reservation.complete_locked(&mut sessions);
@@ -148,7 +148,7 @@ impl AppServer {
         params: protocol::SessionRewindParams,
     ) -> Result<SessionReadResult, RpcError> {
         let conversation = self.open_conversation(&params.session_id, true)?;
-        let saved_images = conversation.saved_images(&params.keep_image_ids).map_err(catalog_error)?;
+        let saved_images = conversation.saved_images(&params.keep_image_ids).map_err(storage_error)?;
         let retained_images = saved_images
             .iter()
             .map(agent::session::SavedImage::to_input_image)
@@ -157,9 +157,44 @@ impl AppServer {
         let input = self.parse_conversation_input(&conversation, params.message, retained_images)?;
         app_core::load_agent_instructions(Path::new(&conversation.cwd), &self.home).map_err(RpcError::new)?;
         conversation
-            .rewind(&params.message_id, input)
+            .rewind(&params.message_id, &input)
             .map(|read| *read)
             .map_err(conversation_error)
+    }
+
+    pub(crate) fn switch_branch(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<SessionReadResult, RpcError> {
+        self.open_conversation(session_id, false)?
+            .switch_branch(entry_id)
+            .map_err(conversation_error)
+    }
+
+    pub(crate) fn search_sessions(
+        &self,
+        params: &protocol::SessionSearchParams,
+    ) -> Result<Vec<protocol::SessionSearchHit>, RpcError> {
+        self.store.search(&params.query, params.workspace_root.as_deref()).map_err(storage_error)
+    }
+
+    pub(crate) fn save_draft(&self, params: &protocol::SaveDraftParams) -> Result<(), RpcError> {
+        if !params.draft_json.is_object() {
+            return Err(RpcError::new("草稿必须是 JSON 对象。"));
+        }
+        self.store.save_draft(&params.session_key, &params.draft_json).map_err(storage_error)
+    }
+
+    pub(crate) fn remove_drafts(&self, params: &protocol::RemoveDraftsParams) -> Result<(), RpcError> {
+        self.store.remove_drafts(&params.session_keys).map_err(storage_error)
+    }
+
+    pub(crate) fn save_prefs(&self, params: &protocol::SavePrefsParams) -> Result<(), RpcError> {
+        if !params.prefs_json.is_object() {
+            return Err(RpcError::new("界面设置必须是 JSON 对象。"));
+        }
+        self.store.save_prefs(&params.prefs_json).map_err(storage_error)
     }
 
     fn parse_conversation_input(

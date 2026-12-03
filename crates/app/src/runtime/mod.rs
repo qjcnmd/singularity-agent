@@ -1,7 +1,5 @@
 mod conversation;
 
 mod history;
-mod thread_catalog;
 
 pub(crate) use conversation::{Conversation, ConversationError};
-pub(crate) use thread_catalog::{CatalogError, SESSIONS_DIR_NAME, ThreadCatalog};

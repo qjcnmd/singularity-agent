@@ -3,14 +3,22 @@ use std::path::Path;
 
 use protocol::{AppBootstrap, RedactedModelCatalog, RpcError, ThreadSummary, Workspace};
 
-use super::{AppServer, catalog_error};
-use crate::desktop::workspace_store::WorkspaceError;
+use super::{AppServer, storage_error};
 
 impl AppServer {
     pub(crate) fn bootstrap(&self) -> Result<AppBootstrap, RpcError> {
         let _publication = self.lock_app_publication();
         let catalog = self.models.redacted_catalog();
-        self.bootstrap_with_catalog(catalog)
+        let mut snapshot = self.bootstrap_with_catalog(catalog)?;
+        snapshot.drafts = Some(self.store.list_drafts().unwrap_or_else(|error| {
+            tracing::warn!(%error, "failed to read drafts");
+            BTreeMap::new()
+        }));
+        snapshot.ui_prefs = self.store.read_prefs().unwrap_or_else(|error| {
+            tracing::warn!(%error, "failed to read preferences");
+            None
+        });
+        Ok(snapshot)
     }
 
     pub(super) fn bootstrap_with_catalog(
@@ -18,8 +26,8 @@ impl AppServer {
         model_catalog: RedactedModelCatalog,
     ) -> Result<AppBootstrap, RpcError> {
         let revision = self.revision();
-        let workspaces = self.workspaces.list();
-        let threads = self.catalog.list_threads().map_err(catalog_error)?;
+        let workspaces = self.store.list_workspaces().map_err(storage_error)?;
+        let threads = self.store.list_threads().map_err(storage_error)?;
         let session_states: BTreeMap<_, _> = self
             .lock_sessions()
             .conversations()
@@ -32,6 +40,8 @@ impl AppServer {
         )]
         let user_home = std::env::home_dir().and_then(|home| home.into_os_string().into_string().ok());
         Ok(AppBootstrap {
+            drafts: None,
+            ui_prefs: None,
             user_home,
             session_states,
             revision,
@@ -42,7 +52,7 @@ impl AppServer {
     }
 
     pub(crate) fn add_workspace(&self, root: &str) -> Result<Workspace, RpcError> {
-        let workspace = self.workspaces.add(Path::new(root)).map_err(RpcError::new)?;
+        let workspace = self.store.add_workspace(Path::new(root)).map_err(storage_error)?;
         self.publish_app_snapshot();
         Ok(workspace)
     }
@@ -75,7 +85,7 @@ impl AppServer {
                 }
                 marked.push(std::sync::Arc::clone(conversation));
             }
-            if let Err(error) = app.workspaces.remove(&workspace.root) {
+            if let Err(error) = app.store.remove_workspace(&workspace.root) {
                 for conversation in marked {
                     conversation.clear_closing();
                 }
@@ -97,9 +107,10 @@ impl AppServer {
     }
 
     pub(crate) fn workspace(&self, workspace_root: &str) -> Result<Workspace, RpcError> {
-        self.workspaces
-            .find(workspace_root)
-            .ok_or_else(|| RpcError::new(WorkspaceError::NotFound))
+        self.store
+            .find_workspace(workspace_root)
+            .map_err(storage_error)?
+            .ok_or_else(|| RpcError::new("项目不存在或已移除。"))
     }
 
     pub(crate) fn skills(&self, workspace_root: &str) -> Result<protocol::SkillCatalog, RpcError> {

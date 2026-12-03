@@ -1,108 +1,75 @@
-use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use app_core::now_iso;
+use model::{ContentBlock, Message};
+use protocol::{BranchInfo, ModelSelection, ThreadSummary, TurnStatus};
+use rusqlite::{OptionalExtension, Transaction, params};
 
-use model::Message;
+use crate::agent::UserInput;
 
-use super::file::{parse_session_file, repair_tail, scan_session_file};
 use super::format::{
-    CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionHeader,
-    SessionMetadata,
+    CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
 };
+use super::store::{SessionStore, branch_info, insert_entry, load_entries};
+use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug)]
 pub struct SessionManager {
-    pub(super) data: SessionData,
-    writer: Option<BufWriter<std::fs::File>>,
-    append_error: Option<Arc<std::io::Error>>,
+    store: SessionStore,
+    data: SessionData,
 }
 
 #[derive(Debug)]
 pub struct SessionData {
-    pub(super) file: PathBuf,
+    pub(super) attachments: PathBuf,
     pub(super) cwd: PathBuf,
     pub(super) entries: Vec<SessionEntry>,
-    pub(super) session_id: String,
-    pub(super) header_timestamp: String,
-}
-
-impl SessionManager {
-    pub fn data(&self) -> &SessionData {
-        &self.data
-    }
-    pub fn create_with_id(
-        cwd: &Path,
-        sessions_dir: &Path,
-        session_id: uuid::Uuid,
-        selection: protocol::ModelSelection,
-        disabled_modules: Vec<String>,
-    ) -> Result<Self> {
-        let session_id = session_id.to_string();
-        let cwd = app_core::canonicalize_workspace(cwd).map_err(SessionError::InvalidSession)?;
-        let cwd_display = app_core::display_path(&cwd);
-        std::fs::create_dir_all(sessions_dir)?;
-        let file = sessions_dir.join(super::session_file_name(&session_id));
-        let header = SessionHeader::new(session_id, cwd_display, now_iso());
-        let mut header_bytes = serde_json::to_vec(&header)?;
-        header_bytes.push(b'\n');
-        let metadata = [SessionMetadata::ThreadSettings { selection }].into_iter().chain(
-            (!disabled_modules.is_empty())
-                .then_some(SessionMetadata::DisabledModules { ids: disabled_modules }),
-        );
-        let entries: Vec<_> = metadata
-            .map(|metadata| SessionEntry::Metadata {
-                id: super::new_entry_id(),
-                timestamp: header.timestamp.clone(),
-                metadata,
-            })
-            .collect();
-        for entry in &entries {
-            serde_json::to_writer(&mut header_bytes, entry)?;
-            header_bytes.push(b'\n');
-        }
-        let mut handle = std::fs::File::create_new(&file)?;
-        if let Err(error) = handle.write_all(&header_bytes) {
-            drop(handle);
-            let _ = std::fs::remove_file(&file);
-            return Err(error.into());
-        }
-        Ok(Self {
-            data: SessionData {
-                file,
-                cwd,
-                entries,
-                session_id: header.id,
-                header_timestamp: header.timestamp,
-            },
-            writer: Some(BufWriter::new(handle)),
-            append_error: None,
-        })
-    }
-
-    pub fn open_existing(path: &Path, expected_id: &str) -> Result<Self> {
-        let (data, repair) = parse_session_file(path, Some(expected_id))?;
-        if let Some(offset) = repair {
-            repair_tail(path, offset)?;
-        }
-        Ok(Self { data, writer: None, append_error: None })
-    }
+    pub(super) summary: ThreadSummary,
+    pub(super) model: ModelSelection,
+    pub(super) disabled_modules: Vec<String>,
+    pub(super) branches: HashMap<String, BranchInfo>,
 }
 
 impl SessionData {
+    pub fn session_id(&self) -> &str {
+        &self.summary.thread_id
+    }
+
+    pub fn summary(&self) -> &ThreadSummary {
+        &self.summary
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn cwd_string(&self) -> String {
+        self.summary.cwd.clone()
+    }
+
+    pub fn entries(&self) -> &[SessionEntry] {
+        &self.entries
+    }
+
+    pub fn latest_selection(&self) -> &ModelSelection {
+        &self.model
+    }
+
+    pub fn disabled_modules(&self) -> Vec<String> {
+        self.disabled_modules.clone()
+    }
+
+    pub fn branch_info(&self, entry_id: &str) -> Option<&BranchInfo> {
+        self.branches.get(entry_id)
+    }
+
     pub(crate) fn image_directory(&self) -> PathBuf {
-        let parent = self.file.parent().expect("session has a parent directory");
-        super::session_images_directory(parent, &self.session_id)
+        session_images_directory(&self.attachments, self.session_id())
     }
 
     pub(crate) fn output_directory(&self) -> PathBuf {
-        super::session_outputs_directory(
-            self.file.parent().expect("session has a parent directory"),
-            &self.session_id,
-        )
+        session_outputs_directory(&self.attachments, self.session_id())
     }
 
     pub fn image_attachment(&self, image_id: &str) -> Result<crate::image::SavedImage> {
@@ -122,45 +89,20 @@ impl SessionData {
         })
     }
 
-    pub fn image_data(&self, image_id: &str) -> Result<String> {
-        Ok(self.image_attachment(image_id)?.data_url()?)
+    fn leaf(&self) -> Option<&str> {
+        self.entries.last().map(SessionEntry::id)
     }
-
-    pub fn open(path: &Path, expected_id: Option<&str>) -> Result<Self> {
-        parse_session_file(path, expected_id).map(|(data, _)| data)
-    }
-}
-
-pub fn scan_session_entries(
-    path: &Path,
-    expected_id: &str,
-    visit: impl FnMut(SessionEntry),
-) -> Result<(PathBuf, String)> {
-    let (header, cwd, _) = scan_session_file(path, Some(expected_id), visit)?;
-    Ok((cwd, header.timestamp))
-}
-
-fn latest_settings(entries: &[SessionEntry]) -> Option<&protocol::ModelSelection> {
-    entries.iter().rev().find_map(|entry| match entry {
-        SessionEntry::Metadata {
-            metadata: SessionMetadata::ThreadSettings { selection },
-            ..
-        } => Some(selection),
-        _ => None,
-    })
-}
-
-fn latest_name(entries: &[SessionEntry]) -> Option<&str> {
-    entries.iter().rev().find_map(|entry| match entry {
-        SessionEntry::Metadata {
-            metadata: SessionMetadata::ThreadName { name },
-            ..
-        } => Some(name.as_str()),
-        _ => None,
-    })
 }
 
 impl SessionManager {
+    pub(super) fn new(store: SessionStore, data: SessionData) -> Self {
+        Self { store, data }
+    }
+
+    pub fn data(&self) -> &SessionData {
+        &self.data
+    }
+
     pub(crate) fn append_compaction_with_id(
         &mut self,
         id: &str,
@@ -175,14 +117,14 @@ impl SessionManager {
 
     pub fn append_metadata(&mut self, metadata: SessionMetadata) -> Result<String> {
         self.append_entry(SessionEntry::Metadata {
-            id: super::new_entry_id(),
+            id: new_entry_id(),
             timestamp: now_iso(),
             metadata,
         })
     }
 
     pub fn append_record(&mut self, record: LedgerRecord) -> Result<String> {
-        self.append_record_with_id(super::new_entry_id(), record)
+        self.append_record_with_id(new_entry_id(), record)
     }
 
     pub(crate) fn append_record_with_id(&mut self, id: String, record: LedgerRecord) -> Result<String> {
@@ -191,115 +133,6 @@ impl SessionManager {
 
     pub fn append_operation_started(&mut self, turn_id: String) -> Result<String> {
         self.append_record_with_id(turn_id, LedgerRecord::OperationStarted)
-    }
-
-    pub fn rewind_before_message(&mut self, message_id: &str) -> Result<()> {
-        let target_entry_id = message_id.strip_suffix(":text:0").unwrap_or(message_id);
-        let msg_idx = self
-            .data
-            .entries
-            .iter()
-            .position(|entry| {
-                matches!(
-                    entry,
-                    SessionEntry::Message {
-                        id,
-                        message: Message::User { .. },
-                        ..
-                    } if id == target_entry_id
-                )
-            })
-            .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标消息：{message_id}")))?;
-
-        let open_turn_start = self.data.entries[..msg_idx]
-            .iter()
-            .rposition(|entry| {
-                matches!(
-                    entry,
-                    SessionEntry::Record {
-                        record: LedgerRecord::OperationStarted | LedgerRecord::OperationFinished { .. },
-                        ..
-                    }
-                )
-            })
-            .filter(|&pos| {
-                matches!(
-                    self.data.entries[pos],
-                    SessionEntry::Record {
-                        record: LedgerRecord::OperationStarted,
-                        ..
-                    }
-                )
-            });
-
-        let (cut_idx, close_turn_id) = match open_turn_start {
-            Some(start) => {
-                let has_prior_content = self.data.entries[start + 1..msg_idx].iter().any(|entry| {
-                    matches!(entry, SessionEntry::Message { .. } | SessionEntry::Compaction { .. })
-                });
-                if has_prior_content {
-                    (msg_idx, Some(self.data.entries[start].id().to_owned()))
-                } else {
-                    (start, None)
-                }
-            }
-            None => (msg_idx, None),
-        };
-
-        let (kept, dropped) = self.data.entries.split_at(cut_idx);
-        let mut preserved = Vec::new();
-        if let Some(turn_id) = close_turn_id {
-            let timestamp = kept.last().map_or_else(now_iso, |entry| entry.timestamp().to_owned());
-            preserved.push(SessionEntry::Record {
-                id: super::new_entry_id(),
-                timestamp,
-                record: LedgerRecord::OperationFinished {
-                    turn_id,
-                    outcome: protocol::TurnStatus::Completed,
-                    error: None,
-                    user_stopped: false,
-                },
-            });
-        }
-        if let Some(selection) = latest_settings(dropped)
-            && latest_settings(kept) != Some(selection)
-        {
-            preserved.push(SessionEntry::Metadata {
-                id: super::new_entry_id(),
-                timestamp: now_iso(),
-                metadata: SessionMetadata::ThreadSettings { selection: selection.clone() },
-            });
-        }
-        if let Some(name) = latest_name(dropped)
-            && latest_name(kept) != Some(name)
-        {
-            preserved.push(SessionEntry::Metadata {
-                id: super::new_entry_id(),
-                timestamp: now_iso(),
-                metadata: SessionMetadata::ThreadName { name: name.to_owned() },
-            });
-        }
-
-        let header = SessionHeader::new(
-            self.data.session_id.clone(),
-            self.data.cwd_string(),
-            self.data.header_timestamp.clone(),
-        );
-        let mut bytes = serde_json::to_vec(&header)?;
-        bytes.push(b'\n');
-        for entry in kept.iter().chain(&preserved) {
-            serde_json::to_writer(&mut bytes, entry)?;
-            bytes.push(b'\n');
-        }
-        // Release any open append handle before atomic rename on Windows.
-        self.writer = None;
-        app_core::write_bytes_atomic(&self.data.file, &bytes)?;
-
-        self.data.entries.truncate(cut_idx);
-        self.data.entries.extend(preserved);
-        self.append_error = None;
-        cleanup_orphaned_attachments(&self.data);
-        Ok(())
     }
 
     pub(crate) fn append_message_with_id(
@@ -319,129 +152,325 @@ impl SessionManager {
     }
 
     fn append_entry(&mut self, entry: SessionEntry) -> Result<String> {
-        if let Some(error) = &self.append_error {
-            return Err(SessionError::Io(std::io::Error::new(
-                error.kind(),
-                format!("previous session append failed; reopen the writer to repair its tail: {error}"),
-            )));
+        let mut summary = self.data.summary.clone();
+        observe_summary(&mut summary, &entry);
+        let selection = entry_selection(&entry).unwrap_or(&self.data.model);
+        let mut db = self.store.lock();
+        let txn = db.transaction()?;
+        insert_entry(&txn, self.data.session_id(), self.data.leaf(), None, &entry)?;
+        update_session(&txn, &summary, selection, self.data.leaf(), Some(entry.id()))?;
+        txn.commit()?;
+        if let Some(selection) = entry_selection(&entry) {
+            self.data.model = selection.clone();
         }
-        let timestamp = entry.timestamp().to_string();
-        let mut bytes = serde_json::to_vec(&entry)?;
-        bytes.push(b'\n');
-        let writer = match &mut self.writer {
-            Some(writer) => writer,
-            None => {
-                let handle = OpenOptions::new().append(true).open(&self.data.file)?;
-                self.writer.insert(BufWriter::new(handle))
-            }
-        };
-        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
-            self.writer = None;
-            let error = Arc::new(error);
-            self.append_error = Some(Arc::clone(&error));
-            return Err(SessionError::Io(std::io::Error::new(error.kind(), error)));
-        }
+        let timestamp = entry.timestamp().to_owned();
+        self.data.summary = summary;
         self.data.entries.push(entry);
         Ok(timestamp)
     }
-}
 
-fn cleanup_orphaned_attachments(data: &SessionData) {
-    let mut kept_images = HashSet::new();
-    let mut kept_outputs = HashSet::new();
-    for entry in &data.entries {
-        match entry {
-            SessionEntry::Message { message, display, .. } => {
-                for image in message.images() {
-                    kept_images.insert(image.id.clone());
-                }
-                collect_output_names(&message.content_text(), &mut kept_outputs);
-                if let Some(MessageDisplay::Tool { output: Some(output), .. }) = display {
-                    collect_output_names(output, &mut kept_outputs);
-                }
-            }
-            SessionEntry::Record {
-                record: LedgerRecord::BackgroundTaskUpdated { task },
-                ..
-            } => {
-                if let Some(path) = task.model_output.full_output.as_deref()
-                    && let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str())
-                {
-                    kept_outputs.insert(name.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    remove_unreferenced_files(&data.image_directory(), &kept_images);
-    remove_unreferenced_files(&data.output_directory(), &kept_outputs);
-}
-
-fn collect_output_names(text: &str, kept: &mut HashSet<String>) {
-    for line in text.lines() {
-        if let Some(path) = line.strip_prefix(crate::tools::FULL_OUTPUT_PREFIX)
-            && let Some(name) = Path::new(path.trim()).file_name().and_then(|name| name.to_str())
-        {
-            kept.insert(name.to_owned());
-        }
-    }
-}
-
-fn remove_unreferenced_files(directory: &Path, kept: &HashSet<String>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
+    /// Saves the edited input and its turn boundary before selecting the new branch.
+    pub fn rewind_before_message(
+        &mut self,
+        message_id: &str,
+        turn_id: String,
+        input: &UserInput,
+    ) -> Result<String> {
+        let target_id = message_id.strip_suffix(":text:0").unwrap_or(message_id);
+        let msg_idx = self.data.entries.iter().position(|entry| {
+            matches!(entry, SessionEntry::Message { id, message: Message::User { .. }, .. } if id == target_id)
+        }).ok_or_else(|| SessionError::InvalidSession(format!("未找到目标消息：{message_id}")))?;
+        let (cut_idx, mut new_entries) = rewind_prefix(&self.data.entries, msg_idx);
+        let kept = &self.data.entries[..cut_idx];
+        let started_at = now_iso();
+        let (message, display) = input.message();
+        new_entries.push(SessionEntry::Record {
+            id: turn_id,
+            timestamp: started_at.clone(),
+            record: LedgerRecord::OperationStarted,
+        });
+        let replacement = SessionEntry::Message {
+            id: new_entry_id(),
+            timestamp: started_at.clone(),
+            message,
+            observation: None,
+            display,
         };
-        if !kept.contains(name) && path.is_file() {
-            let _ = std::fs::remove_file(&path);
+        let (summary, selection) = self.project_branch(kept.iter().chain(&new_entries).chain([&replacement]));
+        let mut db = self.store.lock();
+        let txn = db.transaction()?;
+        let origin_id: String = txn.query_row(
+            "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
+            params![target_id, self.data.session_id()],
+            |row| row.get(0),
+        )?;
+        let mut leaf = kept.last().map(SessionEntry::id);
+        for entry in &new_entries {
+            insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
+            leaf = Some(entry.id());
         }
+        insert_entry(&txn, self.data.session_id(), leaf, Some(&origin_id), &replacement)?;
+        let leaf = Some(replacement.id());
+        update_session(&txn, &summary, &selection, self.data.leaf(), leaf)?;
+        let branches = branch_info(&txn, self.data.session_id(), leaf)?;
+        let directory = self.data.image_directory();
+        let saved = (|| -> Result<()> {
+            for image in &input.images {
+                image.save(&directory)?;
+            }
+            txn.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            for image in &input.images {
+                let path = directory.join(&image.attachment.id);
+                if let Err(cleanup) = std::fs::remove_file(&path)
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(?path, %cleanup, "failed to clean up uncommitted edit image");
+                }
+            }
+            return Err(error);
+        }
+        self.data.summary = summary;
+        self.data.model = selection;
+        self.data.entries.truncate(cut_idx);
+        self.data.entries.extend(new_entries);
+        self.data.entries.push(replacement);
+        self.data.branches = branches;
+        Ok(started_at)
+    }
+
+    /// Selects the newest descendant of an entry in this session.
+    pub fn switch_branch(&mut self, entry_id: &str) -> Result<bool> {
+        let mut db = self.store.lock();
+        let txn = db.transaction()?;
+        let leaf: String = txn
+            .query_row(
+                "WITH RECURSIVE descendants(id, seq) AS (
+                 SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
+                 UNION ALL
+                 SELECT e.id, e.seq FROM descendants d
+                 JOIN entries e ON e.session_id = ?1 AND e.parent_id = d.id
+             )
+             SELECT id FROM descendants ORDER BY seq DESC LIMIT 1",
+                params![self.data.session_id(), entry_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
+        if Some(leaf.as_str()) == self.data.leaf() {
+            return Ok(false);
+        }
+        let entries = load_entries(&txn, self.data.session_id(), Some(&leaf))?;
+        let branches = branch_info(&txn, self.data.session_id(), Some(&leaf))?;
+        let (mut summary, selection) = self.project_branch(&entries);
+        summary.updated_at = now_iso();
+        update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
+        txn.commit()?;
+        self.data.summary = summary;
+        self.data.model = selection;
+        self.data.entries = entries;
+        self.data.branches = branches;
+        Ok(true)
+    }
+
+    fn project_branch<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a SessionEntry>,
+    ) -> (ThreadSummary, ModelSelection) {
+        let mut summary = ThreadSummary {
+            updated_at: self.data.summary.created_at.clone(),
+            title: None,
+            status: None,
+            manually_stopped: false,
+            ..self.data.summary.clone()
+        };
+        let mut selection = &self.data.model;
+        for entry in entries {
+            observe_summary(&mut summary, entry);
+            if let Some(next) = entry_selection(entry) {
+                selection = next;
+            }
+        }
+        (summary, selection.clone())
     }
 }
 
-impl SessionData {
-    pub fn path(&self) -> &Path {
-        &self.file
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
-    pub fn created_at(&self) -> &str {
-        &self.header_timestamp
-    }
-
-    pub(crate) fn cwd(&self) -> &Path {
-        &self.cwd
-    }
-
-    pub fn cwd_string(&self) -> String {
-        app_core::display_path(&self.cwd)
-    }
-
-    pub fn entries(&self) -> &[SessionEntry] {
-        &self.entries
-    }
-
-    pub fn latest_selection(&self) -> &protocol::ModelSelection {
-        latest_settings(&self.entries)
-            .expect("session creation and parsing require an initial model selection")
-    }
-
-    pub fn disabled_modules(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .find_map(|entry| match entry {
-                SessionEntry::Metadata {
-                    metadata: SessionMetadata::DisabledModules { ids },
+fn rewind_prefix(entries: &[SessionEntry], msg_idx: usize) -> (usize, Vec<SessionEntry>) {
+    let open_turn_start = entries[..msg_idx]
+        .iter()
+        .rposition(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Record {
+                    record: LedgerRecord::OperationStarted | LedgerRecord::OperationFinished { .. },
                     ..
-                } => Some(ids.clone()),
-                _ => None,
-            })
-            .unwrap_or_default()
+                }
+            )
+        })
+        .filter(|&idx| {
+            matches!(
+                entries[idx],
+                SessionEntry::Record {
+                    record: LedgerRecord::OperationStarted,
+                    ..
+                }
+            )
+        });
+
+    let mut cut_idx = msg_idx;
+    let mut preserved = Vec::new();
+    if let Some(start) = open_turn_start {
+        if entries[start + 1..msg_idx]
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::Message { .. } | SessionEntry::Compaction { .. }))
+        {
+            preserved.push(SessionEntry::Record {
+                id: new_entry_id(),
+                timestamp: entries[msg_idx - 1].timestamp().to_owned(),
+                record: LedgerRecord::OperationFinished {
+                    turn_id: entries[start].id().to_owned(),
+                    outcome: TurnStatus::Completed,
+                    error: None,
+                    user_stopped: false,
+                },
+            });
+        } else {
+            cut_idx = start;
+        }
     }
+    let (kept, dropped) = entries.split_at(cut_idx);
+    if let Some(selection) = dropped.iter().rev().find_map(entry_selection)
+        && kept.iter().rev().find_map(entry_selection) != Some(selection)
+    {
+        preserved.push(SessionEntry::Metadata {
+            id: new_entry_id(),
+            timestamp: now_iso(),
+            metadata: SessionMetadata::ThreadSettings { selection: selection.clone() },
+        });
+    }
+    if let Some(name) = dropped.iter().rev().find_map(entry_title)
+        && kept.iter().rev().find_map(entry_title) != Some(name)
+    {
+        preserved.push(SessionEntry::Metadata {
+            id: new_entry_id(),
+            timestamp: now_iso(),
+            metadata: SessionMetadata::ThreadName { name: name.to_owned() },
+        });
+    }
+    (cut_idx, preserved)
+}
+
+fn entry_selection(entry: &SessionEntry) -> Option<&ModelSelection> {
+    match entry {
+        SessionEntry::Metadata {
+            metadata: SessionMetadata::ThreadSettings { selection },
+            ..
+        } => Some(selection),
+        _ => None,
+    }
+}
+
+fn entry_title(entry: &SessionEntry) -> Option<&str> {
+    match entry {
+        SessionEntry::Metadata {
+            metadata: SessionMetadata::ThreadName { name },
+            ..
+        } => Some(name),
+        _ => None,
+    }
+}
+
+fn observe_summary(summary: &mut ThreadSummary, entry: &SessionEntry) {
+    const MAX_SESSION_TITLE_CHARS: usize = 8;
+    if let SessionEntry::Metadata { .. } = entry {
+        if let Some(name) = entry_title(entry) {
+            summary.title = Some(name.to_owned());
+        }
+        return;
+    }
+    entry.timestamp().clone_into(&mut summary.updated_at);
+    match entry {
+        SessionEntry::Record {
+            record: LedgerRecord::OperationStarted, ..
+        } => {
+            summary.status = Some(TurnStatus::Interrupted);
+            summary.manually_stopped = false;
+        }
+        SessionEntry::Record {
+            record: LedgerRecord::OperationFinished { outcome, user_stopped, .. },
+            ..
+        } => {
+            summary.status = Some(*outcome);
+            summary.manually_stopped = *outcome == TurnStatus::Interrupted && *user_stopped;
+        }
+        SessionEntry::Message {
+            message: message @ Message::User { .. },
+            display,
+            ..
+        } if summary.title.is_none() => {
+            let mut title = String::new();
+            let mut remaining = MAX_SESSION_TITLE_CHARS;
+            let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
+                ContentBlock::Text { text, .. } => Some(
+                    crate::message::user_text_for_display(display.as_ref(), index, text).split_whitespace(),
+                ),
+                _ => None,
+            });
+            for word in words.flatten() {
+                if remaining == 0 {
+                    break;
+                }
+                if !title.is_empty() {
+                    if remaining == 1 {
+                        break;
+                    }
+                    title.push(' ');
+                    remaining -= 1;
+                }
+                for character in word.chars().take(remaining) {
+                    title.push(character);
+                    remaining -= 1;
+                }
+            }
+            summary.title = (!title.is_empty()).then_some(title);
+        }
+        _ => {}
+    }
+}
+
+fn update_session(
+    txn: &Transaction<'_>,
+    summary: &ThreadSummary,
+    model: &ModelSelection,
+    previous_leaf: Option<&str>,
+    next_leaf: Option<&str>,
+) -> Result<()> {
+    let status = summary.status.map(|status| match status {
+        TurnStatus::Running => "running",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Failed => "failed",
+        TurnStatus::Interrupted => "interrupted",
+    });
+    if txn.execute(
+        "UPDATE sessions
+         SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
+             manually_stopped = ?6, active_leaf_id = ?7
+         WHERE id = ?1 AND active_leaf_id IS ?8",
+        params![
+            summary.thread_id,
+            summary.updated_at,
+            summary.title,
+            serde_json::to_string(model)?,
+            status,
+            summary.manually_stopped,
+            next_leaf,
+            previous_leaf,
+        ],
+    )? == 0
+    {
+        return Err(SessionError::InvalidSession("任务历史已变化，请重新打开任务。".into()));
+    }
+    Ok(())
 }

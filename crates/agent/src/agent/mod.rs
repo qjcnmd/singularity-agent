@@ -256,17 +256,7 @@ impl Agent {
                 return Ok(());
             }
         };
-        let model_text = input.model_text();
-        let display_text = (model_text != input.text).then(|| input.text.clone());
-        let display = (display_text.is_some() || !input.files.is_empty() || !input.annotations.is_empty())
-            .then(|| MessageDisplay::User {
-                display_text,
-                files: input.files.clone(),
-                annotations: input.annotations.clone(),
-            });
-        let mut content = vec![model::ContentBlock::text(model_text)];
-        content.extend(input.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
-        let message = Message::User { content };
+        let (message, display) = input.message();
         let mut item = public_items(
             &message,
             display.as_ref(),

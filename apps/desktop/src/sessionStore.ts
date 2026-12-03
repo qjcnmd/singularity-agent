@@ -1,5 +1,5 @@
 import { reduceUnread, initialSyncState, acceptSessionStart, acceptSessionRead, resetBaseline, reduceStream, pruneStaleSelection, type SyncState } from './sync'
-import { loadPersisted, persistView, type PersistedView } from './viewPersistence'
+import { loadPersisted, persistedView, type PersistedView } from './viewPersistence'
 import { errorMessage, RpcClient } from './rpcClient'
 import type { SessionReadResult, StreamEnvelope, ThreadSummary, UserQuestionAnswer, SessionStartParams } from './protocol'
 import { DraftStore, type DraftSnapshot } from './drafts'
@@ -69,8 +69,9 @@ export class SessionStore {
   private readonly listeners = new Set<() => void>()
   private notification: number | null = null
   private viewSave: ReturnType<typeof setTimeout> | null = null
+  private viewWrites = Promise.resolve()
   readonly transport = new RpcClient(frame => this.onFrame(frame))
-  protected readonly drafts = new DraftStore(drafts => this.patch({ drafts }))
+  protected readonly drafts = new DraftStore(this.transport, drafts => this.patch({ drafts }))
   private queuedFrames: StreamEnvelope[] = []
 
   private resyncing: Promise<void> | null = null
@@ -85,9 +86,14 @@ export class SessionStore {
   readonly getSnapshot = (): AppState => this.state
 
   start(): void {
-    window.addEventListener('pagehide', this.flushView)
-    void this.drafts.load()
+    window.desktop.onFlushPersistence(() => this.flushPersistence())
+    window.addEventListener('pagehide', () => { void this.flushPersistence() })
     this.transport.start()
+  }
+
+  async flushPersistence(): Promise<void> {
+    this.flushView()
+    await Promise.all([this.drafts.flushAll(), this.viewWrites])
   }
 
   protected isPending(method: string, origin: string): boolean {
@@ -217,7 +223,12 @@ export class SessionStore {
     this.resyncing = (async () => {
       try {
         const bootstrap = await this.transport.rpc('app.bootstrap', {})
-        this.applySync(resetBaseline(bootstrap))
+        const { drafts, uiPrefs, ...baseline } = bootstrap
+        if (this.state.drafts === null) {
+          this.patch(loadPersisted(uiPrefs))
+          this.drafts.hydrate(drafts ?? {})
+        }
+        this.applySync(resetBaseline(baseline))
         const { selectedSessionId } = this.state
         if (selectedSessionId !== null) {
           await this.readSession(selectedSessionId)
@@ -361,9 +372,11 @@ export class SessionStore {
   private saveSelection(): void {
     if (this.viewSave !== null) clearTimeout(this.viewSave)
     this.viewSave = null
-    try {
-      persistView(this.state)
-    } catch {}
+    if (this.state.drafts === null) return
+    const prefsJson = persistedView(this.state)
+    this.viewWrites = this.viewWrites
+      .then(() => this.transport.rpc('app.savePrefs', { prefsJson }))
+      .then(() => {}, () => {})
   }
 }
 

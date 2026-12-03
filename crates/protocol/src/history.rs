@@ -64,6 +64,9 @@ pub enum HistoryItem {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "typescript", ts(optional))]
+        branch: Option<BranchInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
         at: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "typescript", ts(optional))]
@@ -114,6 +117,15 @@ impl HistoryItem {
             | Self::CompactionResult { id, .. } => id,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct BranchInfo {
+    pub index: u32,
+    pub total: u32,
+    pub sibling_entry_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

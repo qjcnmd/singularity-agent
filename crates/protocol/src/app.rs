@@ -28,6 +28,18 @@ pub struct ThreadSummary {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub workspace_root: String,
+    pub title: Option<String>,
+    pub entry_id: String,
+    pub snippet: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadHistory {
     pub summary: ThreadSummary,
     pub turns: Vec<ThreadTurn>,
@@ -186,6 +198,12 @@ pub struct ProviderConfigurationInput {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrap {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub drafts: Option<BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub ui_prefs: Option<Value>,
     pub user_home: Option<String>,
     pub session_states: BTreeMap<String, SessionStatus>,
     pub revision: u64,

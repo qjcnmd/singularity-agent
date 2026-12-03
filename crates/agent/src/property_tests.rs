@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -15,8 +14,7 @@ use crate::session::context::{
     resolve_context_entries, select_pressure_clearable_entry_ids,
 };
 use crate::session::{
-    CompactionEntry, LedgerRecord, SessionData, SessionEntry, SessionManager, SessionMetadata,
-    session_file_name,
+    CompactionEntry, LedgerRecord, SessionEntry, SessionManager, SessionMetadata, SessionStore,
 };
 use crate::tools::{
     COMMAND_MAX_BYTES, COMMAND_MAX_LINES, CaptureState, PreparedTool, ToolRegistrySnapshot, WEB_MAX_BYTES,
@@ -210,9 +208,13 @@ fn compaction_case_strategy() -> impl Strategy<Value = (String, Vec<CompactionRo
     )
 }
 
-fn new_test_session(tag: &str, provider: &str, model: &str) -> (TempDir, PathBuf, String, SessionManager) {
+fn new_test_session(
+    tag: &str,
+    provider: &str,
+    model: &str,
+) -> (TempDir, SessionStore, String, SessionManager) {
     let tmp = TempDir::new(tag);
-    let (workspace, sessions) = (tmp.0.join("ws"), tmp.0.join("sessions"));
+    let (workspace, home) = (tmp.0.join("ws"), tmp.0.join("home"));
     std::fs::create_dir_all(&workspace).expect("create workspace");
     let sid = uuid::Uuid::now_v7();
     let sel = ModelSelection {
@@ -220,9 +222,9 @@ fn new_test_session(tag: &str, provider: &str, model: &str) -> (TempDir, PathBuf
         model: model.into(),
         reasoning: None,
     };
-    let mgr =
-        SessionManager::create_with_id(&workspace, &sessions, sid, sel, vec![]).expect("create session");
-    (tmp, sessions, sid.to_string(), mgr)
+    let store = SessionStore::open(&home).expect("open session store");
+    let mgr = store.create(&workspace, sid, sel, vec![]).expect("create session");
+    (tmp, store, sid.to_string(), mgr)
 }
 
 proptest! {
@@ -396,36 +398,6 @@ proptest! {
     }
 
     #[test]
-    fn session_file_tail_repair_invariance(
-        user_texts in prop::collection::vec(unicode_seed_strategy(1, 48), 0..=5),
-        trailing_bytes in prop::collection::vec(any::<u8>().prop_filter("no newline", |b| *b != b'\n'), 1..=128),
-    ) {
-        let (_tmp, sessions, session_id, mut manager) = new_test_session("tail-repair", "p", "m");
-        for (idx, text) in user_texts.iter().enumerate() {
-            manager.append_message_with_id(&format!("msg_{idx}"), Message::user(text.clone()), None, None).expect("msg");
-        }
-        let expected_entries = manager.data().entries().len();
-        let path = sessions.join(session_file_name(&session_id));
-        let valid_bytes = std::fs::read(&path).expect("read valid log");
-        drop(manager);
-
-        {
-            let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("open for append");
-            file.write_all(&trailing_bytes).expect("append truncated tail");
-        }
-        let tampered_bytes = std::fs::read(&path).expect("read tampered log");
-
-        let readonly = SessionData::open(&path, Some(&session_id)).expect("readonly ignores incomplete tail");
-        prop_assert_eq!(readonly.entries().len(), expected_entries);
-        prop_assert_eq!(std::fs::read(&path).expect("read after readonly"), tampered_bytes);
-
-        let repaired = SessionManager::open_existing(&path, &session_id).expect("writer repairs tail");
-        prop_assert_eq!(repaired.data().entries().len(), expected_entries);
-        drop(repaired);
-        prop_assert_eq!(std::fs::read(&path).expect("read after repair"), valid_bytes);
-    }
-
-    #[test]
     fn format_head_bounded_preserves_utf8_and_spills_exact_content(
         seed in unicode_seed_strategy(4, 32),
         repeat in 1usize..=1_500,
@@ -587,7 +559,7 @@ proptest! {
         reselect_after in any::<bool>(),
     ) {
         let rewind_idx = rewind_to % turns;
-        let (_tmp, sessions, sid, mut mgr) = new_test_session("rewind-meta", "p0", "m0");
+        let (tmp, store, sid, mut mgr) = new_test_session("rewind-meta", "p0", "m0");
         let (mut target_id, mut target_turn_id) = (String::new(), String::new());
         for t in 0..turns {
             let (tid, uid) = (format!("turn_{t}"), format!("u_{t}"));
@@ -617,8 +589,17 @@ proptest! {
             }).expect("finish turn");
         }
 
-        mgr.rewind_before_message(&target_id).expect("rewind succeeds");
-        let reloaded = SessionData::open(&sessions.join(session_file_name(&sid)), None).expect("reopen");
+        let input = crate::agent::UserInput::from_uploads(
+            "replacement".into(), vec![], vec![], vec![],
+            mgr.data().cwd(), &tmp.0, crate::agent::SkillExpansion::Disabled,
+        ).expect("build replacement");
+        mgr.rewind_before_message(&target_id, "edit_turn".into(), &input).expect("rewind succeeds");
+        let edited_id = mgr.data().entries().last().expect("replacement is saved").id().to_owned();
+        drop(mgr);
+        drop(store);
+        let store = SessionStore::open(&tmp.0.join("home")).expect("reopen database");
+        let mut mgr = store.open_session(&sid).expect("reopen session");
+        let reloaded = mgr.data();
         let raw_target = target_id.strip_suffix(":text:0").unwrap_or(&target_id);
         prop_assert!(!reloaded.entries().iter().any(|e| e.id() == raw_target));
         if mid_turn {
@@ -645,6 +626,18 @@ proptest! {
             _ => None,
         });
         prop_assert_eq!(latest_name, rename_after.then_some("Renamed Title"));
+        let branch = reloaded.branch_info(&edited_id).expect("persisted edited branch");
+        prop_assert_eq!((branch.index, branch.total), (2, 2));
+        prop_assert_eq!(&branch.sibling_entry_ids, &[raw_target, edited_id.as_str()]);
+        prop_assert!(mgr.switch_branch(raw_target).expect("switch to original branch"));
+        prop_assert_eq!(mgr.data().branch_info(raw_target).expect("original branch").index, 1);
+        prop_assert!(!mgr.data().entries().iter().any(|e| e.id() == edited_id));
+        let tail_id = format!("a_{}", turns - 1);
+        prop_assert!(mgr.data().entries().iter().any(|e| e.id() == tail_id));
+        prop_assert!(!mgr.switch_branch(raw_target).expect("select current branch"));
+        let root = mgr.data().entries()[0].id().to_owned();
+        prop_assert!(mgr.switch_branch(&root).expect("select newest leaf under shared root"));
+        prop_assert!(mgr.data().entries().iter().any(|e| e.id() == edited_id));
     }
 }
 

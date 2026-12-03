@@ -4,14 +4,14 @@ mod workspace;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use crate::runtime::{CatalogError, Conversation, ConversationError, ThreadCatalog};
+use crate::runtime::{Conversation, ConversationError};
 use agent::agent::UserInput;
+use agent::session::{SessionError, SessionStore};
 use model::{ModelConfigManager, ProviderError};
 use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEnvelope, StreamEvent};
 use tokio::sync::mpsc;
 
 use super::stream_hub::StreamHub;
-use super::workspace_store::WorkspaceStore;
 
 const MAX_CACHED_SESSIONS: usize = 16;
 
@@ -71,8 +71,7 @@ impl SessionCache {
 pub(crate) struct AppServer {
     hub: Arc<StreamHub>,
     app_publication: Mutex<()>,
-    catalog: ThreadCatalog,
-    workspaces: WorkspaceStore,
+    store: SessionStore,
     models: Arc<ModelConfigManager>,
     mcp: Arc<mcp::McpManager>,
     home: std::path::PathBuf,
@@ -81,8 +80,7 @@ pub(crate) struct AppServer {
 
 impl AppServer {
     pub(crate) fn new(
-        catalog: ThreadCatalog,
-        workspaces: WorkspaceStore,
+        store: SessionStore,
         models: Arc<ModelConfigManager>,
         mcp: Arc<mcp::McpManager>,
         home: std::path::PathBuf,
@@ -91,8 +89,7 @@ impl AppServer {
         Arc::new(Self {
             hub: StreamHub::new(stream),
             app_publication: Mutex::new(()),
-            catalog,
-            workspaces,
+            store,
             models,
             mcp,
             home,
@@ -251,16 +248,21 @@ impl AppServer {
         .map_err(RpcError::new)?;
         let workspace = self.workspace(&params.workspace_root)?;
         let thread = self
-            .catalog
-            .create_thread(&workspace.root, params.selection, params.disabled_modules)
-            .map_err(catalog_error)?;
+            .store
+            .create(
+                std::path::Path::new(&workspace.root),
+                uuid::Uuid::now_v7(),
+                params.selection,
+                params.disabled_modules,
+            )
+            .map_err(storage_error)?;
         let thread_id = thread.data().session_id().to_owned();
         let conversation = {
             let mut sessions = self.lock_sessions();
             if let Err(error) = self.workspace(&params.workspace_root) {
                 drop(sessions);
                 drop(thread);
-                let _ = self.catalog.delete(&thread_id);
+                let _ = self.store.delete(&thread_id);
                 return Err(error);
             }
             self.insert_conversation(&mut sessions, thread)
@@ -271,7 +273,7 @@ impl AppServer {
 
     pub(crate) fn read_session(&self, session_id: &str) -> Result<SessionReadResult, RpcError> {
         let conversation = self.open_conversation(session_id, false)?;
-        conversation.read().map_err(catalog_error)
+        conversation.read().map_err(storage_error)
     }
 
     pub(super) fn open_conversation(
@@ -279,30 +281,17 @@ impl AppServer {
         session_id: &str,
         require_workspace: bool,
     ) -> Result<Arc<Conversation>, RpcError> {
-        {
-            let mut sessions = self.lock_sessions();
-            if sessions.is_deleting(session_id) {
-                return Err(session_busy());
-            }
-            if let Some(conversation) = sessions.get(session_id) {
-                drop(sessions);
-                if require_workspace {
-                    self.workspace(&conversation.cwd)?;
-                }
-                return Ok(conversation);
-            }
-        }
-        let thread = self.catalog.open_session(session_id).map_err(catalog_error)?;
-        if require_workspace {
-            self.workspace(&thread.data().cwd_string())?;
-        }
         let mut sessions = self.lock_sessions();
         if sessions.is_deleting(session_id) {
             return Err(session_busy());
         }
         if let Some(existing) = sessions.get(session_id) {
+            if require_workspace {
+                self.workspace(&existing.cwd)?;
+            }
             return Ok(existing);
         }
+        let thread = self.store.open_session(session_id).map_err(storage_error)?;
         if require_workspace {
             self.workspace(&thread.data().cwd_string())?;
         }
@@ -422,9 +411,9 @@ pub(super) fn conversation_error(error: ConversationError) -> RpcError {
     }
 }
 
-pub(super) fn catalog_error(error: CatalogError) -> RpcError {
+pub(super) fn storage_error(error: SessionError) -> RpcError {
     match error {
-        CatalogError::NotFound(_) => RpcError::new("任务不存在或已删除。"),
+        SessionError::NotFound(_) => RpcError::new("任务不存在或已删除。"),
         other => RpcError::new(other),
     }
 }

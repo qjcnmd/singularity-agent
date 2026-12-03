@@ -1,0 +1,71 @@
+CREATE TABLE IF NOT EXISTS workspaces (
+    root TEXT PRIMARY KEY,
+    root_key TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    cwd TEXT NOT NULL,
+    root_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    title TEXT,
+    model_json TEXT NOT NULL,
+    disabled_modules_json TEXT NOT NULL,
+    status TEXT,
+    manually_stopped INTEGER NOT NULL DEFAULT 0,
+    active_leaf_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS entries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    parent_id TEXT,
+    edit_origin_id TEXT,
+    timestamp TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS session_entries ON entries(session_id, seq);
+CREATE INDEX IF NOT EXISTS entry_children ON entries(session_id, parent_id);
+CREATE INDEX IF NOT EXISTS entry_edits ON entries(session_id, edit_origin_id)
+    WHERE edit_origin_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS search_docs (
+    entry_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_folded TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS search_docs_session ON search_docs(session_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+    content_folded,
+    tokenize='trigram case_sensitive 1',
+    content=''
+);
+
+CREATE TRIGGER IF NOT EXISTS search_docs_insert AFTER INSERT ON search_docs BEGIN
+    INSERT INTO entries_fts(rowid, content_folded) VALUES (new.rowid, new.content_folded);
+END;
+
+CREATE TRIGGER IF NOT EXISTS search_docs_delete AFTER DELETE ON search_docs BEGIN
+    INSERT INTO entries_fts(entries_fts, rowid, content_folded)
+    VALUES ('delete', old.rowid, old.content_folded);
+END;
+
+CREATE TABLE IF NOT EXISTS drafts (
+    session_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ui_prefs (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);

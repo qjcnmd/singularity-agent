@@ -6,8 +6,7 @@ mod logging;
 mod runtime;
 
 use crate::desktop::AppServer;
-use crate::desktop::workspace_store::WorkspaceStore;
-use crate::runtime::{SESSIONS_DIR_NAME, ThreadCatalog};
+use agent::session::SessionStore;
 use model::ModelConfigManager;
 
 pub(crate) const PROGRAM_NAME: &str = env!("CARGO_BIN_NAME");
@@ -59,11 +58,9 @@ fn lock_data_directory() -> Result<(PathBuf, std::fs::File), String> {
 fn prepare_desktop(
     home: &Path,
 ) -> Result<(Arc<AppServer>, tokio::sync::mpsc::Receiver<protocol::StreamEnvelope>), String> {
-    let sessions_dir = home.join(SESSIONS_DIR_NAME);
     let models = Arc::new(ModelConfigManager::open(home.to_path_buf()));
     let mcp = Arc::new(mcp::McpManager::open(home.to_path_buf()));
-    let catalog = ThreadCatalog::new(sessions_dir);
-    let workspaces = WorkspaceStore::open(home).map_err(|error| error.to_string())?;
+    let store = SessionStore::open(home).map_err(|error| error.to_string())?;
     let (stream, events) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-    Ok((AppServer::new(catalog, workspaces, models, mcp, home.to_path_buf(), stream), events))
+    Ok((AppServer::new(store, models, mcp, home.to_path_buf(), stream), events))
 }

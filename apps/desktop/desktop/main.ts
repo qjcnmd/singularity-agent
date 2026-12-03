@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, shell, Tray } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, shell, Tray } from 'electron'
 import { join, resolve, relative, isAbsolute } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
@@ -54,6 +54,8 @@ let backend: Backend
 let subscribed = false
 let quitting = false
 let stopping = false
+let reloading = false
+let nextFlushId = 0
 let picker: Promise<Electron.OpenDialogReturnValue> | null = null
 
 function show(): void {
@@ -67,9 +69,43 @@ function isAppEntry(url: string): boolean {
   return url.split('#', 1)[0] === APP_ENTRY
 }
 
+function isTrustedSender(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
+  return event.sender === window.webContents && event.senderFrame !== null
+    && event.senderFrame === window.webContents.mainFrame && isAppEntry(event.senderFrame.url)
+}
+
 function trusted(event: Electron.IpcMainInvokeEvent): void {
-  if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || !isAppEntry(event.senderFrame.url)) {
-    throw new Error('Untrusted desktop IPC sender')
+  if (!isTrustedSender(event)) throw new Error('Untrusted desktop IPC sender')
+}
+
+async function flushPersistence(): Promise<void> {
+  if (!window || window.isDestroyed() || window.webContents.isCrashed()) return
+  const frame = window.webContents.mainFrame
+  if (!isAppEntry(frame.url)) return
+  const id = ++nextFlushId
+  await new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer)
+      ipcMain.removeListener(IPC_CHANNELS.persistenceFlushed, acknowledge)
+      resolve()
+    }
+    const acknowledge = (event: Electron.IpcMainEvent, received: number) => {
+      if (received === id && event.senderFrame === frame && isTrustedSender(event)) finish()
+    }
+    const timer = setTimeout(finish, 1500)
+    ipcMain.on(IPC_CHANNELS.persistenceFlushed, acknowledge)
+    try { frame.send(IPC_CHANNELS.flushPersistence, id) } catch { finish() }
+  })
+}
+
+async function reloadWindow(): Promise<void> {
+  if (stopping || reloading) return
+  reloading = true
+  try {
+    await flushPersistence()
+    if (!stopping && !window.isDestroyed()) await window.loadURL(APP_ENTRY)
+  } finally {
+    reloading = false
   }
 }
 
@@ -90,6 +126,7 @@ async function start(): Promise<void> {
   })
   await backend.ready
   const initialTheme = readSavedTheme()
+  nativeTheme.themeSource = initialTheme
   window = new BrowserWindow({
     title: APP_NAME, width: 1440, height: 960, minWidth: 720, minHeight: 480,
     show: false, backgroundColor: initialTheme === 'dark' ? '#141414' : '#f5f5f7', icon,
@@ -98,7 +135,7 @@ async function start(): Promise<void> {
     webPreferences: { preload: join(fileURLToPath(new URL('.', import.meta.url)), 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   })
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: APP_NAME, submenu: [
-    { label: '刷新工作台', accelerator: 'CmdOrCtrl+R', click: () => { void window.loadURL(APP_ENTRY) } },
+    { label: '刷新工作台', accelerator: 'CmdOrCtrl+R', click: () => { void reloadWindow() } },
     { role: 'toggleDevTools' }, { type: 'separator' }, { label: '退出', click: () => app.quit() },
   ] }, { role: 'editMenu' }]))
   window.setMenuBarVisibility(false)
@@ -121,6 +158,7 @@ async function start(): Promise<void> {
   ipcMain.handle(IPC_CHANNELS.theme, (event, theme) => {
     trusted(event)
     const next = theme === 'dark' ? 'dark' : 'light'
+    nativeTheme.themeSource = next
     try {
       mkdirSync(userDataDir, { recursive: true })
       writeFileSync(themeFile, next, 'utf8')
@@ -159,6 +197,7 @@ else {
     if (stopping) return
     stopping = true
     void (async () => {
+      await flushPersistence()
       await backend?.stop()
       quitting = true
       tray?.destroy()

@@ -17,16 +17,17 @@ import { sessionTitles } from './sessionTitle'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 
 export function App() {
-  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth', 'backgroundOpen'])
+  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth', 'backgroundOpen', 'bootstrapLoad'])
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const filePanelOpen = state.fileTabs.length > 0
   const compact = viewportWidth <= 760
   const compactDrawerOpen = compact && !state.sidebarCollapsed
   const variables = bubbleVariables(state.accentColor)
+  const hydrated = state.bootstrapLoad.status === 'idle'
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = state.theme
-    void window.desktop.setTheme(state.theme)
-  }, [state.theme])
+    if (hydrated) void window.desktop.setTheme(state.theme)
+  }, [state.theme, hydrated])
   useLayoutEffect(() => { document.documentElement.style.setProperty('--message-font-size', `${state.messageFontSize}px`) }, [state.messageFontSize])
   useLayoutEffect(() => {
     for (const [name, value] of Object.entries(variables)) document.documentElement.style.setProperty(name, value)
