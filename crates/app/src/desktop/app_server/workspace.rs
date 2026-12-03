@@ -1,109 +1,84 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-use protocol::{AppBootstrap, RedactedModelCatalog, RpcError, ThreadSummary, Workspace};
+use protocol::{AppBootstrap, RpcError, ThreadSummary, Workspace};
 
-use super::{AppServer, storage_error};
+use super::{AppServer, blocking, storage_error};
+use crate::runtime::Conversation;
 
 impl AppServer {
-    pub(crate) fn bootstrap(&self) -> Result<AppBootstrap, RpcError> {
-        let _publication = self.lock_app_publication();
-        let catalog = self.models.redacted_catalog();
-        let mut snapshot = self.bootstrap_with_catalog(catalog)?;
-        snapshot.drafts = Some(self.store.list_drafts().unwrap_or_else(|error| {
-            tracing::warn!(%error, "failed to read drafts");
-            BTreeMap::new()
-        }));
-        snapshot.ui_prefs = self.store.read_prefs().unwrap_or_else(|error| {
-            tracing::warn!(%error, "failed to read preferences");
-            None
-        });
+    pub(crate) async fn bootstrap(self: &Arc<Self>) -> Result<AppBootstrap, RpcError> {
+        let app = Arc::clone(self);
+        self.request(move |actor, reply| {
+            let sessions = actor.sessions();
+            actor.publish(async move {
+                let _ = reply.send(app.bootstrap_snapshot(sessions, true).await);
+            });
+        })
+        .await
+    }
+
+    pub(super) async fn bootstrap_snapshot(
+        self: &Arc<Self>,
+        sessions: Vec<Arc<Conversation>>,
+        include_preferences: bool,
+    ) -> Result<AppBootstrap, RpcError> {
+        let app = Arc::clone(self);
+        let mut snapshot = blocking(move || {
+            let model_catalog = app.models.redacted_catalog();
+            let revision = app.revision();
+            let workspaces = app.store.list_workspaces().map_err(storage_error)?;
+            let threads = app.store.list_threads().map_err(storage_error)?;
+            let sessions_by_workspace = group_threads(&workspaces, threads);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "AppBootstrap exposes the OS home path for UI ~ display shortening"
+            )]
+            let user_home = std::env::home_dir().and_then(|home| home.into_os_string().into_string().ok());
+            let mut snapshot = AppBootstrap {
+                drafts: None,
+                ui_prefs: None,
+                user_home,
+                session_states: BTreeMap::new(),
+                revision,
+                workspaces,
+                sessions_by_workspace,
+                model_catalog,
+            };
+            if include_preferences {
+                snapshot.drafts = Some(app.store.list_drafts().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "failed to read drafts");
+                    BTreeMap::new()
+                }));
+                snapshot.ui_prefs = app.store.read_prefs().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "failed to read preferences");
+                    None
+                });
+            }
+            Ok::<_, RpcError>(snapshot)
+        })
+        .await?;
+        for session in sessions {
+            if let Ok(status) = session.status().await {
+                snapshot.session_states.insert(session.thread_id.clone(), status);
+            }
+        }
         Ok(snapshot)
     }
 
-    pub(super) fn bootstrap_with_catalog(
-        &self,
-        model_catalog: RedactedModelCatalog,
-    ) -> Result<AppBootstrap, RpcError> {
-        let revision = self.revision();
-        let workspaces = self.store.list_workspaces().map_err(storage_error)?;
-        let threads = self.store.list_threads().map_err(storage_error)?;
-        let session_states: BTreeMap<_, _> = self
-            .lock_sessions()
-            .conversations()
-            .map(|(id, conversation)| (id.to_owned(), conversation.status()))
-            .collect();
-        let sessions_by_workspace = group_threads(&workspaces, threads);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "AppBootstrap exposes the OS home path for UI ~ display shortening"
-        )]
-        let user_home = std::env::home_dir().and_then(|home| home.into_os_string().into_string().ok());
-        Ok(AppBootstrap {
-            drafts: None,
-            ui_prefs: None,
-            user_home,
-            session_states,
-            revision,
-            workspaces,
-            sessions_by_workspace,
-            model_catalog,
-        })
+    pub(crate) async fn add_workspace(self: &Arc<Self>, root: String) -> Result<Workspace, RpcError> {
+        let store = self.store.clone();
+        let workspace =
+            blocking(move || store.add_workspace(Path::new(&root))).await.map_err(storage_error)?;
+        let app = Arc::clone(self);
+        self.request(move |actor, reply| actor.publish_snapshot(app, workspace, reply)).await
     }
 
-    pub(crate) fn add_workspace(&self, root: &str) -> Result<Workspace, RpcError> {
-        let workspace = self.store.add_workspace(Path::new(root)).map_err(storage_error)?;
-        self.publish_app_snapshot();
-        Ok(workspace)
-    }
-
-    pub(crate) async fn remove_workspace(
-        self: &std::sync::Arc<Self>,
-        workspace_root: &str,
-    ) -> Result<(), RpcError> {
-        let app = std::sync::Arc::clone(self);
-        let workspace_root = workspace_root.to_owned();
-        let close = tokio::task::spawn_blocking(move || {
-            let mut sessions = app.lock_sessions();
-            let workspace = app.workspace(&workspace_root)?;
-            let belongs = |conversation: &std::sync::Arc<crate::runtime::Conversation>| {
-                app_core::same_saved_path(&conversation.cwd, &workspace.root)
-            };
-            let mut marked: Vec<std::sync::Arc<crate::runtime::Conversation>> = Vec::new();
-            for (_, conversation) in sessions.conversations() {
-                if !belongs(conversation) {
-                    continue;
-                }
-                if !conversation.try_mark_closing_if_idle() {
-                    for conversation in marked {
-                        conversation.clear_closing();
-                    }
-                    return Err(RpcError::new(format!(
-                        "项目 {} 仍有运行中的任务、后台命令或待处理输入。",
-                        workspace.root
-                    )));
-                }
-                marked.push(std::sync::Arc::clone(conversation));
-            }
-            if let Err(error) = app.store.remove_workspace(&workspace.root) {
-                for conversation in marked {
-                    conversation.clear_closing();
-                }
-                return Err(RpcError::new(error));
-            }
-            for conversation in &marked {
-                conversation.mark_closing();
-            }
-            sessions.retain(|_, conversation| !belongs(conversation));
-            let close = app.mcp.disconnect_directory(Path::new(&workspace.root));
-            drop(sessions);
-            app.publish_app_snapshot();
-            Ok(close)
-        })
-        .await
-        .expect("workspace removal worker completes")?;
-        close.await;
-        Ok(())
+    pub(crate) async fn remove_workspace(self: &Arc<Self>, workspace_root: &str) -> Result<(), RpcError> {
+        let app = Arc::clone(self);
+        let root = workspace_root.to_owned();
+        let workspace = blocking(move || app.workspace(&root)).await?;
+        let app = Arc::clone(self);
+        self.request(move |actor, reply| actor.remove_workspace(app, workspace.root, reply)).await
     }
 
     pub(crate) fn workspace(&self, workspace_root: &str) -> Result<Workspace, RpcError> {
@@ -132,16 +107,21 @@ impl AppServer {
         })
     }
 
-    pub(crate) fn context_preview(
-        &self,
-        workspace_root: &str,
+    pub(crate) async fn context_preview(
+        self: &Arc<Self>,
+        workspace_root: String,
     ) -> Result<Vec<protocol::ContextModule>, RpcError> {
-        let root = self.workspace(workspace_root)?.root;
-        let cwd = Path::new(&root);
-        let instructions = app_core::load_agent_instructions(cwd, &self.home).map_err(RpcError::new)?;
-        let skills = app_core::skills::SkillCatalog::discover(cwd, &self.home);
-        let servers = self.mcp.list(cwd).map_err(RpcError::new)?;
-        let web = self.models.web_search_access().map(std::sync::Arc::new);
+        let app = Arc::clone(self);
+        let (root, instructions, skills, web) = blocking(move || {
+            let root = app.workspace(&workspace_root)?.root;
+            let cwd = Path::new(&root);
+            let instructions = app_core::load_agent_instructions(cwd, &app.home).map_err(RpcError::new)?;
+            let skills = app_core::skills::SkillCatalog::discover(cwd, &app.home);
+            let web = app.models.web_search_access().map(Arc::new);
+            Ok::<_, RpcError>((root, instructions, skills, web))
+        })
+        .await?;
+        let servers = self.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
         Ok(agent::agent::modules::preview(&root, instructions, skills, servers, web))
     }
 

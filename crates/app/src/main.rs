@@ -25,8 +25,10 @@ fn run() -> Result<(), String> {
     logging::init(&home);
     tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "backend starting");
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let (app, events) = prepare_desktop(&home)?;
-    let result = runtime.block_on(desktop::run(app, events));
+    let result = runtime.block_on(async {
+        let (app, events) = prepare_desktop(&home)?;
+        desktop::run(app, events).await
+    });
     runtime.shutdown_background();
     tracing::info!(ok = result.is_ok(), app = app_core::identity::APP_NAME, "backend stopped");
     result

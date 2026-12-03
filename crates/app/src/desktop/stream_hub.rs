@@ -4,56 +4,59 @@ use protocol::{StreamEnvelope, StreamEvent};
 use tokio::sync::mpsc;
 
 pub(crate) struct StreamHub {
-    revision: Mutex<u64>,
-    focused_session: Mutex<Option<String>>,
+    state: Mutex<StreamState>,
     stream: mpsc::Sender<StreamEnvelope>,
+}
+
+#[derive(Default)]
+struct StreamState {
+    revision: u64,
+    focused_session: Option<String>,
 }
 
 impl StreamHub {
     pub(crate) fn new(stream: mpsc::Sender<StreamEnvelope>) -> Arc<Self> {
         Arc::new(Self {
-            revision: Mutex::new(0),
-            focused_session: Mutex::new(None),
+            state: Mutex::new(StreamState::default()),
             stream,
         })
     }
 
     pub(crate) fn set_focused_session(&self, session_id: Option<String>) {
-        *self.focused_session.lock().expect("focused session lock poisoned") = session_id;
+        self.state.lock().expect("stream state lock poisoned").focused_session = session_id;
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        *self.revision.lock().expect("stream revision lock poisoned")
+        self.state.lock().expect("stream state lock poisoned").revision
     }
 
     pub(crate) fn next_revision(&self) -> u64 {
-        let mut revision = self.revision.lock().expect("stream revision lock poisoned");
-        *revision += 1;
-        *revision
+        let mut state = self.state.lock().expect("stream state lock poisoned");
+        state.revision += 1;
+        state.revision
     }
 
     pub(crate) fn emit(&self, event: StreamEvent) -> u64 {
-        let mut revision = self.revision.lock().expect("stream revision lock poisoned");
+        let mut state = self.state.lock().expect("stream state lock poisoned");
         if self.stream.is_closed() {
-            return *revision;
+            return state.revision;
         }
-        if let Some(target_session) = high_frequency_session(&event) {
-            let focused = self.focused_session.lock().expect("focused session lock poisoned");
-            if focused.as_deref() != Some(target_session) {
-                return *revision;
-            }
+        if let Some(target_session) = high_frequency_session(&event)
+            && state.focused_session.as_deref() != Some(target_session)
+        {
+            return state.revision;
         }
         match self.stream.try_reserve() {
             Ok(permit) => {
-                *revision += 1;
-                let current = *revision;
+                state.revision += 1;
+                let current = state.revision;
                 permit.send(StreamEnvelope { revision: current, event });
                 current
             }
-            Err(mpsc::error::TrySendError::Closed(())) => *revision,
+            Err(mpsc::error::TrySendError::Closed(())) => state.revision,
             Err(mpsc::error::TrySendError::Full(())) => {
-                let current = *revision;
-                drop(revision);
+                let current = state.revision;
+                drop(state);
                 tracing::warn!(revision = current, "stream channel saturated; dropping stream event");
                 current
             }

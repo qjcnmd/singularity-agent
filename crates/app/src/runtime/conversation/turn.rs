@@ -1,27 +1,30 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use agent::agent::{Agent, AgentConfig, AgentError, AgentEvent, RequestContext, UserQuestions};
 use agent::session::{LedgerRecord, lock_writer, with_writer_async};
 use model::ModelClient;
-
-use protocol::{TurnErrorDetail, TurnEvent, TurnStatus};
+use protocol::{ModelSelection, TurnErrorDetail, TurnEvent, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
-use super::{Conversation, ConversationError, Operation};
+use super::actor::ConversationResources;
+use super::{Command, Conversation, ConversationError, Mailbox, Operation};
 
-impl Conversation {
+impl ConversationResources {
     pub(super) async fn run_single_turn(
         self: &Arc<Self>,
         operation: &Operation,
+        mailbox: &Mailbox,
         sink: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnStatus, TurnErrorDetail> {
-        let conversation = Arc::clone(self);
+        let resources = Arc::clone(self);
         let prep_turn_id = operation.turn_id.clone();
         let prep_token = operation.token.clone();
         let prep_questions = Arc::clone(&operation.questions);
         let saved_start = operation.started_at.clone();
+        let selection = operation.selection.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            conversation.prepare_turn(prep_turn_id, &prep_token, &prep_questions, saved_start)
+            resources.prepare_turn(prep_turn_id, &prep_token, &prep_questions, saved_start, &selection)
         })
         .await
         .expect("turn preparation completes while the runtime is running");
@@ -29,7 +32,7 @@ impl Conversation {
             Ok(PreparedTurn::Ready(ready)) => *ready,
             result => {
                 let error = result.err();
-                let user_stopped = self.lock_inner().state.user_stopped;
+                let user_stopped = Operation::user_stopped(mailbox).await;
                 let (status, error) = match error {
                     Some(error) if !user_stopped => (TurnStatus::Failed, Some(error)),
                     _ => (TurnStatus::Interrupted, None),
@@ -41,36 +44,16 @@ impl Conversation {
             }
         };
         let ReadyTurn { mut agent, started_at, context_window } = ready;
-        self.lock_inner().state.last_context_window = Some(context_window);
-        sink(AgentEvent::Turn(TurnEvent::TurnStarted { started_at }));
+        let selection = operation.selection.clone();
+        let _ = mailbox.send(Command::Run(Box::new(move |actor| {
+            if actor.state.model == selection {
+                actor.state.last_context_window = Some(context_window);
+            }
+            actor.publish_event(TurnEvent::TurnStarted { started_at });
+        })));
 
-        let run_result = {
-            let mut on_event = |event: AgentEvent| match &event {
-                AgentEvent::Turn(TurnEvent::ItemUpdated { item })
-                    if matches!(
-                        item,
-                        protocol::HistoryItem::Compaction { .. }
-                            | protocol::HistoryItem::CompactionResult { .. }
-                    ) =>
-                {
-                    let active = matches!(
-                        item,
-                        protocol::HistoryItem::CompactionResult { status: TurnStatus::Running, .. }
-                    );
-                    self.set_compacting(active);
-                    sink(event);
-                    sink(AgentEvent::SessionStateChanged);
-                }
-                AgentEvent::Turn(TurnEvent::MessageDiscarded { .. }) if self.is_compacting() => {
-                    self.set_compacting(false);
-                    sink(event);
-                    sink(AgentEvent::SessionStateChanged);
-                }
-                _ => sink(event),
-            };
-            agent.run(&mut on_event, &operation.token).await
-        };
-        let cancel_accepted = self.lock_inner().state.user_stopped;
+        let run_result = agent.run(sink, &operation.token).await;
+        let cancel_accepted = Operation::user_stopped(mailbox).await;
         let (turn_status, error) = match run_result {
             Ok(()) if cancel_accepted => (TurnStatus::Interrupted, None),
             Ok(()) => (TurnStatus::Completed, None),
@@ -130,19 +113,22 @@ impl Conversation {
 
     pub(super) async fn compact_thread(
         self: &Arc<Self>,
-        token: &CancellationToken,
+        operation: &Operation,
+        mailbox: &Mailbox,
         sink: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnStatus, TurnErrorDetail> {
-        let conversation = Arc::clone(self);
-        let prepared = tokio::task::spawn_blocking(move || conversation.prepare_request_context())
+        let resources = Arc::clone(self);
+        let selection = operation.selection.clone();
+        let prepared = tokio::task::spawn_blocking(move || resources.prepare_request_context(&selection))
             .await
             .expect("compaction preparation completes while the runtime is running");
         let mut requests = match prepared {
             Ok(requests) => requests,
-            Err(error) => return self.finish_preparation_error(error),
+            Err(_) if Operation::user_stopped(mailbox).await => return Ok(TurnStatus::Interrupted),
+            Err(error) => return Err(error),
         };
-        let result = requests.compact_manual(sink, token).await;
-        let cancelled = self.lock_inner().state.user_stopped;
+        let result = requests.compact_manual(sink, &operation.token).await;
+        let cancelled = Operation::user_stopped(mailbox).await;
         match result {
             Ok(()) if cancelled => Ok(TurnStatus::Interrupted),
             Ok(()) => Ok(TurnStatus::Completed),
@@ -153,38 +139,22 @@ impl Conversation {
         }
     }
 
-    fn set_compacting(&self, active: bool) {
-        self.lock_inner().state.compacting = active;
-    }
-
-    fn is_compacting(&self) -> bool {
-        self.lock_inner().state.compacting
-    }
-
-    fn finish_preparation_error(&self, error: TurnErrorDetail) -> Result<TurnStatus, TurnErrorDetail> {
-        if self.lock_inner().state.user_stopped {
-            Ok(TurnStatus::Interrupted)
-        } else {
-            Err(error)
-        }
-    }
-
     fn prepare_turn(
         &self,
         turn_id: String,
         token: &CancellationToken,
         questions: &Arc<UserQuestions>,
         saved_start: Option<String>,
+        selection: &ModelSelection,
     ) -> Result<PreparedTurn, TurnErrorDetail> {
         if token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }
-        let inbox = Arc::clone(&self.lock_inner().state.steering_inbox);
-        let context = self.prepare_request_context()?;
+        let context = self.prepare_request_context(selection)?;
         let context_window = context.context_window();
         let agent = Agent::new(
             context,
-            inbox,
+            Arc::clone(&self.steering_inbox),
             Arc::clone(questions),
             Arc::clone(&self.bash_tasks),
             Arc::clone(&self.file_reads),
@@ -199,55 +169,10 @@ impl Conversation {
         Ok(PreparedTurn::Ready(Box::new(ReadyTurn { agent, started_at, context_window })))
     }
 
-    pub(crate) async fn inspect_context(
-        self: &Arc<Self>,
-        shutdown: &CancellationToken,
-    ) -> Result<(), ConversationError> {
-        let cancel = {
-            let inner = self.lock_inner();
-            if shutdown.is_cancelled() || inner.state.turn.is_busy() || inner.view.context.is_some() {
-                return Ok(());
-            }
-            if inner.state.closing {
-                return Err(ConversationError::Busy);
-            }
-            inner.state.inspect_cancel.clone()
-        };
-        let conversation = Arc::clone(self);
-        let result = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return Ok(()),
-            result = async {
-                let config = tokio::task::spawn_blocking(move || conversation.load_agent_config())
-                    .await
-                    .expect("context preparation completes while the runtime is running")
-                    .map_err(ConversationError::Message)?;
-                Ok::<_, ConversationError>(
-                    agent::agent::modules::inspect(
-                        std::path::Path::new(&self.cwd),
-                        &config,
-                        Arc::clone(&self.models),
-                        &self.mcp,
-                        &cancel,
-                    )
-                    .await?,
-                )
-            } => result,
-        };
-        let mut inner = self.lock_inner();
-        if shutdown.is_cancelled() || inner.state.turn.is_busy() || inner.view.context.is_some() {
-            return Ok(());
-        }
-        if inner.state.closing || cancel.is_cancelled() {
-            return Err(ConversationError::Busy);
-        }
-        result.map(|context| self.publish_event(&mut inner, TurnEvent::ContextLoaded { context }))
-    }
-
     fn load_agent_config(&self) -> Result<AgentConfig, String> {
         let instruction_home = self.home.clone();
         let initial_instructions =
-            app_core::load_agent_instructions(std::path::Path::new(&self.cwd), &instruction_home)?;
+            app_core::load_agent_instructions(Path::new(&self.cwd), &instruction_home)?;
         Ok(AgentConfig {
             instruction_home,
             initial_instructions,
@@ -255,9 +180,8 @@ impl Conversation {
         })
     }
 
-    fn prepare_request_context(&self) -> Result<RequestContext, TurnErrorDetail> {
-        let selection = self.model();
-        let provider = ModelClient::new(&self.models, &selection).map_err(preparation_error)?;
+    fn prepare_request_context(&self, selection: &ModelSelection) -> Result<RequestContext, TurnErrorDetail> {
+        let provider = ModelClient::new(&self.models, selection).map_err(preparation_error)?;
         let (config, preloaded) = if self.prefix_cache.is_locked() {
             (
                 AgentConfig {
@@ -280,6 +204,64 @@ impl Conversation {
             Arc::clone(&self.file_reads),
             preloaded,
         ))
+    }
+}
+
+impl Conversation {
+    pub(crate) async fn inspect_context(
+        &self,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ConversationError> {
+        let cancelled = shutdown.clone();
+        let cancel = self
+            .call(move |actor| {
+                if cancelled.is_cancelled() || actor.state.turn.is_busy() || actor.view.context.is_some() {
+                    return Ok(None);
+                }
+                if actor.state.closing {
+                    return Err(ConversationError::Busy);
+                }
+                Ok(Some(actor.state.inspect_cancel.clone()))
+            })
+            .await??;
+        let Some(cancel) = cancel else {
+            return Ok(());
+        };
+
+        let resources = Arc::clone(&self.resources);
+        let result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            () = cancel.cancelled() => Err(ConversationError::Busy),
+            result = async {
+                let config = tokio::task::spawn_blocking(move || resources.load_agent_config())
+                    .await
+                    .expect("context preparation completes while the runtime is running")
+                    .map_err(ConversationError::Message)?;
+                Ok::<_, ConversationError>(
+                    agent::agent::modules::inspect(
+                        Path::new(&self.resources.cwd),
+                        &config,
+                        Arc::clone(&self.resources.models),
+                        &self.resources.mcp,
+                        &cancel,
+                    ).await?,
+                )
+            } => result,
+        };
+        let shutdown = shutdown.clone();
+        self.ordered(move |actor, reply| {
+            let outcome =
+                if shutdown.is_cancelled() || actor.state.turn.is_busy() || actor.view.context.is_some() {
+                    Ok(())
+                } else if actor.state.closing || cancel.is_cancelled() {
+                    Err(ConversationError::Busy)
+                } else {
+                    result.map(|context| actor.publish_event(TurnEvent::ContextLoaded { context }))
+                };
+            let _ = reply.send(outcome);
+        })
+        .await?
     }
 }
 

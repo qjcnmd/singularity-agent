@@ -4,47 +4,58 @@ use std::sync::Arc;
 use agent::agent::UserInput;
 use protocol::{ChangedFile, RpcError, SessionFileDiffResult, SessionReadResult};
 
-use super::{AppServer, SessionDeleteGuard, conversation_error, storage_error};
+use super::{AppServer, blocking, conversation_error, storage_error};
 use crate::desktop::git_diff;
 use crate::runtime::Conversation;
 
 impl AppServer {
-    pub(crate) fn image_data(&self, session_id: &str, image_id: &str) -> Result<String, RpcError> {
-        let conversation = self.lock_sessions().get(session_id);
-        if let Some(image) = conversation.and_then(|conversation| conversation.pending_image_data(image_id)) {
+    pub(crate) async fn image_data(&self, session_id: &str, image_id: &str) -> Result<String, RpcError> {
+        let id = session_id.to_owned();
+        let conversation = self
+            .request(move |actor, reply| {
+                let _ = reply.send(actor.cached(&id));
+            })
+            .await?;
+        if let Some(conversation) = &conversation
+            && let Some(image) = conversation.pending_image_data(image_id).await
+        {
             return Ok(image);
         }
-        self.store.image_data(session_id, image_id).map_err(storage_error)
+        let store = self.store.clone();
+        let id = session_id.to_owned();
+        let image_id = image_id.to_owned();
+        blocking(move || store.image_data(&id, &image_id)).await.map_err(storage_error)
     }
 
-    pub(crate) fn submit(&self, params: protocol::SessionTextParams) -> Result<(), RpcError> {
-        let conversation = self.open_conversation(&params.session_id, true)?;
-        let input = self.parse_conversation_input(&conversation, params.message, Vec::new())?;
-        conversation.start(input).map_err(conversation_error)
+    pub(crate) async fn submit(
+        self: &Arc<Self>,
+        params: protocol::SessionTextParams,
+    ) -> Result<(), RpcError> {
+        let conversation = self.open_conversation(&params.session_id, true).await?;
+        let app = Arc::clone(self);
+        let (conversation, input) = blocking(move || {
+            let input = app.parse_conversation_input(&conversation, params.message, Vec::new())?;
+            Ok::<_, RpcError>((conversation, input))
+        })
+        .await?;
+        conversation.start(input).await.map_err(conversation_error)
     }
 
-    pub(crate) fn answer_question(
-        &self,
+    pub(crate) async fn answer_question(
+        self: &Arc<Self>,
         session_id: &str,
         item_id: &str,
         answers: Vec<protocol::UserQuestionAnswer>,
     ) -> Result<(), RpcError> {
-        self.apply_control(session_id, |conversation| {
-            conversation.answer_question(item_id, answers).map_err(conversation_error)
-        })
+        self.open_conversation(session_id, false)
+            .await?
+            .answer_question(item_id, answers)
+            .await
+            .map_err(conversation_error)
     }
 
-    pub(crate) fn abort(&self, session_id: &str) -> Result<(), RpcError> {
-        self.apply_control(session_id, |conversation| conversation.abort().map_err(conversation_error))
-    }
-
-    fn apply_control(
-        &self,
-        session_id: &str,
-        apply: impl FnOnce(&Arc<Conversation>) -> Result<(), RpcError>,
-    ) -> Result<(), RpcError> {
-        let conversation = self.open_conversation(session_id, false)?;
-        apply(&conversation)
+    pub(crate) async fn abort(self: &Arc<Self>, session_id: &str) -> Result<(), RpcError> {
+        self.open_conversation(session_id, false).await?.abort().await.map_err(conversation_error)
     }
 
     pub(crate) async fn inspect_context(
@@ -55,58 +66,49 @@ impl AppServer {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        let app = Arc::clone(self);
-        let id = session_id.to_string();
-        let conversation = tokio::task::spawn_blocking(move || app.open_conversation(&id, true))
+        self.open_conversation(session_id, true)
+            .await?
+            .inspect_context(shutdown)
             .await
-            .expect("conversation lookup completes while the backend is running")?;
-        conversation.inspect_context(shutdown).await.map_err(conversation_error)
+            .map_err(conversation_error)
     }
 
-    pub(crate) fn compact(&self, session_id: &str) -> Result<(), RpcError> {
-        let conversation = self.open_conversation(session_id, true)?;
-        conversation.compact().map_err(conversation_error)
+    pub(crate) async fn compact(self: &Arc<Self>, session_id: &str) -> Result<(), RpcError> {
+        self.open_conversation(session_id, true)
+            .await?
+            .compact()
+            .await
+            .map_err(conversation_error)
     }
 
-    pub(crate) fn rename_session(&self, session_id: &str, name: &str) -> Result<(), RpcError> {
-        self.apply_control(session_id, |conversation| conversation.rename(name).map_err(conversation_error))
+    pub(crate) async fn rename_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        name: &str,
+    ) -> Result<(), RpcError> {
+        self.open_conversation(session_id, false)
+            .await?
+            .rename(name)
+            .await
+            .map_err(conversation_error)
     }
 
     pub(crate) async fn delete_session(self: &Arc<Self>, session_id: &str) -> Result<(), RpcError> {
         let app = Arc::clone(self);
-        let id = session_id.to_string();
-        let reservation = tokio::task::spawn_blocking(move || {
-            let mut sessions = app.lock_sessions();
-            SessionDeleteGuard::reserve(&app, &mut sessions, &id)
-        })
-        .await
-        .expect("delete preparation completes while the backend is running")?;
-        if let Some(conversation) = reservation.conversation() {
-            conversation.stop().await.map_err(conversation_error)?;
-        }
-        let app = Arc::clone(self);
-        let id = session_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            app.store.delete(&id).map_err(storage_error)?;
-            {
-                let mut sessions = app.lock_sessions();
-                reservation.complete_locked(&mut sessions);
-            }
-            app.publish_app_snapshot();
-            Ok(())
-        })
-        .await
-        .expect("delete completion finishes while the backend is running")
+        let id = session_id.to_owned();
+        self.request(move |actor, reply| actor.delete(app, id, reply)).await
     }
 
-    pub(crate) fn update_settings(
-        &self,
+    pub(crate) async fn update_settings(
+        self: &Arc<Self>,
         session_id: &str,
         selection: &protocol::ModelSelection,
     ) -> Result<(), RpcError> {
-        self.apply_control(session_id, |conversation| {
-            conversation.update_settings(selection).map_err(conversation_error)
-        })
+        self.open_conversation(session_id, false)
+            .await?
+            .update_settings(selection)
+            .await
+            .map_err(conversation_error)
     }
 
     pub(crate) async fn stop_background_task(
@@ -114,14 +116,8 @@ impl AppServer {
         session_id: &str,
         task_id: &str,
     ) -> Result<(), RpcError> {
-        let app = Arc::clone(self);
-        let id = session_id.to_owned();
-        let tasks = tokio::task::spawn_blocking(move || {
-            Ok::<_, RpcError>(Arc::clone(app.open_conversation(&id, false)?.bash_tasks()))
-        })
-        .await
-        .expect("background task lookup completes while the backend is running")?;
-        tasks.stop(task_id).await.map_err(RpcError::new)
+        let session = self.open_conversation(session_id, false).await?;
+        session.bash_tasks().stop(task_id).await.map_err(RpcError::new)
     }
 
     pub(crate) fn changed_files(
@@ -143,32 +139,41 @@ impl AppServer {
         Ok(SessionFileDiffResult { path: rel_path, output })
     }
 
-    pub(crate) fn rewind_session(
-        &self,
+    pub(crate) async fn rewind_session(
+        self: &Arc<Self>,
         params: protocol::SessionRewindParams,
     ) -> Result<SessionReadResult, RpcError> {
-        let conversation = self.open_conversation(&params.session_id, true)?;
-        let saved_images = conversation.saved_images(&params.keep_image_ids).map_err(storage_error)?;
-        let retained_images = saved_images
-            .iter()
-            .map(agent::session::SavedImage::to_input_image)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(RpcError::new)?;
-        let input = self.parse_conversation_input(&conversation, params.message, retained_images)?;
-        app_core::load_agent_instructions(Path::new(&conversation.cwd), &self.home).map_err(RpcError::new)?;
+        let conversation = self.open_conversation(&params.session_id, true).await?;
+        let saved_images = conversation.saved_images(&params.keep_image_ids).await.map_err(storage_error)?;
+        let app = Arc::clone(self);
+        let (conversation, message_id, input) = blocking(move || {
+            let retained_images = saved_images
+                .iter()
+                .map(agent::session::SavedImage::to_input_image)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(RpcError::new)?;
+            let input = app.parse_conversation_input(&conversation, params.message, retained_images)?;
+            app_core::load_agent_instructions(Path::new(&conversation.cwd), &app.home)
+                .map_err(RpcError::new)?;
+            Ok::<_, RpcError>((conversation, params.message_id, input))
+        })
+        .await?;
         conversation
-            .rewind(&params.message_id, &input)
+            .rewind(&message_id, &input)
+            .await
             .map(|read| *read)
             .map_err(conversation_error)
     }
 
-    pub(crate) fn switch_branch(
-        &self,
+    pub(crate) async fn switch_branch(
+        self: &Arc<Self>,
         session_id: &str,
         entry_id: &str,
     ) -> Result<SessionReadResult, RpcError> {
-        self.open_conversation(session_id, false)?
+        self.open_conversation(session_id, false)
+            .await?
             .switch_branch(entry_id)
+            .await
             .map_err(conversation_error)
     }
 
