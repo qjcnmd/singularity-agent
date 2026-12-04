@@ -62,7 +62,7 @@ function Resolve-CodexInvocation {
     if ($exe) { return @{ FilePath = $exe.Source; PrefixArgs = @() } }
 
     $cmd = Get-Command codex.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $cmd) { throw 'codex executable (codex.exe / codex.cmd) not found in PATH.' }
+    if (-not $cmd) { throw 'CODEX_UNAVAILABLE: codex executable (codex.exe / codex.cmd) not found in PATH.' }
 
     # Bypass cmd.exe (which expands %VAR% in paths) by invoking node.exe + codex.js directly.
     $shimDir = Split-Path -Parent $cmd.Source
@@ -298,9 +298,9 @@ try {
         $tailLines = @(Get-Content -LiteralPath $logFile -Tail 60 -Encoding UTF8 -ErrorAction SilentlyContinue)
         $tailLines | Write-Host
         $tailJoined = $tailLines -join "`n"
-        if ($tailJoined -match '(?i)\b401\b.*(unauthorized|auth|token)|token[_\s-]*expired|invalid[_\s-]*token|refresh_token|authentication\s+failed|not\s+authenticated') {
-            Write-Host 'AUTH_EXPIRED=true'
-            throw "AUTH_EXPIRED: codex authentication failed (exit=$exitCode); re-authenticate codex or fall back to a blank-context subagent."
+        if ($tailJoined -match '(?i)\b(401|429)\b.*(unauthorized|auth|token|quota|limit)|insufficient_quota|quota[_\s-]*(exceeded|exhausted)|usage[_\s-]*limit|subscription|billing|token[_\s-]*expired|invalid[_\s-]*token|refresh_token|authentication\s+failed|not\s+authenticated') {
+            Write-Host 'CODEX_UNAVAILABLE=true'
+            throw "CODEX_UNAVAILABLE: codex is unavailable, unauthenticated, or out of quota (exit=$exitCode); fall back to a blank-context subagent."
         }
         throw "codex exec failed (exit=$exitCode)."
     }
