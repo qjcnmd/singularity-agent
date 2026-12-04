@@ -303,7 +303,17 @@ function Invoke-DocMapParityCheck {
         }
     }
 
-    $mdFiles = @((Join-Path $repoRoot 'AGENTS.md')) + @(Get-ChildItem -Path (Join-Path $repoRoot 'docs') -Filter '*.md' -File | ForEach-Object { $_.FullName })
+    $mdFiles = @()
+    $agentsPath = Join-Path $repoRoot 'AGENTS.md'
+    if (Test-Path -LiteralPath $agentsPath -PathType Leaf) { $mdFiles += $agentsPath }
+    $docsDir = Join-Path $repoRoot 'docs'
+    if (Test-Path -LiteralPath $docsDir -PathType Container) {
+        $mdFiles += @(Get-ChildItem -Path $docsDir -Filter '*.md' -File | ForEach-Object { $_.FullName })
+    }
+    $skillsDir = Join-Path $repoRoot '.agents/skills'
+    if (Test-Path -LiteralPath $skillsDir -PathType Container) {
+        $mdFiles += @(Get-ChildItem -Path $skillsDir -Filter '*.md' -Recurse -File | ForEach-Object { $_.FullName })
+    }
     foreach ($mf in $mdFiles) {
         $baseDir = Split-Path -Parent $mf
         $relMd = Get-RepoRelativePath $repoRoot $mf
@@ -325,6 +335,73 @@ function Invoke-DocMapParityCheck {
         throw "Documentation/map parity check failed ($($issues.Count) issue(s))."
     }
     Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs)"
+}
+
+function Invoke-VersionAndSchemaPinCheck {
+    $issues = [System.Collections.Generic.List[string]]::new()
+
+    $cargoText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'Cargo.toml')).Replace("`r`n", "`n")
+    $cargoMatch = [regex]::Match($cargoText, '(?ms)^\[workspace\.package\]\s*(?:[^\[]*?)^version\s*=\s*"([^"]+)"')
+    if (-not $cargoMatch.Success -or $cargoMatch.Groups[1].Value -cne '0.1.0') {
+        $found = if ($cargoMatch.Success) { $cargoMatch.Groups[1].Value } else { '<missing>' }
+        $issues.Add("Cargo.toml [workspace.package].version must stay pinned at '0.1.0' (found '$found')")
+    }
+
+    $pkg = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/package.json')) | ConvertFrom-Json
+    if ([string]$pkg.version -cne '0.1.0') {
+        $issues.Add("apps/desktop/package.json version must stay pinned at '0.1.0' (found '$($pkg.version)')")
+    }
+    foreach ($depName in @('katex', 'mermaid')) {
+        $ver = [string]$pkg.dependencies.$depName
+        if (-not $ver -or $ver -match '^[\^~*<>]') {
+            $issues.Add("apps/desktop/package.json dependencies.$depName must be an exact pinned version without range prefix (found '$ver')")
+        }
+    }
+    if ([string]$pkg.overrides.katex -cne '$katex') {
+        $issues.Add("apps/desktop/package.json overrides.katex must equal '`$katex' so markdown plugin shares exact KaTeX version")
+    }
+
+    $tauri = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates/app/tauri.conf.json')) | ConvertFrom-Json
+    if ([string]$tauri.version -cne '0.1.0') {
+        $issues.Add("crates/app/tauri.conf.json version must stay pinned at '0.1.0' (found '$($tauri.version)')")
+    }
+
+    $storeText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates/agent/src/session/store.rs')).Replace("`r`n", "`n")
+    $dbMatch = [regex]::Match($storeText, '(?m)^\s*const\s+DATABASE_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;')
+    if (-not $dbMatch.Success -or $dbMatch.Groups[1].Value -cne '1') {
+        $found = if ($dbMatch.Success) { $dbMatch.Groups[1].Value } else { '<missing>' }
+        $issues.Add("crates/agent/src/session/store.rs DATABASE_VERSION must stay pinned at 1 (found '$found')")
+    }
+
+    if ($issues.Count -gt 0) {
+        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
+        throw "Version/schema pin check failed ($($issues.Count) issue(s))."
+    }
+    Write-Host "  Version (0.1.0), SQLite schema (v1), and KaTeX/Mermaid exact pins verified"
+}
+
+function Invoke-CssMotionGuardCheck {
+    $issues = [System.Collections.Generic.List[string]]::new()
+    $cssDir = Join-Path $repoRoot 'apps/desktop/src/styles'
+    $cssFiles = @(Get-ChildItem -Path $cssDir -Filter '*.css' -File | Sort-Object Name)
+    foreach ($cf in $cssFiles) {
+        $rel = Get-RepoRelativePath $repoRoot $cf.FullName
+        $lines = [System.IO.File]::ReadAllLines($cf.FullName)
+        for ($i = 0; $i -lt $lines.Length; $i++) {
+            $line = [regex]::Replace($lines[$i], '/\*.*?\*/', '')
+            if ($line -match '(?i)\btransition\s*:\s*all\b') {
+                $issues.Add("${rel}:$($i + 1) forbids 'transition: all'; transition explicit properties instead.")
+            }
+            if ($line -match '(?i)\bscale\(\s*0\s*\)') {
+                $issues.Add("${rel}:$($i + 1) forbids 'scale(0)'; animate from a non-zero scale (e.g. 0.95) with opacity instead.")
+            }
+        }
+    }
+    if ($issues.Count -gt 0) {
+        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
+        throw "CSS motion guard check failed ($($issues.Count) issue(s))."
+    }
+    Write-Host "  CSS motion guard verified ($($cssFiles.Count) stylesheets)"
 }
 
 function Test-CargoManifestOrLockChanged {
@@ -375,6 +452,15 @@ try {
     if ($Scope -in @('arch', 'rust', 'desktop', 'all')) {
         Invoke-Step 'Verify architecture map and doc links' {
             Invoke-DocMapParityCheck
+        }
+        Invoke-Step 'Verify version, SQLite schema, and KaTeX/Mermaid pins' {
+            Invoke-VersionAndSchemaPinCheck
+        }
+    }
+
+    if ($Scope -in @('arch', 'desktop', 'all')) {
+        Invoke-Step 'Verify CSS motion guards (no transition: all or scale(0))' {
+            Invoke-CssMotionGuardCheck
         }
     }
 

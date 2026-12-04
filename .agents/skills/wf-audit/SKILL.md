@@ -1,6 +1,7 @@
 ---
 name: wf-audit
 description: Singularity 定期项目体检与代码瘦身：基于近 10 次提交蔓延区或指定范围，动静结合排查臃肿、跨模块缺陷与文档漂移。
+disable-model-invocation: true
 ---
 
 # 项目体检与修剪
@@ -34,8 +35,8 @@ description: Singularity 定期项目体检与代码瘦身：基于近 10 次提
 
 | 触及范围 | 专项核查重点 |
 | --- | --- |
-| `crates/**/*.rs` | 加载本机 `rust-review` 技能（应用模式，只取标准不套其模板）：`unsafe`/UB、外部输入可达 panic、持锁跨 `.await`、`Eq/Hash/Ord` 契约、吞错误 |
-| CSS 动效/过渡或滑块/弹窗交互 | `transition: all`、`ease-in`、`scale(0)`、非 GPU 属性、`prefers-reduced-motion` |
+| `crates/**/*.rs` | 加载本机 `rust-review` 技能（应用模式，只取标准不套其模板）：外部输入可达 panic、`Eq/Hash/Ord` 契约、吞错误（`unsafe` / 持锁 `.await` 已由 Clippy 强制） |
+| CSS 动效/过渡或滑块/弹窗交互 | `ease-in`、非 GPU 属性、`prefers-reduced-motion`（`transition: all` / `scale(0)` 已由 `check.ps1` 强制） |
 | 密钥、网络、命令执行、Markdown 渲染或 Tauri v2 IPC/WebView2 边界 | XSS/注入、IPC 越权、敏感信息泄露 |
 
 * **上报底线**：每条问题必须给出单用户正常操作/常见本地环境下的真实触发路径或明确维护代价，无依据、纯风格偏好与靠脚本故障注入/叠加极端条件才能构造的理论边角不报；**区域本身健康精干时直接汇报“本次检查健康，无需修改”并附 `未查范围` 结束，不硬找问题**。

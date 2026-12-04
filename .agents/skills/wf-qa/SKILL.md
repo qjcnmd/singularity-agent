@@ -1,6 +1,7 @@
 ---
 name: wf-qa
 description: Singularity 真实模型探索式实机 QA：派独立空白上下文 QA 子代理在隔离 SINGULARITY_HOME 下启动 Tauri v2 WebView2 桌面端，通过 playwright-cli 连接 WebView2 CDP 实时读界面像真人一样操作并调用真实模型，支持应用生产代码改动自动验收与手动 /wf-qa 全应用摸底。
+disable-model-invocation: true
 ---
 
 # 真实模型探索式实机 QA

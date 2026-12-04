@@ -1,6 +1,7 @@
 ---
 name: wf-retro
 description: Singularity 研发流程复盘与硬化：分析 .reviews/ 审查档案与返工历史，按架构/检查/测试/规则四级根治高频问题。
+disable-model-invocation: true
 ---
 
 # 研发流程复盘与硬化
