@@ -2,12 +2,13 @@ import { invoke } from '@tauri-apps/api/core'
 import { workspaceKey } from './workspace'
 import { workspaceName } from './copy'
 import { pop } from './motion'
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Composer } from './components/Composer'
 import { Conversation } from './components/Conversation'
-import { Settings } from './components/Settings'
 import { Sidebar, SidebarToggle } from './components/Sidebar'
 import { RunPanel } from './components/RunPanel'
+
+const Settings = lazy(() => import('./components/Settings').then(module => ({ default: module.Settings })))
 import { hasInlineActionError, useAppStore, appStore } from './appStore'
 import { isCompactViewport } from './interactions'
 import { buildHistoryRows, buildTimeline, formatSessionMetrics } from './timeline'
@@ -18,7 +19,9 @@ import { sessionTitles } from './sessionTitle'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 
 export function App() {
-  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth', 'backgroundOpen', 'bootstrapLoad'])
+  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth', 'backgroundOpen', 'bootstrapLoad', 'settingsOpen'])
+  const [settingsMounted, setSettingsMounted] = useState(state.settingsOpen)
+  if (state.settingsOpen && !settingsMounted) setSettingsMounted(true)
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const filePanelOpen = state.fileTabs.length > 0
   const compact = viewportWidth <= 760
@@ -81,7 +84,7 @@ export function App() {
           onClick={() => appStore.toggleSidebar()}
         />
       )}
-      <Settings />
+      {settingsMounted && <Suspense fallback={null}><Settings /></Suspense>}
     </div>
   </div>
 }

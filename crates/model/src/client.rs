@@ -1,17 +1,15 @@
-use std::fmt::Write as _;
-
 use protocol::ProviderApiProtocol;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::config::{ModelConfigManager, ModelConfigurationSnapshot};
-use crate::error::{ProviderError, apply_provider_error_body, provider_error_kind_for_http_status};
+use crate::error::{ProviderError, provider_error_kind_for_http_status};
 use crate::messages::{messages_stream_request_payload, read_messages_sse_stream};
 use crate::provider::{ProviderStreamEvent, endpoint};
 use crate::responses::{openai_responses_stream_request_payload, read_responses_sse_stream};
 use crate::transport::http::{
-    BoundedBodyReadError, MAX_HTTP_ERROR_BODY_BYTES, apply_provider_auth, provider_cancelled_error,
-    provider_client, provider_future, provider_transport_error, read_bounded_body, retry_after_delay,
+    apply_provider_auth, provider_client, provider_future, provider_transport_error, read_http_error,
+    retry_after_delay,
 };
 use crate::types::{ModelTurnRequest, ModelTurnResponse};
 
@@ -146,19 +144,12 @@ impl ModelClient {
             format!("Provider returned HTTP {status_code}."),
         );
         error.retry_after = retry_after_delay(response.headers());
-        let body = match read_bounded_body(response, MAX_HTTP_ERROR_BODY_BYTES, Some(cancellation)).await {
-            Ok(body) => body,
-            Err(BoundedBodyReadError::Cancelled) => return provider_cancelled_error(),
-            Err(BoundedBodyReadError::Transport(read_error)) => {
-                let _ = write!(
-                    error.message,
-                    " Could not read provider error response: {}",
-                    provider_transport_error(read_error).message
-                );
-                return error;
-            }
-        };
-        apply_provider_error_body(&mut error, &body, &self.config.api_key);
-        error
+        read_http_error(error, response, &self.config.api_key, cancellation, |read_error| {
+            format!(
+                " Could not read provider error response: {}",
+                provider_transport_error(read_error).message
+            )
+        })
+        .await
     }
 }

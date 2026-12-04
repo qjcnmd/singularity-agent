@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import { CONTEXT_GROUP_ORDER, workspaceName } from '../copy'
 import { focusableElements, navigateList, usePopoverFocus } from '../interactions'
@@ -163,27 +163,30 @@ export const ContextCapsules = memo(function ContextCapsules() {
   )
 })
 
-function ContextGroupMenu({ title, modules, disabled }: {
-  title: string
-  modules: ContextModule[]
-  disabled: ReadonlySet<string>
-}) {
+interface CapsulePopoverProps {
+  focusOrder: readonly string[]
+  panelRole: 'dialog' | 'group'
+  panelLabel: string
+  layoutDep: unknown
+  renderTrigger: (props: { ref: RefObject<HTMLButtonElement | null>; popupId: string; open: boolean }) => ReactNode
+  children: (ctx: { onItemEnter: (target: HTMLElement) => void; hide: () => void }) => ReactNode
+}
+
+function CapsulePopover({ focusOrder, panelRole, panelLabel, layoutDep, renderTrigger, children }: CapsulePopoverProps) {
   const [open, setOpen] = useState(false)
   const popupId = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const popup = useRef<HTMLDivElement>(null)
   const hover = useGlidingHover(open)
-  const enabledCount = modules.filter(module => module.locked || !disabled.has(module.id)).length
-  const countWidth = `${String(modules.length).length * 2 + 1}ch`
 
-  usePopoverFocus(open, popup, groupFocusOrder)
+  usePopoverFocus(open, popup, focusOrder)
   useLayoutEffect(() => {
     if (!open || !popup.current) return
     const update = () => { if (popup.current) positionPopover(trigger.current, popup.current) }
     update()
     window.addEventListener('resize', update)
     return () => window.removeEventListener('resize', update)
-  }, [open, modules])
+  }, [open, layoutDep])
 
   return (
     <div
@@ -196,25 +199,7 @@ function ContextGroupMenu({ title, modules, disabled }: {
         }
       }}
     >
-      <button
-        ref={trigger}
-        popoverTarget={popupId}
-        type="button"
-        className="ctx-pill"
-        aria-controls={popupId}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-      >
-        <span>{title}</span>
-        <span
-          className={`ctx-count${enabledCount < modules.length ? ' is-custom' : ''}`}
-          style={{ minWidth: countWidth }}
-        >
-          {enabledCount}/{modules.length}
-        </span>
-        <ExpandChevron expanded={open} size={10} />
-      </button>
-
+      {renderTrigger({ ref: trigger, popupId, open })}
       <div
         ref={popup}
         id={popupId}
@@ -229,32 +214,11 @@ function ContextGroupMenu({ title, modules, disabled }: {
           setOpen(isOpen)
         }}
       >
-        <div className="ctx-popover-panel" role="dialog" aria-label={title}>
+        <div className="ctx-popover-panel" role={panelRole} aria-label={panelLabel}>
           <div className="ctx-list" onPointerLeave={hover.onListLeave}>
             <div ref={hover.listRef} className="ctx-listInner">
               <span className="ctx-hoverPill" aria-hidden="true" style={hover.hoverStyle} />
-              {modules.map(module => {
-                const on = module.locked || !disabled.has(module.id)
-                return (
-                  <button
-                    key={module.id}
-                    type="button"
-                    role="switch"
-                    aria-checked={on}
-                    aria-disabled={module.locked}
-                    title={module.locked ? `${module.detail}（基础能力，不能关闭）` : module.detail}
-                    className={`ctx-item${module.locked ? ' is-locked' : on ? '' : ' is-off'}`}
-                    onPointerEnter={event => hover.onItemEnter(event.currentTarget)}
-                    onFocus={event => hover.onItemEnter(event.currentTarget)}
-                    onClick={() => { if (!module.locked) appStore.setModuleEnabled(module.id, !on) }}
-                  >
-                    <span className="ctx-item-main">
-                      <IosCheck on={on} locked={module.locked} />
-                      <span className="ctx-item-name">{module.label}</span>
-                    </span>
-                  </button>
-                )
-              })}
+              {children({ onItemEnter: hover.onItemEnter, hide: () => popup.current?.hidePopover() })}
             </div>
           </div>
         </div>
@@ -263,114 +227,141 @@ function ContextGroupMenu({ title, modules, disabled }: {
   )
 }
 
+function ContextGroupMenu({ title, modules, disabled }: {
+  title: string
+  modules: ContextModule[]
+  disabled: ReadonlySet<string>
+}) {
+  const enabledCount = modules.filter(module => module.locked || !disabled.has(module.id)).length
+  const countWidth = `${String(modules.length).length * 2 + 1}ch`
+
+  return (
+    <CapsulePopover
+      focusOrder={groupFocusOrder}
+      panelRole="dialog"
+      panelLabel={title}
+      layoutDep={modules}
+      renderTrigger={({ ref, popupId, open }) => (
+        <button
+          ref={ref}
+          popoverTarget={popupId}
+          type="button"
+          className="ctx-pill"
+          aria-controls={popupId}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+        >
+          <span>{title}</span>
+          <span
+            className={`ctx-count${enabledCount < modules.length ? ' is-custom' : ''}`}
+            style={{ minWidth: countWidth }}
+          >
+            {enabledCount}/{modules.length}
+          </span>
+          <ExpandChevron expanded={open} size={10} />
+        </button>
+      )}
+    >
+      {({ onItemEnter }) => modules.map(module => {
+        const on = module.locked || !disabled.has(module.id)
+        return (
+          <button
+            key={module.id}
+            type="button"
+            role="switch"
+            aria-checked={on}
+            aria-disabled={module.locked}
+            title={module.locked ? `${module.detail}（基础能力，不能关闭）` : module.detail}
+            className={`ctx-item${module.locked ? ' is-locked' : on ? '' : ' is-off'}`}
+            onPointerEnter={event => onItemEnter(event.currentTarget)}
+            onFocus={event => onItemEnter(event.currentTarget)}
+            onClick={() => { if (!module.locked) appStore.setModuleEnabled(module.id, !on) }}
+          >
+            <span className="ctx-item-main">
+              <IosCheck on={on} locked={module.locked} />
+              <span className="ctx-item-name">{module.label}</span>
+            </span>
+          </button>
+        )
+      })}
+    </CapsulePopover>
+  )
+}
+
 type ProjectState = Pick<AppState, 'bootstrap' | 'selectedWorkspaceRoot' | 'pendingActions'>
 
 function ProjectMenu({ state }: { state: ProjectState }) {
-  const [open, setOpen] = useState(false)
-  const popupId = useId()
-  const trigger = useRef<HTMLButtonElement>(null)
-  const popup = useRef<HTMLDivElement>(null)
-  const hover = useGlidingHover(open)
   const workspaces = state.bootstrap?.workspaces ?? []
   const selected = workspaces.find(workspace => workspaceKey(workspace.root) === state.selectedWorkspaceRoot)
 
-  usePopoverFocus(open, popup, projectFocusOrder)
-  useLayoutEffect(() => {
-    if (!open || !popup.current) return
-    const update = () => { if (popup.current) positionPopover(trigger.current, popup.current) }
-    update()
-    window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
-  }, [open, workspaces.length])
-
-  const pick = (id: string) => {
-    popup.current?.hidePopover()
-    if (id === 'add') appStore.openDirectoryPicker()
-    else if (id !== state.selectedWorkspaceRoot) appStore.newTask(id)
-  }
-
   return (
-    <div
-      className="ctx-anchor"
-      onKeyDown={event => {
-        if (!open) return
-        const list = event.currentTarget.querySelector<HTMLElement>('.ctx-list')
-        if (list && navigateList(event.key, focusableElements(list).filter(node => node.tagName === 'BUTTON'))) {
-          event.preventDefault()
-        }
-      }}
+    <CapsulePopover
+      focusOrder={projectFocusOrder}
+      panelRole="group"
+      panelLabel="项目选项"
+      layoutDep={workspaces.length}
+      renderTrigger={({ ref, popupId, open }) => (
+        <button
+          ref={ref}
+          popoverTarget={popupId}
+          type="button"
+          className="ctx-pill is-primary"
+          aria-label="选择项目"
+          aria-controls={popupId}
+          aria-haspopup="true"
+          aria-expanded={open}
+          disabled={state.pendingActions.has(pendingKey('directory.pick', actionOrigin.directoryPicker))}
+        >
+          <Folder size={12.5} strokeWidth={1.85} className="ctx-pill-icon" aria-hidden="true" />
+          <span className="ctx-pill-name">{selected ? workspaceName(selected) : '选择项目'}</span>
+          <ExpandChevron expanded={open} size={11} />
+        </button>
+      )}
     >
-      <button
-        ref={trigger}
-        popoverTarget={popupId}
-        type="button"
-        className="ctx-pill is-primary"
-        aria-label="选择项目"
-        aria-controls={popupId}
-        aria-haspopup="true"
-        aria-expanded={open}
-        disabled={state.pendingActions.has(pendingKey('directory.pick', actionOrigin.directoryPicker))}
-      >
-        <Folder size={12.5} strokeWidth={1.85} className="ctx-pill-icon" aria-hidden="true" />
-        <span className="ctx-pill-name">{selected ? workspaceName(selected) : '选择项目'}</span>
-        <ExpandChevron expanded={open} size={11} />
-      </button>
-
-      <div
-        ref={popup}
-        id={popupId}
-        popover="auto"
-        className="ctx-popover"
-        inert={!open}
-        aria-hidden={!open}
-        onBeforeToggle={event => { if (event.newState === 'open') positionPopover(trigger.current, event.currentTarget) }}
-        onToggle={event => {
-          const isOpen = event.newState === 'open'
-          if (isOpen) positionPopover(trigger.current, event.currentTarget)
-          setOpen(isOpen)
-        }}
-      >
-        <div className="ctx-popover-panel" role="group" aria-label="项目选项">
-          <div className="ctx-list" onPointerLeave={hover.onListLeave}>
-            <div ref={hover.listRef} className="ctx-listInner">
-              <span className="ctx-hoverPill" aria-hidden="true" style={hover.hoverStyle} />
-              {workspaces.map(workspace => {
-                const id = workspaceKey(workspace.root)
-                const active = id === state.selectedWorkspaceRoot
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className="ctx-item"
-                    aria-pressed={active}
-                    onPointerEnter={event => hover.onItemEnter(event.currentTarget)}
-                    onFocus={event => hover.onItemEnter(event.currentTarget)}
-                    onClick={() => pick(id)}
-                  >
-                    <span className="ctx-item-main">
-                      <Folder size={12.5} strokeWidth={1.85} className="ctx-item-icon" aria-hidden="true" />
-                      <span className="ctx-item-name">{workspaceName(workspace)}</span>
-                    </span>
-                    {active && <span className="ctx-project-check" aria-hidden="true"><Check size={13.5} strokeWidth={2.4} /></span>}
-                  </button>
-                )
-              })}
-              <button
-                type="button"
-                className="ctx-item"
-                onPointerEnter={event => hover.onItemEnter(event.currentTarget)}
-                onFocus={event => hover.onItemEnter(event.currentTarget)}
-                onClick={() => pick('add')}
-              >
-                <span className="ctx-item-main">
-                  <Plus size={12.5} strokeWidth={1.85} className="ctx-item-icon" aria-hidden="true" />
-                  <span className="ctx-item-name">添加项目</span>
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
+      {({ onItemEnter, hide }) => {
+        const pick = (id: string) => {
+          hide()
+          if (id === 'add') appStore.openDirectoryPicker()
+          else if (id !== state.selectedWorkspaceRoot) appStore.newTask(id)
+        }
+        return (
+          <>
+            {workspaces.map(workspace => {
+              const id = workspaceKey(workspace.root)
+              const active = id === state.selectedWorkspaceRoot
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className="ctx-item"
+                  aria-pressed={active}
+                  onPointerEnter={event => onItemEnter(event.currentTarget)}
+                  onFocus={event => onItemEnter(event.currentTarget)}
+                  onClick={() => pick(id)}
+                >
+                  <span className="ctx-item-main">
+                    <Folder size={12.5} strokeWidth={1.85} className="ctx-item-icon" aria-hidden="true" />
+                    <span className="ctx-item-name">{workspaceName(workspace)}</span>
+                  </span>
+                  {active && <span className="ctx-project-check" aria-hidden="true"><Check size={13.5} strokeWidth={2.4} /></span>}
+                </button>
+              )
+            })}
+            <button
+              type="button"
+              className="ctx-item"
+              onPointerEnter={event => onItemEnter(event.currentTarget)}
+              onFocus={event => onItemEnter(event.currentTarget)}
+              onClick={() => pick('add')}
+            >
+              <span className="ctx-item-main">
+                <Plus size={12.5} strokeWidth={1.85} className="ctx-item-icon" aria-hidden="true" />
+                <span className="ctx-item-name">添加项目</span>
+              </span>
+            </button>
+          </>
+        )
+      }}
+    </CapsulePopover>
   )
 }

@@ -60,7 +60,7 @@ fn precheck_manual_compaction(
     writer: &mut crate::session::SessionManager,
     retain_tokens: u64,
     identity: (&str, &str),
-) -> Result<(bool, bool)> {
+) -> std::result::Result<(bool, bool), crate::session::SessionError> {
     let cleared = context::clear_idle_tool_results(writer)?;
     Ok((cleared, compaction::has_compactable_prefix(writer.data(), retain_tokens, identity)))
 }
@@ -83,19 +83,15 @@ impl RequestContext {
     async fn build_prepared_context(&self) -> Result<context::PreparedContext> {
         let target = self.model_identity();
         let overhead_tokens = self.request_definitions().estimated_tokens;
-        let session = std::sync::Arc::clone(&self.session);
-        tokio::task::spawn_blocking(move || -> Result<context::PreparedContext> {
-            with_writer(&session, |writer| {
-                let data = writer.data();
-                let entries = context::resolve_context_entries(data);
-                let cleared = context::cleared_tool_result_ids(data);
-                let tokens =
-                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
-                Ok(context::PreparedContext::new(data, &entries, tokens, &cleared))
-            })
+        Ok(with_writer_async(&self.session, move |writer| {
+            let data = writer.data();
+            let entries = context::resolve_context_entries(data);
+            let cleared = context::cleared_tool_result_ids(data);
+            let tokens =
+                context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
+            Ok(context::PreparedContext::new(data, &entries, tokens, &cleared))
         })
-        .await
-        .expect("prepared context lookup completes while the runtime is running")
+        .await?)
     }
 
     pub(super) async fn prepare_before_request(
@@ -109,14 +105,7 @@ impl RequestContext {
         }
         let had_definitions = self.definitions.is_some();
         if had_definitions {
-            let idle_cleared = tokio::task::spawn_blocking({
-                let session = std::sync::Arc::clone(&self.session);
-                move || -> Result<bool> {
-                    with_writer(&session, |writer| Ok(context::clear_idle_tool_results(writer)?))
-                }
-            })
-            .await
-            .expect("idle tool clearing completes while the runtime is running")?;
+            let idle_cleared = with_writer_async(&self.session, context::clear_idle_tool_results).await?;
             if idle_cleared {
                 self.file_reads.clear();
                 self.prefix_cache.invalidate();
@@ -126,43 +115,39 @@ impl RequestContext {
         self.ensure_definitions(on_event, cancellation).await?;
         let target = self.model_identity();
         let overhead_tokens = self.request_definitions().estimated_tokens;
-        let session = std::sync::Arc::clone(&self.session);
         let trigger = self.trigger_tokens();
         let pressure_clear_target = self.pressure_clear_target_tokens();
-        let inspection = tokio::task::spawn_blocking(move || -> Result<PressureInspection> {
-            with_writer(&session, |writer| {
-                let data = writer.data();
-                let entries = context::resolve_context_entries(data);
-                let cleared = context::cleared_tool_result_ids(data);
-                let tokens =
-                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
-                if !allow_auto_compact || tokens < trigger {
-                    return Ok(PressureInspection::Ready(context::PreparedContext::new(
-                        data, &entries, tokens, &cleared,
-                    )));
+        let inspection = with_writer_async(&self.session, move |writer| {
+            let data = writer.data();
+            let entries = context::resolve_context_entries(data);
+            let cleared = context::cleared_tool_result_ids(data);
+            let tokens =
+                context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
+            if !allow_auto_compact || tokens < trigger {
+                return Ok(PressureInspection::Ready(context::PreparedContext::new(
+                    data, &entries, tokens, &cleared,
+                )));
+            }
+            let to_clear = context::select_pressure_clearable_entry_ids(&entries, &cleared);
+            if !to_clear.is_empty() {
+                let post_clear = context::estimate_tokens_after_clearing(
+                    data,
+                    &entries,
+                    (&target.0, &target.1),
+                    overhead_tokens,
+                    &cleared,
+                    &to_clear,
+                );
+                if post_clear <= pressure_clear_target {
+                    writer.append_record(crate::session::LedgerRecord::ToolResultsCleared {
+                        entry_ids: to_clear,
+                    })?;
+                    return Ok(PressureInspection::PressureCleared);
                 }
-                let to_clear = context::select_pressure_clearable_entry_ids(&entries, &cleared);
-                if !to_clear.is_empty() {
-                    let post_clear = context::estimate_tokens_after_clearing(
-                        data,
-                        &entries,
-                        (&target.0, &target.1),
-                        overhead_tokens,
-                        &cleared,
-                        &to_clear,
-                    );
-                    if post_clear <= pressure_clear_target {
-                        writer.append_record(crate::session::LedgerRecord::ToolResultsCleared {
-                            entry_ids: to_clear,
-                        })?;
-                        return Ok(PressureInspection::PressureCleared);
-                    }
-                }
-                Ok(PressureInspection::NeedsCompaction)
-            })
+            }
+            Ok(PressureInspection::NeedsCompaction)
         })
-        .await
-        .expect("pre-request context pressure inspection completes while the runtime is running")?;
+        .await?;
 
         match inspection {
             PressureInspection::Ready(context) => Ok(PreRequestOutcome::Ready(context)),
@@ -191,14 +176,10 @@ impl RequestContext {
     ) -> Result<()> {
         let retain_tokens = compaction::retention_budget_tokens(self.provider.model_configuration());
         let identity = self.model_identity();
-        let session = std::sync::Arc::clone(&self.session);
-        let (idle_cleared, has_prefix) = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
-            with_writer(&session, |writer| {
-                precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
-            })
+        let (idle_cleared, has_prefix) = with_writer_async(&self.session, move |writer| {
+            precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
         })
-        .await
-        .expect("compaction precheck completes while the runtime is running")?;
+        .await?;
         if idle_cleared {
             self.file_reads.clear();
             self.prefix_cache.invalidate();

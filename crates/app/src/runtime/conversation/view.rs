@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::Command;
 use super::activity::Activity;
 use super::actor::SessionActor;
@@ -6,26 +8,29 @@ use agent::agent::AgentEvent;
 use agent::session::{SessionError, lock_writer};
 use protocol::{
     SessionFailure, SessionOperation, SessionPhase, SessionReadResult, SessionRuntime, StreamEvent,
-    TurnEvent, TurnEventEnvelope, TurnStatus,
+    ThreadSummary, TurnEvent, TurnEventEnvelope, TurnStatus,
 };
 
 pub(super) struct ConversationView {
     pub(super) last_event_revision: u64,
+    pub(super) summary: ThreadSummary,
     pub(super) activity: Activity,
     pub(super) failure: Option<SessionFailure>,
     usage: protocol::SessionModelUsage,
-    context_usage: Option<protocol::ContextUsage>,
+    pub(super) context_usage: Option<protocol::ContextUsage>,
     pub(super) context: Option<Vec<protocol::ContextModule>>,
 }
 
 impl ConversationView {
     pub(super) fn new(
+        summary: ThreadSummary,
         usage: protocol::SessionModelUsage,
         context_usage: Option<protocol::ContextUsage>,
         initial_revision: u64,
     ) -> Self {
         Self {
             last_event_revision: initial_revision,
+            summary,
             activity: Activity::default(),
             failure: None,
             usage,
@@ -49,9 +54,8 @@ impl ConversationView {
 
 impl SessionActor {
     pub(super) fn start_result(&self) -> protocol::SessionStartResult {
-        let writer = lock_writer(&self.resources.writer);
         protocol::SessionStartResult {
-            summary: writer.data().summary().clone(),
+            summary: self.view.summary.clone(),
             status: self.status(),
             revision: self.view.last_event_revision,
         }
@@ -105,29 +109,33 @@ impl SessionActor {
         if reply.is_closed() {
             return;
         }
-        let writer = self.resources.writer.clone();
+        let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
         self.workers.spawn_blocking(move || {
-            let (leaf, history) = {
-                let writer = lock_writer(&writer);
+            let (leaf, latest_context, history) = {
+                let writer = lock_writer(&resources.writer);
                 let data = writer.data();
                 let leaf = data.entries().last().map(|entry| entry.id().to_owned());
-                (leaf, crate::runtime::history::read_thread_history(data))
+                let latest_context = crate::runtime::history::latest_context_usage(data.entries());
+                let history = resources.history_cache.lock().expect("history cache lock poisoned").sync(data);
+                (leaf, latest_context, history)
             };
             let _ = mailbox.send(Command::Ordered(Box::new(move |actor| {
-                let writer = lock_writer(&actor.resources.writer);
-                let data = writer.data();
-                if data.entries().last().map(agent::session::SessionEntry::id) != leaf.as_deref() {
-                    drop(writer);
+                let is_fresh = match actor.resources.writer.try_lock() {
+                    Ok(writer) => {
+                        writer.data().entries().last().map(agent::session::SessionEntry::id)
+                            == leaf.as_deref()
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => false,
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("session writer lock poisoned"),
+                };
+                if !is_fresh {
                     actor.read(reply);
                     return;
                 }
-                let context_usage = crate::runtime::history::context_usage(
-                    data.entries(),
-                    &actor.state.model,
-                    actor.state.last_context_window,
-                );
-                drop(writer);
+                let context_usage = latest_context
+                    .and_then(|latest| latest.resolve(&actor.state.model, actor.state.last_context_window));
+                actor.view.context_usage = context_usage.clone();
                 let _ = reply.send(history.map(|history| actor.finish_read(context_usage, history)));
             })));
         });
@@ -173,8 +181,8 @@ impl SessionActor {
         });
     }
 
-    pub(super) fn publish_summary(&mut self) {
-        let summary = lock_writer(&self.resources.writer).data().summary().clone();
+    pub(super) fn publish_summary(&mut self, summary: ThreadSummary) {
+        self.view.summary = summary.clone();
         self.publish(StreamEvent::SessionSummaryChanged { summary });
     }
 
@@ -232,13 +240,9 @@ impl SessionActor {
                         ..
                     },
             } => {
-                let writer = lock_writer(&self.resources.writer);
-                if let Some(entry_id) = id.strip_suffix(":text:0") {
-                    *branch = writer.data().branch_info(entry_id).cloned();
-                }
-                let summary = writer.data().summary().clone();
-                drop(writer);
-                self.publish(StreamEvent::SessionSummaryChanged { summary });
+                let (branch_info, summary) = self.read_user_message_meta(id);
+                *branch = branch_info;
+                self.publish_summary(summary);
             }
             TurnEvent::MessageFinished { items, .. } => {
                 agent::message::attach_usage(items, &self.view.usage);
@@ -263,5 +267,27 @@ impl SessionActor {
                 phase,
             }),
         });
+    }
+
+    fn read_user_message_meta(&self, id: &str) -> (Option<protocol::BranchInfo>, ThreadSummary) {
+        let extract = |writer: &agent::session::SessionManager| {
+            let data = writer.data();
+            let branch = id.strip_suffix(":text:0").and_then(|entry_id| data.branch_info(entry_id).cloned());
+            (branch, data.summary().clone())
+        };
+        match self.resources.writer.try_lock() {
+            Ok(writer) => extract(&writer),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let is_multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                    handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+                if is_multi_thread {
+                    tokio::task::block_in_place(|| extract(&lock_writer(&self.resources.writer)))
+                } else {
+                    extract(&lock_writer(&self.resources.writer))
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("session writer lock poisoned"),
+        }
     }
 }

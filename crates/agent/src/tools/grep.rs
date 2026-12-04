@@ -5,19 +5,19 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use globset::GlobMatcher;
 use grep_matcher::LineTerminator;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{
     BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
 };
-use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkState};
+use ignore::WalkState;
 use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::glob::{
-    SearchTarget, build_walker, compile_glob, format_display_path, inspect_search_target, walker_threads,
+    SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target, push_bounded_line,
+    walk_files,
 };
 use super::registry::{
     ABORTED_MESSAGE, DEFAULT_MAX_BYTES, GREP_TOOL_NAME, ToolExecution, default_max_kb, error_result,
@@ -139,40 +139,55 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
         signal,
     };
     if metadata.is_file() {
-        let display = format_display_path(&search_path, cwd);
         let mut searcher = build_searcher(context_lines);
-        match search_single_file(&mut searcher, &opts, &search_path, &display) {
+        match search_single_file(&mut searcher, &opts, &search_path, cwd) {
             Ok(Some(hit)) => file_hits.push(hit),
             Ok(None) => {}
             Err(error) => {
                 if signal.is_cancelled() {
                     return error_result(ABORTED_MESSAGE);
                 }
-                let shown = args.path.as_deref().unwrap_or(&display);
+                let shown = args
+                    .path
+                    .as_deref()
+                    .map_or_else(|| Cow::Owned(format_display_path(&search_path, cwd)), Cow::Borrowed);
                 return error_result(format!("Could not search file: {shown}. {error}"));
             }
         }
     } else if metadata.is_dir() {
-        let include_hidden = file_glob.as_ref().is_some_and(|g| g.include_hidden);
-        let static_prefix = file_glob.as_ref().map_or(&[][..], |g| g.static_prefix.as_slice());
-        let active_matcher = file_glob.as_ref().map(|g| &g.matcher);
         let shared = Mutex::new(CollectedSearch::default());
         let matched_files = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
-        let run = GrepRun {
-            walk_root: &search_path,
-            cwd,
-            opts,
-            file_matcher: active_matcher,
-            matched_files: &matched_files,
-            stop_flag: &stop_flag,
-            shared: &shared,
-        };
-        let mut builder = GrepVisitorBuilder { run: &run };
-        build_walker(&search_path, include_hidden, false, static_prefix)
-            .threads(walker_threads())
-            .build_parallel()
-            .visit(&mut builder);
+        let (shared_ref, opts_ref, matched_ref, stop_ref) = (&shared, &opts, &matched_files, &stop_flag);
+        walk_files(&search_path, file_glob.as_ref(), signal, stop_ref, || {
+            let mut searcher = build_searcher(context_lines);
+            move |entry: &ignore::DirEntry| {
+                match search_single_file(&mut searcher, opts_ref, entry.path(), cwd) {
+                    Ok(Some(hit)) => {
+                        if !claim_slot(matched_ref, stop_ref, MAX_COLLECT_FILES) {
+                            return WalkState::Quit;
+                        }
+                        shared_ref.lock().expect("grep results mutex poisoned").hits.push(hit);
+                        if stop_ref.load(Ordering::Relaxed) {
+                            return WalkState::Quit;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if opts_ref.signal.is_cancelled() {
+                            return WalkState::Quit;
+                        }
+                        let mut collected = shared_ref.lock().expect("grep results mutex poisoned");
+                        collected.read_errors += 1;
+                        if collected.first_read_error.is_none() {
+                            collected.first_read_error =
+                                Some((format_display_path(entry.path(), cwd), error.to_string()));
+                        }
+                    }
+                }
+                WalkState::Continue
+            }
+        });
 
         if signal.is_cancelled() {
             return error_result(ABORTED_MESSAGE);
@@ -321,18 +336,6 @@ fn build_searcher(context_lines: usize) -> Searcher {
         .build()
 }
 
-fn push_bounded_line(output: &mut String, line: &str) -> bool {
-    let sep = usize::from(!output.is_empty());
-    if output.len() + sep + line.len() > DEFAULT_MAX_BYTES {
-        return false;
-    }
-    if !output.is_empty() {
-        output.push('\n');
-    }
-    output.push_str(line);
-    true
-}
-
 struct ContentEntry {
     text: String,
     is_match: bool,
@@ -361,100 +364,6 @@ struct FileSearchOpts<'a> {
     signal: &'a CancellationToken,
 }
 
-struct GrepRun<'a> {
-    walk_root: &'a Path,
-    cwd: &'a Path,
-    opts: FileSearchOpts<'a>,
-    file_matcher: Option<&'a GlobMatcher>,
-    matched_files: &'a AtomicUsize,
-    stop_flag: &'a AtomicBool,
-    shared: &'a Mutex<CollectedSearch>,
-}
-
-struct GrepVisitorBuilder<'a> {
-    run: &'a GrepRun<'a>,
-}
-
-impl<'s> ParallelVisitorBuilder<'s> for GrepVisitorBuilder<'s> {
-    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
-        Box::new(GrepVisitor {
-            run: self.run,
-            searcher: build_searcher(self.run.opts.context_lines),
-            local: CollectedSearch::default(),
-        })
-    }
-}
-
-struct GrepVisitor<'a> {
-    run: &'a GrepRun<'a>,
-    searcher: Searcher,
-    local: CollectedSearch,
-}
-
-impl Drop for GrepVisitor<'_> {
-    fn drop(&mut self) {
-        if self.local.hits.is_empty() && self.local.read_errors == 0 {
-            return;
-        }
-        let mut shared = self.run.shared.lock().expect("grep results mutex poisoned");
-        shared.hits.append(&mut self.local.hits);
-        shared.read_errors += self.local.read_errors;
-        if shared.first_read_error.is_none() {
-            shared.first_read_error = self.local.first_read_error.take();
-        }
-    }
-}
-
-impl ParallelVisitor for GrepVisitor<'_> {
-    fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
-        let run = self.run;
-        if run.opts.signal.is_cancelled() || run.stop_flag.load(Ordering::Relaxed) {
-            return WalkState::Quit;
-        }
-        let Ok(entry) = entry else {
-            return WalkState::Continue;
-        };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            return WalkState::Continue;
-        }
-        if let Some(matcher) = run.file_matcher {
-            let Ok(rel) = entry.path().strip_prefix(run.walk_root) else {
-                return WalkState::Continue;
-            };
-            let rel_slash = rel.to_string_lossy().replace('\\', "/");
-            if !matcher.is_match(&rel_slash) {
-                return WalkState::Continue;
-            }
-        }
-        let display = format_display_path(entry.path(), run.cwd);
-        match search_single_file(&mut self.searcher, &run.opts, entry.path(), &display) {
-            Ok(Some(hit)) => {
-                let prev = run.matched_files.fetch_add(1, Ordering::Relaxed);
-                if prev >= MAX_COLLECT_FILES {
-                    run.stop_flag.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-                self.local.hits.push(hit);
-                if prev + 1 >= MAX_COLLECT_FILES {
-                    run.stop_flag.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if run.opts.signal.is_cancelled() {
-                    return WalkState::Quit;
-                }
-                self.local.read_errors += 1;
-                if self.local.first_read_error.is_none() {
-                    self.local.first_read_error = Some((display, error.to_string()));
-                }
-            }
-        }
-        WalkState::Continue
-    }
-}
-
 struct CancellableReader<'a, R> {
     inner: R,
     signal: &'a CancellationToken,
@@ -473,14 +382,16 @@ fn search_single_file(
     searcher: &mut Searcher,
     opts: &FileSearchOpts<'_>,
     path: &Path,
-    display_path: &str,
+    cwd: &Path,
 ) -> io::Result<Option<FileHit>> {
     if opts.signal.is_cancelled() {
         return Err(io::Error::other(ABORTED_MESSAGE));
     }
     let file = std::fs::File::open(path)?;
     let mut sink = FileSink {
-        display_path,
+        path,
+        cwd,
+        display: None,
         opts,
         entries: Vec::new(),
         bytes: 0,
@@ -498,7 +409,7 @@ fn search_single_file(
         return Ok(None);
     }
     Ok(Some(FileHit {
-        display: display_path.to_owned(),
+        display: sink.display.unwrap_or_else(|| format_display_path(path, cwd)),
         match_count: sink.match_count,
         entries: sink.entries,
         hit_byte_limit: sink.hit_byte_limit,
@@ -506,7 +417,9 @@ fn search_single_file(
 }
 
 struct FileSink<'a> {
-    display_path: &'a str,
+    path: &'a Path,
+    cwd: &'a Path,
+    display: Option<String>,
     opts: &'a FileSearchOpts<'a>,
     entries: Vec<ContentEntry>,
     bytes: usize,
@@ -517,6 +430,10 @@ struct FileSink<'a> {
 }
 
 impl FileSink<'_> {
+    fn display_path(&mut self) -> &str {
+        self.display.get_or_insert_with(|| format_display_path(self.path, self.cwd))
+    }
+
     fn push_entry(&mut self, text: String, is_match: bool, is_after_context: bool) -> bool {
         let extra = text.len() + usize::from(!self.entries.is_empty());
         if self.bytes + extra > DEFAULT_MAX_BYTES {
@@ -554,7 +471,7 @@ impl Sink for FileSink<'_> {
         let start_line = mat.line_number().unwrap_or(0);
         for (offset, segment) in raw.split(|byte| *byte == b'\n').enumerate() {
             let line_no = start_line.saturating_add(offset as u64);
-            let formatted = format!("{}:{line_no}: {}", self.display_path, format_line_bytes(segment));
+            let formatted = format!("{}:{line_no}: {}", self.display_path(), format_line_bytes(segment));
             if !self.push_entry(formatted, true, false) {
                 return Ok(false);
             }
@@ -578,7 +495,7 @@ impl Sink for FileSink<'_> {
         }
         let formatted = format!(
             "{}-{}- {}",
-            self.display_path,
+            self.display_path(),
             ctx.line_number().unwrap_or(0),
             format_line_bytes(ctx.bytes())
         );

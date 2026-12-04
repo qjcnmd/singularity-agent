@@ -1,18 +1,22 @@
 mod parse;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use protocol::{ChangedFile, ChangedFileStatus};
 
-use self::parse::{count_lines_in_bytes, format_git_diff, format_untracked_bytes, parse_raw_numstat};
+use self::parse::{
+    MAX_DIFF_BYTES, count_lines_in_bytes, format_git_diff, format_untracked_bytes, parse_raw_numstat,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
+const MAX_PATCH_STDOUT_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const DIFF_COMMON_ARGS: &[&str] = &[
@@ -48,32 +52,45 @@ enum DiffAttempt<T> {
     UnbornHead,
 }
 
+struct GitOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    success: bool,
+    truncated: bool,
+}
+
 pub(crate) fn changed_files(cwd: &Path) -> io::Result<Vec<ChangedFile>> {
     let Some(git) = git_binary() else {
         return Ok(Vec::new());
     };
-    let (untracked_res, diff_res) = std::thread::scope(|scope| {
-        let diff_handle =
-            scope.spawn(|| run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."]));
-        let untracked_res = ls_untracked(git, cwd, ".");
-        let diff_res = diff_handle.join().expect("git diff worker thread completes");
-        (untracked_res, diff_res)
-    });
+    let DiffAndUntracked { untracked: untracked_res, diff: diff_res } =
+        run_diff_and_untracked(git, cwd, DIFF_SUMMARY_ARGS, ".", None);
     let Some(untracked_out) = untracked_res? else {
         return Ok(Vec::new());
     };
     let mut files = BTreeMap::<String, ChangedFile>::new();
 
-    if let Some(raw_numstat) = diff_res? {
+    if let Some((raw_numstat, _)) = diff_res? {
         parse_raw_numstat(&raw_numstat, &mut files);
     }
+
+    #[cfg(windows)]
+    let tracked_lower: HashSet<String> = if untracked_out.is_empty() {
+        HashSet::new()
+    } else {
+        files.keys().map(|key| key.to_lowercase()).collect()
+    };
 
     for raw in untracked_out.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
         }
         let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-        if rel.is_empty() || contains_path(&files, &rel) {
+        if rel.is_empty() || files.contains_key(&rel) {
+            continue;
+        }
+        #[cfg(windows)]
+        if tracked_lower.contains(&rel.to_lowercase()) {
             continue;
         }
         let Ok(Some((bytes, _))) = read_regular_bounded(&cwd.join(&rel), MAX_UNTRACKED_BYTES) else {
@@ -103,11 +120,18 @@ pub(crate) fn file_diff(cwd: &Path, rel_path: &str) -> io::Result<String> {
         SingleDiff::Empty => {}
     }
     #[cfg(windows)]
-    if let Ok(listed) = changed_files(cwd) {
-        let target = rel_path.to_lowercase();
-        if let Some(matched) = listed.into_iter().find(|f| f.path.to_lowercase() == target)
-            && matched.path != rel_path
-            && let SingleDiff::Output(text) = single_file_diff(git, cwd, &matched.path)?
+    {
+        let tried_disk = match resolve_disk_relative_case(cwd, rel_path) {
+            Some(disk_rel) if disk_rel != rel_path => {
+                if let SingleDiff::Output(text) = single_file_diff(git, cwd, &disk_rel)? {
+                    return Ok(text);
+                }
+                Some(disk_rel)
+            }
+            _ => None,
+        };
+        if let Some(matched) = resolve_tracked_diff_case(git, cwd, rel_path, tried_disk.as_deref())?
+            && let SingleDiff::Output(text) = single_file_diff(git, cwd, &matched)?
         {
             return Ok(text);
         }
@@ -122,21 +146,16 @@ enum SingleDiff {
 }
 
 fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff> {
-    let (untracked_res, diff_res) = std::thread::scope(|scope| {
-        let diff_handle =
-            scope.spawn(|| run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_PATCH_ARGS, &["--", rel]));
-        let untracked_res = ls_untracked(git, cwd, rel);
-        let diff_res = diff_handle.join().expect("git diff worker thread completes");
-        (untracked_res, diff_res)
-    });
+    let DiffAndUntracked { untracked: untracked_res, diff: diff_res } =
+        run_diff_and_untracked(git, cwd, DIFF_PATCH_ARGS, rel, Some(MAX_PATCH_STDOUT_BYTES));
     let Some(untracked) = untracked_res? else {
         return Ok(SingleDiff::NotGitRepo);
     };
-    let Some(out) = diff_res? else {
+    let Some((out, truncated)) = diff_res? else {
         return Ok(SingleDiff::NotGitRepo);
     };
-    if !out.is_empty() {
-        return Ok(SingleDiff::Output(format_git_diff(&String::from_utf8_lossy(&out))));
+    if !out.is_empty() || truncated {
+        return Ok(SingleDiff::Output(format_git_diff(&String::from_utf8_lossy(&out), truncated)));
     }
     if !untracked.is_empty() {
         return match read_regular_bounded(&cwd.join(rel), MAX_UNTRACKED_BYTES)? {
@@ -147,19 +166,63 @@ fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff>
     Ok(SingleDiff::Empty)
 }
 
-fn contains_path(files: &BTreeMap<String, ChangedFile>, rel: &str) -> bool {
-    if files.contains_key(rel) {
-        return true;
+struct DiffAndUntracked {
+    untracked: io::Result<Option<Vec<u8>>>,
+    diff: io::Result<Option<(Vec<u8>, bool)>>,
+}
+
+fn run_diff_and_untracked(
+    git: &Path,
+    cwd: &Path,
+    mode_args: &[&str],
+    target: &str,
+    stdout_limit: Option<usize>,
+) -> DiffAndUntracked {
+    std::thread::scope(|scope| {
+        let diff_handle = scope.spawn(|| {
+            run_git_diff_with_empty_tree_fallback(git, cwd, mode_args, &["--", target], stdout_limit)
+        });
+        let untracked = ls_untracked(git, cwd, target);
+        let diff = diff_handle.join().expect("git diff worker thread completes");
+        DiffAndUntracked { untracked, diff }
+    })
+}
+
+#[cfg(windows)]
+fn resolve_tracked_diff_case(
+    git: &Path,
+    cwd: &Path,
+    rel_path: &str,
+    tried_disk: Option<&str>,
+) -> io::Result<Option<String>> {
+    let Some((names_out, _)) =
+        run_git_diff_with_empty_tree_fallback(git, cwd, &["--name-only", "-z"], &["--", "."], None)?
+    else {
+        return Ok(None);
+    };
+    let target = rel_path.to_lowercase();
+    for raw in names_out.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let candidate = String::from_utf8_lossy(raw).replace('\\', "/");
+        if candidate != rel_path
+            && tried_disk != Some(candidate.as_str())
+            && candidate.to_lowercase() == target
+        {
+            return Ok(Some(candidate));
+        }
     }
-    #[cfg(windows)]
-    {
-        let target = rel.to_lowercase();
-        files.keys().any(|key| key.to_lowercase() == target)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn resolve_disk_relative_case(cwd: &Path, rel_path: &str) -> Option<String> {
+    let target_canon = std::fs::canonicalize(cwd.join(rel_path)).ok()?;
+    let cwd_canon = std::fs::canonicalize(cwd).ok()?;
+    let stripped = target_canon.strip_prefix(&cwd_canon).ok()?;
+    let normalized = stripped.to_string_lossy().replace('\\', "/");
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 fn git_binary() -> Option<&'static Path> {
@@ -207,7 +270,7 @@ fn resolve_direct_git(found: PathBuf) -> PathBuf {
     found
 }
 
-fn run_git(git: &Path, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+fn run_git(git: &Path, cwd: &Path, args: &[&str], stdout_limit: Option<usize>) -> io::Result<GitOutput> {
     let mut cmd = Command::new(git);
     cmd.current_dir(cwd)
         .args(args)
@@ -222,13 +285,49 @@ fn run_git(git: &Path, cwd: &Path, args: &[&str]) -> io::Result<Output> {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.output()
+    let Some(limit) = stdout_limit else {
+        let out = cmd.output()?;
+        return Ok(GitOutput {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            success: out.status.success(),
+            truncated: false,
+        });
+    };
+    let mut child = cmd.spawn()?;
+    let mut child_stdout = child.stdout.take().expect("git stdout piped");
+    let mut child_stderr = child.stderr.take().expect("git stderr piped");
+    let mut stdout = Vec::new();
+    let (stdout_res, stderr) = std::thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = child_stderr.by_ref().take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
+            buf
+        });
+        let stdout_res = child_stdout.by_ref().take((limit + 1) as u64).read_to_end(&mut stdout);
+        drop(child_stdout);
+        let truncated = stdout.len() > limit;
+        if truncated {
+            stdout.truncate(limit);
+            let _ = child.kill();
+        }
+        let stderr = stderr_handle.join().expect("git stderr reader thread completes");
+        (stdout_res.map(|_| truncated), stderr)
+    });
+    let truncated = stdout_res?;
+    let status = child.wait()?;
+    Ok(GitOutput {
+        stdout,
+        stderr,
+        success: truncated || status.success(),
+        truncated,
+    })
 }
 
 fn ls_untracked(git: &Path, cwd: &Path, target: &str) -> io::Result<Option<Vec<u8>>> {
     let args: Vec<&str> = LS_UNTRACKED_ARGS.iter().copied().chain(["--", target]).collect();
-    let out = run_git(git, cwd, &args)?;
-    if out.status.success() {
+    let out = run_git(git, cwd, &args, None)?;
+    if out.success {
         return Ok(Some(out.stdout));
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -254,8 +353,9 @@ fn run_git_diff_with_empty_tree_fallback(
     cwd: &Path,
     mode_args: &[&str],
     tail_args: &[&str],
-) -> io::Result<Option<Vec<u8>>> {
-    let run_with_base = |base: &str| -> io::Result<DiffAttempt<Vec<u8>>> {
+    stdout_limit: Option<usize>,
+) -> io::Result<Option<(Vec<u8>, bool)>> {
+    let run_with_base = |base: &str| -> io::Result<DiffAttempt<(Vec<u8>, bool)>> {
         let args: Vec<&str> = DIFF_COMMON_ARGS
             .iter()
             .copied()
@@ -263,9 +363,9 @@ fn run_git_diff_with_empty_tree_fallback(
             .chain([base])
             .chain(tail_args.iter().copied())
             .collect();
-        let out = run_git(git, cwd, &args)?;
-        if out.status.success() {
-            return Ok(DiffAttempt::Ok(out.stdout));
+        let out = run_git(git, cwd, &args, stdout_limit)?;
+        if out.success {
+            return Ok(DiffAttempt::Ok((out.stdout, out.truncated)));
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         match classify_diff_stderr(&stderr) {
@@ -280,7 +380,7 @@ fn run_git_diff_with_empty_tree_fallback(
         DiffAttempt::UnbornHead => match run_with_base(EMPTY_TREE_SHA1)? {
             DiffAttempt::Ok(out) => Ok(Some(out)),
             DiffAttempt::NotGitRepo => Ok(None),
-            DiffAttempt::UnbornHead => Ok(Some(Vec::new())),
+            DiffAttempt::UnbornHead => Ok(Some((Vec::new(), false))),
         },
     }
 }

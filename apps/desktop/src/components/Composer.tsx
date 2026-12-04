@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp, LoaderCircle, Plus } from 'lucide-react'
-import { actionOrigin, appStore, useAppStore, pendingKey } from '../appStore'
+import { actionOrigin, appStore, useAppStore, pendingKey, type AppState } from '../appStore'
 import { hasDraftContent } from '../drafts'
 import { ModelPicker } from './ModelPicker'
 import { ContextCapsules } from './ContextCapsules'
@@ -14,9 +14,30 @@ import { selectedSessionPhase } from '../sessionState'
 
 export const Composer = memo(ComposerView)
 
+const composerFields = ['drafts', 'pendingActions', 'bootstrap', 'bootstrapLoad', 'selectedSessionId', 'selectedWorkspaceRoot', 'session', 'liveSessions', 'sessionLoad', 'lastModelSelection', 'disabledModules'] as const
+type ComposerState = Pick<AppState, typeof composerFields[number]>
+
+function sameComposerState(a: ComposerState, b: ComposerState): boolean {
+  return a.drafts === b.drafts
+    && a.pendingActions === b.pendingActions
+    && a.bootstrap === b.bootstrap
+    && a.bootstrapLoad === b.bootstrapLoad
+    && a.selectedSessionId === b.selectedSessionId
+    && a.selectedWorkspaceRoot === b.selectedWorkspaceRoot
+    && a.sessionLoad === b.sessionLoad
+    && a.lastModelSelection === b.lastModelSelection
+    && a.disabledModules === b.disabledModules
+    && (a.session === null) === (b.session === null)
+    && a.session?.runtime.phase === b.session?.runtime.phase
+    && a.session?.runtime.pendingQuestion === b.session?.runtime.pendingQuestion
+    && a.session?.runtime.selection === b.session?.runtime.selection
+    && a.session?.context === b.session?.context
+    && selectedSessionPhase(a) === selectedSessionPhase(b)
+}
+
 function ComposerView() {
   const reducedMotion = useReducedMotion()
-  const state = useAppStore(['drafts', 'pendingActions', 'bootstrap', 'bootstrapLoad', 'selectedSessionId', 'selectedWorkspaceRoot', 'session', 'liveSessions', 'sessionLoad', 'lastModelSelection', 'disabledModules'])
+  const state = useAppStore(composerFields, sameComposerState)
   const { text: draft, images: imageDraft, files: fileDraft, annotations: annotationDraft } = appStore.inputDraft()
   const sessionId = state.selectedSessionId
   const draftKey = appStore.draftKey()

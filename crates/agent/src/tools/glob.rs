@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use globset::{GlobBuilder, GlobMatcher};
-use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use ignore::{WalkBuilder, WalkState};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -71,9 +71,9 @@ pub(crate) fn spec() -> model::ToolDefinition {
 }
 
 pub(super) struct CompiledGlob {
-    pub(super) matcher: GlobMatcher,
-    pub(super) static_prefix: Vec<String>,
-    pub(super) include_hidden: bool,
+    matcher: GlobMatcher,
+    static_prefix: Vec<String>,
+    include_hidden: bool,
 }
 
 pub(super) fn compile_glob(raw_pattern: &str) -> Result<CompiledGlob, ToolExecution> {
@@ -124,10 +124,6 @@ fn extract_static_prefix(pattern: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn walker_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |count| count.get().clamp(2, 8))
-}
-
 pub(super) fn pattern_targets_hidden(pattern: &str) -> bool {
     pattern
         .split('/')
@@ -174,16 +170,20 @@ pub(super) fn format_display_path(path: &Path, cwd: &Path) -> String {
     }
 }
 
-pub(super) fn build_walker(
-    root: &Path,
-    include_hidden: bool,
-    sort_by_name: bool,
-    static_prefix: &[String],
-) -> WalkBuilder {
-    let prefix = static_prefix.to_vec();
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(!include_hidden)
+/// Visits the regular files under `root` that `glob` accepts on parallel walker threads until cancelled or stopped,
+/// respecting ignore files and skipping `.git` and hidden entries unless the glob targets them.
+pub(super) fn walk_files<'s, V>(
+    root: &'s Path,
+    glob: Option<&'s CompiledGlob>,
+    signal: &'s CancellationToken,
+    stop: &'s AtomicBool,
+    mut visitor: impl FnMut() -> V,
+) where
+    V: FnMut(&ignore::DirEntry) -> WalkState + Send + 's,
+{
+    let prefix = glob.map_or_else(Vec::new, |glob| glob.static_prefix.clone());
+    WalkBuilder::new(root)
+        .hidden(!glob.is_some_and(|glob| glob.include_hidden))
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
@@ -202,11 +202,53 @@ pub(super) fn build_walker(
                 return entry.file_name().to_str() == Some(prefix[depth - 1].as_str());
             }
             true
+        })
+        .threads(std::thread::available_parallelism().map_or(4, |count| count.get().clamp(2, 8)))
+        .build_parallel()
+        .run(|| {
+            let mut visit = visitor();
+            Box::new(move |entry| {
+                if signal.is_cancelled() || stop.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+                if let Some(glob) = glob {
+                    let Ok(rel) = entry.path().strip_prefix(root) else {
+                        return WalkState::Continue;
+                    };
+                    if !glob.matcher.is_match(rel.to_string_lossy().replace('\\', "/")) {
+                        return WalkState::Continue;
+                    }
+                }
+                visit(&entry)
+            })
         });
-    if sort_by_name {
-        builder.sort_by_file_name(Ord::cmp);
+}
+
+/// Claims one of `max` result slots and raises `stop` once the last one is taken.
+pub(super) fn claim_slot(claimed: &AtomicUsize, stop: &AtomicBool, max: usize) -> bool {
+    let previous = claimed.fetch_add(1, Ordering::Relaxed);
+    if previous + 1 >= max {
+        stop.store(true, Ordering::Relaxed);
     }
-    builder
+    previous < max
+}
+
+pub(super) fn push_bounded_line(output: &mut String, line: &str) -> bool {
+    let sep = usize::from(!output.is_empty());
+    if output.len() + sep + line.len() > DEFAULT_MAX_BYTES {
+        return false;
+    }
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    output.push_str(line);
+    true
 }
 
 pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -> ToolExecution {
@@ -233,51 +275,55 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
     let shared_matches = Mutex::new(Vec::<(SystemTime, String)>::new());
     let collected = AtomicUsize::new(0);
     let hit_collect_cap = AtomicBool::new(false);
-    let mut builder = GlobVisitorBuilder {
-        walk_root: &search_root,
-        cwd,
-        matcher: &compiled.matcher,
-        signal,
-        shared_matches: &shared_matches,
-        collected: &collected,
-        hit_collect_cap: &hit_collect_cap,
-    };
-    build_walker(&search_root, compiled.include_hidden, false, &compiled.static_prefix)
-        .threads(walker_threads())
-        .build_parallel()
-        .visit(&mut builder);
+    let (matches, claimed, cap) = (&shared_matches, &collected, &hit_collect_cap);
+    walk_files(&search_root, Some(&compiled), signal, cap, || {
+        move |entry: &ignore::DirEntry| {
+            if !claim_slot(claimed, cap, MAX_COLLECT_MATCHES) {
+                return WalkState::Quit;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let found = (mtime, format_display_path(entry.path(), cwd));
+            matches.lock().expect("glob results mutex poisoned").push(found);
+            if cap.load(Ordering::Relaxed) {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        }
+    });
 
     if signal.is_cancelled() {
         return error_result(ABORTED_MESSAGE);
     }
     let mut matches = shared_matches.into_inner().expect("glob results mutex poisoned");
     let hit_collect_cap = hit_collect_cap.load(Ordering::Relaxed);
-    if matches.len() > MAX_COLLECT_MATCHES {
-        matches.truncate(MAX_COLLECT_MATCHES);
-    }
     if matches.is_empty() {
         return ToolExecution::text("No files found.");
     }
 
-    matches.sort_by(|(a_time, a_path), (b_time, b_path)| {
+    let cmp = |(a_time, a_path): &(SystemTime, String), (b_time, b_path): &(SystemTime, String)| {
         Reverse(*a_time).cmp(&Reverse(*b_time)).then_with(|| a_path.cmp(b_path))
-    });
-
+    };
     let total_found = matches.len();
+    if total_found > limit {
+        matches.select_nth_unstable_by(limit, cmp);
+        matches.truncate(limit);
+    }
+    matches.sort_unstable_by(cmp);
+
     let mut output = String::new();
     let mut shown = 0usize;
     let mut truncated_by_bytes = false;
 
-    for (_, path) in matches.iter().take(limit) {
-        let extra = path.len() + usize::from(!output.is_empty());
-        if output.len() + extra > DEFAULT_MAX_BYTES {
+    for (_, path) in &matches {
+        if !push_bounded_line(&mut output, path) {
             truncated_by_bytes = true;
             break;
         }
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(path);
         shown += 1;
     }
 
@@ -300,86 +346,4 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
     }
 
     ToolExecution::text(output)
-}
-
-struct GlobVisitorBuilder<'a> {
-    walk_root: &'a Path,
-    cwd: &'a Path,
-    matcher: &'a GlobMatcher,
-    signal: &'a CancellationToken,
-    shared_matches: &'a Mutex<Vec<(SystemTime, String)>>,
-    collected: &'a AtomicUsize,
-    hit_collect_cap: &'a AtomicBool,
-}
-
-impl<'s> ParallelVisitorBuilder<'s> for GlobVisitorBuilder<'s> {
-    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
-        Box::new(GlobVisitor {
-            walk_root: self.walk_root,
-            cwd: self.cwd,
-            matcher: self.matcher,
-            signal: self.signal,
-            shared_matches: self.shared_matches,
-            collected: self.collected,
-            hit_collect_cap: self.hit_collect_cap,
-            local: Vec::new(),
-        })
-    }
-}
-
-struct GlobVisitor<'a> {
-    walk_root: &'a Path,
-    cwd: &'a Path,
-    matcher: &'a GlobMatcher,
-    signal: &'a CancellationToken,
-    shared_matches: &'a Mutex<Vec<(SystemTime, String)>>,
-    collected: &'a AtomicUsize,
-    hit_collect_cap: &'a AtomicBool,
-    local: Vec<(SystemTime, String)>,
-}
-
-impl Drop for GlobVisitor<'_> {
-    fn drop(&mut self) {
-        if !self.local.is_empty() {
-            self.shared_matches.lock().expect("glob results mutex poisoned").append(&mut self.local);
-        }
-    }
-}
-
-impl ParallelVisitor for GlobVisitor<'_> {
-    fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
-        if self.signal.is_cancelled() || self.hit_collect_cap.load(Ordering::Relaxed) {
-            return WalkState::Quit;
-        }
-        let Ok(entry) = entry else {
-            return WalkState::Continue;
-        };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            return WalkState::Continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(self.walk_root) else {
-            return WalkState::Continue;
-        };
-        let rel_slash = rel.to_string_lossy().replace('\\', "/");
-        if !self.matcher.is_match(&rel_slash) {
-            return WalkState::Continue;
-        }
-        let prev = self.collected.fetch_add(1, Ordering::Relaxed);
-        if prev >= MAX_COLLECT_MATCHES {
-            self.hit_collect_cap.store(true, Ordering::Relaxed);
-            return WalkState::Quit;
-        }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let display = format_display_path(entry.path(), self.cwd);
-        self.local.push((mtime, display));
-        if prev + 1 >= MAX_COLLECT_MATCHES {
-            self.hit_collect_cap.store(true, Ordering::Relaxed);
-            return WalkState::Quit;
-        }
-        WalkState::Continue
-    }
 }

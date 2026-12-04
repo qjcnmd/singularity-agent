@@ -22,6 +22,27 @@ fn sse_data(payload: &Value) -> String {
     format!("data: {payload}\n\n")
 }
 
+fn finish_messages_sse(events: &mut Vec<String>, output_tokens: u64, stop_reason: &str) {
+    events.push(sse_data(&json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": stop_reason },
+        "usage": { "output_tokens": output_tokens }
+    })));
+    events.push(sse_data(&json!({ "type": "message_stop" })));
+}
+
+fn start_messages_sse(input_tokens: u64, cache_read_tokens: Option<u64>) -> Vec<String> {
+    let usage = match cache_read_tokens {
+        Some(cached) => {
+            json!({ "input_tokens": input_tokens, "cache_read_input_tokens": cached, "output_tokens": 1 })
+        }
+        None => json!({ "input_tokens": input_tokens, "output_tokens": 1 }),
+    };
+    vec![sse_data(
+        &json!({ "type": "message_start", "message": { "usage": usage } }),
+    )]
+}
+
 pub(crate) fn messages_text_sse(
     thinking: Option<(&str, &str)>,
     text: &str,
@@ -30,55 +51,21 @@ pub(crate) fn messages_text_sse(
     output_tokens: u64,
     stop_reason: &str,
 ) -> Vec<String> {
-    let mut events = vec![sse_data(&json!({
-        "type": "message_start",
-        "message": {
-            "usage": {
-                "input_tokens": input_tokens,
-                "cache_read_input_tokens": cache_read_tokens,
-                "output_tokens": 1
-            }
-        }
-    }))];
+    let mut events = start_messages_sse(input_tokens, Some(cache_read_tokens));
     let mut index = 0u64;
     if let Some((thought, signature)) = thinking {
-        events.push(sse_data(&json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": { "type": "thinking", "thinking": "", "signature": "" }
-        })));
-        events.push(sse_data(&json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": { "type": "thinking_delta", "thinking": thought }
-        })));
-        events.push(sse_data(&json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": { "type": "signature_delta", "signature": signature }
-        })));
+        events.push(sse_data(&json!({ "type": "content_block_start", "index": index, "content_block": { "type": "thinking", "thinking": "", "signature": "" } })));
+        events.push(sse_data(&json!({ "type": "content_block_delta", "index": index, "delta": { "type": "thinking_delta", "thinking": thought } })));
+        events.push(sse_data(&json!({ "type": "content_block_delta", "index": index, "delta": { "type": "signature_delta", "signature": signature } })));
         events.push(sse_data(&json!({ "type": "content_block_stop", "index": index })));
         index += 1;
     }
     if !text.is_empty() {
-        events.push(sse_data(&json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": { "type": "text", "text": "" }
-        })));
-        events.push(sse_data(&json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": { "type": "text_delta", "text": text }
-        })));
+        events.push(sse_data(&json!({ "type": "content_block_start", "index": index, "content_block": { "type": "text", "text": "" } })));
+        events.push(sse_data(&json!({ "type": "content_block_delta", "index": index, "delta": { "type": "text_delta", "text": text } })));
         events.push(sse_data(&json!({ "type": "content_block_stop", "index": index })));
     }
-    events.push(sse_data(&json!({
-        "type": "message_delta",
-        "delta": { "stop_reason": stop_reason },
-        "usage": { "output_tokens": output_tokens }
-    })));
-    events.push(sse_data(&json!({ "type": "message_stop" })));
+    finish_messages_sse(&mut events, output_tokens, stop_reason);
     events
 }
 
@@ -89,47 +76,23 @@ pub(crate) fn messages_tools_sse(
     output_tokens: u64,
     stop_reason: &str,
 ) -> Vec<String> {
-    let mut events = vec![sse_data(&json!({
-        "type": "message_start",
-        "message": { "usage": { "input_tokens": input_tokens, "output_tokens": 1 } }
-    }))];
+    let mut events = start_messages_sse(input_tokens, None);
     let mut index = 0u64;
     if let Some(text) = preface {
-        events.push(sse_data(&json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": { "type": "text", "text": text }
-        })));
+        events.push(sse_data(&json!({ "type": "content_block_start", "index": index, "content_block": { "type": "text", "text": text } })));
         events.push(sse_data(&json!({ "type": "content_block_stop", "index": index })));
         index += 1;
     }
     for (id, name, args) in calls {
-        events.push(sse_data(&json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
-        })));
+        events.push(sse_data(&json!({ "type": "content_block_start", "index": index, "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } })));
         let raw_json = serde_json::to_string(&args).expect("serialize tool args");
         let mid = raw_json.floor_char_boundary(raw_json.len() / 2);
-        events.push(sse_data(&json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": { "type": "input_json_delta", "partial_json": &raw_json[..mid] }
-        })));
-        events.push(sse_data(&json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": { "type": "input_json_delta", "partial_json": &raw_json[mid..] }
-        })));
+        events.push(sse_data(&json!({ "type": "content_block_delta", "index": index, "delta": { "type": "input_json_delta", "partial_json": &raw_json[..mid] } })));
+        events.push(sse_data(&json!({ "type": "content_block_delta", "index": index, "delta": { "type": "input_json_delta", "partial_json": &raw_json[mid..] } })));
         events.push(sse_data(&json!({ "type": "content_block_stop", "index": index })));
         index += 1;
     }
-    events.push(sse_data(&json!({
-        "type": "message_delta",
-        "delta": { "stop_reason": stop_reason },
-        "usage": { "output_tokens": output_tokens }
-    })));
-    events.push(sse_data(&json!({ "type": "message_stop" })));
+    finish_messages_sse(&mut events, output_tokens, stop_reason);
     events
 }
 

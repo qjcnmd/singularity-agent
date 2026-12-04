@@ -6,7 +6,7 @@ import { closeFileTab, closeWorkspaceTabs, openChangedFilesTab, openFileTab, sel
 import { selectedModel } from './models'
 import { defaultAnchor, normalizeMessageFontSize, clampSidebarWidth, clampFilePanelWidth, type PersistedView } from './viewPersistence'
 import { useRef, useSyncExternalStore } from 'react'
-import { emptyDraft, hasDraftContent, imageUpload, type Draft, type DraftAnnotation } from './drafts'
+import { emptyDraft, hasDraftContent, hasMessageAttachments, imageUpload, type Draft, type DraftAnnotation } from './drafts'
 import type { ImageAttachment, MessageAnnotation, ModelSelection, ProviderConfigurationInput, RpcMethod, RpcParams, UserQuestionAnswer, ViewportAnchor } from './protocol'
 import { selectedSessionPhase } from './sessionState'
 import { acceptModelCatalog } from './sync'
@@ -194,10 +194,7 @@ class AppStore extends SessionStore {
     message: { id: string; images?: ImageAttachment[]; files?: string[]; annotations?: MessageAnnotation[] },
     nextText: string,
   ): Promise<boolean> {
-    const hasNonText = (message.images?.length ?? 0) > 0
-      || (message.files?.length ?? 0) > 0
-      || (message.annotations?.length ?? 0) > 0
-    if (nextText.trim() === '' && !hasNonText) return false
+    if (nextText.trim() === '' && !hasMessageAttachments(message)) return false
     return this.action('session.rewind', actionOrigin.inline('session.rewind', sessionId), async () => {
       if (!this.modelAvailable()) throw new Error('请选择模型')
       const keepImageIds = message.images?.map(image => image.id) ?? []
@@ -434,9 +431,21 @@ export function useAppStore<K extends keyof AppState>(
   const cached = useRef<Pick<AppState, K> | null>(null)
   const snapshot = () => {
     const state = appStore.getSnapshot()
-    const next = Object.fromEntries(fields.map(key => [key, state[key]])) as Pick<AppState, K>
     const previous = cached.current
-    if (previous !== null && (equal ? equal(previous, next) : fields.every(key => Object.is(previous[key], next[key])))) return previous
+    if (previous !== null) {
+      let allSame = true
+      for (let i = 0; i < fields.length; i += 1) {
+        const key = fields[i]
+        if (!Object.is(previous[key], state[key])) { allSame = false; break }
+      }
+      if (allSame) return previous
+    }
+    const next = {} as Pick<AppState, K>
+    for (let i = 0; i < fields.length; i += 1) {
+      const key = fields[i]
+      next[key] = state[key]
+    }
+    if (previous !== null && equal?.(previous, next)) return previous
     cached.current = next
     return next
   }

@@ -2,11 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use protocol::{DirectoryPickResult, RpcError, RpcRequest, RpcResponse, StreamEnvelope, StreamEvent};
-use serde_json::{
-    Value,
-    value::{RawValue, to_raw_value},
+use protocol::{
+    DirectoryPickResult, RpcError, RpcRequest, RpcResponse, StreamEnvelope, StreamEvent, TurnEvent,
 };
+use serde_json::value::{RawValue, to_raw_value};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -46,7 +45,16 @@ impl Bridge {
     }
 
     pub(super) async fn forward(&self, mut events: mpsc::Receiver<StreamEnvelope>) {
-        while let Some(frame) = events.recv().await {
+        const MAX_COALESCE_BYTES: usize = 64 * 1024;
+        let mut pending: Option<StreamEnvelope> = None;
+        loop {
+            let mut frame = match pending.take() {
+                Some(frame) => frame,
+                None => match events.recv().await {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
             let target = {
                 let guard = self.stream.lock().expect("stream channel lock poisoned");
                 guard
@@ -54,9 +62,19 @@ impl Bridge {
                     .filter(|(revision, _)| frame.revision > *revision)
                     .map(|(_, channel)| channel.clone())
             };
-            if let Some(channel) = target
-                && let Err(error) = channel.send(frame)
-            {
+            let Some(channel) = target else {
+                continue;
+            };
+            while text_delta_len(&frame).is_some_and(|len| len < MAX_COALESCE_BYTES) {
+                let Ok(next) = events.try_recv() else {
+                    break;
+                };
+                if let Some(other) = try_coalesce_text_delta(&mut frame, next) {
+                    pending = Some(other);
+                    break;
+                }
+            }
+            if let Err(error) = channel.send(frame) {
                 tracing::debug!(%error, "desktop stream delivery failed");
             }
         }
@@ -93,15 +111,29 @@ pub(super) fn desktop_connect(state: State<'_, Bridge>, channel: Channel<StreamE
     StreamEnvelope { revision, event: StreamEvent::Ready }
 }
 
+pub(super) enum ParsedRpcRequest {
+    Ok(RpcRequest),
+    Err(String),
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedRpcRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match RpcRequest::deserialize(deserializer) {
+            Ok(request) => Ok(Self::Ok(request)),
+            Err(error) => Ok(Self::Err(error.to_string())),
+        }
+    }
+}
+
 #[tauri::command]
 pub(super) async fn desktop_rpc(
     state: State<'_, Bridge>,
     window: WebviewWindow,
-    request: Value,
+    request: ParsedRpcRequest,
 ) -> Result<RpcResponse<Box<RawValue>>, String> {
-    let request = match serde_json::from_value(request) {
-        Ok(request) => request,
-        Err(error) => return Ok(RpcResponse::Error { error: RpcError::new(error) }),
+    let request = match request {
+        ParsedRpcRequest::Ok(request) => request,
+        ParsedRpcRequest::Err(error) => return Ok(RpcResponse::Error { error: RpcError::new(error) }),
     };
     if state.shutdown.is_cancelled() {
         return Err("工作台正在退出。".into());
@@ -229,4 +261,57 @@ pub(super) fn quit(app: &AppHandle) {
             app.exit(0);
         }
     });
+}
+
+fn text_delta_len(frame: &StreamEnvelope) -> Option<usize> {
+    match &frame.event {
+        StreamEvent::TurnEvent { payload, .. } => match &payload.event {
+            TurnEvent::TextDelta { delta, .. } => Some(delta.len()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn try_coalesce_text_delta(base: &mut StreamEnvelope, next: StreamEnvelope) -> Option<StreamEnvelope> {
+    let can_merge = match (&base.event, &next.event) {
+        (
+            StreamEvent::TurnEvent {
+                session_id: base_sid,
+                payload: base_payload,
+            },
+            StreamEvent::TurnEvent {
+                session_id: next_sid,
+                payload: next_payload,
+            },
+        ) if base_sid == next_sid
+            && base_payload.turn_id == next_payload.turn_id
+            && base_payload.phase == next_payload.phase =>
+        {
+            matches!(
+                (&base_payload.event, &next_payload.event),
+                (
+                    TurnEvent::TextDelta { item_id: base_id, thinking: base_thinking, .. },
+                    TurnEvent::TextDelta { item_id: next_id, thinking: next_thinking, .. },
+                ) if base_id == next_id && base_thinking == next_thinking
+            )
+        }
+        _ => false,
+    };
+    if !can_merge {
+        return Some(next);
+    }
+    if let (
+        StreamEvent::TurnEvent { payload: base_payload, .. },
+        StreamEvent::TurnEvent { payload: next_payload, .. },
+    ) = (&mut base.event, next.event)
+        && let (
+            TurnEvent::TextDelta { delta: base_delta, .. },
+            TurnEvent::TextDelta { delta: next_delta, .. },
+        ) = (&mut base_payload.event, next_payload.event)
+    {
+        base_delta.push_str(&next_delta);
+        base.revision = base.revision.max(next.revision);
+    }
+    None
 }

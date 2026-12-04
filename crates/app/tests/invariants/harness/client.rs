@@ -327,6 +327,23 @@ impl BackendClient {
         .await;
     }
 
+    pub(crate) async fn read_session(&mut self, session_id: &str) -> Value {
+        self.rpc_ok("session.read", json!({ "sessionId": session_id })).await
+    }
+
+    pub(crate) async fn bootstrap(&mut self) -> Value {
+        self.rpc_ok("app.bootstrap", json!({})).await
+    }
+
+    pub(crate) async fn file_diff(&mut self, workspace: &str, path: &str) -> String {
+        self.rpc_ok("session.fileDiff", json!({ "workspaceRoot": workspace, "path": path }))
+            .await
+            .get("output")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     pub(crate) async fn register_test_mcp(&mut self, workspace: &str, script_path: &std::path::Path) {
         self.rpc_ok(
             "mcp.save",

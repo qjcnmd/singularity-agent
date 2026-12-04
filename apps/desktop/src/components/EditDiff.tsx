@@ -1,13 +1,24 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { FileDiff } from 'lucide-react'
 import { CodeTokens, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
 import type { ChangedFile } from '../protocol'
 import { parseDiffSummary, type TurnFileEdit } from '../timeline'
+import { useFixedVirtualRange } from '../virtualList'
 import { normalizePath, pathBaseName, pathExtension, splitPathNameDir, workspaceRelativePath } from '../workspace'
 import { CopyButton } from './CopyButton'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
+
+const maxHighlightedDiffLength = 200_000
+const diffRowHeight = 25
+
+export function sumDiffCounts(files: readonly { added: number; deleted: number }[] | undefined): { added: number; deleted: number } {
+  let added = 0
+  let deleted = 0
+  if (files) for (const file of files) { added += file.added; deleted += file.deleted }
+  return { added, deleted }
+}
 
 type DiffLine = { kind: 'context' | 'added' | 'deleted'; number: number; text: string }
 type DiffHunk = { lines: DiffLine[] }
@@ -139,8 +150,7 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
   const files = useMemo(() => summarizeTurnFiles(edits, cwd), [edits, cwd])
   const [open, setOpen] = useState(() => files.length <= 8)
   const guard = useSelectionGuard(onDisclosureChange)
-  const totalAdded = files.reduce((sum, file) => sum + file.added, 0)
-  const totalDeleted = files.reduce((sum, file) => sum + file.deleted, 0)
+  const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(files)
   if (files.length === 0) return null
   return (
     <section className="timeline-item turn-changes-card" data-item-id={itemKey} aria-label={`本轮改动 ${files.length} 个文件`}>
@@ -185,29 +195,44 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
 }
 
 function Hunk({ hunk, language }: { hunk: DiffHunk; language: string }) {
-  const { oldText, newText, indexed } = useMemo(() => {
+  const hunkRef = useRef<HTMLDivElement>(null)
+  const { oldText, newText, indexed, hasDeleted, hasNew } = useMemo(() => {
     const oldLines: string[] = []
     const newLines: string[] = []
     const entries: Array<{ line: DiffLine; tokenSource: 'old' | 'new'; tokenIndex: number }> = []
+    let hasDeleted = false
+    let hasNew = false
     for (const line of hunk.lines) {
       if (line.kind === 'deleted') {
+        hasDeleted = true
         entries.push({ line, tokenSource: 'old', tokenIndex: oldLines.length })
         oldLines.push(line.text)
       } else {
+        hasNew = true
         if (line.kind === 'context') oldLines.push(line.text)
         entries.push({ line, tokenSource: 'new', tokenIndex: newLines.length })
         newLines.push(line.text)
       }
     }
-    return { oldText: oldLines.join('\n'), newText: newLines.join('\n'), indexed: entries }
+    return { oldText: oldLines.join('\n'), newText: newLines.join('\n'), indexed: entries, hasDeleted, hasNew }
   }, [hunk.lines])
-  const oldTokens = useCodeTokens(oldText, language)
-  const newTokens = useCodeTokens(newText, language)
-  return <div className="edit-hunk">{indexed.map(({ line, tokenSource, tokenIndex }, index) => {
-    const tokens = tokenSource === 'old' ? oldTokens?.[tokenIndex] : newTokens?.[tokenIndex]
-    return <div key={index} className={`edit-line edit-line-${line.kind}`}>
-      <span className="edit-line-number" aria-label={`${line.kind === 'deleted' ? '删除的原' : line.kind === 'added' ? '新增的' : ''}行 ${line.number}`}>{line.number}</span>
-      <code>{tokens ? <CodeTokens tokens={tokens} /> : line.text || '\u00a0'}</code>
-    </div>
-  })}</div>
+  const oldLang = hasDeleted && oldText.length <= maxHighlightedDiffLength ? language : 'text'
+  const newLang = hasNew && newText.length <= maxHighlightedDiffLength ? language : 'text'
+  const oldTokens = useCodeTokens(hasDeleted ? oldText : '', oldLang)
+  const newTokens = useCodeTokens(hasNew ? newText : '', newLang)
+  const { start, end } = useFixedVirtualRange(hunkRef, indexed.length, diffRowHeight)
+  const topPad = start * diffRowHeight
+  const bottomPad = (indexed.length - end) * diffRowHeight
+  return <div ref={hunkRef} className="edit-hunk">
+    {topPad > 0 && <div style={{ height: topPad }} aria-hidden="true" />}
+    {indexed.slice(start, end).map(({ line, tokenSource, tokenIndex }, offset) => {
+      const index = start + offset
+      const tokens = tokenSource === 'old' ? oldTokens?.[tokenIndex] : newTokens?.[tokenIndex]
+      return <div key={index} className={`edit-line edit-line-${line.kind}`}>
+        <span className="edit-line-number" aria-label={`${line.kind === 'deleted' ? '删除的原' : line.kind === 'added' ? '新增的' : ''}行 ${line.number}`}>{line.number}</span>
+        <code>{tokens ? <CodeTokens tokens={tokens} /> : line.text || '\u00a0'}</code>
+      </div>
+    })}
+    {bottomPad > 0 && <div style={{ height: bottomPad }} aria-hidden="true" />}
+  </div>
 }

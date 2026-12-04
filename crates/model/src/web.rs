@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ModelErrorKind, ProviderError, bounded_redacted_diagnostic};
 use crate::transport::http::{
-    BoundedBodyReadError, client_builder, provider_cancelled_error, provider_future,
-    provider_transport_error, read_bounded_body, transport_error_source,
+    BoundedBodyReadError, cached_client, provider_cancelled_error, provider_future, provider_transport_error,
+    read_bounded_body, transport_error_source,
 };
 
 pub(crate) const DEFAULT_WEB_SEARCH_BASE_URL: &str = "https://api.deepseek.com";
@@ -110,18 +110,18 @@ impl WebSearchAccess {
 
 fn web_client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = client_builder()
-        .connect_timeout(Duration::from_secs(WEB_CONNECT_TIMEOUT_SECONDS))
-        .read_timeout(Duration::from_secs(WEB_READ_TIMEOUT_SECONDS))
-        .build()
-        .map_err(|error| {
+    cached_client(
+        &CLIENT,
+        |builder| {
+            builder
+                .connect_timeout(Duration::from_secs(WEB_CONNECT_TIMEOUT_SECONDS))
+                .read_timeout(Duration::from_secs(WEB_READ_TIMEOUT_SECONDS))
+        },
+        |error| {
             ProviderError::new(
                 ModelErrorKind::Other,
                 format!("web client initialization failed: {}", transport_error_source(error)),
             )
-        })?;
-    Ok(CLIENT.get_or_init(|| client).clone())
+        },
+    )
 }

@@ -3,6 +3,8 @@ import { motion, useReducedMotion } from 'motion/react'
 import { appStore, useAppStore } from '../appStore'
 import type { SkillMetadata, TextDocument } from '../protocol'
 import { workspaceName } from '../copy'
+import { invalidateSkillCandidates } from '../inputCandidates'
+import { useTimedFlag } from '../interactions'
 import { errorMessage } from '../rpcClient'
 import { workspaceKey } from '../workspace'
 import { CodeView, MarkdownDocumentView } from './DocumentView'
@@ -28,7 +30,7 @@ export function InstructionsPage() {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [showSaved, setShowSaved] = useState(false)
+  const [showSaved, setShowSaved] = useTimedFlag(2400)
   const [error, setError] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
   const workspaces = state.bootstrap?.workspaces
@@ -54,11 +56,6 @@ export function InstructionsPage() {
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
   }, [effectiveTarget, key, reload])
-  useEffect(() => {
-    if (!showSaved) return
-    const timeout = window.setTimeout(() => setShowSaved(false), 2400)
-    return () => window.clearTimeout(timeout)
-  }, [showSaved])
   async function save() {
     setSaving(true)
     setShowSaved(false)
@@ -117,6 +114,7 @@ function SkillsList({ root }: { root: string | null }) {
   const [reload, setReload] = useState(0)
   const refresh = () => {
     if (loading || root === null) return
+    invalidateSkillCandidates(root)
     setLoading(true)
     setReload(value => value + 1)
   }

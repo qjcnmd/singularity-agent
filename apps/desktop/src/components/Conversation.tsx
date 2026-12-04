@@ -1,4 +1,4 @@
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
 import { appStore, useAppStore, type AppState } from '../appStore'
@@ -6,7 +6,23 @@ import { hasRunningBackgroundTask } from '../sessionState'
 import { type TimelineRow } from '../timeline'
 import { TimelineItem } from './TimelineItem'
 import { useConversationAnnotations } from './Annotations'
+import { computeVariableRange, type VirtualRange } from '../virtualList'
 import { defaultAnchor } from '../viewPersistence'
+
+const VIRTUAL_THRESHOLD = 60
+const DEFAULT_ROW_HEIGHT = 110
+const OVERSCAN_PX = 900
+const TAIL_WINDOW = 40
+
+function buildOffsets(items: readonly TimelineRow[], heights: ReadonlyMap<string, number>): number[] {
+  const offsets: number[] = [0]
+  let total = 0
+  for (let i = 0; i < items.length; i += 1) {
+    total += heights.get(items[i].key) ?? DEFAULT_ROW_HEIGHT
+    offsets.push(total)
+  }
+  return offsets
+}
 
 interface Props {
   state: Pick<AppState, 'selectedSessionId' | 'session' | 'sessionLoad' | 'bootstrap'>
@@ -35,6 +51,113 @@ export function Conversation({ state, items }: Props) {
   const disclosurePause = useRef(0)
   const disclosureTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [awayFromLatest, setAwayFromLatest] = useState(false)
+  const virtualized = items.length > VIRTUAL_THRESHOLD
+  const heightsRef = useRef<Map<string, number>>(new Map())
+  const settledSessionRef = useRef<string | null>(null)
+  const seenKeysRef = useRef<Set<string>>(new Set())
+  if (settledSessionRef.current !== sessionId) {
+    settledSessionRef.current = sessionId
+    heightsRef.current = new Map()
+    seenKeysRef.current = new Set(items.map(item => item.key))
+  } else if (seenKeysRef.current.size === 0 && items.length > 0 && restoredSession.current !== sessionId) {
+    seenKeysRef.current = new Set(items.map(item => item.key))
+  }
+  const [windowRange, setWindowRange] = useState<VirtualRange>(() => ({
+    start: Math.max(0, items.length - TAIL_WINDOW),
+    end: items.length,
+  }))
+  const offsets = virtualized ? buildOffsets(items, heightsRef.current) : []
+  const effectiveRange: VirtualRange = virtualized
+    ? {
+        start: Math.max(0, Math.min(windowRange.start, Math.max(0, items.length - 1))),
+        end: Math.max(0, Math.min(items.length, Math.max(windowRange.end, Math.min(items.length, windowRange.start + 1)))),
+      }
+    : { start: 0, end: items.length }
+  const visibleItems = virtualized ? items.slice(effectiveRange.start, effectiveRange.end) : items
+  const topSpacer = virtualized ? (offsets[effectiveRange.start] ?? 0) : 0
+  const bottomSpacer = virtualized ? Math.max(0, (offsets[items.length] ?? 0) - (offsets[effectiveRange.end] ?? 0)) : 0
+  const visibleIdentity = virtualized ? `${effectiveRange.start}:${effectiveRange.end}` : ''
+
+  const syncWindow = useCallback((node: HTMLDivElement) => {
+    const { items: list } = currentRows.current
+    if (list.length <= VIRTUAL_THRESHOLD) return
+    const nextOffsets = buildOffsets(list, heightsRef.current)
+    const latest = appStore.viewportAnchor()
+    let next = computeVariableRange(nextOffsets, node.scrollTop, node.clientHeight, OVERSCAN_PX)
+    if (latest.mode === 'following') {
+      next = { start: Math.min(next.start, Math.max(0, list.length - TAIL_WINDOW)), end: list.length }
+    }
+    setWindowRange(prev => (prev.start === next.start && prev.end === next.end ? prev : next))
+  }, [])
+
+  const measureRenderedRows = useCallback(() => {
+    const doc = documentNode.current
+    const node = viewport.current
+    if (!doc || !node || currentRows.current.items.length <= VIRTUAL_THRESHOLD) return
+    const latest = appStore.viewportAnchor()
+    const anchorIdx = latest.mode === 'anchored' ? (currentRows.current.itemIndices.get(latest.anchorItemId) ?? -1) : -1
+    let scrollDelta = 0
+    for (let i = 0; i < doc.children.length; i += 1) {
+      const child = doc.children[i] as HTMLElement
+      const key = child.dataset.itemId
+      if (!key) continue
+      const style = getComputedStyle(child)
+      const measured = child.getBoundingClientRect().height
+        + (parseFloat(style.marginTop) || 0)
+        + (parseFloat(style.marginBottom) || 0)
+      if (measured <= 0) continue
+      const prev = heightsRef.current.get(key)
+      if (prev === undefined || Math.abs(prev - measured) > 1) {
+        const idx = currentRows.current.itemIndices.get(key) ?? -1
+        if (anchorIdx >= 0 && idx >= 0 && idx < anchorIdx) {
+          scrollDelta += measured - (prev ?? DEFAULT_ROW_HEIGHT)
+        }
+        heightsRef.current.set(key, measured)
+      }
+    }
+    if (Math.abs(scrollDelta) > 1) {
+      node.scrollTop += scrollDelta
+      observedTop.current = node.scrollTop
+    }
+  }, [])
+
+  const ensureMessageVisible = useCallback((messageId: string): boolean => {
+    const { items: list } = currentRows.current
+    if (list.length <= VIRTUAL_THRESHOLD) return false
+    const idx = list.findIndex(row => row.item.type === 'message' && row.item.id === messageId)
+    if (idx < 0) return false
+    cancelAnchorScan()
+    cancelAnimationFrame(frame.current)
+    frame.current = 0
+    let previous = idx
+    while (previous >= 0 && !list[previous].stable) previous -= 1
+    let forward = idx + 1
+    if (previous < 0) while (forward < list.length && !list[forward].stable) forward += 1
+    const stableIdx = previous >= 0 ? previous : forward < list.length ? forward : idx
+    const stable = list[stableIdx]
+    const node = viewport.current
+    const offset = node ? node.clientHeight * 0.34 : 0
+    appStore.setViewportAnchor({ mode: 'anchored', anchorItemId: stable.key, offset })
+    const nextOffsets = buildOffsets(list, heightsRef.current)
+    const next: VirtualRange = {
+      start: Math.max(0, Math.min(idx - 15, stableIdx)),
+      end: Math.min(list.length, Math.max(idx + 25, stableIdx + 1)),
+    }
+    setWindowRange(next)
+    if (node) {
+      node.scrollTop = Math.max(0, nextOffsets[idx] - offset)
+      observedTop.current = node.scrollTop
+    }
+    return true
+  }, [cancelAnchorScan])
+
+  useLayoutEffect(() => {
+    if (!virtualized) return
+    measureRenderedRows()
+  }, [virtualized, visibleIdentity, itemIdentity, measureRenderedRows])
+  useEffect(() => {
+    for (const item of visibleItems) seenKeysRef.current.add(item.key)
+  }, [visibleItems])
   const updateScrollState = useCallback((node: HTMLDivElement) => {
     setAwayFromLatest(node.scrollHeight - node.clientHeight - node.scrollTop >= 32)
   }, [])
@@ -79,18 +202,38 @@ export function Conversation({ state, items }: Props) {
       }
       const element = node.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(latest.anchorItemId)}"]`)
       if (element !== null) node.scrollTop += element.getBoundingClientRect().top - node.getBoundingClientRect().top - latest.offset
-      else { appStore.setViewportAnchor(defaultAnchor()); node.scrollTop = node.scrollHeight }
+      else {
+        const { items: list, itemIndices: indices } = currentRows.current
+        const anchorIndex = indices.get(latest.anchorItemId)
+        if (anchorIndex !== undefined && list.length > VIRTUAL_THRESHOLD) {
+          const nextOffsets = buildOffsets(list, heightsRef.current)
+          const next: VirtualRange = { start: Math.max(0, anchorIndex - 15), end: Math.min(list.length, anchorIndex + 25) }
+          setWindowRange(prev => (prev.start === next.start && prev.end === next.end ? prev : next))
+          node.scrollTop = Math.max(0, nextOffsets[anchorIndex] - latest.offset)
+        } else {
+          appStore.setViewportAnchor(defaultAnchor())
+          node.scrollTop = node.scrollHeight
+        }
+      }
       observedTop.current = node.scrollTop
       updateScrollState(node)
     }
 
+    if (currentRows.current.items.length > VIRTUAL_THRESHOLD) {
+      const latest = appStore.viewportAnchor()
+      if (latest.mode === 'following') {
+        const list = currentRows.current.items
+        const tail: VirtualRange = { start: Math.max(0, list.length - TAIL_WINDOW), end: list.length }
+        setWindowRange(prev => (prev.end === tail.end && prev.start <= tail.start ? prev : tail))
+      }
+    }
     restoreViewport()
     restoredSession.current = sessionId
     const observer = new ResizeObserver(restoreViewport)
     observer.observe(node)
     if (documentNode.current !== null) observer.observe(documentNode.current)
     return () => { observer.disconnect(); cancelAnimationFrame(frame.current); frame.current = 0 }
-  }, [itemIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState])
+  }, [itemIdentity, visibleIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState])
 
   const saveReadingPosition = (node: HTMLDivElement, element: HTMLElement) => {
     const anchorElement = element.closest<HTMLElement>('.activity-card') ?? element
@@ -144,7 +287,8 @@ export function Conversation({ state, items }: Props) {
       const viewportTop = node.getBoundingClientRect().top
       let lower = 0
       let upper = children.length
-      if (children[upper - 1] && !children[upper - 1].hasAttribute('data-item-id')) upper--
+      while (lower < upper && !children[lower].hasAttribute('data-item-id')) lower++
+      while (upper > lower && !children[upper - 1].hasAttribute('data-item-id')) upper--
       const count = upper
       while (lower < upper) {
         const middle = (lower + upper) >> 1
@@ -158,6 +302,7 @@ export function Conversation({ state, items }: Props) {
   const onScroll = () => {
     const node = viewport.current
     if (node === null) return
+    if (virtualized) syncWindow(node)
     if (frame.current || performance.now() < disclosurePause.current) return
     updateScrollState(node)
     const anchor = appStore.viewportAnchor()
@@ -217,10 +362,12 @@ export function Conversation({ state, items }: Props) {
   const { badgeLayer, floatingPopover } = useConversationAnnotations({
     sessionId: state.session ? sessionId : null,
     itemIdentity,
+    visibleIdentity,
     surfaceRef: surface,
     viewportRef: viewport,
     documentRef: documentNode,
     onJumpAnchor: anchorForJump,
+    ensureMessageVisible,
   })
 
   if (state.session === null) {
@@ -240,11 +387,13 @@ export function Conversation({ state, items }: Props) {
     <div className="conversation-surface" ref={surface}><div className="conversation-scroll" ref={viewport} tabIndex={0} aria-label="任务内容" onScroll={onScroll} onWheel={interruptFollow} onTouchStart={interruptFollow} onPointerDown={interruptFollow} onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) interruptFollow() }}>
       <motion.div key={sessionId} ref={documentNode} className="conversation-document"
         initial={reduced ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: .2, ease: 'easeOut' }}>
-        <AnimatePresence initial={false}>{items.map(item => (
+        {topSpacer > 0 && <div className="timeline-spacer" style={{ height: topSpacer }} aria-hidden="true" />}
+        {visibleItems.map(item => (
           <TimelineItem
             key={item.key}
             item={item.item}
             itemKey={item.key}
+            animateEnter={!seenKeysRef.current.has(item.key)}
             onDisclosureChange={preserveDisclosurePosition}
             cwd={state.session!.summary.cwd}
             userHome={state.bootstrap?.userHome}
@@ -254,7 +403,8 @@ export function Conversation({ state, items }: Props) {
             onEditStart={startEdit}
             onEditCancel={cancelEdit}
           />
-        ))}</AnimatePresence>
+        ))}
+        {bottomSpacer > 0 && <div className="timeline-spacer" style={{ height: bottomSpacer }} aria-hidden="true" />}
         {badgeLayer}
       </motion.div>
 

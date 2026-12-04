@@ -16,6 +16,27 @@ export interface TextMap {
 const EXCLUDED = '.katex-mathml, .mermaid-diagram, .code-block-header, button'
 const CONTEXT_RADIUS = 32
 const HIGHLIGHT_KEYS = ['sg-annotation', 'sg-annotation-active', 'sg-annotation-flash'] as const
+const bodyTextMapCache = new WeakMap<HTMLElement, TextMap>()
+
+export function invalidateTextMap(body: HTMLElement): void {
+  bodyTextMapCache.delete(body)
+}
+
+function getTextMap(body: HTMLElement, cache?: Map<HTMLElement, TextMap>, usePersistentCache = false): TextMap {
+  let map = cache?.get(body)
+  if (map) return map
+  if (usePersistentCache) {
+    const cached = bodyTextMapCache.get(body)
+    if (cached && cached.segments.length > 0 && cached.segments.every(seg => seg.node.isConnected)) {
+      cache?.set(body, cached)
+      return cached
+    }
+  }
+  map = collectTextMap(body)
+  if (usePersistentCache) bodyTextMapCache.set(body, map)
+  cache?.set(body, map)
+  return map
+}
 
 export const enclosingEl = (node: Node) =>
   node.nodeType === Node.TEXT_NODE ? node.parentElement : node instanceof Element ? node : null
@@ -108,13 +129,10 @@ export function resolveAnnotationRange(
   body: HTMLElement,
   anchor: { quote: string; startOffset?: number; endOffset?: number; prefix?: string; suffix?: string },
   cache?: Map<HTMLElement, TextMap>,
+  usePersistentCache = false,
 ): Range | null {
   if (!anchor.quote) return null
-  let map = cache?.get(body)
-  if (!map) {
-    map = collectTextMap(body)
-    cache?.set(body, map)
-  }
+  const map = getTextMap(body, cache, usePersistentCache)
   if (anchor.startOffset !== undefined && anchor.endOffset !== undefined && map.fullText.slice(anchor.startOffset, anchor.endOffset) === anchor.quote) {
     return rangeFromOffsets(map, anchor.startOffset, anchor.endOffset)
   }
@@ -150,12 +168,28 @@ export function pointInRange(range: Range, x: number, y: number): boolean {
   return false
 }
 
+let lastHighlights: [Range[], Range[], Range[]] = [[], [], []]
+
+function sameRanges(a: Range[], b: Range[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]
+    const y = b[i]
+    if (x === y) continue
+    if (x.startContainer !== y.startContainer || x.startOffset !== y.startOffset
+      || x.endContainer !== y.endContainer || x.endOffset !== y.endOffset) return false
+  }
+  return true
+}
+
 export function syncAnnotationHighlights(groups: { base?: Range[]; active?: Range[]; flash?: Range[] }): void {
   if (typeof CSS === 'undefined' || !('highlights' in CSS)) return
+  const next: [Range[], Range[], Range[]] = [groups.base ?? [], groups.active ?? [], groups.flash ?? []]
+  if (sameRanges(lastHighlights[0], next[0]) && sameRanges(lastHighlights[1], next[1]) && sameRanges(lastHighlights[2], next[2])) return
+  lastHighlights = next
   for (const key of HIGHLIGHT_KEYS) CSS.highlights.delete(key)
-  const list = [groups.base, groups.active, groups.flash]
-  list.forEach((ranges, priority) => {
-    if (!ranges?.length) return
+  next.forEach((ranges, priority) => {
+    if (!ranges.length) return
     const highlight = new Highlight(...ranges)
     highlight.priority = priority
     CSS.highlights.set(HIGHLIGHT_KEYS[priority], highlight)

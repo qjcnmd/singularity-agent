@@ -263,7 +263,7 @@ async fn context_pressure_and_overflow_invariants() {
 
     client.shutdown().await;
     let mut restarted = BackendClient::spawn(&env.home).await;
-    let history = restarted.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let history = restarted.read_session(&session_id).await;
     assert!(
         history.get("context").is_some_and(Value::is_null),
         "freshly reopened idle session must lazily defer context inspection"
@@ -281,7 +281,7 @@ async fn context_pressure_and_overflow_invariants() {
                 && frame.pointer("/payload/method").and_then(Value::as_str) == Some("context/loaded")
         })
         .await;
-    let after_context = restarted.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let after_context = restarted.read_session(&session_id).await;
     let modules = after_context.get("context").and_then(Value::as_array).expect("loaded context modules");
     assert!(!modules.is_empty(), "session.context must populate context modules");
     assert!(
@@ -490,7 +490,7 @@ async fn idle_tool_result_clearing_app_server_invariants() {
         "recent protected tool results must stay intact after idle gap"
     );
 
-    let history = restarted.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let history = restarted.read_session(&session_id).await;
     let turn1_items =
         history.pointer("/history/turns/0/items").and_then(Value::as_array).expect("turn 1 items");
     let ui_large = turn1_items
@@ -700,7 +700,7 @@ async fn responses_protocol_compaction_invariants() {
     client.shutdown().await;
 
     let mut restarted = BackendClient::spawn(&env.home).await;
-    let history = restarted.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let history = restarted.read_session(&session_id).await;
     let history_text = history.to_string();
     assert!(
         history_text.contains("RESP_ORIGIN_ROUND_1")

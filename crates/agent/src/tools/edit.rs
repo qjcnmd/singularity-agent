@@ -116,15 +116,29 @@ fn execute_locked(
     Ok(format_diff_result("Edited", &args.path, &view, &updated, output_directory))
 }
 
-fn apply_edits(content: &str, display_path: &str, edits: &[Replacement]) -> Result<(String, String), String> {
+fn apply_edits<'a>(
+    content: &'a str,
+    display_path: &str,
+    edits: &[Replacement],
+) -> Result<(std::borrow::Cow<'a, str>, String), String> {
     let source = app_core::strip_utf8_bom(content);
-    let view = source.replace("\r\n", "\n");
-    let removed: Vec<_> = source
-        .match_indices("\r\n")
-        .enumerate()
-        .map(|(index, (offset, _))| offset - index)
-        .collect();
-    let source_offset = |offset| offset + removed.partition_point(|removed| *removed < offset);
+    let (view, removed) = if source.contains("\r\n") {
+        let removed: Vec<_> = source
+            .match_indices("\r\n")
+            .enumerate()
+            .map(|(index, (offset, _))| offset - index)
+            .collect();
+        (std::borrow::Cow::Owned(source.replace("\r\n", "\n")), removed)
+    } else {
+        (std::borrow::Cow::Borrowed(source), Vec::new())
+    };
+    let source_offset = |offset| {
+        if removed.is_empty() {
+            offset
+        } else {
+            offset + removed.partition_point(|removed| *removed < offset)
+        }
+    };
     let mut matches = Vec::with_capacity(edits.len());
     let mut errors = Vec::new();
     let mut cache = MatchCache::default();
@@ -172,19 +186,23 @@ fn apply_edits(content: &str, display_path: &str, edits: &[Replacement]) -> Resu
     for (start, end, index, reindent) in matches {
         updated.push_str(&source[cursor..start]);
         let region = &source[start..end];
-        let raw_replacement = edits[index].new_text.replace("\r\n", "\n");
+        let raw_replacement = if edits[index].new_text.contains("\r\n") {
+            std::borrow::Cow::Owned(edits[index].new_text.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(edits[index].new_text.as_str())
+        };
         let replacement = match &reindent {
             Some((old_indent, file_indent)) => {
-                reindent_replacement(&raw_replacement, old_indent, file_indent)
+                std::borrow::Cow::Owned(reindent_replacement(&raw_replacement, old_indent, file_indent))
             }
             None => raw_replacement,
         };
-        let ending = if region.contains("\r\n") || (!region.contains('\n') && source.contains("\r\n")) {
-            "\r\n"
+        let use_crlf = region.contains("\r\n") || (!region.contains('\n') && !removed.is_empty());
+        if use_crlf && replacement.contains('\n') {
+            updated.push_str(&replacement.replace('\n', "\r\n"));
         } else {
-            "\n"
-        };
-        updated.push_str(&replacement.replace('\n', ending));
+            updated.push_str(&replacement);
+        }
         cursor = end;
     }
     updated.push_str(&source[cursor..]);
@@ -463,6 +481,17 @@ fn find_line_block_matches(
     }
     let old_indent = common_indent(old_lines.iter().copied());
     let old_norm: Vec<String> = old_lines.iter().map(|line| normalize_line(line, old_indent)).collect();
+    // Pre-check one nonblank line's indent-stripped text before computing each window's common_indent.
+    let anchor = old_norm
+        .iter()
+        .enumerate()
+        .find(|(_, line)| !line.is_empty())
+        .map(|(offset, line)| (offset, line.trim_start_matches([' ', '\t'])));
+    // A nonblank line always starts with the window's common indent, made of bytes the normalization keeps.
+    let file_norm: Vec<Option<String>> = lines
+        .iter()
+        .map(|span| (!span.text.trim().is_empty()).then(|| normalize_line(span.text, "")))
+        .collect();
     let mut matched = Vec::new();
     let mut idx = 0usize;
     while idx + old_lines.len() <= lines.len() {
@@ -472,12 +501,18 @@ fn find_line_block_matches(
             idx += 1;
             continue;
         }
-        let file_indent = common_indent(window.iter().map(|span| span.text));
-        if !window
-            .iter()
-            .zip(&old_norm)
-            .all(|(span, expected)| normalize_line(span.text, file_indent) == *expected)
+        if let Some((offset, expected)) = anchor
+            && file_norm[idx + offset].as_deref().map(|line| line.trim_start_matches([' ', '\t']))
+                != Some(expected)
         {
+            idx += 1;
+            continue;
+        }
+        let file_indent = common_indent(window.iter().map(|span| span.text));
+        if !file_norm[idx..].iter().zip(&old_norm).all(|(line, expected)| match line {
+            Some(line) => line[file_indent.len()..] == *expected,
+            None => expected.is_empty(),
+        }) {
             idx += 1;
             continue;
         }

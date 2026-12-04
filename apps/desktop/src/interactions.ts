@@ -1,4 +1,24 @@
-import { useEffect, useLayoutEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type RefObject } from 'react'
+
+export function useTimedFlag(durationMs: number): [boolean, (active: boolean) => void] {
+  const [active, setActive] = useState(false)
+  useEffect(() => {
+    if (!active) return
+    const timer = window.setTimeout(() => setActive(false), durationMs)
+    return () => window.clearTimeout(timer)
+  }, [active, durationMs])
+  return [active, setActive]
+}
+
+export function interceptSvgLinkClick(event: MouseEvent<HTMLElement>, suppressOpen = false): void {
+  const link = event.target instanceof Element ? event.target.closest('a[href], a[xlink\\:href]') : null
+  if (!link) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (suppressOpen) return
+  const href = link.getAttribute('href') ?? link.getAttribute('xlink:href') ?? ''
+  if (/^https?:\/\//.test(href)) window.open(href, '_blank', 'noopener')
+}
 
 export function isPlainEnter(event: ReactKeyboardEvent): boolean {
   return event.key === 'Enter'

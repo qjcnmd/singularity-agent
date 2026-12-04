@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useReducedMotion } from 'motion/react'
-import { appStore, useAppStore } from '../appStore'
+import { appStore } from '../appStore'
 import { factStatusText } from '../copy'
 import { useSelectionGuard } from '../interactions'
 import { sessionBackgroundTasks } from '../sessionState'
@@ -115,14 +115,14 @@ export function toolTracksLiveTasks(name: string): boolean {
   return toolPresentations[name]?.tracksLiveTasks === true
 }
 
+const noopSubscribe = () => () => {}
+
 export function useBackgroundTasks(sessionId: string | undefined, enabled: boolean): VisibleBackgroundTask[] | undefined {
-  const { liveSessions } = useAppStore(
-    ['liveSessions'],
-    enabled
-      ? (previous, next) => sessionBackgroundTasks(previous.liveSessions, sessionId) === sessionBackgroundTasks(next.liveSessions, sessionId)
-      : () => true,
+  const active = enabled && sessionId !== undefined
+  return useSyncExternalStore(
+    active ? appStore.subscribe : noopSubscribe,
+    () => (active ? sessionBackgroundTasks(appStore.getSnapshot().liveSessions, sessionId) : undefined),
   )
-  return enabled ? sessionBackgroundTasks(liveSessions, sessionId) : undefined
 }
 
 interface ToolCardProps {

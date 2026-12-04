@@ -19,8 +19,13 @@ export interface Draft {
   annotations: DraftAnnotation[]
 }
 export const emptyDraft: Draft = { text: '', images: [], files: [], annotations: [] }
+export const hasMessageAttachments = (message: {
+  images?: readonly unknown[]
+  files?: readonly unknown[]
+  annotations?: readonly unknown[]
+}) => (message.images?.length ?? 0) > 0 || (message.files?.length ?? 0) > 0 || (message.annotations?.length ?? 0) > 0
 export const hasDraftContent = (draft: Pick<Draft, 'text' | 'images' | 'files' | 'annotations'>) =>
-  draft.text.trim() !== '' || draft.images.length > 0 || draft.files.length > 0 || draft.annotations.length > 0
+  draft.text.trim() !== '' || hasMessageAttachments(draft)
 
 const hasDraft = (draft: Draft | undefined) => draft !== undefined && (
   draft.text !== ''

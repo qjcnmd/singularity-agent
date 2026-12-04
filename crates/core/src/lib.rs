@@ -19,8 +19,38 @@ pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
 }
 
 pub fn estimate_tokens_of(text: &str) -> u64 {
-    let sixths: u64 = text.chars().map(|ch| if ch.is_ascii() { 2 } else { 9 }).sum();
-    sixths.div_ceil(6)
+    token_sixths(text.as_bytes()).div_ceil(6)
+}
+
+/// Estimates the tokens of a value's compact JSON text without building the string.
+pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
+    struct Sixths(u64);
+    impl std::io::Write for Sixths {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += token_sixths(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sixths = Sixths(0);
+    serde_json::to_writer(&mut sixths, value).expect("token estimation values serialize");
+    sixths.0.div_ceil(6)
+}
+
+/// Counts an ASCII character as 2/6 and any other character as 9/6 of a token, charged on its UTF-8 leading byte.
+fn token_sixths(bytes: &[u8]) -> u64 {
+    if bytes.is_ascii() {
+        return bytes.len() as u64 * 2;
+    }
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for &byte in bytes {
+        ascii += u64::from(byte < 0x80);
+        non_ascii += u64::from(byte >= 0xC0);
+    }
+    ascii * 2 + non_ascii * 9
 }
 
 pub fn duration_millis(duration: std::time::Duration) -> u64 {

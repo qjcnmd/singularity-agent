@@ -206,46 +206,30 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         (TODO, "管理多步骤任务待办清单", tools::todo_tool()),
         (QUESTION, "向用户提问", tools::question_tool()),
     ];
-    let mut read_enabled = false;
-    let mut edit_enabled = false;
-    let mut write_enabled = false;
-    let mut grep_enabled = false;
-    let mut glob_enabled = false;
-    let mut view_image_enabled = false;
-    let mut todo_enabled = false;
-    let mut question_enabled = false;
+    let mut enabled_tools = std::collections::HashSet::with_capacity(optional_tools.len());
     for (id, detail, tool) in optional_tools {
         let tokens = estimate_tool_tokens([&tool.0]);
         if collector.push(id, ContextGroup::Tools, &tool.0.name, detail.into(), tokens, false) {
-            match id {
-                READ => read_enabled = true,
-                EDIT => edit_enabled = true,
-                WRITE => write_enabled = true,
-                GREP => grep_enabled = true,
-                GLOB => glob_enabled = true,
-                VIEW_IMAGE => view_image_enabled = true,
-                TODO => todo_enabled = true,
-                QUESTION => question_enabled = true,
-                _ => {}
-            }
+            enabled_tools.insert(id);
             registry.add_builtin([tool]);
         }
     }
-    if read_enabled {
+    let has = |id: &str| enabled_tools.contains(id);
+    if has(READ) {
         tool_guidelines
             .push("Use read instead of shell commands like cat, head, or tail to inspect text files.");
     }
-    if let Some(line) = file_edit_guideline(edit_enabled, write_enabled) {
+    if let Some(line) = file_edit_guideline(has(EDIT), has(WRITE)) {
         tool_guidelines.push(line);
     }
-    tool_guidelines.push(search_guideline(grep_enabled, glob_enabled));
-    if view_image_enabled {
+    tool_guidelines.push(search_guideline(has(GREP), has(GLOB)));
+    if has(VIEW_IMAGE) {
         tool_guidelines.push("Use view_image to inspect image files.");
     }
-    if todo_enabled {
+    if has(TODO) {
         tool_guidelines.push("Use todo to plan and track multi-step tasks; skip it for simple work.");
     }
-    if question_enabled {
+    if has(QUESTION) {
         tool_guidelines.push(
             "Use ask_user_question only when blocked on missing information or a decision that genuinely requires the user, not for facts you can inspect yourself or routine choices.",
         );

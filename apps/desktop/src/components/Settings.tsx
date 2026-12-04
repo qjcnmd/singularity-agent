@@ -3,6 +3,7 @@ import { motion, useReducedMotion } from 'motion/react'
 import { CircleCheck, X } from 'lucide-react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { palette } from '../bubbleColors'
+import { useTimedFlag } from '../interactions'
 import { smooth } from '../motion'
 import type { RedactedProvider } from '../protocol'
 import { messageFontSize } from '../viewPersistence'
@@ -295,7 +296,7 @@ function WebSearchSection() {
   const [baseUrl, setBaseUrl] = useState(savedUrl)
   const [apiKey, setApiKey] = useState('')
   const [clearKey, setClearKey] = useState(false)
-  const [savedNotice, setSavedNotice] = useState(false)
+  const [savedNotice, setSavedNotice] = useTimedFlag(2400)
   const origin = actionOrigin.inline('model.saveWebSearch', 'web')
   const busy = state.pendingActions.has(pendingKey('model.saveWebSearch', origin))
   const saveError = state.actionErrors[origin]
@@ -305,12 +306,6 @@ function WebSearchSection() {
   useEffect(() => {
     setBaseUrl(savedUrl)
   }, [savedUrl])
-
-  useEffect(() => {
-    if (!savedNotice) return
-    const timer = window.setTimeout(() => setSavedNotice(false), 2400)
-    return () => window.clearTimeout(timer)
-  }, [savedNotice])
 
   async function submit(event: FormEvent) {
     event.preventDefault()

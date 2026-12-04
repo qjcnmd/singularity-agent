@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use agent::agent::{PrefixCache, SteeringInboxHandle};
 use agent::session::{SessionMetadata, SessionWriter, lock_writer};
@@ -21,6 +21,7 @@ pub(super) struct ConversationResources {
     pub(super) models: Arc<model::ModelConfigManager>,
     pub(super) mcp: Arc<mcp::McpManager>,
     pub(super) writer: SessionWriter,
+    pub(super) history_cache: Mutex<crate::runtime::history::HistoryProjector>,
     pub(super) steering_inbox: SteeringInboxHandle,
     pub(super) bash_tasks: Arc<BashTasks>,
     pub(super) file_reads: Arc<FileReadTracker>,
@@ -150,13 +151,18 @@ impl SessionActor {
         }
         self.write(
             move |resources| {
-                lock_writer(&resources.writer).append_metadata(SessionMetadata::ThreadName { name })
+                let mut writer = lock_writer(&resources.writer);
+                writer.append_metadata(SessionMetadata::ThreadName { name })?;
+                Ok::<_, agent::session::SessionError>(writer.data().summary().clone())
             },
-            |actor, result| {
-                if result.is_ok() {
-                    actor.publish_summary();
+            |actor, result| match result {
+                Ok(summary) => {
+                    actor.publish_summary(summary);
+                    let _ = reply.send(Ok(()));
                 }
-                let _ = reply.send(result.map(|_| ()).map_err(Into::into));
+                Err(error) => {
+                    let _ = reply.send(Err(error.into()));
+                }
             },
         );
     }
