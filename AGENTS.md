@@ -9,7 +9,6 @@ Windows 本地单用户桌面 AI 编程工作台：单进程 Rust + Tauri v2（E
 | [已确认的取舍](docs/decisions.md) | 审查、修复、精简前（表内限制不当缺陷，也不再提议修改） |
 | [架构说明](docs/architecture.md) | 定位源码、判断状态归属、确认运行边界 |
 | [architecture.html](architecture.html) | 改执行顺序、条件分支、失败或停止处理前后 |
-| [directory.html](directory.html) | 查代码分布与导出入口；增删源码文件或公开符号后 |
 | [开发指南](docs/development.md) | 构建、测试保留标准、现场验证、Windows 环境排障与打包交付 |
 | [安装与配置](docs/INSTALL.md) | 改配置文件、数据目录、指令或技能加载规则 |
 | [研发执行流程](.agents/skills/wf-dev/SKILL.md) | 改代码（含调研转编码）、UI/UX 迭代、独立审查与交付时 |
@@ -37,7 +36,7 @@ Windows 本地单用户桌面 AI 编程工作台：单进程 Rust + Tauri v2（E
 | --- | --- |
 | `crates/protocol/src/` 中的 DTO 或 RPC | 运行 `pwsh -File scripts/check.ps1 -Scope protocol`（导出 `apps/desktop/src/protocol.generated.ts` 并确认无漂移），更新前端调用方 |
 | 执行顺序、条件分支、模块关系、失败或停止处理 | 在 `architecture.html` 原图局部更新对应节点、连线和说明；调过布局则看渲染图确认清晰 |
-| 模块职责、状态归属、源码入口 | 同步 `docs/architecture.md`（仅记架构边界、数据流与锁序，不写实现与 UI 细节流水账）、`directory.html` |
+| 模块职责、状态归属、源码入口 | 同步 `docs/architecture.md`（仅记架构边界、数据流与锁序，不写实现与 UI 细节流水账） |
 | 命令或启动步骤 | 同步 `docs/development.md` |
 
 ## 检查与交付

@@ -1,6 +1,6 @@
 # 架构说明
 
-Singularity 是面向 Windows 本地的单用户桌面 AI 编程工作台。Tauri v2 用 WebView2 渲染 React 界面，并在 Rust 桌面进程内运行 `AppServer`。源码索引见 [directory.html](../directory.html)，完整执行与数据流见 [architecture.html](../architecture.html)。
+Singularity 是面向 Windows 本地的单用户桌面 AI 编程工作台。Tauri v2 用 WebView2 渲染 React 界面，并在 Rust 桌面进程内运行 `AppServer`。完整执行与数据流见 [architecture.html](../architecture.html)。
 
 ## 进程与通信
 

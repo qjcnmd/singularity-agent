@@ -10,6 +10,7 @@ node_modules/
 *.tsbuildinfo
 /dist/
 /apps/desktop/dist/
+/directory.html
 
 *.log
 *.tmp

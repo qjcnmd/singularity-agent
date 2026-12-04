@@ -320,58 +320,11 @@ function Invoke-DocMapParityCheck {
         }
     }
 
-    $dirText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'directory.html')).Replace("`r`n", "`n")
-    $listed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    foreach ($pre in [regex]::Matches($dirText, '(?s)<pre>(.*?)</pre>')) {
-        $lines = $pre.Groups[1].Value -split "`n"
-        if ($lines.Count -eq 0) { continue }
-        $stack = [System.Collections.Generic.List[string]]::new()
-        $stack.Add($lines[0].Trim())
-        for ($i = 1; $i -lt $lines.Count; $i++) {
-            $m = [regex]::Match($lines[$i], '^((?:\u2502   |    )*)(?:\u251c\u2500\u2500 |\u2514\u2500\u2500 )(.+?)(?:\s*<span|$)')
-            if (-not $m.Success) { continue }
-            $depth = [int]($m.Groups[1].Value.Length / 4) + 1
-            $entry = $m.Groups[2].Value.Trim()
-            while ($stack.Count -gt $depth) { $stack.RemoveAt($stack.Count - 1) }
-            if ($entry.EndsWith('/')) {
-                $stack.Add($entry)
-            } else {
-                $prefix = ($stack -join '')
-                foreach ($part in ($entry -split '\s+/\s+')) {
-                    $p = $part.Trim()
-                    if ($p -match '^[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|mjs|sql|html|json)$') {
-                        $null = $listed.Add($prefix + $p)
-                    }
-                }
-            }
-        }
-    }
-
-    foreach ($p in ($listed | Sort-Object)) {
-        if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $p) -PathType Leaf)) {
-            $issues.Add("directory.html lists missing file '$p'")
-        }
-    }
-    $diskFiles = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in (Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Recurse -File -Filter '*.rs')) {
-        $rel = Get-RepoRelativePath $repoRoot $f.FullName
-        if ($rel -match '^crates/[^/]+/(?:src|tests)/.+$') { $diskFiles.Add($rel) }
-    }
-    foreach ($f in (Get-ChildItem -Path (Join-Path $repoRoot 'apps/desktop/src') -Recurse -File)) {
-        $rel = Get-RepoRelativePath $repoRoot $f.FullName
-        if ($rel -match '\.(?:ts|tsx)$' -and $rel -ne 'apps/desktop/src/protocol.generated.ts') { $diskFiles.Add($rel) }
-    }
-    foreach ($rel in ($diskFiles | Sort-Object)) {
-        if (-not $listed.Contains($rel)) {
-            $issues.Add("directory.html is missing source/test file '$rel'")
-        }
-    }
-
     if ($issues.Count -gt 0) {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
         throw "Documentation/map parity check failed ($($issues.Count) issue(s))."
     }
-    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($listed.Count) directory entries)"
+    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs)"
 }
 
 function Test-CargoManifestOrLockChanged {
@@ -420,7 +373,7 @@ try {
     }
 
     if ($Scope -in @('arch', 'rust', 'desktop', 'all')) {
-        Invoke-Step 'Verify architecture/directory maps and doc links' {
+        Invoke-Step 'Verify architecture map and doc links' {
             Invoke-DocMapParityCheck
         }
     }

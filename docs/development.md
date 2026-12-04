@@ -54,7 +54,7 @@ pwsh -File scripts/check.ps1 -Scope protocol
 pwsh -File scripts/check.ps1 -Scope desktop          # 含前端 lint、单测、构建、桌面程序编译与 E2E
 pwsh -File scripts/check.ps1 -Scope desktop -SkipE2E # 仅前端 lint、单测（test:unit）与严格构建
 pwsh -File scripts/check.ps1 -Scope size             # 仅生产源码行数（~600 行软参考、不机械压行 / 800 硬上限，含 styles/*.css）、测试增量与巨批/混装预警
-pwsh -File scripts/check.ps1 -Scope arch -Check      # 校验 Rust crate DAG、Rust/TS 身份常量、架构/目录地图与文档链接一致
+pwsh -File scripts/check.ps1 -Scope arch -Check      # 校验 Rust crate DAG、Rust/TS 身份常量、architecture.html 路径与文档链接一致
 pwsh -File scripts/check.ps1 -Scope all -Check       # 只读全量门禁（与 CI 一致）
 ```
 

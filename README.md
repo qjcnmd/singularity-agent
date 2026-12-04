@@ -12,7 +12,7 @@
 
 ## 仓库结构
 
-Rust 后端与桌面壳采用单向依赖 `app → agent → {model, mcp} → {app_core, protocol}`，桌面前端位于 `apps/desktop/`。完整文件清单与符号入口见[源码索引](directory.html)（单一真相源）。
+Rust 后端与桌面壳采用单向依赖 `app → agent → {model, mcp} → {app_core, protocol}`，桌面前端位于 `apps/desktop/`。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -31,7 +31,6 @@ Rust 后端与桌面壳采用单向依赖 `app → agent → {model, mcp} → {a
 | [安装与配置](docs/INSTALL.md) | 安装、模型和 MCP 配置、项目指令与技能、数据目录 |
 | [开发指南](docs/development.md) | 源码构建、调试、检查和打包 |
 | [架构说明](docs/architecture.md) | 运行边界、模块职责、状态由谁维护、源码导航 |
-| [源码索引](directory.html) | 完整目录树、文件职责与公开符号入口 |
 | [架构图](architecture.html) | 完整运行流程、执行顺序与分支 |
 | [已确认的取舍](docs/decisions.md) | 讨论后决定保留的设计和接受的限制 |
 

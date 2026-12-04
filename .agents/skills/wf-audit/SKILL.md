@@ -27,16 +27,16 @@ description: Singularity 定期项目体检与代码瘦身：基于近 10 次提
    * **拷问高耦合/低收益机制**：当同一机制反复诱发多处跨模块锁、状态同步补丁或并发缺陷时，优先评估“能否调整归属边界、换无耦合轻方案或整体删除”，而不是顺着继续叠锁。
 2. **端到端健康与地图对齐**
    * 跨模块契约、状态同步、取消/超时/异常恢复、并发与单向锁序、密钥脱敏与安全边界。
-   * `architecture.html`、`directory.html`、`docs/architecture.md`、`docs/INSTALL.md`、`docs/decisions.md` 与源码一致。
+   * `architecture.html`、`docs/architecture.md`、`docs/INSTALL.md`、`docs/decisions.md` 与源码一致。
    * 核心系统不变量是否缺黑盒/属性测试，或存在绑死内部实现的脆弱测试。
 
-**按触及文件按需加载专项清单**（全局技能位于 `~/.agents/skills/`，只取检查标准，不执行其独立开场白、输出模板或落盘动作；`docs/decisions.md` 与单用户边界优先）：
+**按触及范围按需加查专项重点**（`docs/decisions.md` 与单用户边界优先）：
 
-| 触及范围 | 加载技能 | 专项核查重点 |
-| --- | --- | --- |
-| `crates/**/*.rs` | `rust-review`（应用模式） | `unsafe`/UB、外部输入可达 panic、持锁跨 `.await`、`Eq/Hash/Ord` 契约、吞错误 |
-| CSS 动效/过渡或滑块/弹窗交互 | `review-animations` | `transition: all`、`ease-in`、`scale(0)`、非 GPU 属性、`prefers-reduced-motion` |
-| 密钥、网络、命令执行、Markdown 渲染或 Tauri v2 IPC/WebView2 边界 | `security-best-practices`（仅前端/TS） | XSS/注入、IPC 越权、敏感信息泄露 |
+| 触及范围 | 专项核查重点 |
+| --- | --- |
+| `crates/**/*.rs` | 加载本机 `rust-review` 技能（应用模式，只取标准不套其模板）：`unsafe`/UB、外部输入可达 panic、持锁跨 `.await`、`Eq/Hash/Ord` 契约、吞错误 |
+| CSS 动效/过渡或滑块/弹窗交互 | `transition: all`、`ease-in`、`scale(0)`、非 GPU 属性、`prefers-reduced-motion` |
+| 密钥、网络、命令执行、Markdown 渲染或 Tauri v2 IPC/WebView2 边界 | XSS/注入、IPC 越权、敏感信息泄露 |
 
 * **上报底线**：每条问题必须给出单用户正常操作/常见本地环境下的真实触发路径或明确维护代价，无依据、纯风格偏好与靠脚本故障注入/叠加极端条件才能构造的理论边角不报；**区域本身健康精干时直接汇报“本次检查健康，无需修改”并附 `未查范围` 结束，不硬找问题**。
 
