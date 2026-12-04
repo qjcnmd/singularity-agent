@@ -23,6 +23,14 @@ type SkillQuery =
 
 type QueryScope = Pick<AppState, 'selectedWorkspaceRoot' | 'selectedSessionId' | 'bootstrap'>
 
+const SKILL_CACHE_TTL_MS = 30_000
+const skillCache = new Map<string, { result: SkillCatalog; at: number }>()
+
+export function invalidateSkillCandidates(workspaceRoot?: string): void {
+  if (workspaceRoot === undefined) skillCache.clear()
+  else skillCache.delete(workspaceRoot)
+}
+
 export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
   const { selectedWorkspaceRoot, selectedSessionId, bootstrap } = scope
   const ready = bootstrap !== null
@@ -33,13 +41,27 @@ export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
       setSkills({ status: 'idle' })
       return
     }
+    const cached = reload === 0 ? skillCache.get(selectedWorkspaceRoot) : undefined
+    if (cached && performance.now() - cached.at < SKILL_CACHE_TTL_MS) {
+      setSkills({ status: 'ready', result: cached.result })
+      return
+    }
     setSkills({ status: 'loading' })
     let active = true
     void appStore.transport.rpc('skills.list', { workspaceRoot: selectedWorkspaceRoot }).then(
-      result => { if (active) setSkills({ status: 'ready', result }) },
+      result => {
+        skillCache.set(selectedWorkspaceRoot, { result, at: performance.now() })
+        if (active) setSkills({ status: 'ready', result })
+      },
       error => { if (active) setSkills({ status: 'error', message: errorMessage(error) }) },
     )
     return () => { active = false }
   }, [enabled, selectedSessionId, selectedWorkspaceRoot, ready, reload])
-  return { ...skills, retry: () => setReload(value => value + 1) }
+  return {
+    ...skills,
+    retry: () => {
+      if (selectedWorkspaceRoot !== null) skillCache.delete(selectedWorkspaceRoot)
+      setReload(value => value + 1)
+    },
+  }
 }

@@ -1,4 +1,4 @@
-use super::app_server::{AppServer, blocking as run_blocking};
+use super::app_server::{AppServer, blocking as run_blocking, conversation_error};
 use protocol::{RpcError, RpcRequest};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -20,86 +20,108 @@ async fn dispatch(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Box<RawValue>, RpcError> {
     match request {
-        RpcRequest::McpReconnect(params) => {
-            Ok(value(app.mcp_reconnect(params.workspace_root, &params.server_id, shutdown).await?))
+        RpcRequest::McpReconnect(p) => {
+            Ok(value(app.mcp_reconnect(p.workspace_root, &p.server_id, shutdown).await?))
         }
-        RpcRequest::ModelDiscover(params) => Ok(value(
-            app.discover_models(
-                &params.provider_id,
-                params.api_protocol,
-                &params.base_url,
-                params.api_key.as_deref(),
-                shutdown,
-            )
-            .await?,
+        RpcRequest::ModelDiscover(p) => Ok(value(
+            app.discover_models(&p.provider_id, p.api_protocol, &p.base_url, p.api_key.as_deref(), shutdown)
+                .await?,
         )),
-        RpcRequest::BackgroundTaskStop(params) => {
-            Ok(value(app.stop_background_task(&params.session_id, &params.task_id).await?))
+        RpcRequest::BackgroundTaskStop(p) => {
+            let s = app.open_conversation(&p.session_id, false).await?;
+            Ok(value(s.bash_tasks().stop(&p.task_id).await.map_err(RpcError::new)?))
         }
-        RpcRequest::WorkspaceRemove(params) => Ok(value(app.remove_workspace(&params.workspace_root).await?)),
-        RpcRequest::SessionDelete(params) => Ok(value(app.delete_session(&params.session_id).await?)),
-        RpcRequest::SessionContext(params) => {
-            Ok(value(app.inspect_context(&params.session_id, shutdown).await?))
+        RpcRequest::WorkspaceRemove(p) => Ok(value(app.remove_workspace(&p.workspace_root).await?)),
+        RpcRequest::SessionDelete(p) => Ok(value(app.delete_session(&p.session_id).await?)),
+        RpcRequest::SessionContext(p) => {
+            if !shutdown.is_cancelled() {
+                app.open_conversation(&p.session_id, true)
+                    .await?
+                    .inspect_context(shutdown)
+                    .await
+                    .map_err(conversation_error)?;
+            }
+            Ok(value(()))
         }
         RpcRequest::DirectoryPick(_) => Err(RpcError::new("目录选择仅在桌面窗口中可用。")),
         RpcRequest::AppBootstrap(_) => Ok(value(app.bootstrap().await?)),
-        RpcRequest::AppSaveDraft(params) => blocking(move || app.save_draft(&params)).await,
-        RpcRequest::AppRemoveDrafts(params) => blocking(move || app.remove_drafts(&params)).await,
-        RpcRequest::AppSavePrefs(params) => blocking(move || app.save_prefs(&params)).await,
-        RpcRequest::SkillsList(params) => blocking(move || app.skills(&params.workspace_root)).await,
-        RpcRequest::InstructionsRead(params) => {
-            blocking(move || app.read_instructions(params.workspace_root.as_deref())).await
+        RpcRequest::AppSaveDraft(p) => blocking(move || app.save_draft(&p)).await,
+        RpcRequest::AppRemoveDrafts(p) => blocking(move || app.remove_drafts(&p)).await,
+        RpcRequest::AppSavePrefs(p) => blocking(move || app.save_prefs(&p)).await,
+        RpcRequest::SkillsList(p) => blocking(move || app.skills(&p.workspace_root)).await,
+        RpcRequest::InstructionsRead(p) => {
+            blocking(move || app.read_instructions(p.workspace_root.as_deref())).await
         }
-        RpcRequest::InstructionsSave(params) => {
-            blocking(move || app.save_instructions(params.workspace_root.as_deref(), &params.content)).await
+        RpcRequest::InstructionsSave(p) => {
+            blocking(move || app.save_instructions(p.workspace_root.as_deref(), &p.content)).await
         }
-        RpcRequest::FileRead(params) => blocking(move || app.read_text_file(&params.cwd, &params.path)).await,
-        RpcRequest::WorkspaceAdd(params) => Ok(value(app.add_workspace(params.root).await?)),
+        RpcRequest::FileRead(p) => blocking(move || app.read_text_file(&p.cwd, &p.path)).await,
+        RpcRequest::WorkspaceAdd(p) => Ok(value(app.add_workspace(p.root).await?)),
         RpcRequest::ModelRead(_) => Ok(value(app.read_models().await?)),
-        RpcRequest::ModelSaveProvider(params) => {
-            Ok(value(app.save_provider(params.provider, params.api_key).await?))
+        RpcRequest::ModelSaveProvider(p) => Ok(value(app.save_provider(p.provider, p.api_key).await?)),
+        RpcRequest::ModelRemoveProvider(p) => Ok(value(app.remove_provider(p.provider_id).await?)),
+        RpcRequest::ModelSaveWebSearch(p) => Ok(value(app.save_web_search(p.base_url, p.api_key).await?)),
+        RpcRequest::McpList(p) => Ok(value(app.mcp_list(p.workspace_root).await?)),
+        RpcRequest::McpSave(p) => Ok(value(app.mcp_save(p.workspace_root, p.server).await?)),
+        RpcRequest::McpRemove(p) => Ok(value(app.mcp_remove(p.workspace_root, &p.server_id).await?)),
+        RpcRequest::ContextPreview(p) => Ok(value(app.context_preview(p.workspace_root).await?)),
+        RpcRequest::SessionStart(p) => Ok(value(app.start_session(p).await?)),
+        RpcRequest::SessionRead(p) => {
+            app.set_focused_session(Some(p.session_id.clone()));
+            Ok(value(app.read_session(&p.session_id).await?))
         }
-        RpcRequest::ModelRemoveProvider(params) => Ok(value(app.remove_provider(params.provider_id).await?)),
-        RpcRequest::ModelSaveWebSearch(params) => {
-            Ok(value(app.save_web_search(params.base_url, params.api_key).await?))
-        }
-        RpcRequest::McpList(params) => Ok(value(app.mcp_list(params.workspace_root).await?)),
-        RpcRequest::McpSave(params) => Ok(value(app.mcp_save(params.workspace_root, params.server).await?)),
-        RpcRequest::McpRemove(params) => {
-            Ok(value(app.mcp_remove(params.workspace_root, &params.server_id).await?))
-        }
-        RpcRequest::ContextPreview(params) => Ok(value(app.context_preview(params.workspace_root).await?)),
-        RpcRequest::SessionStart(params) => Ok(value(app.start_session(params).await?)),
-        RpcRequest::SessionRead(params) => {
-            app.set_focused_session(Some(params.session_id.clone()));
-            Ok(value(app.read_session(&params.session_id).await?))
-        }
-        RpcRequest::SessionFocus(params) => {
-            app.set_focused_session(params.session_id);
+        RpcRequest::SessionFocus(p) => {
+            app.set_focused_session(p.session_id);
             Ok(value(()))
         }
-        RpcRequest::SessionImageRead(params) => {
-            Ok(value(app.image_data(&params.session_id, &params.image_id).await?))
-        }
-        RpcRequest::SessionRename(params) => {
-            Ok(value(app.rename_session(&params.session_id, &params.name).await?))
-        }
-        RpcRequest::SessionSubmit(params) => Ok(value(app.submit(params).await?)),
-        RpcRequest::SessionAnswerQuestion(params) => {
-            Ok(value(app.answer_question(&params.session_id, &params.item_id, params.answers).await?))
-        }
-        RpcRequest::SessionAbort(params) => Ok(value(app.abort(&params.session_id).await?)),
-        RpcRequest::SessionCompact(params) => Ok(value(app.compact(&params.session_id).await?)),
-        RpcRequest::SessionUpdateSettings(params) => {
-            Ok(value(app.update_settings(&params.session_id, &params.selection).await?))
-        }
-        RpcRequest::SessionChangedFiles(params) => blocking(move || app.changed_files(&params)).await,
-        RpcRequest::SessionFileDiff(params) => blocking(move || app.file_diff(&params)).await,
-        RpcRequest::SessionSearch(params) => blocking(move || app.search_sessions(&params)).await,
-        RpcRequest::SessionSwitchBranch(params) => {
-            Ok(value(app.switch_branch(&params.session_id, &params.entry_id).await?))
-        }
-        RpcRequest::SessionRewind(params) => Ok(value(app.rewind_session(params).await?)),
+        RpcRequest::SessionImageRead(p) => Ok(value(app.image_data(&p.session_id, &p.image_id).await?)),
+        RpcRequest::SessionRename(p) => Ok(value(
+            app.open_conversation(&p.session_id, false)
+                .await?
+                .rename(&p.name)
+                .await
+                .map_err(conversation_error)?,
+        )),
+        RpcRequest::SessionSubmit(p) => Ok(value(app.submit(p).await?)),
+        RpcRequest::SessionAnswerQuestion(p) => Ok(value(
+            app.open_conversation(&p.session_id, false)
+                .await?
+                .answer_question(&p.item_id, p.answers)
+                .await
+                .map_err(conversation_error)?,
+        )),
+        RpcRequest::SessionAbort(p) => Ok(value(
+            app.open_conversation(&p.session_id, false)
+                .await?
+                .abort()
+                .await
+                .map_err(conversation_error)?,
+        )),
+        RpcRequest::SessionCompact(p) => Ok(value(
+            app.open_conversation(&p.session_id, true)
+                .await?
+                .compact()
+                .await
+                .map_err(conversation_error)?,
+        )),
+        RpcRequest::SessionUpdateSettings(p) => Ok(value(
+            app.open_conversation(&p.session_id, false)
+                .await?
+                .update_settings(&p.selection)
+                .await
+                .map_err(conversation_error)?,
+        )),
+        RpcRequest::SessionChangedFiles(p) => blocking(move || app.changed_files(&p)).await,
+        RpcRequest::SessionFileDiff(p) => blocking(move || app.file_diff(&p)).await,
+        RpcRequest::SessionSearch(p) => blocking(move || app.search_sessions(&p)).await,
+        RpcRequest::SessionSwitchBranch(p) => Ok(value(
+            app.open_conversation(&p.session_id, false)
+                .await?
+                .switch_branch(&p.entry_id)
+                .await
+                .map_err(conversation_error)?,
+        )),
+        RpcRequest::SessionRewind(p) => Ok(value(app.rewind_session(p).await?)),
     }
 }
 

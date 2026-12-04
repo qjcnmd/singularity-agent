@@ -71,6 +71,7 @@ impl Conversation {
     ) -> Arc<Self> {
         let data = session.data();
         let model = data.latest_selection().clone();
+        let summary = data.summary().clone();
         let thread_id = data.session_id().to_owned();
         let cwd = data.cwd_string();
         let disabled_modules = data.disabled_modules();
@@ -98,6 +99,7 @@ impl Conversation {
             models,
             mcp,
             writer,
+            history_cache: Mutex::new(crate::runtime::history::HistoryProjector::default()),
             steering_inbox,
             bash_tasks,
             file_reads: Arc::new(agent::tools::FileReadTracker::default()),
@@ -111,7 +113,7 @@ impl Conversation {
             mailbox.clone(),
             Arc::clone(&evictable),
             state::ConversationState::new(model, context_window),
-            view::ConversationView::new(usage, context_usage, initial_revision),
+            view::ConversationView::new(summary, usage, context_usage, initial_revision),
         );
         tokio::spawn(actor.run(receiver));
         Arc::new(Self {

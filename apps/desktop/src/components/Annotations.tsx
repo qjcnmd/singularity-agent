@@ -5,7 +5,7 @@ import type { DraftAnnotation } from '../drafts'
 import { isPlainEnter, useDismissOnOutside } from '../interactions'
 import type { MessageAnnotation } from '../protocol'
 import {
-  captureSelectionAnnotation, clearAnnotationHighlights, enclosingEl, pointInRange, rangeLeadRect,
+  captureSelectionAnnotation, clearAnnotationHighlights, enclosingEl, invalidateTextMap, pointInRange, rangeLeadRect,
   requestAnnotationJump, resolveAnnotationRange, subscribeAnnotationJump, syncAnnotationHighlights,
   type CapturedAnnotation, type TextMap,
 } from '../annotations'
@@ -21,10 +21,12 @@ type ActiveEditor =
 interface HookProps {
   sessionId: string | null
   itemIdentity: string
+  visibleIdentity?: string
   surfaceRef: RefObject<HTMLDivElement | null>
   viewportRef: RefObject<HTMLDivElement | null>
   documentRef: RefObject<HTMLDivElement | null>
   onJumpAnchor: (target: HTMLElement) => void
+  ensureMessageVisible?: (messageId: string) => boolean
 }
 
 const EMPTY_ANNOTATIONS: DraftAnnotation[] = []
@@ -73,7 +75,9 @@ function computeBadgeLeft(range: Range, lead: DOMRect, docRect: DOMRect): number
   return Math.max(4, Math.min(rightEdge - docRect.left - 3, docRect.width - 20))
 }
 
-export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef, viewportRef, documentRef, onJumpAnchor }: HookProps) {
+export function useConversationAnnotations({
+  sessionId, itemIdentity, visibleIdentity, surfaceRef, viewportRef, documentRef, onJumpAnchor, ensureMessageVisible,
+}: HookProps) {
   const state = useAppStore(['drafts'], (a, b) =>
     (a.drafts === null) === (b.drafts === null)
     && (sessionId === null || a.drafts?.[sessionId]?.annotations === b.drafts?.[sessionId]?.annotations))
@@ -98,6 +102,9 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
   const hasHighlightsRef = useRef(false)
   const dismissedOnPointerDownRef = useRef(false)
   const focusedKeyRef = useRef<string | null>(null)
+  const observedBodiesRef = useRef<Set<HTMLElement>>(new Set())
+  const pendingJumpRef = useRef<({ kind: 'draft'; annotationId: string } | { kind: 'sent'; messageId: string; quote: string }) | null>(null)
+  const lastDocWidthRef = useRef(0)
 
   useEffect(() => {
     setTrigger(null); setEditor(null); setHoveredId(null); setFlashRange(null)
@@ -117,6 +124,8 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
     const { annotations: list, trigger: curTrigger, editor: curEditor, hoveredId: curHovered, flashRange: curFlash } = live.current
 
     if (!doc || (list.length === 0 && !curEditor && !curTrigger && !curFlash)) {
+      for (const body of observedBodiesRef.current) invalidateTextMap(body)
+      observedBodiesRef.current.clear()
       resolvedRangesRef.current.clear()
       if (hasHighlightsRef.current) { clearAnnotationHighlights(); hasHighlightsRef.current = false }
       setBadges(prev => (prev.length === 0 ? prev : []))
@@ -125,24 +134,29 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
     }
 
     const docRect = doc.getBoundingClientRect()
+    lastDocWidthRef.current = docRect.width
+    const prevObserved = observedBodiesRef.current
     const ranges = new Map<string, Range>()
     const cache = new Map<HTMLElement, TextMap>()
+    const activeBodies = new Set<HTMLElement>()
     const nextBadges: BadgePos[] = []
     const baseRanges: Range[] = []
     const activeRanges: Range[] = []
     const activeEditId = curEditor?.mode === 'edit' ? curEditor.annotationId : null
 
     const resolveLive = (anchor: CapturedAnnotation) => {
+      const body = findBody(doc, anchor.messageId)
+      if (body) activeBodies.add(body)
       if (anchor.range.startContainer.isConnected && !anchor.range.collapsed && anchor.range.toString() === anchor.quote) {
         return anchor.range
       }
-      const body = findBody(doc, anchor.messageId)
-      return body ? resolveAnnotationRange(body, anchor, cache) : null
+      return body ? resolveAnnotationRange(body, anchor, cache, prevObserved.has(body)) : null
     }
 
     list.forEach((item, idx) => {
       const body = findBody(doc, item.messageId)
-      const range = body ? resolveAnnotationRange(body, item, cache) : null
+      if (body) activeBodies.add(body)
+      const range = body ? resolveAnnotationRange(body, item, cache, prevObserved.has(body)) : null
       if (!range) return
       ranges.set(item.id, range)
       ;(item.id === activeEditId || item.id === curHovered ? activeRanges : baseRanges).push(range)
@@ -154,6 +168,10 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
     const createRange = curEditor?.mode === 'create' ? resolveLive(curEditor.captured) : null
     if (createRange) activeRanges.push(createRange)
 
+    for (const body of prevObserved) {
+      if (!activeBodies.has(body)) invalidateTextMap(body)
+    }
+    observedBodiesRef.current = activeBodies
     resolvedRangesRef.current = ranges
     const anyHighlight = baseRanges.length > 0 || activeRanges.length > 0 || curFlash !== null
     if (anyHighlight || hasHighlightsRef.current) {
@@ -186,7 +204,7 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
     layoutRafRef.current = requestAnimationFrame(recomputeVisuals)
   }, [recomputeVisuals])
 
-  useLayoutEffect(() => { recomputeVisuals() }, [annotations, sessionId, itemIdentity, trigger, editor, hoveredId, flashRange, recomputeVisuals])
+  useLayoutEffect(() => { recomputeVisuals() }, [annotations, sessionId, itemIdentity, visibleIdentity, trigger, editor, hoveredId, flashRange, recomputeVisuals])
   useEffect(() => {
     if (editor?.mode === 'edit' && !annotations.some(item => item.id === editor.annotationId)) setEditor(null)
   }, [annotations, editor])
@@ -200,23 +218,47 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
       return s.annotations.length > 0 || s.editor !== null || s.trigger !== null || s.flashRange !== null
     }
     const onChange = () => { if (active()) scheduleRecompute() }
-    const ro = new ResizeObserver(onChange)
+    const onViewportScroll = () => {
+      const s = live.current
+      if (s.editor !== null || s.trigger !== null) scheduleRecompute()
+    }
+    const onDocResize = () => {
+      if (!active()) return
+      if (Math.abs(doc.clientWidth - lastDocWidthRef.current) > 0.5) { scheduleRecompute(); return }
+      if (live.current.editor !== null || live.current.trigger !== null || observedBodiesRef.current.size > 0) {
+        scheduleRecompute()
+      }
+    }
+    const ro = new ResizeObserver(onDocResize)
     ro.observe(doc); ro.observe(viewport)
     const mo = new MutationObserver(records => {
       if (!active()) return
-      if (records.some(r => !(r.target instanceof Element ? r.target : r.target.parentElement)?.closest('.annotation-badge-layer'))) scheduleRecompute()
+      const bodies = observedBodiesRef.current
+      let relevant = false
+      for (const record of records) {
+        const el = record.target instanceof Element ? record.target : record.target.parentElement
+        if (!el || el.closest('.annotation-badge-layer')) continue
+        const body = el.closest<HTMLElement>('[data-annotatable-message-id]')
+        if (body && bodies.has(body)) {
+          invalidateTextMap(body)
+          relevant = true
+        }
+      }
+      if (relevant) scheduleRecompute()
     })
-    mo.observe(doc, { childList: true, subtree: true })
-    viewport.addEventListener('scroll', onChange, { passive: true })
+    const observedNow = [...observedBodiesRef.current]
+    for (const body of observedNow) mo.observe(body, { childList: true, subtree: true, characterData: true })
+    viewport.addEventListener('scroll', onViewportScroll, { passive: true })
     doc.addEventListener('scroll', onChange, { passive: true, capture: true })
     window.addEventListener('resize', onChange, { passive: true })
     return () => {
       ro.disconnect(); mo.disconnect()
-      viewport.removeEventListener('scroll', onChange)
+      for (const body of observedNow) invalidateTextMap(body)
+      viewport.removeEventListener('scroll', onViewportScroll)
       doc.removeEventListener('scroll', onChange, true)
       window.removeEventListener('resize', onChange)
     }
-  }, [documentRef, viewportRef, sessionId, scheduleRecompute])
+  }, [documentRef, viewportRef, sessionId, annotations, itemIdentity, visibleIdentity, trigger, editor, scheduleRecompute])
 
   useEffect(() => {
     const doc = documentRef.current
@@ -286,7 +328,7 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
     onEscape: event => { event.preventDefault(); setEditor(null) },
   })
 
-  useEffect(() => subscribeAnnotationJump(target => {
+  const executeJump = useCallback((target: { kind: 'draft'; annotationId: string } | { kind: 'sent'; messageId: string; quote: string }, allowDefer: boolean) => {
     const doc = documentRef.current
     const viewport = viewportRef.current
     if (!doc || !viewport) return
@@ -311,13 +353,20 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
       const item = live.current.annotations.find(x => x.id === target.annotationId)
       if (!item) return
       const body = findBody(doc, item.messageId)
-      const range = resolvedRangesRef.current.get(item.id)
-      if (body) scrollTo(body, range ?? null)
+      if (!body) {
+        if (allowDefer && ensureMessageVisible?.(item.messageId)) pendingJumpRef.current = target
+        return
+      }
+      const range = resolvedRangesRef.current.get(item.id) ?? resolveAnnotationRange(body, item)
+      scrollTo(body, range ?? null)
       setTrigger(null); setEditor({ mode: 'edit', annotationId: item.id, comment: item.comment })
       return
     }
     const body = findBody(doc, target.messageId)
-    if (!body) return
+    if (!body) {
+      if (allowDefer && ensureMessageVisible?.(target.messageId)) pendingJumpRef.current = target
+      return
+    }
     const range = resolveAnnotationRange(body, { quote: target.quote })
     scrollTo(body, range)
     if (range) {
@@ -325,7 +374,19 @@ export function useConversationAnnotations({ sessionId, itemIdentity, surfaceRef
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
       flashTimerRef.current = setTimeout(() => { flashTimerRef.current = null; setFlashRange(null) }, 1500)
     }
-  }), [documentRef, viewportRef, onJumpAnchor])
+  }, [documentRef, viewportRef, onJumpAnchor, ensureMessageVisible])
+
+  useEffect(() => subscribeAnnotationJump(target => {
+    pendingJumpRef.current = null
+    executeJump(target, true)
+  }), [executeJump])
+
+  useLayoutEffect(() => {
+    const pending = pendingJumpRef.current
+    if (!pending) return
+    pendingJumpRef.current = null
+    executeJump(pending, false)
+  }, [visibleIdentity, itemIdentity, executeJump])
 
   const commitEditor = () => {
     if (!editor || !draftsReady) return

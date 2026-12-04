@@ -1,6 +1,7 @@
 .conversation-surface { position: relative; flex: 1; min-height: 0; display: flex; min-width: 0; }
 .conversation-scroll { flex: 1; min-width: 0; padding-right: var(--panel-space); transition: padding-right var(--smooth-dur) var(--smooth); overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable both-edges; outline: none; overflow-anchor: none; overscroll-behavior: contain; }
 .conversation-document { position: relative; container-type: inline-size; max-width: 800px; width: 100%; min-height: 100%; margin: 0 auto; padding: 20px 24px calc(var(--composer-height, 140px) + 38px); display: flex; flex-direction: column; }
+.timeline-spacer { flex: none; pointer-events: none; }
 .timeline-item { min-width: 0; }
 .message-item { display: grid; justify-items: start; align-self: flex-start; max-width: min(88%, 740px); margin-top: 10px; }
 .timeline-assistant { max-width: 100%; width: 100%; }

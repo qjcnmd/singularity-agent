@@ -223,11 +223,30 @@ type ToolParser = fn(&Value) -> Result<PreparedTool, ToolExecution>;
 
 pub(crate) type BuiltinTool = (ToolDefinition, ToolParser);
 
-pub(crate) fn bash_tool() -> BuiltinTool {
-    (bash::spec(), |args| {
-        deserialize_args_or_error::<bash::BashArgs>(args)?.validate().map(PreparedTool::Bash)
-    })
+macro_rules! builtin_tool {
+    ($fn_name:ident, $spec:path, $variant:ident) => {
+        pub(crate) fn $fn_name() -> BuiltinTool {
+            ($spec(), |args| deserialize_args_or_error(args).map(PreparedTool::$variant))
+        }
+    };
+    ($fn_name:ident, $spec:path, validated $args:ty => $variant:ident) => {
+        pub(crate) fn $fn_name() -> BuiltinTool {
+            ($spec(), |args| {
+                deserialize_args_or_error::<$args>(args)?.validate().map(PreparedTool::$variant)
+            })
+        }
+    };
 }
+
+builtin_tool!(bash_tool, bash::spec, validated bash::BashArgs => Bash);
+builtin_tool!(read_tool, read::spec, Read);
+builtin_tool!(grep_tool, grep::spec, validated grep::GrepArgs => Grep);
+builtin_tool!(glob_tool, glob::spec, validated glob::GlobArgs => Glob);
+builtin_tool!(edit_tool, edit::spec, Edit);
+builtin_tool!(write_tool, write::spec, Write);
+builtin_tool!(view_image_tool, view_image::spec, ViewImage);
+builtin_tool!(question_tool, super::question::spec, validated super::question::QuestionArgs => Question);
+builtin_tool!(todo_tool, todo::spec, validated todo::TodoArgs => Todo);
 
 pub(crate) fn task_tools() -> Vec<BuiltinTool> {
     vec![
@@ -239,48 +258,6 @@ pub(crate) fn task_tools() -> Vec<BuiltinTool> {
         }),
         (bash::task_stop_spec(), |args| deserialize_args_or_error(args).map(PreparedTool::TaskStop)),
     ]
-}
-
-pub(crate) fn read_tool() -> BuiltinTool {
-    (read::spec(), |args| deserialize_args_or_error(args).map(PreparedTool::Read))
-}
-
-pub(crate) fn grep_tool() -> BuiltinTool {
-    (grep::spec(), |args| {
-        deserialize_args_or_error::<grep::GrepArgs>(args)?.validate().map(PreparedTool::Grep)
-    })
-}
-
-pub(crate) fn glob_tool() -> BuiltinTool {
-    (glob::spec(), |args| {
-        deserialize_args_or_error::<glob::GlobArgs>(args)?.validate().map(PreparedTool::Glob)
-    })
-}
-
-pub(crate) fn edit_tool() -> BuiltinTool {
-    (edit::spec(), |args| deserialize_args_or_error(args).map(PreparedTool::Edit))
-}
-
-pub(crate) fn write_tool() -> BuiltinTool {
-    (write::spec(), |args| deserialize_args_or_error(args).map(PreparedTool::Write))
-}
-
-pub(crate) fn view_image_tool() -> BuiltinTool {
-    (view_image::spec(), |args| deserialize_args_or_error(args).map(PreparedTool::ViewImage))
-}
-
-pub(crate) fn question_tool() -> BuiltinTool {
-    (super::question::spec(), |args| {
-        deserialize_args_or_error::<super::question::QuestionArgs>(args)?
-            .validate()
-            .map(PreparedTool::Question)
-    })
-}
-
-pub(crate) fn todo_tool() -> BuiltinTool {
-    (todo::spec(), |args| {
-        deserialize_args_or_error::<todo::TodoArgs>(args)?.validate().map(PreparedTool::Todo)
-    })
 }
 
 #[derive(Default, Clone)]

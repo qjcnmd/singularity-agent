@@ -1,16 +1,7 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type WheelEvent } from 'react'
 import { X } from 'lucide-react'
+import { interceptSvgLinkClick } from '../interactions'
 import { Dialog } from './Dialog'
-
-export function interceptSvgLinkClick(event: MouseEvent<HTMLElement>, suppressOpen = false): void {
-  const link = event.target instanceof Element ? event.target.closest('a[href], a[xlink\\:href]') : null
-  if (!link) return
-  event.preventDefault()
-  event.stopPropagation()
-  if (suppressOpen) return
-  const href = link.getAttribute('href') ?? link.getAttribute('xlink:href') ?? ''
-  if (/^https?:\/\//.test(href)) window.open(href, '_blank', 'noopener')
-}
 
 type View = { x: number; y: number; scale: number }
 

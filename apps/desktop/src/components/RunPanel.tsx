@@ -3,13 +3,13 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { appStore, actionOrigin, pendingKey, useAppStore, type AppState } from '../appStore'
 import { contextUsageStats, selectedSessionPhase, sessionBackgroundTasks } from '../sessionState'
 import { formatTokenCount } from '../copy'
-import { useDismissOnOutside } from '../interactions'
+import { useDismissOnOutside, useTimedFlag } from '../interactions'
 import { pop } from '../motion'
 import { latestTodos, todoProgress } from '../todos'
 import { ContextPanel } from './ContextPanel'
 import { BackgroundTasks } from './BackgroundTasks'
 import { Disclosure } from './Disclosure'
-import { DiffCounts } from './EditDiff'
+import { DiffCounts, sumDiffCounts } from './EditDiff'
 import { ExpandChevron } from './ExpandChevron'
 import { TodoList } from './TodoList'
 import type { ChangedFile } from '../protocol'
@@ -27,8 +27,24 @@ function latestCompaction(facts: NonNullable<AppState['session']>['facts'] | und
   return undefined
 }
 
+const runPanelFields = ['backgroundOpen', 'session', 'selectedSessionId', 'liveSessions'] as const
+type RunPanelState = Pick<AppState, typeof runPanelFields[number]>
+
+function sameRunPanelState(a: RunPanelState, b: RunPanelState): boolean {
+  return a.backgroundOpen === b.backgroundOpen
+    && a.selectedSessionId === b.selectedSessionId
+    && (a.session === null) === (b.session === null)
+    && a.session?.summary.cwd === b.session?.summary.cwd
+    && a.session?.summary.updatedAt === b.session?.summary.updatedAt
+    && a.session?.facts.length === b.session?.facts.length
+    && a.session?.facts.at(-1)?.status === b.session?.facts.at(-1)?.status
+    && a.session?.runtime.phase === b.session?.runtime.phase
+    && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
+    && selectedSessionPhase(a) === selectedSessionPhase(b)
+}
+
 export function RunPanel({ overlay = false }: { overlay?: boolean }) {
-  const state = useAppStore(['backgroundOpen', 'session', 'selectedSessionId', 'liveSessions'])
+  const state = useAppStore(runPanelFields, sameRunPanelState)
   const { backgroundOpen } = state
   const phase = selectedSessionPhase(state)
   const sessionId = state.selectedSessionId
@@ -85,8 +101,39 @@ export function RunPanel({ overlay = false }: { overlay?: boolean }) {
   </div>
 }
 
+const runBodyFields = ['session', 'selectedSessionId', 'liveSessions', 'pendingActions'] as const
+type RunBodyState = Pick<AppState, typeof runBodyFields[number]>
+
+function latestTodoItem(facts: NonNullable<AppState['session']>['facts'] | undefined) {
+  if (!facts) return undefined
+  for (let t = facts.length - 1; t >= 0; t -= 1) {
+    const items = facts[t].items
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i]
+      if (item.type === 'tool' && item.name === 'todo' && item.status === 'completed' && !item.result?.isError) return item
+    }
+  }
+  return undefined
+}
+
+function sameRunBodyState(a: RunBodyState, b: RunBodyState): boolean {
+  return a.selectedSessionId === b.selectedSessionId
+    && a.pendingActions === b.pendingActions
+    && (a.session === null) === (b.session === null)
+    && a.session?.summary.cwd === b.session?.summary.cwd
+    && a.session?.facts.length === b.session?.facts.length
+    && a.session?.runtime.phase === b.session?.runtime.phase
+    && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
+    && a.session?.runtime.failure === b.session?.runtime.failure
+    && a.session?.runtime.selection === b.session?.runtime.selection
+    && selectedSessionPhase(a) === selectedSessionPhase(b)
+    && sessionBackgroundTasks(a.liveSessions, a.selectedSessionId) === sessionBackgroundTasks(b.liveSessions, b.selectedSessionId)
+    && latestCompaction(a.session?.facts) === latestCompaction(b.session?.facts)
+    && latestTodoItem(a.session?.facts) === latestTodoItem(b.session?.facts)
+}
+
 function RunPanelBody({ changedFiles }: { changedFiles: ChangedFile[] }) {
-  const state = useAppStore(['session', 'selectedSessionId', 'liveSessions', 'pendingActions'])
+  const state = useAppStore(runBodyFields, sameRunBodyState)
   const usage = state.session?.runtime.contextUsage
   const { percent, tone } = contextUsageStats(usage)
   const tasks = sessionBackgroundTasks(state.liveSessions, state.selectedSessionId)
@@ -98,7 +145,7 @@ function RunPanelBody({ changedFiles }: { changedFiles: ChangedFile[] }) {
   const failure = state.session?.runtime.failure
   const attempt = useRef<string | null>(null)
   const compactButton = useRef<HTMLButtonElement>(null)
-  const [compactDone, setCompactDone] = useState(false)
+  const [compactDone, setCompactDone] = useTimedFlag(1200)
   const [confirmingCompact, setConfirmingCompact] = useState(false)
   useEffect(() => {
     if (attempt.current === null) return
@@ -108,12 +155,7 @@ function RunPanelBody({ changedFiles }: { changedFiles: ChangedFile[] }) {
       attempt.current = null
       setCompactDone(compaction.type === 'compaction')
     }
-  }, [compaction, failure])
-  useEffect(() => {
-    if (!compactDone) return
-    const timer = window.setTimeout(() => setCompactDone(false), 1200)
-    return () => window.clearTimeout(timer)
-  }, [compactDone])
+  }, [compaction, failure, setCompactDone])
   const compacting = phase === 'compacting' || state.pendingActions.has(pendingKey('session.compact', actionOrigin.session(sessionId)))
   const compactDisabled = !appStore.modelAvailable() || !state.session?.facts.length
     || phase !== 'idle' || compactDone || compacting
@@ -136,8 +178,7 @@ function RunPanelBody({ changedFiles }: { changedFiles: ChangedFile[] }) {
     setConfirmingCompact(false)
     startCompact()
   }
-  const totalAdded = changedFiles.reduce((sum, file) => sum + file.added, 0)
-  const totalDeleted = changedFiles.reduce((sum, file) => sum + file.deleted, 0)
+  const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(changedFiles)
   const todos = latestTodos(state.session?.facts)
   const { done: todosDone, total: todosTotal } = todoProgress(todos)
   return <>

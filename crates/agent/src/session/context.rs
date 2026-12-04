@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use app_core::estimate_tokens_of;
+use app_core::{estimate_json_tokens, estimate_tokens_of};
 use model::{ContentBlock, Message};
 
 use super::format::{LedgerRecord, Result as SessionResult, SessionEntry};
@@ -257,8 +257,9 @@ pub(super) fn context_token_estimate_for(
     let mut tokens = 0u64;
     let mut calls = 0usize;
     let mut results = 0usize;
+    let image_directory = session.image_directory();
     for entry in entries {
-        tokens = tokens.saturating_add(entry_token_estimate_for(entry, session, target, cleared));
+        tokens = tokens.saturating_add(entry_token_estimate_for(entry, &image_directory, target, cleared));
         if let SessionEntry::Message { message, .. } = entry {
             calls = calls.saturating_add(message.tool_calls().count());
             if matches!(message, Message::ToolResult { .. }) {
@@ -306,7 +307,7 @@ pub(super) fn message_with_captions_tokens(
 
 fn entry_token_estimate_for(
     entry: &SessionEntry,
-    session: &SessionData,
+    image_directory: &std::path::Path,
     target: Option<(&str, &str)>,
     cleared: &HashSet<&str>,
 ) -> u64 {
@@ -315,11 +316,11 @@ fn entry_token_estimate_for(
             if let Some(cleared_msg) = cleared_entry_message(message) {
                 message_token_estimate_for(&cleared_msg, target)
             } else {
-                message_with_captions_tokens(message, &session.image_directory(), target)
+                message_with_captions_tokens(message, image_directory, target)
             }
         }
         Some(ContextEntry::Message(message)) => {
-            message_with_captions_tokens(message, &session.image_directory(), target)
+            message_with_captions_tokens(message, image_directory, target)
         }
         Some(ContextEntry::Summary(summary)) => message_token_estimate(&frame_compacted_summary(summary)),
         None => 0,
@@ -353,7 +354,7 @@ pub(crate) fn message_token_estimate_for(message: &Message, target: Option<(&str
                 .saturating_mul(u64::from(image.height).div_ceil(32))
                 .saturating_add(128),
             ContentBlock::ToolCall(call) => estimate_tokens_of(&call.tool_name)
-                .saturating_add(estimate_tokens_of(&call.arguments.to_string()))
+                .saturating_add(estimate_json_tokens(&call.arguments))
                 .saturating_add(CONTENT_BLOCK_OVERHEAD_TOKENS),
         });
     }

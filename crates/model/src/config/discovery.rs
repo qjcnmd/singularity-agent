@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -8,12 +7,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{configuration_error, validate_identifier};
 use crate::error::{
-    ModelErrorKind, ProviderError, apply_provider_error_body, bounded_provider_error_diagnostic,
-    provider_error_kind_for_http_status,
+    ModelErrorKind, ProviderError, bounded_provider_error_diagnostic, provider_error_kind_for_http_status,
 };
 use crate::transport::http::{
-    BoundedBodyReadError, MAX_HTTP_ERROR_BODY_BYTES, apply_provider_auth, client_builder,
-    provider_cancelled_error, provider_future_with, read_bounded_body, transport_error_source,
+    BoundedBodyReadError, apply_provider_auth, cached_client, provider_cancelled_error, provider_future_with,
+    read_bounded_body, read_http_error, transport_error_source,
 };
 
 const MAX_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -21,13 +19,11 @@ const DISCOVERY_TIMEOUT_SECONDS: u64 = 20;
 
 fn discovery_client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = client_builder().timeout(Duration::from_secs(DISCOVERY_TIMEOUT_SECONDS)).build().map_err(
+    cached_client(
+        &CLIENT,
+        |builder| builder.timeout(Duration::from_secs(DISCOVERY_TIMEOUT_SECONDS)),
         |error| configuration_error(format!("模型查询客户端无法启动（{}）。", transport_error_source(error))),
-    )?;
-    Ok(CLIENT.get_or_init(|| client).clone())
+    )
 }
 
 pub(crate) async fn discover(
@@ -86,17 +82,12 @@ async fn discovery_http_error(
     cancellation: &CancellationToken,
 ) -> ProviderError {
     let status = response.status().as_u16();
-    let mut error = ProviderError::new(
+    let error = ProviderError::new(
         provider_error_kind_for_http_status(status),
         format!("获取模型失败：HTTP {status}。"),
     );
-    match read_bounded_body(response, MAX_HTTP_ERROR_BODY_BYTES, Some(cancellation)).await {
-        Ok(body) => apply_provider_error_body(&mut error, &body, api_key),
-        Err(BoundedBodyReadError::Transport(read_error)) => {
-            let _ =
-                write!(error.message, " 无法读取提供方错误响应（{}）。", transport_error_source(read_error));
-        }
-        Err(BoundedBodyReadError::Cancelled) => return provider_cancelled_error(),
-    }
-    error
+    read_http_error(error, response, api_key, cancellation, |read_error| {
+        format!(" 无法读取提供方错误响应（{}）。", transport_error_source(read_error))
+    })
+    .await
 }

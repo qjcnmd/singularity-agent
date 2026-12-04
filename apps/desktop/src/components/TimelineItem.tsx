@@ -12,6 +12,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, CircleAlert, Pencil } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
+import { hasMessageAttachments } from '../drafts'
 import { pop } from '../motion'
 import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interactions'
 import { MarkdownBody } from './MarkdownBody'
@@ -31,21 +32,23 @@ interface Props {
   sessionId?: string
   canEdit?: boolean
   editing?: boolean
+  animateEnter?: boolean
   onEditStart?: (messageId: string) => void
   onEditCancel?: () => void
   onDisclosureChange: (element: HTMLElement) => void
 }
 
-export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, userHome, sessionId, canEdit = false, editing = false, onEditStart, onEditCancel, onDisclosureChange }: Props) {
+export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, userHome, sessionId, canEdit = false, editing = false, animateEnter = true, onEditStart, onEditCancel, onDisclosureChange }: Props) {
   const userLines = item.type === 'message' && item.role === 'user' ? item.text.trimEnd().split('\n') : []
   const hiddenLines = Math.max(0, userLines.length - previewLineCount)
   const canCollapse = hiddenLines > 0
   const [expanded, setExpanded] = useState(false)
   const selectionGuard = useSelectionGuard(onDisclosureChange)
   const reduced = useReducedMotion()
+  const [shouldAnimate] = useState(() => animateEnter && !reduced)
 
   if (item.type === 'activity_group') {
-    return <ActivityCard group={item} itemKey={itemKey} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
+    return <ActivityCard group={item} itemKey={itemKey} cwd={cwd} userHome={userHome} sessionId={sessionId} animateEnter={animateEnter} onDisclosureChange={onDisclosureChange} />
   }
   if (item.type === 'turn_changes') {
     return (
@@ -60,18 +63,24 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
     )
   }
   if (item.type === 'stats') return <TurnEndTime itemKey={itemKey} at={item.at} />
-  if (item.type === 'question') return (
-    <motion.section
-      initial={reduced ? false : { opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={reduced ? { duration: 0 } : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-      className="timeline-item activity-card question-card"
-      data-item-id={itemKey}
-      aria-label="询问用户"
-    >
-      <QuestionPanel key={item.request.itemId} request={item.request} />
-    </motion.section>
-  )
+  if (item.type === 'question') {
+    const content = <QuestionPanel key={item.request.itemId} request={item.request} />
+    if (!shouldAnimate) {
+      return <section className="timeline-item activity-card question-card" data-item-id={itemKey} aria-label="询问用户">{content}</section>
+    }
+    return (
+      <motion.section
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+        className="timeline-item activity-card question-card"
+        data-item-id={itemKey}
+        aria-label="询问用户"
+      >
+        {content}
+      </motion.section>
+    )
+  }
 
   const body = canCollapse && !expanded ? userLines.slice(0, previewLineCount).join('\n') : item.text
   const annotatableId = item.role === 'assistant' && item.status !== 'running' && item.status !== 'failed' ? item.id : undefined
@@ -88,16 +97,10 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
     {item.files && <FileChips files={item.files} />}
   </>
   const isUser = item.role === 'user'
-  return (
-    <motion.article
-      initial={reduced ? false : isUser ? { opacity: 0, y: 36, scale: .84 } : { opacity: 0, y: 4 }}
-      animate={isUser ? { opacity: 1, y: 0, scale: 1 } : { opacity: 1, y: 0 }}
-      transition={reduced ? { duration: 0 } : isUser ? { ...pop, opacity: { duration: .16 } } : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-      style={isUser ? { originX: 1, originY: 1 } : undefined}
-      className={`timeline-item message-item timeline-${item.role}${isEditing ? ' is-editing' : ''}`}
-      data-item-id={itemKey}
-      aria-label={`${item.role === 'user' ? '你' : APP_NAME}，${factStatusText[item.status]}`}
-    >
+  const articleClass = `timeline-item message-item timeline-${item.role}${isEditing ? ' is-editing' : ''}`
+  const articleLabel = `${item.role === 'user' ? '你' : APP_NAME}，${factStatusText[item.status]}`
+  const articleBody = (
+    <>
       {item.role === 'user' && item.annotations && <SentAnnotations annotations={item.annotations} defaultExpanded={!hasBubbleContent} />}
       {isEditing && sessionId && onEditCancel ? (
         <InlineMessageEditor
@@ -140,6 +143,22 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
         </div>
       )}
       {item.role === 'assistant' && <TurnEndTime at={item.at} />}
+    </>
+  )
+  if (!shouldAnimate) {
+    return <article className={articleClass} data-item-id={itemKey} aria-label={articleLabel}>{articleBody}</article>
+  }
+  return (
+    <motion.article
+      initial={isUser ? { opacity: 0, y: 36, scale: .84 } : { opacity: 0, y: 4 }}
+      animate={isUser ? { opacity: 1, y: 0, scale: 1 } : { opacity: 1, y: 0 }}
+      transition={isUser ? { ...pop, opacity: { duration: .16 } } : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+      style={isUser ? { originX: 1, originY: 1 } : undefined}
+      className={articleClass}
+      data-item-id={itemKey}
+      aria-label={articleLabel}
+    >
+      {articleBody}
     </motion.article>
   )
 })
@@ -176,8 +195,7 @@ function InlineMessageEditor({ sessionId, message, attachments, onCancel }: {
   const { actionErrors, pendingActions } = useAppStore(['actionErrors', 'pendingActions'])
   const busy = pendingActions.has(pendingKey('session.rewind', origin))
   const failure = actionErrors[origin]
-  const hasNonText = (message.images?.length ?? 0) > 0 || (message.files?.length ?? 0) > 0 || (message.annotations?.length ?? 0) > 0
-  const canSend = !busy && (draft.trim() !== '' || hasNonText)
+  const canSend = !busy && (draft.trim() !== '' || hasMessageAttachments(message))
 
   useEffect(() => {
     appStore.clearError(origin)
@@ -240,8 +258,9 @@ function InlineMessageEditor({ sessionId, message, attachments, onCancel }: {
   )
 }
 
-function ActivityCard({ group, itemKey, cwd, userHome, sessionId, onDisclosureChange }: Omit<Props, 'item'> & { group: ActivityGroup }) {
+function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter = true, onDisclosureChange }: Omit<Props, 'item'> & { group: ActivityGroup }) {
   const reduced = useReducedMotion()
+  const [shouldAnimate] = useState(() => animateEnter && !reduced)
   const { stepsDefaultExpanded } = useAppStore(['stepsDefaultExpanded'])
   const [collapsed, setCollapsed] = useState(!stepsDefaultExpanded)
   useEffect(() => {
@@ -257,15 +276,8 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, onDisclosureCh
   const headerOnly = soloRow !== null && (soloRow.type === 'typing' || (soloRow.type === 'terminal' && soloRow.status === 'interrupted'))
   const collapsible = stepCount > 0
 
-  return (
-    <motion.section
-      initial={reduced ? false : { opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={reduced ? { duration: 0 } : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-      className="timeline-item activity-card"
-      data-item-id={itemKey}
-      aria-label={label}
-    >
+  const cardInner = (
+    <>
       <div className="activity-card-head">
         {collapsible ? (
           <button type="button" className="activity-card-header" aria-expanded={!collapsed} {...guard(() => setCollapsed(value => !value))}>
@@ -281,25 +293,48 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, onDisclosureCh
       {!headerOnly && (
         <div className={`content-disclosure${!collapsed || !collapsible ? ' is-open' : ''}`} inert={collapsible && collapsed} aria-hidden={collapsible && collapsed}>
           <div className="activity-card-body">
-            <AnimatePresence initial={false}>
-              {group.rows.map(row => (
-                <motion.div
-                  key={row.key}
-                  className="activity-card-row"
-                  initial={reduced ? false : { height: 0 }}
-                  animate={{ height: 'auto' }}
-                  exit={reduced || row.item.type === 'typing' ? undefined : { opacity: 0, height: 0 }}
-                  transition={reduced ? { duration: 0 } : {
-                    height: { duration: 0.2, ease: [0.23, 1, 0.32, 1] },
-                  }}
-                >
+            {shouldAnimate ? (
+              <AnimatePresence initial={false}>
+                {group.rows.map(row => (
+                  <motion.div
+                    key={row.key}
+                    className="activity-card-row"
+                    initial={{ height: 0 }}
+                    animate={{ height: 'auto' }}
+                    exit={row.item.type === 'typing' ? undefined : { opacity: 0, height: 0 }}
+                    transition={{ height: { duration: 0.2, ease: [0.23, 1, 0.32, 1] } }}
+                  >
+                    <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
+                  </motion.div>
+                ))}
+              </AnimatePresence>
+            ) : (
+              group.rows.map(row => (
+                <div key={row.key} className="activity-card-row">
                   <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
-                </motion.div>
-              ))}
-            </AnimatePresence>
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}
+    </>
+  )
+
+  if (!shouldAnimate) {
+    return <section className="timeline-item activity-card" data-item-id={itemKey} aria-label={label}>{cardInner}</section>
+  }
+
+  return (
+    <motion.section
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+      className="timeline-item activity-card"
+      data-item-id={itemKey}
+      aria-label={label}
+    >
+      {cardInner}
     </motion.section>
   )
 }

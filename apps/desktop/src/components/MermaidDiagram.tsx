@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useId, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import type { Mermaid } from 'mermaid'
 import { Check, Ellipsis, Maximize2 } from 'lucide-react'
-import { useSelectionGuard } from '../interactions'
-import { DiagramViewer, interceptSvgLinkClick } from './DiagramViewer'
+import { interceptSvgLinkClick, useSelectionGuard, useTimedFlag } from '../interactions'
 import { Menu } from './Menu'
+
+const DiagramViewer = lazy(() => import('./DiagramViewer').then(module => ({ default: module.DiagramViewer })))
 
 let loading: Promise<Mermaid> | null = null
 function loadMermaid(): Promise<Mermaid> {
@@ -59,7 +60,7 @@ export function MermaidDiagram({ code, fallback }: { code: string; fallback: Rea
   const [viewing, setViewing] = useState(false)
   const [showCode, setShowCode] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useTimedFlag(1200)
   const menuButton = useRef<HTMLButtonElement>(null)
   const selectionGuard = useSelectionGuard()
   useEffect(() => {
@@ -80,11 +81,6 @@ export function MermaidDiagram({ code, fallback }: { code: string; fallback: Rea
     }).catch(() => {})
     return () => { active = false }
   }, [code, id])
-  useEffect(() => {
-    if (!copied) return
-    const timer = setTimeout(() => setCopied(false), 1200)
-    return () => clearTimeout(timer)
-  }, [copied])
   if (diagram === null) return fallback
   const open = () => setViewing(true)
   const copy = () => { void navigator.clipboard.writeText(code).then(() => setCopied(true), () => setShowCode(true)) }
@@ -108,6 +104,6 @@ export function MermaidDiagram({ code, fallback }: { code: string; fallback: Rea
       { id: 'copy', label: '复制代码', onSelect: copy },
       { id: 'code', label: showCode ? '隐藏代码' : '查看代码', onSelect: () => setShowCode(shown => !shown) },
     ]} />}
-    {viewing && <DiagramViewer {...diagram} style={paletteStyle(code)} onClose={() => setViewing(false)} />}
+    {viewing && <Suspense fallback={null}><DiagramViewer {...diagram} style={paletteStyle(code)} onClose={() => setViewing(false)} /></Suspense>}
   </>
 }

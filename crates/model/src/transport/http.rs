@@ -50,18 +50,50 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
 
 const PROVIDER_CONNECT_TIMEOUT_SECONDS: u64 = 30;
 
-pub(crate) fn provider_client() -> Result<reqwest::Client, ProviderError> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
+pub(crate) fn cached_client(
+    slot: &std::sync::OnceLock<reqwest::Client>,
+    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    map_error: impl FnOnce(reqwest::Error) -> ProviderError,
+) -> Result<reqwest::Client, ProviderError> {
+    if let Some(client) = slot.get() {
         return Ok(client.clone());
     }
-    let client = client_builder()
-        .no_gzip()
-        .connect_timeout(Duration::from_secs(PROVIDER_CONNECT_TIMEOUT_SECONDS))
-        .read_timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECONDS))
-        .build()
-        .map_err(provider_transport_error)?;
-    Ok(CLIENT.get_or_init(|| client).clone())
+    let client = configure(client_builder()).build().map_err(map_error)?;
+    Ok(slot.get_or_init(|| client).clone())
+}
+
+pub(crate) fn provider_client() -> Result<reqwest::Client, ProviderError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    cached_client(
+        &CLIENT,
+        |builder| {
+            builder
+                .no_gzip()
+                .connect_timeout(Duration::from_secs(PROVIDER_CONNECT_TIMEOUT_SECONDS))
+                .read_timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECONDS))
+        },
+        provider_transport_error,
+    )
+}
+
+pub(crate) async fn read_http_error(
+    mut error: ProviderError,
+    response: reqwest::Response,
+    api_key: &str,
+    cancellation: &CancellationToken,
+    format_read_error: impl FnOnce(reqwest::Error) -> String,
+) -> ProviderError {
+    match read_bounded_body(response, MAX_HTTP_ERROR_BODY_BYTES, Some(cancellation)).await {
+        Ok(body) => {
+            crate::error::apply_provider_error_body(&mut error, &body, api_key);
+            error
+        }
+        Err(BoundedBodyReadError::Cancelled) => provider_cancelled_error(),
+        Err(BoundedBodyReadError::Transport(read_error)) => {
+            error.message.push_str(&format_read_error(read_error));
+            error
+        }
+    }
 }
 
 pub(crate) fn apply_provider_auth(

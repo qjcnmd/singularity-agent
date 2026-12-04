@@ -20,8 +20,7 @@ pub fn estimate_tool_tokens<'a>(tools: impl IntoIterator<Item = &'a ToolDefiniti
     if tools.is_empty() {
         return 0;
     }
-    app_core::estimate_tokens_of(&serde_json::to_string(&tools).expect("tool definitions are serializable"))
-        + 4
+    app_core::estimate_json_tokens(&tools) + 4
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -105,7 +105,7 @@ impl CaptureState {
 
     pub(super) fn will_write_disk(&self, text: &str) -> bool {
         match &self.spill {
-            Some(Ok(_)) => return true,
+            Some(Ok(spill)) => return spill.file.buffer().len() + text.len() >= spill.file.capacity(),
             Some(Err(_)) => return false,
             None => {}
         }
@@ -186,8 +186,10 @@ impl CaptureState {
         if self.spill.is_none() && self.is_truncated() {
             self.spill = Some(SpillWriter::create(&self.directory, &self.tail));
         }
-        if self.tail.len() > INTERNAL_TAIL_MAX_BYTES {
-            self.tail = truncate_string_to_bytes_from_end(&self.tail, INTERNAL_TAIL_MAX_BYTES);
+        // Trimming only past twice the limit keeps the retained suffix at least the limit while amortizing the copy.
+        if self.tail.len() > INTERNAL_TAIL_MAX_BYTES * 2 {
+            let start = self.tail.ceil_char_boundary(self.tail.len() - INTERNAL_TAIL_MAX_BYTES);
+            self.tail.drain(..start);
         }
     }
 
@@ -243,10 +245,7 @@ impl CaptureState {
         (content, note, snapshot)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by property tests for direct CaptureState bounds")
-    )]
+    #[cfg(test)]
     pub(crate) fn finish(self) -> (String, Option<String>) {
         let (content, note, _) = self.finish_with_snapshot(false);
         (content, note)

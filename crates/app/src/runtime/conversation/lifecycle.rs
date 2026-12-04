@@ -41,7 +41,13 @@ impl SessionActor {
         }
     }
 
-    fn settle(&mut self, source: SessionOperation, result: Result<TurnStatus, protocol::TurnErrorDetail>) {
+    fn settle(
+        &mut self,
+        source: SessionOperation,
+        result: Result<TurnStatus, protocol::TurnErrorDetail>,
+        latest_context: Option<crate::runtime::history::LatestContextUsage>,
+        summary: protocol::ThreadSummary,
+    ) {
         let failed = matches!(&result, Err(_) | Ok(TurnStatus::Failed));
         let failure = result.err().map(|error| SessionFailure { source, error });
         if failed {
@@ -53,18 +59,10 @@ impl SessionActor {
         self.view.activity = Activity::default();
         self.state.compacting = false;
         self.state.turn = TurnLifecycle::Idle;
-        let (context_usage, summary) = {
-            let writer = lock_writer(&self.resources.writer);
-            let data = writer.data();
-            (
-                crate::runtime::history::context_usage(
-                    data.entries(),
-                    &self.state.model,
-                    self.state.last_context_window,
-                ),
-                data.summary().clone(),
-            )
-        };
+        let context_usage = latest_context
+            .and_then(|latest| latest.resolve(&self.state.model, self.state.last_context_window));
+        self.view.context_usage = context_usage.clone();
+        self.view.summary = summary.clone();
         let payload = self.runtime_with_context_usage(context_usage);
         self.publish(StreamEvent::SessionSettled {
             session_id: self.thread_id.clone(),
@@ -146,7 +144,16 @@ impl SessionActor {
                 SessionOperation::Turn => resources.run_single_turn(&operation, &mailbox, &mut emit).await,
                 SessionOperation::Compaction => resources.compact_thread(&operation, &mut emit).await,
             };
-            let _ = mailbox.send(Command::Run(Box::new(move |actor| actor.settle(source, result))));
+            let (latest_context, summary) = tokio::task::spawn_blocking(move || {
+                let writer = lock_writer(&resources.writer);
+                let data = writer.data();
+                (crate::runtime::history::latest_context_usage(data.entries()), data.summary().clone())
+            })
+            .await
+            .expect("session settle snapshot completes while the runtime is running");
+            let _ = mailbox.send(Command::Run(Box::new(move |actor| {
+                actor.settle(source, result, latest_context, summary);
+            })));
         });
     }
 
@@ -181,21 +188,25 @@ impl SessionActor {
                 operation.started_at =
                     Some(writer.rewind_before_message(&message_id, operation.turn_id.clone(), &input)?);
                 let data = writer.data();
+                let summary = data.summary().clone();
                 let usage = crate::runtime::history::session_usage(data.entries());
                 let context_usage = crate::runtime::history::context_usage(
                     data.entries(),
                     &operation.selection,
                     context_window,
                 );
-                let history = crate::runtime::history::read_thread_history(data);
+                let mut projector = resources.history_cache.lock().expect("history cache lock poisoned");
+                projector.reset();
+                let history = projector.sync(data);
+                drop(projector);
                 drop(writer);
                 resources.bash_tasks.reload_recorded();
-                Ok((operation, usage, context_usage, history))
+                Ok((operation, usage, context_usage, summary, history))
             },
             |actor, outcome| {
-                let result = outcome.and_then(|(operation, usage, context_usage, history)| {
+                let result = outcome.and_then(|(operation, usage, context_usage, summary, history)| {
                     actor.reset_branch_runtime(usage);
-                    actor.publish_summary();
+                    actor.publish_summary(summary);
                     let history = history.inspect_err(|_| actor.publish_changed())?;
                     actor.state.auto_resume = true;
                     actor.begin_operation(&operation);
@@ -220,11 +231,12 @@ impl SessionActor {
         let old_context_window = self.state.last_context_window;
         self.write(
             move |resources| {
-                let (switched, selection, usage, context_usage, context_window, history) = {
+                let (switched, selection, summary, usage, context_usage, context_window, history) = {
                     let mut writer = lock_writer(&resources.writer);
                     let switched = writer.switch_branch(&entry_id)?;
                     let data = writer.data();
                     let selection = data.latest_selection().clone();
+                    let summary = data.summary().clone();
                     let context_window = if switched {
                         resources.models.context_window(&selection)
                     } else {
@@ -233,20 +245,19 @@ impl SessionActor {
                     let usage = switched.then(|| crate::runtime::history::session_usage(data.entries()));
                     let context_usage =
                         crate::runtime::history::context_usage(data.entries(), &selection, context_window);
-                    (
-                        switched,
-                        selection,
-                        usage,
-                        context_usage,
-                        context_window,
-                        crate::runtime::history::read_thread_history(data),
-                    )
+                    let mut projector = resources.history_cache.lock().expect("history cache lock poisoned");
+                    if switched {
+                        projector.reset();
+                    }
+                    let history = projector.sync(data);
+                    (switched, selection, summary, usage, context_usage, context_window, history)
                 };
                 if switched {
                     resources.bash_tasks.reload_recorded();
                 }
                 Ok::<_, agent::session::SessionError>((
                     selection,
+                    summary,
                     usage,
                     context_usage,
                     context_window,
@@ -254,18 +265,19 @@ impl SessionActor {
                 ))
             },
             |actor, outcome| {
-                let result =
-                    outcome.and_then(|(selection, usage, context_usage, context_window, history)| {
+                let result = outcome.and_then(
+                    |(selection, summary, usage, context_usage, context_window, history)| {
                         if let Some(usage) = usage {
                             actor.state.model = selection;
                             actor.state.last_context_window = context_window;
                             actor.state.auto_resume = true;
                             actor.reset_branch_runtime(usage);
-                            actor.publish_summary();
+                            actor.publish_summary(summary);
                             actor.publish_changed();
                         }
                         Ok(actor.finish_read(context_usage, history?))
-                    });
+                    },
+                );
                 let _ = reply.send(result.map_err(Into::into));
             },
         );

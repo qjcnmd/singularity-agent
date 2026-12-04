@@ -7,7 +7,7 @@ export interface FileTab {
   opened: number
 }
 
-export interface FileTabState {
+interface FileTabState {
   fileTabs: readonly FileTab[]
   activeFileTab: string | null
 }
@@ -42,7 +42,7 @@ export function openChangedFilesTab(
   return upsertFileTab(state, { id, path: cwd, cwd, title: 'Changes', mode: 'changes', focusPath, opened: 0 })
 }
 
-export function filterFileTabs(
+function filterFileTabs(
   state: FileTabState,
   keep: (tab: FileTab) => boolean,
 ): FileTabState | null {

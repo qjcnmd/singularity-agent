@@ -76,6 +76,9 @@ export class SessionStore {
   readonly transport = new RpcClient(frame => this.onFrame(frame))
   protected readonly drafts = new DraftStore(this.transport, drafts => this.patch({ drafts }))
   private queuedFrames: StreamEnvelope[] = []
+  private pendingDelta: (Extract<StreamEnvelope, { type: 'turn_event' }> & {
+    payload: Extract<Extract<StreamEnvelope, { type: 'turn_event' }>['payload'], { method: 'item/textDelta' }>
+  }) | null = null
 
   private resyncing: Promise<void> | null = null
   protected selectionRequest = 0
@@ -117,6 +120,7 @@ export class SessionStore {
   }
 
   async selectSession(sessionId: string): Promise<void> {
+    this.commitPendingDelta()
     const workspaceRoot = Object.entries(this.state.bootstrap?.sessionsByWorkspace ?? {})
       .find(([, sessions]) => sessions.some(session => session.threadId === sessionId))?.[0]
     if (workspaceRoot === undefined) return
@@ -132,6 +136,7 @@ export class SessionStore {
   }
 
   newTask(workspaceRoot = this.state.selectedWorkspaceRoot): void {
+    this.commitPendingDelta()
     if (workspaceRoot === null) return
     this.selectionRequest += 1
     this.latestRead = null
@@ -208,7 +213,43 @@ export class SessionStore {
     this.applyFrame(frame)
   }
 
+  private commitPendingDelta(): void {
+    const delta = this.pendingDelta
+    if (delta === null) return
+    this.pendingDelta = null
+    this.applySync(reduceStream(this.state, delta), true)
+  }
+
   private applyFrame(frame: StreamEnvelope): void {
+    if (frame.type === 'turn_event' && frame.payload.method === 'item/textDelta') {
+      const pending = this.pendingDelta
+      const baseRevision = pending?.revision ?? this.state.revision
+      if (frame.revision <= baseRevision) return
+      const payload = frame.payload
+      const prevPhase = this.state.liveSessions[frame.sessionId]?.phase
+      if (prevPhase === payload.phase) {
+        if (pending !== null
+          && pending.sessionId === frame.sessionId
+          && pending.payload.turnId === payload.turnId
+          && pending.payload.phase === payload.phase
+          && pending.payload.params.itemId === payload.params.itemId
+          && pending.payload.params.thinking === payload.params.thinking) {
+          this.pendingDelta = {
+            ...frame,
+            payload: {
+              ...payload,
+              params: { ...payload.params, delta: pending.payload.params.delta + payload.params.delta },
+            },
+          }
+          return
+        }
+        this.commitPendingDelta()
+        this.pendingDelta = { ...frame, payload }
+        this.notification ??= requestAnimationFrame(this.notify)
+        return
+      }
+    }
+    this.commitPendingDelta()
     if (frame.type === 'ready') {
       void this.resync()
       return
@@ -229,6 +270,7 @@ export class SessionStore {
   }
 
   resync(): Promise<void> {
+    this.commitPendingDelta()
     if (this.resyncing !== null) return this.resyncing
     this.patch({ bootstrapLoad: { status: 'loading', error: null } })
     this.resyncing = (async () => {
@@ -305,6 +347,7 @@ export class SessionStore {
   }
 
   protected applyRewoundSession(result: SessionReadResult): void {
+    this.commitPendingDelta()
     const id = result.history.summary.threadId
     if (this.state.selectedSessionId === id) {
       const accepted = acceptSessionRead(this.state, result)
@@ -362,6 +405,11 @@ export class SessionStore {
   private readonly notify = (): void => {
     if (this.notification !== null) cancelAnimationFrame(this.notification)
     this.notification = null
+    this.commitPendingDelta()
+    if (this.notification !== null) {
+      cancelAnimationFrame(this.notification)
+      this.notification = null
+    }
     for (const listener of this.listeners) listener()
   }
 

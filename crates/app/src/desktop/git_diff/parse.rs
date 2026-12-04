@@ -2,8 +2,12 @@ use std::collections::BTreeMap;
 
 use protocol::{ChangedFile, ChangedFileStatus};
 
-const MAX_DIFF_BYTES: usize = 200 * 1024;
+pub(super) const MAX_DIFF_BYTES: usize = 200 * 1024;
 const MAX_DIFF_LINES: usize = 2_000;
+const BINARY_DIFF_MESSAGE: &str = "二进制文件已变更，暂不支持文本差异对比。";
+const EMPTY_TEXT_DIFF_MESSAGE: &str = "无文本内容差异（空文件或文件模式变更）。";
+const NO_CHANGES_MESSAGE: &str = "该文件当前无改动。";
+const TRUNCATED_MARKER: &str = "[Diff truncated]\n";
 
 pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, ChangedFile>) {
     let parse_count = |s: &str| s.parse::<u64>().ok().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
@@ -76,10 +80,10 @@ pub(super) fn count_lines_in_bytes(bytes: &[u8]) -> u32 {
 
 pub(super) fn format_untracked_bytes(bytes: &[u8], truncated_file: bool) -> String {
     if bytes.contains(&0) {
-        return "二进制文件已变更，暂不支持文本差异对比。".to_owned();
+        return BINARY_DIFF_MESSAGE.to_owned();
     }
     if bytes.is_empty() {
-        return "无文本内容差异（空文件或文件模式变更）。".to_owned();
+        return EMPTY_TEXT_DIFF_MESSAGE.to_owned();
     }
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.split_terminator('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
@@ -96,19 +100,24 @@ pub(super) fn format_untracked_bytes(bytes: &[u8], truncated_file: bool) -> Stri
         output.push('\n');
     }
     if truncated {
-        output.push_str("[Diff truncated]\n");
+        output.push_str(TRUNCATED_MARKER);
     }
     output
 }
 
-pub(super) fn format_git_diff(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return "该文件当前无改动。".to_owned();
+pub(super) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
+    if raw.trim().is_empty() && !truncated_stream {
+        return NO_CHANGES_MESSAGE.to_owned();
     }
-    let (mut in_hunks, mut is_binary, mut truncated) = (false, false, false);
+    let body = if truncated_stream && !raw.ends_with('\n') {
+        raw.rfind('\n').map_or(raw, |idx| &raw[..=idx])
+    } else {
+        raw
+    };
+    let (mut in_hunks, mut is_binary, mut buf_full, mut truncated) = (false, false, false, truncated_stream);
     let (mut added, mut deleted, mut hunk_lines) = (0u32, 0u32, 0usize);
     let mut hunk_buf = String::new();
-    for line in raw.lines() {
+    for line in body.lines() {
         if !in_hunks {
             if line.starts_with("@@ ") {
                 in_hunks = true;
@@ -126,8 +135,9 @@ pub(super) fn format_git_diff(raw: &str) -> String {
         } else if line.starts_with('-') {
             deleted = deleted.saturating_add(1);
         }
-        if !truncated {
+        if !buf_full {
             if hunk_lines >= MAX_DIFF_LINES || hunk_buf.len() + line.len() + 1 > MAX_DIFF_BYTES {
+                buf_full = true;
                 truncated = true;
             } else {
                 hunk_buf.push_str(line);
@@ -137,13 +147,13 @@ pub(super) fn format_git_diff(raw: &str) -> String {
         }
     }
     if is_binary {
-        "二进制文件已变更，暂不支持文本差异对比。".to_owned()
+        BINARY_DIFF_MESSAGE.to_owned()
     } else if !in_hunks {
-        "无文本内容差异（空文件或文件模式变更）。".to_owned()
+        EMPTY_TEXT_DIFF_MESSAGE.to_owned()
     } else {
         let mut out = format!("+{added} -{deleted}\n{hunk_buf}");
         if truncated {
-            out.push_str("[Diff truncated]\n");
+            out.push_str(TRUNCATED_MARKER);
         }
         out
     }

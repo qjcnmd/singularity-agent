@@ -104,7 +104,7 @@ async fn git_diff_and_rewind_invariants() {
     // Rename after turn 2 to verify rewind preserves ThreadName and ThreadSettings.
     client.rpc_ok("session.rename", json!({ "sessionId": s_git, "name": "Keep Title" })).await;
 
-    let before_rewind = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
+    let before_rewind = client.read_session(&s_git).await;
     let turns = before_rewind.pointer("/history/turns").and_then(Value::as_array).expect("turns");
     assert_eq!(turns.len(), 2);
     let turn2_items = turns[1].get("items").and_then(Value::as_array).expect("turn 2 items");
@@ -158,15 +158,10 @@ async fn git_diff_and_rewind_invariants() {
         .find(|f| f.get("path").and_then(Value::as_str) == Some("mv_old.txt"))
         .expect("mv_old.txt entry");
     assert_eq!(mv_old_entry.get("status").and_then(Value::as_str), Some("deleted"));
-    let mv_old_diff = client
-        .rpc_ok("session.fileDiff", json!({ "workspaceRoot": ws, "path": "mv_old.txt" }))
-        .await;
-    assert!(mv_old_diff.get("output").and_then(Value::as_str).unwrap_or_default().contains("-old1"));
+    let mv_old_diff = client.file_diff(&ws, "mv_old.txt").await;
+    assert!(mv_old_diff.contains("-old1"));
 
-    let bracket_diff = client
-        .rpc_ok("session.fileDiff", json!({ "workspaceRoot": ws, "path": "src/[id]/page.ts" }))
-        .await;
-    let bracket_out = bracket_diff.get("output").and_then(Value::as_str).unwrap_or_default();
+    let bracket_out = client.file_diff(&ws, "src/[id]/page.ts").await;
     assert!(
         bracket_out.contains("+export const id = 2") && !bracket_out.contains("export const i = 2"),
         "literal pathspec must not glob src/i/page.ts: {bracket_out}"
@@ -187,25 +182,16 @@ async fn git_diff_and_rewind_invariants() {
             .is_some_and(|arr| arr.iter().any(|f| f.get("path").and_then(Value::as_str) == Some("am.txt"))),
         "unborn AM file must appear in changedFiles: {unborn_changed}"
     );
-    let unborn_diff = client
-        .rpc_ok("session.fileDiff", json!({ "workspaceRoot": unborn_ws, "path": "am.txt" }))
-        .await;
-    let am_diff = unborn_diff.get("output").and_then(Value::as_str).unwrap_or_default();
+    let am_diff = client.file_diff(&unborn_ws, "am.txt").await;
     assert!(
         am_diff.contains("+staged") && am_diff.contains("+worktree"),
         "unborn AM file must reflect working tree content: {am_diff}"
     );
 
-    let diff = client
-        .rpc_ok("session.fileDiff", json!({ "workspaceRoot": ws, "path": "tracked.txt" }))
-        .await;
-    let diff_out = diff.get("output").and_then(Value::as_str).unwrap_or_default();
+    let diff_out = client.file_diff(&ws, "tracked.txt").await;
     assert!(diff_out.contains("-v1") && diff_out.contains("+v2"), "unexpected diff: {diff_out}");
 
-    let untracked_diff = client
-        .rpc_ok("session.fileDiff", json!({ "workspaceRoot": ws, "path": "extra.txt" }))
-        .await;
-    let untracked_out = untracked_diff.get("output").and_then(Value::as_str).unwrap_or_default();
+    let untracked_out = client.file_diff(&ws, "extra.txt").await;
     assert!(untracked_out.contains("+extra"), "unexpected untracked diff: {untracked_out}");
 
     // Failed turn with a queued steering input clears unconsumed input so rewind & workspace.remove work.
@@ -223,7 +209,7 @@ async fn git_diff_and_rewind_invariants() {
     client.submit(&s_git, "stale steering input").await;
     fail_gate.notify_one();
     client.wait_settled(&s_git).await;
-    let after_fail = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
+    let after_fail = client.read_session(&s_git).await;
     assert_eq!(
         after_fail.pointer("/runtime/pendingMessages").and_then(Value::as_array).map(Vec::len),
         Some(0),
@@ -247,7 +233,7 @@ async fn git_diff_and_rewind_invariants() {
         !invalid_err.is_empty(),
         "missing attachment must fail rewind before changing the active branch"
     );
-    let untouched = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
+    let untouched = client.read_session(&s_git).await;
     assert_eq!(
         untouched.pointer("/history/turns").and_then(Value::as_array).map(Vec::len),
         Some(3),
@@ -284,7 +270,7 @@ async fn git_diff_and_rewind_invariants() {
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("image"))),
         "session.rewind keepImageIds must forward the stored image to the model without re-uploading base64"
     );
-    let after_edit = client.rpc_ok("session.read", json!({ "sessionId": s_git })).await;
+    let after_edit = client.read_session(&s_git).await;
     let edited_turns = after_edit.pointer("/history/turns").and_then(Value::as_array).expect("edited turns");
     assert_eq!(edited_turns.len(), 2, "edited session must contain turn 1 plus replacement turn 2");
     let kept_img = &edited_turns[1]["items"][0]["images"][0];

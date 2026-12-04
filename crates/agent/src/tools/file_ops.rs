@@ -97,10 +97,19 @@ struct DiffReport {
     display_output: String,
 }
 
+fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    let stripped = app_core::strip_utf8_bom(text);
+    if stripped.contains("\r\n") {
+        std::borrow::Cow::Owned(stripped.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(stripped)
+    }
+}
+
 fn compute_diff(before: &str, after: &str) -> DiffReport {
-    let before = app_core::strip_utf8_bom(before).replace("\r\n", "\n");
-    let after = app_core::strip_utf8_bom(after).replace("\r\n", "\n");
-    let diff = TextDiff::from_lines(&before, &after);
+    let before = normalize_line_endings(before);
+    let after = normalize_line_endings(after);
+    let diff = TextDiff::from_lines(&*before, &*after);
     let (mut added, mut deleted) = (0, 0);
     for change in diff.iter_all_changes() {
         match change.tag() {

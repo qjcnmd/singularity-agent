@@ -324,12 +324,12 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
             );
         }
 
-        let before_restart = client.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+        let before_restart = client.read_session(&session_id).await;
         server.assert_no_protocol_violations();
         client.shutdown().await;
 
         let mut restarted = BackendClient::spawn(&env.home).await;
-        let bootstrap = restarted.rpc_ok("app.bootstrap", json!({})).await;
+        let bootstrap = restarted.bootstrap().await;
         let has_session = bootstrap
             .get("sessionsByWorkspace")
             .and_then(Value::as_object)
@@ -341,7 +341,7 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
             .any(|id| id == session_id);
         assert!(has_session, "{protocol}: restarted bootstrap must list session");
 
-        let after_restart = restarted.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+        let after_restart = restarted.read_session(&session_id).await;
         assert_eq!(
             before_restart.pointer("/history/turns"),
             after_restart.pointer("/history/turns"),
@@ -729,7 +729,7 @@ async fn builtin_workspace_tools_and_attachments() {
     let attach_req = server.model_requests().last().expect("attach req").body.to_string();
     assert!(attach_req.contains("attached.txt"), "attachment path must be delivered to model");
 
-    let read_before = client.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let read_before = client.read_session(&session_id).await;
     let has_valid_todo = read_before
         .pointer("/history/turns/0/items")
         .and_then(Value::as_array)
@@ -787,7 +787,7 @@ async fn builtin_workspace_tools_and_attachments() {
         data_url.as_str().is_some_and(|s| s.starts_with("data:image/png;base64,")),
         "restarted backend must serve persisted image"
     );
-    let after_restart = restarted.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let after_restart = restarted.read_session(&session_id).await;
     assert!(
         after_restart.to_string().contains("attached.txt"),
         "restarted backend must preserve attached file metadata"

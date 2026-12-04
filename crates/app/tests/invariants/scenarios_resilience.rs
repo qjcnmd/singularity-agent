@@ -85,7 +85,7 @@ async fn stream_fault_recovery_and_truncation_invariants() {
             .any(|e| e.pointer("/payload/method").and_then(Value::as_str) == Some("message/discarded")),
         "retry after partial output must emit message/discarded"
     );
-    let read1 = client.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let read1 = client.read_session(&session_id).await;
     let read1_text = read1.to_string();
     assert!(read1_text.contains("CLEAN_RECOVERED_ANSWER"));
     assert!(
@@ -276,15 +276,15 @@ async fn abort_delete_persistence_and_focus_invariants() {
     assert!(!leaked_delta, "non-focused session must suppress high-frequency TextDelta frames");
 
     client.rpc_ok("workspace.remove", json!({ "workspaceRoot": ws })).await;
-    let boot_removed = client.rpc_ok("app.bootstrap", json!({})).await;
+    let boot_removed = client.bootstrap().await;
     assert!(
         boot_removed.get("workspaces").and_then(Value::as_array).is_some_and(Vec::is_empty),
         "removed workspace must disappear from bootstrap"
     );
-    client.rpc_ok("session.read", json!({ "sessionId": s_abort })).await;
+    client.read_session(&s_abort).await;
 
     client.rpc_ok("workspace.add", json!({ "root": ws })).await;
-    let boot_readded = client.rpc_ok("app.bootstrap", json!({})).await;
+    let boot_readded = client.bootstrap().await;
     assert!(
         boot_readded.to_string().contains(&s_abort),
         "re-adding workspace must restore historical sessions in bootstrap"
@@ -300,14 +300,14 @@ async fn abort_delete_persistence_and_focus_invariants() {
     client.shutdown().await;
 
     let mut restarted = BackendClient::spawn(&env.home).await;
-    let history = restarted.rpc_ok("session.read", json!({ "sessionId": s_abort })).await;
+    let history = restarted.read_session(&s_abort).await;
     assert!(history.to_string().contains("CONTINUED_AFTER_TOOL_AND_QUESTION_ABORTS"));
-    let boot = restarted.rpc_ok("app.bootstrap", json!({})).await;
+    let boot = restarted.bootstrap().await;
     assert_eq!(boot["drafts"][&s_abort]["text"], "unsent");
     assert_eq!(boot["uiPrefs"]["theme"], "dark");
     assert_eq!(boot["uiPrefs"]["selectedSessionId"], s_abort);
     restarted.rpc_ok("app.removeDrafts", json!({ "sessionKeys": [s_abort] })).await;
-    let boot = restarted.rpc_ok("app.bootstrap", json!({})).await;
+    let boot = restarted.bootstrap().await;
     assert!(boot["drafts"][&s_abort].is_null());
     restarted.shutdown().await;
 }
@@ -349,7 +349,7 @@ async fn session_cache_lru_eviction_invariants() {
         assert_eq!(settled.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
         let _ = client.drain_events();
         if idx == 1 {
-            let before = client.rpc_ok("session.read", json!({ "sessionId": id })).await;
+            let before = client.read_session(&id).await;
             assert!(
                 before.get("context").is_some_and(|v| !v.is_null()),
                 "active cached session should retain loaded context before eviction"
@@ -360,7 +360,7 @@ async fn session_cache_lru_eviction_invariants() {
         idle_ids.push(id);
     }
 
-    let full_boot = client.rpc_ok("app.bootstrap", json!({})).await;
+    let full_boot = client.bootstrap().await;
     let full_states = full_boot.get("sessionStates").and_then(Value::as_object).expect("full sessionStates");
     assert_eq!(full_states.len(), 16, "cache must hold all 16 sessions before overflow");
     assert!(
@@ -370,7 +370,7 @@ async fn session_cache_lru_eviction_invariants() {
     );
 
     // Refresh idle[0] so it becomes MRU while idle[1] becomes the LRU idle candidate.
-    let refreshed = client.rpc_ok("session.read", json!({ "sessionId": idle_ids[0] })).await;
+    let refreshed = client.read_session(&idle_ids[0]).await;
     assert!(
         refreshed.get("context").is_some_and(|v| !v.is_null()),
         "idle[0] must still be cached at cap 16"
@@ -385,7 +385,7 @@ async fn session_cache_lru_eviction_invariants() {
     let _ = client.drain_events();
     idle_ids.push(overflow_id);
 
-    let after_boot = client.rpc_ok("app.bootstrap", json!({})).await;
+    let after_boot = client.bootstrap().await;
     let after_states = after_boot
         .get("sessionStates")
         .and_then(Value::as_object)
@@ -400,14 +400,14 @@ async fn session_cache_lru_eviction_invariants() {
         !after_states.contains_key(&idle_ids[1]),
         "un-refreshed LRU session idle[1] must be evicted at exact capacity 16"
     );
-    let kept = client.rpc_ok("session.read", json!({ "sessionId": idle_ids[0] })).await;
+    let kept = client.read_session(&idle_ids[0]).await;
     assert!(
         kept.get("context").is_some_and(|v| !v.is_null()),
         "retained idle[0] must stay warm in cache"
     );
 
     // Busy session must remain intact in cache and complete cleanly once unblocked.
-    let busy_running = client.rpc_ok("session.read", json!({ "sessionId": busy_id })).await;
+    let busy_running = client.read_session(&busy_id).await;
     assert_eq!(
         busy_running.pointer("/runtime/phase").and_then(Value::as_str),
         Some("running"),
@@ -416,12 +416,12 @@ async fn session_cache_lru_eviction_invariants() {
     busy_gate.notify_one();
     let busy_settled = client.wait_settled(&busy_id).await;
     assert_eq!(busy_settled.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
-    let busy_done = client.rpc_ok("session.read", json!({ "sessionId": busy_id })).await;
+    let busy_done = client.read_session(&busy_id).await;
     assert!(busy_done.to_string().contains("BUSY_SESSION_ANSWER"));
 
     // Evicted LRU idle session must reopen cleanly from disk with full history and monotonic revision.
     let evicted_id = &idle_ids[1];
-    let reopened = client.rpc_ok("session.read", json!({ "sessionId": evicted_id })).await;
+    let reopened = client.read_session(evicted_id).await;
     assert!(
         reopened.get("context").is_some_and(Value::is_null),
         "evicted idle session must reopen cold from disk with lazily deferred context"
@@ -440,7 +440,7 @@ async fn session_cache_lru_eviction_invariants() {
     client.submit(evicted_id, "EVICTED_FOLLOWUP_PROMPT").await;
     let followup_settled = client.wait_settled(evicted_id).await;
     assert_eq!(followup_settled.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
-    let reopened_after = client.rpc_ok("session.read", json!({ "sessionId": evicted_id })).await;
+    let reopened_after = client.read_session(evicted_id).await;
     assert_eq!(
         reopened_after.pointer("/history/turns").and_then(Value::as_array).map(Vec::len),
         Some(2),
@@ -452,7 +452,7 @@ async fn session_cache_lru_eviction_invariants() {
         "follow-up turn must advance session revision monotonically ({rev_after} <= {rev_reopened})"
     );
 
-    let bootstrap = client.rpc_ok("app.bootstrap", json!({})).await;
+    let bootstrap = client.bootstrap().await;
     let listed_count = bootstrap
         .get("sessionsByWorkspace")
         .and_then(Value::as_object)

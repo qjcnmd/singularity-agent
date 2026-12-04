@@ -83,6 +83,20 @@ impl AppServer {
         )
     }
 
+    async fn mcp_mutate<T, F>(
+        self: &Arc<Self>,
+        workspace_root: Option<String>,
+        op: impl FnOnce(Arc<mcp::McpManager>, PathBuf) -> F,
+    ) -> Result<T, RpcError>
+    where
+        F: std::future::Future<Output = Result<T, mcp::McpError>>,
+    {
+        let cwd = self.mcp_directory(workspace_root).await?;
+        let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new)?;
+        self.invalidate_session_prefixes().await?;
+        Ok(result)
+    }
+
     pub(crate) async fn mcp_list(
         self: &Arc<Self>,
         workspace_root: Option<String>,
@@ -96,10 +110,8 @@ impl AppServer {
         workspace_root: Option<String>,
         server: protocol::McpServerInput,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
-        let cwd = self.mcp_directory(workspace_root).await?;
-        let result = self.mcp.save(server, &cwd).await.map_err(RpcError::new)?;
-        self.invalidate_session_prefixes().await?;
-        Ok(result)
+        self.mcp_mutate(workspace_root, |mcp, cwd| async move { mcp.save(server, &cwd).await })
+            .await
     }
 
     pub(crate) async fn mcp_remove(
@@ -107,10 +119,8 @@ impl AppServer {
         workspace_root: Option<String>,
         server_id: &str,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
-        let cwd = self.mcp_directory(workspace_root).await?;
-        let result = self.mcp.remove(server_id, &cwd).await.map_err(RpcError::new)?;
-        self.invalidate_session_prefixes().await?;
-        Ok(result)
+        self.mcp_mutate(workspace_root, |mcp, cwd| async move { mcp.remove(server_id, &cwd).await })
+            .await
     }
 
     pub(crate) async fn mcp_reconnect(
@@ -119,10 +129,11 @@ impl AppServer {
         server_id: &str,
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<protocol::McpServerState, RpcError> {
-        let cwd = self.mcp_directory(workspace_root).await?;
-        let result = self.mcp.reconnect(server_id, &cwd, shutdown).await.map_err(RpcError::new)?;
-        self.invalidate_session_prefixes().await?;
-        Ok(result)
+        self.mcp_mutate(
+            workspace_root,
+            |mcp, cwd| async move { mcp.reconnect(server_id, &cwd, shutdown).await },
+        )
+        .await
     }
 
     async fn invalidate_session_prefixes(&self) -> Result<(), RpcError> {
@@ -242,7 +253,7 @@ impl AppServer {
         conversation.read().await.map_err(storage_error)
     }
 
-    async fn open_conversation(
+    pub(super) async fn open_conversation(
         self: &Arc<Self>,
         session_id: &str,
         require_workspace: bool,
@@ -287,7 +298,7 @@ pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     tokio::task::spawn_blocking(work).await.expect("desktop worker completes")
 }
 
-fn conversation_error(error: ConversationError) -> RpcError {
+pub(super) fn conversation_error(error: ConversationError) -> RpcError {
     match error {
         ConversationError::Busy => session_busy(),
         other => RpcError::new(other),

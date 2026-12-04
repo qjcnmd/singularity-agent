@@ -407,7 +407,7 @@ async fn background_bash_resume_and_cleanup() {
     client.submit(&session_id, "start long job").await;
     client.wait_settled(&session_id).await;
 
-    let read = client.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let read = client.read_session(&session_id).await;
     let long_task_id = read
         .get("backgroundTasks")
         .and_then(Value::as_array)
@@ -551,7 +551,7 @@ async fn web_tools_http_boundary_invariants() {
         "redaction marker expected in error diagnostic: {err_text}"
     );
 
-    let history = client.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    let history = client.read_session(&session_id).await;
     assert!(
         !history.to_string().contains(web_secret),
         "persisted session history must never contain web search secret"
@@ -661,7 +661,7 @@ async fn model_remove_provider_invariants() {
     client.shutdown().await;
 
     let mut restarted = BackendClient::spawn(&env.home).await;
-    let boot = restarted.rpc_ok("app.bootstrap", json!({})).await;
+    let boot = restarted.bootstrap().await;
     assert_eq!(boot.pointer("/modelCatalog/error"), Some(&Value::Null));
     let reread = restarted.rpc_ok("model.read", json!({})).await;
     assert_eq!(provider_ids(&reread), vec!["secondary"]);
@@ -676,10 +676,7 @@ async fn model_remove_provider_invariants() {
         emptied.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
         Some(true)
     );
-    assert_eq!(
-        restarted.rpc_ok("app.bootstrap", json!({})).await.pointer("/modelCatalog/error"),
-        Some(&Value::Null)
-    );
+    assert_eq!(restarted.bootstrap().await.pointer("/modelCatalog/error"), Some(&Value::Null));
     restarted.shutdown().await;
 }
 

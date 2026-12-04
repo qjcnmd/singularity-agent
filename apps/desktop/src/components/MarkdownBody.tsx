@@ -1,18 +1,34 @@
-import { createContext, useContext, Children, isValidElement, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, createElement, useContext, Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useReducedMotion } from 'motion/react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
-import 'katex/dist/katex.min.css'
 import { appStore } from '../appStore'
 import { CodeTokens, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
+import { splitMarkdownBlocks } from '../markdownBlocks'
 import { CopyButton } from './CopyButton'
 import { MermaidDiagram } from './MermaidDiagram'
 
 export function MarkdownBody({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  return <Streaming.Provider value={streaming}><RenderedMarkdown text={useStreamedText(text, streaming)} /></Streaming.Provider>
+  const visible = useStreamedText(text, streaming)
+  const blocks = useMemo(() => (streaming ? splitMarkdownBlocks(visible) : null), [streaming, visible])
+  return (
+    <Streaming.Provider value={streaming}>
+      {blocks !== null ? (
+        blocks.map((block, index) => (
+          <MarkdownBlock key={index} text={block} animate={index === blocks.length - 1} />
+        ))
+      ) : (
+        <RenderedMarkdown text={visible} />
+      )}
+    </Streaming.Provider>
+  )
 }
+
+const MarkdownBlock = memo(function MarkdownBlock({ text, animate }: { text: string; animate: boolean }) {
+  return <AnimateStream.Provider value={animate}><RenderedMarkdown text={text} /></AnimateStream.Provider>
+})
 
 function useStreamedText(text: string, streaming: boolean) {
   const reducedMotion = useReducedMotion()
@@ -89,7 +105,10 @@ const RenderedMarkdown = memo(function RenderedMarkdown({ text }: { text: string
   useEffect(() => {
     if (!needsKatex || rehypeKatex) return
     let active = true
-    loadingKatex ??= import('rehype-katex').then(({ default: renderer }) => katexRenderer = renderer, () => {
+    loadingKatex ??= Promise.all([
+      import('rehype-katex'),
+      import('katex/dist/katex.min.css'),
+    ]).then(([{ default: renderer }]) => katexRenderer = renderer, () => {
       loadingKatex = undefined
       return undefined
     })
@@ -148,6 +167,7 @@ function InlineCode({ children, className }: { children?: ReactNode; className?:
 }
 
 const Streaming = createContext(false)
+const AnimateStream = createContext(false)
 const streamFadeMs = 180
 const streamChunkStyle = { animationDuration: `${streamFadeMs}ms` }
 
@@ -205,30 +225,24 @@ function StreamingText({ text }: { text: string }) {
 }
 
 function StreamText({ children }: { children?: ReactNode }) {
-  const streaming = useContext(Streaming)
+  const animate = useContext(AnimateStream)
   const reduced = useReducedMotion()
-  if (!streaming || reduced) return children
+  if (!animate || reduced) return children
   return Children.map(children, child => typeof child === 'string'
     ? <StreamingText text={child} />
     : child)
 }
 
+const streamTagNames = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'td', 'th', 'del', 'strong', 'em'] as const
 const markdownComponents: Components = {
-  pre: CodeBlock, table: MarkdownTable, a: MarkdownLink,
+  pre: CodeBlock,
+  table: MarkdownTable,
+  a: MarkdownLink,
   code: InlineCode,
-  h4: ({ children }) => <h4><StreamText>{children}</StreamText></h4>,
-  h5: ({ children }) => <h5><StreamText>{children}</StreamText></h5>,
-  h6: ({ children }) => <h6><StreamText>{children}</StreamText></h6>,
-  td: ({ children }) => <td><StreamText>{children}</StreamText></td>,
-  th: ({ children }) => <th><StreamText>{children}</StreamText></th>,
-  del: ({ children }) => <del><StreamText>{children}</StreamText></del>,
-  p: ({ children }) => <p><StreamText>{children}</StreamText></p>,
-  li: ({ children }) => <li><StreamText>{children}</StreamText></li>,
-  strong: ({ children }) => <strong><StreamText>{children}</StreamText></strong>,
-  em: ({ children }) => <em><StreamText>{children}</StreamText></em>,
-  h1: ({ children }) => <h1><StreamText>{children}</StreamText></h1>,
-  h2: ({ children }) => <h2><StreamText>{children}</StreamText></h2>,
-  h3: ({ children }) => <h3><StreamText>{children}</StreamText></h3>,
+  ...Object.fromEntries(streamTagNames.map(tag => [
+    tag,
+    ({ children }: { children?: ReactNode }) => createElement(tag, null, createElement(StreamText, null, children)),
+  ])),
 }
 
 function CodeBlock({ children }: { children?: ReactNode }) {

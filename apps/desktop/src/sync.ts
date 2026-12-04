@@ -191,12 +191,28 @@ export function reduceUnread(
   next: SyncState['liveSessions'],
   selected: string | null,
 ): ReadonlySet<string> {
+  let dirty = selected !== null && unread.has(selected)
+  if (!dirty) {
+    for (const id of unread) {
+      const runtime = next[id]
+      if (runtime === undefined || runtime.phase !== 'idle') { dirty = true; break }
+    }
+  }
+  if (!dirty) {
+    for (const id in next) {
+      if (id === selected || unread.has(id)) continue
+      const prev = previous[id]
+      if (next[id].phase === 'idle' && prev !== undefined && prev.phase !== 'idle') { dirty = true; break }
+    }
+  }
+  if (!dirty) return unread
   const result = new Set(unread)
-  for (const [id, runtime] of Object.entries(next)) {
+  for (const id in next) {
+    const runtime = next[id]
     if (runtime.phase !== 'idle') result.delete(id)
     else if (previous[id] !== undefined && previous[id].phase !== 'idle' && id !== selected) result.add(id)
   }
   for (const id of result) if (next[id] === undefined) result.delete(id)
   if (selected !== null) result.delete(selected)
-  return result.size === unread.size && [...result].every(id => unread.has(id)) ? unread : result
+  return result
 }

@@ -5,7 +5,7 @@ import type { ChangedFile, SessionFileDiffResult, TextDocument } from '../protoc
 import { errorMessage } from '../rpcClient'
 import { normalizePath, pathExtension, splitPathNameDir, workspaceKey } from '../workspace'
 import { CodeView, MarkdownDocumentView } from './DocumentView'
-import { DiffCounts, EditDiff, FileChangeStats } from './EditDiff'
+import { DiffCounts, EditDiff, FileChangeStats, sumDiffCounts } from './EditDiff'
 import { ExpandChevron } from './ExpandChevron'
 
 type Loaded = { document?: TextDocument; changes?: ChangedFile[]; error?: string }
@@ -52,6 +52,7 @@ function disambiguateWorkspaceLabel(cwd: string, allCwds: readonly string[]): st
 export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boolean }) {
   const state = useAppStore(['fileTabs', 'activeFileTab', 'bootstrap', 'liveSessions', 'session'], (previous, next) => {
     if (previous.fileTabs !== next.fileTabs || previous.activeFileTab !== next.activeFileTab) return false
+    if (next.activeFileTab === null) return true
     const tab = next.fileTabs.find(item => item.id === next.activeFileTab) ?? null
     return workspaceRefreshKey(previous, tab) === workspaceRefreshKey(next, tab)
   })
@@ -103,8 +104,7 @@ export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boole
   const toggleSource = () => setSources(all => { const next = new Set(all); if (next.has(active.id)) next.delete(active.id); else next.add(active.id); return next })
   const toolbarPath = shown?.path ?? active.path
   const ready = isChanges ? shownChanges : shown
-  const totalAdded = shownChanges?.reduce((sum, file) => sum + file.added, 0) ?? 0
-  const totalDeleted = shownChanges?.reduce((sum, file) => sum + file.deleted, 0) ?? 0
+  const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(shownChanges)
   const retryActive = () => {
     setDocuments(all => all[active.id] ? { ...all, [active.id]: { ...all[active.id], error: undefined } } : all)
     setAttempt(value => value + 1)

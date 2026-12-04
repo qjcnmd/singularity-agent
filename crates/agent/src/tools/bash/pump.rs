@@ -55,6 +55,8 @@ struct OutputReader<R> {
     stream: &'static str,
     decoder: Utf8Decoder,
     terminal: vte::Parser,
+    /// The terminal parser leaves its ground state only on ESC, so this stays true until one reaches it.
+    ground: bool,
     buffer: Vec<u8>,
     closed: bool,
 }
@@ -66,6 +68,7 @@ impl<R: AsyncRead + Unpin> OutputReader<R> {
             stream,
             decoder: Utf8Decoder::default(),
             terminal: vte::Parser::new(),
+            ground: true,
             buffer: vec![0; PIPE_BUFFER_BYTES],
             closed: false,
         }
@@ -77,12 +80,9 @@ impl<R: AsyncRead + Unpin> OutputReader<R> {
                 Ok(read) => {
                     self.closed = read == 0;
                     let text = self.decoder.decode(&self.buffer[..read], self.closed);
-                    if !text.is_empty() {
-                        let mut plain = PlainText::default();
-                        self.terminal.advance(&mut plain, text.as_bytes());
-                        if !plain.0.is_empty() {
-                            return Some(Ok(plain.0));
-                        }
+                    let plain = self.strip_terminal(text);
+                    if !plain.is_empty() {
+                        return Some(Ok(plain));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -97,6 +97,32 @@ impl<R: AsyncRead + Unpin> OutputReader<R> {
         }
         None
     }
+
+    fn strip_terminal(&mut self, text: String) -> String {
+        if self.ground {
+            let mut previous = 0;
+            let printable = text.bytes().all(|byte| {
+                // C0 controls other than tab/newline/CR, DEL, or a C1 control encoded as 0xC2 0x80..=0x9F.
+                let control = (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r'))
+                    || byte == 0x7F
+                    || (previous == 0xC2 && byte <= 0x9F);
+                previous = byte;
+                !control
+            });
+            if printable {
+                // In the ground state the parser prints every other character verbatim and drops carriage returns.
+                return if text.contains('\r') {
+                    text.replace('\r', "")
+                } else {
+                    text
+                };
+            }
+            self.ground = !text.contains('\x1b');
+        }
+        let mut plain = PlainText::default();
+        self.terminal.advance(&mut plain, text.as_bytes());
+        plain.0
+    }
 }
 
 #[derive(Default)]
@@ -106,6 +132,11 @@ pub(super) struct Utf8Decoder {
 
 impl Utf8Decoder {
     pub(super) fn decode(&mut self, bytes: &[u8], eof: bool) -> String {
+        if self.pending.is_empty()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return text.to_owned();
+        }
         self.pending.extend_from_slice(bytes);
         let mut output = String::new();
         let mut consumed = 0usize;
