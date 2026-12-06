@@ -3,7 +3,7 @@
 需要 Windows 10 / 11 x86-64 和 [Git for Windows](https://git-scm.com/install/windows)（命令工具用它的 Bash）。
 
 1. 运行免安装单文件 `singularity-desktop.exe`（基于 Windows 10/11 系统自带 Evergreen WebView2）。
-2. 在“设置 > 模型”里添加提供方、模型和 API Key。
+2. 在左侧导航栏的“模型”里添加提供方、模型和 API Key。
 3. 添加本机项目，新建任务，选好模型后发送消息。
 
 配置文件、MCP、技能和数据目录见[安装与配置](docs/INSTALL.md)。

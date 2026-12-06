@@ -17,7 +17,7 @@
 
 ## 模型配置
 
-可通过工作台界面的 **“设置 > 模型”** 可视化配置，也可直接编辑数据目录下的配置文件：
+可通过工作台左侧导航栏的 **“模型”** 可视化配置，也可直接编辑数据目录下的配置文件：
 - **模型配置与 API Key**：`~/.singularity/config.json`，保存时一起原子替换。文件包含密钥，请勿泄露或提交到版本控制。
 
 模型与 MCP 的 HTTPS 连接使用 Windows 系统信任的证书。企业代理使用自有证书时，将其根证书安装到 Windows 信任存储中。
@@ -65,7 +65,7 @@
 
 ## 联网搜索
 
-可通过 **“设置 > 联网搜索”** 配置 DeepSeek 独立搜索与网页抓取服务（所有聊天模型通用，不绑定特定对话提供方），配置保存在 `~/.singularity/config.json` 的 `web_search` 字段：
+可通过左侧导航栏的 **“联网搜索”** 配置 DeepSeek 独立搜索与网页抓取服务（所有聊天模型通用，不绑定特定对话提供方），配置保存在 `~/.singularity/config.json` 的 `web_search` 字段：
 
 ```json
 {
@@ -81,7 +81,7 @@
 
 ## MCP 工具
 
-通过 **“设置 > MCP”** 可添加本地（stdio）或远程（Streamable HTTP）服务器。配置保存在 `~/.singularity/mcp.json`：
+通过左侧导航栏的 **“MCP”** 可添加本地（stdio）或远程（Streamable HTTP）服务器。配置保存在 `~/.singularity/mcp.json`：
 
 ```json
 {

@@ -22,9 +22,9 @@ disable-model-invocation: true
 
 * **操作纪律**：每次执行 `playwright-cli` 前先 `Set-Location $qaRoot`，让 `.playwright-cli\` 快照落在临时目录内。Windows 上非 daemon 命令退出会顺带结束 `playwright-cli` 守护进程，因此每批命令开头先执行 `playwright-cli -s=qa attach --cdp="http://127.0.0.1:$port"`，再按 `--raw snapshot` 实时发现控件与入口（同名按钮加 `exact: true`，切换控件先看 `[expanded]`）。
 * **WebView2 与脚本要点**：多行或含引号的 `run-code` 写入 `$qaRoot\*.js` 用 `run-code --filename=...` 调用并用 `return` 返回结果；截图统一在 `run-code` 内用 `page.screenshot({ path, timeout })`（避免 `playwright-cli screenshot` 挂起）；`attach` 后优先用 `role` / `text` 或正则定位控件；窄窗检查在同一 `run-code` 内 `setViewportSize` 后立即核查并截图。
-* **真实模型与等待**：在模型选择器选中 `AGENTS.local.md` 指定的真实模型（默认 `codearts/deepseek-v4.1-flash-1017 high`）；等待回复结束以停止按钮出现后消失（`getByRole('button', { name: /停止/ })`）为准。
+* **真实模型与等待**：在模型选择器选中 `AGENTS.local.md` 指定的真实模型（无则选用已配置的可用模型）；等待回复结束以停止按钮出现后消失（`getByRole('button', { name: /停止/ })`）为准。
 * **模式 A（`wf-dev` 自动验收）**：围绕本次应用生产代码改动及受影响的关联老流程，覆盖正常操作、取消/中断、重复点击、异常边界与 `playwright-cli reload` 刷新持久化。
-* **模式 B（手动 `/wf-qa` 全应用摸底）**：按真实使用旅程逐项探索——新建任务与模型/推理档位切换 → 真实工具读写改文件与 `Changes` diff → `RunPanel`（Context 展开、`Compact → Confirm` 取消及短对话触发“无需压缩”提示）→ 编辑历史消息回退与分支切换 → `设置` 面板 → 刷新恢复、窄窗（`760x600`）与默认窗口（`1440x960`）布局，以及快照中新出现的可见入口。
+* **模式 B（手动 `/wf-qa` 全应用摸底）**：按真实使用旅程逐项探索——新建任务与模型/推理档位切换 → 真实工具读写改文件与 `Changes` diff → 右侧工具轨（运行状态 / Changes / 任务清单 / 后台任务；Context 展开、`Compact → Confirm` 取消及短对话触发“无需压缩”提示）→ 编辑历史消息回退与分支切换 → 左侧主导航设置弹窗（外观 / 模型等）→ 刷新恢复、窄窗（`760x600`）与默认窗口（`1440x960`）布局，以及快照中新出现的可见入口。
 
 ## 4. 实证核查与收口
 

@@ -304,8 +304,10 @@ function Invoke-DocMapParityCheck {
     }
 
     $mdFiles = @()
-    $agentsPath = Join-Path $repoRoot 'AGENTS.md'
-    if (Test-Path -LiteralPath $agentsPath -PathType Leaf) { $mdFiles += $agentsPath }
+    foreach ($rootDoc in @('README.md', 'AGENTS.md')) {
+        $docPath = Join-Path $repoRoot $rootDoc
+        if (Test-Path -LiteralPath $docPath -PathType Leaf) { $mdFiles += $docPath }
+    }
     $docsDir = Join-Path $repoRoot 'docs'
     if (Test-Path -LiteralPath $docsDir -PathType Container) {
         $mdFiles += @(Get-ChildItem -Path $docsDir -Filter '*.md' -File | ForEach-Object { $_.FullName })
