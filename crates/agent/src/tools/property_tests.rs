@@ -124,18 +124,6 @@ fn bash_spec_limits_and_background_head_tail_output() {
     assert!(
         finished.contains("Full output: ") && !finished.contains("earlier output omitted; showing latest")
     );
-
-    let legacy_text = format!("[... build started]\n{}", "legacy line\n".repeat(1000));
-    let legacy = protocol::CommandOutputSnapshot {
-        total_bytes: legacy_text.len() as u64 + 5000,
-        text: legacy_text,
-        full_output: None,
-        file_error: None,
-        incomplete: false,
-    };
-    let legacy_out = bash::output_text(&legacy);
-    assert!(legacy_out.contains("earlier output omitted; showing latest"));
-    assert!(legacy_out.lines().count() <= super::registry::COMMAND_MAX_LINES + 5);
 }
 
 #[tokio::test]

@@ -189,6 +189,7 @@ impl SessionActor {
     pub(super) fn on_event(&mut self, source: SessionOperation, event: AgentEvent) {
         match event {
             AgentEvent::SessionStateChanged => self.publish_changed(),
+            AgentEvent::SessionSummaryChanged { summary } => self.publish_summary(summary),
             AgentEvent::ProviderAttempt { observation } => {
                 crate::runtime::history::accumulate_request_usage(&mut self.view.usage, &observation);
                 self.publish_changed();
@@ -231,19 +232,6 @@ impl SessionActor {
 
     pub(super) fn publish_event(&mut self, mut event: TurnEvent) {
         match &mut event {
-            TurnEvent::ItemUpdated {
-                item:
-                    protocol::HistoryItem::Message {
-                        id,
-                        branch,
-                        role: protocol::HistoryMessageRole::User,
-                        ..
-                    },
-            } => {
-                let (branch_info, summary) = self.read_user_message_meta(id);
-                *branch = branch_info;
-                self.publish_summary(summary);
-            }
             TurnEvent::MessageFinished { items, .. } => {
                 agent::message::attach_usage(items, &self.view.usage);
             }
@@ -267,27 +255,5 @@ impl SessionActor {
                 phase,
             }),
         });
-    }
-
-    fn read_user_message_meta(&self, id: &str) -> (Option<protocol::BranchInfo>, ThreadSummary) {
-        let extract = |writer: &agent::session::SessionManager| {
-            let data = writer.data();
-            let branch = id.strip_suffix(":text:0").and_then(|entry_id| data.branch_info(entry_id).cloned());
-            (branch, data.summary().clone())
-        };
-        match self.resources.writer.try_lock() {
-            Ok(writer) => extract(&writer),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let is_multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-                    handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                });
-                if is_multi_thread {
-                    tokio::task::block_in_place(|| extract(&lock_writer(&self.resources.writer)))
-                } else {
-                    extract(&lock_writer(&self.resources.writer))
-                }
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => panic!("session writer lock poisoned"),
-        }
     }
 }

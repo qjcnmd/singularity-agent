@@ -120,22 +120,21 @@ impl CaptureState {
         self.total_bytes > 0 && self.last_progress.is_none_or(|(_, bytes)| bytes < self.total_bytes)
     }
 
-    pub(super) fn current_output(&mut self) -> Option<String> {
-        let now = Instant::now();
-        if self.total_bytes == 0
-            || self.last_progress.is_some_and(|(last, bytes)| {
-                bytes == self.total_bytes || now.duration_since(last) < Duration::from_millis(100)
+    pub(super) fn has_buffered_spill(&self) -> bool {
+        matches!(&self.spill, Some(Ok(spill)) if !spill.file.buffer().is_empty())
+    }
+
+    pub(super) fn progress_due(&self) -> bool {
+        self.total_bytes > 0
+            && self.last_progress.is_none_or(|(last, bytes)| {
+                bytes != self.total_bytes && last.elapsed() >= Duration::from_millis(100)
             })
-        {
-            return None;
-        }
-        if let Some(Ok(spill)) = &mut self.spill
-            && let Err(error) = spill.flush()
-        {
-            self.spill = Some(Err(error));
-        }
-        self.last_progress = Some((now, self.total_bytes));
-        Some(self.display_output())
+    }
+
+    pub(super) fn take_progress(&mut self) -> String {
+        self.flush();
+        self.last_progress = Some((Instant::now(), self.total_bytes));
+        self.display_output()
     }
 
     pub(super) fn display_output(&self) -> String {
@@ -301,7 +300,7 @@ struct Truncation {
     partial_line: bool,
 }
 
-pub(super) fn format_size(bytes: u64) -> String {
+fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes}B")
     } else if bytes < 1024 * 1024 {
@@ -342,35 +341,6 @@ fn format_head_tail_parts(
 ) -> String {
     let marker = head_tail_marker(head, tail, total_bytes, total_lines);
     format!("{}\n\n{marker}\n\n{}", head.content, tail.content)
-}
-
-pub(super) fn is_bounded_head_tail(text: &str) -> bool {
-    const SEP: &str = "\n\n[... ";
-    const END: &str = " ...]\n\n";
-    let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find(SEP) {
-        let marker_start = search_from + rel;
-        let body_start = marker_start + SEP.len();
-        if let Some(end_rel) = text[body_start..].find(END) {
-            let marker = &text[body_start..body_start + end_rel];
-            let valid_marker = !marker.contains('\n')
-                && (marker.contains(" omitted; showing lines 1-")
-                    || marker.contains(" omitted; showing first "));
-            if valid_marker {
-                let head = &text[..marker_start];
-                let tail = &text[body_start + end_rel + END.len()..];
-                if head.len() <= COMMAND_HEAD_BYTES
-                    && tail.len() <= COMMAND_TAIL_BYTES
-                    && count_lines(head) <= COMMAND_HEAD_LINES
-                    && count_lines(tail) <= COMMAND_TAIL_LINES
-                {
-                    return true;
-                }
-            }
-        }
-        search_from = body_start;
-    }
-    false
 }
 
 pub(super) fn format_diff_head_tail(summary: &str, patch: &str, output_directory: &Path) -> String {
