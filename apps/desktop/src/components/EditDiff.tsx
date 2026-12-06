@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 import { FileDiff } from 'lucide-react'
-import { CodeTokens, useCodeTokens } from '../highlight'
+import { CodeTokens, prewarmCode, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
 import type { ChangedFile } from '../protocol'
 import { parseDiffSummary, type TurnFileEdit } from '../timeline'
@@ -72,7 +72,7 @@ export function DiffCounts({ added, deleted, showZero = false, labelled = false 
   )
 }
 
-export function EditDiff({ path, output, onOpenFile, bare = false }: { path: string; output: string; onOpenFile?: () => void; bare?: boolean }) {
+export const EditDiff = memo(function EditDiff({ path, output, onOpenFile, bare = false }: { path: string; output: string; onOpenFile?: () => void; bare?: boolean }) {
   const diff = useMemo(() => parseEditDiff(output), [output])
   const filename = pathBaseName(path)
   const language = pathExtension(path) || 'text'
@@ -89,7 +89,7 @@ export function EditDiff({ path, output, onOpenFile, bare = false }: { path: str
       </div>
       {diff?.truncated && <p className="edit-diff-note">差异内容较长，仅显示前面的部分。文件修改已全部完成。</p>}
   </div>
-}
+})
 
 export function FileChangeStats({ file }: { file: Pick<ChangedFile, 'added' | 'deleted' | 'status'> }) {
   if (file.added > 0 || file.deleted > 0) {
@@ -194,28 +194,42 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
   )
 }
 
-function Hunk({ hunk, language }: { hunk: DiffHunk; language: string }) {
-  const hunkRef = useRef<HTMLDivElement>(null)
-  const { oldText, newText, indexed, hasDeleted, hasNew } = useMemo(() => {
-    const oldLines: string[] = []
-    const newLines: string[] = []
-    const entries: Array<{ line: DiffLine; tokenSource: 'old' | 'new'; tokenIndex: number }> = []
-    let hasDeleted = false
-    let hasNew = false
-    for (const line of hunk.lines) {
-      if (line.kind === 'deleted') {
-        hasDeleted = true
-        entries.push({ line, tokenSource: 'old', tokenIndex: oldLines.length })
-        oldLines.push(line.text)
-      } else {
-        hasNew = true
-        if (line.kind === 'context') oldLines.push(line.text)
-        entries.push({ line, tokenSource: 'new', tokenIndex: newLines.length })
-        newLines.push(line.text)
-      }
+function prepareHunk(hunk: DiffHunk) {
+  const oldLines: string[] = []
+  const newLines: string[] = []
+  const entries: Array<{ line: DiffLine; tokenSource: 'old' | 'new'; tokenIndex: number }> = []
+  let hasDeleted = false
+  let hasNew = false
+  for (const line of hunk.lines) {
+    if (line.kind === 'deleted') {
+      hasDeleted = true
+      entries.push({ line, tokenSource: 'old', tokenIndex: oldLines.length })
+      oldLines.push(line.text)
+    } else {
+      hasNew = true
+      if (line.kind === 'context') oldLines.push(line.text)
+      entries.push({ line, tokenSource: 'new', tokenIndex: newLines.length })
+      newLines.push(line.text)
     }
-    return { oldText: oldLines.join('\n'), newText: newLines.join('\n'), indexed: entries, hasDeleted, hasNew }
-  }, [hunk.lines])
+  }
+  return { oldText: oldLines.join('\n'), newText: newLines.join('\n'), indexed: entries, hasDeleted, hasNew }
+}
+
+export async function prewarmDiffHighlight(output: string, pathOrExt: string): Promise<void> {
+  const language = pathExtension(pathOrExt) || pathOrExt || 'text'
+  if (language === 'text') return
+  const parsed = parseEditDiff(output)
+  if (!parsed) return
+  for (const hunk of parsed.hunks) {
+    const { oldText, newText, hasDeleted, hasNew } = prepareHunk(hunk)
+    if (hasDeleted && oldText.length <= maxHighlightedDiffLength) await prewarmCode(oldText, language)
+    if (hasNew && newText.length <= maxHighlightedDiffLength) await prewarmCode(newText, language)
+  }
+}
+
+const Hunk = memo(function Hunk({ hunk, language }: { hunk: DiffHunk; language: string }) {
+  const hunkRef = useRef<HTMLDivElement>(null)
+  const { oldText, newText, indexed, hasDeleted, hasNew } = useMemo(() => prepareHunk(hunk), [hunk])
   const oldLang = hasDeleted && oldText.length <= maxHighlightedDiffLength ? language : 'text'
   const newLang = hasNew && newText.length <= maxHighlightedDiffLength ? language : 'text'
   const oldTokens = useCodeTokens(hasDeleted ? oldText : '', oldLang)
@@ -235,4 +249,4 @@ function Hunk({ hunk, language }: { hunk: DiffHunk; language: string }) {
     })}
     {bottomPad > 0 && <div style={{ height: bottomPad }} aria-hidden="true" />}
   </div>
-}
+})

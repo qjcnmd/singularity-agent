@@ -1,186 +1,206 @@
-import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { createElement, memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import {
+  languageIdFor,
+  loadedLanguages,
+  loadLanguage,
+  tokenizeFull,
+  unpackTokens,
+  type HighlightLine,
+  type LanguageId,
+  type PackedHighlight,
+} from './highlightEngine'
+import type { WorkerRequest, WorkerResponse } from './highlightWorker'
 
-const LANGUAGE_LOADERS = {
-  javascript: () => import('@shikijs/langs/javascript'),
-  jsx: () => import('@shikijs/langs/jsx'),
-  typescript: () => import('@shikijs/langs/typescript'),
-  tsx: () => import('@shikijs/langs/tsx'),
-  rust: () => import('@shikijs/langs/rust'),
-  python: () => import('@shikijs/langs/python'),
-  json: () => import('@shikijs/langs/json'),
-  yaml: () => import('@shikijs/langs/yaml'),
-  toml: () => import('@shikijs/langs/toml'),
-  markdown: () => import('@shikijs/langs/markdown'),
-  css: () => import('@shikijs/langs/css'),
-  html: () => import('@shikijs/langs/html'),
-  bash: () => import('@shikijs/langs/bash'),
-  powershell: () => import('@shikijs/langs/powershell'),
-  go: () => import('@shikijs/langs/go'),
-  sql: () => import('@shikijs/langs/sql'),
-  c: () => import('@shikijs/langs/c'),
-  cpp: () => import('@shikijs/langs/cpp'),
-  java: () => import('@shikijs/langs/java'),
-  diff: () => import('@shikijs/langs/diff'),
-} as const
+const tokenCache = new Map<string, HighlightLine[]>()
+const inflightRequests = new Map<string, Promise<HighlightLine[]>>()
+const STREAM_THROTTLE_MS = 120
 
-type LanguageId = keyof typeof LANGUAGE_LOADERS
-const LANGUAGE_ALIASES: Record<string, LanguageId> = {
-  js: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  ts: 'typescript',
-  mts: 'typescript',
-  cts: 'typescript',
-  rs: 'rust',
-  py: 'python',
-  yml: 'yaml',
-  md: 'markdown',
-  htm: 'html',
-  sh: 'bash',
-  zsh: 'bash',
-  shell: 'bash',
-  ps1: 'powershell',
-  pwsh: 'powershell',
-  h: 'c',
-  hpp: 'cpp',
-  cc: 'cpp',
-  cxx: 'cpp',
-  'c++': 'cpp',
+function tokenCacheKey(lang: LanguageId, code: string): string {
+  return `${lang}\0${code}`
 }
 
-function languageIdFor(language: string): LanguageId | 'text' {
-  const name = language.trim().split(/\s+/)[0].toLowerCase()
-  if (Object.hasOwn(LANGUAGE_LOADERS, name)) return name as LanguageId
-  return Object.hasOwn(LANGUAGE_ALIASES, name) ? LANGUAGE_ALIASES[name] : 'text'
-}
-
-type Highlighter = Awaited<ReturnType<typeof import('@shikijs/core')['createHighlighterCore']>>
-
-type HighlightedLines = ReturnType<Highlighter['codeToTokens']>['tokens']
-
-let highlighterPromise: Promise<Highlighter> | null = null
-let grammarEpoch = 0
-
-function loadHighlighter(): Promise<Highlighter> {
-  highlighterPromise ??= Promise.all([
-    import('@shikijs/core'),
-    import('@shikijs/engine-javascript'),
-    import('@shikijs/themes/github-light'),
-    import('@shikijs/themes/github-dark'),
-  ]).then(([core, engine, theme, darkTheme]) => core.createHighlighterCore({
-    themes: [theme.default, darkTheme.default],
-    langs: [],
-    engine: engine.createJavaScriptRegexEngine(),
-  })).catch(error => {
-    highlighterPromise = null
-    throw error
-  })
-  return highlighterPromise
-}
-
-const languagePromises = new Map<LanguageId, Promise<Highlighter>>()
-const loadedLanguages = new Map<LanguageId, Highlighter>()
-function loadLanguage(language: LanguageId): Promise<Highlighter> {
-  let pending = languagePromises.get(language)
-  if (!pending) {
-    pending = Promise.all([loadHighlighter(), LANGUAGE_LOADERS[language]()]).then(async ([highlighter, grammar]) => {
-      await highlighter.loadLanguage(...grammar.default)
-      grammarEpoch += 1
-      loadedLanguages.set(language, highlighter)
-      return highlighter
-    }).catch(error => {
-      languagePromises.delete(language)
-      throw error
-    })
-    languagePromises.set(language, pending)
+function cacheLines(lang: LanguageId, code: string, lines: HighlightLine[]): void {
+  const key = tokenCacheKey(lang, code)
+  if (tokenCache.size >= 80 && !tokenCache.has(key)) {
+    const oldest = tokenCache.keys().next().value
+    if (oldest !== undefined) tokenCache.delete(oldest)
   }
-  return pending
+  tokenCache.set(key, lines)
 }
 
-type CodeLine = HighlightedLines[number]
-type GrammarState = ReturnType<Highlighter['codeToTokens']>['grammarState']
-type TokenizedCode = {
-  highlighter: Highlighter
-  lang: LanguageId
-  code: string
-  lines: HighlightedLines
-  completeEnd: number
-  grammarState: GrammarState
-  grammarEpoch: number
+function appendPlainTail(baseLines: HighlightLine[], tail: string): HighlightLine[] {
+  const parts = tail.split('\n')
+  if (baseLines.length === 0) {
+    return parts.map(part => (part ? [{ content: part }] : []))
+  }
+  const next = baseLines.slice()
+  const last = next[next.length - 1]
+  if (parts[0]) next[next.length - 1] = [...last, { content: parts[0] }]
+  for (let i = 1; i < parts.length; i += 1) {
+    next.push(parts[i] ? [{ content: parts[i] }] : [])
+  }
+  return next
 }
 
-function tokenize(highlighter: Highlighter, code: string, lang: LanguageId, previous: TokenizedCode | null): TokenizedCode {
-  const append = previous?.highlighter === highlighter && previous.lang === lang
-    && previous.grammarEpoch === grammarEpoch && code.startsWith(previous.code)
-  let grammarState = append ? previous.grammarState : undefined
-  const start = append ? previous.completeEnd : 0
-  const completeEnd = code.lastIndexOf('\n') + 1
-  const lines = append ? previous.lines.slice(0, -1) : []
-  const tokenizePart = (from: number, to: number) => {
-    const result = highlighter.codeToTokens(code.slice(from, to), {
-      lang,
-      themes: { light: 'github-light', dark: 'github-dark' },
-      defaultColor: false,
-      grammarState,
-    })
-    if (from > 0) for (const line of result.tokens) {
-      for (const token of line) token.offset += from
+let workerInstance: Worker | null = null
+let workerFailed = false
+let nextRequestId = 1
+const pendingResolvers = new Map<number, { resolve: (lines: HighlightLine[]) => void; reject: (reason?: unknown) => void }>()
+
+function getWorker(): Worker | null {
+  if (workerFailed || typeof Worker === 'undefined') return null
+  if (workerInstance) return workerInstance
+  try {
+    const worker = new Worker(new URL('./highlightWorker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      const msg = event.data
+      const entry = pendingResolvers.get(msg.id)
+      if (!entry) return
+      pendingResolvers.delete(msg.id)
+      if (msg.type === 'done') entry.resolve(unpackTokens(JSON.parse(msg.json) as PackedHighlight))
+      else entry.reject(new Error('highlight failed'))
     }
-    return result
+    worker.onerror = () => {
+      workerFailed = true
+      workerInstance = null
+      for (const [, entry] of pendingResolvers) entry.reject(new Error('highlight worker error'))
+      pendingResolvers.clear()
+    }
+    workerInstance = worker
+    return worker
+  } catch {
+    workerFailed = true
+    return null
   }
-  if (completeEnd > start) {
-    const result = tokenizePart(start, completeEnd)
-    result.tokens.pop()
-    for (const line of result.tokens) lines.push(line)
-    grammarState = result.grammarState
+}
+
+function requestHighlight(code: string, lang: LanguageId): Promise<HighlightLine[]> {
+  const key = tokenCacheKey(lang, code)
+  const hit = tokenCache.get(key)
+  if (hit) return Promise.resolve(hit)
+  const existing = inflightRequests.get(key)
+  if (existing) return existing
+
+  const run = (async () => {
+    const worker = getWorker()
+    if (worker) {
+      const id = nextRequestId++
+      const lines = await new Promise<HighlightLine[]>((resolve, reject) => {
+        pendingResolvers.set(id, { resolve, reject })
+        worker.postMessage({ type: 'tokenize', id, code, lang } satisfies WorkerRequest)
+      })
+      cacheLines(lang, code, lines)
+      return lines
+    }
+    const highlighter = await loadLanguage(lang)
+    const lines = tokenizeFull(highlighter, code, lang)
+    cacheLines(lang, code, lines)
+    return lines
+  })().finally(() => {
+    inflightRequests.delete(key)
+  })
+
+  inflightRequests.set(key, run)
+  return run
+}
+
+export function preloadLanguages(languages: readonly string[]): void {
+  const worker = getWorker()
+  const unique = new Set<LanguageId>()
+  for (const raw of languages) {
+    const lang = languageIdFor(raw)
+    if (lang !== 'text') unique.add(lang)
   }
-  lines.push(tokenizePart(completeEnd, code.length).tokens[0])
-  return { highlighter, lang, code, lines, completeEnd, grammarState, grammarEpoch }
+  for (const lang of unique) {
+    if (worker) worker.postMessage({ type: 'warm', lang } satisfies WorkerRequest)
+    else if (!loadedLanguages.has(lang)) void loadLanguage(lang).catch(() => {})
+  }
+}
+
+export function prewarmCode(code: string, language: string): Promise<void> {
+  const lang = languageIdFor(language)
+  if (lang === 'text' || !code) return Promise.resolve()
+  return requestHighlight(code, lang).then(() => {}, () => {})
 }
 
 export function useCodeTokens(code: string, language: string) {
   const lang = languageIdFor(language)
-  const [loaded, setLoaded] = useState<{ highlighter: Highlighter; language: LanguageId } | null>(() => {
-    if (lang === 'text') return null
-    const cached = loadedLanguages.get(lang)
-    return cached ? { highlighter: cached, language: lang } : null
-  })
-  const previous = useRef<TokenizedCode | null>(null)
+  const cachedSync = lang !== 'text' && code ? tokenCache.get(tokenCacheKey(lang, code)) ?? null : null
+  const [asyncResult, setAsyncResult] = useState<{ lang: LanguageId; code: string; lines: HighlightLine[] } | null>(null)
+
+  const mountedRef = useRef(true)
+  const latestRef = useRef({ code, lang })
+  const lastDispatchedRef = useRef<{ lang: LanguageId | 'text'; code: string; at: number }>({ lang: 'text', code: '', at: 0 })
+  latestRef.current = { code, lang }
+
   useEffect(() => {
-    if (lang === 'text') return
-    const cached = loadedLanguages.get(lang)
-    if (cached) {
-      setLoaded(current => (current?.highlighter === cached && current.language === lang ? current : { highlighter: cached, language: lang }))
-      return
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    if (lang === 'text' || cachedSync !== null || !code) return
+    let cancelled = false
+    const dispatch = async () => {
+      lastDispatchedRef.current = { lang, code, at: performance.now() }
+      try {
+        const lines = await requestHighlight(code, lang)
+        if (!mountedRef.current) return
+        const latest = latestRef.current
+        if (latest.lang !== lang || !latest.code.startsWith(code)) return
+        setAsyncResult(prev => {
+          if (prev && prev.lang === lang && latest.code.startsWith(prev.code) && prev.code.length >= code.length) {
+            return prev
+          }
+          if (prev && prev.lang === lang && code.startsWith(prev.code) && code.length > prev.code.length) {
+            tokenCache.delete(tokenCacheKey(prev.lang, prev.code))
+          }
+          return { lang, code, lines }
+        })
+      } catch {}
     }
-    let current = true
-    void loadLanguage(lang).then(
-      highlighter => { if (current) setLoaded({ highlighter, language: lang }) },
-      () => {},
-    )
-    return () => { current = false }
-  }, [lang])
-  const tokenized = useMemo(() => {
-    if (loaded === null || loaded.language !== lang) return null
-    try { return tokenize(loaded.highlighter, code, lang, previous.current) }
-    catch {
-      if (previous.current === null) return null
-      try { return tokenize(loaded.highlighter, code, lang, null) }
-      catch { return null }
+
+    const prevDispatch = lastDispatchedRef.current
+    const isStreamingAppend = prevDispatch.lang === lang
+      && prevDispatch.code.length > 0
+      && code.startsWith(prevDispatch.code)
+      && code.length > prevDispatch.code.length
+    const waitMs = isStreamingAppend
+      ? Math.max(0, STREAM_THROTTLE_MS - (performance.now() - prevDispatch.at))
+      : 0
+
+    if (waitMs === 0) {
+      void dispatch()
+      return () => { cancelled = true }
     }
-  }, [loaded, code, lang])
-  useLayoutEffect(() => { previous.current = tokenized }, [tokenized])
-  return tokenized?.lines ?? null
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void dispatch()
+    }, waitMs)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [code, lang, cachedSync])
+
+  return useMemo(() => {
+    if (cachedSync !== null) return cachedSync
+    if (lang === 'text' || !code || asyncResult === null || asyncResult.lang !== lang) return null
+    if (asyncResult.code === code) return asyncResult.lines
+    if (code.startsWith(asyncResult.code)) {
+      return appendPlainTail(asyncResult.lines, code.slice(asyncResult.code.length))
+    }
+    return null
+  }, [cachedSync, lang, code, asyncResult])
 }
 
-export function CodeTokens({ tokens }: { tokens: CodeLine }) {
+export const CodeTokens = memo(function CodeTokens({ tokens }: { tokens: HighlightLine }) {
   return tokens.map((token, column) => createElement('span', {
     key: column,
     className: 'code-token',
-    style: {
+    style: (token.cachedStyle ?? {
       ...token.htmlStyle,
       fontStyle: (token.fontStyle ?? 0) & 1 ? 'italic' : undefined,
       fontWeight: (token.fontStyle ?? 0) & 2 ? 'bold' : undefined,
-    } as CSSProperties,
+    }) as CSSProperties,
   }, token.content))
-}
+})

@@ -9,7 +9,7 @@ import { TurnChangesCard } from './EditDiff'
 import { ToolGroupRow } from './ToolGroupRow'
 import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, CircleAlert, Pencil } from 'lucide-react'
+import { Brain, ChevronLeft, ChevronRight, CircleAlert, FoldVertical, Pencil } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { hasMessageAttachments } from '../drafts'
@@ -273,10 +273,13 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
   const tasks = useBackgroundTasks(sessionId, tracksLiveTasks)
   const { status, label, stepCount } = summarizeActivity(group.rows, tasks)
   const soloRow = group.rows.length === 1 ? group.rows[0].item : null
+  const isSoloThinking = soloRow !== null && soloRow.type === 'thinking'
   const headerOnly = soloRow !== null && (soloRow.type === 'typing' || (soloRow.type === 'terminal' && soloRow.status === 'interrupted'))
   const collapsible = stepCount > 0
 
-  const cardInner = (
+  const cardInner = isSoloThinking ? (
+    <ReasoningRow item={soloRow} itemKey={group.rows[0].key} onDisclosureChange={onDisclosureChange} />
+  ) : (
     <>
       <div className="activity-card-head">
         {collapsible ? (
@@ -383,6 +386,7 @@ function ReasoningRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemKe
   const ticker = running && !expanded
   return <article className="timeline-item activity-step reasoning-row" data-item-id={itemKey}>
     <button type="button" className="activity-toggle" aria-expanded={expanded} {...guard(() => setExpanded(value => !value))}>
+      <Brain size={13} strokeWidth={1.65} className="step-icon" aria-hidden="true" />
       <span className={`step-title step-text is-inline ${stepToneClass(item.status)}`}>{running ? '思考中' : '思考'}</span>
       <span className={`step-summary reasoning-summary${ticker ? ' is-ticker' : ''}${item.status === 'completed' ? ' is-completed' : ''}`}>
         {ticker ? <span>{text.replace(/\s+/g, ' ').slice(-400)}</span> : text.split('\n')[0]}
@@ -404,6 +408,7 @@ function CompactionRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemK
   return <article className="timeline-item activity-step" data-item-id={itemKey}>
     <button type="button" className="activity-toggle" aria-expanded={canExpand ? expanded : undefined} aria-disabled={!canExpand}
       {...guard(canExpand ? () => setExpanded(value => !value) : undefined)}>
+      <FoldVertical size={13} strokeWidth={1.65} className="step-icon" aria-hidden="true" />
       <StepText title={title} status={status} revealOnMount={status === 'running'} role="status" />
       {canExpand && <ExpandChevron expanded={expanded} size={14} />}
     </button>

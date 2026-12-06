@@ -11,76 +11,56 @@ import { ProviderEditor } from './ProviderEditor'
 import { ConfirmDialog, Dialog } from './Dialog'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
-import { SelectionSlider } from './SelectionSlider'
 import { InstructionsPage, PageFrame, SkillsPage } from './ManagePages'
 import { McpSettings } from './McpSettings'
 
-type SettingsTab = 'appearance' | 'models' | 'web-search' | 'instructions' | 'skills' | 'mcp'
+export type SettingsTab = 'appearance' | 'models' | 'web-search' | 'instructions' | 'skills' | 'mcp'
 type ProviderEditorState = null | 'new' | RedactedProvider
 
-const settingsTabs: ReadonlyArray<{ id: SettingsTab; label: string }> = [
-  { id: 'appearance', label: '外观' },
-  { id: 'models', label: '模型' },
-  { id: 'web-search', label: '联网搜索' },
-  { id: 'instructions', label: '自定义指令' },
-  { id: 'skills', label: 'Skills' },
-  { id: 'mcp', label: 'MCP' },
-]
+const sectionLabels: Record<SettingsTab, string> = {
+  appearance: '外观',
+  models: '模型',
+  'web-search': '联网搜索',
+  instructions: '自定义指令',
+  skills: 'Skills',
+  mcp: 'MCP',
+}
 
-export function Settings() {
-  const { settingsOpen, pendingActions, selectedWorkspaceRoot } = useAppStore(['settingsOpen', 'pendingActions', 'selectedWorkspaceRoot'])
-  const [tab, setTab] = useState<SettingsTab>('appearance')
-  const navRef = useRef<HTMLElement>(null)
+export function Settings({ section, onClose }: { section: SettingsTab | null; onClose: () => void }) {
+  const { pendingActions, selectedWorkspaceRoot } = useAppStore(['pendingActions', 'selectedWorkspaceRoot'])
   const reduced = useReducedMotion()
   const busy = [...pendingActions].some(key =>
     ['model.saveProvider', 'model.removeProvider', 'model.saveWebSearch'].some(method => key.startsWith(pendingKey(method, ''))))
 
   function close() {
     if (busy) return
-    appStore.setSettingsOpen(false)
+    onClose()
   }
 
   return (
-    <Dialog open={settingsOpen} onClose={close} labelledBy="settings-title" className="sg-settings-modal">
-      <div className="settings-layout">
-        <aside className="settings-sidebar">
-          <h2 id="settings-title" className="settings-modal-title">设置</h2>
-          <nav ref={navRef} className="settings-nav" aria-label="设置分类">
-            <SelectionSlider container={navRef} activeKey={tab} />
-            {settingsTabs.map(item => (
-              <button
-                key={item.id}
-                type="button"
-                data-selected={tab === item.id}
-                aria-current={tab === item.id ? 'page' : undefined}
-                className={`settings-nav-item${tab === item.id ? ' is-selected' : ''}`}
-                onClick={() => setTab(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-        </aside>
-        <div className="settings-main">
-          <button type="button" className="icon-button settings-close" data-autofocus disabled={busy} onClick={close} aria-label="关闭设置">
-            <X size={18} />
-          </button>
-          <div className="settings-pane">
+    <Dialog open={section !== null} onClose={close} labelledBy="settings-title" className="sg-settings-modal is-single">
+      <div className="settings-main">
+        <span id="settings-title" className="sr-only">{section ? sectionLabels[section] : '设置'}</span>
+        <button type="button" className="icon-button settings-close" data-autofocus disabled={busy} onClick={close} aria-label="关闭设置">
+          <X size={18} />
+        </button>
+        <div className="settings-pane">
+          {section !== null && (
             <motion.div
-              key={tab}
+              key={section}
               className="settings-pane-inner"
               initial={reduced ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               transition={reduced ? { duration: 0 } : smooth}
             >
-              {tab === 'appearance' && <AppearanceSection />}
-              {tab === 'models' && <ModelsSection />}
-              {tab === 'web-search' && <WebSearchSection />}
-              {tab === 'instructions' && <InstructionsPage />}
-              {tab === 'skills' && <SkillsPage />}
-              {tab === 'mcp' && <PageFrame title="MCP"><McpSettings workspaceRoot={selectedWorkspaceRoot} /></PageFrame>}
+              {section === 'appearance' && <AppearanceSection />}
+              {section === 'models' && <ModelsSection />}
+              {section === 'web-search' && <WebSearchSection />}
+              {section === 'instructions' && <InstructionsPage />}
+              {section === 'skills' && <SkillsPage />}
+              {section === 'mcp' && <PageFrame title="MCP"><McpSettings workspaceRoot={selectedWorkspaceRoot} /></PageFrame>}
             </motion.div>
-          </div>
+          )}
         </div>
       </div>
     </Dialog>

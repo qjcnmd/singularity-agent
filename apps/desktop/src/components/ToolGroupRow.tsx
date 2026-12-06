@@ -4,7 +4,7 @@ import { toolDisplay, type ToolGroup } from '../timeline'
 import type { ToolStatus } from '../protocol'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
-import { StepText, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
+import { StepText, ToolStepIcon, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 
 export function ToolGroupRow({ group, itemKey, sessionId, onDisclosureChange, children }: {
   group: ToolGroup; itemKey: string; sessionId?: string; onDisclosureChange: (element: HTMLElement) => void; children: ReactNode
@@ -32,6 +32,7 @@ export function ToolGroupRow({ group, itemKey, sessionId, onDisclosureChange, ch
   ].filter(Boolean).join('，')
   return <article className="timeline-item tool-group" data-item-id={itemKey} aria-label={`${group.name} ×${group.rows.length}${statusDetails ? `，${statusDetails}` : ''}`}>
     <button type="button" className="activity-toggle tool-group-toggle" aria-expanded={expanded} {...guard(() => setExpanded(value => !value))}>
+      <ToolStepIcon name={group.name} />
       <StepText
         title={group.name}
         summary={`×${group.rows.length}`}

@@ -1,7 +1,7 @@
 import { SelectionSlider } from './SelectionSlider'
 import { APP_NAME } from '../identity'
 import { workspaceKey } from '../workspace'
-import { Folder, FolderOpen, Minus, Plus, PanelLeft, Search, Settings as SettingsIcon, SquarePen, X } from 'lucide-react'
+import { Folder, FolderOpen, Minus, Plus, PanelLeft, Search, SquarePen, X } from 'lucide-react'
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import type { SessionSearchHit, ThreadSummary, Workspace } from '../protocol'
@@ -150,19 +150,6 @@ function SidebarView() {
                 })}
               </div>
             </section>}
-            <footer className="sidebar-footer">
-              <button
-                type="button"
-                className="nav-item"
-                onClick={() => {
-                  appStore.setSettingsOpen(true)
-                  if (isCompactViewport()) appStore.toggleSidebar()
-                }}
-              >
-                <SettingsIcon size={15} strokeWidth={1.65} className="sidebar-nav-icon" aria-hidden="true" />
-                <span>设置</span>
-              </button>
-            </footer>
           </div>
         </div>
       </aside>

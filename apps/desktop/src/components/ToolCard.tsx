@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { FilePenLine, FileText, Globe, HelpCircle, ListChecks, Plug, Search, Sparkles, Terminal, Wrench } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
 import { appStore } from '../appStore'
 import { factStatusText } from '../copy'
@@ -111,6 +112,40 @@ const toolPresentations: Record<string, ToolPresentation> = {
   },
 }
 
+export function ToolStepIcon({ name }: { name: string }) {
+  const iconProps = { size: 13, strokeWidth: 1.65, className: 'step-icon', 'aria-hidden': true as const }
+  switch (name) {
+    case 'bash':
+    case 'task_list':
+    case 'task_output':
+    case 'task_stop':
+      return <Terminal {...iconProps} />
+    case 'read':
+    case 'view_image':
+      return <FileText {...iconProps} />
+    case 'edit':
+    case 'write':
+      return <FilePenLine {...iconProps} />
+    case 'grep':
+    case 'glob':
+      return <Search {...iconProps} />
+    case 'web_search':
+    case 'web_fetch':
+      return <Globe {...iconProps} />
+    case 'skill':
+      return <Sparkles {...iconProps} />
+    case 'todo':
+      return <ListChecks {...iconProps} />
+    case 'mcp_schema':
+    case 'mcp_call':
+      return <Plug {...iconProps} />
+    case 'ask_user_question':
+      return <HelpCircle {...iconProps} />
+    default:
+      return <Wrench {...iconProps} />
+  }
+}
+
 export function toolTracksLiveTasks(name: string): boolean {
   return toolPresentations[name]?.tracksLiveTasks === true
 }
@@ -151,6 +186,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   return (
     <article className="timeline-item activity-step" data-item-id={itemKey} aria-label={`${title}，${factStatusText[status]}`}>
       <button type="button" className="activity-toggle" {...selectionGuard(() => setExpanded(value => !value))} aria-expanded={expanded}>
+        <ToolStepIcon name={item.name} />
         <StepText title={title} summary={summary} status={status} revealOnMount={status === 'running' || status === 'pending'} />
         <ExpandChevron expanded={expanded} />
       </button>
