@@ -1,21 +1,89 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { RotateCw, X } from 'lucide-react'
 import { appStore, useAppStore, type AppState, type FileTab } from '../appStore'
 import type { ChangedFile, SessionFileDiffResult, TextDocument } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { normalizePath, pathExtension, splitPathNameDir, workspaceKey } from '../workspace'
 import { CodeView, MarkdownDocumentView } from './DocumentView'
-import { DiffCounts, EditDiff, FileChangeStats, sumDiffCounts } from './EditDiff'
+import { preloadLanguages } from '../highlight'
+import { Disclosure } from './Disclosure'
+import { DiffCounts, EditDiff, FileChangeStats, prewarmDiffHighlight, sumDiffCounts } from './EditDiff'
 import { ExpandChevron } from './ExpandChevron'
 
 type Loaded = { document?: TextDocument; changes?: ChangedFile[]; error?: string }
 
+const diffCache = new Map<string, SessionFileDiffResult>()
+const diffInflight = new Map<string, Promise<SessionFileDiffResult>>()
+const changedFilesCache = new Map<string, ChangedFile[]>()
+const changedFilesInflight = new Map<string, Promise<ChangedFile[]>>()
+const latestChangedFiles = new Map<string, ChangedFile[]>()
+const changedFilesListeners = new Set<() => void>()
+
+function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
+  return `${workspaceRoot}\0${path}\0${version}`
+}
+
+function setBounded<V>(cache: Map<string, V>, key: string, value: V, limit = 80): void {
+  if (cache.size >= limit && !cache.has(key)) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, value)
+}
+
+export function loadChangedFiles(workspaceRoot: string, force = false, version = ''): Promise<ChangedFile[]> {
+  const key = `${workspaceRoot}\0${version}`
+  if (!force) {
+    const pending = changedFilesInflight.get(key)
+    if (pending) return pending
+  }
+  const request = appStore.transport.rpc('session.changedFiles', { workspaceRoot }).then(
+    files => {
+      setBounded(changedFilesCache, key, files, 20)
+      setBounded(latestChangedFiles, workspaceKey(workspaceRoot), files, 20)
+      for (const listener of changedFilesListeners) listener()
+      return files
+    },
+  ).finally(() => {
+    if (changedFilesInflight.get(key) === request) changedFilesInflight.delete(key)
+  })
+  changedFilesInflight.set(key, request)
+  return request
+}
+
+export function prefetchChangedFiles(workspaceRoot: string): void {
+  const prefix = `${workspaceRoot}\0`
+  if (![...changedFilesCache.keys()].some(key => key.startsWith(prefix))) {
+    void loadChangedFiles(workspaceRoot).catch(() => {})
+  }
+}
+
+function loadFileDiff(workspaceRoot: string, path: string, version: string, force = false): Promise<SessionFileDiffResult> {
+  const key = diffCacheKey(workspaceRoot, path, version)
+  if (!force) {
+    const cached = diffCache.get(key)
+    if (cached) return Promise.resolve(cached)
+    const pending = diffInflight.get(key)
+    if (pending) return pending
+  }
+  const request = appStore.transport.rpc('session.fileDiff', { workspaceRoot, path }).then(
+    diff => {
+      setBounded(diffCache, key, diff)
+      return diff
+    },
+  ).finally(() => {
+    if (diffInflight.get(key) === request) diffInflight.delete(key)
+  })
+  diffInflight.set(key, request)
+  return request
+}
+
 const isMarkdown = (path: string) => ['md', 'markdown'].includes(pathExtension(path))
 const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'task_output', 'task_stop', 'mcp_call'])
 
-function workspaceRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, tab: FileTab | null): string {
-  if (!tab) return ''
-  const wsKey = workspaceKey(tab.cwd)
+export function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
+  if (!cwd) return ''
+  const wsKey = workspaceKey(cwd)
   const sessions = state.bootstrap?.sessionsByWorkspace[wsKey] ?? []
   const sessionKeys = sessions.map(item => {
     const live = state.liveSessions[item.threadId]
@@ -29,6 +97,49 @@ function workspaceRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' 
     0,
   ) ?? 0
   return `${sessionKeys}#${current?.summary.threadId ?? ''}:${current?.facts.length ?? ''}:${lastTurn?.status ?? ''}:${completedTools}`
+}
+
+function workspaceRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, tab: FileTab | null): string {
+  return workspaceChangedRefreshKey(state, tab?.cwd ?? null)
+}
+
+export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | undefined {
+  const state = useAppStore(['bootstrap', 'liveSessions', 'session'], (prev, next) => (
+    workspaceChangedRefreshKey(prev, cwd) === workspaceChangedRefreshKey(next, cwd)
+  ))
+  const refreshKey = workspaceChangedRefreshKey(state, cwd)
+  const wsKey = cwd ? workspaceKey(cwd) : null
+  const [files, setFiles] = useState<ChangedFile[] | undefined>(() => (wsKey ? latestChangedFiles.get(wsKey) : undefined))
+
+  useEffect(() => {
+    if (!wsKey) return
+    const sync = () => setFiles(latestChangedFiles.get(wsKey))
+    changedFilesListeners.add(sync)
+    return () => { changedFilesListeners.delete(sync) }
+  }, [wsKey])
+
+  useEffect(() => {
+    if (!cwd || !wsKey) {
+      setFiles(undefined)
+      return
+    }
+    const cached = changedFilesCache.get(`${cwd}\0${refreshKey}`)
+    if (cached) {
+      setFiles(cached)
+      return
+    }
+    setFiles(latestChangedFiles.get(wsKey))
+    let active = true
+    void (async () => {
+      try {
+        const next = await loadChangedFiles(cwd, false, refreshKey)
+        if (active) setFiles(next)
+      } catch {}
+    })()
+    return () => { active = false }
+  }, [cwd, wsKey, refreshKey])
+
+  return files
 }
 
 function splitPathSegments(path: string): string[] {
@@ -49,7 +160,29 @@ function disambiguateWorkspaceLabel(cwd: string, allCwds: readonly string[]): st
   return selfSegments.join('/')
 }
 
-export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boolean }) {
+export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resizeHandle }: {
+  hiddenForDrawer?: boolean
+  resizeHandle?: ReactNode
+}) {
+  const hasActive = useAppStore(['fileTabs', 'activeFileTab'], (previous, next) => (
+    (previous.activeFileTab !== null && previous.fileTabs.some(item => item.id === previous.activeFileTab))
+    === (next.activeFileTab !== null && next.fileTabs.some(item => item.id === next.activeFileTab))
+  ))
+  const isOpen = hasActive.activeFileTab !== null && hasActive.fileTabs.some(item => item.id === hasActive.activeFileTab)
+  if (!isOpen) return <div className="file-panel-shell is-collapsed" aria-hidden="true" inert />
+  return (
+    <div
+      className={`file-panel-shell${hiddenForDrawer ? ' is-drawer-hidden' : ''}`}
+      aria-hidden={hiddenForDrawer}
+      inert={hiddenForDrawer}
+    >
+      {resizeHandle}
+      <FilePanelContent />
+    </div>
+  )
+})
+
+const FilePanelContent = memo(function FilePanelContent() {
   const state = useAppStore(['fileTabs', 'activeFileTab', 'bootstrap', 'liveSessions', 'session'], (previous, next) => {
     if (previous.fileTabs !== next.fileTabs || previous.activeFileTab !== next.activeFileTab) return false
     if (next.activeFileTab === null) return true
@@ -76,7 +209,12 @@ export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boole
     let current = true
     const update = (patch: Loaded) => setDocuments(all => ({ ...all, [activeId]: { ...all[activeId], ...patch } }))
     if (activeMode === 'changes') {
-      void appStore.transport.rpc('session.changedFiles', { workspaceRoot: activeCwd }).then(
+      const cacheKey = `${activeCwd}\0${refreshKey}`
+      const cached = attempt === 0
+        ? (changedFilesCache.get(cacheKey) ?? changedFilesCache.get(`${activeCwd}\0`))
+        : undefined
+      if (cached) update({ changes: cached, error: undefined })
+      void loadChangedFiles(activeCwd, attempt > 0, refreshKey).then(
         changes => { if (current) update({ changes, error: undefined }) },
         error => { if (current) update({ changes: undefined, error: errorMessage(error) }) },
       )
@@ -98,7 +236,7 @@ export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boole
     })
   }, [state.fileTabs])
 
-  if (!active) return <div className="file-panel-shell is-collapsed" />
+  if (!active) return null
   const isChanges = active.mode === 'changes'
   const showSource = sources.has(active.id)
   const toggleSource = () => setSources(all => { const next = new Set(all); if (next.has(active.id)) next.delete(active.id); else next.add(active.id); return next })
@@ -110,7 +248,7 @@ export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boole
     setAttempt(value => value + 1)
   }
   const changesCwds = state.fileTabs.filter(tab => tab.mode === 'changes').map(tab => tab.cwd)
-  return <div className={`file-panel-shell${hiddenForDrawer ? ' is-drawer-hidden' : ''}`} inert={hiddenForDrawer} aria-hidden={hiddenForDrawer}><aside className="file-panel" aria-label="文件">
+  return <aside className="file-panel" aria-label="文件">
     <div className="file-tabs" role="tablist" aria-label="打开的文件">
       {state.fileTabs.map(tab => <TabButton key={tab.id} tab={tab} selected={tab.id === active.id} changesCwds={changesCwds} />)}
     </div>
@@ -143,7 +281,7 @@ export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boole
               key={active.id}
               files={shownChanges}
               workspaceRoot={active.cwd}
-              refreshToken={`${active.opened}:${attempt}:${refreshKey}`}
+              refreshToken={`${attempt}:${refreshKey}`}
               focusPath={active.focusPath}
               focusNonce={active.opened}
             />
@@ -153,10 +291,10 @@ export function FilePanel({ hiddenForDrawer = false }: { hiddenForDrawer?: boole
             : <CodeView code={shown.content} language={pathExtension(active.path)} />)}
       </div>
     </div>
-  </aside></div>
-}
+  </aside>
+})
 
-function ChangedFilesView({ files, workspaceRoot, refreshToken, focusPath, focusNonce }: {
+const ChangedFilesView = memo(function ChangedFilesView({ files, workspaceRoot, refreshToken, focusPath, focusNonce }: {
   files: ChangedFile[]
   workspaceRoot: string
   refreshToken: string
@@ -194,75 +332,129 @@ function ChangedFilesView({ files, workspaceRoot, refreshToken, focusPath, focus
     })
   }, [files, focusPath, focusNonce])
 
-  const toggle = (path: string) => setExpanded(all => {
+  useEffect(() => {
+    if (files.length === 0) return
+    preloadLanguages(files.slice(0, 12).map(file => pathExtension(file.path)))
+  }, [files])
+
+  const toggle = useCallback((path: string) => setExpanded(all => {
     const next = new Set(all)
     if (next.has(path)) next.delete(path)
     else next.add(path)
     return next
-  })
+  }), [])
+
+  const prefetchRow = useCallback((path: string) => {
+    void loadFileDiff(workspaceRoot, path, refreshToken).then(
+      diff => prewarmDiffHighlight(diff.output, path),
+      () => {},
+    )
+  }, [workspaceRoot, refreshToken])
+
+  const registerRow = useCallback((path: string, node: HTMLElement | null) => {
+    if (node) rowRefs.current.set(path, node)
+    else rowRefs.current.delete(path)
+  }, [])
 
   if (files.length === 0) return <p className="detail-empty">当前工作区没有未提交的改动。</p>
   return (
     <div className="changes-list">
-      {files.map(file => {
-        const isOpen = expanded.has(file.path)
-        const { name, dir } = splitPathNameDir(file.path)
-        const statusLetter = file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'
-        return (
-          <section
-            key={file.path}
-            ref={node => {
-              if (node) rowRefs.current.set(file.path, node)
-              else rowRefs.current.delete(file.path)
-            }}
-            className={`changes-item${isOpen ? ' is-open' : ''}`}
-          >
-            <button
-              type="button"
-              className="changes-row"
-              aria-expanded={isOpen}
-              title={file.path}
-              onClick={() => toggle(file.path)}
-            >
-              <span className={`changes-status is-${file.status}`} aria-hidden="true">{statusLetter}</span>
-              <span className="changes-path">
-                <span className="changes-name">{name}</span>
-                {dir && <span className="changes-dir">{dir}</span>}
-              </span>
-              <FileChangeStats file={file} />
-              <ExpandChevron expanded={isOpen} size={12} />
-            </button>
-            {isOpen && (
-              <InlineFileDiff workspaceRoot={workspaceRoot} path={file.path} refreshToken={refreshToken} />
-            )}
-          </section>
-        )
-      })}
+      {files.map(file => (
+        <ChangedFileItem
+          key={file.path}
+          file={file}
+          isOpen={expanded.has(file.path)}
+          onToggle={toggle}
+          onPrefetch={prefetchRow}
+          registerRow={registerRow}
+          workspaceRoot={workspaceRoot}
+          refreshToken={refreshToken}
+        />
+      ))}
     </div>
   )
-}
+})
 
-function InlineFileDiff({ workspaceRoot, path, refreshToken }: {
+const ChangedFileItem = memo(function ChangedFileItem({
+  file,
+  isOpen,
+  onToggle,
+  onPrefetch,
+  registerRow,
+  workspaceRoot,
+  refreshToken,
+}: {
+  file: ChangedFile
+  isOpen: boolean
+  onToggle: (path: string) => void
+  onPrefetch: (path: string) => void
+  registerRow: (path: string, node: HTMLElement | null) => void
+  workspaceRoot: string
+  refreshToken: string
+}) {
+  const { name, dir } = splitPathNameDir(file.path)
+  const statusLetter = file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'
+  return (
+    <section
+      ref={node => registerRow(file.path, node)}
+      className={`changes-item${isOpen ? ' is-open' : ''}`}
+    >
+      <button
+        type="button"
+        className="changes-row"
+        aria-expanded={isOpen}
+        title={file.path}
+        onPointerEnter={() => onPrefetch(file.path)}
+        onFocus={() => onPrefetch(file.path)}
+        onClick={() => onToggle(file.path)}
+      >
+        <span className={`changes-status is-${file.status}`} aria-hidden="true">{statusLetter}</span>
+        <span className="changes-path">
+          <span className="changes-name">{name}</span>
+          {dir && <span className="changes-dir">{dir}</span>}
+        </span>
+        <FileChangeStats file={file} />
+        <ExpandChevron expanded={isOpen} size={12} />
+      </button>
+      <Disclosure open={isOpen}>
+        <InlineFileDiff workspaceRoot={workspaceRoot} path={file.path} refreshToken={refreshToken} />
+      </Disclosure>
+    </section>
+  )
+})
+
+const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refreshToken }: {
   workspaceRoot: string
   path: string
   refreshToken: string
 }) {
   const [retry, setRetry] = useState(0)
-  const [state, setState] = useState<{ diff?: SessionFileDiffResult; error?: string }>({})
+  const [state, setState] = useState<{ diff?: SessionFileDiffResult; error?: string }>(() => {
+    const cached = diffCache.get(diffCacheKey(workspaceRoot, path, refreshToken))
+    return cached ? { diff: cached } : {}
+  })
 
   useEffect(() => {
     let active = true
+    const force = retry > 0
+    if (!force) {
+      const cached = diffCache.get(diffCacheKey(workspaceRoot, path, refreshToken))
+      if (cached) {
+        setState(previous => (previous.diff === cached && !previous.error ? previous : { diff: cached }))
+        return () => { active = false }
+      }
+    }
     setState(previous => previous.error ? { diff: previous.diff } : previous)
-    void appStore.transport.rpc('session.fileDiff', { workspaceRoot, path }).then(
+    void loadFileDiff(workspaceRoot, path, refreshToken, force).then(
       diff => { if (active) setState({ diff }) },
       error => { if (active) setState({ error: errorMessage(error) }) },
     )
     return () => { active = false }
   }, [workspaceRoot, path, refreshToken, retry])
 
-  if (!state.diff && !state.error) return null
   return (
     <div className="changes-inline-diff">
+      {!state.diff && !state.error && <p className="changes-inline-status">加载差异中…</p>}
       {state.error && (
         <p className="changes-inline-status form-error" role="alert">
           {state.error}
@@ -274,9 +466,9 @@ function InlineFileDiff({ workspaceRoot, path, refreshToken }: {
       {state.diff && <EditDiff path={state.diff.path} output={state.diff.output} bare />}
     </div>
   )
-}
+})
 
-function TabButton({ tab, selected, changesCwds }: { tab: FileTab; selected: boolean; changesCwds: readonly string[] }) {
+const TabButton = memo(function TabButton({ tab, selected, changesCwds }: { tab: FileTab; selected: boolean; changesCwds: readonly string[] }) {
   const label = tab.mode === 'changes' && changesCwds.length > 1
     ? `${tab.title} · ${disambiguateWorkspaceLabel(tab.cwd, changesCwds)}`
     : tab.title
@@ -286,4 +478,4 @@ function TabButton({ tab, selected, changesCwds }: { tab: FileTab; selected: boo
       onAuxClick={event => { if (event.button === 1) appStore.closeFile(tab.id) }}>{label}</button>
     <button type="button" className="file-tab-close" aria-label={`关闭 ${label}`} onClick={() => appStore.closeFile(tab.id)}><X size={13} /></button>
   </div>
-}
+})

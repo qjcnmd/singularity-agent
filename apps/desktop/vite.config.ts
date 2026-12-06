@@ -24,6 +24,9 @@ function stripLegacyKatexFonts(): Plugin {
 export default defineConfig({
   base: './',
   plugins: [react(), stripLegacyKatexFonts()],
+  worker: {
+    format: 'es',
+  },
   build: {
     target: 'es2023',
   },

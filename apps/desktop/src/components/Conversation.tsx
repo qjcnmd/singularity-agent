@@ -229,10 +229,23 @@ export function Conversation({ state, items }: Props) {
     }
     restoreViewport()
     restoredSession.current = sessionId
-    const observer = new ResizeObserver(restoreViewport)
+    let resizeRaf = 0
+    const scheduleRestore = () => {
+      if (resizeRaf) return
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0
+        restoreViewport()
+      })
+    }
+    const observer = new ResizeObserver(scheduleRestore)
     observer.observe(node)
     if (documentNode.current !== null) observer.observe(documentNode.current)
-    return () => { observer.disconnect(); cancelAnimationFrame(frame.current); frame.current = 0 }
+    return () => {
+      observer.disconnect()
+      cancelAnimationFrame(resizeRaf)
+      cancelAnimationFrame(frame.current)
+      frame.current = 0
+    }
   }, [itemIdentity, visibleIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState])
 
   const saveReadingPosition = (node: HTMLDivElement, element: HTMLElement) => {

@@ -2,13 +2,16 @@ import { invoke } from '@tauri-apps/api/core'
 import { workspaceKey } from './workspace'
 import { workspaceName } from './copy'
 import { pop } from './motion'
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Composer } from './components/Composer'
 import { Conversation } from './components/Conversation'
+import { LeftRail } from './components/LeftRail'
+import { RightRail } from './components/RightRail'
 import { Sidebar, SidebarToggle } from './components/Sidebar'
-import { RunPanel } from './components/RunPanel'
+import type { SettingsTab } from './components/Settings'
 
 const Settings = lazy(() => import('./components/Settings').then(module => ({ default: module.Settings })))
+
 import { hasInlineActionError, useAppStore, appStore } from './appStore'
 import { isCompactViewport } from './interactions'
 import { buildHistoryRows, buildTimeline, formatSessionMetrics } from './timeline'
@@ -19,13 +22,32 @@ import { sessionTitles } from './sessionTitle'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 
 export function App() {
-  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'filePanelWidth', 'backgroundOpen', 'bootstrapLoad', 'settingsOpen'])
-  const [settingsMounted, setSettingsMounted] = useState(state.settingsOpen)
-  if (state.settingsOpen && !settingsMounted) setSettingsMounted(true)
+  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'activeFileTab', 'filePanelWidth', 'backgroundOpen', 'bootstrapLoad', 'settingsOpen'])
+  const [activeSection, setActiveSection] = useState<SettingsTab | null>(null)
+  const effectiveSection: SettingsTab | null = state.settingsOpen ? (activeSection ?? 'appearance') : null
+  const [settingsMounted, setSettingsMounted] = useState(effectiveSection !== null)
+  if (effectiveSection !== null && !settingsMounted) setSettingsMounted(true)
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
-  const filePanelOpen = state.fileTabs.length > 0
+  const [filePanelHidden, setFilePanelHidden] = useState(false)
+  const activeTabOpened = state.fileTabs.find(tab => tab.id === state.activeFileTab)?.opened ?? 0
+  const lastTabSignal = useRef(`${state.activeFileTab ?? ''}:${activeTabOpened}:${state.fileTabs.length}`)
+  const currentTabSignal = `${state.activeFileTab ?? ''}:${activeTabOpened}:${state.fileTabs.length}`
+  if (currentTabSignal !== lastTabSignal.current) {
+    lastTabSignal.current = currentTabSignal
+    if (filePanelHidden) setFilePanelHidden(false)
+  }
+
   const compact = viewportWidth <= 760
   const compactDrawerOpen = compact && !state.sidebarCollapsed
+  const filePanelVisible = state.fileTabs.length > 0 && !filePanelHidden && !compactDrawerOpen
+  const lastOpenedTabSignal = useRef(currentTabSignal)
+  useEffect(() => {
+    if (currentTabSignal === lastOpenedTabSignal.current) return
+    lastOpenedTabSignal.current = currentTabSignal
+    if (state.fileTabs.length > 0 && window.innerWidth <= 760 && !appStore.getSnapshot().sidebarCollapsed) {
+      appStore.toggleSidebar()
+    }
+  }, [currentTabSignal, state.fileTabs.length])
   const variables = bubbleVariables(state.accentColor)
   const hydrated = state.bootstrapLoad.status === 'idle'
   const readyToShow = state.bootstrapLoad.status !== 'loading'
@@ -63,19 +85,53 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [compactDrawerOpen])
   const clampedFilePanelWidth = clampFilePanelWidth(state.filePanelWidth)
-  const style = {
-    gridTemplateColumns: `${state.sidebarCollapsed ? 0 : state.sidebarWidth}px 0 minmax(0, 1fr) ${filePanelOpen ? 8 : 0}px ${filePanelOpen ? clampedFilePanelWidth : 0}px`,
+  const sidebarCol = !state.sidebarCollapsed ? state.sidebarWidth : 0
+  const style = useMemo(() => ({
+    gridTemplateColumns: `52px ${sidebarCol}px 0 minmax(0, 1fr) 52px`,
     '--sidebar-width': `${state.sidebarWidth}px`,
     '--file-panel-width': `${clampedFilePanelWidth}px`,
-  } as CSSProperties
+  } as CSSProperties), [sidebarCol, state.sidebarWidth, clampedFilePanelWidth])
+
+  const handleSelectSection = useCallback((section: SettingsTab | null) => {
+    setActiveSection(section)
+    appStore.setSettingsOpen(section !== null)
+  }, [])
+  const handleCloseSection = useCallback(() => {
+    setActiveSection(null)
+    appStore.setSettingsOpen(false)
+  }, [])
+  const handleToggleFilePanel = useCallback(() => {
+    if (window.innerWidth <= 760 && !appStore.getSnapshot().sidebarCollapsed) {
+      appStore.toggleSidebar()
+      setFilePanelHidden(false)
+      return
+    }
+    setFilePanelHidden(current => !current)
+  }, [])
+  const handleResizeFilePanel = useCallback((value: number) => appStore.setFilePanelWidth(value), [])
+  const fileResizeHandle = useMemo(
+    () => <ResizeSeparator className="file-resize" label="调整文件栏宽度" reversed value={clampedFilePanelWidth} onChange={handleResizeFilePanel} />,
+    [clampedFilePanelWidth, handleResizeFilePanel],
+  )
+
   return <div className="app-frame">
     <div className="app-shell" style={style}>
+      <LeftRail activeSection={effectiveSection} onSelectSection={handleSelectSection} />
       <Sidebar />
       {compactDrawerOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => appStore.toggleSidebar()} />}
-      {!state.sidebarCollapsed ? <ResizeSeparator label="调整侧栏宽度" value={state.sidebarWidth} onChange={value => appStore.setSidebarWidth(value)} /> : <div />}
-      <MainContent filePanelOpen={filePanelOpen} inertBackground={compactDrawerOpen} />
-      {filePanelOpen ? <ResizeSeparator label="调整文件栏宽度" reversed value={clampedFilePanelWidth} onChange={value => appStore.setFilePanelWidth(value)} /> : <div />}
-      <FilePanel hiddenForDrawer={compactDrawerOpen} />
+      {!state.sidebarCollapsed
+        ? <ResizeSeparator className="sidebar-resize" label="调整侧栏宽度" value={state.sidebarWidth} onChange={value => appStore.setSidebarWidth(value)} />
+        : <div className="sidebar-resize-placeholder" />}
+      <MainContent inertBackground={compactDrawerOpen} />
+      <FilePanel
+        hiddenForDrawer={compactDrawerOpen || filePanelHidden}
+        resizeHandle={fileResizeHandle}
+      />
+      <RightRail
+        isChat
+        filePanelVisible={filePanelVisible}
+        onToggleFilePanel={handleToggleFilePanel}
+      />
       {state.sidebarCollapsed && (
         <SidebarToggle
           className="sidebar-fixed-toggle"
@@ -84,13 +140,17 @@ export function App() {
           onClick={() => appStore.toggleSidebar()}
         />
       )}
-      {settingsMounted && <Suspense fallback={null}><Settings /></Suspense>}
+      {settingsMounted && (
+        <Suspense fallback={null}>
+          <Settings section={effectiveSection} onClose={handleCloseSection} />
+        </Suspense>
+      )}
     </div>
   </div>
 }
 
-const MainContent = memo(function MainContent({ filePanelOpen, inertBackground }: { filePanelOpen: boolean; inertBackground: boolean }) {
-  const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'sidebarCollapsed', 'backgroundOpen', 'actionErrors', 'actionErrorOrigin'])
+const MainContent = memo(function MainContent({ inertBackground }: { inertBackground: boolean }) {
+  const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'sidebarCollapsed', 'actionErrors', 'actionErrorOrigin'])
   const facts = state.session?.facts
   const runtime = state.session?.runtime
   const hasRuntime = runtime !== undefined
@@ -153,8 +213,7 @@ const MainContent = memo(function MainContent({ filePanelOpen, inertBackground }
           </span>
         )}
       </header>
-      {state.selectedSessionId && <RunPanel key={state.selectedSessionId} overlay={filePanelOpen} />}
-      <main className={`app-main${empty && state.bootstrapLoad.status === 'idle' ? ' is-empty' : ''}${state.selectedSessionId && state.backgroundOpen && !filePanelOpen ? ' has-panel' : ''}`}>
+      <main className={`app-main${empty && state.bootstrapLoad.status === 'idle' ? ' is-empty' : ''}`}>
         {state.bootstrapLoad.status !== 'idle' ? (
           <section className="empty-state" aria-live="polite" aria-busy={state.bootstrapLoad.status === 'loading'}>
             <h2>{state.bootstrapLoad.status === 'loading' ? '正在读取项目列表' : '项目列表无法读取'}</h2>
@@ -176,11 +235,11 @@ const MainContent = memo(function MainContent({ filePanelOpen, inertBackground }
     </div>
   )
 })
-function ResizeSeparator({ label, value, onChange, reversed = false }: { label: string; value: number; onChange: (value: number) => void; reversed?: boolean }) {
+function ResizeSeparator({ label, value, onChange, reversed = false, className = '' }: { label: string; value: number; onChange: (value: number) => void; reversed?: boolean; className?: string }) {
   const start = useRef<{ x: number; value: number } | null>(null)
   return (
     <div
-      className="resize-separator"
+      className={`resize-separator ${className}`.trim()}
       role="separator"
       aria-label={label}
       aria-orientation="vertical"

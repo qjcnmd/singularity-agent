@@ -207,7 +207,7 @@ function McpEditor({ server, busy, error, onSave, onCancel }: { server?: McpServ
 
   return <form className="sg-editor mcp-editor" onSubmit={event => void save(event)}>
     <fieldset className="mcp-editor-scroll" disabled={busy}>
-      <label className="sg-field"><span>名称</span><input className="input" aria-label="MCP 名称" required pattern="[A-Za-z0-9_-]+" disabled={!!server} value={id} onChange={event => setId(event.target.value)} /></label>
+      <label className="sg-field"><span>名称</span><input className="input" aria-label="MCP 名称" required pattern="[A-Za-z0-9_\-]+" disabled={!!server} value={id} onChange={event => setId(event.target.value)} /></label>
       <label className="sg-field"><span>连接方式</span><select className="input" aria-label="MCP 连接方式" value={type} onChange={event => setType(event.target.value as typeof type)}><option value="stdio">本地进程（stdio）</option><option value="http">远程服务（Streamable HTTP）</option></select></label>
       {type === 'stdio' ? <>
         <label className="sg-field"><span>命令</span><input className="input" aria-label="MCP 命令" required value={command} onChange={event => setCommand(event.target.value)} /></label>
