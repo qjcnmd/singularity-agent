@@ -82,8 +82,12 @@ pub(crate) struct BackendClient {
 
 impl BackendClient {
     pub(crate) async fn spawn(home: &Path) -> Self {
+        let isolated_home = home.to_string_lossy();
+        let isolated_home = isolated_home.strip_prefix(r"\\?\").unwrap_or(&isolated_home);
         let mut child = Command::new(env!("CARGO_BIN_EXE_singularity"))
             .env("SINGULARITY_HOME", home)
+            .env("USERPROFILE", isolated_home)
+            .env("HOME", isolated_home)
             .env("SINGULARITY_LOG", "warn")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
