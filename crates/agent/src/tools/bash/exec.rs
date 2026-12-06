@@ -137,11 +137,13 @@ impl Process {
                     None => {},
                 }
             }
-            if let Some(output) = self.capture.current_output() {
-                return ProcessEvent::Progress {
-                    display: output,
-                    model: self.model_output(),
+            if self.capture.progress_due() {
+                let display = if self.capture.has_buffered_spill() {
+                    tokio::task::block_in_place(|| self.capture.take_progress())
+                } else {
+                    self.capture.take_progress()
                 };
+                return ProcessEvent::Progress { display, model: self.model_output() };
             }
         }
     }
@@ -189,7 +191,11 @@ impl Process {
             };
             outcome = Outcome::CleanupFailed(format!("{primary}{}", failures.join("; ")));
         }
-        let (content, spill_note, model_output) = self.capture.finish_with_snapshot(truncated);
+        let (content, spill_note, model_output) = if self.capture.has_buffered_spill() {
+            tokio::task::block_in_place(|| self.capture.finish_with_snapshot(truncated))
+        } else {
+            self.capture.finish_with_snapshot(truncated)
+        };
         let mut execution =
             ToolExecution::text(finished_output(content, spill_note.as_deref(), &outcome, truncated));
         execution.is_error = !matches!(outcome, Outcome::Exited(0));

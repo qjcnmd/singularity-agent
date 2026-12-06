@@ -10,3 +10,5 @@ mod scenarios_history;
 mod scenarios_resilience;
 #[path = "invariants/scenarios_runtime.rs"]
 mod scenarios_runtime;
+#[path = "invariants/scenarios_tools.rs"]
+mod scenarios_tools;

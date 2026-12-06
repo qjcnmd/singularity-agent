@@ -190,9 +190,30 @@ async fn git_diff_and_rewind_invariants() {
 
     let diff_out = client.file_diff(&ws, "tracked.txt").await;
     assert!(diff_out.contains("-v1") && diff_out.contains("+v2"), "unexpected diff: {diff_out}");
+    #[cfg(windows)]
+    {
+        let mod_case_diff = client.file_diff(&ws, "TRACKED.TXT").await;
+        assert!(
+            mod_case_diff.contains("-v1") && mod_case_diff.contains("+v2"),
+            "Windows case-mismatched modified path must resolve diff: {mod_case_diff}"
+        );
+        let del_case_diff = client.file_diff(&ws, "MV_OLD.TXT").await;
+        assert!(
+            del_case_diff.contains("-old1"),
+            "Windows case-mismatched deleted path must resolve diff: {del_case_diff}"
+        );
+    }
 
     let untracked_out = client.file_diff(&ws, "extra.txt").await;
     assert!(untracked_out.contains("+extra"), "unexpected untracked diff: {untracked_out}");
+
+    std::fs::write(&mv_new, "large_diff_payload_line_0123456789abcdef\n".repeat(8000))
+        .expect("write oversized tracked diff");
+    let large_diff = client.file_diff(&ws, "mv_new.txt").await;
+    assert!(
+        large_diff.contains("+large_diff_payload_line_") && large_diff.contains("[Diff truncated]"),
+        "oversized tracked diff must bound stdout and mark truncation: {large_diff}"
+    );
 
     // Failed turn with a queued steering input clears unconsumed input so rewind & workspace.remove work.
     let fail_gate = Arc::new(Notify::new());

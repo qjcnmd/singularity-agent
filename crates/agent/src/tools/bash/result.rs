@@ -2,34 +2,14 @@ use std::fmt::Write as _;
 
 use protocol::{BackgroundTask, BackgroundTaskState, CommandOutputSnapshot};
 
-use crate::tools::output::{format_size, format_spill_note, is_bounded_head_tail};
-use crate::tools::registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution};
+use crate::tools::output::format_spill_note;
+use crate::tools::registry::{ToolDisplay, ToolExecution};
 
 pub(in crate::tools) fn output_text(output: &CommandOutputSnapshot) -> String {
     let mut result = if output.text.is_empty() {
         "(no output)".to_owned()
-    } else if is_bounded_head_tail(&output.text) {
-        output.text.clone()
     } else {
-        let byte_start = output.text.ceil_char_boundary(output.text.len().saturating_sub(COMMAND_MAX_BYTES));
-        let line_start = output
-            .text
-            .strip_suffix('\n')
-            .unwrap_or(&output.text)
-            .rmatch_indices('\n')
-            .nth(COMMAND_MAX_LINES - 1)
-            .map_or(0, |(index, _)| index + 1);
-        let tail = &output.text[byte_start.max(line_start)..];
-        if output.total_bytes > tail.len() as u64 {
-            format!(
-                "[... {} earlier output omitted; showing latest {} of {} ...]\n\n{tail}",
-                format_size(output.total_bytes.saturating_sub(tail.len() as u64)),
-                format_size(tail.len() as u64),
-                format_size(output.total_bytes),
-            )
-        } else {
-            tail.to_owned()
-        }
+        output.text.clone()
     };
     if output.incomplete {
         result.push('\n');

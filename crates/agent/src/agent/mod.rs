@@ -20,6 +20,9 @@ use protocol::TurnEvent;
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     Turn(TurnEvent),
+    SessionSummaryChanged {
+        summary: protocol::ThreadSummary,
+    },
     ProviderAttempt {
         observation: protocol::RequestObservation,
     },
@@ -268,11 +271,13 @@ impl Agent {
         .into_iter()
         .next()
         .expect("user input produces a history item");
-        let saved_at = self.append_message(&request.message_id, message, display, &input.images).await?;
+        let (saved_at, summary) =
+            self.append_message(&request.message_id, message, display, &input.images).await?;
         lock_inbox(&self.inbox).confirm_saved(&request.message_id);
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
+        on_event(AgentEvent::SessionSummaryChanged { summary });
         on_event(AgentEvent::Turn(TurnEvent::ItemUpdated { item }));
         Ok(())
     }
@@ -283,7 +288,7 @@ impl Agent {
         message: Message,
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
-    ) -> Result<String> {
+    ) -> Result<(String, protocol::ThreadSummary)> {
         let session = Arc::clone(&self.requests.session);
         let id = id.to_string();
         let images = images.to_vec();
@@ -294,7 +299,10 @@ impl Agent {
                     image.save(&directory)?;
                 }
             }
-            with_writer(&session, |writer| writer.append_message_with_id(&id, message, None, display))
+            with_writer(&session, |writer| {
+                let saved_at = writer.append_message_with_id(&id, message, None, display)?;
+                Ok::<_, SessionError>((saved_at, writer.data().summary().clone()))
+            })
         })
         .await
         .expect("message writer completes while the runtime is running")?)
