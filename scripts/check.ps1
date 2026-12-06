@@ -332,11 +332,36 @@ function Invoke-DocMapParityCheck {
         }
     }
 
+    $reviewsDir = Join-Path $repoRoot '.reviews'
+    $recentReviewCount = 0
+    if (Test-Path -LiteralPath $reviewsDir -PathType Container) {
+        $cutoff = (Get-Date).AddHours(-2)
+        foreach ($rf in @(Get-ChildItem -Path $reviewsDir -Filter '*.md' -File | Where-Object { $_.LastWriteTime -ge $cutoff })) {
+            $recentReviewCount++
+            $relRf = Get-RepoRelativePath $repoRoot $rf.FullName
+            $rfText = [System.IO.File]::ReadAllText($rf.FullName).Replace("`r`n", "`n")
+            $fmMatch = [regex]::Match($rfText, '(?ms)\A---\n(.*?)\n---\n')
+            if (-not $fmMatch.Success -or
+                $fmMatch.Groups[1].Value -notmatch '(?m)^ts:\s*\S' -or
+                $fmMatch.Groups[1].Value -notmatch '(?m)^reviewer:\s*\S' -or
+                $fmMatch.Groups[1].Value -notmatch '(?m)^verdict:\s*\S') {
+                $issues.Add("$relRf is missing required YAML frontmatter (ts/reviewer/verdict)")
+            }
+            if ($rfText -notmatch '(?m)^# Review Brief\b') {
+                $issues.Add("$relRf is missing '# Review Brief' section")
+            }
+            if ($rfText -notmatch '(?m)^## Verdict\b') {
+                $issues.Add("$relRf is missing '## Verdict' section")
+            }
+        }
+    }
+
     if ($issues.Count -gt 0) {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
         throw "Documentation/map parity check failed ($($issues.Count) issue(s))."
     }
-    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs)"
+    $reviewNote = if ($recentReviewCount -gt 0) { ", $recentReviewCount recent review(s)" } else { '' }
+    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs$reviewNote)"
 }
 
 function Invoke-VersionAndSchemaPinCheck {

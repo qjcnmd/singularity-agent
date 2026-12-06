@@ -15,7 +15,7 @@ disable-model-invocation: true
   ```powershell
   git log -n 30 --stat --oneline
   ```
-* 结合用户指出的痛点或具体卡顿会话（如有）。若近期无明显共性问题或流程瓶颈，直接汇报健康并结束。
+* 结合用户指出的痛点或具体卡顿会话（如有），并按需抽查近期 `.system_generated/logs/transcript.jsonl` 核实各文档/技能的真实打开率（不信代理自报），把长期零打开或已可转入 `check.ps1`/Clippy 的文字规则纳入精简候选。若近期无明显共性问题或流程瓶颈，直接汇报健康并结束。
 
 ## 2. 按四级由硬到软选最高解法（每次 1～3 条）
 
