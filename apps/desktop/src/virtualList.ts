@@ -35,7 +35,7 @@ export function computeVariableRange(
   return { start, end: Math.max(start, Math.min(count, lo)) }
 }
 
-export function computeFixedRange(
+function computeFixedRange(
   count: number,
   rowHeight: number,
   relativeTop: number,
@@ -54,10 +54,11 @@ export function computeFixedRange(
 function findScrollParent(node: HTMLElement | null): HTMLElement | null {
   let fallback: HTMLElement | null = null
   for (let cur = node?.parentElement ?? null; cur; cur = cur.parentElement) {
+    if (cur.matches('.edit-diff.is-bare .edit-diff-scroll')) continue
     const style = getComputedStyle(cur)
     if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue
     if (cur.scrollHeight > cur.clientHeight + 1) return cur
-    if (!cur.matches('.edit-diff.is-bare .edit-diff-scroll')) fallback ??= cur
+    fallback ??= cur
   }
   return fallback
 }
@@ -99,8 +100,13 @@ export function useFixedVirtualRange(
     }
     measure()
     scroller.addEventListener('scroll', schedule, { passive: true })
+    let contentRoot: HTMLElement | null = container
+    while (contentRoot && contentRoot.parentElement !== scroller) {
+      contentRoot = contentRoot.parentElement
+    }
     const ro = new ResizeObserver(schedule)
     ro.observe(scroller)
+    if (contentRoot) ro.observe(contentRoot)
     return () => {
       cancelAnimationFrame(raf)
       scroller.removeEventListener('scroll', schedule)

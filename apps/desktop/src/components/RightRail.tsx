@@ -6,7 +6,7 @@ import { sessionBackgroundTasks } from '../sessionState'
 import { latestTodos, todoProgress } from '../todos'
 import { BackgroundTasks } from './BackgroundTasks'
 import { sumDiffCounts } from './EditDiff'
-import { prefetchChangedFiles, useWorkspaceChangedFiles } from './FilePanel'
+import { useWorkspaceChangedFiles } from './FilePanel'
 import { RunPanelBody, RunPanelTrigger } from './RunPanel'
 import { TodoList } from './TodoList'
 
@@ -84,11 +84,11 @@ function sameRightRailState(a: RightRailState, b: RightRailState): boolean {
 }
 
 export const RightRail = memo(function RightRail({
-  isChat,
+  compactDrawerOpen,
   filePanelVisible,
   onToggleFilePanel,
 }: {
-  isChat: boolean
+  compactDrawerOpen: boolean
   filePanelVisible: boolean
   onToggleFilePanel: () => void
 }) {
@@ -98,16 +98,16 @@ export const RightRail = memo(function RightRail({
   const reduced = useReducedMotion()
 
   const cwd = state.session?.summary.cwd ?? state.selectedWorkspaceRoot
-  const changedFiles = useWorkspaceChangedFiles(isChat ? cwd : null)
+  const changedFiles = useWorkspaceChangedFiles(cwd)
   const changedCount = changedFiles?.length ?? 0
   const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(changedFiles)
   const hasDiffCounts = totalAdded > 0 || totalDeleted > 0
   const hasFileTabs = state.fileTabs.length > 0
   const fallbackCount = changedCount > 0 ? changedCount : (hasFileTabs ? state.fileTabs.length : 0)
-  const todos = isChat && state.selectedSessionId ? latestTodos(state.session?.facts) : []
+  const todos = state.selectedSessionId ? latestTodos(state.session?.facts) : []
   const { done: todosDone, total: todosTotal } = todoProgress(todos)
   const hasInProgressTodo = todos.some(item => item.status === 'in_progress')
-  const running = isChat && state.selectedSessionId ? runningTaskCount(state) : 0
+  const running = state.selectedSessionId ? runningTaskCount(state) : 0
 
   useEffect(() => {
     setTodosOpen(false)
@@ -122,10 +122,20 @@ export const RightRail = memo(function RightRail({
     if (running === 0) setTasksOpen(false)
   }, [running])
 
-  const showFloats = !filePanelVisible
-  const contextVisible = showFloats && isChat && Boolean(state.selectedSessionId) && state.backgroundOpen
-  const todosVisible = showFloats && isChat && Boolean(state.selectedSessionId) && todosOpen && todos.length > 0
-  const tasksVisible = showFloats && isChat && Boolean(state.selectedSessionId) && tasksOpen && running > 0
+  const closeAllFloats = useCallback(() => {
+    if (appStore.getSnapshot().backgroundOpen) appStore.setBackgroundOpen(false)
+    setTodosOpen(false)
+    setTasksOpen(false)
+  }, [])
+
+  useEffect(() => {
+    if (compactDrawerOpen) closeAllFloats()
+  }, [compactDrawerOpen, closeAllFloats])
+
+  const showFloats = !filePanelVisible && !compactDrawerOpen
+  const contextVisible = showFloats && Boolean(state.selectedSessionId) && state.backgroundOpen
+  const todosVisible = showFloats && Boolean(state.selectedSessionId) && todosOpen && todos.length > 0
+  const tasksVisible = showFloats && Boolean(state.selectedSessionId) && tasksOpen && running > 0
   const anyFloatOpen = contextVisible || todosVisible || tasksVisible
 
   const contextBox = useElementHeight(contextVisible, state.selectedSessionId)
@@ -142,40 +152,40 @@ export const RightRail = memo(function RightRail({
   )
   const cardTransition = reduced ? { duration: 0 } : cardSpringTransition
 
-  const closeAllFloats = useCallback(() => {
-    if (appStore.getSnapshot().backgroundOpen) appStore.setBackgroundOpen(false)
-    setTodosOpen(false)
-    setTasksOpen(false)
-  }, [])
-
   const closeContext = useCallback(() => appStore.setBackgroundOpen(false), [])
 
   const toggleContext = useCallback(() => {
-    if (filePanelVisible) {
-      onToggleFilePanel()
+    const dismissedSidebar = compactDrawerOpen && !appStore.getSnapshot().sidebarCollapsed
+    if (dismissedSidebar) appStore.toggleSidebar()
+    if (filePanelVisible) onToggleFilePanel()
+    if (dismissedSidebar || filePanelVisible) {
       if (!appStore.getSnapshot().backgroundOpen) appStore.setBackgroundOpen(true)
       return
     }
     appStore.setBackgroundOpen(!appStore.getSnapshot().backgroundOpen)
-  }, [filePanelVisible, onToggleFilePanel])
+  }, [compactDrawerOpen, filePanelVisible, onToggleFilePanel])
 
   const toggleTodos = useCallback(() => {
-    if (filePanelVisible) {
-      onToggleFilePanel()
+    const dismissedSidebar = compactDrawerOpen && !appStore.getSnapshot().sidebarCollapsed
+    if (dismissedSidebar) appStore.toggleSidebar()
+    if (filePanelVisible) onToggleFilePanel()
+    if (dismissedSidebar || filePanelVisible) {
       setTodosOpen(true)
       return
     }
     setTodosOpen(open => !open)
-  }, [filePanelVisible, onToggleFilePanel])
+  }, [compactDrawerOpen, filePanelVisible, onToggleFilePanel])
 
   const toggleTasks = useCallback(() => {
-    if (filePanelVisible) {
-      onToggleFilePanel()
+    const dismissedSidebar = compactDrawerOpen && !appStore.getSnapshot().sidebarCollapsed
+    if (dismissedSidebar) appStore.toggleSidebar()
+    if (filePanelVisible) onToggleFilePanel()
+    if (dismissedSidebar || filePanelVisible) {
       setTasksOpen(true)
       return
     }
     setTasksOpen(open => !open)
-  }, [filePanelVisible, onToggleFilePanel])
+  }, [compactDrawerOpen, filePanelVisible, onToggleFilePanel])
 
   useEffect(() => {
     if (!anyFloatOpen) return
@@ -204,18 +214,16 @@ export const RightRail = memo(function RightRail({
   return (
     <aside className={`right-rail${panelOpen ? ' is-panel-open' : ''}`} aria-label="工作台工具轨">
       <div className="rail-group">
-        {isChat && state.selectedSessionId && (
+        {state.selectedSessionId && (
           <RunPanelTrigger active={contextVisible} onToggle={toggleContext} />
         )}
-        {isChat && (hasFileTabs || cwd !== null) && (
+        {(hasFileTabs || cwd !== null) && (
           <button
             type="button"
             className={`rail-icon${hasDiffCounts ? ' rail-diff-trigger' : ''}${filePanelVisible ? ' is-active' : ''}`}
             aria-label="文件与未提交改动"
             aria-expanded={filePanelVisible}
             data-tip={fileTip}
-            onPointerEnter={() => { if (cwd) prefetchChangedFiles(cwd) }}
-            onFocus={() => { if (cwd) prefetchChangedFiles(cwd) }}
             onClick={() => {
               if (filePanelVisible) onToggleFilePanel()
               else if (cwd && changedCount > 0) appStore.openChangedFiles(cwd)
@@ -236,7 +244,7 @@ export const RightRail = memo(function RightRail({
             )}
           </button>
         )}
-        {isChat && state.selectedSessionId && todos.length > 0 && (
+        {state.selectedSessionId && todos.length > 0 && (
           <button
             type="button"
             className={`rail-icon rail-counter-trigger${todosVisible ? ' is-active' : ''}`}
@@ -250,7 +258,7 @@ export const RightRail = memo(function RightRail({
             <span className={`rail-pct${hasInProgressTodo ? ' is-active' : ''}`}>{todosDone}/{todosTotal}</span>
           </button>
         )}
-        {isChat && state.selectedSessionId && running > 0 && (
+        {state.selectedSessionId && running > 0 && (
           <button
             type="button"
             className={`rail-icon rail-counter-trigger${tasksVisible ? ' is-active' : ''}`}

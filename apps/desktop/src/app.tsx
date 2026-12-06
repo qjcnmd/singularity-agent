@@ -13,7 +13,6 @@ import type { SettingsTab } from './components/Settings'
 const Settings = lazy(() => import('./components/Settings').then(module => ({ default: module.Settings })))
 
 import { hasInlineActionError, useAppStore, appStore } from './appStore'
-import { isCompactViewport } from './interactions'
 import { buildHistoryRows, buildTimeline, formatSessionMetrics } from './timeline'
 import { bubbleVariables } from './bubbleColors'
 import { clampFilePanelWidth } from './viewPersistence'
@@ -22,7 +21,7 @@ import { sessionTitles } from './sessionTitle'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 
 export function App() {
-  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'activeFileTab', 'filePanelWidth', 'backgroundOpen', 'bootstrapLoad', 'settingsOpen'])
+  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'activeFileTab', 'filePanelWidth', 'bootstrapLoad', 'settingsOpen'])
   const [activeSection, setActiveSection] = useState<SettingsTab | null>(null)
   const effectiveSection: SettingsTab | null = state.settingsOpen ? (activeSection ?? 'appearance') : null
   const [settingsMounted, setSettingsMounted] = useState(effectiveSection !== null)
@@ -48,7 +47,6 @@ export function App() {
       appStore.toggleSidebar()
     }
   }, [currentTabSignal, state.fileTabs.length])
-  const variables = bubbleVariables(state.accentColor)
   const hydrated = state.bootstrapLoad.status === 'idle'
   const readyToShow = state.bootstrapLoad.status !== 'loading'
   const shown = useRef(false)
@@ -62,16 +60,13 @@ export function App() {
   }, [state.theme, hydrated, readyToShow])
   useLayoutEffect(() => { document.documentElement.style.setProperty('--message-font-size', `${state.messageFontSize}px`) }, [state.messageFontSize])
   useLayoutEffect(() => {
-    for (const [name, value] of Object.entries(variables)) document.documentElement.style.setProperty(name, value)
-  }, [variables])
+    for (const [name, value] of Object.entries(bubbleVariables(state.accentColor))) document.documentElement.style.setProperty(name, value)
+  }, [state.accentColor])
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
-  useEffect(() => {
-    if (compactDrawerOpen && state.backgroundOpen) appStore.setBackgroundOpen(false)
-  }, [compactDrawerOpen, state.backgroundOpen])
   useEffect(() => {
     if (!compactDrawerOpen) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -128,7 +123,7 @@ export function App() {
         resizeHandle={fileResizeHandle}
       />
       <RightRail
-        isChat
+        compactDrawerOpen={compactDrawerOpen}
         filePanelVisible={filePanelVisible}
         onToggleFilePanel={handleToggleFilePanel}
       />
@@ -150,7 +145,7 @@ export function App() {
 }
 
 const MainContent = memo(function MainContent({ inertBackground }: { inertBackground: boolean }) {
-  const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'sidebarCollapsed', 'actionErrors', 'actionErrorOrigin'])
+  const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'actionErrors', 'actionErrorOrigin'])
   const facts = state.session?.facts
   const runtime = state.session?.runtime
   const hasRuntime = runtime !== undefined
@@ -196,9 +191,6 @@ const MainContent = memo(function MainContent({ inertBackground }: { inertBackgr
     <div
       className="main-column"
       inert={inertBackground}
-      onPointerDownCapture={() => {
-        if (!state.sidebarCollapsed && isCompactViewport()) appStore.toggleSidebar()
-      }}
     >
       <header className="conversation-header">
         {state.selectedSessionId && (

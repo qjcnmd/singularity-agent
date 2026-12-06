@@ -78,7 +78,7 @@
 .rail-icon[aria-expanded="true"][data-tip]::after,
 .right-rail.is-panel-open .rail-icon[data-tip]::after { opacity: 0; }
 
-.conversation-header h1, .surface-header h1 { flex: 0 1 auto; display: inline-flex; align-items: baseline; gap: 8px; margin: 0; min-width: 0; max-width: 100%; font-size: 14px; font-weight: 600; letter-spacing: -0.015em; color: var(--ink); -webkit-app-region: no-drag; }
+.conversation-header h1 { flex: 0 1 auto; display: inline-flex; align-items: baseline; gap: 8px; margin: 0; min-width: 0; max-width: 100%; font-size: 14px; font-weight: 600; letter-spacing: -0.015em; color: var(--ink); -webkit-app-region: no-drag; }
 .conversation-header h1 > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-header h1 small { flex: none; color: var(--ink-faint); font-weight: 400; font-size: 12px; }
 .session-metrics { flex: 0 1 auto; margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-faint); font-size: var(--meta-font-size); font-variant-numeric: tabular-nums; -webkit-app-region: no-drag; }
@@ -131,9 +131,6 @@
 .sidebar-new-task:active { background: var(--soft-fill-hover); }
 .sidebar-new-task.is-active { background: var(--selected); box-shadow: var(--selected-shadow); }
 .sidebar-nav-icon { flex: none; color: var(--ink-soft); }
-.nav-item { position: relative; display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: 0; border-radius: 10px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 400; cursor: pointer; text-align: left; transition: background var(--dur-fast), color var(--dur-fast); }
-.nav-item:hover { background: var(--soft-fill); color: var(--ink); }
-.nav-item:active { background: var(--soft-fill-hover); }
 .sidebar-search { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; padding: 0 7px 0 10px; min-height: 32px; border: 1px solid var(--line); border-radius: 9px; }
 .sidebar-search:focus-within { outline: 2px solid var(--accent); outline-offset: -1px; }
 .sidebar-search input { flex: 1; min-width: 0; padding: 5px 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; }
@@ -178,7 +175,6 @@
 .sidebar-shell > .sidebar { position: absolute; inset: 0; width: var(--sidebar-width); }
 .sidebar-expanded { background: var(--sidebar); }
 .sidebar-shell.is-collapsed .sidebar-expanded { visibility: hidden; pointer-events: none; }
-.app-shell:has(.resize-separator:active) { transition: none; }
 .main-column {
   grid-column: 4;
   position: relative;

@@ -63,6 +63,7 @@ function getWorker(): Worker | null {
     worker.onerror = () => {
       workerFailed = true
       workerInstance = null
+      worker.terminate()
       for (const [, entry] of pendingResolvers) entry.reject(new Error('highlight worker error'))
       pendingResolvers.clear()
     }
@@ -84,13 +85,17 @@ function requestHighlight(code: string, lang: LanguageId): Promise<HighlightLine
   const run = (async () => {
     const worker = getWorker()
     if (worker) {
-      const id = nextRequestId++
-      const lines = await new Promise<HighlightLine[]>((resolve, reject) => {
-        pendingResolvers.set(id, { resolve, reject })
-        worker.postMessage({ type: 'tokenize', id, code, lang } satisfies WorkerRequest)
-      })
-      cacheLines(lang, code, lines)
-      return lines
+      try {
+        const id = nextRequestId++
+        const lines = await new Promise<HighlightLine[]>((resolve, reject) => {
+          pendingResolvers.set(id, { resolve, reject })
+          worker.postMessage({ type: 'tokenize', id, code, lang } satisfies WorkerRequest)
+        })
+        cacheLines(lang, code, lines)
+        return lines
+      } catch (error) {
+        if (!workerFailed) throw error
+      }
     }
     const highlighter = await loadLanguage(lang)
     const lines = tokenizeFull(highlighter, code, lang)

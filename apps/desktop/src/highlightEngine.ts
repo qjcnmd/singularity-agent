@@ -1,4 +1,4 @@
-export const LANGUAGE_LOADERS = {
+const LANGUAGE_LOADERS = {
   javascript: () => import('@shikijs/langs/javascript'),
   jsx: () => import('@shikijs/langs/jsx'),
   typescript: () => import('@shikijs/langs/typescript'),
