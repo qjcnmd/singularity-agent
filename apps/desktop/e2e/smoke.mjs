@@ -96,7 +96,8 @@ function createIsolatedEnv(root, baseUrl) {
   return { home, workspace }
 }
 
-async function launchWindow({ executable, home, cdpPort }, newWorkspace) {
+async function launchWindow({ executable, home }, newWorkspace) {
+  const cdpPort = await reserveCdpPort()
   const child = spawn(executable, {
     cwd: dirname(executable),
     env: { ...process.env, SINGULARITY_HOME: home, SINGULARITY_CDP_PORT: String(cdpPort), SINGULARITY_LOG: 'warn' },
@@ -117,17 +118,23 @@ async function launchWindow({ executable, home, cdpPort }, newWorkspace) {
   try {
     const endpoint = `http://127.0.0.1:${cdpPort}/json/version`
     const deadline = performance.now() + 20_000
+    let lastError
     do {
       if (exitStatus) throw exitStatus.error ?? new Error(`Desktop exited during launch (${exitStatus.code ?? exitStatus.signal})`)
-      const response = await fetch(endpoint, { signal: AbortSignal.timeout(1000) }).catch(() => null)
-      if (response?.ok) {
-        const { webSocketDebuggerUrl } = await response.json()
-        browser = await chromium.connectOverCDP(webSocketDebuggerUrl, { noDefaults: true, timeout: 20_000 })
-        break
+      try {
+        const response = await fetch(endpoint, { signal: AbortSignal.timeout(1000) })
+        if (response.ok) {
+          const { webSocketDebuggerUrl } = await response.json()
+          browser = await chromium.connectOverCDP(webSocketDebuggerUrl, { noDefaults: true, timeout: 5_000 })
+          break
+        }
+      } catch (error) {
+        lastError = error
+        browser = undefined
       }
       await delay(100)
     } while (performance.now() < deadline)
-    assert.ok(browser, `WebView2 CDP endpoint did not start at ${endpoint}`)
+    assert.ok(browser, `WebView2 CDP endpoint did not start at ${endpoint}${lastError ? `: ${lastError}` : ''}`)
 
     const context = browser.contexts()[0]
     const page = context.pages()[0] ?? await context.waitForEvent('page', { timeout: 20_000 })
@@ -696,13 +703,12 @@ async function removeDirWithRetry(dir) {
 
 async function main() {
   const executable = desktopExecutable()
-  const cdpPort = await reserveCdpPort()
   const mock = await startMockModelServer()
   const ctx = { window: null }
   let root
   try {
     root = mkdtempSync(join(tmpdir(), 'singularity-e2e-'))
-    const env = { ...createIsolatedEnv(root, mock.baseUrl), executable, cdpPort }
+    const env = { ...createIsolatedEnv(root, mock.baseUrl), executable }
     console.log(
       packagedOnly
         ? `Running packaged E2E smoke: ${executable}`

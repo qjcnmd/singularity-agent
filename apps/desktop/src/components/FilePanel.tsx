@@ -31,7 +31,7 @@ function setBounded<V>(cache: Map<string, V>, key: string, value: V, limit = 80)
   cache.set(key, value)
 }
 
-export function loadChangedFiles(workspaceRoot: string, force = false, version = ''): Promise<ChangedFile[]> {
+function loadChangedFiles(workspaceRoot: string, force = false, version = ''): Promise<ChangedFile[]> {
   const key = `${workspaceRoot}\0${version}`
   if (!force) {
     const pending = changedFilesInflight.get(key)
@@ -49,13 +49,6 @@ export function loadChangedFiles(workspaceRoot: string, force = false, version =
   })
   changedFilesInflight.set(key, request)
   return request
-}
-
-export function prefetchChangedFiles(workspaceRoot: string): void {
-  const prefix = `${workspaceRoot}\0`
-  if (![...changedFilesCache.keys()].some(key => key.startsWith(prefix))) {
-    void loadChangedFiles(workspaceRoot).catch(() => {})
-  }
 }
 
 function loadFileDiff(workspaceRoot: string, path: string, version: string, force = false): Promise<SessionFileDiffResult> {
@@ -81,7 +74,7 @@ function loadFileDiff(workspaceRoot: string, path: string, version: string, forc
 const isMarkdown = (path: string) => ['md', 'markdown'].includes(pathExtension(path))
 const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'task_output', 'task_stop', 'mcp_call'])
 
-export function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
+function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
   if (!cwd) return ''
   const wsKey = workspaceKey(cwd)
   const sessions = state.bootstrap?.sessionsByWorkspace[wsKey] ?? []
@@ -97,10 +90,6 @@ export function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | '
     0,
   ) ?? 0
   return `${sessionKeys}#${current?.summary.threadId ?? ''}:${current?.facts.length ?? ''}:${lastTurn?.status ?? ''}:${completedTools}`
-}
-
-function workspaceRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, tab: FileTab | null): string {
-  return workspaceChangedRefreshKey(state, tab?.cwd ?? null)
 }
 
 export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | undefined {
@@ -187,13 +176,14 @@ const FilePanelContent = memo(function FilePanelContent() {
     if (previous.fileTabs !== next.fileTabs || previous.activeFileTab !== next.activeFileTab) return false
     if (next.activeFileTab === null) return true
     const tab = next.fileTabs.find(item => item.id === next.activeFileTab) ?? null
-    return workspaceRefreshKey(previous, tab) === workspaceRefreshKey(next, tab)
+    return workspaceChangedRefreshKey(previous, tab?.cwd ?? null) === workspaceChangedRefreshKey(next, tab?.cwd ?? null)
   })
   const [documents, setDocuments] = useState<Record<string, Loaded>>({})
   const [sources, setSources] = useState<ReadonlySet<string>>(new Set())
   const [attempt, setAttempt] = useState(0)
+  const handledAttemptRef = useRef(0)
   const active = state.fileTabs.find(tab => tab.id === state.activeFileTab) ?? null
-  const refreshKey = workspaceRefreshKey(state, active)
+  const refreshKey = workspaceChangedRefreshKey(state, active?.cwd ?? null)
   const loaded = active ? documents[active.id] : undefined
   const shown = loaded?.document
   const shownChanges = loaded?.error ? undefined : loaded?.changes
@@ -207,14 +197,16 @@ const FilePanelContent = memo(function FilePanelContent() {
   useEffect(() => {
     if (activeId === undefined || activeMode === undefined || activeCwd === undefined || activePath === undefined) return
     let current = true
+    const force = attempt !== handledAttemptRef.current
+    if (force) handledAttemptRef.current = attempt
     const update = (patch: Loaded) => setDocuments(all => ({ ...all, [activeId]: { ...all[activeId], ...patch } }))
     if (activeMode === 'changes') {
       const cacheKey = `${activeCwd}\0${refreshKey}`
-      const cached = attempt === 0
-        ? (changedFilesCache.get(cacheKey) ?? changedFilesCache.get(`${activeCwd}\0`))
+      const cached = !force
+        ? (changedFilesCache.get(cacheKey) ?? latestChangedFiles.get(workspaceKey(activeCwd)))
         : undefined
       if (cached) update({ changes: cached, error: undefined })
-      void loadChangedFiles(activeCwd, attempt > 0, refreshKey).then(
+      void loadChangedFiles(activeCwd, force, refreshKey).then(
         changes => { if (current) update({ changes, error: undefined }) },
         error => { if (current) update({ changes: undefined, error: errorMessage(error) }) },
       )
@@ -328,7 +320,10 @@ const ChangedFilesView = memo(function ChangedFilesView({ files, workspaceRoot, 
       return next
     })
     requestAnimationFrame(() => {
-      rowRefs.current.get(matched.path)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      rowRefs.current.get(matched.path)?.scrollIntoView({
+        block: 'start',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      })
     })
   }, [files, focusPath, focusNonce])
 
@@ -429,6 +424,7 @@ const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refre
   refreshToken: string
 }) {
   const [retry, setRetry] = useState(0)
+  const handledRetryRef = useRef(0)
   const [state, setState] = useState<{ diff?: SessionFileDiffResult; error?: string }>(() => {
     const cached = diffCache.get(diffCacheKey(workspaceRoot, path, refreshToken))
     return cached ? { diff: cached } : {}
@@ -436,7 +432,8 @@ const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refre
 
   useEffect(() => {
     let active = true
-    const force = retry > 0
+    const force = retry !== handledRetryRef.current
+    if (force) handledRetryRef.current = retry
     if (!force) {
       const cached = diffCache.get(diffCacheKey(workspaceRoot, path, refreshToken))
       if (cached) {

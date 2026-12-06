@@ -38,7 +38,7 @@ export function Settings({ section, onClose }: { section: SettingsTab | null; on
   }
 
   return (
-    <Dialog open={section !== null} onClose={close} labelledBy="settings-title" className="sg-settings-modal is-single">
+    <Dialog open={section !== null} onClose={close} labelledBy="settings-title" className="sg-settings-modal">
       <div className="settings-main">
         <span id="settings-title" className="sr-only">{section ? sectionLabels[section] : '设置'}</span>
         <button type="button" className="icon-button settings-close" data-autofocus disabled={busy} onClick={close} aria-label="关闭设置">

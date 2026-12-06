@@ -20,13 +20,11 @@ function latestCompaction(facts: NonNullable<AppState['session']>['facts'] | und
   return undefined
 }
 
-const runPanelFields = ['backgroundOpen', 'session', 'selectedSessionId'] as const
+const runPanelFields = ['session'] as const
 type RunPanelState = Pick<AppState, typeof runPanelFields[number]>
 
 function sameRunPanelState(a: RunPanelState, b: RunPanelState): boolean {
-  return a.backgroundOpen === b.backgroundOpen
-    && a.selectedSessionId === b.selectedSessionId
-    && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
+  return a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
 }
 
 export const RunPanelTrigger = memo(function RunPanelTrigger({ active, onToggle }: { active: boolean; onToggle: () => void }) {
@@ -49,11 +47,12 @@ export const RunPanelTrigger = memo(function RunPanelTrigger({ active, onToggle 
   )
 })
 
-const runBodyFields = ['session', 'selectedSessionId', 'liveSessions', 'pendingActions'] as const
+const runBodyFields = ['bootstrap', 'session', 'selectedSessionId', 'liveSessions', 'pendingActions'] as const
 type RunBodyState = Pick<AppState, typeof runBodyFields[number]>
 
 function sameRunBodyState(a: RunBodyState, b: RunBodyState): boolean {
   return a.selectedSessionId === b.selectedSessionId
+    && a.bootstrap?.modelCatalog === b.bootstrap?.modelCatalog
     && a.pendingActions === b.pendingActions
     && (a.session === null) === (b.session === null)
     && a.session?.facts.length === b.session?.facts.length
@@ -150,9 +149,9 @@ function ContextRing({ percent, tone, hasUsage }: { percent: number; tone: '' | 
   </svg>
 }
 
-function RunSection({ title, summary, meta, initiallyOpen = false, detail = false, children }: { title: string; summary: ReactNode; meta?: ReactNode; initiallyOpen?: boolean; detail?: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(initiallyOpen)
-  return <section className={`run-section${detail ? ' is-detail' : ''}`}>
+function RunSection({ title, summary, meta, children }: { title: string; summary: ReactNode; meta?: ReactNode; children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return <section className="run-section">
     <div className="run-row">
       <button type="button" className="run-row-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
         <strong>{title}</strong><ExpandChevron expanded={open} size={13} />

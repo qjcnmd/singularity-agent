@@ -41,7 +41,7 @@ export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
       setSkills({ status: 'idle' })
       return
     }
-    const cached = reload === 0 ? skillCache.get(selectedWorkspaceRoot) : undefined
+    const cached = skillCache.get(selectedWorkspaceRoot)
     if (cached && performance.now() - cached.at < SKILL_CACHE_TTL_MS) {
       setSkills({ status: 'ready', result: cached.result })
       return
