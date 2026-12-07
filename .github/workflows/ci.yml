@@ -60,6 +60,7 @@ jobs:
           if ($base -and $base -ne ("0" * 40)) {
             $null = & git cat-file -e "$base^{commit}" 2>$null
             $baseValid = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
           }
 
           if (-not $baseValid) {
@@ -67,8 +68,9 @@ jobs:
             $runDesktop = $true
             $runRust = $true
           } else {
-            $files = @(& git -c core.quotepath=false diff --name-only $base $head)
+            $files = @(& git -c core.quotepath=false diff --name-only --no-renames $base $head)
             if ($LASTEXITCODE -ne 0) {
+              $global:LASTEXITCODE = 0
               Write-Host "git diff failed; falling back to full CI."
               $runDesktop = $true
               $runRust = $true
@@ -85,7 +87,7 @@ jobs:
                   $runRust = $true
                 } elseif ($p -match '^apps/desktop/') {
                   $runDesktop = $true
-                } elseif ($p -match '^(README\.md|AGENTS\.md|LICENSE|\.gitignore|architecture\.html|docs/|\.agents/|\.reviews/)') {
+                } elseif ($p -match '^((README\.md|AGENTS\.md|LICENSE|\.gitignore|architecture\.html)$|(docs|\.agents|\.reviews)/)') {
                   continue
                 } else {
                   $runRust = $true
