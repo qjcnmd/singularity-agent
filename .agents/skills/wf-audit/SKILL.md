@@ -36,7 +36,7 @@ disable-model-invocation: true
 
 | 触及范围 | 专项核查重点 |
 | --- | --- |
-| `crates/**/*.rs` | 加载本机 `rust-review` 技能（应用模式，只取标准不套其模板）：外部输入可达 panic、`Eq/Hash/Ord` 契约、吞错误（`unsafe` / 持锁 `.await` 已由 Clippy 强制） |
+| `crates/**/*.rs` | 按项目内 [rust-conventions](../rust-conventions/SKILL.md) 核查：外部输入可达 panic、`Eq/Hash/Ord` 契约、吞错误、锁域/阻塞与 `HashMap` 顺序泄漏（`unsafe` / 持锁 `.await` 已由 Clippy 强制） |
 | CSS 动效/过渡或滑块/弹窗交互 | `ease-in`、非 GPU 属性、`prefers-reduced-motion`（`transition: all` / `scale(0)` 已由 `check.ps1` 强制） |
 | 密钥、网络、命令执行、Markdown 渲染或 Tauri v2 IPC/WebView2 边界 | XSS/注入、IPC 越权、敏感信息泄露 |
 
