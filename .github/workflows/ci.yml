@@ -39,7 +39,9 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-gates-supply-cargo-v1-${{ runner.os }}-rust-1.96.0-deny-0.20.2
+          key: rust-gates-supply-cargo-v1-${{ runner.os }}-rust-1.96.0-deny-0.20.2-lock-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            rust-gates-supply-cargo-v1-${{ runner.os }}-rust-1.96.0-deny-0.20.2-lock-
 
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal
