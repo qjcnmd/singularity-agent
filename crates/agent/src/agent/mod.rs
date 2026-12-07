@@ -11,7 +11,7 @@ use model::{ModelClient, ProviderError};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-pub use self::inbox::{QueuedInput, SkillExpansion, SteeringInbox, SteeringInboxHandle, UserInput};
+pub use self::inbox::{LoadedSkill, QueuedInput, SteeringInbox, SteeringInboxHandle, UserInput};
 pub use self::questions::UserQuestions;
 pub use self::request::PrefixCache;
 pub use crate::image::InputImage;

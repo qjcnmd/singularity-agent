@@ -84,6 +84,8 @@
 .turn-changes-row:hover { background: var(--soft-fill); color: var(--ink); }
 .timeline-body code.file-link { cursor: pointer; text-decoration: underline dotted transparent; text-underline-offset: 3px; transition: text-decoration-color var(--dur-fast); }
 .timeline-body code.file-link:hover, .timeline-body code.file-link:focus-visible { text-decoration-color: currentColor; outline: none; }
+.timeline-body .skill-link { display: inline; padding: 1px 5px; border: 0; border-radius: 5px; background: color-mix(in srgb, currentColor 14%, transparent); color: inherit; font: inherit; font-weight: 500; line-height: inherit; cursor: pointer; transition: background var(--dur-fast); }
+.timeline-body .skill-link:hover, .timeline-body .skill-link:focus-visible { background: color-mix(in srgb, currentColor 22%, transparent); outline: none; }
 @media (max-width: 760px) {
   .file-tabs { padding: 0 8px; }
   .file-card { margin: 0 6px 6px; }

@@ -28,7 +28,7 @@ export type EmptyParams = Record<string, never>;
 
 export type FileReadParams = { cwd: string, path: string, };
 
-export type HistoryItem = { "type": "message", id: string, status: TurnStatus, role: HistoryMessageRole, text: string, branch?: BranchInfo, at?: string, stats?: SessionModelUsage, images?: Array<ImageAttachment>, files?: Array<string>, annotations?: Array<MessageAnnotation>, } | { "type": "thinking", id: string, status: TurnStatus, text: string, } | { "type": "tool", id: string, status: ToolStatus, name: string, args: JsonValue, result: ToolResult | null, } | { "type": "compaction", id: string, summary: string, } | { "type": "compaction_result", id: string, status: TurnStatus, message: string | null, };
+export type HistoryItem = { "type": "message", id: string, status: TurnStatus, role: HistoryMessageRole, text: string, branch?: BranchInfo, at?: string, stats?: SessionModelUsage, images?: Array<ImageAttachment>, files?: Array<string>, annotations?: Array<MessageAnnotation>, skills?: Array<SkillReference>, } | { "type": "thinking", id: string, status: TurnStatus, text: string, } | { "type": "tool", id: string, status: ToolStatus, name: string, args: JsonValue, result: ToolResult | null, } | { "type": "compaction", id: string, summary: string, } | { "type": "compaction_result", id: string, status: TurnStatus, message: string | null, };
 
 export type HistoryMessageRole = "user" | "assistant";
 
@@ -68,7 +68,7 @@ export type ModelSelection = { provider: string, model: string, reasoning: strin
 
 export type PendingQuestion = { itemId: string, questions: Array<UserQuestion>, };
 
-export type PendingUserMessage = { itemId: string, text: string, images: Array<ImageAttachment>, files: Array<string>, annotations?: Array<MessageAnnotation>, };
+export type PendingUserMessage = { itemId: string, text: string, images: Array<ImageAttachment>, files: Array<string>, annotations?: Array<MessageAnnotation>, skills?: Array<SkillReference>, };
 
 export type ProviderApiProtocol = "messages" | "responses";
 
@@ -146,7 +146,11 @@ export type SessionTextParams = { sessionId: string, text: string, images?: Arra
 
 export type SkillCatalog = { skills: Array<SkillMetadata>, diagnostics: Array<string>, };
 
-export type SkillMetadata = { name: string, description: string, path: string, };
+export type SkillMetadata = { name: string, description: string, path: string, userInvocable: boolean, disableModelInvocation: boolean, };
+
+export type SkillReference = { name: string, path: string, };
+
+export type SkillsListParams = { workspaceRoot: string, refresh?: boolean, };
 
 export type StreamEnvelope = { revision: number, } & ({ "type": "ready" } | { "type": "app_changed", payload: AppBootstrap, } | { "type": "session_changed", sessionId: string, payload: SessionRuntime, } | { "type": "turn_event", sessionId: string, payload: TurnEventEnvelope, } | { "type": "session_settled", sessionId: string, payload: SessionRuntime, summary: ThreadSummary, } | { "type": "session_summary_changed", summary: ThreadSummary, } | { "type": "background_task_updated", sessionId: string, payload: BackgroundTaskUpdate, } | { "type": "app_read_failed", error: RpcError, });
 
@@ -193,7 +197,7 @@ export interface RpcContract {
   "app.savePrefs": { params: SavePrefsParams; result: null }
   "directory.pick": { params: EmptyParams; result: DirectoryPickResult }
   "file.read": { params: FileReadParams; result: TextDocument }
-  "skills.list": { params: WorkspaceParams; result: SkillCatalog }
+  "skills.list": { params: SkillsListParams; result: SkillCatalog }
   "instructions.read": { params: InstructionsReadParams; result: TextDocument }
   "instructions.save": { params: InstructionsSaveParams; result: TextDocument }
   "workspace.add": { params: WorkspaceAddParams; result: Workspace }

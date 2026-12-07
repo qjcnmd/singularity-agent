@@ -95,6 +95,7 @@ impl SessionActor {
                         images: input.images.iter().map(|image| image.attachment.clone()).collect(),
                         files: input.files.clone(),
                         annotations: input.annotations.clone(),
+                        skills: input.skill_references(),
                     })
                 })
                 .collect(),

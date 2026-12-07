@@ -96,11 +96,12 @@ impl AppServer {
             skills: catalog
                 .skills
                 .into_iter()
-                .filter(|skill| skill.user_invocable)
                 .map(|skill| protocol::SkillMetadata {
                     name: skill.name,
                     description: skill.description,
                     path: app_core::display_path(&skill.path),
+                    user_invocable: skill.user_invocable,
+                    disable_model_invocation: skill.disable_model_invocation,
                 })
                 .collect(),
             diagnostics: catalog.diagnostics,

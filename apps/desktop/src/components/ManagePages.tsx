@@ -107,23 +107,27 @@ export function SkillsPage() {
 
 function SkillsList({ root }: { root: string | null }) {
   const [skills, setSkills] = useState<SkillMetadata[] | null>(root === null ? [] : null)
+  const [diagnostics, setDiagnostics] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<SkillMetadata | null>(null)
   const [loading, setLoading] = useState(root !== null)
   const [error, setError] = useState<string | null>(null)
-  const [reload, setReload] = useState(0)
+  const [reload, setReload] = useState<{ seq: number; refresh: boolean }>({ seq: 0, refresh: false })
   const refresh = () => {
     if (loading || root === null) return
     invalidateSkillCandidates(root)
     setLoading(true)
-    setReload(value => value + 1)
+    setReload(value => ({ seq: value.seq + 1, refresh: true }))
   }
   useEffect(() => {
     let active = true
     setError(null)
     setLoading(root !== null)
-    if (root !== null) void appStore.transport.rpc('skills.list', { workspaceRoot: root }).then(catalog => {
-      if (active) setSkills(catalog.skills)
+    if (root !== null) void appStore.transport.rpc('skills.list', reload.refresh ? { workspaceRoot: root, refresh: true } : { workspaceRoot: root }).then(catalog => {
+      if (active) {
+        setSkills(catalog.skills)
+        setDiagnostics(catalog.diagnostics)
+      }
     }).catch(error => { if (active) setError(errorMessage(error)) })
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
@@ -147,6 +151,12 @@ function SkillsList({ root }: { root: string | null }) {
     )}
     {loading && skills === null && <p role="status">读取中…</p>}
     {error && <div className="form-error" role="alert">{error}</div>}
+    {!loading && !error && diagnostics.length > 0 && (
+      <div className="skills-diagnostics" role="alert">
+        <strong>部分技能未能加载（{diagnostics.length}）</strong>
+        <ul>{diagnostics.map(item => <li key={item}>{item}</li>)}</ul>
+      </div>
+    )}
     {!loading && !error && skills?.length === 0 && <p className="detail-empty">没有可用的 Skills</p>}
     {!loading && !error && filtered !== null && skills !== null && skills.length > 0 && filtered.length === 0 && <p className="detail-empty">没有匹配的 Skills</p>}
     {root && filtered && filtered.length > 0 && (
@@ -211,10 +221,21 @@ function SkillDetail({ skill, workspaceRoot, onBack }: { skill: SkillMetadata; w
   )
 }
 
+function skillScopeLabel(skill: SkillMetadata): string | null {
+  if (!skill.userInvocable && skill.disableModelInvocation) return '不可调用'
+  if (!skill.userInvocable) return '仅模型'
+  if (skill.disableModelInvocation) return '仅手动'
+  return null
+}
+
 function SkillCard({ skill, onOpen }: { skill: SkillMetadata; onOpen: () => void }) {
+  const scope = skillScopeLabel(skill)
   return <button type="button" className="skill-card" onClick={onOpen}>
     <span className="skill-card-main">
-      <strong>{skill.name}</strong>
+      <span className="skill-card-head">
+        <strong>{skill.name}</strong>
+        {scope && <span className="skill-scope-tag">{scope}</span>}
+      </span>
       <span className="skill-description">{skill.description}</span>
     </span>
     <ChevronRight size={14} className="skill-row-chev" aria-hidden="true" />

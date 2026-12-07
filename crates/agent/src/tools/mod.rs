@@ -25,7 +25,8 @@ pub(crate) use output::FULL_OUTPUT_PREFIX;
 #[cfg(test)]
 pub(crate) use output::{CaptureState, format_head_bounded};
 pub(crate) use registry::{
-    ABORTED_MESSAGE, TODO_TOOL_NAME, ToolContext, ToolExecution, error_result, is_clearable_tool,
+    ABORTED_MESSAGE, SKILL_TOOL_NAME, TODO_TOOL_NAME, ToolContext, ToolExecution, error_result,
+    is_clearable_tool,
 };
 #[cfg(test)]
 pub(crate) use registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, WEB_MAX_BYTES, WEB_MAX_LINES};

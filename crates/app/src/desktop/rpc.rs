@@ -48,7 +48,12 @@ async fn dispatch(
         RpcRequest::AppSaveDraft(p) => blocking(move || app.save_draft(&p)).await,
         RpcRequest::AppRemoveDrafts(p) => blocking(move || app.remove_drafts(&p)).await,
         RpcRequest::AppSavePrefs(p) => blocking(move || app.save_prefs(&p)).await,
-        RpcRequest::SkillsList(p) => blocking(move || app.skills(&p.workspace_root)).await,
+        RpcRequest::SkillsList(p) => {
+            if p.refresh {
+                app.invalidate_session_prefixes().await?;
+            }
+            blocking(move || app.skills(&p.workspace_root)).await
+        }
         RpcRequest::InstructionsRead(p) => {
             blocking(move || app.read_instructions(p.workspace_root.as_deref())).await
         }

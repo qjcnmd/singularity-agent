@@ -123,8 +123,6 @@ impl AppServer {
         input: protocol::MessageInput,
         retained_images: Vec<agent::agent::InputImage>,
     ) -> Result<UserInput, RpcError> {
-        let skill_expansion =
-            agent::agent::SkillExpansion::from_disabled_modules(&conversation.disabled_modules);
         UserInput::from_uploads_with_retained(
             input.text,
             retained_images,
@@ -133,7 +131,6 @@ impl AppServer {
             input.annotations,
             Path::new(&conversation.cwd),
             &self.home,
-            skill_expansion,
         )
         .map_err(RpcError::new)
     }

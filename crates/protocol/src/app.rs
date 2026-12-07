@@ -103,6 +103,12 @@ pub struct PendingUserMessage {
         ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
     )]
     pub annotations: Vec<crate::MessageAnnotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "typescript",
+        ts(as = "Option<Vec<crate::SkillReference>>", optional)
+    )]
+    pub skills: Vec<crate::SkillReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

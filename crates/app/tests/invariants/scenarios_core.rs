@@ -58,7 +58,7 @@ async fn workspace_config_and_single_instance_lock() {
             .is_some_and(|c| c.contains("workspace file content"))
     );
 
-    let skills = client.rpc_ok("skills.list", json!({ "workspaceRoot": ws })).await;
+    let skills = client.rpc_ok("skills.list", json!({ "workspaceRoot": ws, "refresh": true })).await;
     let shared: Vec<&Value> = skills
         .get("skills")
         .and_then(Value::as_array)
@@ -68,6 +68,8 @@ async fn workspace_config_and_single_instance_lock() {
         .collect();
     assert_eq!(shared.len(), 1, "duplicate skill names must deduplicate: {shared:?}");
     assert_eq!(shared[0].get("description").and_then(Value::as_str), Some("project version"));
+    assert_eq!(shared[0].get("userInvocable").and_then(Value::as_bool), Some(true));
+    assert_eq!(shared[0].get("disableModelInvocation").and_then(Value::as_bool), Some(false));
 
     let saved = client
         .rpc_ok(

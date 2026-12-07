@@ -82,6 +82,7 @@ export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | unde
         images: message.images,
         files: message.files,
         annotations: message.annotations,
+        skills: message.skills,
       } })
   }
   return groupActivityRuns(result)

@@ -113,16 +113,50 @@ fn cleared_entry_placeholder(text: &str, is_background: bool) -> String {
     body
 }
 
+fn cleared_skill_placeholder(name: &str, path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!(
+            "[Old skill \"{name}\" instructions cleared to free context; reload via skill(\"{name}\") if available, or read {path} if still needed.]"
+        ),
+        None => format!(
+            "[Old skill \"{name}\" instructions cleared to free context; reload via skill(\"{name}\") if still needed.]"
+        ),
+    }
+}
+
+fn user_injected_skill_bytes(message: &Message) -> usize {
+    let Message::User { content } = message else {
+        return 0;
+    };
+    content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match block {
+            ContentBlock::Text { text, .. }
+                if index > 0 && app_core::skills::parse_injected_skill_name(text).is_some() =>
+            {
+                Some(text.len())
+            }
+            _ => None,
+        })
+        .sum()
+}
+
 fn cleared_entry_message(message: &Message) -> Option<Message> {
     match message {
-        Message::ToolResult { tool_call_id, is_error, .. } => Some(Message::ToolResult {
-            content: vec![ContentBlock::text(cleared_entry_placeholder(
-                &message.content_text(),
-                false,
-            ))],
-            tool_call_id: tool_call_id.clone(),
-            is_error: *is_error,
-        }),
+        Message::ToolResult { tool_call_id, is_error, .. } => {
+            let text = message.content_text();
+            let placeholder = if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(&text) {
+                cleared_skill_placeholder(name, path)
+            } else {
+                cleared_entry_placeholder(&text, false)
+            };
+            Some(Message::ToolResult {
+                content: vec![ContentBlock::text(placeholder)],
+                tool_call_id: tool_call_id.clone(),
+                is_error: *is_error,
+            })
+        }
         Message::Notification { .. } if is_background_task_notification(message) => {
             Some(Message::Notification {
                 content: vec![ContentBlock::text(cleared_entry_placeholder(
@@ -130,6 +164,23 @@ fn cleared_entry_message(message: &Message) -> Option<Message> {
                     true,
                 ))],
             })
+        }
+        Message::User { content } if user_injected_skill_bytes(message) > 0 => {
+            let rewritten = content
+                .iter()
+                .enumerate()
+                .map(|(index, block)| match block {
+                    ContentBlock::Text { text, .. } if index > 0 => {
+                        if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text) {
+                            ContentBlock::text(cleared_skill_placeholder(name, path))
+                        } else {
+                            block.clone()
+                        }
+                    }
+                    _ => block.clone(),
+                })
+                .collect();
+            Some(Message::User { content: rewritten })
         }
         _ => None,
     }
@@ -161,7 +212,7 @@ pub(crate) fn select_pressure_clearable_entry_ids(
         let SessionEntry::Message { id, message, .. } = entry else {
             continue;
         };
-        if is_background_task_notification(message) {
+        if is_background_task_notification(message) || user_injected_skill_bytes(message) > 0 {
             candidates.push((id.as_str(), message));
             continue;
         }
@@ -191,8 +242,14 @@ pub(crate) fn select_pressure_clearable_entry_ids(
     candidates[..eligible_end]
         .iter()
         .filter(|(id, message)| {
-            !already_cleared.contains(id)
-                && (message.content_text().len() >= CLEAR_MIN_TEXT_BYTES || message.images().next().is_some())
+            if already_cleared.contains(id) {
+                return false;
+            }
+            if matches!(message, Message::User { .. }) {
+                user_injected_skill_bytes(message) >= CLEAR_MIN_TEXT_BYTES
+            } else {
+                message.content_text().len() >= CLEAR_MIN_TEXT_BYTES || message.images().next().is_some()
+            }
         })
         .map(|(id, _)| (*id).to_owned())
         .collect()

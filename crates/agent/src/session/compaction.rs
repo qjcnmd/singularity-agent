@@ -11,7 +11,7 @@ use super::context::{
 };
 use super::format::SessionEntry;
 use super::manager::SessionData;
-use crate::tools::{TODO_TOOL_NAME, TodoArgs, TodoStatus};
+use crate::tools::{SKILL_TOOL_NAME, TODO_TOOL_NAME, TodoArgs, TodoStatus};
 
 pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 {
     let message_budget = model.context_window().saturating_sub(u64::from(model.max_output_tokens));
@@ -100,6 +100,7 @@ pub(crate) struct PlannedCompactionStep {
     pub(crate) estimated_request_input: u64,
     pub(crate) image_directory: std::path::PathBuf,
     pub(crate) todo_snapshot: Option<String>,
+    pub(crate) skills_snapshot: Option<String>,
 }
 
 fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> Option<TodoArgs> {
@@ -163,6 +164,126 @@ pub(crate) fn unfinished_todo_snapshot(
         let _ = write!(section, "\n- [{status}] {}", item.content.trim());
     }
     Some(section)
+}
+
+pub(crate) fn activated_skills_snapshot(
+    data: &SessionData,
+    active: &[&SessionEntry],
+    split_idx: usize,
+) -> Option<String> {
+    let kept = collect_activated_skills(active[split_idx..].iter().copied());
+    let kept_set: HashSet<&str> = kept.iter().map(|(name, _)| name.as_str()).collect();
+    let kept_pos = active
+        .get(split_idx)
+        .and_then(|entry| data.entries().iter().rposition(|e| e.id() == entry.id()))
+        .unwrap_or(data.entries().len());
+    let dropped: Vec<(String, Option<String>)> = collect_activated_skills(data.entries()[..kept_pos].iter())
+        .into_iter()
+        .filter(|(name, _)| !kept_set.contains(name.as_str()))
+        .collect();
+    if dropped.is_empty() {
+        return None;
+    }
+    let mut section = String::from("\n\n## Previously Activated Skills");
+    for (name, path) in dropped {
+        match path {
+            Some(path) => {
+                let _ = write!(
+                    section,
+                    "\n- `{name}` ({path}) — instructions were omitted during compaction; reload via `skill` if available, or `read` the path if still needed for the current task."
+                );
+            }
+            None => {
+                let _ = write!(
+                    section,
+                    "\n- `{name}` — instructions were omitted during compaction; reload via `skill` if still needed for the current task."
+                );
+            }
+        }
+    }
+    Some(section)
+}
+
+fn collect_activated_skills<'a>(
+    entries: impl IntoIterator<Item = &'a SessionEntry>,
+) -> Vec<(String, Option<String>)> {
+    let mut skills: Vec<(String, Option<String>)> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut record = |name: &str, path: Option<&str>| {
+        if name.is_empty() {
+            return;
+        }
+        if let Some(&idx) = positions.get(name) {
+            if let Some(path) = path {
+                skills[idx].1 = Some(path.to_owned());
+            }
+        } else {
+            positions.insert(name.to_owned(), skills.len());
+            skills.push((name.to_owned(), path.map(str::to_owned)));
+        }
+    };
+    let mut remaining = entries.into_iter().peekable();
+    while let Some(entry) = remaining.next() {
+        match context_entry(entry) {
+            Some(ContextEntry::Message(Message::User { content })) => {
+                for (index, block) in content.iter().enumerate() {
+                    if let ContentBlock::Text { text, .. } = block {
+                        if index > 0
+                            && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
+                        {
+                            record(name, path);
+                        } else if index == 0 {
+                            for segment in text.split("\n\n<skill>\n").skip(1) {
+                                let mut lines = segment.lines();
+                                if let Some(first_line) = lines.next()
+                                    && let Some(name) =
+                                        first_line.trim_end_matches('\r').strip_prefix("Name: ")
+                                {
+                                    let path = lines
+                                        .next()
+                                        .and_then(|line| line.trim_end_matches('\r').strip_prefix("Path: "))
+                                        .map(str::trim)
+                                        .filter(|value| !value.is_empty());
+                                    record(name.trim(), path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(ContextEntry::Message(message @ Message::Assistant { .. })) => {
+                let skill_calls: Vec<_> =
+                    message.tool_calls().filter(|call| call.tool_name == SKILL_TOOL_NAME).collect();
+                if skill_calls.is_empty() {
+                    continue;
+                }
+                let mut succeeded: HashMap<&str, Option<String>> = HashMap::new();
+                while let Some(next_entry) = remaining.peek().copied() {
+                    let Some(ContextEntry::Message(
+                        result @ Message::ToolResult { tool_call_id, is_error, .. },
+                    )) = context_entry(next_entry)
+                    else {
+                        break;
+                    };
+                    remaining.next();
+                    if !is_error {
+                        let path = app_core::skills::parse_injected_skill_meta(&result.content_text())
+                            .and_then(|(_, path)| path.map(str::to_owned));
+                        succeeded.insert(tool_call_id.as_str(), path);
+                    }
+                }
+                for call in skill_calls {
+                    if let Some(path) = succeeded.get(call.tool_call_id.as_str())
+                        && let Some(name) = call.arguments.get("name").and_then(serde_json::Value::as_str)
+                    {
+                        record(name.trim(), path.as_deref());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    skills
 }
 
 pub(crate) fn active_background_tasks_snapshot(tasks: &[protocol::BackgroundTask]) -> Option<String> {
@@ -240,6 +361,7 @@ pub(crate) fn plan_compaction_step(
         }
     }
     let todo_snapshot = unfinished_todo_snapshot(data, &active, split_idx);
+    let skills_snapshot = activated_skills_snapshot(data, &active, split_idx);
     Ok(Some(PlannedCompactionStep {
         session_id: data.session_id().to_owned(),
         messages,
@@ -250,6 +372,7 @@ pub(crate) fn plan_compaction_step(
             .saturating_add(instruction_tokens),
         image_directory,
         todo_snapshot,
+        skills_snapshot,
     }))
 }
 
