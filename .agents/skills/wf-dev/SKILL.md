@@ -52,6 +52,6 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 
 ## 4. 入库、PR 分流与打包
 
-* **中小改动**：完成 §2 分流（及触发时的 §3 审查）后直接提交 `main` 并 `git push origin main`，随后跟踪 GitHub Actions CI（`gh run watch`）确认 `Supply-chain policy` 与 `Windows` 全绿后再汇报完成。
-* **大改动或依赖变更**（> 5 个代码文件、净增 > 200 行或改 `Cargo.toml`/`Cargo.lock`/`apps/desktop/package*.json`）：切分支提交推送并 `gh pr create`，待 `Supply-chain policy` 与 `Windows` 全绿后 `gh pr merge --squash --delete-branch`、同步本地 `main` 并确认 `main` CI 转绿。
+* **中小改动**：完成 §2 分流（及触发时的 §3 审查）后直接提交 `main` 并 `git push origin main`，随后跟踪 GitHub Actions CI（`gh run watch`）确认触发的 CI 作业全绿后再汇报完成。
+* **大改动或依赖变更**（> 5 个代码文件、净增 > 200 行或改 `Cargo.toml`/`Cargo.lock`/`apps/desktop/package*.json`）：切分支提交推送并 `gh pr create`，待所有触发的 CI 作业全绿后 `gh pr merge --squash --delete-branch`、同步本地 `main` 并确认 `main` CI 转绿。
 * **交付摘要与运行包**：汇报检查结果、白话审查摘要与提交/PR 链接；桌面运行包仅在整批应用生产代码改动最终收口或用户要求时按 `docs/development.md §3` 及 `AGENTS.local.md` 更新一次。
