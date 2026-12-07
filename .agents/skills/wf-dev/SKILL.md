@@ -19,7 +19,7 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 2. **开发态启动与预览**：运行 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked`。首次预览请用户在本机终端执行 `npm --prefix apps/desktop start`（连真实 `~/.singularity/`）；后续微调重跑构建后重启预览。
 3. **确认闸门**：用户确认界面与交互满意后，接通剩余后端/协议导出并进入门禁。
 
-## 2. 本地检查与收口确认
+## 2. 本地检查与收口分流
 
 按影响面运行 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all>`（排错先跑最小 Scope 如 `-Scope rust` / `-Scope desktop -SkipE2E`，全绿后补跑完整 Scope）。若 `size` 亮出测试增量、巨批或混装黄灯，先说明原因。
 
@@ -28,9 +28,10 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
   * 改动 `crates/` 后端或 `apps/desktop/` 前端逻辑且门禁全绿后，按 [wf-qa](../wf-qa/SKILL.md) 模式 A 派独立空白上下文 QA 子代理做 1 轮真实模型隔离验收，修完确认的功能缺陷后再收口；自主推进时未完成 `wf-qa` 也不得合入或更新桌面包。
   * 豁免范围：纯文档/脚本/测试跳过；纯静态样式/文案微调改做渲染截图自检；纯死代码删除或零行为变化的内部整理且自动化门禁（Rust + E2E）已完整覆盖时，可在汇报中说明后跳过真机 QA。
   * 若审查 R1/R2 修复改动了交互、持久化或运行时状态机，合入前对受影响路径补跑定向 `wf-qa`。
-* **收口确认**：门禁与验收通过后，简报改动行为、实测发现与手测项。若用户未预先指定审查方式，同一次收口中请用户 2 选 1：
-  * **空白上下文子代理审查**（核心业务代码、大改动、改工作流/脚本/规则或反过度设计体检时推荐）；
-  * **免审直接入库**（纯文档/配置/样式微调或明显局部小改时放首位）。
+* **自主判定审查或免审**（不再询问用户 2 选 1；若用户预先显式指定「免审」或「必须审查」则以用户为准）：
+  * **自动走空白上下文独立审查（§3）**：命中任一条即直接拉起子代理——触及核心高风险面（`crates/protocol/`、并发/锁序/Actor/子进程回收、压缩/持久化、Tauri IPC、可执行门禁脚本 `scripts/`、`Cargo.*`/`package*.json`），或净增 > 100 行 / 改动 > 3 个生产文件，或引入新机制与流程/架构重排。
+  * **自动免审直接入库（§4）**：不命中上述高风险面，且属于纯文档/规则微调（含 `.agents/` 小改）、配置/样式微调、测试局部修补，或 ≤ 3 个文件且净增 ≤ 100 行的低风险小改。
+  * 无论走审查还是免审，收口汇报中用一句话写明「已自动走独立审查（触发项）」或「已自动免审（原因）」，并简报改动行为、实测发现与手测项。
 
 ## 3. 独立审查与 `.reviews/` 归档
 
@@ -51,6 +52,6 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 
 ## 4. 入库、PR 分流与打包
 
-* **中小改动**：确认收口后直接提交 `main` 并 `git push origin main`，随后跟踪 GitHub Actions CI（`gh run watch`）确认 `Supply-chain policy` 与 `Windows` 全绿后再汇报完成。
+* **中小改动**：完成 §2 分流（及触发时的 §3 审查）后直接提交 `main` 并 `git push origin main`，随后跟踪 GitHub Actions CI（`gh run watch`）确认 `Supply-chain policy` 与 `Windows` 全绿后再汇报完成。
 * **大改动或依赖变更**（> 5 个代码文件、净增 > 200 行或改 `Cargo.toml`/`Cargo.lock`/`apps/desktop/package*.json`）：切分支提交推送并 `gh pr create`，待 `Supply-chain policy` 与 `Windows` 全绿后 `gh pr merge --squash --delete-branch`、同步本地 `main` 并确认 `main` CI 转绿。
 * **交付摘要与运行包**：汇报检查结果、白话审查摘要与提交/PR 链接；桌面运行包仅在整批应用生产代码改动最终收口或用户要求时按 `docs/development.md §3` 及 `AGENTS.local.md` 更新一次。
