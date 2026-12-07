@@ -20,6 +20,86 @@ defaults:
     shell: pwsh
 
 jobs:
+  changes:
+    name: Fast checks & scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      desktop: ${{ steps.scope.outputs.desktop }}
+      rust: ${{ steps.scope.outputs.rust }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          clean: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check production source size
+        run: pwsh -File scripts/check.ps1 -Scope size
+
+      - name: Check workspace architecture, docs, and CSS guards
+        run: pwsh -File scripts/check.ps1 -Scope arch -Check
+
+      - name: Detect changed scopes
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = if ($env:EVENT_NAME -eq "pull_request") { $env:BASE_SHA } else { $env:BEFORE_SHA }
+          $head = $env:HEAD_SHA
+          $runDesktop = $false
+          $runRust = $false
+
+          $baseValid = $false
+          if ($base -and $base -ne ("0" * 40)) {
+            $null = & git cat-file -e "$base^{commit}" 2>$null
+            $baseValid = ($LASTEXITCODE -eq 0)
+          }
+
+          if (-not $baseValid) {
+            Write-Host "Base commit unavailable ($base); falling back to full CI."
+            $runDesktop = $true
+            $runRust = $true
+          } else {
+            $files = @(& git -c core.quotepath=false diff --name-only $base $head)
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "git diff failed; falling back to full CI."
+              $runDesktop = $true
+              $runRust = $true
+            } else {
+              Write-Host "Changed files ($($files.Count)):"
+              foreach ($f in $files) {
+                $p = $f.Replace('\', '/')
+                Write-Host "  $p"
+                if ($p -match '^(\.github/workflows/|scripts/check\.ps1$)') {
+                  $runDesktop = $true
+                  $runRust = $true
+                } elseif ($p -match '^(crates/protocol/|apps/desktop/src/protocol\.generated\.ts$|apps/desktop/resources/)') {
+                  $runDesktop = $true
+                  $runRust = $true
+                } elseif ($p -match '^apps/desktop/') {
+                  $runDesktop = $true
+                } elseif ($p -match '^(README\.md|AGENTS\.md|LICENSE|\.gitignore|architecture\.html|docs/|\.agents/|\.reviews/)') {
+                  continue
+                } else {
+                  $runRust = $true
+                }
+              }
+            }
+          }
+
+          $desktopOut = if ($runDesktop) { "true" } else { "false" }
+          $rustOut = if ($runRust) { "true" } else { "false" }
+          Write-Host "Scope outputs: desktop=$desktopOut rust=$rustOut"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "desktop=$desktopOut"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "rust=$rustOut"
+
   supply-chain:
     name: Supply-chain policy
     runs-on: ubuntu-latest
@@ -74,10 +154,12 @@ jobs:
       - name: Audit desktop production dependencies
         run: npm --prefix apps/desktop audit --omit=dev --audit-level=high
 
-  rust:
-    name: Windows
-    runs-on: windows-latest
-    timeout-minutes: 30
+  desktop:
+    name: Desktop
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -86,17 +168,6 @@ jobs:
           clean: true
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Check production source size
-        run: pwsh -File scripts/check.ps1 -Scope size
-
-      - name: Restore Cargo registry and git cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: rust-gates-cargo-v1-${{ runner.os }}-rust-1.96.0-lock-${{ hashFiles('Cargo.lock') }}
 
       - name: Install pinned Node toolchain
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -117,11 +188,44 @@ jobs:
       - name: Build desktop assets
         run: npm --prefix apps/desktop run build
 
+  rust-lint:
+    name: Rust lint (Windows)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Exclude workspace and Cargo from Windows Defender
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE ".cargo") -ErrorAction SilentlyContinue
+
+      - name: Prepare placeholder frontend dist for tauri-build
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE "apps/desktop/dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Set-Content -Path (Join-Path $dist "index.html") -Value "<!doctype html><title>ci</title>" -NoNewline
+
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
 
-      - name: Check workspace architecture and identity parity
-        run: pwsh -File scripts/check.ps1 -Scope arch -Check
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust-lint-dbg0"
+          cache-bin: "false"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -132,8 +236,47 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --all-features --locked --no-deps -- -D warnings
 
-      - name: Build workspace binaries
-        run: cargo build --workspace --bins --locked
+  rust-test:
+    name: Rust test (Windows)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Exclude workspace and Cargo from Windows Defender
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE ".cargo") -ErrorAction SilentlyContinue
+
+      - name: Prepare placeholder frontend dist for tauri-build
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE "apps/desktop/dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Set-Content -Path (Join-Path $dist "index.html") -Value "<!doctype html><title>ci</title>" -NoNewline
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust-test-dbg0"
+          cache-bin: "false"
+
+      - name: Build workspace binaries and tests
+        run: cargo build --workspace --bins --tests --locked
 
       - name: Run Rust property and backend invariant tests
         run: cargo test --workspace --locked
