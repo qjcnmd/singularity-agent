@@ -1,7 +1,7 @@
 use super::compaction::{CompactionMode, PreRequestOutcome};
 use super::{Agent, AgentError, AgentEvent, RequestContext, Result, modules};
 use crate::request_execution::{execute_request, output_budget_tokens};
-use crate::session::{context, context::PreparedContext, with_writer, with_writer_async};
+use crate::session::{context, context::PreparedContext, with_writer_async};
 use crate::tools::ToolRegistrySnapshot;
 use model::Message;
 use model::{ModelTurnRequest, ModelTurnResponse};
@@ -110,7 +110,7 @@ impl RequestContext {
         &mut self,
         cancellation: &CancellationToken,
     ) -> Result<(RequestDefinitions, Vec<protocol::ContextModule>)> {
-        let cwd = with_writer(&self.session, |writer| writer.data().cwd().to_path_buf());
+        let cwd = with_writer_async(&self.session, |writer| Ok(writer.data().cwd().to_path_buf())).await?;
         if !std::mem::take(&mut self.preloaded_instructions) {
             let instruction_cwd = cwd.clone();
             let instruction_home = self.config.instruction_home.clone();

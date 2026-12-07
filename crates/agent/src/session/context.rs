@@ -54,6 +54,21 @@ fn is_background_task_state(state: &str) -> bool {
         || state.starts_with("failed: ")
 }
 
+fn is_task_status_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Task ") else {
+        return false;
+    };
+    let Some((id, state)) = rest.split_once(": ") else {
+        return false;
+    };
+    uuid::Uuid::parse_str(id).is_ok() && is_background_task_state(state)
+}
+
+fn tool_task_header(text: &str) -> Option<&str> {
+    let first = text.trim_start().lines().next()?.trim_end_matches('\r');
+    is_task_status_line(first).then_some(first)
+}
+
 fn background_task_header(text: &str) -> Option<&str> {
     let trimmed = text.trim_start();
     if !trimmed.starts_with("<background-task>") {
@@ -63,11 +78,7 @@ fn background_task_header(text: &str) -> Option<&str> {
     for line in trimmed.split_inclusive('\n') {
         offset += line.len();
         let content = line.trim_end_matches(['\r', '\n']);
-        if let Some(rest) = content.strip_prefix("Task ")
-            && let Some((id, state)) = rest.split_once(": ")
-            && uuid::Uuid::parse_str(id).is_ok()
-            && is_background_task_state(state)
-        {
+        if is_task_status_line(content) {
             return Some(trimmed[..offset].trim_end_matches(['\r', '\n']));
         }
     }
@@ -96,6 +107,9 @@ fn cleared_entry_placeholder(text: &str, is_background: bool) -> String {
     if is_background && let Some(header) = background_task_header(text) {
         return format!("{header}\n{body}\n</background-task>");
     }
+    if !is_background && let Some(header) = tool_task_header(text) {
+        return format!("{header}\n{body}");
+    }
     body
 }
 
@@ -122,15 +136,18 @@ fn cleared_entry_message(message: &Message) -> Option<Message> {
 }
 
 pub(crate) fn is_session_idle_cold(session: &SessionData, now_iso: &str) -> bool {
-    let Some(last_generation) = session.entries().iter().rev().find(|entry| {
+    let Some(last_request) = session.entries().iter().rev().find(|entry| {
         entry.request_observation().is_some_and(|obs| {
             obs.status == protocol::ProviderAttemptStatus::Ok
-                && obs.purpose == protocol::RequestPurpose::Generation
+                && matches!(
+                    obs.purpose,
+                    protocol::RequestPurpose::Generation | protocol::RequestPurpose::Compaction
+                )
         })
     }) else {
         return false;
     };
-    app_core::iso_elapsed_secs(last_generation.timestamp(), now_iso)
+    app_core::iso_elapsed_secs(last_request.timestamp(), now_iso)
         .is_some_and(|elapsed| elapsed >= IDLE_CLEAR_THRESHOLD_SECS)
 }
 

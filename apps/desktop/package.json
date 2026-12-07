@@ -39,6 +39,7 @@
     "vite": "8.2.4"
   },
   "overrides": {
+    "dompurify": ">=3.5.1",
     "katex": "$katex"
   },
   "description": "Singularity desktop coding agent",

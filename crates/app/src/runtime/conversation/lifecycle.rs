@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::activity::Activity;
-use super::actor::SessionActor;
+use super::actor::{SessionActor, WorkerKind};
 use super::state::TurnLifecycle;
 use super::{Command, ConversationError, Operation};
 use agent::agent::{QueuedInput, SteeringInbox, UserInput, UserQuestions};
@@ -41,7 +41,7 @@ impl SessionActor {
         }
     }
 
-    fn settle(
+    pub(super) fn settle(
         &mut self,
         source: SessionOperation,
         result: Result<TurnStatus, protocol::TurnErrorDetail>,
@@ -135,8 +135,8 @@ impl SessionActor {
     fn spawn_operation(&mut self, operation: Operation) {
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
-        self.workers.spawn(async move {
-            let source = operation.source;
+        let source = operation.source;
+        self.spawn_worker(WorkerKind::Operation(source), async move {
             let mut emit = |event| {
                 let _ = mailbox.send(Command::Run(Box::new(move |actor| actor.on_event(source, event))));
             };

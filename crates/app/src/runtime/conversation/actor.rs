@@ -1,4 +1,5 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,13 @@ enum BackgroundShutdown {
     Finished(Result<(), String>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum WorkerKind {
+    Write,
+    Operation(protocol::SessionOperation),
+    BackgroundShutdown,
+}
+
 pub(super) struct SessionActor {
     pub(super) thread_id: String,
     pub(super) state: ConversationState,
@@ -48,6 +56,7 @@ pub(super) struct SessionActor {
     pub(super) hub: Arc<StreamHub>,
     pub(super) mailbox: Mailbox,
     pub(super) workers: JoinSet<()>,
+    worker_kinds: HashMap<tokio::task::Id, WorkerKind>,
     pub(super) background_tasks: HashSet<String>,
     writing: bool,
     deferred: VecDeque<Action>,
@@ -73,6 +82,7 @@ impl SessionActor {
             hub,
             mailbox,
             workers: JoinSet::new(),
+            worker_kinds: HashMap::new(),
             evictable,
             background_tasks: HashSet::new(),
             writing: false,
@@ -88,8 +98,23 @@ impl SessionActor {
                     let Some(command) = command else { break };
                     command
                 }
-                Some(worker) = self.workers.join_next() => {
-                    worker.expect("session worker completes");
+                Some(worker) = self.workers.join_next_with_id() => {
+                    match worker {
+                        Ok((id, ())) => {
+                            self.worker_kinds.remove(&id);
+                        }
+                        Err(error) => {
+                            let kind = self.worker_kinds.remove(&error.id());
+                            self.recover_worker_failure(kind, &error);
+                            if self.advance_shutdown() {
+                                break;
+                            }
+                            self.evictable.store(
+                                !self.state.closing && self.view.failure.is_none() && !self.has_work(),
+                                Ordering::Release,
+                            );
+                        }
+                    }
                     continue;
                 }
             };
@@ -112,7 +137,55 @@ impl SessionActor {
             );
         }
         while let Some(worker) = self.workers.join_next().await {
-            worker.expect("session worker completes before shutdown");
+            if let Err(error) = worker {
+                tracing::error!(thread_id = %self.thread_id, %error, "session worker failed during shutdown");
+            }
+        }
+    }
+
+    pub(super) fn spawn_worker(
+        &mut self,
+        kind: WorkerKind,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let handle = self.workers.spawn(future);
+        self.worker_kinds.insert(handle.id(), kind);
+    }
+
+    fn recover_worker_failure(&mut self, kind: Option<WorkerKind>, error: &tokio::task::JoinError) {
+        tracing::error!(thread_id = %self.thread_id, %error, "session worker failed");
+        match kind {
+            Some(WorkerKind::Write) => {
+                self.writing = false;
+                while !self.writing
+                    && let Some(action) = self.deferred.pop_front()
+                {
+                    action(self);
+                }
+                self.begin_pending_operation();
+            }
+            Some(WorkerKind::Operation(source)) => {
+                if let super::state::TurnLifecycle::Running { token, .. } = &self.state.turn {
+                    token.cancel();
+                }
+                let summary = self.view.summary.clone();
+                self.settle(
+                    source,
+                    Err(protocol::TurnErrorDetail {
+                        message: "内部工作任务异常中断，请重试。".into(),
+                        item_id: None,
+                    }),
+                    None,
+                    summary,
+                );
+            }
+            Some(WorkerKind::BackgroundShutdown) => {
+                if let Some(shutdown) = &mut self.shutdown {
+                    shutdown.background =
+                        BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
+                }
+            }
+            None => {}
         }
     }
 
@@ -132,7 +205,7 @@ impl SessionActor {
         self.writing = true;
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
-        self.workers.spawn(async move {
+        self.spawn_worker(WorkerKind::Write, async move {
             let result = tokio::task::spawn_blocking(move || work(&resources))
                 .await
                 .expect("session write completes while the runtime is running");
@@ -252,7 +325,7 @@ impl SessionActor {
                 shutdown.background = BackgroundShutdown::Waiting;
                 let tasks = Arc::clone(&self.resources.bash_tasks);
                 let mailbox = self.mailbox.clone();
-                self.workers.spawn(async move {
+                self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
                     let result = tasks.shutdown().await;
                     let _ = mailbox.send(Command::Run(Box::new(move |actor| {
                         actor

@@ -86,6 +86,7 @@ pub struct RequestContext {
     mcp: Arc<mcp::McpManager>,
     definitions: Option<request::RequestDefinitions>,
     prefix_cache: Arc<PrefixCache>,
+    bash_tasks: Arc<crate::tools::BashTasks>,
     file_reads: Arc<crate::tools::FileReadTracker>,
     provider: ModelClient,
     models: Arc<model::ModelConfigManager>,
@@ -114,6 +115,7 @@ impl RequestContext {
         session: SessionWriter,
         mcp: Arc<mcp::McpManager>,
         prefix_cache: Arc<PrefixCache>,
+        bash_tasks: Arc<crate::tools::BashTasks>,
         file_reads: Arc<crate::tools::FileReadTracker>,
         preloaded_instructions: bool,
     ) -> Self {
@@ -123,6 +125,7 @@ impl RequestContext {
             mcp,
             definitions: None,
             prefix_cache,
+            bash_tasks,
             file_reads,
             provider,
             models,
@@ -170,6 +173,7 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<()> {
+        self.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
         self.requests.ensure_definitions(on_event, cancellation).await?;

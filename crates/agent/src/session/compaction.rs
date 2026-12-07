@@ -165,6 +165,19 @@ pub(crate) fn unfinished_todo_snapshot(
     Some(section)
 }
 
+pub(crate) fn active_background_tasks_snapshot(tasks: &[protocol::BackgroundTask]) -> Option<String> {
+    let running: Vec<_> = tasks.iter().filter(|task| task.state.is_running()).collect();
+    if running.is_empty() {
+        return None;
+    }
+    let mut section = String::from("\n\n## Active Background Tasks");
+    for task in running {
+        let command = task.command.trim().replace('\n', " ");
+        let _ = write!(section, "\n- {} (running): {} — `{command}`", task.task_id, task.description.trim(),);
+    }
+    Some(section)
+}
+
 fn compaction_input_limit(
     model: ModelConfigurationSnapshot,
     definition_tokens: u64,

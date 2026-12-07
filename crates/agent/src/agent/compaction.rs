@@ -220,6 +220,7 @@ impl RequestContext {
         let model = self.provider.model_configuration();
         let identity = self.model_identity();
         let session = std::sync::Arc::clone(&self.session);
+        let bash_tasks = std::sync::Arc::clone(&self.bash_tasks);
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
             let step = with_writer(&session, |writer| {
                 compaction::plan_compaction_step(
@@ -236,6 +237,11 @@ impl RequestContext {
             let Some(step) = step else {
                 return Ok(None);
             };
+            let mut snapshots = step.todo_snapshot.unwrap_or_default();
+            if let Some(tasks_snapshot) = compaction::active_background_tasks_snapshot(&bash_tasks.list()) {
+                snapshots.push_str(&tasks_snapshot);
+            }
+            let snapshots = (!snapshots.is_empty()).then_some(snapshots);
             let mut messages = definitions.messages;
             messages.extend(step.messages);
             let images = context::load_images(&mut messages, &step.image_directory)?;
@@ -247,12 +253,14 @@ impl RequestContext {
                 max_output_tokens: output_budget_tokens(model, step.estimated_request_input),
                 prompt_cache_key: Some(step.session_id),
             };
-            Ok(Some((request, step.first_kept_entry_id, step.raw_prefix_tokens, step.todo_snapshot)))
+            Ok(Some((request, step.first_kept_entry_id, step.raw_prefix_tokens, snapshots)))
         })
         .await
-        .expect("compaction preparation completes while the runtime is running");
+        .map_err(|error| {
+            AgentError::Context(std::io::Error::other(format!("compaction preparation failed: {error}")))
+        })?;
 
-        let (request, first_kept_entry_id, raw_prefix_tokens, todo_snapshot) = match prepared {
+        let (request, first_kept_entry_id, raw_prefix_tokens, snapshots) = match prepared {
             Ok(Some(step)) => step,
             Ok(None) => {
                 if cancellation.is_cancelled() {
@@ -280,7 +288,7 @@ impl RequestContext {
                 protocol::RequestPurpose::Compaction,
             )
             .await?;
-            let summary = validate_summary(&response, raw_prefix_tokens, todo_snapshot.as_deref())?;
+            let summary = validate_summary(&response, raw_prefix_tokens, snapshots.as_deref())?;
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }

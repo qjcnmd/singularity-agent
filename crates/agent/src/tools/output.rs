@@ -15,6 +15,8 @@ const COMMAND_TAIL_LINES: usize = COMMAND_MAX_LINES - COMMAND_HEAD_LINES;
 const COMMAND_HEAD_BYTES: usize = COMMAND_MAX_BYTES / 2;
 const COMMAND_TAIL_BYTES: usize = COMMAND_MAX_BYTES - COMMAND_HEAD_BYTES;
 const INTERNAL_TAIL_MAX_BYTES: usize = COMMAND_MAX_BYTES * 2;
+const MAX_SPILL_BYTES: usize = 50 * 1024 * 1024;
+const SPILL_TRUNCATED_MARKER: &str = "\n[Full output truncated at 50 MiB disk limit]\n";
 
 pub(super) fn format_spill_note(path: Option<&str>, error: Option<&str>) -> Option<String> {
     if let Some(error) = error {
@@ -26,6 +28,10 @@ pub(super) fn format_spill_note(path: Option<&str>, error: Option<&str>) -> Opti
 
 fn spill_note_from_result(result: Result<&SpillWriter, &io::Error>) -> String {
     match result {
+        Ok(spill) if spill.truncated => format!(
+            "[Full output truncated at 50 MiB disk limit]\n{FULL_OUTPUT_PREFIX}{}",
+            spill.path.display()
+        ),
         Ok(spill) => format!("{FULL_OUTPUT_PREFIX}{}", spill.path.display()),
         Err(error) => format!("{FULL_OUTPUT_ERROR_PREFIX}{error}"),
     }
@@ -34,16 +40,40 @@ fn spill_note_from_result(result: Result<&SpillWriter, &io::Error>) -> String {
 struct SpillWriter {
     path: PathBuf,
     file: io::BufWriter<std::fs::File>,
+    written: usize,
+    truncated: bool,
 }
 
 impl SpillWriter {
     fn create(root: &Path, initial: &str) -> io::Result<Self> {
         std::fs::create_dir_all(root)?;
         let path = root.join(format!("{}.log", Uuid::new_v4()));
-        let mut file = io::BufWriter::with_capacity(16 * 1024, std::fs::File::create_new(&path)?);
-        file.write_all(initial.as_bytes())?;
-        file.flush()?;
-        Ok(Self { path, file })
+        let file = io::BufWriter::with_capacity(16 * 1024, std::fs::File::create_new(&path)?);
+        let mut writer = Self { path, file, written: 0, truncated: false };
+        writer.write_bounded(initial)?;
+        writer.flush()?;
+        Ok(writer)
+    }
+
+    fn write_bounded(&mut self, text: &str) -> io::Result<()> {
+        if self.truncated || text.is_empty() {
+            return Ok(());
+        }
+        let remaining = MAX_SPILL_BYTES.saturating_sub(self.written);
+        if text.len() <= remaining {
+            self.file.write_all(text.as_bytes())?;
+            self.written += text.len();
+            return Ok(());
+        }
+        let end = text.floor_char_boundary(remaining);
+        if end > 0 {
+            self.file.write_all(&text.as_bytes()[..end])?;
+            self.written += end;
+        }
+        self.file.write_all(SPILL_TRUNCATED_MARKER.as_bytes())?;
+        self.file.flush()?;
+        self.truncated = true;
+        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -105,7 +135,9 @@ impl CaptureState {
 
     pub(super) fn will_write_disk(&self, text: &str) -> bool {
         match &self.spill {
-            Some(Ok(spill)) => return spill.file.buffer().len() + text.len() >= spill.file.capacity(),
+            Some(Ok(spill)) => {
+                return !spill.truncated && spill.file.buffer().len() + text.len() >= spill.file.capacity();
+            }
             Some(Err(_)) => return false,
             None => {}
         }
@@ -177,7 +209,7 @@ impl CaptureState {
             }
         }
         if let Some(Ok(spill)) = &mut self.spill
-            && let Err(error) = spill.file.write_all(text.as_bytes())
+            && let Err(error) = spill.write_bounded(text)
         {
             self.spill = Some(Err(error));
         }

@@ -93,7 +93,6 @@ windows = { version = "0.62", features = ["Win32_System_Threading"] }
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [profile.release]
-panic = "abort"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
