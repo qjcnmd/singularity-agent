@@ -413,9 +413,10 @@ fn observe_summary(summary: &mut ThreadSummary, entry: &SessionEntry) {
             let mut title = String::new();
             let mut remaining = MAX_SESSION_TITLE_CHARS;
             let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
-                ContentBlock::Text { text, .. } => Some(
-                    crate::message::user_text_for_display(display.as_ref(), index, text).split_whitespace(),
-                ),
+                ContentBlock::Text { text, .. } => {
+                    crate::message::user_visible_text(display.as_ref(), index, text)
+                        .map(str::split_whitespace)
+                }
                 _ => None,
             });
             for word in words.flatten() {

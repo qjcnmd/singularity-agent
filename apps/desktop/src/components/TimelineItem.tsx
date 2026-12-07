@@ -8,7 +8,7 @@ import { Disclosure } from './Disclosure'
 import { TurnChangesCard } from './EditDiff'
 import { ToolGroupRow } from './ToolGroupRow'
 import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Brain, ChevronLeft, ChevronRight, CircleAlert, FoldVertical, Pencil } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
@@ -18,7 +18,7 @@ import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interaction
 import { MarkdownBody } from './MarkdownBody'
 import { compactionText, factStatusText } from '../copy'
 import { formatClock, compactionResultText, summarizeActivity, type ActivityGroup, type ActivityRowItem, type TimelineRow } from '../timeline'
-import type { BranchInfo, HistoryItem } from '../protocol'
+import type { BranchInfo, HistoryItem, SkillReference } from '../protocol'
 
 const previewLineCount = 8
 
@@ -113,7 +113,7 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
         <div className={`message-bubble${item.status === 'failed' ? ' error-bubble' : ''}`}>
         {item.status === 'failed' && <CircleAlert size={15} className="error-icon" aria-hidden="true" />}
         {item.role === 'user' && attachments}
-        <div className="timeline-body message-body" data-annotatable-message-id={annotatableId}>{item.role === 'user' ? <div className="user-text">{body}</div> : <MarkdownBody text={body} streaming={item.status === 'running'} />}</div>
+        <div className="timeline-body message-body" data-annotatable-message-id={annotatableId}>{item.role === 'user' ? <div className="user-text"><UserMessageText text={body} skills={item.skills} cwd={cwd} /></div> : <MarkdownBody text={body} streaming={item.status === 'running'} />}</div>
         {item.role === 'assistant' && attachments}
         {canCollapse && (
           <button type="button" className="expand-button" aria-expanded={expanded} {...selectionGuard(() => setExpanded((value) => !value))}>
@@ -423,4 +423,140 @@ function TurnEndTime({ itemKey, at }: { itemKey?: string; at?: string }) {
       <time dateTime={at}>{formatClock(at, true)}</time>
     </p>
   )
+}
+
+function UserMessageText({ text, skills, cwd }: { text: string; skills?: SkillReference[]; cwd: string }) {
+  const selectionGuard = useSelectionGuard()
+  if (!skills || skills.length === 0 || text === '') return text
+  const byName = new Map(skills.map(skill => [skill.name, skill]))
+  const nodes: ReactNode[] = []
+  let key = 0
+  let fence: { marker: string; count: number } | null = null
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const suffix = i < lines.length - 1 ? '\n' : ''
+    if (fence !== null) {
+      const trimmed = line.replace(/^[ \t]+/, '')
+      const count = countLeadingChar(trimmed, fence.marker)
+      if (count >= fence.count && trimmed.slice(count).trim() === '') fence = null
+      nodes.push(line + suffix)
+      continue
+    }
+    const opened = parseOpeningFence(line)
+    if (opened !== null) {
+      fence = opened
+      nodes.push(line + suffix)
+      continue
+    }
+    pushLineWithSkills(line, byName, cwd, selectionGuard, nodes, () => key++)
+    if (suffix !== '') nodes.push(suffix)
+  }
+  return <>{nodes}</>
+}
+
+function countLeadingChar(text: string, ch: string): number {
+  let count = 0
+  while (count < text.length && text[count] === ch) count++
+  return count
+}
+
+function parseOpeningFence(line: string): { marker: string; count: number } | null {
+  const trimmed = line.replace(/^[ \t]+/, '')
+  const marker = trimmed[0]
+  if (marker !== '`' && marker !== '~') return null
+  const count = countLeadingChar(trimmed, marker)
+  if (count < 3) return null
+  if (marker === '`' && trimmed.slice(count).includes('`')) return null
+  return { marker, count }
+}
+
+function findClosingBackticks(line: string, start: number, ticks: number): number {
+  let pos = start
+  while (pos < line.length) {
+    if (line[pos] !== '`') {
+      pos++
+      continue
+    }
+    const run = countLeadingChar(line.slice(pos), '`')
+    if (run === ticks) return pos + run
+    pos += run
+  }
+  return -1
+}
+
+function pushLineWithSkills(
+  line: string,
+  byName: Map<string, SkillReference>,
+  cwd: string,
+  selectionGuard: ReturnType<typeof useSelectionGuard>,
+  out: ReactNode[],
+  nextKey: () => number,
+) {
+  let pos = 0
+  let segStart = 0
+  while (pos < line.length) {
+    if (line[pos] !== '`') {
+      pos++
+      continue
+    }
+    const ticks = countLeadingChar(line.slice(pos), '`')
+    const closeEnd = findClosingBackticks(line, pos + ticks, ticks)
+    if (closeEnd !== -1) {
+      pushSegmentWithSkills(line.slice(segStart, pos), segStart > 0, true, byName, cwd, selectionGuard, out, nextKey)
+      out.push(line.slice(pos, closeEnd))
+      pos = closeEnd
+      segStart = pos
+    } else {
+      pos += ticks
+    }
+  }
+  pushSegmentWithSkills(line.slice(segStart), segStart > 0, false, byName, cwd, selectionGuard, out, nextKey)
+}
+
+function pushSegmentWithSkills(
+  segment: string,
+  attachedLeft: boolean,
+  attachedRight: boolean,
+  byName: Map<string, SkillReference>,
+  cwd: string,
+  selectionGuard: ReturnType<typeof useSelectionGuard>,
+  out: ReactNode[],
+  nextKey: () => number,
+) {
+  if (segment === '') return
+  const parts = segment.split(/(\s+)/u)
+  const firstNonEmpty = parts.findIndex(part => part !== '')
+  let lastNonEmpty = -1
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i] !== '') {
+      lastNonEmpty = i
+      break
+    }
+  }
+  const skipFirst = attachedLeft && firstNonEmpty >= 0 && !/^\s/u.test(parts[firstNonEmpty])
+  const skipLast = attachedRight && lastNonEmpty >= 0 && !/^\s/u.test(parts[lastNonEmpty])
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (part === '') continue
+    const attached = (skipFirst && i === firstNonEmpty) || (skipLast && i === lastNonEmpty)
+    if (!attached && part.startsWith('/') && !/[/\\]/u.test(part.slice(1))) {
+      const skill = byName.get(part.slice(1))
+      if (skill !== undefined) {
+        out.push(
+          <button
+            key={nextKey()}
+            type="button"
+            className="skill-link"
+            title={`在文件栏打开 ${skill.path}`}
+            {...selectionGuard(() => appStore.openFile(skill.path, cwd))}
+          >
+            {part}
+          </button>,
+        )
+        continue
+      }
+    }
+    out.push(part)
+  }
 }

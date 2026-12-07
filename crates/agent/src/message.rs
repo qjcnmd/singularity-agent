@@ -2,15 +2,18 @@ use crate::session::MessageDisplay;
 use crate::tools::ToolExecution;
 use model::{ContentBlock, Message};
 
-pub fn user_text_for_display<'a>(
+pub fn user_visible_text<'a>(
     display: Option<&'a MessageDisplay>,
     index: usize,
     text: &'a str,
-) -> &'a str {
-    match display {
+) -> Option<&'a str> {
+    if index > 0 && app_core::skills::parse_injected_skill_name(text).is_some() {
+        return None;
+    }
+    Some(match display {
         Some(MessageDisplay::User { display_text: Some(display), .. }) if index == 0 => display,
         _ => text,
-    }
+    })
 }
 
 pub fn public_items(
@@ -30,9 +33,11 @@ pub fn public_items(
         }
     };
     let mut images = message.images().cloned().collect::<Vec<_>>();
-    let (mut files, mut annotations) = match display {
-        Some(MessageDisplay::User { files, annotations, .. }) => (files.clone(), annotations.clone()),
-        _ => (Vec::new(), Vec::new()),
+    let (mut files, mut annotations, mut skills) = match display {
+        Some(MessageDisplay::User { files, annotations, skills, .. }) => {
+            (files.clone(), annotations.clone(), skills.clone())
+        }
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     };
     let (mut text_index, mut thinking_index, mut call_index) = (0, 0, 0);
     message
@@ -42,7 +47,11 @@ pub fn public_items(
         .filter_map(|(index, block)| {
             Some(match block {
                 ContentBlock::Text { text, .. } => {
-                    let text = user_text_for_display(display, index, text);
+                    let text = if role == protocol::HistoryMessageRole::User {
+                        user_visible_text(display, index, text)?
+                    } else {
+                        text.as_str()
+                    };
                     let empty = match role {
                         protocol::HistoryMessageRole::Assistant => text.trim().is_empty(),
                         protocol::HistoryMessageRole::User => text.is_empty(),
@@ -66,6 +75,7 @@ pub fn public_items(
                         images: std::mem::take(&mut images),
                         files: std::mem::take(&mut files),
                         annotations: std::mem::take(&mut annotations),
+                        skills: std::mem::take(&mut skills),
                     }
                 }
                 ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {

@@ -48,12 +48,10 @@ function ComposerView() {
   const phase = selectedSessionPhase(state)
   const busy = phase === 'running' || phase === 'compacting' || phase === 'stopping'
   const [caret, setCaret] = useState(draft.length)
-  const skillsModule = state.session?.context?.find(module => module.id === 'skills')
-  const skillsEnabled = sessionId === null ? !state.disabledModules.includes('skills') : (skillsModule?.enabled ?? true)
-  const trigger = pendingQuestion || !skillsEnabled ? null : inputTrigger(draft, caret)
+  const trigger = pendingQuestion ? null : inputTrigger(draft, caret)
   const skills = useSkillCandidates(trigger !== null, state)
   const suggestions = trigger !== null && skills.status === 'ready'
-    ? skills.result.skills.filter(skill => skill.name.startsWith(trigger.query))
+    ? skills.result.skills.filter(skill => skill.userInvocable && skill.name.startsWith(trigger.query))
     : []
   const [suggestionIndex, setSuggestionIndex] = useState(0)
   const [suggestionsOpen, setSuggestionsOpen] = useState(true)
@@ -167,7 +165,7 @@ function ComposerView() {
             ))}
             </div>
             {skills.status === 'loading' && <p role="status">正在读取 Skills…</p>}
-            {skills.status === 'ready' && suggestions.length === 0 && <p>{skills.result.skills.length === 0 ? '没有可用的 Skills' : '没有匹配的 Skills'}</p>}
+            {skills.status === 'ready' && suggestions.length === 0 && <p>{!skills.result.skills.some(skill => skill.userInvocable) ? '没有可用的 Skills' : '没有匹配的 Skills'}</p>}
             {skills.status === 'ready' && skills.result.diagnostics.map(message => <p role="alert" key={message}>{message}</p>)}
             {skills.status === 'error' && (
               <div role="alert">

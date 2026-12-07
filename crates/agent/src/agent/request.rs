@@ -121,9 +121,15 @@ impl RequestContext {
             .expect("instruction loader completes while the runtime is running")
             .map_err(std::io::Error::other)?;
         }
-        let assembly =
-            modules::load(&cwd, &self.config, std::sync::Arc::clone(&self.models), &self.mcp, cancellation)
-                .await?;
+        let assembly = modules::load(
+            &cwd,
+            &self.config,
+            std::sync::Arc::clone(&self.models),
+            &self.mcp,
+            Some(self.context_window()),
+            cancellation,
+        )
+        .await?;
         let tools = assembly.registry.provider_schemas();
         let definitions = RequestDefinitions::new(assembly.messages, tools);
         self.registry = assembly.registry;

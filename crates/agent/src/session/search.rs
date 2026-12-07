@@ -103,7 +103,11 @@ pub(super) fn index_entry(
             .enumerate()
             .filter_map(|(index, block)| {
                 if let ContentBlock::Text { text, .. } = block {
-                    Some(crate::message::user_text_for_display(display.as_ref(), index, text))
+                    if matches!(message, Message::User { .. }) {
+                        crate::message::user_visible_text(display.as_ref(), index, text)
+                    } else {
+                        Some(text.as_str())
+                    }
                 } else {
                     None
                 }

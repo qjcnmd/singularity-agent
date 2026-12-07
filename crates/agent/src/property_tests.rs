@@ -591,7 +591,7 @@ proptest! {
 
         let input = crate::agent::UserInput::from_uploads(
             "replacement".into(), vec![], vec![], vec![],
-            mgr.data().cwd(), &tmp.0, crate::agent::SkillExpansion::Disabled,
+            mgr.data().cwd(), &tmp.0,
         ).expect("build replacement");
         mgr.rewind_before_message(&target_id, "edit_turn".into(), &input).expect("rewind succeeds");
         let edited_id = mgr.data().entries().last().expect("replacement is saved").id().to_owned();

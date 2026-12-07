@@ -81,6 +81,7 @@ struct ModuleInputs<'a> {
     skills: SkillCatalog,
     mcp: McpDiscovery,
     web: Option<Arc<model::WebSearchAccess>>,
+    context_window: Option<u64>,
 
     disabled: &'a [String],
 }
@@ -128,6 +129,7 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         skills,
         mcp,
         web,
+        context_window,
         disabled,
     } = inputs;
     let mut collector = Collector {
@@ -254,7 +256,8 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
 
-    let skill_prompt = skills.prompt();
+    let skill_budget = app_core::skills::skill_catalog_budget_tokens(context_window);
+    let skill_prompt = skills.prompt_with_budget(skill_budget);
     let skill_tokens = estimate_tokens_of(&skill_prompt) + estimate_tool_tokens([&tools::skill_schema()]);
     let skill_detail = if skill_prompt.is_empty() {
         "没有可公布给模型的技能".to_string()
@@ -339,6 +342,7 @@ pub(crate) async fn load(
     config: &AgentConfig,
     models: Arc<model::ModelConfigManager>,
     mcp: &mcp::McpManager,
+    context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> super::Result<Assembly> {
     if cancellation.is_cancelled() {
@@ -348,6 +352,9 @@ pub(crate) async fn load(
     let home = config.instruction_home.clone();
     let (skills, web) = tokio::task::spawn_blocking(move || {
         let skills = SkillCatalog::discover(&discover_cwd, &home);
+        for diagnostic in &skills.diagnostics {
+            tracing::warn!(%diagnostic, "skill discovery diagnostic");
+        }
         let web = models.web_search_access().map(Arc::new);
         (skills, web)
     })
@@ -372,6 +379,7 @@ pub(crate) async fn load(
         skills,
         mcp: discovered,
         web,
+        context_window,
         disabled: &config.disabled_modules,
     }))
 }
@@ -381,9 +389,10 @@ pub async fn inspect(
     config: &AgentConfig,
     models: Arc<model::ModelConfigManager>,
     mcp: &mcp::McpManager,
+    context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<Vec<ContextModule>, AgentError> {
-    Ok(load(cwd, config, models, mcp, cancellation).await?.modules)
+    Ok(load(cwd, config, models, mcp, context_window, cancellation).await?.modules)
 }
 
 pub fn preview(
@@ -400,6 +409,7 @@ pub fn preview(
         skills,
         mcp,
         web,
+        context_window: None,
         disabled: &[],
     })
     .modules;

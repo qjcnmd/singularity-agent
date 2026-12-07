@@ -136,7 +136,7 @@ impl AppServer {
         .await
     }
 
-    async fn invalidate_session_prefixes(&self) -> Result<(), RpcError> {
+    pub(crate) async fn invalidate_session_prefixes(&self) -> Result<(), RpcError> {
         self.request(|actor, reply| {
             for conversation in actor.sessions() {
                 conversation.invalidate_prefix();
@@ -224,8 +224,6 @@ impl AppServer {
         let app = Arc::clone(self);
         let (root, params, input) = blocking(move || {
             let workspace = app.workspace(&params.workspace_root)?;
-            let skill_expansion =
-                agent::agent::SkillExpansion::from_disabled_modules(&params.disabled_modules);
             let input = UserInput::from_uploads(
                 std::mem::take(&mut params.text),
                 std::mem::take(&mut params.images),
@@ -233,7 +231,6 @@ impl AppServer {
                 Vec::new(),
                 Path::new(&workspace.root),
                 &app.home,
-                skill_expansion,
             )
             .map_err(RpcError::new)?;
             Ok::<_, RpcError>((workspace.root, params, input))

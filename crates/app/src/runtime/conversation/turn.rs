@@ -214,7 +214,7 @@ impl Conversation {
         shutdown: &CancellationToken,
     ) -> Result<(), ConversationError> {
         let cancelled = shutdown.clone();
-        let cancel = self
+        let Some((cancel, context_window)) = self
             .call(move |actor| {
                 if cancelled.is_cancelled() || actor.state.turn.is_busy() || actor.view.context.is_some() {
                     return Ok(None);
@@ -222,10 +222,10 @@ impl Conversation {
                 if actor.state.closing {
                     return Err(ConversationError::Busy);
                 }
-                Ok(Some(actor.state.inspect_cancel.clone()))
+                Ok(Some((actor.state.inspect_cancel.clone(), actor.state.last_context_window)))
             })
-            .await??;
-        let Some(cancel) = cancel else {
+            .await??
+        else {
             return Ok(());
         };
 
@@ -245,6 +245,7 @@ impl Conversation {
                         &config,
                         Arc::clone(&self.resources.models),
                         &self.resources.mcp,
+                        context_window,
                         &cancel,
                     ).await?,
                 )

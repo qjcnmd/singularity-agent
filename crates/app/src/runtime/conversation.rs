@@ -32,7 +32,6 @@ type Mailbox = mpsc::UnboundedSender<Command>;
 pub(crate) struct Conversation {
     pub(crate) thread_id: String,
     pub(crate) cwd: String,
-    pub(crate) disabled_modules: Vec<String>,
     mailbox: Mailbox,
     evictable: Arc<AtomicBool>,
     resources: Arc<ConversationResources>,
@@ -94,7 +93,7 @@ impl Conversation {
         );
         let resources = Arc::new(ConversationResources {
             cwd: cwd.clone(),
-            disabled_modules: disabled_modules.clone(),
+            disabled_modules,
             home,
             models,
             mcp,
@@ -119,7 +118,6 @@ impl Conversation {
         Arc::new(Self {
             thread_id,
             cwd,
-            disabled_modules,
             mailbox,
             evictable,
             resources,

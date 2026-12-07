@@ -38,6 +38,7 @@ impl Activity {
                             images: Vec::new(),
                             files: Vec::new(),
                             annotations: Vec::new(),
+                            skills: Vec::new(),
                             status: TurnStatus::Running,
                         }
                     });

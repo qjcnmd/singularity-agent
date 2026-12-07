@@ -67,6 +67,8 @@ async fn mcp_lazy_loading_and_module_gating() {
     let system_text = reqs[0].body.get("system").map(Value::to_string).unwrap_or_default();
     assert!(system_text.contains("TEST_MCP_INSTRUCTIONS_MARKER"));
     assert!(system_text.contains("ping"));
+    assert!(system_text.contains("<available_skills>"));
+    assert!(system_text.contains("demo-skill"));
     let tool_names: Vec<&str> = reqs[0]
         .body
         .get("tools")
@@ -92,7 +94,7 @@ async fn mcp_lazy_loading_and_module_gating() {
             "local",
             "demo",
             None,
-            "run without mcp and skills",
+            "run without mcp and skills; ignore `/demo-skill` in code; load /demo-skill",
             vec![],
             vec!["mcp:probe", "skills", "web"],
         )
@@ -101,6 +103,7 @@ async fn mcp_lazy_loading_and_module_gating() {
 
     let gated_req = &server.model_requests()[3].body;
     let gated_system = gated_req.get("system").map(Value::to_string).unwrap_or_default();
+    let gated_messages = gated_req.get("messages").map(Value::to_string).unwrap_or_default();
     let gated_tools: Vec<&str> = gated_req
         .get("tools")
         .and_then(Value::as_array)
@@ -112,6 +115,14 @@ async fn mcp_lazy_loading_and_module_gating() {
     assert!(!gated_system.contains("demo-skill"));
     assert!(!gated_tools.contains(&"mcp_call"));
     assert!(!gated_tools.contains(&"skill"));
+    assert!(
+        gated_messages.contains("SKILL_SECRET_BODY"),
+        "explicit /skill must still load when disabled"
+    );
+    assert!(
+        !gated_messages.contains("description: demo skill desc"),
+        "loaded skill must strip frontmatter"
+    );
     assert!(
         !gated_tools.contains(&"web_search") && !gated_tools.contains(&"web_fetch"),
         "disabling web module must hide web_search and web_fetch tools"
@@ -316,6 +327,12 @@ async fn tool_scheduling_question_barrier_and_queued_input() {
     assert!(
         !req3.contains("MUTATED_SKILL_V2"),
         "disk mutation after enqueue must not alter queued input"
+    );
+    assert!(!req3.contains("description: snapshot"), "loaded skill must strip YAML frontmatter");
+    let read = client.rpc_ok("session.read", json!({ "sessionId": session_id })).await;
+    assert!(
+        read.to_string().contains("\"name\":\"snap-skill\""),
+        "persisted user message display must include confirmed skill reference"
     );
 
     let outputs_dir = env.home.join("sessions").join("outputs").join(&session_id);

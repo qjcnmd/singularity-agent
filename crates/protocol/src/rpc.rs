@@ -42,6 +42,16 @@ pub struct WorkspaceParams {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillsListParams {
+    pub workspace_root: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(as = "Option<bool>", optional))]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstructionsReadParams {
     pub workspace_root: Option<String>,
 }
@@ -298,7 +308,7 @@ rpc_methods! {
     AppSavePrefs => "app.savePrefs" (SavePrefsParams) -> (),
     DirectoryPick => "directory.pick" (EmptyParams) -> DirectoryPickResult,
     FileRead => "file.read" (FileReadParams) -> TextDocument,
-    SkillsList => "skills.list" (WorkspaceParams) -> SkillCatalog,
+    SkillsList => "skills.list" (SkillsListParams) -> SkillCatalog,
     InstructionsRead => "instructions.read" (InstructionsReadParams) -> TextDocument,
     InstructionsSave => "instructions.save" (InstructionsSaveParams) -> TextDocument,
     WorkspaceAdd => "workspace.add" (WorkspaceAddParams) -> Workspace,

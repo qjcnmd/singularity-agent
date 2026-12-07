@@ -34,6 +34,8 @@ pub struct SkillMetadata {
     pub name: String,
     pub description: String,
     pub path: String,
+    pub user_invocable: bool,
+    pub disable_model_invocation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

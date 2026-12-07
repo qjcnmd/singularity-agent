@@ -50,6 +50,8 @@ pub enum MessageDisplay {
         files: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         annotations: Vec<protocol::MessageAnnotation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<protocol::SkillReference>,
     },
     #[serde(rename_all = "camelCase")]
     Tool {

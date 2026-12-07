@@ -4,20 +4,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillExpansion {
-    Enabled,
-    Disabled,
-}
-
-impl SkillExpansion {
-    pub fn from_disabled_modules(disabled_modules: &[String]) -> Self {
-        if disabled_modules.iter().any(|id| id == super::modules::SKILLS_MODULE_ID) {
-            Self::Disabled
-        } else {
-            Self::Enabled
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkill {
+    pub name: String,
+    pub path: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone)]
@@ -26,7 +17,7 @@ pub struct UserInput {
     pub images: Vec<crate::image::InputImage>,
     pub files: Vec<String>,
     pub annotations: Vec<protocol::MessageAnnotation>,
-    skill_instructions: String,
+    pub skills: Vec<LoadedSkill>,
 }
 
 impl UserInput {
@@ -37,24 +28,10 @@ impl UserInput {
         annotations: Vec<protocol::MessageAnnotation>,
         cwd: &std::path::Path,
         home: &std::path::Path,
-        skill_expansion: SkillExpansion,
     ) -> Result<Self, String> {
-        Self::from_uploads_with_retained(
-            text,
-            Vec::new(),
-            images,
-            files,
-            annotations,
-            cwd,
-            home,
-            skill_expansion,
-        )
+        Self::from_uploads_with_retained(text, Vec::new(), images, files, annotations, cwd, home)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "accepts both retained session images and newly uploaded images"
-    )]
     pub fn from_uploads_with_retained(
         text: String,
         mut retained_images: Vec<crate::image::InputImage>,
@@ -63,7 +40,6 @@ impl UserInput {
         annotations: Vec<protocol::MessageAnnotation>,
         cwd: &std::path::Path,
         home: &std::path::Path,
-        skill_expansion: SkillExpansion,
     ) -> Result<Self, String> {
         let mut clean_annotations = Vec::with_capacity(annotations.len());
         for annotation in annotations {
@@ -103,20 +79,16 @@ impl UserInput {
                 unique_files.push(path);
             }
         }
-        let skill_instructions = match skill_expansion {
-            SkillExpansion::Enabled => load_selected_skills(
-                std::iter::once(text.as_str())
-                    .chain(clean_annotations.iter().map(|item| item.comment.as_str())),
-                cwd,
-                home,
-            )?,
-            SkillExpansion::Disabled => String::new(),
-        };
+        let skills = load_selected_skills(
+            std::iter::once(text.as_str()).chain(clean_annotations.iter().map(|item| item.comment.as_str())),
+            cwd,
+            home,
+        )?;
         for upload in images {
             retained_images.push(crate::image::InputImage::upload(upload)?);
         }
         Ok(Self {
-            skill_instructions,
+            skills,
             text,
             images: retained_images,
             files: unique_files,
@@ -124,16 +96,32 @@ impl UserInput {
         })
     }
 
+    pub fn skill_references(&self) -> Vec<protocol::SkillReference> {
+        self.skills
+            .iter()
+            .map(|skill| protocol::SkillReference {
+                name: skill.name.clone(),
+                path: skill.path.clone(),
+            })
+            .collect()
+    }
+
     pub(crate) fn message(&self) -> (model::Message, Option<crate::session::MessageDisplay>) {
         let model_text = self.model_text();
         let display_text = (model_text != self.text).then(|| self.text.clone());
-        let display = (display_text.is_some() || !self.files.is_empty() || !self.annotations.is_empty())
-            .then(|| crate::session::MessageDisplay::User {
-                display_text,
-                files: self.files.clone(),
-                annotations: self.annotations.clone(),
-            });
+        let skills = self.skill_references();
+        let display = (display_text.is_some()
+            || !self.files.is_empty()
+            || !self.annotations.is_empty()
+            || !skills.is_empty())
+        .then(|| crate::session::MessageDisplay::User {
+            display_text,
+            files: self.files.clone(),
+            annotations: self.annotations.clone(),
+            skills,
+        });
         let mut content = vec![model::ContentBlock::text(model_text)];
+        content.extend(self.skills.iter().map(|skill| model::ContentBlock::text(skill.content.clone())));
         content.extend(self.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
         (model::Message::User { content }, display)
     }
@@ -168,7 +156,6 @@ impl UserInput {
         } else if text.is_empty() {
             text.push_str(&self.text);
         }
-        text.push_str(&self.skill_instructions);
         if !self.files.is_empty() {
             if text.trim().is_empty() {
                 text.clear();
@@ -199,19 +186,17 @@ fn load_selected_skills<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     cwd: &std::path::Path,
     home: &std::path::Path,
-) -> Result<String, String> {
-    let mut references = texts
-        .into_iter()
-        .flat_map(str::split_whitespace)
-        .filter_map(|word| word.strip_prefix('/'))
-        .filter(|name| !name.is_empty())
-        .peekable();
-    if references.peek().is_none() {
-        return Ok(String::new());
+) -> Result<Vec<LoadedSkill>, String> {
+    let references: Vec<&str> = texts.into_iter().flat_map(extract_skill_references).collect();
+    if references.is_empty() {
+        return Ok(Vec::new());
     }
     let catalog = app_core::skills::SkillCatalog::discover(cwd, home);
+    for diagnostic in &catalog.diagnostics {
+        tracing::warn!(%diagnostic, "skill discovery diagnostic");
+    }
     let mut selected = std::collections::HashSet::new();
-    let mut instructions = String::new();
+    let mut loaded = Vec::new();
     for name in references {
         let Some(skill) = catalog.skills.iter().find(|skill| skill.user_invocable && skill.name == name)
         else {
@@ -219,11 +204,119 @@ fn load_selected_skills<'a>(
         };
         if selected.insert(&skill.path) {
             let content = skill.load_instructions()?;
-            instructions.push_str("\n\n");
-            instructions.push_str(&content);
+            loaded.push(LoadedSkill {
+                name: skill.name.clone(),
+                path: app_core::display_path(&skill.path),
+                content,
+            });
         }
     }
-    Ok(instructions)
+    Ok(loaded)
+}
+
+pub(crate) fn extract_skill_references(text: &str) -> Vec<&str> {
+    let mut references = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.lines() {
+        if let Some((marker, count)) = fence {
+            if is_closing_fence(line, marker, count) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opening) = opening_fence(line) {
+            fence = Some(opening);
+            continue;
+        }
+        scan_line_outside_inline_code(line, &mut references);
+    }
+    references
+}
+
+fn opening_fence(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(line: &str, marker: u8, min_count: usize) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let count = trimmed.bytes().take_while(|&b| b == marker).count();
+    count >= min_count && trimmed[count..].trim().is_empty()
+}
+
+fn scan_line_outside_inline_code<'a>(line: &'a str, out: &mut Vec<&'a str>) {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut seg_start = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'`' {
+            pos += 1;
+            continue;
+        }
+        let ticks = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+        let search_from = pos + ticks;
+        if let Some(close_end) = find_closing_backticks(bytes, search_from, ticks) {
+            collect_whitespace_skill_tokens(&line[seg_start..pos], seg_start > 0, true, out);
+            pos = close_end;
+            seg_start = pos;
+        } else {
+            pos = search_from;
+        }
+    }
+    collect_whitespace_skill_tokens(&line[seg_start..], seg_start > 0, false, out);
+}
+
+fn find_closing_backticks(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] != b'`' {
+            pos += 1;
+            continue;
+        }
+        let run = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+        if run == ticks {
+            return Some(pos + run);
+        }
+        pos += run;
+    }
+    None
+}
+
+fn collect_whitespace_skill_tokens<'a>(
+    segment: &'a str,
+    attached_left: bool,
+    attached_right: bool,
+    out: &mut Vec<&'a str>,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    let skip_first = attached_left && segment.chars().next().is_some_and(|ch| !ch.is_whitespace());
+    let skip_last = attached_right && segment.chars().next_back().is_some_and(|ch| !ch.is_whitespace());
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    let last_idx = words.len().saturating_sub(1);
+    for (idx, word) in words.into_iter().enumerate() {
+        if (skip_first && idx == 0) || (skip_last && idx == last_idx) {
+            continue;
+        }
+        if let Some(name) = word.strip_prefix('/')
+            && !name.is_empty()
+            && !name.contains(['/', '\\'])
+        {
+            out.push(name);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
