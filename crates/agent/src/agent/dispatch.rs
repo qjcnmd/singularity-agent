@@ -1,9 +1,9 @@
-use super::{Agent, AgentEvent, Result, TurnEvent};
+use super::{Agent, AgentError, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
 use crate::session::with_writer;
 use crate::tools::{PreparedTool, ToolExecution, error_result};
 use model::ModelToolCall;
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +28,9 @@ impl Agent {
             })
         })
         .await
-        .expect("session path lookup completes while the runtime is running");
+        .map_err(|error| {
+            AgentError::Context(std::io::Error::other(format!("session path lookup failed: {error}")))
+        })?;
         let mut pending = tool_calls
             .into_iter()
             .enumerate()
@@ -44,6 +46,7 @@ impl Agent {
             })
             .peekable();
         let mut workers = JoinSet::new();
+        let mut in_flight: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
         let (progress, mut updates) = mpsc::channel::<(String, String)>(32);
         let signal = cancellation.child_token();
         let mut save_error = None;
@@ -126,7 +129,9 @@ impl Agent {
                     file_reads: Arc::clone(&self.file_reads),
                 };
                 let progress = progress.clone();
-                workers.spawn(async move {
+                let tracked_item_id = item_id.clone();
+                let tracked_call_id = call.tool_call_id.clone();
+                let handle = workers.spawn(async move {
                     let started = Instant::now();
                     let execution = match tool {
                         Err(execution) => execution,
@@ -147,6 +152,7 @@ impl Agent {
                     };
                     (item_id, call.tool_call_id, execution)
                 });
+                in_flight.insert(handle.id(), (tracked_item_id, tracked_call_id));
             }
             if workers.is_empty() {
                 break;
@@ -155,9 +161,25 @@ impl Agent {
                 Some((item_id, partial_result)) = updates.recv() => {
                     on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
                 }
-                completed = workers.join_next() => {
-                    let (item_id, call_id, execution) = completed.expect("workers are running")
-                        .expect("tool worker completes while the runtime is running");
+                completed = workers.join_next_with_id() => {
+                    let (item_id, call_id, execution) = match completed.expect("workers are running") {
+                        Ok((id, result)) => {
+                            in_flight.remove(&id);
+                            result
+                        }
+                        Err(join_error) => {
+                            let (item_id, call_id) = in_flight
+                                .remove(&join_error.id())
+                                .expect("in-flight tool worker tracked");
+                            tracing::error!(%item_id, %call_id, error = %join_error, "tool worker task failed");
+                            let message = if join_error.is_panic() {
+                                "tool execution failed: internal worker panic"
+                            } else {
+                                "tool execution failed: worker task cancelled"
+                            };
+                            (item_id, call_id, error_result(message))
+                        }
+                    };
                     while let Ok((item_id, partial_result)) = updates.try_recv() {
                         on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
                     }
@@ -259,6 +281,7 @@ mod tests {
             session,
             Arc::new(mcp::McpManager::open(home)),
             Arc::new(PrefixCache::default()),
+            Arc::clone(&bash_tasks),
             Arc::clone(&file_reads),
             true,
         );

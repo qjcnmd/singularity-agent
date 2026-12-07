@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use protocol::{RpcError, RpcRequest, RpcResponse, StreamEvent};
@@ -45,6 +46,7 @@ pub(crate) async fn run(
         Ok::<(), String>(())
     });
     let mut requests = JoinSet::new();
+    let mut pending_requests: HashMap<tokio::task::Id, u64> = HashMap::new();
     let shutdown = CancellationToken::new();
     let result = async {
         let ready = encode_line(&protocol::StreamEnvelope {
@@ -62,7 +64,8 @@ pub(crate) async fn run(
                         .map_err(|e| format!("invalid desktop pipe envelope: {e}"))?;
                     let app = Arc::clone(&app);
                     let shutdown = shutdown.clone();
-                    requests.spawn(async move {
+                    let call_id = call.id;
+                    let handle = requests.spawn(async move {
                         let response = match serde_json::from_str::<RpcRequest>(call.request.get()) {
                             Ok(request) => rpc::handle(&app, request, &shutdown).await,
                             Err(error) => Err(RpcError::new(error)),
@@ -71,16 +74,35 @@ pub(crate) async fn run(
                             Ok(result) => RpcResponse::Success { result },
                             Err(error) => RpcResponse::Error { error },
                         };
-                        encode_line(&Response { id: call.id, response })
+                        encode_line(&Response { id: call_id, response })
                     });
+                    pending_requests.insert(handle.id(), call_id);
                 }
                 permit = writer_tx.reserve(), if pending_write.is_some() => {
                     let permit = permit.map_err(|_| "desktop pipe writer closed".to_string())?;
                     permit.send(pending_write.take().expect("pending_write is guarded by is_some"));
                 }
-                result = requests.join_next(), if !requests.is_empty() && pending_write.is_none() => {
-                    pending_write = Some(result.expect("nonempty RPC task set")
-                        .expect("RPC task completes while the runtime is running")?);
+                result = requests.join_next_with_id(), if !requests.is_empty() && pending_write.is_none() => {
+                    pending_write = match result.expect("nonempty RPC task set") {
+                        Ok((id, line)) => {
+                            pending_requests.remove(&id);
+                            Some(line?)
+                        }
+                        Err(join_error) => {
+                            tracing::error!(error = %join_error, "RPC task failed");
+                            pending_requests
+                                .remove(&join_error.id())
+                                .map(|id| {
+                                    encode_line(&Response {
+                                        id,
+                                        response: RpcResponse::Error {
+                                            error: RpcError::new("internal RPC task failed"),
+                                        },
+                                    })
+                                })
+                                .transpose()?
+                        }
+                    };
                 }
                 event = events.recv(), if pending_write.is_none() => {
                     let Some(frame) = event else { break };
@@ -96,7 +118,9 @@ pub(crate) async fn run(
     .await;
     shutdown.cancel();
     while let Some(joined) = requests.join_next().await {
-        let _ = joined.expect("accepted RPC task completes before shutdown");
+        if let Err(error) = joined {
+            tracing::error!(%error, "accepted RPC task failed during shutdown");
+        }
     }
     app.shutdown().await;
     if result.is_ok() {
@@ -109,7 +133,10 @@ pub(crate) async fn run(
         }
     }
     drop(writer_tx);
-    let write_result = writer.await.expect("desktop pipe writer task completes");
+    let write_result = writer
+        .await
+        .map_err(|error| format!("desktop pipe writer task failed: {error}"))
+        .and_then(|res| res);
     write_result.and(result)
 }
 

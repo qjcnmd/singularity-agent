@@ -63,7 +63,7 @@ fn execute_locked(
     if signal.is_cancelled() {
         return Err(ABORTED_MESSAGE.into());
     }
-    let (before, existed) = match std::fs::File::open(target) {
+    let (write_target, before, existed) = match std::fs::File::open(target) {
         Ok(file) => {
             let metadata =
                 file.metadata().map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
@@ -76,12 +76,15 @@ fn execute_locked(
                 &args.path,
                 "overwrite",
             )?;
-            (read_opened_text_file(file, &args.path)?, true)
+            let before = read_opened_text_file(file, &args.path)?;
+            (canonical, before, true)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (target.to_path_buf(), String::new(), false)
+        }
         Err(error) => return Err(format!("Could not inspect {}: {error}", args.path)),
     };
-    if let Some(parent) = target.parent()
+    if let Some(parent) = write_target.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
@@ -101,10 +104,10 @@ fn execute_locked(
     if signal.is_cancelled() {
         return Err(ABORTED_MESSAGE.into());
     }
-    app_core::write_bytes_atomic(target, content.as_bytes())
+    app_core::write_bytes_atomic(&write_target, content.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", args.path))?;
-    if let Ok(updated_meta) = std::fs::metadata(target)
-        && let Ok(canonical) = target.canonicalize()
+    if let Ok(updated_meta) = std::fs::metadata(&write_target)
+        && let Ok(canonical) = write_target.canonicalize()
     {
         file_reads.record_metadata(app_core::workspace_key(&canonical), &updated_meta);
     }

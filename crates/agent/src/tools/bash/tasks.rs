@@ -9,8 +9,11 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::session::{LedgerRecord, SessionEntry, with_writer};
+use crate::session::{
+    LedgerRecord, SessionEntry, SessionError, new_entry_id, with_writer, with_writer_async,
+};
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution, error_result};
+use model::{ContentBlock, Message};
 
 use super::exec::{Outcome, Process, ProcessEvent};
 use super::result::{output_text, state_text, task_result, task_summary};
@@ -82,6 +85,50 @@ impl BashTasks {
 
     pub fn list(&self) -> Vec<BackgroundTask> {
         self.project_tasks(clone_task)
+    }
+
+    /// 进程崩溃重启或切回旧分支后，把账本中仍标记 Running 但无活进程的任务落盘为 Interrupted 并通知模型。
+    pub(crate) async fn reconcile_interrupted(self: &Arc<Self>) -> Result<(), SessionError> {
+        let has_orphans = {
+            let recorded = self.recorded.lock().expect("bash task recorded lock");
+            let entries = self.entries.lock().expect("bash task entries lock");
+            recorded
+                .values()
+                .any(|task| task.state.is_running() && !entries.contains_key(&task.task_id))
+        };
+        if !has_orphans {
+            return Ok(());
+        }
+        let manager = Arc::clone(self);
+        let reconciled = with_writer_async(&self.writer, move |writer| {
+            let orphans: Vec<BackgroundTask> = {
+                let recorded = manager.recorded.lock().expect("bash task recorded lock");
+                let entries = manager.entries.lock().expect("bash task entries lock");
+                recorded
+                    .values()
+                    .filter(|task| task.state.is_running() && !entries.contains_key(&task.task_id))
+                    .map(|task| clone_task(task, &BackgroundTaskState::Interrupted))
+                    .collect()
+            };
+            for task in &orphans {
+                writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: task.clone() })?;
+                let message = Message::Notification {
+                    content: vec![ContentBlock::text(interrupted_message(task))],
+                };
+                writer.append_message_with_id(&new_entry_id(), message, None, None)?;
+                manager
+                    .recorded
+                    .lock()
+                    .expect("bash task recorded lock")
+                    .insert(task.task_id.clone(), task.clone());
+            }
+            Ok(orphans)
+        })
+        .await?;
+        for task in reconciled {
+            (self.on_update)(BashTaskUpdate::Updated(task));
+        }
+        Ok(())
     }
 
     fn project_tasks<T>(&self, project: impl Fn(&BackgroundTask, &BackgroundTaskState) -> T) -> Vec<T> {
@@ -396,6 +443,15 @@ fn recorded_task(entry: &SessionEntry) -> Option<&BackgroundTask> {
         } => Some(task),
         _ => None,
     }
+}
+
+fn interrupted_message(task: &BackgroundTask) -> String {
+    let command = task.command.replace("</background-task>", "<\\/background-task>");
+    format!(
+        "<background-task>\nCommand: {command}\nTask {}: {}\n[previous background command was interrupted when the application exited; it is no longer running.]\n</background-task>",
+        task.task_id,
+        state_text(&task.state),
+    )
 }
 
 fn clone_task(task: &BackgroundTask, state: &BackgroundTaskState) -> BackgroundTask {
