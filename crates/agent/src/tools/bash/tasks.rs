@@ -260,7 +260,7 @@ impl BashTasks {
                 tokio::select! {
                     biased;
                     event = process.next(&signal) => match event {
-                        ProcessEvent::Progress { display, .. } => on_update(display).await,
+                        ProcessEvent::Progress(display) => on_update(display).await,
                         ProcessEvent::Finished(outcome) => return process.finish(outcome).await.0,
                     },
                     () = &mut yield_at => break,
@@ -352,7 +352,8 @@ impl BashTasks {
     async fn run_background(self: Arc<Self>, entry: Arc<Entry>, mut process: Process) {
         let outcome = loop {
             match process.next(&entry.cancel).await {
-                ProcessEvent::Progress { display, model } => {
+                ProcessEvent::Progress(display) => {
+                    let model = process.model_output();
                     let task = {
                         let mut task = entry.task.lock().expect("bash task lock");
                         task.output = display;

@@ -68,7 +68,6 @@ pub(crate) fn spec() -> model::ToolDefinition {
 pub(crate) async fn execute(
     args: EditArgs,
     cwd: PathBuf,
-    output_directory: PathBuf,
     file_reads: Arc<FileReadTracker>,
     signal: CancellationToken,
 ) -> ToolExecution {
@@ -80,7 +79,7 @@ pub(crate) async fn execute(
     }
     let target = cwd.join(&args.path);
     tokio::task::spawn_blocking(move || {
-        execute_locked(&args, &target, &output_directory, &file_reads, &signal).unwrap_or_else(error_result)
+        execute_locked(&args, &target, &file_reads, &signal).unwrap_or_else(error_result)
     })
     .await
     .expect("tool worker completes while the runtime is running")
@@ -89,7 +88,6 @@ pub(crate) async fn execute(
 fn execute_locked(
     args: &EditArgs,
     raw_target: &Path,
-    output_directory: &Path,
     file_reads: &FileReadTracker,
     signal: &CancellationToken,
 ) -> Result<ToolExecution, String> {
@@ -104,7 +102,7 @@ fn execute_locked(
     let metadata = file.metadata().map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
     file_reads.verify_unchanged(&key, &metadata, &args.path, "edit")?;
     let content = read_opened_text_file(file, &args.path)?;
-    let (view, updated) = apply_edits(&content, &args.path, &args.edits)?;
+    let (view, updated, used_fuzzy) = apply_edits(&content, &args.path, &args.edits)?;
     if signal.is_cancelled() {
         return Err(ABORTED_MESSAGE.into());
     }
@@ -113,14 +111,14 @@ fn execute_locked(
     if let Ok(updated_meta) = std::fs::metadata(&target) {
         file_reads.record_metadata(key, &updated_meta);
     }
-    Ok(format_diff_result("Edited", &args.path, &view, &updated, output_directory))
+    Ok(format_diff_result("Edited", &args.path, &view, &updated, used_fuzzy))
 }
 
 fn apply_edits<'a>(
     content: &'a str,
     display_path: &str,
     edits: &[Replacement],
-) -> Result<(std::borrow::Cow<'a, str>, String), String> {
+) -> Result<(std::borrow::Cow<'a, str>, String, bool), String> {
     let source = app_core::strip_utf8_bom(content);
     let (view, removed) = if source.contains("\r\n") {
         let removed: Vec<_> = source
@@ -140,6 +138,7 @@ fn apply_edits<'a>(
         }
     };
     let mut matches = Vec::with_capacity(edits.len());
+    let mut used_fuzzy = false;
     let mut errors = Vec::new();
     let mut cache = MatchCache::default();
     for (index, edit) in edits.iter().enumerate() {
@@ -154,6 +153,7 @@ fn apply_edits<'a>(
         match find_matches(&view, &old, edit.replace_all, index, display_path, &mut cache) {
             Ok(plans) => {
                 for plan in plans {
+                    used_fuzzy |= plan.fuzzy;
                     matches.push((source_offset(plan.start), source_offset(plan.end), index, plan.reindent));
                 }
             }
@@ -207,15 +207,16 @@ fn apply_edits<'a>(
     }
     updated.push_str(&source[cursor..]);
     if updated == content {
-        return Err("No changes to apply: the replacements leave the file unchanged".into());
+        return Err("No changes: replacements leave file unchanged.".into());
     }
-    Ok((view, updated))
+    Ok((view, updated, used_fuzzy))
 }
 
 struct MatchPlan {
     start: usize,
     end: usize,
     reindent: Option<(String, String)>,
+    fuzzy: bool,
 }
 
 struct LineSpan<'a> {
@@ -227,9 +228,7 @@ struct LineSpan<'a> {
 
 fn ambiguous_error(index: usize, path: &str, mode_label: Option<&str>) -> String {
     let mode = mode_label.map_or(String::new(), |label| format!(" ({label})"));
-    format!(
-        "edits[{index}].old_text matches more than once in {path}{mode}. Include more surrounding context."
-    )
+    format!("edits[{index}].old_text matches more than once in {path}{mode}; add surrounding lines.")
 }
 
 struct NormalizedView {
@@ -274,6 +273,7 @@ fn find_matches<'a>(
                 start,
                 end: start + old.len(),
                 reindent: None,
+                fuzzy: false,
             })
             .collect();
         if !plans.is_empty() {
@@ -288,6 +288,7 @@ fn find_matches<'a>(
             start,
             end: start + old.len(),
             reindent: None,
+            fuzzy: false,
         }]);
     }
     if !old.chars().any(|ch| !ch.is_whitespace()) {
@@ -361,6 +362,7 @@ fn find_normalized_matches(
             start: byte_start[ns],
             end: orig_end,
             reindent: None,
+            fuzzy: true,
         });
         offset = if replace_all {
             ne
@@ -522,7 +524,7 @@ fn find_line_block_matches(
         let start = window.first().expect("nonempty window").start;
         let end = last.end + usize::from(old_has_nl);
         let reindent = (file_indent != old_indent).then(|| (old_indent.to_string(), file_indent.to_string()));
-        matched.push(MatchPlan { start, end, reindent });
+        matched.push(MatchPlan { start, end, reindent, fuzzy: true });
         idx += if replace_all { old_lines.len() } else { 1 };
     }
     Ok(matched)
@@ -595,10 +597,7 @@ fn not_found_error<'a>(
             .map(|idx| format!("{}| {}", idx + 1, truncate_snippet_line(lines[idx].text)))
             .collect::<Vec<_>>()
             .join("\n");
-        return format!(
-            "edits[{index}].old_text was not found in {path} (anchor line found near line {hit_list}). Current lines around line {}:\n{snippet}\nRetry with exact text or read the file.",
-            first_idx + 1,
-        );
+        return format!("edits[{index}].old_text was not found in {path} (near L{hit_list}):\n{snippet}",);
     }
-    format!("edits[{index}].old_text was not found in {path}. Read the current text and retry.")
+    format!("edits[{index}].old_text was not found in {path}.")
 }

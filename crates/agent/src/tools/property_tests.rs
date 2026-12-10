@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     CaptureState, FileReadTracker, PreparedTool, ToolRegistrySnapshot, bash, bash_tool, edit, edit_tool,
-    glob, grep, grep_tool, mcp, question_tool, write, write_tool,
+    glob, grep, grep_tool, mcp, question_tool, read, read_tool, write, write_tool,
 };
 
 struct TempDir(PathBuf);
@@ -79,10 +80,33 @@ fn grep_determinism_null_tolerance_and_hidden_docs() {
     assert!(!args.ignore_case && !args.literal && args.output_mode == grep::GrepOutputMode::Content);
     let out = grep::execute(&args, &tmp.0, &CancellationToken::new());
     assert!(
-        !out.is_error && out.content.starts_with("a_first.txt:1: needle early"),
+        !out.is_error && out.content.starts_with("a_first.txt:\n  1: needle early"),
         "got: {}",
         out.content
     );
+    assert!(out.content.contains("Remaining: "), "expected remaining summary: {}", out.content);
+
+    let Ok(PreparedTool::Grep(fwm)) = reg
+        .preflight("grep", &json!({ "pattern": "needle", "output_mode": "files_with_matches", "limit": 2 }))
+    else {
+        panic!("grep fwm");
+    };
+    let fwm_out = grep::execute(&fwm, &tmp.0, &CancellationToken::new());
+    assert!(fwm_out.content.contains("Remaining: ") && !fwm_out.content.contains("(1)"));
+
+    let big_dir = TempDir::new("grep-byte-cap");
+    for idx in 0..120 {
+        std::fs::write(big_dir.0.join(format!("f_{idx:03}.txt")), format!("needle {}\n", "x".repeat(200)))
+            .expect("big grep file");
+    }
+    let Ok(PreparedTool::Grep(cap_args)) =
+        reg.preflight("grep", &json!({ "pattern": "needle", "limit": 500 }))
+    else {
+        panic!("grep cap");
+    };
+    let cap_out = grep::execute(&cap_args, &big_dir.0, &CancellationToken::new());
+    let body = cap_out.content.split("\n\n[").next().expect("body");
+    assert!(!body.lines().last().is_some_and(|line| !line.starts_with("  ") && line.ends_with(':')));
 
     let q_val = json!({ "questions": [{ "id": "q1", "question": "Proceed?", "options": null, "multiSelect": null }] });
     let Ok(PreparedTool::Question(q)) = reg.preflight("ask_user_question", &q_val) else {
@@ -116,14 +140,29 @@ fn bash_spec_limits_and_background_head_tail_output() {
     cap.ingest("HEAD_FIRST_ERROR: compilation failed\n");
     cap.ingest(&"verbose log line\n".repeat(500));
     cap.ingest("TAIL_LAST_LINE: exit status 1\n");
-    let running = bash::output_text(&cap.snapshot());
+    let running = bash::output_text(&cap.model_snapshot());
     assert!(running.contains("HEAD_FIRST_ERROR") && running.contains("TAIL_LAST_LINE"));
-    let (_, _, snapshot) = cap.finish_with_snapshot(false);
-    let finished = bash::output_text(&snapshot);
+    assert!(running.contains("... (repeated "));
+    let finished = bash::output_text(&cap.finish_with_model(false).model_snapshot);
     assert!(finished.contains("HEAD_FIRST_ERROR") && finished.contains("TAIL_LAST_LINE"));
-    assert!(
-        finished.contains("Full output: ") && !finished.contains("earlier output omitted; showing latest")
-    );
+    assert!(finished.contains("Full output: ") && finished.matches("HEAD_FIRST_ERROR").count() == 1);
+
+    for total_lines in [500usize, 3000usize] {
+        let mut big = CaptureState::new(tmp.0.clone());
+        let payload = (1..=total_lines).fold(String::new(), |mut acc, i| {
+            let _ = writeln!(acc, "line {i:04} {}", "x".repeat(32));
+            acc
+        });
+        big.ingest(&payload);
+        let snap = big.model_snapshot();
+        let done = big.finish_with_model(false);
+        for view in [&snap.text, &done.model_content] {
+            assert!(view.contains("line 0001") && view.contains(&format!("line {total_lines:04}")));
+            assert_eq!(view.matches("[... ").count(), 1, "must not double-truncate: {view}");
+            assert!(view.contains(&format!("of {total_lines}")), "total lines mismatch: {view}");
+        }
+        assert!(done.model_spill_note.as_deref().is_some_and(|n| n.starts_with("Full output: ")));
+    }
 }
 
 #[tokio::test]
@@ -144,7 +183,7 @@ async fn edit_replace_all_multi_errors_anchor_snippet_and_compact_mcp_schema() {
         else {
             panic!("edit preflight");
         };
-        edit::execute(args, tmp.0.clone(), tmp.0.join("out"), Arc::clone(&reads), sig.clone())
+        edit::execute(args, tmp.0.clone(), Arc::clone(&reads), sig.clone())
     };
 
     let err = run(json!([
@@ -174,20 +213,94 @@ async fn edit_replace_all_multi_errors_anchor_snippet_and_compact_mcp_schema() {
     );
 
     let ok = run(json!([{ "old_text": "foo", "new_text": "bar", "replace_all": true }])).await;
-    assert!(!ok.is_error && ok.content.contains("Edited sample.rs."));
+    assert!(!ok.is_error && super::is_clearable_tool("edit"));
+    let ui_diff = &ok.display.as_ref().expect("edit ui display").output;
+    assert!(ui_diff.contains("-    let x = foo;") && ui_diff.contains("+    let x = bar;"));
     assert_eq!(
         std::fs::read_to_string(&path).expect("read"),
         "line1\nfn demo() {\n    let x = bar;\n    let y = bar;\n}\n"
     );
 
-    let schema: Map<String, Value> =
-        serde_json::from_value(json!({ "type": "object", "properties": { "a": { "type": "string" } } }))
-            .expect("map");
-    assert!(
-        !mcp::format_schema_section("ping", "desc", &schema)
-            .split("Input schema:\n")
-            .nth(1)
-            .expect("body")
-            .contains('\n')
+    let wide = tmp.0.join("wide.txt");
+    let wide_line = format!("    {}", "界".repeat(3_000));
+    std::fs::write(&wide, format!("{wide_line}\n")).expect("wide");
+    let wide_canon = wide.canonicalize().expect("wide canon");
+    reads.record_metadata(
+        app_core::workspace_key(&wide_canon),
+        &std::fs::metadata(&wide_canon).expect("meta"),
     );
+    let Ok(PreparedTool::Edit(wide_args)) = reg.preflight(
+        "edit",
+        &json!({ "path": "wide.txt", "edits": [{ "old_text": "界".repeat(3_000), "new_text": "新".repeat(3_000) }] }),
+    ) else {
+        panic!("wide edit");
+    };
+    let fuzzy = edit::execute(wide_args, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
+    assert!(!fuzzy.is_error && fuzzy.content.len() < 8_192);
+
+    let mut huge_props = Map::new();
+    huge_props.insert(
+        "title".into(),
+        json!({ "type": "string", "title": "Verbose Title", "default": { "title": "keep_default" } }),
+    );
+    huge_props
+        .insert("description".into(), json!({ "type": "string", "description": "user desc ".repeat(20) }));
+    huge_props.insert("examples".into(), json!({ "type": "array", "items": { "type": "string" } }));
+    for idx in 0..45 {
+        huge_props.insert(
+            format!("field_{idx}"),
+            json!({
+                "type": "string",
+                "title": format!("Verbose Title {idx}"),
+                "examples": ["example value repeated for bulk"],
+                "description": "verbose description text ".repeat(10),
+            }),
+        );
+    }
+    let huge_schema: Map<String, Value> = serde_json::from_value(json!({
+        "type": "object",
+        "properties": huge_props,
+        "$defs": { "title": { "type": "string", "title": "DropDefTitle" } }
+    }))
+    .expect("huge");
+    let raw_len = serde_json::to_string(&huge_schema).expect("raw").len();
+    let compacted = mcp::format_schema_section("bulk", "desc", &huge_schema);
+    let schema_body = compacted.split("Input schema:\n").nth(1).expect("compacted body");
+    assert!(schema_body.len() < raw_len && !schema_body.contains('\n'));
+    assert!(
+        schema_body.contains("\"title\":")
+            && schema_body.contains("\"description\":")
+            && schema_body.contains("\"examples\":")
+            && schema_body.contains("keep_default")
+            && !schema_body.contains("Verbose Title")
+            && !schema_body.contains("DropDefTitle")
+    );
+
+    let dedup_body = (1..=40).fold(String::new(), |mut acc, i| {
+        let _ = writeln!(acc, "row {i:02} {}", "x".repeat(48));
+        acc
+    });
+    std::fs::write(tmp.0.join("dedup.txt"), &dedup_body).expect("dedup.txt");
+    let mut read_reg = registry();
+    read_reg.add_builtin([read_tool()]);
+    let run_read = |val: Value| {
+        let Ok(PreparedTool::Read(args)) = read_reg.preflight("read", &val) else {
+            panic!("read preflight");
+        };
+        read::execute(&args, &tmp.0, &reads, &sig)
+    };
+    let first = run_read(json!({ "path": "dedup.txt" }));
+    assert!(!first.is_error && first.content.contains("1| row 01"));
+    let dup = run_read(json!({ "path": "dedup.txt", "offset": 1, "limit": 20 }));
+    assert!(!dup.is_error && dup.content.contains("Already in context"));
+    let Ok(PreparedTool::Edit(dedup_edit)) = reg.preflight(
+        "edit",
+        &json!({ "path": "dedup.txt", "edits": [{ "old_text": "row 01", "new_text": "row 01 edited" }] }),
+    ) else {
+        panic!("dedup edit");
+    };
+    assert!(!edit::execute(dedup_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await.is_error);
+    assert!(run_read(json!({ "path": "dedup.txt" })).content.contains("1| row 01 edited"));
+    reads.clear();
+    assert!(run_read(json!({ "path": "dedup.txt" })).content.contains("1| row 01 edited"));
 }
