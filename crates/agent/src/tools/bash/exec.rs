@@ -8,7 +8,7 @@ use tokio::process::Command;
 use tokio::time::{Instant, Interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::registry::{ABORTED_MESSAGE, ToolExecution};
+use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution};
 
 use super::pump::OutputStreams;
 use super::shell::bash_path;
@@ -20,10 +20,7 @@ pub(super) const OUTPUT_TRUNCATED_BACKGROUND_NOTE: &str =
     "[output truncated: a descendant process was still writing when the command exited]";
 
 pub(super) enum ProcessEvent {
-    Progress {
-        display: String,
-        model: CommandOutputSnapshot,
-    },
+    Progress(String),
     Finished(Outcome),
 }
 
@@ -143,7 +140,7 @@ impl Process {
                 } else {
                     self.capture.take_progress()
                 };
-                return ProcessEvent::Progress { display, model: self.model_output() };
+                return ProcessEvent::Progress(display);
             }
         }
     }
@@ -153,7 +150,7 @@ impl Process {
     }
 
     pub(super) fn model_output(&self) -> CommandOutputSnapshot {
-        self.capture.snapshot()
+        self.capture.model_snapshot()
     }
 
     pub(super) async fn finish(
@@ -191,16 +188,30 @@ impl Process {
             };
             outcome = Outcome::CleanupFailed(format!("{primary}{}", failures.join("; ")));
         }
-        let (content, spill_note, model_output) = if self.capture.has_buffered_spill() {
-            tokio::task::block_in_place(|| self.capture.finish_with_snapshot(truncated))
+        let finished = if self.capture.has_buffered_spill() || self.capture.may_spill_on_finish() {
+            tokio::task::block_in_place(|| self.capture.finish_with_model(truncated))
         } else {
-            self.capture.finish_with_snapshot(truncated)
+            self.capture.finish_with_model(truncated)
         };
-        let mut execution =
-            ToolExecution::text(finished_output(content, spill_note.as_deref(), &outcome, truncated));
+        let ui_display = finished_output(
+            finished.display_content,
+            finished.display_spill_note.as_deref(),
+            &outcome,
+            truncated,
+        );
+        let mut execution = ToolExecution::text(finished_output(
+            finished.model_content,
+            finished.model_spill_note.as_deref(),
+            &outcome,
+            truncated,
+        ));
+        execution.display = Some(Box::new(ToolDisplay {
+            output: ui_display,
+            background_task_id: None,
+        }));
         execution.is_error = !matches!(outcome, Outcome::Exited(0));
         execution.duration_ms = Some(app_core::duration_millis(self.started.elapsed()));
-        (execution, outcome, model_output)
+        (execution, outcome, finished.model_snapshot)
     }
 }
 

@@ -43,6 +43,7 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
     matches!(
         name,
         READ_TOOL_NAME
+            | EDIT_TOOL_NAME
             | BASH_TOOL_NAME
             | TASK_OUTPUT_TOOL_NAME
             | VIEW_IMAGE_TOOL_NAME
@@ -60,6 +61,8 @@ pub(crate) const DEFAULT_MAX_LINES: usize = 2000;
 pub(crate) const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 pub(crate) const COMMAND_MAX_LINES: usize = 400;
 pub(crate) const COMMAND_MAX_BYTES: usize = 24 * 1024;
+pub(crate) const COMMAND_MODEL_MAX_LINES: usize = 250;
+pub(crate) const COMMAND_MODEL_MAX_BYTES: usize = 16 * 1024;
 pub(crate) const WEB_MAX_LINES: usize = 800;
 pub(crate) const WEB_MAX_BYTES: usize = 32 * 1024;
 
@@ -72,7 +75,7 @@ pub(crate) fn default_cap_summary() -> String {
 }
 
 pub(crate) fn command_cap_summary() -> String {
-    format!("{COMMAND_MAX_LINES} lines or {}KB", COMMAND_MAX_BYTES / 1024)
+    format!("{COMMAND_MODEL_MAX_LINES} lines or {}KB", COMMAND_MODEL_MAX_BYTES / 1024)
 }
 
 #[derive(Debug)]
@@ -177,9 +180,7 @@ impl PreparedTool {
             file_reads,
         } = context;
         match self {
-            Self::Edit(args) => {
-                Box::pin(edit::execute(args, cwd, output_directory, file_reads, signal)).await
-            }
+            Self::Edit(args) => Box::pin(edit::execute(args, cwd, file_reads, signal)).await,
             Self::Write(args) => Box::pin(write::execute(args, cwd, file_reads, signal)).await,
             Self::Todo(args) => todo::execute(&args),
             Self::Mcp(tool, args) => Box::pin(mcp::execute(tool, args, output_directory, &signal)).await,

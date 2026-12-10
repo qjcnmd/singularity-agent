@@ -383,7 +383,11 @@ proptest! {
         let plain_active = resolve_context_entries(plain_mgr.data());
         let calibrated = input_tokens(mgr.data(), &active, ("pa", "ma"), 300, &empty_cleared);
         prop_assert!(calibrated > before_u2, "new user tail must increase calibrated estimate");
-        prop_assert!(input_tokens(mgr.data(), &active, ("pa", "ma"), reported_total, &empty_cleared) > calibrated);
+        prop_assert_eq!(
+            input_tokens(mgr.data(), &active, ("pa", "ma"), reported_total, &empty_cleared),
+            calibrated,
+            "real API usage must not be discarded when heuristic definition_tokens >= usage.input_tokens"
+        );
         prop_assert_eq!(
             input_tokens(mgr.data(), &active, ("pb", "mb"), 300, &empty_cleared),
             input_tokens(plain_mgr.data(), &plain_active, ("pb", "mb"), 300, &empty_cleared),
@@ -536,7 +540,6 @@ proptest! {
         let exec = test_runtime().block_on(edit_execute(
             args,
             tmp.0.clone(),
-            tmp.0.join("outputs"),
             file_reads,
             tokio_util::sync::CancellationToken::new(),
         ));
@@ -698,44 +701,34 @@ fn compaction_hardening_split_budget_clearing_and_todo_snapshot() {
         tool_call_id: id.into(),
         is_error: false,
     };
-    mgr.append_message_with_id("a0", call_msg("c_img", "view_image", json!({})), None, None)
-        .expect("a0");
-    mgr.append_message_with_id(
-        "r_img",
-        res_msg("c_img", format!("{big}\nFull output: /tmp/img.txt")),
-        None,
-        None,
-    )
-    .expect("r_img");
-    let bg_id = uuid::Uuid::now_v7().to_string();
-    mgr.append_message_with_id(
+    let mut push = |id: &str, msg: Message| mgr.append_message_with_id(id, msg, None, None).expect(id);
+    let notif = |text: String| Message::Notification { content: vec![ContentBlock::text(text)] };
+    push("a0", call_msg("c_img", "view_image", json!({})));
+    push("r_img", res_msg("c_img", format!("{big}\nFull output: /tmp/img.txt")));
+    let (bg_id, run_id) = (uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string());
+    push(
         "bg0",
-        Message::Notification {
-            content: vec![ContentBlock::text(format!(
-                "<background-task>\nCommand: cat <<'EOF'\nTask status: running\nEOF\nTask {bg_id}: exited (code 1)\n{big}\nFull output: /tmp/bg.txt\n</background-task>"
-            ))],
-        },
-        None,
-        None,
-    )
-    .expect("bg0");
+        notif(format!(
+            "<background-task>\nCommand: cat <<'EOF'\nTask status: running\nEOF\nTask {bg_id}: exited (code 1)\n{big}\nFull output: /tmp/bg.txt\n</background-task>"
+        )),
+    );
+    push("a_run", call_msg("c_run", "bash", json!({ "command": "cargo test", "description": "t" })));
+    push(
+        "r_run",
+        res_msg("c_run", format!("Task {run_id}: running\n{big}\nFull output: /tmp/run.log")),
+    );
     for i in 0..5 {
         let keep_id = uuid::Uuid::now_v7();
-        mgr.append_message_with_id(
+        push(
             &format!("bg_keep_{i}"),
-            Message::Notification {
-                content: vec![ContentBlock::text(format!(
-                    "<background-task>\nCommand: echo {i}\nTask {keep_id}: exited (code 0)\n{big}\n</background-task>"
-                ))],
-            },
-            None,
-            None,
-        )
-        .expect("bg_keep");
+            notif(format!(
+                "<background-task>\nCommand: echo {i}\nTask {keep_id}: exited (code 0)\n{big}\n</background-task>"
+            )),
+        );
     }
     let active = resolve_context_entries(mgr.data());
     let ids = select_pressure_clearable_entry_ids(&active, &HashSet::new());
-    assert_eq!(ids, vec!["r_img".to_string(), "bg0".to_string()]);
+    assert_eq!(ids, vec!["r_img".to_string(), "bg0".to_string(), "r_run".to_string()]);
     let cleared: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let projected = project_messages(&active, &cleared);
     assert!(projected[1].content_text().contains("Full output: /tmp/img.txt"));
@@ -747,6 +740,13 @@ fn compaction_hardening_split_budget_clearing_and_todo_snapshot() {
             && cleared_bg.contains("Full output: /tmp/bg.txt")
             && cleared_bg.ends_with("</background-task>")
             && !cleared_bg.contains(&big)
+    );
+    let cleared_run = projected[4].content_text();
+    assert!(
+        cleared_run.starts_with(&format!("Task {run_id}: running\n"))
+            && cleared_run.contains("Full output: /tmp/run.log")
+            && !cleared_run.contains("exit 0")
+            && !cleared_run.contains(&big)
     );
 
     let (_t2, _s2, _id2, mut m2) = new_test_session("todo-snap", "p", "m");

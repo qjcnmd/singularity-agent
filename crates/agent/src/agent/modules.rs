@@ -322,10 +322,17 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     }
 
     let today_utc = app_core::today_utc();
-    let system = assemble_developer_instructions(cwd, &today_utc, &tool_guidelines);
-    collector.modules[system_index].tokens = estimate_tokens_of(&system);
+    let core_system = assemble_developer_instructions(&tool_guidelines);
+    let environment = assemble_environment_section(cwd, &today_utc);
+    collector.modules[system_index].tokens =
+        estimate_tokens_of(&core_system) + estimate_tokens_of(&environment);
     let mut messages = vec![Message::developer(
-        [system].into_iter().chain(collector.developer).collect::<Vec<_>>().join("\n\n"),
+        [core_system]
+            .into_iter()
+            .chain(collector.developer)
+            .chain([environment])
+            .collect::<Vec<_>>()
+            .join("\n\n"),
     )];
     if !file_messages.is_empty() {
         messages.push(file_instruction_message(&file_messages.join("\n\n")));
@@ -477,7 +484,7 @@ fn search_guideline(grep_enabled: bool, glob_enabled: bool) -> &'static str {
     }
 }
 
-fn assemble_developer_instructions(cwd: &str, today_utc: &str, tool_guidelines: &[&str]) -> String {
+fn assemble_developer_instructions(tool_guidelines: &[&str]) -> String {
     let mut guidelines = String::new();
     for line in tool_guidelines {
         guidelines.push_str("- ");
@@ -500,12 +507,17 @@ fn assemble_developer_instructions(cwd: &str, today_utc: &str, tool_guidelines: 
              - Verify and report truthfully: base claims that something is fixed, working, or verified on actual tool output observed in this session. Run relevant builds, tests, or checks when available; if a step fails, is blocked, or was not checked, state that plainly up front without hiding or silently working around it.\n\
              - Stay focused and clean: match the surrounding codebase's structure, naming, and style. Deliver what the task asks for without unrelated refactoring, speculative abstractions, or dead compatibility shims.\n\
              - Protect user work and confirm risky actions: treat unfamiliar files or uncommitted changes as the user's work—inspect before overwriting or deleting, and do not revert changes you did not make. Confirm before hard-to-reverse or outward-facing actions (such as destructive git resets, broad recursive deletes, or external publishing) unless explicitly requested.\n\
-             - Follow through and be concise: keep working until the requested task is complete or genuinely blocked; when a tool fails, diagnose the error and adjust rather than repeating the same call. Lead your final response with the outcome, and include any key assumptions, flaws, or unverified items since intermediate steps may be collapsed.\n\n\
-             # Environment\n\
-             - Platform: Windows\n\
-             - Command shell: bash (Git Bash on Windows)\n\
-             - Current working directory: {cwd}\n\
-             - Date (UTC): {today_utc}"
+             - Follow through and be concise: keep working until the requested task is complete or genuinely blocked; when a tool fails, diagnose the error and adjust rather than repeating the same call. Lead your final response with the outcome, and include any key assumptions, flaws, or unverified items since intermediate steps may be collapsed."
+    )
+}
+
+fn assemble_environment_section(cwd: &str, today_utc: &str) -> String {
+    format!(
+        "# Environment\n\
+         - Platform: Windows\n\
+         - Command shell: bash (Git Bash on Windows)\n\
+         - Current working directory: {cwd}\n\
+         - Date (UTC): {today_utc}"
     )
 }
 

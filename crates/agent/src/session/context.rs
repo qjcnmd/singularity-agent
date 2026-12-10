@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use app_core::{estimate_json_tokens, estimate_tokens_of};
-use model::{ContentBlock, Message};
+use model::{ContentBlock, Message, ModelToolCall};
 
 use super::format::{LedgerRecord, Result as SessionResult, SessionEntry};
 use super::manager::{SessionData, SessionManager};
@@ -142,14 +142,163 @@ fn user_injected_skill_bytes(message: &Message) -> usize {
         .sum()
 }
 
-fn cleared_entry_message(message: &Message) -> Option<Message> {
+fn format_cleared_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 10 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{}KB", bytes.div_ceil(1024))
+    }
+}
+
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn parse_read_line_range(text: &str, args: &serde_json::Value) -> String {
+    let parse_line_no = |line: &str| -> Option<u64> {
+        let (num, _) = line.split_once("| ")?;
+        num.parse::<u64>().ok()
+    };
+    let first = text.lines().find_map(parse_line_no);
+    let last = text.lines().rev().find_map(parse_line_no);
+    if let (Some(start), Some(end)) = (first, last) {
+        return if start == end {
+            format!(" L{start}")
+        } else {
+            format!(" L{start}-{end}")
+        };
+    }
+    match (
+        args.get("offset").and_then(serde_json::Value::as_u64),
+        args.get("limit").and_then(serde_json::Value::as_u64),
+    ) {
+        (Some(offset), Some(limit)) => {
+            format!(" L{offset}-{}", offset.saturating_add(limit).saturating_sub(1))
+        }
+        (Some(offset), None) => format!(" L{offset}+"),
+        _ => String::new(),
+    }
+}
+
+fn infer_bash_status(text: &str, is_error: bool) -> String {
+    if let Some(header) = tool_task_header(text)
+        && let Some((_, state)) = header.split_once(": ")
+    {
+        if let Some(code) = state.strip_prefix("exited (code ").and_then(|s| s.strip_suffix(')')) {
+            return format!("exit {code}");
+        }
+        if state.starts_with("failed: ") {
+            return "failed".to_string();
+        }
+        return state.to_string();
+    }
+    if !is_error {
+        return "exit 0".to_string();
+    }
+    for line in text.lines().rev().take(6) {
+        if let Some(rest) = line.trim().strip_prefix("Command exited with code ")
+            && let Some(code) = rest.split_whitespace().next()
+        {
+            return format!("exit {code}");
+        }
+    }
+    "error".to_string()
+}
+
+fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: bool) -> String {
+    let spill_path = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(crate::tools::FULL_OUTPUT_PREFIX))
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let Some(call) = call else {
+        return cleared_entry_placeholder(text, false);
+    };
+    let size = format_cleared_size(text.len());
+    let arg_str = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
+    let mut body = match call.tool_name.as_str() {
+        "read" => {
+            let path = arg_str("path").unwrap_or("file");
+            let range = parse_read_line_range(text, &call.arguments);
+            format!("[Cleared read({path}{range}, {size}); re-read if needed]")
+        }
+        "bash" => {
+            let cmd = arg_str("command").map_or_else(|| "command".to_string(), |c| compact_preview(c, 48));
+            let status = infer_bash_status(text, is_error);
+            if let Some(path) = spill_path {
+                format!(
+                    "[Cleared bash({cmd}, {status}, {size}); re-run or read file if needed. {}{path}]",
+                    crate::tools::FULL_OUTPUT_PREFIX
+                )
+            } else {
+                format!("[Cleared bash({cmd}, {status}, {size}); re-run if needed]")
+            }
+        }
+        "grep" => {
+            let pat = arg_str("pattern").map_or_else(String::new, |p| compact_preview(p, 32));
+            let target = match arg_str("path") {
+                Some(path) if !pat.is_empty() => format!("{pat} in {path}, "),
+                None if !pat.is_empty() => format!("{pat}, "),
+                Some(path) => format!("{path}, "),
+                None => String::new(),
+            };
+            format!("[Cleared grep({target}{size}); re-run if needed]")
+        }
+        "glob" => {
+            let pat = arg_str("pattern").map_or_else(String::new, |p| compact_preview(p, 32));
+            let target = if pat.is_empty() {
+                String::new()
+            } else {
+                format!("{pat}, ")
+            };
+            format!("[Cleared glob({target}{size}); re-run if needed]")
+        }
+        "edit" => {
+            let path = arg_str("path").unwrap_or("file");
+            format!("[Cleared edit({path}, {size})]")
+        }
+        other => {
+            let hint = arg_str("path")
+                .or_else(|| arg_str("url"))
+                .or_else(|| arg_str("query"))
+                .or_else(|| arg_str("tool"))
+                .or_else(|| arg_str("task_id"))
+                .map(|v| format!("{}, ", compact_preview(v, 36)))
+                .unwrap_or_default();
+            if let Some(path) = spill_path {
+                format!(
+                    "[Cleared {other}({hint}{size}); use read on file if needed. {}{path}]",
+                    crate::tools::FULL_OUTPUT_PREFIX
+                )
+            } else {
+                format!("[Cleared {other}({hint}{size}); re-run if needed]")
+            }
+        }
+    };
+    if let Some(header) = tool_task_header(text) {
+        body = format!("{header}\n{body}");
+    }
+    body
+}
+
+fn cleared_entry_message(message: &Message, call: Option<&ModelToolCall>) -> Option<Message> {
     match message {
         Message::ToolResult { tool_call_id, is_error, .. } => {
             let text = message.content_text();
             let placeholder = if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(&text) {
                 cleared_skill_placeholder(name, path)
             } else {
-                cleared_entry_placeholder(&text, false)
+                cleared_tool_placeholder(call, &text, *is_error)
             };
             Some(Message::ToolResult {
                 content: vec![ContentBlock::text(placeholder)],
@@ -290,7 +439,7 @@ pub(crate) fn project_messages(entries: &[&SessionEntry], cleared: &HashSet<&str
     let mut messages = Vec::new();
     let mut remaining = entries.iter().copied().peekable();
     while let Some(entry) = remaining.next() {
-        messages.push(model_message(entry, cleared));
+        messages.push(model_message(entry, None, cleared));
         let SessionEntry::Message { message, .. } = entry else {
             continue;
         };
@@ -309,7 +458,7 @@ pub(crate) fn project_messages(entries: &[&SessionEntry], cleared: &HashSet<&str
         }
         for call in calls {
             messages.push(if let Some(entry) = results.remove(call.tool_call_id.as_str()) {
-                model_message(entry, cleared)
+                model_message(entry, Some(call), cleared)
             } else {
                 Message::ToolResult {
                     content: vec![ContentBlock::text(UNKNOWN_TOOL_OUTCOME)],
@@ -331,11 +480,23 @@ pub(super) fn context_token_estimate_for(
     let mut tokens = 0u64;
     let mut calls = 0usize;
     let mut results = 0usize;
+    let mut call_map: HashMap<&str, &ModelToolCall> = HashMap::new();
     let image_directory = session.image_directory();
     for entry in entries {
-        tokens = tokens.saturating_add(entry_token_estimate_for(entry, &image_directory, target, cleared));
+        let call = match entry {
+            SessionEntry::Message {
+                message: Message::ToolResult { tool_call_id, .. },
+                ..
+            } => call_map.get(tool_call_id.as_str()).copied(),
+            _ => None,
+        };
+        tokens =
+            tokens.saturating_add(entry_token_estimate_for(entry, call, &image_directory, target, cleared));
         if let SessionEntry::Message { message, .. } = entry {
-            calls = calls.saturating_add(message.tool_calls().count());
+            for tc in message.tool_calls() {
+                call_map.insert(tc.tool_call_id.as_str(), tc);
+                calls = calls.saturating_add(1);
+            }
             if matches!(message, Message::ToolResult { .. }) {
                 results = results.saturating_add(1);
             }
@@ -381,13 +542,14 @@ pub(super) fn message_with_captions_tokens(
 
 fn entry_token_estimate_for(
     entry: &SessionEntry,
+    call: Option<&ModelToolCall>,
     image_directory: &std::path::Path,
     target: Option<(&str, &str)>,
     cleared: &HashSet<&str>,
 ) -> u64 {
     match context_entry(entry) {
         Some(ContextEntry::Message(message)) if cleared.contains(entry.id()) => {
-            if let Some(cleared_msg) = cleared_entry_message(message) {
+            if let Some(cleared_msg) = cleared_entry_message(message, call) {
                 message_token_estimate_for(&cleared_msg, target)
             } else {
                 message_with_captions_tokens(message, image_directory, target)
@@ -449,7 +611,6 @@ fn text_block_token_estimate(text: &str) -> u64 {
 fn latest_reply_usage<'a>(
     session: &'a SessionData,
     entries: &[&SessionEntry],
-    definition_tokens: u64,
     cleared: &HashSet<&str>,
 ) -> Option<(&'a str, &'a str, u64)> {
     let latest = session
@@ -462,7 +623,7 @@ fn latest_reply_usage<'a>(
         return None;
     };
     let usage = obs.usage.as_ref()?;
-    if usage.input_tokens <= definition_tokens {
+    if usage.input_tokens == 0 {
         return None;
     }
     let reply_pos = entries.iter().position(|e| e.id() == id).expect("latest assistant in active context");
@@ -478,7 +639,7 @@ pub(crate) fn input_tokens(
     definition_tokens: u64,
     cleared: &HashSet<&str>,
 ) -> u64 {
-    if let Some((provider, model, total)) = latest_reply_usage(session, entries, definition_tokens, cleared)
+    if let Some((provider, model, total)) = latest_reply_usage(session, entries, cleared)
         && (provider, model) == identity
     {
         return total;
@@ -509,10 +670,10 @@ impl PreparedContext {
     }
 }
 
-fn model_message(entry: &SessionEntry, cleared: &HashSet<&str>) -> Message {
+fn model_message(entry: &SessionEntry, call: Option<&ModelToolCall>, cleared: &HashSet<&str>) -> Message {
     match context_entry(entry).expect("context contains messages and compaction summaries") {
         ContextEntry::Message(message) if cleared.contains(entry.id()) => {
-            cleared_entry_message(message).unwrap_or_else(|| message.clone())
+            cleared_entry_message(message, call).unwrap_or_else(|| message.clone())
         }
         ContextEntry::Message(message) => message.clone(),
         ContextEntry::Summary(summary) => frame_compacted_summary(summary),

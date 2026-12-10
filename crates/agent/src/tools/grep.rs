@@ -16,18 +16,29 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::glob::{
-    SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target, push_bounded_line,
-    walk_files,
+    SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target, walk_files,
 };
-use super::registry::{
-    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, GREP_TOOL_NAME, ToolExecution, default_max_kb, error_result,
-};
+use super::registry::{ABORTED_MESSAGE, GREP_TOOL_NAME, ToolExecution, error_result};
 
 const DEFAULT_GREP_LIMIT: usize = 100;
 const MAX_GREP_LIMIT: usize = 500;
 const MAX_GREP_CONTEXT: usize = 10;
-const MAX_LINE_CHARS: usize = 500;
+const MAX_LINE_CHARS: usize = 240;
+const GREP_MAX_BYTES: usize = 20 * 1024;
 const MAX_COLLECT_FILES: usize = 10_000;
+const MAX_SUMMARY_FILES: usize = 8;
+
+fn push_grep_line(output: &mut String, line: &str) -> bool {
+    let extra = line.len() + usize::from(!output.is_empty());
+    if output.len() + extra > GREP_MAX_BYTES {
+        return false;
+    }
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    output.push_str(line);
+    true
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,8 +81,8 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: GREP_TOOL_NAME.to_string(),
         description: format!(
-            "Search file contents using regex (including multiline patterns) or literal matching, respecting .gitignore and skipping binary files, .git, and hidden dotfiles/directories (e.g. .github/, .agents/) unless targeted via path or a dot-prefixed glob. Supports output_mode: 'content' (default, 'path:line: content'), 'files_with_matches' (matching file paths only), or 'count' ('path:count'). Capped at {DEFAULT_GREP_LIMIT} matches/files by default (max {MAX_GREP_LIMIT}), {MAX_LINE_CHARS} chars per line, and {}KB total.",
-            default_max_kb()
+            "Search file contents using regex (including multiline patterns) or literal matching, respecting .gitignore and skipping binary files, .git, and hidden dotfiles/directories (e.g. .github/, .agents/) unless targeted via path or a dot-prefixed glob. Supports output_mode: 'content' (default, grouped under 'path:' headers with indented 'line: content'), 'files_with_matches' (matching file paths only), or 'count' ('path:count'). Capped at {DEFAULT_GREP_LIMIT} matches/files by default (max {MAX_GREP_LIMIT}), {MAX_LINE_CHARS} chars per line, and {}KB total.",
+            GREP_MAX_BYTES / 1024
         ),
         parameters_schema: json!({
             "type": "object",
@@ -217,53 +228,78 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
     let mut emitted_units = 0usize;
     let mut hit_match_limit = false;
     let mut hit_byte_limit = false;
+    let mut remaining_files: Vec<(String, usize, bool)> = Vec::new();
 
-    for hit in file_hits {
+    for (file_idx, hit) in file_hits.iter().enumerate() {
         if emitted_units >= limit {
             hit_match_limit = true;
+            for rest in &file_hits[file_idx..] {
+                remaining_files.push((
+                    rest.display.clone(),
+                    rest.match_count,
+                    rest.hit_limit || rest.hit_byte_limit,
+                ));
+            }
             break;
         }
         match args.output_mode {
             GrepOutputMode::FilesWithMatches => {
-                if !push_bounded_line(&mut output, &hit.display) {
+                if !push_grep_line(&mut output, &hit.display) {
                     hit_byte_limit = true;
+                    for rest in &file_hits[file_idx..] {
+                        remaining_files.push((rest.display.clone(), 1, false));
+                    }
                     break;
                 }
                 emitted_units += 1;
             }
             GrepOutputMode::Count => {
                 let line = format!("{}:{}", hit.display, hit.match_count);
-                if !push_bounded_line(&mut output, &line) {
+                if !push_grep_line(&mut output, &line) {
                     hit_byte_limit = true;
+                    for rest in &file_hits[file_idx..] {
+                        remaining_files.push((rest.display.clone(), rest.match_count, false));
+                    }
                     break;
                 }
                 emitted_units += 1;
             }
             GrepOutputMode::Content => {
-                if !output.is_empty() && context_lines > 0 && !push_bounded_line(&mut output, "--") {
+                let saved_len = output.len();
+                let header = format!("{}:", hit.display);
+                if !push_grep_line(&mut output, &header) {
                     hit_byte_limit = true;
+                    for rest in &file_hits[file_idx..] {
+                        remaining_files.push((
+                            rest.display.clone(),
+                            rest.match_count,
+                            rest.hit_limit || rest.hit_byte_limit,
+                        ));
+                    }
                     break;
                 }
                 let mut file_hit_limit = false;
                 let mut remaining_after = 0usize;
-                for entry in hit.entries {
+                let mut emitted_in_file = 0usize;
+                for entry in &hit.entries {
                     if file_hit_limit {
                         if !entry.is_after_context || remaining_after == 0 {
                             break;
                         }
-                        if !push_bounded_line(&mut output, &entry.text) {
+                        if !push_grep_line(&mut output, &entry.text) {
                             hit_byte_limit = true;
                             break;
                         }
                         remaining_after -= 1;
                         continue;
                     }
-                    if !push_bounded_line(&mut output, &entry.text) {
+                    if !push_grep_line(&mut output, &entry.text) {
                         hit_byte_limit = true;
                         break;
                     }
                     if entry.is_match {
                         emitted_units += 1;
+                        emitted_in_file += 1;
                         if emitted_units >= limit {
                             hit_match_limit = true;
                             file_hit_limit = true;
@@ -277,23 +313,42 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
                 if !hit_match_limit && hit.hit_byte_limit {
                     hit_byte_limit = true;
                 }
+                if hit_byte_limit && emitted_in_file == 0 {
+                    output.truncate(saved_len);
+                }
                 if hit_byte_limit || hit_match_limit {
+                    let unemitted = hit.match_count.saturating_sub(emitted_in_file);
+                    if unemitted > 0 || hit.hit_limit || hit.hit_byte_limit {
+                        remaining_files.push((
+                            hit.display.clone(),
+                            unemitted,
+                            hit.hit_limit || hit.hit_byte_limit,
+                        ));
+                    }
+                    for rest in &file_hits[file_idx + 1..] {
+                        remaining_files.push((
+                            rest.display.clone(),
+                            rest.match_count,
+                            rest.hit_limit || rest.hit_byte_limit,
+                        ));
+                    }
                     break;
                 }
             }
         }
     }
 
+    let remaining_summary = format_remaining_summary(&remaining_files, args.output_mode);
     if hit_byte_limit {
         let _ = write!(
             output,
-            "\n\n[Output truncated at {}KB after {emitted_units} matches. Narrow the path or glob filter.]",
-            default_max_kb()
+            "\n\n[Output truncated at {}KB after {emitted_units} matches.{remaining_summary} Narrow the path or glob filter.]",
+            GREP_MAX_BYTES / 1024
         );
     } else if hit_match_limit {
         let _ = write!(
             output,
-            "\n\n[Stopped at match limit ({limit}). Narrow the path or glob filter, or increase limit.]"
+            "\n\n[Stopped at match limit ({limit}).{remaining_summary} Narrow the path or glob filter, or increase limit.]"
         );
     }
     if stopped_early {
@@ -346,7 +401,37 @@ struct FileHit {
     display: String,
     match_count: usize,
     entries: Vec<ContentEntry>,
+    hit_limit: bool,
     hit_byte_limit: bool,
+}
+
+fn format_remaining_summary(remaining: &[(String, usize, bool)], mode: GrepOutputMode) -> String {
+    if remaining.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = remaining
+        .iter()
+        .take(MAX_SUMMARY_FILES)
+        .map(|(path, count, more)| {
+            if mode == GrepOutputMode::FilesWithMatches {
+                path.clone()
+            } else if *more {
+                if *count > 0 {
+                    format!("{path} ({count}+)")
+                } else {
+                    format!("{path} (+)")
+                }
+            } else {
+                format!("{path} ({count})")
+            }
+        })
+        .collect();
+    let extra = remaining.len().saturating_sub(MAX_SUMMARY_FILES);
+    if extra > 0 {
+        format!(" Remaining: {}, +{extra} more files.", shown.join(", "))
+    } else {
+        format!(" Remaining: {}.", shown.join(", "))
+    }
 }
 
 #[derive(Default)]
@@ -389,9 +474,6 @@ fn search_single_file(
     }
     let file = std::fs::File::open(path)?;
     let mut sink = FileSink {
-        path,
-        cwd,
-        display: None,
         opts,
         entries: Vec::new(),
         bytes: 0,
@@ -409,17 +491,15 @@ fn search_single_file(
         return Ok(None);
     }
     Ok(Some(FileHit {
-        display: sink.display.unwrap_or_else(|| format_display_path(path, cwd)),
+        display: format_display_path(path, cwd),
         match_count: sink.match_count,
         entries: sink.entries,
+        hit_limit: sink.hit_limit,
         hit_byte_limit: sink.hit_byte_limit,
     }))
 }
 
 struct FileSink<'a> {
-    path: &'a Path,
-    cwd: &'a Path,
-    display: Option<String>,
     opts: &'a FileSearchOpts<'a>,
     entries: Vec<ContentEntry>,
     bytes: usize,
@@ -430,13 +510,9 @@ struct FileSink<'a> {
 }
 
 impl FileSink<'_> {
-    fn display_path(&mut self) -> &str {
-        self.display.get_or_insert_with(|| format_display_path(self.path, self.cwd))
-    }
-
     fn push_entry(&mut self, text: String, is_match: bool, is_after_context: bool) -> bool {
         let extra = text.len() + usize::from(!self.entries.is_empty());
-        if self.bytes + extra > DEFAULT_MAX_BYTES {
+        if self.bytes + extra > GREP_MAX_BYTES {
             self.hit_byte_limit = true;
             return false;
         }
@@ -471,7 +547,7 @@ impl Sink for FileSink<'_> {
         let start_line = mat.line_number().unwrap_or(0);
         for (offset, segment) in raw.split(|byte| *byte == b'\n').enumerate() {
             let line_no = start_line.saturating_add(offset as u64);
-            let formatted = format!("{}:{line_no}: {}", self.display_path(), format_line_bytes(segment));
+            let formatted = format!("  {line_no}: {}", format_line_bytes(segment));
             if !self.push_entry(formatted, true, false) {
                 return Ok(false);
             }
@@ -493,12 +569,7 @@ impl Sink for FileSink<'_> {
         if self.hit_limit && (!is_after || self.remaining_after == 0) {
             return Ok(false);
         }
-        let formatted = format!(
-            "{}-{}- {}",
-            self.display_path(),
-            ctx.line_number().unwrap_or(0),
-            format_line_bytes(ctx.bytes())
-        );
+        let formatted = format!("  {}- {}", ctx.line_number().unwrap_or(0), format_line_bytes(ctx.bytes()));
         if !self.push_entry(formatted, false, is_after) {
             return Ok(false);
         }

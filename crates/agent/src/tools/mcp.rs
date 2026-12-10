@@ -95,8 +95,92 @@ pub(crate) fn lookup_tools(
     Ok(resolved)
 }
 
+const MAX_MCP_SCHEMA_BYTES: usize = 5_000;
+const COMPACT_SCHEMA_DESC_CHARS: usize = 120;
+const SCHEMA_MAP_KEYS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+];
+const SCHEMA_DATA_KEYS: &[&str] = &["default", "const", "enum", "dependentRequired"];
+
+fn compact_schema_value(value: &mut Value, strip_descriptions: bool) {
+    match value {
+        Value::Object(map) => {
+            for key in ["$schema", "$comment", "title", "examples", "example"] {
+                map.remove(key);
+            }
+            if strip_descriptions {
+                map.remove("description");
+            } else if let Some(Value::String(desc)) = map.get_mut("description") {
+                let compact = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut chars = compact.chars();
+                let prefix: String = chars.by_ref().take(COMPACT_SCHEMA_DESC_CHARS).collect();
+                *desc = if chars.next().is_some() {
+                    format!("{prefix}…")
+                } else {
+                    prefix
+                };
+            }
+            for (key, child) in map.iter_mut() {
+                if SCHEMA_DATA_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for subschema in entries.values_mut() {
+                            compact_schema_value(subschema, strip_descriptions);
+                        }
+                    }
+                } else {
+                    compact_schema_value(child, strip_descriptions);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                compact_schema_value(item, strip_descriptions);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn serialize_bounded_schema(schema: &Map<String, Value>) -> String {
+    let raw = serde_json::to_string(schema).expect("tool schema is JSON");
+    if raw.len() <= MAX_MCP_SCHEMA_BYTES {
+        return raw;
+    }
+    let orig_len = raw.len();
+    let mut val = Value::Object(schema.clone());
+    compact_schema_value(&mut val, false);
+    let pass1 = serde_json::to_string(&val).expect("compacted schema is JSON");
+    if pass1.len() <= MAX_MCP_SCHEMA_BYTES {
+        return pass1;
+    }
+    compact_schema_value(&mut val, true);
+    let pass2 = serde_json::to_string(&val).expect("stripped schema is JSON");
+    if pass2.len() <= MAX_MCP_SCHEMA_BYTES {
+        return pass2;
+    }
+    let suffix = format!("… [schema truncated from {orig_len} bytes]");
+    let budget = MAX_MCP_SCHEMA_BYTES.saturating_sub(suffix.len());
+    let mut cut = 0usize;
+    for (idx, ch) in pass2.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        cut = next;
+    }
+    format!("{}{suffix}", &pass2[..cut])
+}
+
 pub(super) fn format_schema_section(name: &str, description: &str, schema: &Map<String, Value>) -> String {
-    let schema = serde_json::to_string(schema).expect("tool schema is JSON");
+    let schema = serialize_bounded_schema(schema);
     let description = if description.trim().is_empty() {
         "(no description)"
     } else {
