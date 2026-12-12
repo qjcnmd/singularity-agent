@@ -21,7 +21,11 @@ pub(in crate::tools) fn output_text(output: &CommandOutputSnapshot) -> String {
     result
 }
 
-pub(super) fn task_result(task: &BackgroundTask, include_output: bool) -> ToolExecution {
+pub(super) fn task_result(
+    task: &BackgroundTask,
+    include_output: bool,
+    track_live_task: bool,
+) -> ToolExecution {
     let mut content = format!("Task {}: {}", task.task_id, state_text(&task.state));
     if include_output {
         content.push('\n');
@@ -34,7 +38,7 @@ pub(super) fn task_result(task: &BackgroundTask, include_output: bool) -> ToolEx
     let mut result = ToolExecution::text(content);
     result.display = Some(Box::new(ToolDisplay {
         output: serde_json::to_string(&summary).expect("task result serializes"),
-        background_task_id: Some(task.task_id.clone()),
+        background_task_id: track_live_task.then(|| task.task_id.clone()),
     }));
     result.is_error = matches!(task.state,
         BackgroundTaskState::Exited { exit_code, .. } if exit_code != 0)

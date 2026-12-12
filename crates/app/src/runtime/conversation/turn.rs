@@ -177,6 +177,7 @@ impl ConversationResources {
             instruction_home,
             initial_instructions,
             disabled_modules: self.disabled_modules.clone(),
+            interactive_ui: self.interactive_ui,
         })
     }
 
@@ -188,6 +189,7 @@ impl ConversationResources {
                     instruction_home: self.home.clone(),
                     initial_instructions: Vec::new(),
                     disabled_modules: self.disabled_modules.clone(),
+                    interactive_ui: self.interactive_ui,
                 },
                 false,
             )

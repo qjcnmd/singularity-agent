@@ -123,7 +123,14 @@ impl AppServer {
         })
         .await?;
         let servers = self.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
-        Ok(agent::agent::modules::preview(&root, instructions, skills, servers, web))
+        Ok(agent::agent::modules::preview(
+            &root,
+            instructions,
+            skills,
+            servers,
+            web,
+            self.interactive_ui,
+        ))
     }
 
     pub(crate) fn read_instructions(

@@ -119,20 +119,13 @@ fn grep_determinism_null_tolerance_and_hidden_docs() {
 #[test]
 fn bash_spec_limits_and_background_head_tail_output() {
     let reg = registry();
-    let Ok(PreparedTool::Bash(def)) =
-        reg.preflight("bash", &json!({ "command": "echo hi", "description": "hi" }))
-    else {
+    let Ok(PreparedTool::Bash(def)) = reg.preflight("bash", &json!({ "command": "echo hi" })) else {
         panic!("bash default");
     };
     assert_eq!(def.yield_time_ms(), 30_000);
-    assert!(
-        reg.preflight("bash", &json!({ "command": "x", "description": "d", "yield_time_ms": 120_000 }))
-            .is_ok()
-    );
-    assert!(
-        reg.preflight("bash", &json!({ "command": "x", "description": "d", "yield_time_ms": 120_001 }))
-            .is_err()
-    );
+    assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_000 })).is_ok());
+    assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_001 })).is_err());
+    assert!(reg.preflight("bash", &json!({ "command": "x", "description": "removed" })).is_err());
     assert!(bash::spec().description.contains("MSYS_NO_PATHCONV=1"));
 
     let tmp = TempDir::new("bg-head-tail");
@@ -300,7 +293,33 @@ async fn edit_replace_all_multi_errors_anchor_snippet_and_compact_mcp_schema() {
         panic!("dedup edit");
     };
     assert!(!edit::execute(dedup_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await.is_error);
-    assert!(run_read(json!({ "path": "dedup.txt" })).content.contains("1| row 01 edited"));
+    let diff_reread = run_read(json!({ "path": "dedup.txt" }));
+    assert!(
+        !diff_reread.is_error
+            && diff_reread.content.contains("Re-read diff")
+            && diff_reread.content.contains("1| +row 01 edited")
+            && diff_reread.content.len() < first.content.len() / 2,
+        "expected compact diff on reread, got: {}",
+        diff_reread.content
+    );
+    let forced_full = run_read(json!({ "path": "dedup.txt", "offset": 1 }));
+    assert!(!forced_full.is_error && forced_full.content.contains("1| row 01 edited"));
     reads.clear();
-    assert!(run_read(json!({ "path": "dedup.txt" })).content.contains("1| row 01 edited"));
+    let after_clear = run_read(json!({ "path": "dedup.txt" }));
+    assert!(
+        !after_clear.is_error
+            && !after_clear.content.contains("Re-read diff")
+            && after_clear.content.contains("1| row 01 edited")
+    );
+
+    // Derived bash description + folded task_action validation.
+    let Ok(PreparedTool::Bash(no_desc)) = reg.preflight("bash", &json!({ "command": "\n  echo hi\nsecond" }))
+    else {
+        panic!("bash without description must succeed");
+    };
+    assert_eq!(no_desc.effective_description(), "echo hi");
+    assert!(bash::spec().parameters_schema["properties"].get("description").is_none());
+    assert!(reg.preflight("bash", &json!({ "task_action": "list" })).is_ok());
+    assert!(reg.preflight("bash", &json!({ "task_action": "output" })).is_err());
+    assert!(reg.preflight("bash", &json!({ "task_action": "stop", "task_id": "t1" })).is_ok());
 }

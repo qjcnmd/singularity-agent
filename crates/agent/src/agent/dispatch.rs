@@ -1,7 +1,7 @@
 use super::{Agent, AgentError, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
 use crate::session::with_writer;
-use crate::tools::{PreparedTool, ToolExecution, error_result};
+use crate::tools::{PreparedTool, ToolConcurrency, ToolExecution, error_result};
 use model::ModelToolCall;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -11,6 +11,29 @@ const MAX_PARALLEL_TOOLS: usize = 8;
 const QUESTION_SKIP_MESSAGE: &str =
     "Skipped because ask_user_question was just answered; inspect the user's answer before continuing.";
 const BASH_YIELD_SKIP_MESSAGE: &str = "Skipped because an earlier bash command yielded to the background; wait for it to finish or inspect its status before continuing.";
+
+fn can_start_tool(
+    next: &ToolConcurrency,
+    in_flight: &HashMap<tokio::task::Id, (String, String, ToolConcurrency)>,
+) -> bool {
+    if in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::GlobalBarrier)) {
+        return false;
+    }
+    match next {
+        ToolConcurrency::GlobalBarrier => in_flight.is_empty(),
+        ToolConcurrency::Parallel => true,
+        ToolConcurrency::PathRead(path) => !in_flight.values().any(|(_, _, active)| {
+            matches!(active, ToolConcurrency::PathWrite(paths) if paths.iter().any(|p| p == path))
+        }),
+        ToolConcurrency::PathWrite(paths) => !in_flight.values().any(|(_, _, active)| match active {
+            ToolConcurrency::PathRead(read_path) => paths.iter().any(|p| p == read_path),
+            ToolConcurrency::PathWrite(write_paths) => {
+                paths.iter().any(|p| write_paths.iter().any(|w| w == p))
+            }
+            ToolConcurrency::Parallel | ToolConcurrency::GlobalBarrier => false,
+        }),
+    }
+}
 
 impl Agent {
     pub(super) async fn dispatch_tools(
@@ -46,21 +69,27 @@ impl Agent {
             })
             .peekable();
         let mut workers = JoinSet::new();
-        let mut in_flight: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
+        let mut in_flight: HashMap<tokio::task::Id, (String, String, ToolConcurrency)> = HashMap::new();
         let (progress, mut updates) = mpsc::channel::<(String, String)>(32);
         let signal = cancellation.child_token();
         let mut save_error = None;
-        let mut mutating_in_flight = false;
         let mut question_answered = false;
         let mut bash_yielded = false;
         loop {
-            while save_error.is_none() && !mutating_in_flight && workers.len() < MAX_PARALLEL_TOOLS {
+            while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
                 let Some((_, _, next)) = pending.peek() else { break };
-                let is_barrier = !question_answered
-                    && !bash_yielded
-                    && !signal.is_cancelled()
-                    && matches!(next, Ok(tool) if !tool.is_read_only());
-                if is_barrier && !workers.is_empty() {
+                let next_concurrency = if question_answered
+                    || signal.is_cancelled()
+                    || (bash_yielded && matches!(next, Ok(tool) if !tool.is_read_only()))
+                {
+                    ToolConcurrency::Parallel
+                } else {
+                    match next {
+                        Ok(tool) => tool.concurrency(&cwd),
+                        Err(_) => ToolConcurrency::Parallel,
+                    }
+                };
+                if !can_start_tool(&next_concurrency, &in_flight) {
                     break;
                 }
                 let (item_id, call, tool) = pending.next().expect("pending tool exists");
@@ -118,9 +147,6 @@ impl Agent {
                     }
                     other => other,
                 };
-                if is_barrier {
-                    mutating_in_flight = true;
-                }
                 let context = crate::tools::ToolContext {
                     cwd: cwd.clone(),
                     output_directory: output_directory.clone(),
@@ -152,7 +178,7 @@ impl Agent {
                     };
                     (item_id, call.tool_call_id, execution)
                 });
-                in_flight.insert(handle.id(), (tracked_item_id, tracked_call_id));
+                in_flight.insert(handle.id(), (tracked_item_id, tracked_call_id, next_concurrency));
             }
             if workers.is_empty() {
                 break;
@@ -168,7 +194,7 @@ impl Agent {
                             result
                         }
                         Err(join_error) => {
-                            let (item_id, call_id) = in_flight
+                            let (item_id, call_id, _) = in_flight
                                 .remove(&join_error.id())
                                 .expect("in-flight tool worker tracked");
                             tracing::error!(%item_id, %call_id, error = %join_error, "tool worker task failed");
@@ -182,9 +208,6 @@ impl Agent {
                     };
                     while let Ok((item_id, partial_result)) = updates.try_recv() {
                         on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
-                    }
-                    if workers.is_empty() {
-                        mutating_in_flight = false;
                     }
                     if execution.yielded_to_background {
                         bash_yielded = true;
@@ -223,7 +246,8 @@ mod tests {
     use crate::agent::{AgentConfig, PrefixCache, RequestContext, SteeringInbox, UserQuestions};
     use crate::session::SessionStore;
     use crate::tools::{
-        BashTasks, FileReadTracker, ToolRegistrySnapshot, bash_tool, question_tool, read_tool, write_tool,
+        BashTasks, FileReadTracker, ToolRegistrySnapshot, bash_tool, edit_tool, question_tool, read_tool,
+        write_tool,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -277,6 +301,7 @@ mod tests {
                 instruction_home: home.clone(),
                 initial_instructions: vec![],
                 disabled_modules: vec![],
+                interactive_ui: true,
             },
             session,
             Arc::new(mcp::McpManager::open(home)),
@@ -286,7 +311,13 @@ mod tests {
             true,
         );
         let mut registry = ToolRegistrySnapshot::default();
-        registry.add_builtin([question_tool(), read_tool(), write_tool(), bash_tool()]);
+        registry.add_builtin([
+            question_tool(),
+            read_tool(),
+            edit_tool(),
+            write_tool(),
+            bash_tool(),
+        ]);
         requests.registry = registry;
         let agent = Agent::new(requests, inbox, Arc::clone(&questions), Arc::clone(&bash_tasks), file_reads);
         (tmp, ws, agent, questions, bash_tasks)
@@ -364,11 +395,7 @@ mod tests {
         agent
             .dispatch_tools(
                 vec![
-                    call(
-                        "b1",
-                        "bash",
-                        json!({ "command": "sleep 5", "description": "bg sleep", "yield_time_ms": 0 }),
-                    ),
+                    call("b1", "bash", json!({ "command": "sleep 5", "yield_time_ms": 0 })),
                     call("b2", "write", json!({ "path": "blocked.txt", "content": "no" })),
                     call("b3", "read", json!({ "path": "keep.txt" })),
                 ],
@@ -395,7 +422,7 @@ mod tests {
         agent
             .dispatch_tools(
                 vec![
-                    call("s1", "bash", json!({ "command": "echo fast", "description": "fast echo" })),
+                    call("s1", "bash", json!({ "command": "echo fast" })),
                     call("s2", "write", json!({ "path": "allowed.txt", "content": "ok\n" })),
                 ],
                 "a3",

@@ -187,8 +187,14 @@ impl RegistryActor {
         self.run_job(
             async move {
                 let store = app.store.clone();
-                let session = blocking(move || store.open_session(&load_id)).await.map_err(storage_error)?;
-                Ok(app.new_conversation(session))
+                let (session, file_reads) = blocking(move || {
+                    let session = store.open_session(&load_id)?;
+                    let file_reads = agent::tools::FileReadTracker::hydrated(session.data());
+                    Ok((session, file_reads))
+                })
+                .await
+                .map_err(storage_error)?;
+                Ok(app.new_conversation(session, file_reads))
             },
             move |actor, result: Result<Arc<Conversation>, RpcError>| {
                 if actor.opening.get(&id).is_none_or(|open| open.sequence != sequence) {
@@ -244,7 +250,7 @@ impl RegistryActor {
                         .map_err(storage_error)
                 })
                 .await?;
-                Ok(app.new_conversation(manager))
+                Ok(app.new_conversation(manager, agent::tools::FileReadTracker::default()))
             },
             move |actor, result: Result<Arc<Conversation>, RpcError>| {
                 actor.creating_sessions.remove(&id);

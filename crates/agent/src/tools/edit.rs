@@ -7,52 +7,97 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::file_ops::{FileReadTracker, format_diff_result, read_opened_text_file};
+use super::file_ops::{
+    FileReadTracker, FileTrackStatus, format_diff_result, read_opened_text_file, resolve_tool_path,
+};
 use super::registry::{ABORTED_MESSAGE, EDIT_TOOL_NAME, ToolExecution, error_result};
 
 const SNIPPET_RADIUS: usize = 3;
 const SNIPPET_MAX_LINE_CHARS: usize = 200;
 const MAX_ANCHOR_CANDIDATES: usize = 20;
+const CONTENT_WITNESS_MIN_NONEMPTY_LINES: usize = 2;
+const CONTENT_WITNESS_MIN_CHARS: usize = 40;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawEditArgs")]
 pub(crate) struct EditArgs {
-    path: String,
-    edits: Vec<Replacement>,
+    pub(crate) path: String,
+    pub(crate) edits: Vec<Replacement>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Replacement {
-    old_text: String,
-    new_text: String,
+struct RawEditArgs {
+    path: String,
+    #[serde(default, deserialize_with = "deserialize_edits_opt")]
+    edits: Option<Vec<Replacement>>,
+    old_text: Option<String>,
+    new_text: Option<String>,
+    replace_all: Option<bool>,
+}
+
+fn deserialize_edits_opt<'de, D>(deserializer: D) -> Result<Option<Vec<Replacement>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(raw)) => {
+            serde_json::from_str(&raw).map(Some).map_err(serde::de::Error::custom)
+        }
+        Some(other) => serde_json::from_value(other).map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
+impl TryFrom<RawEditArgs> for EditArgs {
+    type Error = &'static str;
+
+    fn try_from(raw: RawEditArgs) -> Result<Self, Self::Error> {
+        match (raw.edits, raw.old_text, raw.new_text) {
+            (Some(edits), None, None) if raw.replace_all.is_none() => Ok(Self { path: raw.path, edits }),
+            (Some(_), _, _) => {
+                Err("cannot combine `edits` with top-level `old_text`/`new_text`/`replace_all`")
+            }
+            (None, Some(old_text), Some(new_text)) => Ok(Self {
+                path: raw.path,
+                edits: vec![Replacement {
+                    old_text,
+                    new_text,
+                    replace_all: raw.replace_all.unwrap_or(false),
+                }],
+            }),
+            (None, _, _) => Err("missing field `edits`"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replacement {
+    pub(crate) old_text: String,
+    pub(crate) new_text: String,
     #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
-    replace_all: bool,
+    pub(crate) replace_all: bool,
 }
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: EDIT_TOOL_NAME.into(),
-        description: "Edit an existing UTF-8 text file using one or more exact replacements.\n\
-                      - Read the file in this session before editing it. Omit the line-number prefix (e.g., \"1| \") from read output in old_text and new_text.\n\
-                      - Exact match runs first, with fallbacks for trailing whitespace, common Unicode quote/dash/space variants, and outer indentation; LF and CRLF match equivalently and existing line endings are preserved.\n\
-                      - Each old_text must be nonempty and match uniquely in the original file (or set replace_all=true to replace every non-overlapping occurrence); edits must not overlap and are all validated before writing once.\n\
-                      - Combine independent changes to one file in a single call. Keep matches concise and non-overlapping—merge nearby changes rather than wrapping large unchanged regions. Use an empty new_text to delete text."
-            .into(),
+        description: "Apply targeted atomic replacements to an existing UTF-8 text file (preserves CRLF/LF and BOM). Read the file first unless old_text uniquely matches >=2 non-empty lines or >=40 chars; omit `1| ` line-number prefixes. Each old_text must match uniquely (or set replace_all=true); combine all non-overlapping edits to the same file in one call; issue edits to disjoint files in parallel.".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Existing text file, relative to the working directory or absolute" },
+                "path": { "type": "string", "description": "File path" },
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "One or more non-overlapping text replacements applied atomically",
+                    "description": "Non-overlapping replacements",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace (without line-number prefixes from read)" },
-                            "new_text": { "type": "string", "description": "Replacement text (empty string to delete the matched text)" },
-                            "replace_all": { "type": "boolean", "default": false, "description": "Replace all non-overlapping occurrences of old_text instead of requiring a unique match (default false)" }
+                            "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace (no line-number prefixes)" },
+                            "new_text": { "type": "string", "description": "Replacement text (empty deletes)" },
+                            "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences (default false)" }
                         },
                         "required": ["old_text", "new_text"],
                         "additionalProperties": false
@@ -77,12 +122,25 @@ pub(crate) async fn execute(
     if args.edits.is_empty() {
         return error_result("edits must contain at least one replacement");
     }
-    let target = cwd.join(&args.path);
+    let target = resolve_tool_path(&cwd, &args.path);
     tokio::task::spawn_blocking(move || {
         execute_locked(&args, &target, &file_reads, &signal).unwrap_or_else(error_result)
     })
     .await
     .expect("tool worker completes while the runtime is running")
+}
+
+fn witness_metrics(old_normalized: &str) -> (usize, usize) {
+    let trimmed = old_normalized.trim();
+    if trimmed.is_empty() {
+        return (0, 0);
+    }
+    let nonempty_lines = old_normalized.lines().filter(|line| !line.trim().is_empty()).count();
+    (nonempty_lines, trimmed.chars().count())
+}
+
+fn meets_witness_bar(nonempty_lines: usize, trimmed_chars: usize) -> bool {
+    nonempty_lines >= CONTENT_WITNESS_MIN_NONEMPTY_LINES || trimmed_chars >= CONTENT_WITNESS_MIN_CHARS
 }
 
 fn execute_locked(
@@ -100,16 +158,43 @@ fn execute_locked(
     let key = app_core::workspace_key(&target);
     let file = File::open(&target).map_err(|error| format!("Could not read {}: {error}", args.path))?;
     let metadata = file.metadata().map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
-    file_reads.verify_unchanged(&key, &metadata, &args.path, "edit")?;
+    let status = file_reads.check_status(&key, &metadata);
     let content = read_opened_text_file(file, &args.path)?;
-    let (view, updated, used_fuzzy) = apply_edits(&content, &args.path, &args.edits)?;
+    let require_witness = status != FileTrackStatus::Unchanged;
+    let (view, updated, used_fuzzy, exact_unique_witness) =
+        match apply_edits(&content, &args.path, &args.edits) {
+            Ok(res) => res,
+            Err(_) if status == FileTrackStatus::ChangedOnDisk => {
+                return Err(format!(
+                    "Cannot edit {}: file changed on disk since last read; read it again.",
+                    args.path
+                ));
+            }
+            Err(_) if status == FileTrackStatus::Untracked => {
+                return Err(format!("Cannot edit {}: read the file first.", args.path));
+            }
+            Err(error) => return Err(error),
+        };
+    if require_witness && !exact_unique_witness {
+        return Err(match status {
+            FileTrackStatus::ChangedOnDisk => format!(
+                "Cannot edit {}: file changed on disk since last read; read it again (or provide exact unique old_text of at least {CONTENT_WITNESS_MIN_NONEMPTY_LINES} non-empty lines or {CONTENT_WITNESS_MIN_CHARS} chars).",
+                args.path
+            ),
+            FileTrackStatus::Untracked => format!(
+                "Cannot edit {}: read the file first (untracked edits require exact unique old_text of at least {CONTENT_WITNESS_MIN_NONEMPTY_LINES} non-empty lines or {CONTENT_WITNESS_MIN_CHARS} chars).",
+                args.path
+            ),
+            FileTrackStatus::Unchanged => unreachable!("require_witness is false for Unchanged"),
+        });
+    }
     if signal.is_cancelled() {
         return Err(ABORTED_MESSAGE.into());
     }
     app_core::write_bytes_atomic(&target, updated.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", args.path))?;
     if let Ok(updated_meta) = std::fs::metadata(&target) {
-        file_reads.record_metadata(key, &updated_meta);
+        file_reads.record_edit(key, &updated_meta);
     }
     Ok(format_diff_result("Edited", &args.path, &view, &updated, used_fuzzy))
 }
@@ -118,7 +203,7 @@ fn apply_edits<'a>(
     content: &'a str,
     display_path: &str,
     edits: &[Replacement],
-) -> Result<(std::borrow::Cow<'a, str>, String, bool), String> {
+) -> Result<(std::borrow::Cow<'a, str>, String, bool, bool), String> {
     let source = app_core::strip_utf8_bom(content);
     let (view, removed) = if source.contains("\r\n") {
         let removed: Vec<_> = source
@@ -139,6 +224,10 @@ fn apply_edits<'a>(
     };
     let mut matches = Vec::with_capacity(edits.len());
     let mut used_fuzzy = false;
+    let mut all_exact_unique = true;
+    let mut any_hunk_witness = false;
+    let mut total_witness_lines = 0usize;
+    let mut total_witness_chars = 0usize;
     let mut errors = Vec::new();
     let mut cache = MatchCache::default();
     for (index, edit) in edits.iter().enumerate() {
@@ -152,6 +241,16 @@ fn apply_edits<'a>(
         }
         match find_matches(&view, &old, edit.replace_all, index, display_path, &mut cache) {
             Ok(plans) => {
+                if edit.replace_all || plans.len() != 1 || plans[0].fuzzy {
+                    all_exact_unique = false;
+                } else {
+                    let (lines, chars) = witness_metrics(&old);
+                    if meets_witness_bar(lines, chars) {
+                        any_hunk_witness = true;
+                    }
+                    total_witness_lines = total_witness_lines.saturating_add(lines);
+                    total_witness_chars = total_witness_chars.saturating_add(chars);
+                }
                 for plan in plans {
                     used_fuzzy |= plan.fuzzy;
                     matches.push((source_offset(plan.start), source_offset(plan.end), index, plan.reindent));
@@ -209,7 +308,9 @@ fn apply_edits<'a>(
     if updated == content {
         return Err("No changes: replacements leave file unchanged.".into());
     }
-    Ok((view, updated, used_fuzzy))
+    let exact_unique_witness =
+        all_exact_unique && (any_hunk_witness || meets_witness_bar(total_witness_lines, total_witness_chars));
+    Ok((view, updated, used_fuzzy, exact_unique_witness))
 }
 
 struct MatchPlan {

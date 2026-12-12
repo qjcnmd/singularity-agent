@@ -40,6 +40,7 @@ pub struct AgentConfig {
     pub instruction_home: std::path::PathBuf,
     pub initial_instructions: Vec<app_core::InstructionFile>,
     pub disabled_modules: Vec<String>,
+    pub interactive_ui: bool,
 }
 
 #[derive(Debug, Error)]

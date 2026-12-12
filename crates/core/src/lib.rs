@@ -82,6 +82,11 @@ pub fn iso_elapsed_secs(earlier: &str, later: &str) -> Option<i64> {
     Some((end - start).whole_seconds())
 }
 
+pub fn iso_to_system_time(timestamp: &str) -> Option<std::time::SystemTime> {
+    let dt = time::PrimitiveDateTime::parse(timestamp, ISO_FORMAT).ok()?.assume_utc();
+    Some(std::time::SystemTime::from(dt))
+}
+
 pub fn display_path(path: &std::path::Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     if text.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/UNC/")) {

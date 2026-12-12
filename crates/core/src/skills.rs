@@ -230,7 +230,9 @@ impl SkillCatalog {
             clippy::disallowed_methods,
             reason = "user-level ~/.agents/skills discovery intentionally reads the OS home directory"
         )]
-        if let Some(os_home) = std::env::home_dir() {
+        if std::env::var_os(crate::identity::HOME_ENV_VAR).is_none()
+            && let Some(os_home) = std::env::home_dir()
+        {
             roots.push(os_home.join(".agents").join("skills"));
         }
         let mut seen = std::collections::HashSet::new();

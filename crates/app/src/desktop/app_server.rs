@@ -26,6 +26,7 @@ pub(crate) struct AppServer {
     models: Arc<ModelConfigManager>,
     mcp: Arc<mcp::McpManager>,
     home: PathBuf,
+    interactive_ui: bool,
     registry: mpsc::UnboundedSender<Command>,
     registry_stopped: CancellationToken,
 }
@@ -37,6 +38,7 @@ impl AppServer {
         mcp: Arc<mcp::McpManager>,
         home: PathBuf,
         stream: mpsc::Sender<StreamEnvelope>,
+        interactive_ui: bool,
     ) -> Arc<Self> {
         let (registry, inbox) = mpsc::unbounded_channel();
         let registry_stopped = CancellationToken::new();
@@ -47,6 +49,7 @@ impl AppServer {
             models,
             mcp,
             home,
+            interactive_ui,
             registry,
             registry_stopped,
         })
@@ -266,14 +269,20 @@ impl AppServer {
         Ok(session)
     }
 
-    fn new_conversation(&self, session: SessionManager) -> Arc<Conversation> {
+    fn new_conversation(
+        &self,
+        session: SessionManager,
+        file_reads: agent::tools::FileReadTracker,
+    ) -> Arc<Conversation> {
         Conversation::new(
             session,
+            file_reads,
             self.home.clone(),
             Arc::clone(&self.models),
             Arc::clone(&self.mcp),
             self.hub.revision(),
             Arc::clone(&self.hub),
+            self.interactive_ui,
         )
     }
 

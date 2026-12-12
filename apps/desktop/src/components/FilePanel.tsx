@@ -72,7 +72,7 @@ function loadFileDiff(workspaceRoot: string, path: string, version: string, forc
 }
 
 const isMarkdown = (path: string) => ['md', 'markdown'].includes(pathExtension(path))
-const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'task_output', 'task_stop', 'mcp_call'])
+const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'mcp_call'])
 
 function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
   if (!cwd) return ''

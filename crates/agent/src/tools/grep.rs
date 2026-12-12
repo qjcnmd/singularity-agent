@@ -81,24 +81,24 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: GREP_TOOL_NAME.to_string(),
         description: format!(
-            "Search file contents using regex (including multiline patterns) or literal matching, respecting .gitignore and skipping binary files, .git, and hidden dotfiles/directories (e.g. .github/, .agents/) unless targeted via path or a dot-prefixed glob. Supports output_mode: 'content' (default, grouped under 'path:' headers with indented 'line: content'), 'files_with_matches' (matching file paths only), or 'count' ('path:count'). Capped at {DEFAULT_GREP_LIMIT} matches/files by default (max {MAX_GREP_LIMIT}), {MAX_LINE_CHARS} chars per line, and {}KB total.",
+            "Search file contents (regex or literal), respecting .gitignore and skipping binary/hidden files (e.g. .github/) unless targeted. Capped at {DEFAULT_GREP_LIMIT} results (max {MAX_GREP_LIMIT}) and {}KB.",
             GREP_MAX_BYTES / 1024
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Regex pattern (supports multiline '\\n' patterns) or literal text when literal=true" },
-                "path": { "type": "string", "description": "File or directory to search (relative to workspace or absolute; defaults to workspace root)" },
-                "glob": { "type": "string", "description": "Optional glob to filter searched files (e.g. '*.rs', 'src/**/*.ts')" },
-                "ignore_case": { "type": "boolean", "description": "Case-insensitive matching (default false)" },
-                "literal": { "type": "boolean", "description": "Treat pattern as a literal string rather than regex (default false)" },
+                "pattern": { "type": "string", "description": "Regex (supports '\\n') or literal text" },
+                "path": { "type": "string", "description": "File or dir (default workspace root)" },
+                "glob": { "type": "string", "description": "File filter glob (e.g. '*.rs')" },
+                "ignore_case": { "type": "boolean", "description": "Case-insensitive (default false)" },
+                "literal": { "type": "boolean", "description": "Literal string match (default false)" },
                 "output_mode": {
                     "type": "string",
                     "enum": ["content", "files_with_matches", "count"],
-                    "description": "Output mode: 'content' (default matching lines), 'files_with_matches' (matching file paths only), or 'count' (matching line counts per file)"
+                    "description": "Default 'content'"
                 },
-                "context": { "type": "integer", "minimum": 0, "maximum": MAX_GREP_CONTEXT, "description": format!("Context lines before/after each match in content mode (default 0, max {MAX_GREP_CONTEXT})") },
-                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GREP_LIMIT, "description": format!("Max matching lines (or files in files_with_matches/count mode) to return (default {DEFAULT_GREP_LIMIT}, max {MAX_GREP_LIMIT})") }
+                "context": { "type": "integer", "minimum": 0, "maximum": MAX_GREP_CONTEXT, "description": format!("Context lines (0-{MAX_GREP_CONTEXT})") },
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GREP_LIMIT, "description": format!("Max matches/files (default {DEFAULT_GREP_LIMIT})") }
             },
             "required": ["pattern"],
             "additionalProperties": false
@@ -547,7 +547,7 @@ impl Sink for FileSink<'_> {
         let start_line = mat.line_number().unwrap_or(0);
         for (offset, segment) in raw.split(|byte| *byte == b'\n').enumerate() {
             let line_no = start_line.saturating_add(offset as u64);
-            let formatted = format!("  {line_no}: {}", format_line_bytes(segment));
+            let formatted = format!("  {line_no}: {}", format_matched_line_bytes(segment, self.opts.matcher));
             if !self.push_entry(formatted, true, false) {
                 return Ok(false);
             }
@@ -590,12 +590,41 @@ impl Sink for FileSink<'_> {
     }
 }
 
+fn format_matched_line_bytes<'a>(raw: &'a [u8], matcher: &grep_regex::RegexMatcher) -> Cow<'a, str> {
+    let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
+    let text = String::from_utf8_lossy(stripped);
+    let char_count = text.chars().count();
+    if char_count <= MAX_LINE_CHARS {
+        return text;
+    }
+    let match_char_mid =
+        grep_matcher::Matcher::find(matcher, text.as_bytes()).ok().flatten().map_or(0, |m| {
+            let start = text.floor_char_boundary(m.start().min(text.len()));
+            let end = text.floor_char_boundary(m.end().min(text.len()));
+            let start_c = text[..start].chars().count();
+            let end_c = text[..end].chars().count();
+            start_c.saturating_add(end_c) / 2
+        });
+    let start_c = match_char_mid
+        .saturating_sub(MAX_LINE_CHARS / 2)
+        .min(char_count.saturating_sub(MAX_LINE_CHARS));
+    let end_c = (start_c + MAX_LINE_CHARS).min(char_count);
+    let start_b = text.char_indices().nth(start_c).map_or(0, |(b, _)| b);
+    let end_b = text.char_indices().nth(end_c).map_or(text.len(), |(b, _)| b);
+    let lead = if start_c > 0 { "..." } else { "" };
+    let trail = if end_c < char_count { "..." } else { "" };
+    Cow::Owned(format!("{lead}{}{trail} [clipped, {char_count} chars total]", &text[start_b..end_b]))
+}
+
 fn format_line_bytes(raw: &[u8]) -> Cow<'_, str> {
     let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
     let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
     let text = String::from_utf8_lossy(stripped);
-    match text.char_indices().nth(MAX_LINE_CHARS) {
-        Some((byte_idx, _)) => Cow::Owned(format!("{}…[truncated]", &text[..byte_idx])),
-        None => text,
+    let char_count = text.chars().count();
+    if char_count <= MAX_LINE_CHARS {
+        return text;
     }
+    let byte_idx = text.char_indices().nth(MAX_LINE_CHARS).map_or(text.len(), |(b, _)| b);
+    Cow::Owned(format!("{}... [clipped, {char_count} chars total]", &text[..byte_idx]))
 }

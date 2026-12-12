@@ -45,12 +45,11 @@ const toolPresentations: Record<string, ToolPresentation> = {
     argument: textField('command'),
     summary: input => {
       const description = typeof input.description === 'string' ? input.description.trim() : ''
-      return firstLine(description || (typeof input.command === 'string' ? input.command : ''))
+      const command = typeof input.command === 'string' ? input.command : ''
+      const taskAction = typeof input.task_action === 'string' ? input.task_action.trim() : ''
+      return firstLine(description || command || taskAction)
     },
   },
-  task_list: { background: true, summary: () => '列出后台命令' },
-  task_output: { background: true, summary: () => '查看后台命令输出' },
-  task_stop: { background: true, summary: () => '停止后台命令' },
   read: fileToolSpec(),
   grep: {
     argument: input => {
@@ -73,7 +72,6 @@ const toolPresentations: Record<string, ToolPresentation> = {
   },
   edit: fileToolSpec({ diffOutput: true }),
   write: fileToolSpec({ diffOutput: true }),
-  view_image: fileToolSpec(),
   web_search: { title: '联网搜索', argument: textField('query') },
   web_fetch: { title: '读取网页', argument: textField('url') },
   skill: { title: '读取技能', argument: textField('name') },
@@ -116,12 +114,8 @@ export function ToolStepIcon({ name }: { name: string }) {
   const iconProps = { size: 13, strokeWidth: 1.65, className: 'step-icon', 'aria-hidden': true as const }
   switch (name) {
     case 'bash':
-    case 'task_list':
-    case 'task_output':
-    case 'task_stop':
       return <Terminal {...iconProps} />
     case 'read':
-    case 'view_image':
       return <FileText {...iconProps} />
     case 'edit':
     case 'write':
@@ -173,9 +167,10 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   const [expanded, setExpanded] = useState(false)
   const selectionGuard = useSelectionGuard(onDisclosureChange)
   const spec = toolPresentations[item.name]
-  const tasks = useBackgroundTasks(sessionId, spec?.tracksLiveTasks === true)
-  const { status, shown } = toolDisplay(item, tasks)
   const input = asRecord(item.args)
+  const isTaskAction = item.name === 'bash' && Boolean(input.task_action)
+  const tasks = useBackgroundTasks(sessionId, spec?.tracksLiveTasks === true && !isTaskAction)
+  const { status, shown } = toolDisplay(item, tasks)
   const argument = spec?.argument?.(input) ?? null
   const filePath = spec?.fileArg && argument?.trim() ? argument : null
   const title = spec?.title ?? item.name
@@ -192,7 +187,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
       </button>
       <Disclosure open={expanded}><div className="activity-expanded">
         {shown.result?.durationMs !== undefined && <div className="tool-duration">耗时 {formatTurnDuration(shown.result.durationMs)}</div>}
-        <div className="timeline-body activity-output"><ToolOutput item={shown} spec={spec} filePath={filePath} command={item.name === 'bash' ? argument : null} cwd={cwd} />{sessionId && item.result?.images && <AttachedImages sessionId={sessionId} images={item.result.images} />}</div>
+        <div className="timeline-body activity-output"><ToolOutput item={shown} spec={spec} filePath={filePath} command={item.name === 'bash' && !isTaskAction ? argument : null} cwd={cwd} />{sessionId && item.result?.images && <AttachedImages sessionId={sessionId} images={item.result.images} />}</div>
       </div></Disclosure>
     </article>
   )
@@ -234,12 +229,16 @@ function ToolOutput({ item: fact, spec, filePath, command, cwd }: {
     const todos = parseTodos(input)
     if (todos !== null) return <TodoList todos={todos} />
   }
-  let output = fact.result?.output ?? ''
-  if (background && fact.name !== 'bash' && output !== '') {
-    try { output = JSON.stringify(JSON.parse(output), displayJson, 2) }
-    catch {}
+  const rawOutput = fact.result?.output ?? ''
+  if (command !== null) return <CommandOutput command={command} output={rawOutput} />
+  let output = rawOutput
+  if (background && rawOutput !== '') {
+    try {
+      output = JSON.stringify(JSON.parse(rawOutput), displayJson, 2)
+    } catch {
+      output = rawOutput
+    }
   }
-  if (command !== null) return <CommandOutput command={command} output={output} />
   if (spec?.diffOutput && filePath !== null && fact.status === 'completed') {
     const relPath = workspaceRelativePath(filePath, cwd)
     return <EditDiff path={filePath} output={output} onOpenFile={() => {

@@ -42,9 +42,13 @@ pub(crate) fn open_store(home: &Path) -> Result<SessionStore, String> {
     SessionStore::open(home).map_err(|error| error.to_string())
 }
 
-pub(crate) fn start(home: &Path, store: SessionStore) -> (Arc<AppServer>, mpsc::Receiver<StreamEnvelope>) {
+pub(crate) fn start(
+    home: &Path,
+    store: SessionStore,
+    interactive_ui: bool,
+) -> (Arc<AppServer>, mpsc::Receiver<StreamEnvelope>) {
     let models = Arc::new(ModelConfigManager::open(home.to_path_buf()));
     let mcp = Arc::new(mcp::McpManager::open(home.to_path_buf()));
     let (stream, events) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-    (AppServer::new(store, models, mcp, home.to_path_buf(), stream), events)
+    (AppServer::new(store, models, mcp, home.to_path_buf(), stream, interactive_ui), events)
 }

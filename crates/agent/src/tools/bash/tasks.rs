@@ -17,7 +17,7 @@ use model::{ContentBlock, Message};
 
 use super::exec::{Outcome, Process, ProcessEvent};
 use super::result::{output_text, state_text, task_result, task_summary};
-use super::spec::BashArgs;
+use super::spec::{BashArgs, TaskAction};
 
 #[derive(Debug)]
 pub enum BashTaskUpdate {
@@ -169,7 +169,7 @@ impl BashTasks {
         if signal.is_cancelled() {
             return error_result(ABORTED_MESSAGE);
         }
-        self.take_output(task_id).unwrap_or_else(error_result)
+        self.take_output(task_id, false).unwrap_or_else(error_result)
     }
 
     pub(crate) fn completion_message(&self, task_id: &str) -> Result<String, String> {
@@ -183,8 +183,8 @@ impl BashTasks {
         ))
     }
 
-    fn take_output(&self, task_id: &str) -> Result<ToolExecution, String> {
-        Ok(task_result(&self.task(task_id)?, true))
+    fn take_output(&self, task_id: &str, track_live_task: bool) -> Result<ToolExecution, String> {
+        Ok(task_result(&self.task(task_id)?, true, track_live_task))
     }
 
     pub async fn stop(self: &Arc<Self>, task_id: &str) -> Result<(), String> {
@@ -193,7 +193,7 @@ impl BashTasks {
 
     pub(crate) async fn tool_stop(self: &Arc<Self>, task_id: &str) -> ToolExecution {
         match self.stop_task(task_id).await {
-            Ok(task) => task_result(&task, false),
+            Ok(task) => task_result(&task, false, false),
             Err(error) => error_result(error),
         }
     }
@@ -248,11 +248,29 @@ impl BashTasks {
         if signal.is_cancelled() {
             return error_result(ABORTED_MESSAGE);
         }
+        if let Some(action) = args.task_action {
+            let task_id = args.task_id.as_deref().unwrap_or_default().to_owned();
+            return match action {
+                TaskAction::List => {
+                    let manager = Arc::clone(self);
+                    tokio::task::spawn_blocking(move || manager.tool_list())
+                        .await
+                        .expect("task_list worker completes")
+                }
+                TaskAction::Output => {
+                    let manager = Arc::clone(self);
+                    tokio::task::spawn_blocking(move || manager.output(&task_id, &signal))
+                        .await
+                        .expect("task_output worker completes")
+                }
+                TaskAction::Stop => self.tool_stop(&task_id).await,
+            };
+        }
+        let yield_ms = args.yield_time_ms();
         let mut process = match Process::spawn(&args, &cwd, &output_directory).await {
             Ok(process) => process,
             Err(error) => return error_result(error),
         };
-        let yield_ms = args.yield_time_ms();
         if yield_ms > 0 {
             let yield_at = tokio::time::sleep(Duration::from_millis(yield_ms));
             tokio::pin!(yield_at);
@@ -271,10 +289,12 @@ impl BashTasks {
             return process.finish(Outcome::Stopped).await.0;
         }
         process.persist_output();
+        let description = args.effective_description();
+        let command = args.command_str().to_owned();
         let task = BackgroundTask {
             task_id: Uuid::now_v7().to_string(),
-            command: args.command,
-            description: args.description,
+            command,
+            description,
             output: process.display_output(),
             model_output: process.model_output(),
             state: BackgroundTaskState::Running,
@@ -314,7 +334,7 @@ impl BashTasks {
             self.clone().run_background(entry, process).await;
             let manager = Arc::clone(self);
             let id = task_id.clone();
-            let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id))
+            let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
                 .await
                 .expect("bash output read completes while the runtime is running")
                 .unwrap_or_else(error_result);
@@ -323,11 +343,11 @@ impl BashTasks {
         }
         let manager = Arc::clone(self);
         let id = task_id.clone();
-        let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id))
+        let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
             .await
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
-        result.content.push_str("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use task_output only when current output helps you act now.");
+        result.content.push_str("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use bash with task_action=\"output\" only when current output helps you act now.");
         result.yielded_to_background = true;
         let manager = self.clone();
         tokio::spawn(async move {
