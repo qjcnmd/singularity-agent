@@ -92,7 +92,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| format!("{CDP_ENV} must be a valid TCP port"))
         })
         .transpose()?;
-    let (server, events) = tauri::async_runtime::block_on(async { startup::start(&home, store) });
+    let (server, events) = tauri::async_runtime::block_on(async { startup::start(&home, store, true) });
     let app = tauri::Builder::default()
         .manage(Bridge::new(server, cdp.is_some()))
         .manage(AttachmentPaths::default())

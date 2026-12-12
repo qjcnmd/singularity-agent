@@ -43,26 +43,15 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: GLOB_TOOL_NAME.to_string(),
         description: format!(
-            "Find files matching a glob pattern, respecting .gitignore and skipping .git and hidden dotfiles/directories (e.g. .github/, .agents/) unless targeted via path or a dot-prefixed pattern. Patterns without path separators match filenames at any depth (e.g. '*.rs'). Results are sorted by newest modification time first, capped at {DEFAULT_GLOB_LIMIT} by default (max {MAX_GLOB_LIMIT}) and {}KB.",
+            "Find workspace files by glob, respecting .gitignore and skipping hidden dirs (e.g. .github/) unless targeted (newest first; capped at {DEFAULT_GLOB_LIMIT} paths / {}KB).",
             default_max_kb()
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "Glob pattern to match (e.g. '*.rs', 'src/**/*.ts', '.github/**')"
-                },
-                "path": {
-                    "type": "string",
-                    "description": "Directory to search in (relative to workspace or absolute; defaults to workspace root)"
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_GLOB_LIMIT,
-                    "description": format!("Maximum number of file paths to return (default {DEFAULT_GLOB_LIMIT}, max {MAX_GLOB_LIMIT})")
-                }
+                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', 'src/**/*.ts')" },
+                "path": { "type": "string", "description": "Directory (default workspace root)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GLOB_LIMIT, "description": format!("Max paths (default {DEFAULT_GLOB_LIMIT})") }
             },
             "required": ["pattern"],
             "additionalProperties": false
@@ -146,7 +135,7 @@ fn has_git_component(path: &Path) -> bool {
 pub(super) fn inspect_search_target(path: Option<&str>, cwd: &Path) -> Result<SearchTarget, ToolExecution> {
     let explicit = path.map(str::trim).filter(|p| !p.is_empty() && *p != ".");
     let search_path = match explicit {
-        Some(raw) => cwd.join(raw),
+        Some(raw) => super::file_ops::resolve_tool_path(cwd, raw),
         None => cwd.to_path_buf(),
     };
     if let Some(raw) = explicit {

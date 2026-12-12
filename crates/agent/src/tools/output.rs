@@ -682,6 +682,10 @@ fn truncate_folded_lines(
     }
 }
 
+pub(super) fn spill_to_disk(content: &str, output_directory: &Path) -> String {
+    spill_note_from_result(SpillWriter::create(output_directory, content).as_ref())
+}
+
 pub(crate) fn format_head_bounded(content: &str, output_directory: &Path) -> String {
     let total_lines = count_lines(content);
     if total_lines <= WEB_MAX_LINES && content.len() <= WEB_MAX_BYTES {

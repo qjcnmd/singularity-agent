@@ -354,7 +354,6 @@ async fn background_bash_resume_and_cleanup() {
             "bash",
             json!({
                 "command": "while [ ! -f bg_go ]; do sleep 0.05; done; echo BG_DONE_MARKER",
-                "description": "short background job",
                 "yield_time_ms": 0
             }),
         )],
@@ -386,7 +385,6 @@ async fn background_bash_resume_and_cleanup() {
             "bash",
             json!({
                 "command": "sleep 60",
-                "description": "long background job",
                 "yield_time_ms": 0
             }),
         )],
@@ -430,7 +428,7 @@ async fn background_bash_resume_and_cleanup() {
         .and_then(Value::as_array)
         .expect("backgroundTasks")
         .iter()
-        .find(|t| t.get("description").and_then(Value::as_str) == Some("long background job"))
+        .find(|t| t.get("description").and_then(Value::as_str) == Some("sleep 60"))
         .and_then(|t| t.get("taskId").and_then(Value::as_str))
         .expect("long task id")
         .to_string();

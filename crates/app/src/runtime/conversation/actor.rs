@@ -27,6 +27,7 @@ pub(super) struct ConversationResources {
     pub(super) bash_tasks: Arc<BashTasks>,
     pub(super) file_reads: Arc<FileReadTracker>,
     pub(super) prefix_cache: Arc<PrefixCache>,
+    pub(super) interactive_ui: bool,
 }
 
 struct Shutdown {

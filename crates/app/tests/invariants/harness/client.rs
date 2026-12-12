@@ -86,6 +86,7 @@ impl BackendClient {
         let isolated_home = isolated_home.strip_prefix(r"\\?\").unwrap_or(&isolated_home);
         let mut child = Command::new(env!("CARGO_BIN_EXE_singularity"))
             .env("SINGULARITY_HOME", home)
+            .env("SINGULARITY_INTERACTIVE_UI", "1")
             .env("USERPROFILE", isolated_home)
             .env("HOME", isolated_home)
             .env("SINGULARITY_LOG", "warn")

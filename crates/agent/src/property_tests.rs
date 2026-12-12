@@ -703,7 +703,7 @@ fn compaction_hardening_split_budget_clearing_and_todo_snapshot() {
     };
     let mut push = |id: &str, msg: Message| mgr.append_message_with_id(id, msg, None, None).expect(id);
     let notif = |text: String| Message::Notification { content: vec![ContentBlock::text(text)] };
-    push("a0", call_msg("c_img", "view_image", json!({})));
+    push("a0", call_msg("c_img", "web_fetch", json!({ "url": "https://example.com" })));
     push("r_img", res_msg("c_img", format!("{big}\nFull output: /tmp/img.txt")));
     let (bg_id, run_id) = (uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string());
     push(
@@ -712,7 +712,7 @@ fn compaction_hardening_split_budget_clearing_and_todo_snapshot() {
             "<background-task>\nCommand: cat <<'EOF'\nTask status: running\nEOF\nTask {bg_id}: exited (code 1)\n{big}\nFull output: /tmp/bg.txt\n</background-task>"
         )),
     );
-    push("a_run", call_msg("c_run", "bash", json!({ "command": "cargo test", "description": "t" })));
+    push("a_run", call_msg("c_run", "bash", json!({ "command": "cargo test" })));
     push(
         "r_run",
         res_msg("c_run", format!("Task {run_id}: running\n{big}\nFull output: /tmp/run.log")),

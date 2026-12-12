@@ -163,7 +163,7 @@ impl UserInput {
                 text.push_str("\n\n");
             }
             text.push_str(
-                "<attached-files>\nThe user attached these local file paths. Read them with read or view_image when their contents are needed; do not claim to have inspected them before reading.",
+                "<attached-files>\nThe user attached these local file paths. Read them with read when their contents are needed; do not claim to have inspected them before reading.",
             );
             for path in &self.files {
                 text.push_str("\n- ");

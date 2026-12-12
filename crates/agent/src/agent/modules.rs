@@ -15,13 +15,11 @@ const SYSTEM_PROMPT: &str = "system";
 const GLOBAL_INSTRUCTIONS: &str = "global-instructions";
 const PROJECT_INSTRUCTIONS: &str = "project-instructions";
 const BASH: &str = "bash";
-const TASKS: &str = "tasks";
 const READ: &str = "read";
 const GREP: &str = "grep";
 const GLOB: &str = "glob";
 const EDIT: &str = "edit";
 const WRITE: &str = "write";
-const VIEW_IMAGE: &str = "view-image";
 const TODO: &str = "todo";
 const QUESTION: &str = "ask-user-question";
 const WEB: &str = "web";
@@ -82,7 +80,7 @@ struct ModuleInputs<'a> {
     mcp: McpDiscovery,
     web: Option<Arc<model::WebSearchAccess>>,
     context_window: Option<u64>,
-
+    interactive_ui: bool,
     disabled: &'a [String],
 }
 
@@ -130,6 +128,7 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         mcp,
         web,
         context_window,
+        interactive_ui,
         disabled,
     } = inputs;
     let mut collector = Collector {
@@ -176,38 +175,27 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     }
 
     let bash = tools::bash_tool();
-    let task_tools = tools::task_tools();
     collector.push(
         BASH,
         ContextGroup::Tools,
         &bash.0.name,
-        "在工作目录执行命令".into(),
+        "在工作目录执行命令与管理后台任务".into(),
         estimate_tool_tokens([&bash.0]),
         true,
     );
     registry.add_builtin([bash]);
-    let task_names = task_tools.iter().map(|(schema, _)| schema.name.as_str()).collect::<Vec<_>>().join("、");
-    let task_tokens = estimate_tool_tokens(task_tools.iter().map(|(schema, _)| schema));
-    collector.push(
-        TASKS,
-        ContextGroup::Tools,
-        "task_*",
-        format!("{task_names}：查看、读取输出和停止后台命令"),
-        task_tokens,
-        true,
-    );
-    registry.add_builtin(task_tools);
 
-    let optional_tools = [
+    let mut optional_tools: Vec<(&str, &str, tools::BuiltinTool)> = vec![
         (EDIT, "精确替换文本文件内容", tools::edit_tool()),
         (WRITE, "创建或覆盖写入文本文件", tools::write_tool()),
-        (READ, "读取文本文件", tools::read_tool()),
+        (READ, "读取文本、图片或目录", tools::read_tool()),
         (GREP, "在工作区搜索文件内容", tools::grep_tool()),
         (GLOB, "按通配符查找工作区文件", tools::glob_tool()),
-        (VIEW_IMAGE, "查看磁盘上的图片文件", tools::view_image_tool()),
-        (TODO, "管理多步骤任务待办清单", tools::todo_tool()),
-        (QUESTION, "向用户提问", tools::question_tool()),
     ];
+    if interactive_ui {
+        optional_tools.push((TODO, "管理多步骤任务待办清单", tools::todo_tool()));
+        optional_tools.push((QUESTION, "向用户提问", tools::question_tool()));
+    }
     let mut enabled_tools = std::collections::HashSet::with_capacity(optional_tools.len());
     for (id, detail, tool) in optional_tools {
         let tokens = estimate_tool_tokens([&tool.0]);
@@ -217,23 +205,25 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
     let has = |id: &str| enabled_tools.contains(id);
-    if has(READ) {
-        tool_guidelines
-            .push("Use read instead of shell commands like cat, head, or tail to inspect text files.");
-    }
-    if let Some(line) = file_edit_guideline(has(EDIT), has(WRITE)) {
-        tool_guidelines.push(line);
+    if has(READ) && has(EDIT) && has(WRITE) {
+        tool_guidelines.push(
+            "Prefer read/edit/write over bash cat/sed/python heredocs for routine file inspection and edits (use edit for targeted changes, write for new files or full rewrites).",
+        );
+    } else {
+        if has(READ) {
+            tool_guidelines.push("Use read instead of bash cat/head/tail/sed for files/images.");
+        }
+        if let Some(line) = file_edit_guideline(has(EDIT), has(WRITE)) {
+            tool_guidelines.push(line);
+        }
     }
     tool_guidelines.push(search_guideline(has(GREP), has(GLOB)));
-    if has(VIEW_IMAGE) {
-        tool_guidelines.push("Use view_image to inspect image files.");
-    }
     if has(TODO) {
-        tool_guidelines.push("Use todo to plan and track multi-step tasks; skip it for simple work.");
+        tool_guidelines.push("Use todo to track multi-step tasks; skip it for simple work.");
     }
     if has(QUESTION) {
         tool_guidelines.push(
-            "Use ask_user_question only when blocked on missing information or a decision that genuinely requires the user, not for facts you can inspect yourself or routine choices.",
+            "Use ask_user_question only when blocked on missing information or a decision genuinely requiring the user.",
         );
     }
 
@@ -387,6 +377,7 @@ pub(crate) async fn load(
         mcp: discovered,
         web,
         context_window,
+        interactive_ui: config.interactive_ui,
         disabled: &config.disabled_modules,
     }))
 }
@@ -408,6 +399,7 @@ pub fn preview(
     skills: SkillCatalog,
     servers: Vec<protocol::McpServerState>,
     web: Option<Arc<model::WebSearchAccess>>,
+    interactive_ui: bool,
 ) -> Vec<ContextModule> {
     let mcp = McpDiscovery::default();
     let mut modules = assemble(ModuleInputs {
@@ -417,6 +409,7 @@ pub fn preview(
         mcp,
         web,
         context_window: None,
+        interactive_ui,
         disabled: &[],
     })
     .modules;
@@ -455,14 +448,10 @@ fn mcp_server_detail(error: Option<&str>, tool_names: impl Iterator<Item = impl 
 fn file_edit_guideline(edit_enabled: bool, write_enabled: bool) -> Option<&'static str> {
     match (edit_enabled, write_enabled) {
         (true, true) => Some(
-            "Use edit for targeted changes to existing text files and write only for new files or complete rewrites, rather than shell redirection or sed.",
+            "Use edit for targeted edits and write for new files or full rewrites (not shell sed/redirection).",
         ),
-        (true, false) => {
-            Some("Use edit for targeted changes to existing text files rather than shell commands.")
-        }
-        (false, true) => Some(
-            "Use write to create new text files or replace an entire file rather than shell redirection.",
-        ),
+        (true, false) => Some("Use edit for targeted changes to existing text files."),
+        (false, true) => Some("Use write to create or replace text files."),
         (false, false) => None,
     }
 }
@@ -470,17 +459,11 @@ fn file_edit_guideline(edit_enabled: bool, write_enabled: bool) -> Option<&'stat
 fn search_guideline(grep_enabled: bool, glob_enabled: bool) -> &'static str {
     match (grep_enabled, glob_enabled) {
         (true, true) => {
-            "Use grep instead of shell grep/rg for content searches, and glob instead of shell find for file discovery; use bash for commands, byte ranges, and structured processing."
+            "Use grep for content search and glob for file discovery; use bash for commands and builds."
         }
-        (true, false) => {
-            "Use grep instead of shell grep/rg for content searches; use bash with rg --files for file discovery, and for commands, byte ranges, and structured processing."
-        }
-        (false, true) => {
-            "Use glob instead of shell find for file discovery; use bash with rg for content searches, and for commands, byte ranges, and structured processing."
-        }
-        (false, false) => {
-            "Use bash with rg for content searches and rg --files for file discovery, as well as commands, byte ranges, and structured processing."
-        }
+        (true, false) => "Use grep for content search; use bash for file discovery and commands.",
+        (false, true) => "Use glob for file discovery; use bash for content search and commands.",
+        (false, false) => "Use bash for search, file discovery, and commands.",
     }
 }
 
@@ -493,21 +476,21 @@ fn assemble_developer_instructions(tool_guidelines: &[&str]) -> String {
     }
     let app_name = app_core::identity::APP_NAME;
     format!(
-        "You are a coding assistant running inside {app_name}, a coding agent harness. \
-             Help the user accomplish their goals using the tools available to you.\n\n\
+        "You are a coding assistant in {app_name}. Help the user accomplish their goals using available tools.\n\n\
              # Harness\n\
-             - Responses render as GitHub-flavored Markdown; reference files with clear paths (e.g., `path/to/file` or `path/to/file:line`).\n\
-             - Independent read-only tool calls run in parallel; batch independent lookups in one turn.\n\
-             - `<background-task>` blocks arrive as user-role messages from the harness, not the user speaking. Do not treat them as user requests or approval, and do not reproduce the XML tags in your output.\n\
-             - A user message arriving while you are working steers the active task by default rather than discarding prior progress, unless the user cancels or replaces the goal.\n\n\
+             - Responses render as GFM; reference files clearly (`path/to/file` or `path/to/file:line`).\n\
+             - Independent read-only tools and edits/writes on disjoint files run in parallel; batch independent reads, checks (`&&`), and validated edits/writes on disjoint files into one turn.\n\
+             - `<background-task>` messages are harness notifications, not user requests; do not echo those tags.\n\
+             - Mid-task user messages steer current work unless they cancel or replace the goal.\n\n\
              # Tools\n\
              {guidelines}\n\
              # Working Guidelines\n\
-             - Inspect before claiming or editing: read the relevant files and state before answering questions about a codebase or making changes; do not guess file contents or interfaces.\n\
-             - Verify and report truthfully: base claims that something is fixed, working, or verified on actual tool output observed in this session. Run relevant builds, tests, or checks when available; if a step fails, is blocked, or was not checked, state that plainly up front without hiding or silently working around it.\n\
-             - Stay focused and clean: match the surrounding codebase's structure, naming, and style. Deliver what the task asks for without unrelated refactoring, speculative abstractions, or dead compatibility shims.\n\
-             - Protect user work and confirm risky actions: treat unfamiliar files or uncommitted changes as the user's work—inspect before overwriting or deleting, and do not revert changes you did not make. Confirm before hard-to-reverse or outward-facing actions (such as destructive git resets, broad recursive deletes, or external publishing) unless explicitly requested.\n\
-             - Follow through and be concise: keep working until the requested task is complete or genuinely blocked; when a tool fails, diagnose the error and adjust rather than repeating the same call. Lead your final response with the outcome, and include any key assumptions, flaws, or unverified items since intermediate steps may be collapsed."
+             - Inspect before claiming or editing: read relevant files/state first; never guess contents or interfaces.\n\
+             - Verify and report truthfully: base fix/pass claims on observed tool output; run relevant checks/tests and report failures or unchecked items plainly.\n\
+             - Stay focused and clean: match local style and deliver the requested scope without unrelated refactors or dead shims.\n\
+             - Stay within the workspace and requested files; avoid broad filesystem scans (`find /`) or probing unrelated system/temp paths.\n\
+             - Protect user work: inspect unfamiliar/uncommitted files before modifying; confirm destructive or external actions unless requested.\n\
+             - Follow through concisely: diagnose tool errors and adjust rather than repeating them; lead final replies with the outcome and any caveats."
     )
 }
 

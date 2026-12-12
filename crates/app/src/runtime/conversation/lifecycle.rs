@@ -199,6 +199,7 @@ impl SessionActor {
                 projector.reset();
                 let history = projector.sync(data);
                 drop(projector);
+                resources.file_reads.rehydrate_from_session(data);
                 drop(writer);
                 resources.bash_tasks.reload_recorded();
                 Ok((operation, usage, context_usage, summary, history))
@@ -250,6 +251,10 @@ impl SessionActor {
                         projector.reset();
                     }
                     let history = projector.sync(data);
+                    drop(projector);
+                    if switched {
+                        resources.file_reads.rehydrate_from_session(data);
+                    }
                     (switched, selection, summary, usage, context_usage, context_window, history)
                 };
                 if switched {
@@ -288,7 +293,6 @@ impl SessionActor {
         self.state.inspect_cancel.cancel();
         self.state.inspect_cancel = CancellationToken::new();
         *self.resources.steering_inbox.lock().expect("turn inbox lock poisoned") = SteeringInbox::default();
-        self.resources.file_reads.clear();
         self.resources.prefix_cache.invalidate();
     }
 

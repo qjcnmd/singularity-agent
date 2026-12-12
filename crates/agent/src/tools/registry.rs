@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use ::mcp::McpTool;
@@ -17,20 +18,15 @@ use super::mcp;
 use super::read;
 use super::skill;
 use super::todo;
-use super::view_image;
 use super::web;
 use super::write;
 
 pub(crate) const BASH_TOOL_NAME: &str = "bash";
-pub(crate) const TASK_LIST_TOOL_NAME: &str = "task_list";
-pub(crate) const TASK_OUTPUT_TOOL_NAME: &str = "task_output";
-pub(crate) const TASK_STOP_TOOL_NAME: &str = "task_stop";
 pub(crate) const READ_TOOL_NAME: &str = "read";
 pub(crate) const GREP_TOOL_NAME: &str = "grep";
 pub(crate) const GLOB_TOOL_NAME: &str = "glob";
 pub(crate) const EDIT_TOOL_NAME: &str = "edit";
 pub(crate) const WRITE_TOOL_NAME: &str = "write";
-pub(crate) const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub(crate) const TODO_TOOL_NAME: &str = "todo";
 pub(crate) const QUESTION_TOOL_NAME: &str = "ask_user_question";
 pub(crate) const SKILL_TOOL_NAME: &str = "skill";
@@ -45,8 +41,6 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
         READ_TOOL_NAME
             | EDIT_TOOL_NAME
             | BASH_TOOL_NAME
-            | TASK_OUTPUT_TOOL_NAME
-            | VIEW_IMAGE_TOOL_NAME
             | SKILL_TOOL_NAME
             | WEB_SEARCH_TOOL_NAME
             | WEB_FETCH_TOOL_NAME
@@ -124,20 +118,43 @@ pub(crate) struct ToolContext {
     pub file_reads: Arc<super::FileReadTracker>,
 }
 
+pub(crate) enum ToolConcurrency {
+    Parallel,
+    PathRead(String),
+    PathWrite(Vec<String>),
+    GlobalBarrier,
+}
+
+fn normalized_path_key(cwd: &Path, raw: &str) -> String {
+    let joined = super::file_ops::resolve_tool_path(cwd, raw);
+    if let Ok(canonical) = joined.canonicalize() {
+        return app_core::workspace_key(&canonical);
+    }
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    app_core::workspace_key(&normalized)
+}
+
 pub(crate) enum PreparedTool {
     Edit(edit::EditArgs),
     Write(write::WriteArgs),
     Read(read::ReadArgs),
     Grep(grep::GrepArgs),
     Glob(glob::GlobArgs),
-    ViewImage(view_image::ViewImageArgs),
     Skill(skill::SkillArgs, Arc<SkillCatalog>),
     Todo(todo::TodoArgs),
     Question(super::question::QuestionArgs),
     Bash(bash::BashArgs),
-    TaskList,
-    TaskOutput(bash::TaskIdArgs),
-    TaskStop(bash::TaskIdArgs),
     McpSchema(Vec<McpTool>),
     Mcp(McpTool, serde_json::Map<String, Value>),
     WebSearch(web::WebSearchArgs, Arc<model::WebSearchAccess>),
@@ -150,20 +167,31 @@ impl PreparedTool {
             Self::Read(_)
             | Self::Grep(_)
             | Self::Glob(_)
-            | Self::ViewImage(_)
             | Self::Skill(_, _)
-            | Self::TaskList
             | Self::McpSchema(_)
             | Self::WebSearch(_, _)
             | Self::WebFetch(_, _) => true,
-            Self::Edit(_)
-            | Self::Write(_)
+            Self::Bash(args) => matches!(args.task_action, Some(bash::TaskAction::List)),
+            Self::Edit(_) | Self::Write(_) | Self::Todo(_) | Self::Question(_) | Self::Mcp(_, _) => false,
+        }
+    }
+
+    pub(crate) fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
+        match self {
+            Self::Read(args) => ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path)),
+            Self::Edit(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
+            Self::Write(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
+            Self::Grep(_)
+            | Self::Glob(_)
+            | Self::Skill(_, _)
             | Self::Todo(_)
-            | Self::Question(_)
-            | Self::Bash(_)
-            | Self::TaskOutput(_)
-            | Self::TaskStop(_)
-            | Self::Mcp(_, _) => false,
+            | Self::McpSchema(_)
+            | Self::WebSearch(_, _)
+            | Self::WebFetch(_, _) => ToolConcurrency::Parallel,
+            Self::Bash(args) if matches!(args.task_action, Some(bash::TaskAction::List)) => {
+                ToolConcurrency::Parallel
+            }
+            Self::Question(_) | Self::Bash(_) | Self::Mcp(_, _) => ToolConcurrency::GlobalBarrier,
         }
     }
 
@@ -193,27 +221,18 @@ impl PreparedTool {
             Self::Bash(args) => {
                 Box::pin(bash_tasks.execute(args, cwd, output_directory, signal, on_update)).await
             }
-            Self::TaskStop(args) => Box::pin(bash_tasks.tool_stop(&args.task_id)).await,
-            Self::TaskList
-            | Self::TaskOutput(_)
-            | Self::Read(_)
-            | Self::Grep(_)
-            | Self::Glob(_)
-            | Self::ViewImage(_)
-            | Self::Skill(_, _)
-            | Self::McpSchema(_) => tokio::task::spawn_blocking(move || match self {
-                Self::TaskList => bash_tasks.tool_list(),
-                Self::TaskOutput(args) => bash_tasks.output(&args.task_id, &signal),
-                Self::Read(args) => read::execute(&args, &cwd, &file_reads, &signal),
-                Self::Grep(args) => grep::execute(&args, &cwd, &signal),
-                Self::Glob(args) => glob::execute(&args, &cwd, &signal),
-                Self::ViewImage(args) => view_image::execute(&args, &cwd, &signal),
-                Self::Skill(args, catalog) => skill::execute(&args, &catalog),
-                Self::McpSchema(tools) => mcp::execute_schema(&tools, &output_directory),
-                _ => unreachable!("non-blocking tool handled above"),
-            })
-            .await
-            .expect("tool worker completes while the runtime is running"),
+            Self::Read(_) | Self::Grep(_) | Self::Glob(_) | Self::Skill(_, _) | Self::McpSchema(_) => {
+                tokio::task::spawn_blocking(move || match self {
+                    Self::Read(args) => read::execute(&args, &cwd, &file_reads, &signal),
+                    Self::Grep(args) => grep::execute(&args, &cwd, &signal),
+                    Self::Glob(args) => glob::execute(&args, &cwd, &signal),
+                    Self::Skill(args, catalog) => skill::execute(&args, &catalog),
+                    Self::McpSchema(tools) => mcp::execute_schema(&tools, &output_directory),
+                    _ => unreachable!("non-blocking tool handled above"),
+                })
+                .await
+                .expect("tool worker completes while the runtime is running")
+            }
             Self::Question(_) => unreachable!("questions execute on the turn control plane"),
         }
     }
@@ -246,21 +265,8 @@ builtin_tool!(grep_tool, grep::spec, validated grep::GrepArgs => Grep);
 builtin_tool!(glob_tool, glob::spec, validated glob::GlobArgs => Glob);
 builtin_tool!(edit_tool, edit::spec, Edit);
 builtin_tool!(write_tool, write::spec, Write);
-builtin_tool!(view_image_tool, view_image::spec, ViewImage);
 builtin_tool!(question_tool, super::question::spec, validated super::question::QuestionArgs => Question);
 builtin_tool!(todo_tool, todo::spec, validated todo::TodoArgs => Todo);
-
-pub(crate) fn task_tools() -> Vec<BuiltinTool> {
-    vec![
-        (bash::task_list_spec(), |args| {
-            deserialize_args_or_error::<bash::TaskListArgs>(args).map(|_| PreparedTool::TaskList)
-        }),
-        (bash::task_output_spec(), |args| {
-            deserialize_args_or_error(args).map(PreparedTool::TaskOutput)
-        }),
-        (bash::task_stop_spec(), |args| deserialize_args_or_error(args).map(PreparedTool::TaskStop)),
-    ]
-}
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolRegistrySnapshot {
@@ -352,6 +358,12 @@ pub(crate) fn error_result(message: impl Into<String>) -> ToolExecution {
 }
 
 pub(crate) fn deserialize_args_or_error<T: DeserializeOwned>(args: &Value) -> Result<T, ToolExecution> {
+    if let Value::String(raw) = args
+        && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(raw)
+    {
+        return T::deserialize(&parsed)
+            .map_err(|error| error_result(format!("invalid tool arguments: {error}")));
+    }
     T::deserialize(args).map_err(|error| error_result(format!("invalid tool arguments: {error}")))
 }
 

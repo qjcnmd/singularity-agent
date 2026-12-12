@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use model::WebSearchAccess;
@@ -7,13 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::registry::{WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
+use super::registry::{ToolDisplay, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
 use super::{ToolExecution, error_result};
 
 const MAX_QUERY_CHARS: usize = 128;
 const DEFAULT_SEARCH_COUNT: u8 = 10;
 const MIN_SEARCH_COUNT: u8 = 1;
 const MAX_SEARCH_COUNT: u8 = 50;
+const WEB_SEARCH_MODEL_MAX_BYTES: usize = 8 * 1024;
+const WEB_FETCH_MODEL_MAX_BYTES: usize = 12 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,7 +183,7 @@ pub(super) async fn execute_search(
         Err(error) => return error_result(error.to_string()),
     };
     let formatted = format_search_results(&args.query, &response.results);
-    bound_output(formatted, output_directory).await
+    bound_output(formatted, output_directory, WEB_SEARCH_MODEL_MAX_BYTES).await
 }
 
 pub(super) async fn execute_fetch(
@@ -200,15 +202,52 @@ pub(super) async fn execute_fetch(
         Err(error) => return error_result(error.to_string()),
     };
     let formatted = format_fetch_result(&args.url, &response);
-    bound_output(formatted, output_directory).await
+    bound_output(formatted, output_directory, WEB_FETCH_MODEL_MAX_BYTES).await
 }
 
-async fn bound_output(content: String, output_directory: PathBuf) -> ToolExecution {
-    let bounded =
-        tokio::task::spawn_blocking(move || super::output::format_head_bounded(&content, &output_directory))
-            .await
-            .expect("web output formatting completes while the runtime is running");
-    ToolExecution::text(bounded)
+fn cap_web_model_output(
+    full_raw: &str,
+    bounded_display: &str,
+    output_directory: &Path,
+    max_model_bytes: usize,
+) -> String {
+    if full_raw.len() <= max_model_bytes && bounded_display.len() <= max_model_bytes {
+        return bounded_display.to_owned();
+    }
+    let existing_spill = bounded_display
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with(super::FULL_OUTPUT_PREFIX))
+        .map(|line| line.trim().to_owned());
+    let spill_line =
+        existing_spill.unwrap_or_else(|| super::output::spill_to_disk(full_raw, output_directory));
+    let mut cut = full_raw.floor_char_boundary(max_model_bytes.min(full_raw.len()));
+    if let Some(nl) = full_raw[..cut].rfind('\n')
+        && nl >= cut / 2
+    {
+        cut = nl;
+    }
+    let mut out = full_raw[..cut].trim_end().to_owned();
+    let total_kb = full_raw.len() as f64 / 1024.0;
+    let cap_kb = max_model_bytes / 1024;
+    let _ = write!(out, "\n\n[Web output capped at {cap_kb}KB ({total_kb:.1}KB total).]\n{spill_line}");
+    out
+}
+
+async fn bound_output(content: String, output_directory: PathBuf, max_model_bytes: usize) -> ToolExecution {
+    let (model_text, bounded_display) = tokio::task::spawn_blocking(move || {
+        let bounded_display = super::output::format_head_bounded(&content, &output_directory);
+        let model_text = cap_web_model_output(&content, &bounded_display, &output_directory, max_model_bytes);
+        (model_text, bounded_display)
+    })
+    .await
+    .expect("web output formatting completes while the runtime is running");
+    let mut exec = ToolExecution::text(model_text);
+    exec.display = Some(Box::new(ToolDisplay {
+        output: bounded_display,
+        background_task_id: None,
+    }));
+    exec
 }
 
 fn format_search_results(query: &str, results: &[SearchResultItem]) -> String {

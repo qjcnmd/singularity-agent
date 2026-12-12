@@ -81,11 +81,7 @@ async fn builtin_workspace_tools_and_attachments() {
             ),
             ("call_glob_rs", "glob", json!({ "pattern": "*.rs" })),
             ("call_b_w", "write", json!({ "path": "barrier.txt", "content": "STAGE_ONE" })),
-            (
-                "call_b_sh1",
-                "bash",
-                json!({ "command": "cat barrier.txt", "description": "read stage one" }),
-            ),
+            ("call_b_sh1", "bash", json!({ "command": "cat barrier.txt" })),
             (
                 "call_b_e",
                 "edit",
@@ -94,11 +90,7 @@ async fn builtin_workspace_tools_and_attachments() {
                     "edits": [{ "old_text": "STAGE_ONE", "new_text": "STAGE_TWO" }]
                 }),
             ),
-            (
-                "call_b_sh2",
-                "bash",
-                json!({ "command": "cat barrier.txt", "description": "read stage two" }),
-            ),
+            ("call_b_sh2", "bash", json!({ "command": "cat barrier.txt" })),
             (
                 "call_todo",
                 "todo",
@@ -113,8 +105,7 @@ async fn builtin_workspace_tools_and_attachments() {
                 "call_bash",
                 "bash",
                 json!({
-                    "command": "printf 'BASH_OK\\n'; yes '0123456789abcdef0123456789abcdef' | head -n 4000",
-                    "description": "produce large stdout"
+                    "command": "printf 'BASH_OK\\n'; yes '0123456789abcdef0123456789abcdef' | head -n 4000"
                 }),
             ),
         ],

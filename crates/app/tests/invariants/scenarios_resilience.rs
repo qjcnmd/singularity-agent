@@ -155,11 +155,7 @@ async fn abort_delete_persistence_and_focus_invariants() {
 
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
-        vec![(
-            "abort_slow_bash",
-            "bash",
-            json!({ "command": "sleep 30", "description": "slow command to abort" }),
-        )],
+        vec![("abort_slow_bash", "bash", json!({ "command": "sleep 30" }))],
         60,
         20,
         "tool_use",

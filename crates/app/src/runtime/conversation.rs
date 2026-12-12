@@ -60,13 +60,19 @@ pub(crate) enum ConversationError {
 }
 
 impl Conversation {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "conversation bootstrap wires session and runtime handles directly"
+    )]
     pub(crate) fn new(
         session: agent::session::SessionManager,
+        file_reads: agent::tools::FileReadTracker,
         home: PathBuf,
         models: Arc<model::ModelConfigManager>,
         mcp: Arc<mcp::McpManager>,
         initial_revision: u64,
         hub: Arc<StreamHub>,
+        interactive_ui: bool,
     ) -> Arc<Self> {
         let data = session.data();
         let model = data.latest_selection().clone();
@@ -101,8 +107,9 @@ impl Conversation {
             history_cache: Mutex::new(crate::runtime::history::HistoryProjector::default()),
             steering_inbox,
             bash_tasks,
-            file_reads: Arc::new(agent::tools::FileReadTracker::default()),
+            file_reads: Arc::new(file_reads),
             prefix_cache: Arc::new(agent::agent::PrefixCache::default()),
+            interactive_ui,
         });
         let evictable = Arc::new(AtomicBool::new(true));
         let actor = SessionActor::new(

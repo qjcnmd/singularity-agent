@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub(super) fn bash_path() -> Result<PathBuf, String> {
@@ -38,7 +39,10 @@ fn find_bash_on_windows() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
         if let Some(program_files) = std::env::var_os(var) {
-            candidates.push(PathBuf::from(program_files).join("Git\\bin\\bash.exe"));
+            let root = PathBuf::from(program_files);
+            // Tier 2a: probe direct MSYS2 usr\bin\bash.exe BEFORE the 47KB bin\bash.exe launcher shim.
+            candidates.push(root.join("Git\\usr\\bin\\bash.exe"));
+            candidates.push(root.join("Git\\bin\\bash.exe"));
         }
     }
     let system_root = std::env::var("SystemRoot").unwrap_or_default();
@@ -57,4 +61,39 @@ fn find_bash_on_windows() -> Option<PathBuf> {
     let found = candidates.into_iter().find(|candidate| candidate.is_file())?;
     let _ = BASH_PATH.set(found.clone());
     Some(found)
+}
+
+/// Prepend `Git\mingw64\bin` and `Git\usr\bin` ahead of `PATH` when invoking `Git\usr\bin\bash.exe`
+/// directly so Unix utilities (`find`, `sort`, `ls`, ...) take precedence over `C:\Windows\System32`.
+pub(super) fn augmented_git_bash_path(bash_exe: &Path) -> Option<OsString> {
+    let usr_bin = bash_exe.parent()?;
+    if !usr_bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+        return None;
+    }
+    let usr_dir = usr_bin.parent()?;
+    if !usr_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("usr")) {
+        return None;
+    }
+    let mingw_bin = usr_dir.parent()?.join("mingw64").join("bin");
+    let mut dirs = Vec::new();
+    if mingw_bin.is_dir() {
+        dirs.push(mingw_bin);
+    }
+    if usr_bin.is_dir() {
+        dirs.push(usr_bin.to_path_buf());
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let prefix_keys: Vec<String> = dirs.iter().map(|d| app_core::workspace_key(d)).collect();
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&current) {
+        if !dir.as_os_str().is_empty() {
+            let key = app_core::workspace_key(&dir);
+            if !prefix_keys.iter().any(|p| p == &key) {
+                dirs.push(dir);
+            }
+        }
+    }
+    std::env::join_paths(dirs).ok()
 }

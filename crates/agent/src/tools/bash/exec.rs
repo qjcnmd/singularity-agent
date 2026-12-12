@@ -11,11 +11,11 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution};
 
 use super::pump::OutputStreams;
-use super::shell::bash_path;
+use super::shell::{augmented_git_bash_path, bash_path};
 use super::spec::BashArgs;
 use crate::tools::output::CaptureState;
 
-const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 pub(super) const OUTPUT_TRUNCATED_BACKGROUND_NOTE: &str =
     "[output truncated: a descendant process was still writing when the command exited]";
 
@@ -66,7 +66,7 @@ impl Process {
     }
 
     pub(super) async fn spawn(args: &BashArgs, cwd: &Path, output_directory: &Path) -> Result<Self, String> {
-        let command_text = args.command.clone();
+        let command_text = args.command_str().to_owned();
         let cwd = cwd.to_path_buf();
         let timeout_ms = args.timeout_ms.map(std::num::NonZeroU64::get);
         let (mut child, started, timeout) = tokio::task::spawn_blocking(move || {
@@ -80,6 +80,9 @@ impl Process {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if let Some(path_env) = augmented_git_bash_path(&shell) {
+                command.env("PATH", path_env);
+            }
             // Windows Python defaults to the ANSI code page (e.g. CP936) on piped stdio; force UTF-8 unless overridden.
             if std::env::var_os("PYTHONUTF8").is_none() {
                 command.env("PYTHONUTF8", "1");
@@ -193,26 +196,38 @@ impl Process {
         } else {
             self.capture.finish_with_model(truncated)
         };
-        let ui_display = finished_output(
+        let execution = build_finished_execution(
             finished.display_content,
             finished.display_spill_note.as_deref(),
-            &outcome,
-            truncated,
-        );
-        let mut execution = ToolExecution::text(finished_output(
             finished.model_content,
             finished.model_spill_note.as_deref(),
             &outcome,
             truncated,
-        ));
-        execution.display = Some(Box::new(ToolDisplay {
-            output: ui_display,
-            background_task_id: None,
-        }));
-        execution.is_error = !matches!(outcome, Outcome::Exited(0));
-        execution.duration_ms = Some(app_core::duration_millis(self.started.elapsed()));
+            self.started,
+        );
         (execution, outcome, finished.model_snapshot)
     }
+}
+
+fn build_finished_execution(
+    display_content: String,
+    display_spill_note: Option<&str>,
+    model_content: String,
+    model_spill_note: Option<&str>,
+    outcome: &Outcome,
+    truncated: bool,
+    started: Instant,
+) -> ToolExecution {
+    let ui_display = finished_output(display_content, display_spill_note, outcome, truncated);
+    let mut execution =
+        ToolExecution::text(finished_output(model_content, model_spill_note, outcome, truncated));
+    execution.display = Some(Box::new(ToolDisplay {
+        output: ui_display,
+        background_task_id: None,
+    }));
+    execution.is_error = !matches!(outcome, Outcome::Exited(0));
+    execution.duration_ms = Some(app_core::duration_millis(started.elapsed()));
+    execution
 }
 
 fn finished_output(
