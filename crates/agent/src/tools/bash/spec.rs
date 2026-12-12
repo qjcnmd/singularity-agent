@@ -53,7 +53,7 @@ impl BashArgs {
         }
     }
 
-    pub(crate) fn validate(self) -> Result<Self, ToolExecution> {
+    pub(crate) fn validate(mut self) -> Result<Self, ToolExecution> {
         match self.task_action {
             Some(TaskAction::List) => {
                 if self.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
@@ -61,9 +61,16 @@ impl BashArgs {
                 }
             }
             Some(TaskAction::Output | TaskAction::Stop) => {
-                if self.task_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                if self.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    return Err(error_result(
+                        "command cannot be combined with task_action 'output' or 'stop'",
+                    ));
+                }
+                let trimmed = self.task_id.as_deref().map(str::trim).unwrap_or("");
+                if trimmed.is_empty() {
                     return Err(error_result("task_id is required for task_action 'output' or 'stop'"));
                 }
+                self.task_id = Some(trimmed.to_owned());
             }
             None => {
                 if self.command.as_deref().is_none_or(|c| c.trim().is_empty()) {

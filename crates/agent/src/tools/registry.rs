@@ -48,6 +48,9 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
             | MCP_CALL_TOOL_NAME
             | GREP_TOOL_NAME
             | GLOB_TOOL_NAME
+            // Legacy tool names retained for SQLite v1 historical session micro-clearing.
+            | "view_image"
+            | "task_output"
     )
 }
 

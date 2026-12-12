@@ -167,9 +167,10 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   const [expanded, setExpanded] = useState(false)
   const selectionGuard = useSelectionGuard(onDisclosureChange)
   const spec = toolPresentations[item.name]
-  const tasks = useBackgroundTasks(sessionId, spec?.tracksLiveTasks === true)
-  const { status, shown } = toolDisplay(item, tasks)
   const input = asRecord(item.args)
+  const isTaskAction = item.name === 'bash' && Boolean(input.task_action)
+  const tasks = useBackgroundTasks(sessionId, spec?.tracksLiveTasks === true && !isTaskAction)
+  const { status, shown } = toolDisplay(item, tasks)
   const argument = spec?.argument?.(input) ?? null
   const filePath = spec?.fileArg && argument?.trim() ? argument : null
   const title = spec?.title ?? item.name
@@ -186,7 +187,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
       </button>
       <Disclosure open={expanded}><div className="activity-expanded">
         {shown.result?.durationMs !== undefined && <div className="tool-duration">耗时 {formatTurnDuration(shown.result.durationMs)}</div>}
-        <div className="timeline-body activity-output"><ToolOutput item={shown} spec={spec} filePath={filePath} command={item.name === 'bash' ? argument : null} cwd={cwd} />{sessionId && item.result?.images && <AttachedImages sessionId={sessionId} images={item.result.images} />}</div>
+        <div className="timeline-body activity-output"><ToolOutput item={shown} spec={spec} filePath={filePath} command={item.name === 'bash' && !isTaskAction ? argument : null} cwd={cwd} />{sessionId && item.result?.images && <AttachedImages sessionId={sessionId} images={item.result.images} />}</div>
       </div></Disclosure>
     </article>
   )
@@ -228,8 +229,16 @@ function ToolOutput({ item: fact, spec, filePath, command, cwd }: {
     const todos = parseTodos(input)
     if (todos !== null) return <TodoList todos={todos} />
   }
-  const output = fact.result?.output ?? ''
-  if (command !== null) return <CommandOutput command={command} output={output} />
+  const rawOutput = fact.result?.output ?? ''
+  if (command !== null) return <CommandOutput command={command} output={rawOutput} />
+  let output = rawOutput
+  if (background && rawOutput !== '') {
+    try {
+      output = JSON.stringify(JSON.parse(rawOutput), displayJson, 2)
+    } catch {
+      output = rawOutput
+    }
+  }
   if (spec?.diffOutput && filePath !== null && fact.status === 'completed') {
     const relPath = workspaceRelativePath(filePath, cwd)
     return <EditDiff path={filePath} output={output} onOpenFile={() => {

@@ -600,8 +600,10 @@ fn format_matched_line_bytes<'a>(raw: &'a [u8], matcher: &grep_regex::RegexMatch
     }
     let match_char_mid =
         grep_matcher::Matcher::find(matcher, text.as_bytes()).ok().flatten().map_or(0, |m| {
-            let start_c = text[..m.start().min(text.len())].chars().count();
-            let end_c = text[..m.end().min(text.len())].chars().count();
+            let start = text.floor_char_boundary(m.start().min(text.len()));
+            let end = text.floor_char_boundary(m.end().min(text.len()));
+            let start_c = text[..start].chars().count();
+            let end_c = text[..end].chars().count();
             start_c.saturating_add(end_c) / 2
         });
     let start_c = match_char_mid

@@ -104,10 +104,22 @@ impl FileReadTracker {
         entry.stamp = stamp;
     }
 
-    /// Update the disk stamp after an edit/write WITHOUT wiping previously recorded read spans
-    /// or last-read snapshots (enabling compact diff-on-reread and avoiding false stale errors).
+    /// Update the disk stamp after an edit/write and invalidate verbatim read spans
+    /// (preventing false "Already in context" on same-tick NTFS edits) while keeping
+    /// `last_read_text` intact for compact diff-on-reread.
     pub(crate) fn record_edit(&self, key: String, metadata: &std::fs::Metadata) {
-        self.record_metadata(key, metadata);
+        let stamp = FileStamp::from_metadata(metadata);
+        let mut state = self.state.lock().expect("file read tracker lock poisoned");
+        let entry = state.files.entry(key).or_insert_with(|| TrackedFile {
+            stamp,
+            read_stamp: None,
+            spans: Vec::new(),
+            last_read_text: None,
+            snapshot_seq: 0,
+        });
+        entry.stamp = stamp;
+        entry.read_stamp = None;
+        entry.spans.clear();
     }
 
     pub(crate) fn record_read_span_and_snapshot(

@@ -686,14 +686,22 @@ pub(super) fn spill_to_disk(content: &str, output_directory: &Path) -> String {
     spill_note_from_result(SpillWriter::create(output_directory, content).as_ref())
 }
 
-pub(crate) fn format_head_bounded(content: &str, output_directory: &Path) -> String {
+pub(super) struct HeadBoundedOutput {
+    pub(super) display: String,
+    pub(super) spill_note: Option<String>,
+}
+
+pub(super) fn format_head_bounded_with_spill(content: &str, output_directory: &Path) -> HeadBoundedOutput {
     let total_lines = count_lines(content);
     if total_lines <= WEB_MAX_LINES && content.len() <= WEB_MAX_BYTES {
-        return content.to_string();
+        return HeadBoundedOutput {
+            display: content.to_string(),
+            spill_note: None,
+        };
     }
     let head = truncate_lines(content, false, WEB_MAX_LINES, WEB_MAX_BYTES);
     if !head.partial_line && head.output_lines >= total_lines {
-        return head.content;
+        return HeadBoundedOutput { display: head.content, spill_note: None };
     }
     let spill_note = spill_note_from_result(SpillWriter::create(output_directory, content).as_ref());
     let summary = if head.partial_line {
@@ -715,5 +723,10 @@ pub(crate) fn format_head_bounded(content: &str, output_directory: &Path) -> Str
             head.output_lines + 1,
         )
     };
-    format!("{}\n\n{summary}\n\n{spill_note}", head.content)
+    let display = format!("{}\n\n{summary}\n\n{spill_note}", head.content);
+    HeadBoundedOutput { display, spill_note: Some(spill_note) }
+}
+
+pub(crate) fn format_head_bounded(content: &str, output_directory: &Path) -> String {
+    format_head_bounded_with_spill(content, output_directory).display
 }

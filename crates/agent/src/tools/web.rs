@@ -207,20 +207,17 @@ pub(super) async fn execute_fetch(
 
 fn cap_web_model_output(
     full_raw: &str,
-    bounded_display: &str,
+    bounded: &super::output::HeadBoundedOutput,
     output_directory: &Path,
     max_model_bytes: usize,
 ) -> String {
-    if full_raw.len() <= max_model_bytes && bounded_display.len() <= max_model_bytes {
-        return bounded_display.to_owned();
+    if full_raw.len() <= max_model_bytes && bounded.display.len() <= max_model_bytes {
+        return bounded.display.clone();
     }
-    let existing_spill = bounded_display
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with(super::FULL_OUTPUT_PREFIX))
-        .map(|line| line.trim().to_owned());
-    let spill_line =
-        existing_spill.unwrap_or_else(|| super::output::spill_to_disk(full_raw, output_directory));
+    let spill_line = bounded
+        .spill_note
+        .clone()
+        .unwrap_or_else(|| super::output::spill_to_disk(full_raw, output_directory));
     let mut cut = full_raw.floor_char_boundary(max_model_bytes.min(full_raw.len()));
     if let Some(nl) = full_raw[..cut].rfind('\n')
         && nl >= cut / 2
@@ -236,9 +233,9 @@ fn cap_web_model_output(
 
 async fn bound_output(content: String, output_directory: PathBuf, max_model_bytes: usize) -> ToolExecution {
     let (model_text, bounded_display) = tokio::task::spawn_blocking(move || {
-        let bounded_display = super::output::format_head_bounded(&content, &output_directory);
-        let model_text = cap_web_model_output(&content, &bounded_display, &output_directory, max_model_bytes);
-        (model_text, bounded_display)
+        let bounded = super::output::format_head_bounded_with_spill(&content, &output_directory);
+        let model_text = cap_web_model_output(&content, &bounded, &output_directory, max_model_bytes);
+        (model_text, bounded.display)
     })
     .await
     .expect("web output formatting completes while the runtime is running");

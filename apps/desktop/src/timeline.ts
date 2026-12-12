@@ -288,7 +288,11 @@ export function formatClock(value: string, includeDate = false): string {
 }
 
 export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = []) {
-  const id = item.name === 'bash' ? item.result?.backgroundTaskId ?? null : null
+  const hasTaskAction = item.name === 'bash'
+    && typeof item.args === 'object'
+    && item.args !== null
+    && Boolean((item.args as Record<string, unknown>).task_action)
+  const id = item.name === 'bash' && !hasTaskAction ? item.result?.backgroundTaskId ?? null : null
   const task = id ? tasks.find(task => task.taskId === id) : undefined
   const status: ToolStatus = task ? task.state.status === 'running' ? 'running'
     : task.state.status === 'stopped' || task.state.status === 'interrupted' ? 'interrupted'

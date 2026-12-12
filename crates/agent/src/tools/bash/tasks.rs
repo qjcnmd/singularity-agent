@@ -169,7 +169,7 @@ impl BashTasks {
         if signal.is_cancelled() {
             return error_result(ABORTED_MESSAGE);
         }
-        self.take_output(task_id).unwrap_or_else(error_result)
+        self.take_output(task_id, false).unwrap_or_else(error_result)
     }
 
     pub(crate) fn completion_message(&self, task_id: &str) -> Result<String, String> {
@@ -183,8 +183,8 @@ impl BashTasks {
         ))
     }
 
-    fn take_output(&self, task_id: &str) -> Result<ToolExecution, String> {
-        Ok(task_result(&self.task(task_id)?, true))
+    fn take_output(&self, task_id: &str, track_live_task: bool) -> Result<ToolExecution, String> {
+        Ok(task_result(&self.task(task_id)?, true, track_live_task))
     }
 
     pub async fn stop(self: &Arc<Self>, task_id: &str) -> Result<(), String> {
@@ -193,7 +193,7 @@ impl BashTasks {
 
     pub(crate) async fn tool_stop(self: &Arc<Self>, task_id: &str) -> ToolExecution {
         match self.stop_task(task_id).await {
-            Ok(task) => task_result(&task, false),
+            Ok(task) => task_result(&task, false, false),
             Err(error) => error_result(error),
         }
     }
@@ -334,7 +334,7 @@ impl BashTasks {
             self.clone().run_background(entry, process).await;
             let manager = Arc::clone(self);
             let id = task_id.clone();
-            let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id))
+            let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
                 .await
                 .expect("bash output read completes while the runtime is running")
                 .unwrap_or_else(error_result);
@@ -343,7 +343,7 @@ impl BashTasks {
         }
         let manager = Arc::clone(self);
         let id = task_id.clone();
-        let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id))
+        let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
             .await
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
