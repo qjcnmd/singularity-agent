@@ -65,14 +65,7 @@ impl PrefixCache {
 }
 
 impl RequestContext {
-    pub(super) async fn ensure_definitions(
-        &mut self,
-        on_event: &mut (dyn FnMut(AgentEvent) + Send),
-        cancellation: &CancellationToken,
-    ) -> Result<()> {
-        if self.definitions.is_some() {
-            return Ok(());
-        }
+    pub(super) async fn check_idle_cold(&mut self) -> Result<bool> {
         let (idle_cold, idle_cleared) = with_writer_async(&self.session, |writer| {
             let cold = context::is_session_idle_cold(writer.data(), &app_core::now_iso());
             let cleared = if cold {
@@ -89,6 +82,18 @@ impl RequestContext {
         if idle_cold {
             self.prefix_cache.invalidate();
         }
+        Ok(idle_cold)
+    }
+
+    pub(super) async fn ensure_definitions(
+        &mut self,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        if self.definitions.is_some() {
+            return Ok(());
+        }
+        let _ = self.check_idle_cold().await?;
         if let Some(locked) = self.prefix_cache.get() {
             on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
             self.registry = locked.registry;
@@ -150,10 +155,15 @@ impl RequestContext {
         let tools = definitions.tools.clone();
         let mut messages = definitions.messages.clone();
         let model = self.provider.model_configuration();
+        let image_cache = std::sync::Arc::clone(&self.image_cache);
         let (request, input_tokens) = tokio::task::spawn_blocking(move || {
             let input_tokens = prepared.input_tokens;
             messages.extend(prepared.messages);
-            let images = context::load_images(&mut messages, &prepared.image_directory)?;
+            let images = context::load_images(&mut messages, &prepared.image_directory, &image_cache)?;
+            image_cache
+                .lock()
+                .expect("image cache lock poisoned")
+                .retain(|id, _| images.contains_key(id));
             Ok::<_, std::io::Error>((
                 ModelTurnRequest {
                     messages,

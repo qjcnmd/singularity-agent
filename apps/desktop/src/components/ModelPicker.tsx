@@ -1,8 +1,10 @@
-import { EffortSlider } from './EffortSlider'
-import { useEffect, useId, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Check } from 'lucide-react'
+
+const EffortSlider = lazy(() => import('./EffortSlider').then(module => ({ default: module.EffortSlider })))
 import { usePopoverFocus, focusableElements, navigateList } from '../interactions'
 import { sortReasoningVariants, selectedModel } from '../models'
+import { selectedSessionPhase } from '../sessionState'
 import type { ModelSelection, ModelConfigurationInput, RedactedProvider } from '../protocol'
 import { actionOrigin, appStore, pendingKey, type AppState } from '../appStore'
 
@@ -12,8 +14,10 @@ interface ModelChoice {
 }
 
 interface ModelPickerProps {
-  state: Pick<AppState, 'bootstrap' | 'session' | 'selectedWorkspaceRoot' | 'selectedSessionId' | 'pendingActions'>
+  state: Pick<AppState, 'bootstrap' | 'session' | 'liveSessions' | 'selectedWorkspaceRoot' | 'selectedSessionId' | 'pendingActions'>
 }
+
+const modelFocusOrder = ['.sg-option[aria-pressed=true]', '.sg-menu button:not(:disabled)'] as const
 
 export function ModelPicker({ state }: ModelPickerProps) {
   const selection = appStore.modelSelection()
@@ -25,6 +29,8 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
   selection: ModelSelection | null
 }) {
   const [open, setOpen] = useState(false)
+  const [effortMounted, setEffortMounted] = useState(false)
+  if (open && !effortMounted) setEffortMounted(true)
   const popupId = useId()
   const popup = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -32,7 +38,8 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
   const placePopover = (node: HTMLElement) => {
     const rect = trigger.current?.getBoundingClientRect()
     if (!rect) return
-    const width = parseFloat(getComputedStyle(node).width)
+    const measured = node.getBoundingClientRect().width || parseFloat(getComputedStyle(node).width) || 244
+    const width = Math.min(measured, window.innerWidth - 16)
     node.style.left = `${Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8)}px`
     node.style.bottom = `${window.innerHeight - rect.top + 8}px`
   }
@@ -50,6 +57,10 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
     setPreviewIndex(null)
   }, [selection, open])
 
+  useLayoutEffect(() => {
+    if (open && popup.current) placePopover(popup.current)
+  }, [open, state.bootstrap?.modelCatalog])
+
   useEffect(() => {
     if (!open) return
     const onResize = () => { if (popup.current) placePopover(popup.current) }
@@ -60,14 +71,13 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
   const sessionId = state.selectedSessionId
   const origin = actionOrigin.session(sessionId)
   const pending = state.pendingActions.has(pendingKey('session.updateSettings', origin))
+  const busy = sessionId !== null && selectedSessionPhase(state) !== 'idle'
+  const switchingDisabled = pending || busy
 
-  usePopoverFocus(
-    open,
-    popup,
-    '.sg-option[aria-pressed=true], .sg-menu button:not(:disabled)',
-  )
+  usePopoverFocus(open, popup, modelFocusOrder)
 
   const chooseModel = async (choice: ModelChoice) => {
+    if (switchingDisabled) return
     const nextVariants = sortReasoningVariants(choice.model.reasoningVariants)
     const effort = nextVariants.length === 0
       ? null
@@ -80,6 +90,7 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
   }
 
   const chooseEffort = async (position: number) => {
+    if (switchingDisabled) return
     const index = Math.round(position)
     const variant = variants[index]
     if (currentChoice === undefined || variant === undefined) return
@@ -130,11 +141,13 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
           if (event.newState === 'open') placePopover(event.currentTarget)
         }}
         onToggle={event => {
-          setOpen(event.newState === 'open')
+          const isOpen = event.newState === 'open'
+          if (isOpen) placePopover(event.currentTarget)
+          setOpen(isOpen)
         }}
       >
         <div className="sg-card">
-          <div className="sg-menu" role="dialog" aria-label="模型与推理等级">
+          <div className="sg-menu" role="dialog" aria-label="模型与推理强度">
             <div className="sg-modelView">
               <div className="sg-groups">
                 {providers.length === 0 && <p className="candidate-message">尚未配置模型</p>}
@@ -153,7 +166,8 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
                             key={model.modelId}
                             type="button"
                             aria-pressed={isSelected}
-                            disabled={pending}
+                            disabled={switchingDisabled}
+                            title={busy ? '对话进行中，暂不可切换模型' : undefined}
                             className="sg-option"
                             onClick={() => { void chooseModel({ provider, model }) }}
                           >
@@ -169,14 +183,16 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
                 ))}
               </div>
             </div>
-            {hasEffort && (
+            {hasEffort && effortMounted && (
               <div className="sg-effortDivider">
-                <EffortSlider
-                  variants={variants}
-                  selectedIndex={sliderIndex}
-                  disabled={pending || (variants.length === 1 && resolvedIndex === 0)}
-                  onCommit={index => { void chooseEffort(index) }}
-                />
+                <Suspense fallback={null}>
+                  <EffortSlider
+                    variants={variants}
+                    selectedIndex={sliderIndex}
+                    disabled={switchingDisabled || (variants.length === 1 && resolvedIndex === 0)}
+                    onCommit={index => { void chooseEffort(index) }}
+                  />
+                </Suspense>
               </div>
             )}
           </div>

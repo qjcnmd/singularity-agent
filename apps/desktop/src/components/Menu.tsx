@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { focusableElements, navigateList } from '../interactions'
 
-export interface MenuEntry {
+interface MenuEntry {
   id: string
   label: string
   icon?: ReactNode

@@ -25,12 +25,19 @@ fn can_start_tool(
         ToolConcurrency::PathRead(path) => !in_flight.values().any(|(_, _, active)| {
             matches!(active, ToolConcurrency::PathWrite(paths) if paths.iter().any(|p| p == path))
         }),
+        ToolConcurrency::WorkspaceRead => {
+            !in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::PathWrite(_)))
+        }
+        ToolConcurrency::Serial => {
+            !in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::Serial))
+        }
         ToolConcurrency::PathWrite(paths) => !in_flight.values().any(|(_, _, active)| match active {
             ToolConcurrency::PathRead(read_path) => paths.iter().any(|p| p == read_path),
+            ToolConcurrency::WorkspaceRead => true,
             ToolConcurrency::PathWrite(write_paths) => {
                 paths.iter().any(|p| write_paths.iter().any(|w| w == p))
             }
-            ToolConcurrency::Parallel | ToolConcurrency::GlobalBarrier => false,
+            ToolConcurrency::Parallel | ToolConcurrency::Serial | ToolConcurrency::GlobalBarrier => false,
         }),
     }
 }

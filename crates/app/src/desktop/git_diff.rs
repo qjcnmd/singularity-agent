@@ -65,8 +65,13 @@ pub(crate) fn changed_files(cwd: &Path) -> io::Result<Vec<ChangedFile>> {
     let Some(git) = git_binary() else {
         return Ok(Vec::new());
     };
-    let DiffAndUntracked { untracked: untracked_res, diff: diff_res } =
-        run_diff_and_untracked(git, cwd, DIFF_SUMMARY_ARGS, ".", None);
+    let (untracked_res, diff_res) = std::thread::scope(|scope| {
+        let diff_handle = scope
+            .spawn(|| run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."], None));
+        let untracked = ls_untracked(git, cwd, ".");
+        let diff = diff_handle.join().expect("git diff worker thread completes");
+        (untracked, diff)
+    });
     let Some(untracked_out) = untracked_res? else {
         return Ok(Vec::new());
     };
@@ -148,17 +153,22 @@ enum SingleDiff {
 }
 
 fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff> {
-    let DiffAndUntracked { untracked: untracked_res, diff: diff_res } =
-        run_diff_and_untracked(git, cwd, DIFF_PATCH_ARGS, rel, Some(MAX_PATCH_STDOUT_BYTES));
-    let Some(untracked) = untracked_res? else {
-        return Ok(SingleDiff::NotGitRepo);
-    };
-    let Some((out, truncated)) = diff_res? else {
+    let Some((out, truncated)) = run_git_diff_with_empty_tree_fallback(
+        git,
+        cwd,
+        DIFF_PATCH_ARGS,
+        &["--", rel],
+        Some(MAX_PATCH_STDOUT_BYTES),
+    )?
+    else {
         return Ok(SingleDiff::NotGitRepo);
     };
     if !out.is_empty() || truncated {
         return Ok(SingleDiff::Output(format_git_diff(&String::from_utf8_lossy(&out), truncated)));
     }
+    let Some(untracked) = ls_untracked(git, cwd, rel)? else {
+        return Ok(SingleDiff::NotGitRepo);
+    };
     if !untracked.is_empty() {
         return match read_regular_bounded(&cwd.join(rel), MAX_UNTRACKED_BYTES)? {
             Some((bytes, truncated)) => Ok(SingleDiff::Output(format_untracked_bytes(&bytes, truncated))),
@@ -166,28 +176,6 @@ fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff>
         };
     }
     Ok(SingleDiff::Empty)
-}
-
-struct DiffAndUntracked {
-    untracked: io::Result<Option<Vec<u8>>>,
-    diff: io::Result<Option<(Vec<u8>, bool)>>,
-}
-
-fn run_diff_and_untracked(
-    git: &Path,
-    cwd: &Path,
-    mode_args: &[&str],
-    target: &str,
-    stdout_limit: Option<usize>,
-) -> DiffAndUntracked {
-    std::thread::scope(|scope| {
-        let diff_handle = scope.spawn(|| {
-            run_git_diff_with_empty_tree_fallback(git, cwd, mode_args, &["--", target], stdout_limit)
-        });
-        let untracked = ls_untracked(git, cwd, target);
-        let diff = diff_handle.join().expect("git diff worker thread completes");
-        DiffAndUntracked { untracked, diff }
-    })
 }
 
 #[cfg(windows)]

@@ -40,8 +40,11 @@ function ComposerView() {
   const draftKey = appStore.draftKey()
   const pendingQuestion = state.session?.runtime.pendingQuestion
   const inputDisabled = draftKey === null || state.drafts === null
-  const attachmentInput = useAttachmentInput(images => { if (draftKey !== null) appStore.setImages(draftKey, images, true) },
-    paths => { if (draftKey !== null) appStore.setFiles(draftKey, paths, true) }, inputDisabled || !!pendingQuestion)
+  const attachmentInput = useAttachmentInput(
+    (key, images) => appStore.setImages(key, images, true),
+    (key, paths) => appStore.setFiles(key, paths, true),
+    inputDisabled || !!pendingQuestion,
+  )
   const phase = selectedSessionPhase(state)
   const busy = phase === 'running' || phase === 'compacting' || phase === 'stopping'
   const [caret, setCaret] = useState(draft.length)
@@ -238,6 +241,7 @@ function ComposerView() {
             }
           }}
           rows={1}
+          placeholder="输入任务或 / 调用技能"
           aria-label="任务说明"
           aria-controls={showCandidateSurface ? 'composer-suggestions' : undefined}
           aria-activedescendant={showCandidateSurface && suggestions.length > 0 ? `composer-suggestion-${suggestionIndex}` : undefined}

@@ -251,6 +251,9 @@ impl Conversation {
 
     pub(crate) fn invalidate_prefix(&self) {
         self.resources.prefix_cache.invalidate();
+        let _ = self.mailbox.send(Command::Run(Box::new(|actor| {
+            actor.view.context = None;
+        })));
     }
 
     pub(crate) async fn rewind(

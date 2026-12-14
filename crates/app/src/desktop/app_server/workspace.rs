@@ -24,8 +24,8 @@ impl AppServer {
     ) -> Result<AppBootstrap, RpcError> {
         let app = Arc::clone(self);
         let mut snapshot = blocking(move || {
-            let model_catalog = app.models.redacted_catalog();
             let revision = app.revision();
+            let model_catalog = app.models.redacted_catalog();
             let workspaces = app.store.list_workspaces().map_err(storage_error)?;
             let threads = app.store.list_threads().map_err(storage_error)?;
             let sessions_by_workspace = group_threads(&workspaces, threads);

@@ -6,17 +6,57 @@ export type LiveSessionState = Pick<SessionRuntime, 'phase' | 'failure'> & {
   backgroundTasks: SessionReadResult['backgroundTasks']
   revision: number
 }
+export type TextDeltaFrame = Extract<StreamEnvelope, { type: 'turn_event' }> & {
+  payload: Extract<Extract<StreamEnvelope, { type: 'turn_event' }>['payload'], { method: 'item/textDelta' }>
+}
 type LiveSessionUpdate = Pick<LiveSessionState, 'phase' | 'failure'> & Partial<SessionRuntime> & Partial<Pick<LiveSessionState, 'backgroundTasks'>>
+
+export function coalesceTextDelta(
+  state: Pick<SyncState, 'revision' | 'liveSessions'>,
+  pending: TextDeltaFrame | null,
+  frame: TextDeltaFrame,
+): { action: 'drop' | 'merge' | 'replace' | 'passthrough'; next: TextDeltaFrame | null } {
+  const baseRevision = Math.max(
+    pending?.revision ?? 0,
+    state.revision,
+    state.liveSessions[frame.sessionId]?.revision ?? 0,
+  )
+  if (frame.revision <= baseRevision) return { action: 'drop', next: pending }
+  const payload = frame.payload
+  if (state.liveSessions[frame.sessionId]?.phase !== payload.phase) {
+    return { action: 'passthrough', next: null }
+  }
+  if (pending !== null
+    && pending.sessionId === frame.sessionId
+    && pending.payload.turnId === payload.turnId
+    && pending.payload.phase === payload.phase
+    && pending.payload.params.itemId === payload.params.itemId
+    && pending.payload.params.thinking === payload.params.thinking) {
+    return {
+      action: 'merge',
+      next: {
+        ...frame,
+        payload: {
+          ...payload,
+          params: { ...payload.params, delta: pending.payload.params.delta + payload.params.delta },
+        },
+      },
+    }
+  }
+  return { action: 'replace', next: { ...frame, payload } }
+}
 
 export interface SyncState {
   revision: number
   bootstrap: AppBootstrap | null
   session: SessionView | null
   liveSessions: Record<string, LiveSessionState>
+  modelCatalogRevision: number
+  summaryRevisions: Record<string, number>
 }
 
 export const initialSyncState = (): SyncState => ({
-  revision: 0, bootstrap: null, session: null, liveSessions: {},
+  revision: 0, bootstrap: null, session: null, liveSessions: {}, modelCatalogRevision: 0, summaryRevisions: {},
 })
 
 function acceptLiveSession(state: SyncState, sessionId: string, incoming: LiveSessionUpdate, revision: number, event?: TurnEventEnvelope): SyncState {
@@ -44,13 +84,59 @@ function acceptLiveSession(state: SyncState, sessionId: string, incoming: LiveSe
 
 function acceptBootstrap(state: SyncState, bootstrap: AppBootstrap): SyncState {
   if (state.bootstrap !== null && bootstrap.revision < state.bootstrap.revision) return state
-  const summary = Object.values(bootstrap.sessionsByWorkspace).flat().find(item => item.threadId === state.session?.summary.threadId)
-  return { ...state, bootstrap, session: state.session && summary ? { ...state.session, summary } : state.session }
+  const keepCatalog = state.bootstrap !== null && state.modelCatalogRevision > bootstrap.revision
+  const modelCatalogRevision = keepCatalog ? state.modelCatalogRevision : bootstrap.revision
+
+  let sessionsByWorkspace = bootstrap.sessionsByWorkspace
+  const nextSummaryRevisions: Record<string, number> = {}
+  if (state.bootstrap !== null) {
+    let patchedWorkspaces: Record<string, ThreadSummary[]> | null = null
+    for (const [wsKey, incomingList] of Object.entries(bootstrap.sessionsByWorkspace)) {
+      const prevList = state.bootstrap.sessionsByWorkspace[wsKey]
+      if (!prevList || prevList.length === 0) continue
+      const byId = new Map<string, ThreadSummary>()
+      for (const item of incomingList) byId.set(item.threadId, item)
+      let changed = false
+      for (const prevItem of prevList) {
+        const prevRev = state.summaryRevisions[prevItem.threadId]
+        if (prevRev !== undefined && prevRev > bootstrap.revision) {
+          byId.set(prevItem.threadId, prevItem)
+          nextSummaryRevisions[prevItem.threadId] = prevRev
+          changed = true
+        }
+      }
+      if (changed) {
+        patchedWorkspaces ??= { ...bootstrap.sessionsByWorkspace }
+        patchedWorkspaces[wsKey] = sortSessions([...byId.values()])
+      }
+    }
+    if (patchedWorkspaces !== null) sessionsByWorkspace = patchedWorkspaces
+  }
+
+  const mergedBootstrap: AppBootstrap = keepCatalog || sessionsByWorkspace !== bootstrap.sessionsByWorkspace
+    ? {
+      ...bootstrap,
+      modelCatalog: keepCatalog ? state.bootstrap!.modelCatalog : bootstrap.modelCatalog,
+      sessionsByWorkspace,
+    }
+    : bootstrap
+  const summary = Object.values(mergedBootstrap.sessionsByWorkspace).flat().find(item => item.threadId === state.session?.summary.threadId)
+  return {
+    ...state,
+    bootstrap: mergedBootstrap,
+    modelCatalogRevision,
+    summaryRevisions: nextSummaryRevisions,
+    session: state.session && summary ? { ...state.session, summary } : state.session,
+  }
 }
 
 export function acceptModelCatalog(state: SyncState, result: ModelCatalogResult): SyncState {
-  if (!state.bootstrap || result.revision < state.bootstrap.revision) return state
-  return { ...state, bootstrap: { ...state.bootstrap, modelCatalog: result.catalog } }
+  if (!state.bootstrap || result.revision < state.bootstrap.revision || result.revision < state.modelCatalogRevision) return state
+  return {
+    ...state,
+    modelCatalogRevision: result.revision,
+    bootstrap: { ...state.bootstrap, modelCatalog: result.catalog },
+  }
 }
 
 function sortSessions(sessions: ThreadSummary[]): ThreadSummary[] {
@@ -60,11 +146,14 @@ function sortSessions(sessions: ThreadSummary[]): ThreadSummary[] {
 function acceptSummary(state: SyncState, summary: ThreadSummary, revision: number): SyncState {
   const bootstrap = state.bootstrap
   if (!bootstrap || revision <= bootstrap.revision) return state
+  const prevRev = state.summaryRevisions[summary.threadId]
+  if (prevRev !== undefined && revision < prevRev) return state
   const workspaceRoot = workspaceKey(summary.cwd)
   if (!(workspaceRoot in bootstrap.sessionsByWorkspace)) return state
   const sessions = bootstrap.sessionsByWorkspace[workspaceRoot] ?? []
   return {
     ...state,
+    summaryRevisions: { ...state.summaryRevisions, [summary.threadId]: revision },
     session: state.session?.summary.threadId === summary.threadId ? { ...state.session, summary } : state.session,
     bootstrap: {
       ...bootstrap,
@@ -112,7 +201,14 @@ export function resetBaseline(bootstrap: AppBootstrap): SyncState {
       { revision: 0, ...status, backgroundTasks: [] },
     ]),
   )
-  return { revision: bootstrap.revision, bootstrap, session: null, liveSessions }
+  return {
+    revision: bootstrap.revision,
+    bootstrap,
+    session: null,
+    liveSessions,
+    modelCatalogRevision: bootstrap.revision,
+    summaryRevisions: {},
+  }
 }
 
 export function acceptSessionRead(state: SyncState, source: SessionReadResult): SyncState {

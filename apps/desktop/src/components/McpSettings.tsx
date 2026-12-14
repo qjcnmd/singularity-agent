@@ -1,4 +1,4 @@
-import { Pencil, Plus, Trash2, X } from 'lucide-react'
+import { X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { appStore } from '../appStore'
 import type { McpConnectionStatus, McpServerInput, McpServerState } from '../protocol'
@@ -22,6 +22,8 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
   const [editor, setEditor] = useState<McpServerInput | 'new' | null>(null)
   const [removing, setRemoving] = useState<McpServerInput | null>(null)
   const requestId = useRef(0)
+  const workspaceEpoch = useRef(0)
+  const reconnectIds = useRef(new Map<string, number>())
 
   const load = useCallback(async () => {
     const id = ++requestId.current
@@ -41,12 +43,18 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
   }, [workspaceRoot])
 
   useEffect(() => {
+    workspaceEpoch.current += 1
+    reconnectIds.current.clear()
+    setEditor(null)
+    setRemoving(null)
+    setExpanded(null)
     setLoading(true)
     setLoadError(null)
     setMutationError(null)
     void load()
     return () => {
       requestId.current += 1
+      workspaceEpoch.current += 1
     }
   }, [load])
 
@@ -60,17 +68,19 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
   }, [busy, loading, loadError, reconnecting, hasConnecting, servers, load])
 
   async function reconnect(serverId: string) {
-    const id = ++requestId.current
+    const epoch = workspaceEpoch.current
+    const id = (reconnectIds.current.get(serverId) ?? 0) + 1
+    reconnectIds.current.set(serverId, id)
     setReconnecting(count => count + 1)
     setServers(current => current.map(state => state.server.serverId === serverId
       ? { ...state, status: 'connecting', error: null, tools: [] } : state))
     try {
       const result = await appStore.transport.rpc('mcp.reconnect', { serverId, workspaceRoot })
-      if (id === requestId.current) {
+      if (epoch === workspaceEpoch.current && reconnectIds.current.get(serverId) === id) {
         setServers(current => current.map(state => state.server.serverId === serverId ? result : state))
       }
     } catch (error) {
-      if (id === requestId.current) {
+      if (epoch === workspaceEpoch.current && reconnectIds.current.get(serverId) === id) {
         setServers(current => current.map(state => state.server.serverId === serverId
           ? { ...state, status: 'failed', error: errorMessage(error, '连接 MCP 失败。'), tools: [] } : state))
       }
@@ -84,6 +94,8 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
     setBusy(true)
     setMutationError(null)
     const id = ++requestId.current
+    workspaceEpoch.current += 1
+    reconnectIds.current.clear()
     try {
       const servers = await action()
       if (id !== requestId.current) return false
@@ -112,42 +124,42 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
 
   return <section aria-label="MCP" aria-busy={loading}>
     {loadError && <p role="alert" className="form-error">{loadError} <button type="button" className="quiet-button" disabled={busy || loading} onClick={() => void retryLoad()}>重新读取</button></p>}
-    <div className="sg-provider-list">
+    <div className="settings-group">
       {servers.map(result => {
         const server = result.server
         const open = expanded === server.serverId
-        return <div className="sg-row-card" key={server.serverId}>
+        const transportLabel = server.transport.type === 'stdio' ? 'stdio' : 'HTTP'
+        const endpoint = server.transport.type === 'stdio' ? `${server.transport.command} ${server.transport.args.join(' ')}`.trim() : server.transport.url
+        return <div key={server.serverId}>
           <div className="sg-row-head mcp-row-head">
             <button type="button" className="sg-provider-toggle" aria-expanded={open} aria-controls={`mcp-tools-${server.serverId}`} onClick={() => setExpanded(open ? null : server.serverId)}>
               <span className="row-card-title">
-                <span className="row-card-head-line">
-                  <strong>{server.serverId}</strong>
-                  <span className="proto-tag">{server.transport.type === 'stdio' ? 'stdio' : 'HTTP'}</span>
-                </span>
-                <small className="mcp-endpoint-inline">{server.transport.type === 'stdio' ? `${server.transport.command} ${server.transport.args.join(' ')}`.trim() : server.transport.url}</small>
+                <strong>{server.serverId}</strong>
+                <small className="mcp-endpoint-inline">{transportLabel} · {endpoint}</small>
               </span>
-              <span className={`mcp-status-pill status-${result.status}`}>
+              <span className={`mcp-status status-${result.status}`}>
                 {result.status === 'connected' ? `${result.tools.length} 个工具` : connectionLabels[result.status]}
               </span>
               <ExpandChevron expanded={open} size={15} />
             </button>
-            <span className="sg-row-actions">
-              <button type="button" className="icon-button small" disabled={busy || loading} aria-label={`编辑 MCP ${server.serverId}`} title="编辑" onClick={() => { setMutationError(null); setEditor(server) }}><Pencil size={14} strokeWidth={1.6} aria-hidden="true" /></button>
-              <button type="button" className="icon-button small danger" disabled={busy || loading} aria-label={`删除 MCP ${server.serverId}`} title="删除" onClick={() => { setMutationError(null); setRemoving(server) }}><Trash2 size={14} strokeWidth={1.6} aria-hidden="true" /></button>
-            </span>
+            {open && <span className="sg-row-actions">
+              <button type="button" className="quiet-button" disabled={busy || loading} aria-label={`编辑 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setEditor(server) }}>编辑</button>
+              <button type="button" className="quiet-button danger" disabled={busy || loading} aria-label={`删除 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setRemoving(server) }}>删除</button>
+            </span>}
           </div>
-          <Disclosure open={open}><div id={`mcp-tools-${server.serverId}`} className="mcp-tools">
-            {result.error && <p role="alert" className="form-error">{result.error}</p>}
-            {result.status === 'failed' && <button type="button" className="secondary-button small" disabled={busy || loading} onClick={() => void reconnect(server.serverId)}>重试连接</button>}
-            {result.tools.length > 0 && <div className="mcp-tool-list">
-              {result.tools.map(tool => <div key={tool.name} className="mcp-tool"><strong>{tool.name}</strong>{tool.description && <p>{tool.description}</p>}</div>)}
-            </div>}
-          </div></Disclosure>
+          {(result.error || result.status === 'failed' || result.tools.length > 0) && (
+            <Disclosure open={open}><div id={`mcp-tools-${server.serverId}`} className="mcp-tools">
+              {result.error && <p role="alert" className="form-error">{result.error}</p>}
+              {result.status === 'failed' && <button type="button" className="secondary-button small" disabled={busy || loading} onClick={() => void reconnect(server.serverId)}>重试连接</button>}
+              {result.tools.length > 0 && <div className="mcp-tool-list">
+                {result.tools.map(tool => <div key={tool.name} className="mcp-tool"><strong>{tool.name}</strong>{tool.description && <p>{tool.description}</p>}</div>)}
+              </div>}
+            </div></Disclosure>
+          )}
         </div>
       })}
-      {!loading && !loadError && servers.length === 0 && <p className="sg-provider-empty">尚未配置 MCP 服务器。</p>}
+      <button type="button" className="settings-row settings-add" disabled={busy || loading} onClick={() => { setMutationError(null); setEditor('new') }}>添加 MCP</button>
     </div>
-    <button type="button" className="sg-add-card-btn" disabled={busy || loading} onClick={() => { setMutationError(null); setEditor('new') }}><Plus size={15} strokeWidth={1.7} aria-hidden="true" />添加 MCP</button>
     <Dialog open={editor !== null} onClose={closeEditor} labelledBy="mcp-editor-title" className="mcp-editor-modal">
       <header className="modal-header"><h2 id="mcp-editor-title">{editor === 'new' ? '添加 MCP' : '编辑 MCP'}</h2><button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={closeEditor}><X size={18} /></button></header>
       {editor !== null && <McpEditor key={editor === 'new' ? 'new' : editor.serverId} server={editor === 'new' ? undefined : editor} onCancel={closeEditor} busy={busy} error={mutationError} onSave={async server => {
@@ -207,48 +219,54 @@ function McpEditor({ server, busy, error, onSave, onCancel }: { server?: McpServ
 
   return <form className="sg-editor mcp-editor" onSubmit={event => void save(event)}>
     <fieldset className="mcp-editor-scroll" disabled={busy}>
-      <label className="sg-field"><span>名称</span><input className="input" aria-label="MCP 名称" required pattern="[A-Za-z0-9_\-]+" disabled={!!server} value={id} onChange={event => setId(event.target.value)} /></label>
+      <label className="sg-field"><span>名称</span><input className="input" data-autofocus={!server ? '' : undefined} aria-label="MCP 名称" required pattern="[A-Za-z0-9_\-]+" disabled={!!server} value={id} onChange={event => setId(event.target.value)} /></label>
       <label className="sg-field"><span>连接方式</span><select className="input" aria-label="MCP 连接方式" value={type} onChange={event => setType(event.target.value as typeof type)}><option value="stdio">本地进程（stdio）</option><option value="http">远程服务（Streamable HTTP）</option></select></label>
       {type === 'stdio' ? <>
-        <label className="sg-field"><span>命令</span><input className="input" aria-label="MCP 命令" required value={command} onChange={event => setCommand(event.target.value)} /></label>
-        <label className="sg-field"><span>参数（JSON 数组）</span><textarea className="input" aria-label="MCP 参数" rows={3} value={args} onChange={event => setArgs(event.target.value)} /></label>
+        <label className="sg-field"><span>命令</span><input className="input" data-autofocus={server ? '' : undefined} aria-label="MCP 命令" required value={command} onChange={event => setCommand(event.target.value)} /></label>
+        <label className="sg-field"><span>参数</span><textarea className="input" aria-label="MCP 参数" placeholder='["--flag", "value"]' rows={3} value={args} onChange={event => setArgs(event.target.value)} /></label>
         <label className="sg-field"><span>工作目录</span><input className="input" aria-label="MCP 工作目录" placeholder="默认使用项目目录" value={cwd} onChange={event => setCwd(event.target.value)} /></label>
-        <label className="sg-field"><span>环境变量（JSON 对象）</span><textarea className="input" aria-label="MCP 环境变量" rows={3} spellCheck={false} value={env} onChange={event => setEnv(event.target.value)} /></label>
+        <label className="sg-field"><span>环境变量</span><textarea className="input" aria-label="MCP 环境变量" placeholder='{"KEY": "VALUE"}' rows={3} spellCheck={false} value={env} onChange={event => setEnv(event.target.value)} /></label>
       </> : <>
-        <label className="sg-field"><span>服务地址</span><input className="input" aria-label="MCP 服务地址" type="url" required value={url} onChange={event => setUrl(event.target.value)} /></label>
-        <label className="sg-field"><span>请求头（JSON 对象）</span><textarea className="input" aria-label="MCP 请求头" rows={3} spellCheck={false} value={headers} onChange={event => setHeaders(event.target.value)} /></label>
+        <label className="sg-field"><span>服务地址</span><input className="input" data-autofocus={server ? '' : undefined} aria-label="MCP 服务地址" type="url" required value={url} onChange={event => setUrl(event.target.value)} /></label>
+        <label className="sg-field"><span>请求头</span><textarea className="input" aria-label="MCP 请求头" placeholder='{"Authorization": "Bearer ..."}' rows={3} spellCheck={false} value={headers} onChange={event => setHeaders(event.target.value)} /></label>
       </>}
       <div className="mcp-timeouts">
         <label className="sg-field">
-          <span>连接超时（秒）</span>
-          <input
-            className="input"
-            aria-label="MCP 连接超时"
-            type="number"
-            min={1}
-            step={1}
-            required
-            value={startup}
-            onChange={event => setStartup(event.target.value)}
-          />
+          <span>连接超时</span>
+          <span className="mcp-timeout-input">
+            <input
+              className="input"
+              aria-label="MCP 连接超时"
+              type="number"
+              min={1}
+              step={1}
+              required
+              value={startup}
+              onChange={event => setStartup(event.target.value)}
+            />
+            <span>秒</span>
+          </span>
         </label>
         <label className="sg-field">
-          <span>调用超时（秒）</span>
-          <input
-            className="input"
-            aria-label="MCP 调用超时"
-            type="number"
-            min={1}
-            step={1}
-            required
-            value={timeout}
-            onChange={event => setTimeout(event.target.value)}
-          />
+          <span>调用超时</span>
+          <span className="mcp-timeout-input">
+            <input
+              className="input"
+              aria-label="MCP 调用超时"
+              type="number"
+              min={1}
+              step={1}
+              required
+              value={timeout}
+              onChange={event => setTimeout(event.target.value)}
+            />
+            <span>秒</span>
+          </span>
         </label>
       </div>
       {(failure || error) && <p role="alert" className="form-error">{failure || error}</p>}
     </fieldset>
-    <footer><button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>取消</button><button type="submit" className="primary-button" disabled={busy}>{busy ? '保存中…' : '保存 MCP'}</button></footer>
+    <footer><button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>取消</button><button type="submit" className="primary-button" disabled={busy}>{busy ? '保存中…' : '保存'}</button></footer>
   </form>
 }
 

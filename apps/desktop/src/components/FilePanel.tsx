@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { FileText, RotateCw, X } from 'lucide-react'
+import { RotateCw, X } from 'lucide-react'
 import { appStore, useAppStore, type AppState, type FileTab } from '../appStore'
 import type { ChangedFile, SessionFileDiffResult, TextDocument } from '../protocol'
 import { errorMessage } from '../rpcClient'
@@ -148,15 +148,27 @@ function disambiguateWorkspaceLabel(cwd: string, allCwds: readonly string[]): st
   return selfSegments.join('/')
 }
 
-export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resizeHandle }: {
+export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resizeHandle, onHidePanel }: {
   hiddenForDrawer?: boolean
   resizeHandle?: ReactNode
+  onHidePanel?: () => void
 }) {
   const hasActive = useAppStore(['fileTabs', 'activeFileTab'], (previous, next) => (
     (previous.activeFileTab !== null && previous.fileTabs.some(item => item.id === previous.activeFileTab))
     === (next.activeFileTab !== null && next.fileTabs.some(item => item.id === next.activeFileTab))
   ))
   const isOpen = hasActive.activeFileTab !== null && hasActive.fileTabs.some(item => item.id === hasActive.activeFileTab)
+  useEffect(() => {
+    if (!isOpen || hiddenForDrawer) return
+    if (document.activeElement?.closest('.file-panel-shell')) return
+    const raf = requestAnimationFrame(() => {
+      if (document.activeElement?.closest('.file-panel-shell')) return
+      document.querySelector<HTMLElement>('.file-panel [role="tab"][aria-selected="true"], .file-panel button:not(:disabled)')?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
+    // Only recover focus on first lazy mount when app.tsx's rAF fired before the chunk loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   if (!isOpen) return <div className="file-panel-shell is-collapsed" aria-hidden="true" inert />
   return (
     <div
@@ -165,12 +177,12 @@ export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resi
       inert={hiddenForDrawer}
     >
       {resizeHandle}
-      <FilePanelContent />
+      <FilePanelContent onHidePanel={onHidePanel} />
     </div>
   )
 })
 
-const FilePanelContent = memo(function FilePanelContent() {
+const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHidePanel?: () => void }) {
   const state = useAppStore(['fileTabs', 'activeFileTab', 'bootstrap', 'liveSessions', 'session'], (previous, next) => {
     if (previous.fileTabs !== next.fileTabs || previous.activeFileTab !== next.activeFileTab) return false
     if (next.activeFileTab === null) return true
@@ -239,17 +251,45 @@ const FilePanelContent = memo(function FilePanelContent() {
     setAttempt(value => value + 1)
   }
   const changesCwds = state.fileTabs.filter(tab => tab.mode === 'changes').map(tab => tab.cwd)
+  const handleTabListKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    if (tabs.length <= 1) return
+    const currentIndex = tabs.indexOf(document.activeElement as HTMLButtonElement)
+    if (currentIndex < 0) return
+    event.preventDefault()
+    const nextIndex = event.key === 'Home' ? 0
+      : event.key === 'End' ? tabs.length - 1
+      : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+    const nextTab = state.fileTabs[nextIndex]
+    if (nextTab) {
+      appStore.selectFile(nextTab.id)
+      tabs[nextIndex]?.focus()
+    }
+  }
   return <aside className="file-panel" aria-label="文件">
-    <div className="file-tabs" role="tablist" aria-label="打开的文件">
-      {state.fileTabs.map(tab => <TabButton key={tab.id} tab={tab} selected={tab.id === active.id} changesCwds={changesCwds} />)}
+    <div className="file-tabs-bar">
+      <div className="file-tabs" role="tablist" aria-label="打开的文件" onKeyDown={handleTabListKeyDown}>
+        {state.fileTabs.map(tab => (
+          <TabButton
+            key={tab.id}
+            tab={tab}
+            selected={tab.id === active.id}
+            changesCwds={changesCwds}
+            changesCount={tab.mode === 'changes' ? documents[tab.id]?.changes?.length : undefined}
+          />
+        ))}
+      </div>
+      {onHidePanel && (
+        <button type="button" className="icon-button small file-panel-close" aria-label="收起文件栏" title="收起文件栏" onClick={onHidePanel}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      )}
     </div>
     <div className="file-card">
       <div className="file-toolbar">
         {isChanges ? (
           <>
-            <span className="changes-toolbar-title">
-              {shownChanges ? `未提交改动 · ${shownChanges.length} 个文件` : '未提交改动'}
-            </span>
             <DiffCounts added={totalAdded} deleted={totalDeleted} />
             <button type="button" className="icon-button small changes-refresh" aria-label="刷新改动文件" title="刷新" onClick={retryActive}>
               <RotateCw size={13} strokeWidth={1.8} aria-hidden="true" />
@@ -369,65 +409,6 @@ const ChangedFilesView = memo(function ChangedFilesView({ files, workspaceRoot, 
   )
 })
 
-function FileTypeIcon({ path, status }: { path: string; status: ChangedFile['status'] }) {
-  const ext = pathExtension(path).toLowerCase()
-  const deleted = status === 'deleted'
-  if (ext === 'tsx' || ext === 'jsx') {
-    return (
-      <span className={`changes-file-icon${deleted ? ' is-deleted' : ' is-react'}`} aria-hidden="true">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
-          <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none" />
-          <ellipse cx="12" cy="12" rx="9.5" ry="3.8" />
-          <ellipse cx="12" cy="12" rx="9.5" ry="3.8" transform="rotate(60 12 12)" />
-          <ellipse cx="12" cy="12" rx="9.5" ry="3.8" transform="rotate(120 12 12)" />
-        </svg>
-      </span>
-    )
-  }
-  if (ext === 'ts' || ext === 'mts' || ext === 'cts') {
-    return (
-      <span className={`changes-file-icon changes-file-badge${deleted ? ' is-deleted' : ' is-ts'}`} aria-hidden="true">
-        TS
-      </span>
-    )
-  }
-  if (ext === 'js' || ext === 'mjs' || ext === 'cjs') {
-    return (
-      <span className={`changes-file-icon changes-file-badge${deleted ? ' is-deleted' : ' is-js'}`} aria-hidden="true">
-        JS
-      </span>
-    )
-  }
-  if (ext === 'css' || ext === 'scss') {
-    return (
-      <span className={`changes-file-icon${deleted ? ' is-deleted' : ' is-css'}`} aria-hidden="true">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
-          <path d="M5.5 2.5L4 13.5M11.5 2.5L10 13.5M2.5 6h11M2 10h11" />
-        </svg>
-      </span>
-    )
-  }
-  if (ext === 'rs') {
-    return (
-      <span className={`changes-file-icon changes-file-badge${deleted ? ' is-deleted' : ' is-rs'}`} aria-hidden="true">
-        RS
-      </span>
-    )
-  }
-  if (ext === 'json' || ext === 'toml' || ext === 'yaml' || ext === 'yml') {
-    return (
-      <span className={`changes-file-icon changes-file-badge${deleted ? ' is-deleted' : ' is-json'}`} aria-hidden="true">
-        {'{}'}
-      </span>
-    )
-  }
-  return (
-    <span className={`changes-file-icon${deleted ? ' is-deleted' : ' is-default'}`} aria-hidden="true">
-      <FileText size={14} strokeWidth={1.65} />
-    </span>
-  )
-}
-
 const ChangedFileItem = memo(function ChangedFileItem({
   file,
   isOpen,
@@ -460,7 +441,6 @@ const ChangedFileItem = memo(function ChangedFileItem({
         onFocus={() => onPrefetch(file.path)}
         onClick={() => onToggle(file.path)}
       >
-        <FileTypeIcon path={file.path} status={file.status} />
         <span className="changes-path">
           {dir && <span className="changes-dir">{dir}/</span>}
           <span className="changes-name">{name}</span>
@@ -521,13 +501,14 @@ const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refre
   )
 })
 
-const TabButton = memo(function TabButton({ tab, selected, changesCwds }: { tab: FileTab; selected: boolean; changesCwds: readonly string[] }) {
+const TabButton = memo(function TabButton({ tab, selected, changesCwds, changesCount }: { tab: FileTab; selected: boolean; changesCwds: readonly string[]; changesCount?: number }) {
+  const baseLabel = tab.mode === 'changes' && changesCount !== undefined ? `${tab.title} (${changesCount})` : tab.title
   const label = tab.mode === 'changes' && changesCwds.length > 1
-    ? `${tab.title} · ${disambiguateWorkspaceLabel(tab.cwd, changesCwds)}`
-    : tab.title
+    ? `${baseLabel} · ${disambiguateWorkspaceLabel(tab.cwd, changesCwds)}`
+    : baseLabel
   const title = tab.mode === 'changes' ? `${tab.cwd} · 工作区改动文件` : tab.path
   return <div className="file-tab" data-selected={selected}>
-    <button type="button" role="tab" aria-selected={selected} title={title} onClick={() => appStore.selectFile(tab.id)}
+    <button type="button" role="tab" aria-selected={selected} tabIndex={selected ? 0 : -1} title={title} onClick={() => appStore.selectFile(tab.id)}
       onAuxClick={event => { if (event.button === 1) appStore.closeFile(tab.id) }}>{label}</button>
     <button type="button" className="file-tab-close" aria-label={`关闭 ${label}`} onClick={() => appStore.closeFile(tab.id)}><X size={13} /></button>
   </div>

@@ -1,53 +1,46 @@
 import { invoke } from '@tauri-apps/api/core'
 import { workspaceKey } from './workspace'
 import { workspaceName } from './copy'
-import { pop } from './motion'
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Composer } from './components/Composer'
 import { Conversation } from './components/Conversation'
-import { HeaderActions, RightInspector } from './components/RightRail'
+import { HeaderActions } from './components/HeaderActions'
 import { Sidebar, SidebarToggle } from './components/Sidebar'
 
 const Settings = lazy(() => import('./components/Settings').then(module => ({ default: module.Settings })))
+const FilePanel = lazy(() => import('./components/FilePanel').then(module => ({ default: module.FilePanel })))
+const RightInspector = lazy(() => import('./components/RightRail').then(module => ({ default: module.RightInspector })))
 
 import { hasInlineActionError, useAppStore, appStore } from './appStore'
-import { buildHistoryRows, buildTimeline, formatSessionMetrics } from './timeline'
+import { buildHistoryRows, buildTimeline } from './timeline'
 import { bubbleVariables } from './bubbleColors'
 import { clampFilePanelWidth } from './viewPersistence'
-import { FilePanel } from './components/FilePanel'
 import { sessionTitles } from './sessionTitle'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 
 export function App() {
-  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'activeFileTab', 'filePanelWidth', 'bootstrapLoad', 'settingsOpen', 'selectedWorkspaceRoot'])
+  const state = useAppStore(['theme', 'messageFontSize', 'accentColor', 'sidebarCollapsed', 'sidebarWidth', 'fileTabs', 'activeFileTab', 'filePanelHidden', 'filePanelWidth', 'bootstrapLoad', 'settingsOpen', 'selectedWorkspaceRoot'])
   const [settingsMounted, setSettingsMounted] = useState(state.settingsOpen)
   if (state.settingsOpen && !settingsMounted) setSettingsMounted(true)
+  const [filePanelMounted, setFilePanelMounted] = useState(state.fileTabs.length > 0)
+  if (state.fileTabs.length > 0 && !filePanelMounted) setFilePanelMounted(true)
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
-  const [filePanelHidden, setFilePanelHidden] = useState(false)
-  const lastWorkspaceRef = useRef(state.selectedWorkspaceRoot)
-  if (state.selectedWorkspaceRoot !== lastWorkspaceRef.current) {
-    lastWorkspaceRef.current = state.selectedWorkspaceRoot
-    if (!filePanelHidden) setFilePanelHidden(true)
-  }
-  const activeTabOpened = state.fileTabs.find(tab => tab.id === state.activeFileTab)?.opened ?? 0
-  const lastTabSignal = useRef(`${state.activeFileTab ?? ''}:${activeTabOpened}:${state.fileTabs.length}`)
-  const currentTabSignal = `${state.activeFileTab ?? ''}:${activeTabOpened}:${state.fileTabs.length}`
-  if (currentTabSignal !== lastTabSignal.current) {
-    lastTabSignal.current = currentTabSignal
-    if (filePanelHidden) setFilePanelHidden(false)
-  }
+  const [compactDrawerOpen, setCompactDrawerOpen] = useState(false)
 
   const compact = viewportWidth <= 760
-  const compactDrawerOpen = compact && !state.sidebarCollapsed
-  const filePanelVisible = state.fileTabs.length > 0 && !filePanelHidden && !compactDrawerOpen
-  const lastOpenedTabSignal = useRef(currentTabSignal)
+  if (!compact && compactDrawerOpen) setCompactDrawerOpen(false)
+  const drawerOpen = compact && compactDrawerOpen
+  const filePanelVisible = state.fileTabs.length > 0 && !state.filePanelHidden && !drawerOpen
+  const filePanelOverlay = filePanelVisible && viewportWidth < 960
+  const activeTabOpened = state.fileTabs.find(tab => tab.id === state.activeFileTab)?.opened ?? 0
+  const openedTabSignal = state.filePanelHidden ? '' : `${state.activeFileTab ?? ''}:${activeTabOpened}`
+  const lastOpenedTabSignal = useRef(openedTabSignal)
   useEffect(() => {
-    if (currentTabSignal === lastOpenedTabSignal.current) return
-    lastOpenedTabSignal.current = currentTabSignal
-    if (state.fileTabs.length > 0 && window.innerWidth <= 760 && !appStore.getSnapshot().sidebarCollapsed) {
-      appStore.toggleSidebar()
+    if (openedTabSignal === lastOpenedTabSignal.current) return
+    lastOpenedTabSignal.current = openedTabSignal
+    if (openedTabSignal !== '' && state.fileTabs.length > 0 && window.innerWidth <= 760) {
+      setCompactDrawerOpen(false)
     }
-  }, [currentTabSignal, state.fileTabs.length])
+  }, [openedTabSignal, state.fileTabs.length])
   const hydrated = state.bootstrapLoad.status === 'idle'
   const readyToShow = state.bootstrapLoad.status !== 'loading'
   const shown = useRef(false)
@@ -68,31 +61,83 @@ export function App() {
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
+  const prevDrawerOpen = useRef(false)
   useEffect(() => {
-    if (!compactDrawerOpen) return
+    const wasOpen = prevDrawerOpen.current
+    prevDrawerOpen.current = drawerOpen
+    if (drawerOpen && !wasOpen) {
+      const raf = requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>('#left-sidebar button:not(:disabled)')?.focus({ preventScroll: true })
+      })
+      return () => cancelAnimationFrame(raf)
+    }
+    if (!drawerOpen && wasOpen && compact) {
+      const active = document.activeElement
+      if (!active || active === document.body || active.closest('#left-sidebar')) {
+        const raf = requestAnimationFrame(() => {
+          document.querySelector<HTMLButtonElement>('.sidebar-fixed-toggle')?.focus({ preventScroll: true })
+        })
+        return () => cancelAnimationFrame(raf)
+      }
+    }
+  }, [drawerOpen, compact])
+  useEffect(() => {
+    if (!drawerOpen) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       if (document.querySelector(':modal, :popover-open')) return
       event.preventDefault()
-      appStore.toggleSidebar()
-      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.sidebar-fixed-toggle')?.focus())
+      setCompactDrawerOpen(false)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [compactDrawerOpen])
+  }, [drawerOpen])
+  const filePanelOpenerRef = useRef<HTMLElement | null>(null)
+  const prevFilePanelVisible = useRef(false)
+  useLayoutEffect(() => {
+    const wasVisible = prevFilePanelVisible.current
+    prevFilePanelVisible.current = filePanelVisible
+    if (filePanelVisible && !wasVisible) {
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (active && active !== document.body && !active.closest('.file-panel-shell')) {
+        filePanelOpenerRef.current = active.closest('.inspector-panel')
+          ? document.querySelector<HTMLElement>('.header-panel-toggle')
+          : active
+      } else {
+        filePanelOpenerRef.current = document.querySelector<HTMLElement>('.header-panel-toggle')
+      }
+      const raf = requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>('.file-panel [role="tab"][aria-selected="true"], .file-panel button:not(:disabled)')?.focus({ preventScroll: true })
+      })
+      return () => cancelAnimationFrame(raf)
+    }
+    if (!filePanelVisible && wasVisible && !drawerOpen) {
+      const active = document.activeElement
+      if (!active || active === document.body || active.closest('.file-panel-shell')) {
+        const opener = filePanelOpenerRef.current
+        const raf = requestAnimationFrame(() => {
+          const target = opener && opener.isConnected && !opener.closest('[inert], [aria-hidden="true"]')
+            ? opener
+            : document.querySelector<HTMLElement>('.header-panel-toggle')
+          target?.focus({ preventScroll: true })
+        })
+        return () => cancelAnimationFrame(raf)
+      }
+    }
+  }, [filePanelVisible, drawerOpen])
   useEffect(() => {
     if (!filePanelVisible) return
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null
       if (!target) return
       if (target.closest('.file-panel-shell, .composer-region, .header-actions, .inspector-panel, .turn-changes-card, .file-link, .skill-link, :modal, :popover-open')) return
-      setFilePanelHidden(true)
+      appStore.setFilePanelHidden(true)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       if (document.querySelector(':modal, :popover-open')) return
       event.preventDefault()
-      setFilePanelHidden(true)
+      appStore.setFilePanelHidden(true)
     }
     document.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
@@ -110,42 +155,53 @@ export function App() {
   } as CSSProperties), [sidebarCol, state.sidebarWidth, clampedFilePanelWidth])
 
   const handleToggleFilePanel = useCallback(() => {
-    if (window.innerWidth <= 760 && !appStore.getSnapshot().sidebarCollapsed) {
-      appStore.toggleSidebar()
-      setFilePanelHidden(false)
+    if (window.innerWidth <= 760) {
+      setCompactDrawerOpen(false)
+      appStore.setFilePanelHidden(false)
       return
     }
-    setFilePanelHidden(current => !current)
+    appStore.setFilePanelHidden(!appStore.getSnapshot().filePanelHidden)
   }, [])
+  const handleHideFilePanel = useCallback(() => appStore.setFilePanelHidden(true), [])
+  const handleCloseDrawer = useCallback(() => setCompactDrawerOpen(false), [])
   const handleResizeFilePanel = useCallback((value: number) => appStore.setFilePanelWidth(value), [])
   const fileResizeHandle = useMemo(
     () => <ResizeSeparator className="file-resize" label="调整文件栏宽度" reversed value={clampedFilePanelWidth} onChange={handleResizeFilePanel} />,
     [clampedFilePanelWidth, handleResizeFilePanel],
   )
+  const showFixedSidebarToggle = compact ? !drawerOpen : state.sidebarCollapsed
 
   return <div className="app-frame">
     <div className="app-shell" style={style}>
-      <Sidebar />
-      {compactDrawerOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => appStore.toggleSidebar()} />}
-      {!state.sidebarCollapsed
+      <Sidebar compact={compact} compactDrawerOpen={drawerOpen} onCloseDrawer={handleCloseDrawer} />
+      {drawerOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={handleCloseDrawer} />}
+      {!compact && !state.sidebarCollapsed
         ? <ResizeSeparator className="sidebar-resize" label="调整侧栏宽度" value={state.sidebarWidth} onChange={value => appStore.setSidebarWidth(value)} />
         : <div className="sidebar-resize-placeholder" />}
       <MainContent
-        inertBackground={compactDrawerOpen}
-        compactDrawerOpen={compactDrawerOpen}
+        inertBackground={drawerOpen || filePanelOverlay}
+        compactDrawerOpen={drawerOpen}
         filePanelVisible={filePanelVisible}
         onToggleFilePanel={handleToggleFilePanel}
       />
-      <FilePanel
-        hiddenForDrawer={compactDrawerOpen || filePanelHidden}
-        resizeHandle={fileResizeHandle}
-      />
-      {state.sidebarCollapsed && (
+      {filePanelOverlay && <div className="file-panel-backdrop" aria-hidden="true" onClick={handleHideFilePanel} />}
+      {filePanelMounted ? (
+        <Suspense fallback={<div className="file-panel-shell is-collapsed" aria-hidden="true" inert />}>
+          <FilePanel
+            hiddenForDrawer={drawerOpen || state.filePanelHidden}
+            resizeHandle={fileResizeHandle}
+            onHidePanel={filePanelOverlay ? handleHideFilePanel : undefined}
+          />
+        </Suspense>
+      ) : (
+        <div className="file-panel-shell is-collapsed" aria-hidden="true" inert />
+      )}
+      {showFixedSidebarToggle && (
         <SidebarToggle
           className="sidebar-fixed-toggle"
           expanded={false}
           controls="left-sidebar"
-          onClick={() => appStore.toggleSidebar()}
+          onClick={() => compact ? setCompactDrawerOpen(true) : appStore.toggleSidebar()}
         />
       )}
       {settingsMounted && (
@@ -168,7 +224,9 @@ const MainContent = memo(function MainContent({
   filePanelVisible: boolean
   onToggleFilePanel: () => void
 }) {
-  const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'actionErrors', 'actionErrorOrigin'])
+  const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'actionErrors', 'actionErrorOrigin', 'backgroundOpen'])
+  const [inspectorMounted, setInspectorMounted] = useState(state.backgroundOpen)
+  if (state.backgroundOpen && !inspectorMounted) setInspectorMounted(true)
   const facts = state.session?.facts
   const runtime = state.session?.runtime
   const hasRuntime = runtime !== undefined
@@ -192,14 +250,11 @@ const MainContent = memo(function MainContent({
     ? undefined
     : state.bootstrap?.sessionsByWorkspace[state.selectedWorkspaceRoot]
   const sessionTitle = useMemo(() => {
-    if (!selectedSummary) return ''
+    if (!state.selectedSessionId) return ''
     const list = workspaceSessions ?? []
-    return sessionTitles(list)(
-      list.find((session) => session.threadId === state.selectedSessionId) ?? selectedSummary,
-    )
+    const summary = list.find((session) => session.threadId === state.selectedSessionId) ?? selectedSummary
+    return summary ? sessionTitles(list)(summary) : ''
   }, [workspaceSessions, state.selectedSessionId, selectedSummary])
-  const sessionMetrics = state.selectedSessionId ? formatSessionMetrics(state.session?.runtime.modelUsage) : ''
-  const reducedMotion = useReducedMotion()
   const visibleError = state.actionErrorOrigin !== null && !hasInlineActionError(state.actionErrorOrigin)
     ? state.actionErrors[state.actionErrorOrigin]
     : null
@@ -216,16 +271,11 @@ const MainContent = memo(function MainContent({
       inert={inertBackground}
     >
       <header className="conversation-header">
-        {state.selectedSessionId && (
+        {state.selectedSessionId && sessionTitle && (
           <h1 title={sessionTitle}>
             <span>{sessionTitle}</span>
             {workspace && <small>{workspaceName(workspace)}</small>}
           </h1>
-        )}
-        {sessionMetrics && (
-          <span className="session-metrics" title="平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率">
-            {sessionMetrics}
-          </span>
         )}
         <HeaderActions
           compactDrawerOpen={compactDrawerOpen}
@@ -233,11 +283,15 @@ const MainContent = memo(function MainContent({
           onToggleFilePanel={onToggleFilePanel}
         />
       </header>
-      <RightInspector
-        compactDrawerOpen={compactDrawerOpen}
-        filePanelVisible={filePanelVisible}
-        onToggleFilePanel={onToggleFilePanel}
-      />
+      {inspectorMounted && (
+        <Suspense fallback={null}>
+          <RightInspector
+            compactDrawerOpen={compactDrawerOpen}
+            filePanelVisible={filePanelVisible}
+            onToggleFilePanel={onToggleFilePanel}
+          />
+        </Suspense>
+      )}
       <main className={`app-main${empty && state.bootstrapLoad.status === 'idle' ? ' is-empty' : ''}`}>
         {state.bootstrapLoad.status !== 'idle' ? (
           <section className="empty-state" aria-live="polite" aria-busy={state.bootstrapLoad.status === 'loading'}>
@@ -249,13 +303,11 @@ const MainContent = memo(function MainContent({
           </section>
         ) : !empty && <Conversation state={state} items={items} />}
         <Composer />
-        <AnimatePresence>
-          {visibleError !== null && <motion.div key="action-toast" className="action-toast" role="status"
-            initial={{ opacity: reducedMotion ? 1 : 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            transition={reducedMotion ? { duration: 0 } : pop}>
+        {visibleError !== null && (
+          <div key="action-toast" className="action-toast" role="status">
             <strong>{visibleError.message}</strong>
-          </motion.div>}
-        </AnimatePresence>
+          </div>
+        )}
       </main>
     </div>
   )

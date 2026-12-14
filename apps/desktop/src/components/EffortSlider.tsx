@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { animate, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from 'motion/react'
 
 const thumbSize = 24
 const trackHeight = 22
 const edge = trackHeight / 2
-const sliderSpring = { type: 'spring', stiffness: 520, damping: 36, mass: 0.7 } as const
-const instantTransition = { duration: 0 } as const
 const clamp = (value: number) => Math.min(1, Math.max(0, value))
 const along = (ratio: number) => `calc((100% - ${trackHeight}px) * ${ratio} + ${edge}px)`
 
@@ -17,24 +14,19 @@ export function EffortSlider({ variants, selectedIndex, disabled, onCommit }: {
 }) {
   const last = Math.max(1, variants.length - 1)
   const clampedIndex = Math.min(variants.length - 1, Math.max(0, selectedIndex))
-  const reduced = useReducedMotion()
-  const transition = reduced ? instantTransition : sliderSpring
   const track = useRef<HTMLDivElement>(null)
   const drag = useRef<{ grabOffset: number } | null>(null)
-  const ratio = useMotionValue(clampedIndex / last)
+  const [ratio, setRatio] = useState(clampedIndex / last)
   const [liveIndex, setLiveIndex] = useState(clampedIndex)
   const [pressed, setPressed] = useState(false)
+  const [dragging, setDragging] = useState(false)
 
-  useMotionValueEvent(ratio, 'change', value => setLiveIndex(Math.round(clamp(value) * last)))
   useEffect(() => {
     if (!drag.current) {
       setLiveIndex(clampedIndex)
-      animate(ratio, clampedIndex / last, transition)
+      setRatio(clampedIndex / last)
     }
-  }, [clampedIndex, last, ratio, transition])
-
-  const fillWidth = useTransform(ratio, r => `calc((100% - ${trackHeight}px) * ${clamp(r)} + ${edge}px)`)
-  const thumbLeft = useTransform(ratio, r => `calc((100% - ${trackHeight}px) * ${clamp(r)} - 1px)`)
+  }, [clampedIndex, last])
 
   const ratioAt = (clientX: number, grabOffset: number) => {
     const rect = track.current!.getBoundingClientRect()
@@ -45,41 +37,41 @@ export function EffortSlider({ variants, selectedIndex, disabled, onCommit }: {
     if (disabled || event.button !== 0 || event.currentTarget.closest('fieldset:disabled')) return
     event.currentTarget.setPointerCapture(event.pointerId)
     const rect = track.current!.getBoundingClientRect()
-    const thumbCenter = rect.left + edge + (rect.width - trackHeight) * ratio.get()
+    const thumbCenter = rect.left + edge + (rect.width - trackHeight) * ratio
     const onThumb = Math.abs(event.clientX - thumbCenter) <= thumbSize / 2 + 2
     drag.current = { grabOffset: onThumb ? event.clientX - thumbCenter : 0 }
     setPressed(true)
+    setDragging(onThumb)
     const next = ratioAt(event.clientX, drag.current.grabOffset)
+    setRatio(next)
     setLiveIndex(Math.round(next * last))
-    if (onThumb) {
-      ratio.stop()
-      ratio.set(next)
-    } else {
-      animate(ratio, next, transition)
-    }
   }
 
   const move = (event: React.PointerEvent) => {
     if (!drag.current) return
     const next = ratioAt(event.clientX, drag.current.grabOffset)
-    ratio.stop()
-    ratio.set(next)
+    setDragging(true)
+    setRatio(next)
     setLiveIndex(Math.round(next * last))
   }
 
   const release = (event: React.PointerEvent) => {
     if (!drag.current) return
-    const current = event.type === 'pointercancel' ? ratio.get() : ratioAt(event.clientX, drag.current.grabOffset)
+    const current = event.type === 'pointercancel' ? ratio : ratioAt(event.clientX, drag.current.grabOffset)
     const index = Math.min(variants.length - 1, Math.round(current * last))
     drag.current = null
     setPressed(false)
+    setDragging(false)
     setLiveIndex(index)
-    animate(ratio, index / last, transition)
+    setRatio(index / last)
     onCommit(index)
   }
 
   const safeIndex = Math.min(variants.length - 1, Math.max(0, liveIndex))
   const effortLabel = variants[safeIndex]
+  const clampedRatio = clamp(ratio)
+  const fillWidth = `calc((100% - ${trackHeight}px) * ${clampedRatio} + ${edge}px)`
+  const thumbLeft = `calc((100% - ${trackHeight}px) * ${clampedRatio} - 1px)`
 
   return (
     <div className="effort">
@@ -91,7 +83,7 @@ export function EffortSlider({ variants, selectedIndex, disabled, onCommit }: {
         <div className="track-wrap">
           <div ref={track} className="track" onPointerDown={press} onPointerMove={move} onPointerUp={release} onPointerCancel={release}>
             <div className="track-clip" aria-hidden="true">
-              <motion.div className="track-fill" style={{ width: fillWidth }} />
+              <div className="track-fill" data-dragging={dragging} style={{ width: fillWidth }} />
             </div>
             <div className="track-stops" aria-hidden="true">
               {variants.map((variant, index) => (
@@ -103,7 +95,7 @@ export function EffortSlider({ variants, selectedIndex, disabled, onCommit }: {
                 />
               ))}
             </div>
-            <motion.div className="track-thumb" style={{ left: thumbLeft }} data-pressed={pressed} />
+            <div className="track-thumb" data-dragging={dragging} style={{ left: thumbLeft }} data-pressed={pressed} />
             <input
               type="range"
               min={0}

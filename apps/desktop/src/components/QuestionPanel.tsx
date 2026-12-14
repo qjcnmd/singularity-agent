@@ -1,6 +1,4 @@
 import { useLayoutEffect, useRef, type FormEvent } from 'react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { smooth } from '../motion'
 import { ChevronLeft, ChevronRight, Pencil } from 'lucide-react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import { isPlainEnter } from '../interactions'
@@ -8,7 +6,6 @@ import type { PendingQuestion, UserQuestionAnswer } from '../protocol'
 
 export function QuestionPanel({ request }: { request: PendingQuestion }) {
   const state = useAppStore(['selectedSessionId', 'questionDrafts', 'pendingActions', 'actionErrors'])
-  const reducedMotion = useReducedMotion()
   const sessionId = state.selectedSessionId!
   const saved = state.questionDrafts[sessionId]
   const draft: AppState['questionDrafts'][string] = saved?.itemId === request.itemId ? saved : {
@@ -63,70 +60,59 @@ export function QuestionPanel({ request }: { request: PendingQuestion }) {
   }
 
   return (
-    <>
-      <div className="activity-card-header is-static">
-        <span className="question-waiting-dot" aria-hidden="true" />
-        <span className="activity-card-title">询问用户</span>
-        <span className="question-badge">待回答</span>
-      </div>
-      <form className="question-panel" aria-label="回答问题" onSubmit={submit} onKeyDown={event => {
-        if (event.key === 'Escape' && index > 0) { event.preventDefault(); event.stopPropagation(); setIndex(index - 1) }
-      }}>
-        <AnimatePresence mode="popLayout" initial={false}>
-          <motion.div key={question.id} className="question-body"
-            initial={{ opacity: 0, x: reducedMotion ? 0 : 18 }} animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: reducedMotion ? 0 : -18 }} transition={reducedMotion ? { duration: 0 } : smooth}>
-            <div className="question-head">
-              <strong id="current-question" className="question-title">{question.question}</strong>
-              {question.multiSelect && <span className="question-hint">可多选</span>}
-            </div>
-            <fieldset ref={body} className="question-panel-body" aria-labelledby="current-question" disabled={disabled}>
-              <div className="question-list">
-                {question.options.length > 0 && <div className="question-options" role={question.multiSelect ? 'group' : 'radiogroup'} aria-label="答案选项">
-                  {question.options.map((option, at) => <button key={option.label} type="button" className="question-answer-row"
-                    role={question.multiSelect ? 'checkbox' : 'radio'} aria-checked={answer.selected.includes(option.label)}
-                    onClick={() => choose(option.label)} onKeyDown={event => {
-                      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-                      event.preventDefault()
-                      const buttons = [...event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>('button')]
-                      buttons[(at + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length].focus()
-                    }}>
-                    <span className="question-option-mark" aria-hidden="true">{question.multiSelect ? answer.selected.includes(option.label) ? '✓' : '' : at + 1}</span>
-                    <span className="question-option-text">
-                      <span className="question-option-label">{option.label}</span>
-                      {option.description && <small className="question-option-desc">{option.description}</small>}
-                    </span>
-                  </button>)}
-                </div>}
-                <label className="question-answer-row question-custom-answer" data-selected={answer.text.trim().length > 0}>
-                  <span className="question-option-mark question-custom-mark" aria-hidden="true"><Pencil size={11} /></span>
-                  <textarea key={question.id} aria-label={`${question.question}：填写回答`} placeholder="或直接输入你的回答…" value={answer.text}
-                    rows={1}
-                    onChange={event => update({ text: event.target.value, selected: question.multiSelect ? answer.selected : [], skipped: false })}
-                    onKeyDown={event => {
-                      if (isPlainEnter(event)) {
-                        event.preventDefault()
-                        if (answered && !disabled) advance()
-                      }
-                    }} />
-                </label>
-              </div>
-            </fieldset>
-          </motion.div>
-        </AnimatePresence>
-        <footer>
-          {request.questions.length > 1 && <nav className="question-pager" aria-label="问题分页">
-            <button type="button" className="icon-button small" aria-label="上一题" disabled={index === 0 || disabled} onClick={() => setIndex(index - 1)}><ChevronLeft size={14} /></button>
-            <span aria-live="polite">{index + 1} / {request.questions.length}</span>
-            <button type="button" className="icon-button small" aria-label="下一题" disabled={last || disabled} onClick={() => setIndex(index + 1)}><ChevronRight size={14} /></button>
-          </nav>}
-          {error && <p role="alert" className="form-error">{error.message}</p>}
-          <div className="question-actions">
-            <button type="button" className="quiet-button" disabled={disabled} onClick={() => advance(true)}>跳过</button>
-            <button type="submit" className="primary-button small" disabled={!answered || disabled}>{submitting ? '提交中…' : last ? '提交回答' : '继续'}</button>
+    <form className="question-panel" aria-label="回答问题" onSubmit={submit} onKeyDown={event => {
+      if (event.key === 'Escape' && index > 0) { event.preventDefault(); event.stopPropagation(); setIndex(index - 1) }
+    }}>
+      <div key={question.id} className="question-body">
+          <div className="question-head">
+            <strong id="current-question" className="question-title">{question.question}</strong>
+            {question.multiSelect && <span className="question-hint">可多选</span>}
           </div>
-        </footer>
-      </form>
-    </>
+          <fieldset ref={body} className="question-panel-body" aria-labelledby="current-question" disabled={disabled}>
+            <div className="question-list">
+              {question.options.length > 0 && <div className="question-options" role={question.multiSelect ? 'group' : 'radiogroup'} aria-label="答案选项">
+                {question.options.map((option, at) => <button key={option.label} type="button" className="question-answer-row"
+                  role={question.multiSelect ? 'checkbox' : 'radio'} aria-checked={answer.selected.includes(option.label)}
+                  onClick={() => choose(option.label)} onKeyDown={event => {
+                    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+                    event.preventDefault()
+                    const buttons = [...event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>('button')]
+                    buttons[(at + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length].focus()
+                  }}>
+                  <span className="question-option-mark" aria-hidden="true">{question.multiSelect ? answer.selected.includes(option.label) ? '✓' : '' : at + 1}</span>
+                  <span className="question-option-text">
+                    <span className="question-option-label">{option.label}</span>
+                    {option.description && <small className="question-option-desc">{option.description}</small>}
+                  </span>
+                </button>)}
+              </div>}
+              <label className="question-answer-row question-custom-answer" data-selected={answer.text.trim().length > 0}>
+                <span className="question-option-mark question-custom-mark" aria-hidden="true"><Pencil size={11} /></span>
+                <textarea key={question.id} aria-label={`${question.question}：填写回答`} placeholder="或直接输入你的回答…" value={answer.text}
+                  rows={1}
+                  onChange={event => update({ text: event.target.value, selected: question.multiSelect ? answer.selected : [], skipped: false })}
+                  onKeyDown={event => {
+                    if (isPlainEnter(event)) {
+                      event.preventDefault()
+                      if (answered && !disabled) advance()
+                    }
+                  }} />
+              </label>
+            </div>
+          </fieldset>
+      </div>
+      <footer>
+        {request.questions.length > 1 && <nav className="question-pager" aria-label="问题分页">
+          <button type="button" className="icon-button small" aria-label="上一题" disabled={index === 0 || disabled} onClick={() => setIndex(index - 1)}><ChevronLeft size={14} /></button>
+          <span aria-live="polite">{index + 1} / {request.questions.length}</span>
+          <button type="button" className="icon-button small" aria-label="下一题" disabled={last || disabled} onClick={() => setIndex(index + 1)}><ChevronRight size={14} /></button>
+        </nav>}
+        {error && <p role="alert" className="form-error">{error.message}</p>}
+        <div className="question-actions">
+          <button type="button" className="quiet-button" disabled={disabled} onClick={() => advance(true)}>跳过</button>
+          <button type="submit" className="primary-button small" disabled={!answered || disabled}>{submitting ? '提交中…' : last ? '提交回答' : '继续'}</button>
+        </div>
+      </footer>
+    </form>
   )
 }

@@ -41,11 +41,18 @@ struct Opening {
     waiters: Vec<Reply<Arc<Conversation>>>,
 }
 
+struct Evicting {
+    workspace_key: String,
+    waiters: Vec<(Arc<AppServer>, Reply<Arc<Conversation>>)>,
+}
+
 pub(super) struct RegistryActor {
     sessions: HashMap<String, Entry>,
     opening: HashMap<String, Opening>,
+    evicting: HashMap<String, Evicting>,
     deleting_sessions: HashSet<String>,
     removing_workspaces: HashSet<String>,
+    workspace_removals: HashMap<String, u64>,
     creating_sessions: HashMap<String, String>,
     sequence: u64,
     work: JoinSet<Action>,
@@ -64,8 +71,10 @@ impl RegistryActor {
         let mut actor = Self {
             sessions: HashMap::new(),
             opening: HashMap::new(),
+            evicting: HashMap::new(),
             deleting_sessions: HashSet::new(),
             removing_workspaces: HashSet::new(),
+            workspace_removals: HashMap::new(),
             creating_sessions: HashMap::new(),
             sequence: 0,
             work: JoinSet::new(),
@@ -137,7 +146,21 @@ impl RegistryActor {
                 .map(|(id, _)| id.clone());
             let Some(id) = oldest else { break };
             let entry = self.sessions.remove(&id).expect("selected session is cached");
-            self.run_job(stop(entry.session), |_, ()| {});
+            let ws_key = app_core::workspace_key(Path::new(&entry.session.cwd));
+            self.evicting.insert(
+                id.clone(),
+                Evicting {
+                    workspace_key: ws_key,
+                    waiters: Vec::new(),
+                },
+            );
+            self.run_job(stop(entry.session), move |actor, ()| {
+                if let Some(evicted) = actor.evicting.remove(&id) {
+                    for (app, reply) in evicted.waiters {
+                        actor.open(app, id.clone(), reply);
+                    }
+                }
+            });
         }
         let id = session.thread_id.clone();
         let handle = Arc::clone(&session);
@@ -177,6 +200,10 @@ impl RegistryActor {
             let _ = reply.send(Err(session_busy()));
             return;
         }
+        if let Some(evicting) = self.evicting.get_mut(&id) {
+            evicting.waiters.push((app, reply));
+            return;
+        }
         if let Some(open) = self.opening.get_mut(&id) {
             open.waiters.push(reply);
             return;
@@ -198,11 +225,18 @@ impl RegistryActor {
             },
             move |actor, result: Result<Arc<Conversation>, RpcError>| {
                 if actor.opening.get(&id).is_none_or(|open| open.sequence != sequence) {
+                    if let Ok(session) = result {
+                        actor.run_job(stop(session), |_, ()| {});
+                    }
                     return;
                 }
                 let open = actor.opening.remove(&id).expect("open is current");
                 let result = result.and_then(|session| {
-                    if actor.removing_workspaces.contains(&app_core::workspace_key(Path::new(&session.cwd))) {
+                    let ws_key = app_core::workspace_key(Path::new(&session.cwd));
+                    let removed = actor.removing_workspaces.contains(&ws_key)
+                        || actor.workspace_removals.get(&ws_key).is_some_and(|&at| at > sequence);
+                    if removed {
+                        actor.run_job(stop(session), |_, ()| {});
                         return Err(session_busy());
                     }
                     Ok(actor.insert(session))
@@ -266,6 +300,7 @@ impl RegistryActor {
 
     pub(super) fn delete(&mut self, app: Arc<AppServer>, id: String, reply: Reply<()>) {
         if self.creating_sessions.contains_key(&id)
+            || self.evicting.contains_key(&id)
             || self.sessions.get(&id).is_some_and(|entry| {
                 self.removing_workspaces.contains(&app_core::workspace_key(Path::new(&entry.session.cwd)))
             })
@@ -324,6 +359,7 @@ impl RegistryActor {
             .map(|entry| Arc::clone(&entry.session))
             .collect();
         if self.creating_sessions.values().any(|creating| creating == &key)
+            || self.evicting.values().any(|evicting| evicting.workspace_key == key)
             || sessions.iter().any(|session| self.deleting_sessions.contains(&session.thread_id))
             || !self.removing_workspaces.insert(key.clone())
         {
@@ -366,6 +402,8 @@ impl RegistryActor {
                 actor.removing_workspaces.remove(&key);
                 match result {
                     Ok(()) => {
+                        let commit_seq = actor.next_sequence();
+                        actor.workspace_removals.insert(key.clone(), commit_seq);
                         actor
                             .sessions
                             .retain(|_, entry| app_core::workspace_key(Path::new(&entry.session.cwd)) != key);

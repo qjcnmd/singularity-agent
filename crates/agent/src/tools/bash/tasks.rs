@@ -28,7 +28,41 @@ pub enum BashTaskUpdate {
 struct Entry {
     task: Mutex<BackgroundTask>,
     cancel: CancellationToken,
-    done: watch::Sender<Option<Result<(), CompletionError>>>,
+    done: watch::Receiver<Option<Result<(), CompletionError>>>,
+}
+
+struct BackgroundEntryGuard {
+    manager: Arc<BashTasks>,
+    task_id: String,
+    done_tx: Option<watch::Sender<Option<Result<(), CompletionError>>>>,
+}
+
+impl BackgroundEntryGuard {
+    fn finish(mut self, completion: Result<(), CompletionError>) {
+        self.manager.entries.lock().expect("bash task entries lock").remove(&self.task_id);
+        if let Some(done_tx) = self.done_tx.take() {
+            done_tx.send_replace(Some(completion));
+        }
+    }
+}
+
+impl Drop for BackgroundEntryGuard {
+    fn drop(&mut self) {
+        let Some(done_tx) = self.done_tx.take() else {
+            return;
+        };
+        let message = "后台任务监控异常中断".to_owned();
+        if let Ok(mut entries) = self.manager.entries.try_lock() {
+            entries.remove(&self.task_id);
+        }
+        if let Ok(mut recorded) = self.manager.recorded.try_lock()
+            && let Some(task) = recorded.get_mut(&self.task_id)
+            && task.state.is_running()
+        {
+            task.state = BackgroundTaskState::Failed { message: message.clone(), duration_ms: 0 };
+        }
+        done_tx.send_replace(Some(Err(CompletionError::Cleanup(message))));
+    }
 }
 
 enum CompletionError {
@@ -200,7 +234,7 @@ impl BashTasks {
 
     async fn stop_task(self: &Arc<Self>, task_id: &str) -> Result<BackgroundTask, String> {
         if let Some(entry) = self.entry(task_id) {
-            let mut done = entry.done.subscribe();
+            let mut done = entry.done.clone();
             if done.borrow().is_none() {
                 entry.cancel.cancel();
                 wait_done(&mut done).await;
@@ -224,7 +258,7 @@ impl BashTasks {
         }
         let mut failures = Vec::new();
         for entry in entries {
-            let mut done = entry.done.subscribe();
+            let mut done = entry.done.clone();
             wait_done(&mut done).await;
             if let Some(Err(CompletionError::Cleanup(error))) = &*done.borrow() {
                 failures.push(error.clone());
@@ -300,7 +334,7 @@ impl BashTasks {
             state: BackgroundTaskState::Running,
         };
         let task_id = task.task_id.clone();
-        let (done, _) = watch::channel(None);
+        let (done_tx, done) = watch::channel(None);
         let entry = Arc::new(Entry {
             task: Mutex::new(task.clone()),
             cancel: CancellationToken::new(),
@@ -331,7 +365,7 @@ impl BashTasks {
         (self.on_update)(BashTaskUpdate::Updated(task));
         if signal.is_cancelled() || entry.cancel.is_cancelled() {
             entry.cancel.cancel();
-            self.clone().run_background(entry, process).await;
+            self.clone().run_background(entry, done_tx, process).await;
             let manager = Arc::clone(self);
             let id = task_id.clone();
             let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
@@ -351,7 +385,7 @@ impl BashTasks {
         result.yielded_to_background = true;
         let manager = self.clone();
         tokio::spawn(async move {
-            manager.run_background(entry, process).await;
+            manager.run_background(entry, done_tx, process).await;
         });
         result
     }
@@ -369,7 +403,18 @@ impl BashTasks {
             .ok_or_else(|| format!("Unknown background task: {task_id}"))
     }
 
-    async fn run_background(self: Arc<Self>, entry: Arc<Entry>, mut process: Process) {
+    async fn run_background(
+        self: Arc<Self>,
+        entry: Arc<Entry>,
+        done_tx: watch::Sender<Option<Result<(), CompletionError>>>,
+        mut process: Process,
+    ) {
+        let task_id = entry.task.lock().expect("bash task lock").task_id.clone();
+        let guard = BackgroundEntryGuard {
+            manager: Arc::clone(&self),
+            task_id: task_id.clone(),
+            done_tx: Some(done_tx),
+        };
         let outcome = loop {
             match process.next(&entry.cancel).await {
                 ProcessEvent::Progress(display) => {
@@ -390,7 +435,6 @@ impl BashTasks {
         task.output = result.display.map_or(result.content, |display| display.output);
         task.model_output = model_output;
         task.state = outcome.state(result.duration_ms.expect("process duration"));
-        let task_id = task.task_id.clone();
         let saved_task = task.clone();
         let saved = crate::session::with_writer_async(&self.writer, move |writer| {
             writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: saved_task })
@@ -403,10 +447,7 @@ impl BashTasks {
         };
         match saved {
             Ok(_) => {
-                self.recorded
-                    .lock()
-                    .expect("bash task recorded lock")
-                    .insert(task_id.clone(), task.clone());
+                self.recorded.lock().expect("bash task recorded lock").insert(task_id, task.clone());
                 if matches!(
                     task.state,
                     BackgroundTaskState::Exited { .. } | BackgroundTaskState::Failed { .. }
@@ -417,11 +458,7 @@ impl BashTasks {
                         .enqueue(crate::agent::QueuedInput::background(task.task_id.clone()));
                 }
                 *entry.task.lock().expect("bash task lock") = task.clone();
-                let finished = completion.is_ok();
-                entry.done.send_replace(Some(completion));
-                if finished {
-                    self.entries.lock().expect("bash task entries lock").remove(&task_id);
-                }
+                guard.finish(completion);
                 (self.on_update)(BashTaskUpdate::Updated(task));
             }
             Err(error) => {
@@ -430,9 +467,10 @@ impl BashTasks {
                     message: format!("保存后台命令结果失败：{error}"),
                     duration_ms: result.duration_ms.expect("process duration"),
                 };
+                self.recorded.lock().expect("bash task recorded lock").insert(task_id, task.clone());
                 *entry.task.lock().expect("bash task lock") = task.clone();
+                guard.finish(completion);
                 (self.on_update)(BashTaskUpdate::Failed { task, error });
-                entry.done.send_replace(Some(completion));
             }
         }
     }

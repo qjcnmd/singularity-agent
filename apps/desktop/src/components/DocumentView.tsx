@@ -7,9 +7,9 @@ import { MarkdownBody, PathBase } from './MarkdownBody'
 const maxHighlightedLength = 200_000
 const codeRowHeight = 20
 
-export function MarkdownDocumentView({ path, content }: { path: string; content: string }) {
+export function MarkdownDocumentView({ path, content, hideFrontmatter = false }: { path: string; content: string; hideFrontmatter?: boolean }) {
   return <PathBase.Provider value={directoryOf(path)}>
-    <div className="file-markdown timeline-body message-body"><MarkdownBody text={frontmatterAsCode(content)} /></div>
+    <div className="file-markdown timeline-body message-body"><MarkdownBody text={hideFrontmatter ? stripFrontmatter(content) : frontmatterAsCode(content)} /></div>
   </PathBase.Provider>
 }
 
@@ -36,4 +36,8 @@ export function CodeView({ code, language }: { code: string; language: string })
 
 function frontmatterAsCode(content: string): string {
   return content.replace(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/, (_, yaml: string) => '```yaml\n' + yaml + '\n```\n\n')
+}
+
+function stripFrontmatter(content: string): string {
+  return content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '')
 }

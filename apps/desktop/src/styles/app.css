@@ -1,10 +1,7 @@
 @import './shell.css';
-@import './pages.css';
 @import './conversation.css';
 @import './composer.css';
 @import './model-picker.css';
-@import './settings.css';
-@import './mcp.css';
 @import './surfaces.css';
 @import './images.css';
 @import './questions.css';

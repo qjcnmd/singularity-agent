@@ -10,6 +10,7 @@ import { emptyDraft, hasDraftContent, hasMessageAttachments, imageUpload, type D
 import type { ImageAttachment, MessageAnnotation, ModelSelection, ProviderConfigurationInput, RpcMethod, RpcParams, UserQuestionAnswer, ViewportAnchor } from './protocol'
 import { selectedSessionPhase } from './sessionState'
 import { acceptModelCatalog } from './sync'
+import { errorMessage } from './rpcClient'
 
 type SessionActionMethod = {
   [Method in RpcMethod]: RpcParams<Method> extends { sessionId: string } ? Method : never
@@ -86,7 +87,9 @@ class AppStore extends SessionStore {
   }
 
   modelSelection(): ModelSelection | null {
-    if (this.state.selectedSessionId !== null) return this.state.session?.runtime.selection ?? null
+    if (this.state.selectedSessionId !== null && this.state.session !== null) {
+      return this.state.session.runtime.selection
+    }
     const catalog = this.state.bootstrap?.modelCatalog
     const last = this.state.lastModelSelection
     if (last !== null && (catalog === undefined || selectedModel(catalog, last) !== undefined)) return last
@@ -206,16 +209,18 @@ class AppStore extends SessionStore {
       const keepImageIds = message.images?.map(image => image.id) ?? []
       const files = [...(message.files ?? [])]
       const annotations = (message.annotations ?? []).map(({ messageId, quote, comment }) => ({ messageId, quote, comment }))
-      const rewound = await this.transport.rpc('session.rewind', {
-        sessionId,
-        messageId: message.id,
-        text: nextText,
-        images: [],
-        keepImageIds,
-        files,
-        annotations,
+      await this.withSessionBuffer(sessionId, async () => {
+        const rewound = await this.transport.rpc('session.rewind', {
+          sessionId,
+          messageId: message.id,
+          text: nextText,
+          images: [],
+          keepImageIds,
+          files,
+          annotations,
+        })
+        this.applyRewoundSession(rewound)
       })
-      this.applyRewoundSession(rewound)
       if (this.state.selectedSessionId === sessionId) this.setViewportAnchor(defaultAnchor())
       else this.clearSessionAnchors([sessionId])
     })
@@ -223,8 +228,10 @@ class AppStore extends SessionStore {
 
   async switchBranch(sessionId: string, entryId: string): Promise<boolean> {
     return this.action('session.switchBranch', actionOrigin.session(sessionId), async () => {
-      const result = await this.transport.rpc('session.switchBranch', { sessionId, entryId })
-      this.applyRewoundSession(result)
+      await this.withSessionBuffer(sessionId, async () => {
+        const result = await this.transport.rpc('session.switchBranch', { sessionId, entryId })
+        this.applyRewoundSession(result)
+      })
       if (this.state.selectedSessionId === sessionId) this.setViewportAnchor(defaultAnchor())
       else this.clearSessionAnchors([sessionId])
     })
@@ -272,11 +279,12 @@ class AppStore extends SessionStore {
       })
   }
 
-  async refreshModels(): Promise<void> {
+  async refreshModels(): Promise<string | null> {
     try {
       this.applySync(acceptModelCatalog(this.state, await this.transport.rpc('model.read', {})))
+      return null
     } catch (error) {
-      this.reportError(error, 'app')
+      return errorMessage(error, '读取模型配置失败。')
     }
   }
 
@@ -401,12 +409,12 @@ class AppStore extends SessionStore {
   openFile(path: string, cwd: string, title?: string): void {
     const next = openFileTab(this.state, path, cwd, this.state.bootstrap?.userHome, title)
     if (!next) return
-    this.patch(this.state.settingsOpen ? { ...next, settingsOpen: false } : next)
+    this.patch({ ...next, filePanelHidden: false, ...(this.state.settingsOpen ? { settingsOpen: false } : {}) })
   }
 
   openChangedFiles(cwd: string, focusPath?: string): void {
     const next = openChangedFilesTab(this.state, cwd, focusPath)
-    this.patch(this.state.settingsOpen ? { ...next, settingsOpen: false } : next)
+    this.patch({ ...next, filePanelHidden: false, ...(this.state.settingsOpen ? { settingsOpen: false } : {}) })
   }
 
   closeFile(id: string): void {
@@ -415,7 +423,11 @@ class AppStore extends SessionStore {
   }
 
   selectFile(id: string): void {
-    this.patch(selectFileTab(this.state, id))
+    this.patch({ ...selectFileTab(this.state, id), filePanelHidden: false })
+  }
+
+  setFilePanelHidden(filePanelHidden: boolean): void {
+    this.patch({ filePanelHidden })
   }
 
   setFilePanelWidth(value: number): void {

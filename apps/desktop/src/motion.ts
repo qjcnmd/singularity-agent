@@ -1,15 +1,7 @@
-import type { Transition } from 'motion/react'
+import { useSyncExternalStore } from 'react'
 
 const popPreset = { damping: 1, response: .38 }
 const smoothPreset = { damping: 1, response: .32 }
-
-function toTransition({ damping, response }: { damping: number; response: number }): Transition {
-  const stiffness = (2 * Math.PI / response) ** 2
-  return { type: 'spring', stiffness, damping: 4 * Math.PI * damping / response, mass: 1 }
-}
-
-export const smooth = toTransition(smoothPreset)
-export const pop = toTransition(popPreset)
 
 function springCurve({ damping, response }: { damping: number; response: number }) {
   const stiffness = (2 * Math.PI / response) ** 2
@@ -41,4 +33,30 @@ export function applyCssSprings() {
   root.setProperty('--smooth', calm.easing)
   root.setProperty('--smooth-dur', `${calm.duration}ms`)
   root.setProperty('--disclosure-duration', `${Math.round(calm.duration * .6)}ms`)
+}
+
+let reducedMotionQuery: MediaQueryList | null | undefined
+
+function getReducedMotionQuery(): MediaQueryList | null {
+  if (reducedMotionQuery === undefined) {
+    reducedMotionQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null
+  }
+  return reducedMotionQuery
+}
+
+function subscribeReducedMotion(onChange: () => void): () => void {
+  const query = getReducedMotionQuery()
+  if (!query) return () => {}
+  query.addEventListener('change', onChange)
+  return () => query.removeEventListener('change', onChange)
+}
+
+function getReducedMotionSnapshot(): boolean {
+  return getReducedMotionQuery()?.matches ?? false
+}
+
+export function useReducedMotion(): boolean {
+  return useSyncExternalStore(subscribeReducedMotion, getReducedMotionSnapshot, () => false)
 }

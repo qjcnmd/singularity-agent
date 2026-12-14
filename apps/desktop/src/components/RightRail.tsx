@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect } from 'react'
-import { ChevronRight, FileDiff, SlidersHorizontal } from 'lucide-react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { ChevronRight, FileDiff } from 'lucide-react'
 import { appStore, useAppStore, type AppState } from '../appStore'
-import { contextUsageStats, sessionBackgroundTasks } from '../sessionState'
+import { sessionBackgroundTasks } from '../sessionState'
+import { formatSessionMetrics } from '../timeline'
 import { latestTodos, todoProgress } from '../todos'
 import { BackgroundTasks } from './BackgroundTasks'
 import { sumDiffCounts } from './EditDiff'
@@ -52,54 +52,10 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
     && a.backgroundOpen === b.backgroundOpen
     && a.session?.summary.cwd === b.session?.summary.cwd
     && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
+    && a.session?.runtime.modelUsage === b.session?.runtime.modelUsage
     && latestTodoItem(a.session?.facts) === latestTodoItem(b.session?.facts)
     && runningTaskCount(a) === runningTaskCount(b)
 }
-
-export const HeaderActions = memo(function HeaderActions({
-  compactDrawerOpen,
-  filePanelVisible,
-  onToggleFilePanel,
-}: {
-  compactDrawerOpen: boolean
-  filePanelVisible: boolean
-  onToggleFilePanel: () => void
-}) {
-  const state = useAppStore(inspectorFields, sameInspectorState)
-  const running = state.selectedSessionId ? runningTaskCount(state) : 0
-  const usage = state.session?.runtime.contextUsage
-  const { percent, tone } = contextUsageStats(usage)
-  const inspectorOpen = !filePanelVisible && !compactDrawerOpen && state.backgroundOpen
-
-  const toggleInspector = useCallback(() => {
-    const dismissedSidebar = compactDrawerOpen && !appStore.getSnapshot().sidebarCollapsed
-    if (dismissedSidebar) appStore.toggleSidebar()
-    if (filePanelVisible) {
-      onToggleFilePanel()
-      if (!appStore.getSnapshot().backgroundOpen) appStore.setBackgroundOpen(true)
-      return
-    }
-    appStore.setBackgroundOpen(!appStore.getSnapshot().backgroundOpen)
-  }, [compactDrawerOpen, filePanelVisible, onToggleFilePanel])
-
-  return (
-    <div className="header-actions">
-      <button
-        type="button"
-        className={`header-action-btn header-panel-toggle${inspectorOpen ? ' is-active' : ''}`}
-        aria-label={inspectorOpen ? '收起状态面板' : '展开状态面板'}
-        aria-expanded={inspectorOpen}
-        aria-controls="inspector-panel"
-        title={usage ? `状态面板 · 上下文 ${percent}%` : '状态面板'}
-        onClick={toggleInspector}
-      >
-        {running > 0 && <span className="header-status-dot is-active" aria-hidden="true" />}
-        {running === 0 && tone && <span className={`header-status-dot is-${tone}`} aria-hidden="true" />}
-        <SlidersHorizontal size={16} strokeWidth={1.65} aria-hidden="true" />
-      </button>
-    </div>
-  )
-})
 
 export const RightInspector = memo(function RightInspector({
   compactDrawerOpen,
@@ -111,9 +67,9 @@ export const RightInspector = memo(function RightInspector({
   onToggleFilePanel: () => void
 }) {
   const state = useAppStore(inspectorFields, sameInspectorState)
-  const reduced = useReducedMotion()
   const cwd = state.session?.summary.cwd ?? state.selectedWorkspaceRoot
-  const changedFiles = useWorkspaceChangedFiles(cwd)
+  const visible = !filePanelVisible && !compactDrawerOpen && state.backgroundOpen
+  const changedFiles = useWorkspaceChangedFiles(visible ? cwd : null)
   const changedCount = changedFiles?.length ?? 0
   const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(changedFiles)
   const hasDiffCounts = totalAdded > 0 || totalDeleted > 0
@@ -123,8 +79,7 @@ export const RightInspector = memo(function RightInspector({
   const todos = state.selectedSessionId ? latestTodos(state.session?.facts) : []
   const { done: todosDone, total: todosTotal } = todoProgress(todos)
   const running = state.selectedSessionId ? runningTaskCount(state) : 0
-
-  const visible = !filePanelVisible && !compactDrawerOpen && state.backgroundOpen
+  const sessionMetrics = state.selectedSessionId ? formatSessionMetrics(state.session?.runtime.modelUsage) : ''
 
   const close = useCallback(() => {
     appStore.setBackgroundOpen(false)
@@ -138,14 +93,24 @@ export const RightInspector = memo(function RightInspector({
 
   useEffect(() => {
     if (!visible) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null
+      if (!target) return
+      if (target.closest('.inspector-panel, .header-actions, :modal, :popover-open')) return
+      close()
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       if (document.querySelector(':modal, :popover-open')) return
       event.preventDefault()
       close()
     }
+    document.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
   }, [visible, close])
 
   const openFiles = useCallback(() => {
@@ -157,19 +122,14 @@ export const RightInspector = memo(function RightInspector({
 
   const hasContent = Boolean(state.selectedSessionId) || changedCount > 0 || hasFileTabs
 
+  if (!visible) return null
+
   return (
-    <AnimatePresence>
-      {visible && (
-        <motion.aside
-          key="inspector-panel"
-          id="inspector-panel"
-          className="inspector-panel"
-          aria-label="状态面板"
-          initial={reduced ? false : { opacity: 0, x: 14, scale: 0.985 }}
-          animate={{ opacity: 1, x: 0, scale: 1 }}
-          exit={reduced ? { opacity: 0 } : { opacity: 0, x: 10, scale: 0.985 }}
-          transition={reduced ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 36, mass: 0.78 }}
-        >
+    <aside
+      id="inspector-panel"
+      className="inspector-panel"
+      aria-label="状态面板"
+    >
           <div className="inspector-scroll">
             {state.selectedSessionId && (
               <div className="inspector-section">
@@ -186,8 +146,8 @@ export const RightInspector = memo(function RightInspector({
                   </span>
                   {hasDiffCounts && (
                     <span className="inspector-changes-diff">
-                      <span className="rail-diff-added">+{formatCompactDiff(totalAdded)}</span>
-                      <span className="rail-diff-deleted">-{formatCompactDiff(totalDeleted)}</span>
+                      {totalAdded > 0 && <span className="rail-diff-added">+{formatCompactDiff(totalAdded)}</span>}
+                      {totalDeleted > 0 && <span className="rail-diff-deleted">-{formatCompactDiff(totalDeleted)}</span>}
                     </span>
                   )}
                   <ChevronRight size={13} className="inspector-row-chev" aria-hidden="true" />
@@ -216,11 +176,14 @@ export const RightInspector = memo(function RightInspector({
             )}
 
             {!hasContent && (
-              <p className="inspector-empty">选择项目或开始对话后，这里会显示上下文、文件改动与运行任务。</p>
+              <p className="inspector-empty">暂无活动状态</p>
             )}
           </div>
-        </motion.aside>
-      )}
-    </AnimatePresence>
+          {sessionMetrics && (
+            <div className="inspector-metrics" title="平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率">
+              {sessionMetrics}
+            </div>
+          )}
+    </aside>
   )
 })

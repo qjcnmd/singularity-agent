@@ -91,6 +91,7 @@
     },
     {
       "files": ["src/components/**/*.ts", "src/components/**/*.tsx"],
+      "excludeFiles": ["src/components/Settings.tsx"],
       "rules": {
         "no-restricted-imports": [
           "error",

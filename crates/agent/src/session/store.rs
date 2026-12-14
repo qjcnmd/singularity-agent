@@ -15,13 +15,6 @@ use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 const DATABASE_VERSION: u32 = 1;
 const SUMMARY_COLUMNS: &str = "id, cwd, created_at, updated_at, title, status, manually_stopped";
-const ACTIVE_CHAIN: &str = "
-    WITH RECURSIVE chain(id, parent_id) AS (
-        SELECT id, parent_id FROM entries WHERE session_id = ?1 AND id = ?2
-        UNION ALL
-        SELECT e.id, e.parent_id FROM chain JOIN entries e ON e.id = chain.parent_id
-        WHERE e.session_id = ?1
-    )";
 
 /// Opens and shares the workbench's SQLite database and session attachment location.
 #[derive(Debug, Clone)]
@@ -399,14 +392,27 @@ pub(super) fn insert_entry(
 }
 
 pub(super) fn load_entries(txn: &Transaction<'_>, id: &str, leaf: Option<&str>) -> Result<Vec<SessionEntry>> {
-    let mut statement = txn.prepare(&format!(
-        "{ACTIVE_CHAIN}
-         SELECT e.payload_json FROM chain JOIN entries e ON e.id = chain.id ORDER BY e.seq"
-    ))?;
-    statement
+    let Some(leaf) = leaf else {
+        return Ok(Vec::new());
+    };
+    let mut statement = txn.prepare(
+        "WITH RECURSIVE chain(id, parent_id, seq, payload_json, edit_origin_id) AS (
+             SELECT id, parent_id, seq, payload_json, edit_origin_id
+             FROM entries WHERE session_id = ?1 AND id = ?2
+             UNION ALL
+             SELECT e.id, e.parent_id, e.seq, e.payload_json, e.edit_origin_id
+             FROM chain JOIN entries e ON e.id = chain.parent_id
+             WHERE e.session_id = ?1
+         )
+         SELECT payload_json FROM chain",
+    )?;
+    let mut entries: Vec<SessionEntry> = statement
         .query_map(params![id, leaf], |row| row.get::<_, String>(0))?
         .map(|row| Ok(serde_json::from_str(&row?)?))
-        .collect()
+        .collect::<Result<_>>()?;
+    // Walking leaf -> parent_id visits rows in strictly descending seq order.
+    entries.reverse();
+    Ok(entries)
 }
 
 pub(super) fn branch_info(
@@ -414,38 +420,61 @@ pub(super) fn branch_info(
     id: &str,
     leaf: Option<&str>,
 ) -> Result<HashMap<String, BranchInfo>> {
-    let mut statement = txn.prepare(&format!(
-        "{ACTIVE_CHAIN},
-         active(id, origin) AS (
-             SELECT e.id, coalesce(e.edit_origin_id, e.id)
-             FROM chain JOIN entries e ON e.id = chain.id
-         ),
-         edits(active_id, origin, sibling_id, seq) AS (
-             SELECT active.id, active.origin, e.id, e.seq
-             FROM active JOIN entries e ON e.session_id = ?1 AND e.edit_origin_id = active.origin
-         )
-         SELECT active_id, sibling_id, seq FROM edits
-         UNION ALL
-         SELECT family.active_id, e.id, e.seq FROM entries e
-         JOIN (SELECT DISTINCT active_id, origin FROM edits) family ON e.id = family.origin
-         ORDER BY active_id, seq"
-    ))?;
-    let rows = statement
-        .query_map(params![id, leaf], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-    let mut families = HashMap::<String, Vec<String>>::new();
-    for row in rows {
-        let (active, sibling) = row?;
-        families.entry(active).or_default().push(sibling);
+    let Some(leaf) = leaf else {
+        return Ok(HashMap::new());
+    };
+    let mut edits_by_origin = HashMap::<String, Vec<(i64, String)>>::new();
+    {
+        let mut edit_stmt = txn.prepare(
+            "SELECT id, edit_origin_id, seq
+             FROM entries WHERE session_id = ?1 AND edit_origin_id IS NOT NULL",
+        )?;
+        let rows = edit_stmt.query_map([id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (entry_id, origin_id, seq) = row?;
+            edits_by_origin.entry(origin_id).or_default().push((seq, entry_id));
+        }
     }
-    Ok(families
-        .into_iter()
-        .map(|(active, sibling_entry_ids)| {
-            let total = u32::try_from(sibling_entry_ids.len()).expect("branch count fits in u32");
-            let index = (1..=total)
-                .zip(&sibling_entry_ids)
-                .find_map(|(index, sibling)| (sibling == &active).then_some(index))
-                .expect("the active entry belongs to its edit family");
-            (active, BranchInfo { index, total, sibling_entry_ids })
-        })
-        .collect())
+    if edits_by_origin.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut active_stmt = txn.prepare(
+        "WITH RECURSIVE chain(id, parent_id, edit_origin_id) AS (
+             SELECT id, parent_id, edit_origin_id
+             FROM entries WHERE session_id = ?1 AND id = ?2
+             UNION ALL
+             SELECT e.id, e.parent_id, e.edit_origin_id
+             FROM chain JOIN entries e ON e.id = chain.parent_id
+             WHERE e.session_id = ?1
+         )
+         SELECT id, coalesce(edit_origin_id, id) FROM chain",
+    )?;
+    let mut origin_stmt = txn.prepare("SELECT seq FROM entries WHERE session_id = ?1 AND id = ?2")?;
+    let active_rows = active_stmt
+        .query_map(params![id, leaf], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+
+    let mut branches = HashMap::new();
+    for row in active_rows {
+        let (active_id, origin_id) = row?;
+        let Some(mut family) = edits_by_origin.remove(&origin_id) else {
+            continue;
+        };
+        if let Some(origin_seq) =
+            origin_stmt.query_row(params![id, &origin_id], |r| r.get::<_, i64>(0)).optional()?
+        {
+            family.push((origin_seq, origin_id));
+        }
+        family.sort_unstable_by_key(|(seq, _)| *seq);
+        let sibling_entry_ids: Vec<String> = family.into_iter().map(|(_, entry_id)| entry_id).collect();
+        let total = u32::try_from(sibling_entry_ids.len()).expect("branch count fits in u32");
+        let index = (1..=total)
+            .zip(&sibling_entry_ids)
+            .find_map(|(index, sibling)| (sibling == &active_id).then_some(index))
+            .expect("the active entry belongs to its edit family");
+        branches.insert(active_id, BranchInfo { index, total, sibling_entry_ids });
+    }
+    Ok(branches)
 }

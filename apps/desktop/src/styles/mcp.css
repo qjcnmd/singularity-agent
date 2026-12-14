@@ -1,18 +1,20 @@
 .mcp-endpoint-inline { font-family: var(--font-mono); font-size: 11.5px; }
-.mcp-status-pill { display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; background: var(--fill); color: var(--ink-faint); }
-.mcp-status-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.mcp-status-pill.status-connected { background: color-mix(in srgb, var(--positive) 12%, var(--card)); color: var(--positive); }
-.mcp-status-pill.status-failed { background: var(--danger-soft); color: var(--danger-ink); }
-.mcp-status-pill.status-connecting { background: color-mix(in srgb, var(--warning) 13%, var(--card)); color: var(--warning); }
-.mcp-tools { display: grid; gap: 10px; justify-items: start; padding: 10px 14px 14px; border-top: 1px solid var(--line); background: var(--fill-subtle); }
+.mcp-status { flex: none; font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.mcp-status.status-connected { color: var(--positive); }
+.mcp-status.status-failed { color: var(--danger-ink); }
+.mcp-status.status-connecting { color: var(--warning); }
+.mcp-tools { display: grid; gap: 10px; justify-items: start; padding: 10px 14px 14px; border-top: 1px solid var(--line); }
 .mcp-tools > p { margin: 0; white-space: pre-wrap; }
-.mcp-tool-list { width: 100%; display: grid; gap: 8px; }
-.mcp-tool { overflow-wrap: anywhere; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); }
+.mcp-tool-list { width: 100%; display: grid; }
+.mcp-tool { overflow-wrap: anywhere; padding: 7px 0; }
+.mcp-tool + .mcp-tool { border-top: 1px solid var(--line); }
 .mcp-tool strong { font: 500 12px var(--font-mono); color: var(--ink); }
 .mcp-tool p { font-size: 12px; color: var(--ink-soft); margin: 3px 0 0; white-space: pre-wrap; }
 .mcp-editor { min-height: 0; padding: 0; }
 .mcp-editor textarea { resize: vertical; min-height: 60px; font-family: var(--font-sans); }
 .mcp-timeouts { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.mcp-timeout-input { display: flex; align-items: center; gap: 6px; color: var(--ink-faint); font-size: 12.5px; }
+.mcp-timeout-input .input { flex: 1; min-width: 0; }
 @media (max-width: 640px) {
   .mcp-row-head { flex-wrap: wrap; }
   .mcp-row-head .sg-row-actions { width: 100%; justify-content: flex-end; }

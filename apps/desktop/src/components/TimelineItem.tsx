@@ -3,13 +3,15 @@ import { APP_NAME } from '../identity'
 import { AttachedImages, FileChips } from './Images'
 import { SentAnnotations } from './Annotations'
 import { CopyButton } from './CopyButton'
-import { QuestionPanel } from './QuestionPanel'
 import { Disclosure } from './Disclosure'
 import { TurnChangesCard } from './EditDiff'
 import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Brain, ChevronLeft, ChevronRight, CircleAlert, FilePenLine, FileText, FoldVertical, Globe, HelpCircle, Pencil, Terminal } from 'lucide-react'
-import { motion, useReducedMotion } from 'motion/react'
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Brain, ChevronLeft, ChevronRight, CircleAlert, FilePenLine, FileText, FoldVertical, Globe, HelpCircle, Layers, MessageSquarePlus, Pencil, Terminal } from 'lucide-react'
+import { useReducedMotion } from '../motion'
+
+const QuestionPanel = lazy(() => import('./QuestionPanel').then(module => ({ default: module.QuestionPanel })))
+import { requestMessageAnnotation } from '../annotations'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { hasMessageAttachments } from '../drafts'
 import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interactions'
@@ -45,7 +47,17 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
   const reduced = useReducedMotion()
   const [shouldAnimate] = useState(() => animateEnter && !reduced)
   const userArticleRef = useRef<HTMLElement>(null)
+  const editButtonRef = useRef<HTMLButtonElement>(null)
+  const wasEditingRef = useRef(false)
   const isUserMessage = item.type === 'message' && item.role === 'user'
+
+  useLayoutEffect(() => {
+    const isCurrentlyEditing = Boolean(editing && sessionId && isUserMessage && onEditCancel)
+    if (wasEditingRef.current && !isCurrentlyEditing) {
+      editButtonRef.current?.focus({ preventScroll: true })
+    }
+    wasEditingRef.current = isCurrentlyEditing
+  }, [editing, sessionId, isUserMessage, onEditCancel])
 
   useLayoutEffect(() => {
     if (!shouldAnimate || !isUserMessage) return
@@ -85,21 +97,12 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
   }
   if (item.type === 'stats') return <TurnEndTime itemKey={itemKey} at={item.at} />
   if (item.type === 'question') {
-    const content = <QuestionPanel key={item.request.itemId} request={item.request} />
-    if (!shouldAnimate) {
-      return <section className="timeline-item activity-card question-card" data-item-id={itemKey} aria-label="询问用户">{content}</section>
-    }
     return (
-      <motion.section
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-        className="timeline-item activity-card question-card"
-        data-item-id={itemKey}
-        aria-label="询问用户"
-      >
-        {content}
-      </motion.section>
+      <section className={`timeline-item activity-card question-card${shouldAnimate ? ' is-entering' : ''}`} data-item-id={itemKey} aria-label="询问用户">
+        <Suspense fallback={null}>
+          <QuestionPanel key={item.request.itemId} request={item.request} />
+        </Suspense>
+      </section>
     )
   }
 
@@ -152,6 +155,7 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
           )}
           {editable && (
             <button
+              ref={editButtonRef}
               type="button"
               className="user-meta-button"
               aria-label="编辑消息"
@@ -163,23 +167,33 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
           )}
         </div>
       )}
-      {item.role === 'assistant' && <TurnEndTime at={item.at} />}
+      {item.role === 'assistant' && (annotatableId || item.at) && (
+        <div className="assistant-meta">
+          <TurnEndTime at={item.at} />
+          {annotatableId && (
+            <button
+              type="button"
+              className="user-meta-button"
+              aria-label="批注回复"
+              title="批注回复"
+              onClick={event => requestMessageAnnotation(annotatableId, event.currentTarget)}
+            >
+              <MessageSquarePlus size={13} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
     </>
   )
-  if (!shouldAnimate || isUser) {
-    return <article ref={isUser ? userArticleRef : undefined} className={articleClass} data-item-id={itemKey} aria-label={articleLabel}>{articleBody}</article>
-  }
   return (
-    <motion.article
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-      className={articleClass}
+    <article
+      ref={isUser ? userArticleRef : undefined}
+      className={`${articleClass}${shouldAnimate && !isUser ? ' is-entering' : ''}`}
       data-item-id={itemKey}
       aria-label={articleLabel}
     >
       {articleBody}
-    </motion.article>
+    </article>
   )
 })
 
@@ -292,16 +306,11 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
   )
   const tasks = useBackgroundTasks(sessionId, tracksLiveTasks)
   const { status, label, stepCount, icon } = summarizeActivity(group.rows, tasks)
-  const soloRow = group.rows.length === 1 ? group.rows[0].item : null
-  const isSoloThinking = soloRow !== null && soloRow.type === 'thinking'
-  const isSoloTyping = soloRow !== null && soloRow.type === 'typing'
-  const headerOnly = soloRow !== null && soloRow.type === 'terminal' && soloRow.status === 'interrupted'
+  const soloRow = group.rows.length === 1 ? group.rows[0] : null
   const collapsible = stepCount > 0
 
-  const cardInner = isSoloThinking ? (
-    <ReasoningRow item={soloRow} itemKey={group.rows[0].key} onDisclosureChange={onDisclosureChange} />
-  ) : isSoloTyping ? (
-    <TypingIndicator />
+  const cardInner = soloRow !== null ? (
+    <ActivityStepRow item={soloRow.item} itemKey={soloRow.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
   ) : (
     <>
       <div className="activity-card-head">
@@ -318,35 +327,26 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
           </div>
         )}
       </div>
-      {!headerOnly && (
-        <div className={`content-disclosure${!collapsed || !collapsible ? ' is-open' : ''}`} inert={collapsible && collapsed} aria-hidden={collapsible && collapsed}>
-          <div className="activity-card-body">
-            {group.rows.map(row => (
-              <div key={row.key} className="activity-card-row">
-                <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
-              </div>
-            ))}
-          </div>
+      <div className={`content-disclosure${!collapsed || !collapsible ? ' is-open' : ''}`} inert={collapsible && collapsed} aria-hidden={collapsible && collapsed}>
+        <div className="activity-card-body">
+          {group.rows.map(row => (
+            <div key={row.key} className="activity-card-row">
+              <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
+            </div>
+          ))}
         </div>
-      )}
+      </div>
     </>
   )
 
-  if (!shouldAnimate) {
-    return <section className="timeline-item activity-card" data-item-id={itemKey} aria-label={label}>{cardInner}</section>
-  }
-
   return (
-    <motion.section
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-      className="timeline-item activity-card"
+    <section
+      className={`timeline-item activity-card${shouldAnimate ? ' is-entering' : ''}`}
       data-item-id={itemKey}
       aria-label={label}
     >
       {cardInner}
-    </motion.section>
+    </section>
   )
 }
 
@@ -359,7 +359,7 @@ function ActivityGroupIcon({ kind }: { kind: ActivityIconKind }) {
     case 'search': return <Globe {...props} />
     case 'question': return <HelpCircle {...props} />
     case 'thinking': return <Brain {...props} />
-    default: return null
+    default: return <Layers {...props} />
   }
 }
 
@@ -438,7 +438,7 @@ function CompactionRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemK
     <button type="button" className="activity-toggle" aria-expanded={canExpand ? expanded : undefined} aria-disabled={!canExpand}
       {...guard(canExpand ? () => setExpanded(value => !value) : undefined)}>
       <FoldVertical size={13} strokeWidth={1.65} className="step-icon" aria-hidden="true" />
-      <StepText title={title} status={status} revealOnMount={status === 'running'} role="status" />
+      <StepText title={title} status={status} role="status" />
       {canExpand && <ExpandChevron expanded={expanded} size={14} />}
     </button>
     <Disclosure open={expanded}><div className="activity-expanded compaction-summary" {...collapseBody}><MarkdownBody text={content} /></div></Disclosure>

@@ -513,3 +513,133 @@ async fn workspace_remove_reclaims_cached_mcp_child_invariants() {
     server.assert_no_protocol_violations();
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
+    let env = TestEnv::new("hot-inst-mcp");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+    let mcp_script = write_test_mcp_script(&env.home);
+    let exit_file = env.home.join("hot-mcp.exited");
+
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN1_OK", 60, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN2_OK", 70, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("c_ping1", "mcp_call", json!({ "server": "probe", "tool": "ping", "arguments": {} }))],
+        80,
+        20,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "MCP1_OK", 100, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("c_ping2", "mcp_call", json!({ "server": "probe", "tool": "ping", "arguments": {} }))],
+        110,
+        20,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "MCP2_OK", 130, 0, 15, "end_turn")));
+
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .await;
+
+    // 1. Hot-session instructions.save must invalidate PrefixCache & cached view.context immediately.
+    let sid = client.start_session(&ws, "local", "demo", None, "turn 1", vec![], vec![]).await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    assert!(!server.model_requests()[0].body.to_string().contains("HOT_UPDATED_RULE_XYZ"));
+
+    client.rpc_ok("session.context", json!({ "sessionId": sid })).await;
+    let ctx_before = client.read_session(&sid).await;
+    let inst_before = ctx_before
+        .get("context")
+        .and_then(Value::as_array)
+        .and_then(|mods| {
+            mods.iter().find(|m| m.get("id").and_then(Value::as_str) == Some("project-instructions"))
+        })
+        .and_then(|m| m.get("tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+
+    client
+        .rpc_ok(
+            "instructions.save",
+            json!({ "workspaceRoot": ws, "content": "HOT_UPDATED_RULE_XYZ ".repeat(40) }),
+        )
+        .await;
+    client.rpc_ok("session.context", json!({ "sessionId": sid })).await;
+    let ctx_after = client.read_session(&sid).await;
+    let inst_after = ctx_after
+        .get("context")
+        .and_then(Value::as_array)
+        .and_then(|mods| {
+            mods.iter().find(|m| m.get("id").and_then(Value::as_str) == Some("project-instructions"))
+        })
+        .and_then(|m| m.get("tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    assert!(
+        inst_after > inst_before,
+        "instructions.save must invalidate cached session.context immediately ({inst_after} <= {inst_before})"
+    );
+
+    client.submit(&sid, "turn 2").await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    assert!(
+        server.model_requests()[1].body.to_string().contains("HOT_UPDATED_RULE_XYZ"),
+        "hot session must pick up saved AGENTS.md on the very next turn"
+    );
+
+    // 2. mcp.reconnect & mcp.remove must exit the previous MCP child cleanly even while hot session holds PrefixCache.
+    let cfg = json!({
+        "serverId": "probe", "startupTimeoutSec": 20, "toolTimeoutSec": 20,
+        "transport": {
+            "type": "stdio", "command": "node", "args": [mcp_script.to_string_lossy()],
+            "cwd": ws, "env": {
+                "TEST_MCP_EXIT_FILE": exit_file.to_string_lossy(),
+                "TEST_MCP_EXIT_DELAY_MS": "200"
+            }
+        }
+    });
+    client.rpc_ok("mcp.save", json!({ "workspaceRoot": ws, "server": cfg })).await;
+    client.submit(&sid, "use mcp 1").await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    assert!(server.model_requests()[3].body.to_string().contains("PONG"));
+    assert!(!exit_file.exists(), "MCP child must stay alive while hot session holds PrefixCache");
+
+    let reconnected =
+        client.rpc_ok("mcp.reconnect", json!({ "workspaceRoot": ws, "serverId": "probe" })).await;
+    assert_eq!(reconnected.get("status").and_then(Value::as_str), Some("connected"));
+    assert!(
+        exit_file.exists(),
+        "mcp.reconnect must deterministically close previous MCP child even while hot session cached it"
+    );
+
+    let _ = std::fs::remove_file(&exit_file);
+    client.submit(&sid, "use mcp 2").await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    assert!(server.model_requests()[5].body.to_string().contains("PONG"));
+    assert!(!exit_file.exists(), "reconnected MCP child must be alive");
+
+    client.rpc_ok("mcp.remove", json!({ "workspaceRoot": ws, "serverId": "probe" })).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !exit_file.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(exit_file.exists(), "mcp.remove must terminate retired MCP child with zero orphans");
+
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}

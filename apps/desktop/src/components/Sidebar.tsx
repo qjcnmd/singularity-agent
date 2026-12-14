@@ -1,14 +1,13 @@
 import { SelectionSlider } from './SelectionSlider'
 import { APP_NAME } from '../identity'
 import { workspaceKey } from '../workspace'
-import { Folder, FolderOpen, Minus, Moon, Pencil, Plus, PanelLeft, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2, X } from 'lucide-react'
+import { Folder, FolderOpen, Moon, Pencil, Plus, PanelLeft, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2, X } from 'lucide-react'
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import type { SessionSearchHit, ThreadSummary, Workspace } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { sessionTitles } from '../sessionTitle'
 import { workspaceName } from '../copy'
-import { isCompactViewport } from '../interactions'
 import { sessionState } from '../sessionState'
 import { ConfirmDialog, Dialog } from './Dialog'
 import { Menu, type MenuPoint } from './Menu'
@@ -35,7 +34,15 @@ function sameSidebarState(previous: SidebarState, next: SidebarState): boolean {
   })
 }
 
-function SidebarView() {
+function SidebarView({
+  compact = false,
+  compactDrawerOpen = false,
+  onCloseDrawer,
+}: {
+  compact?: boolean
+  compactDrawerOpen?: boolean
+  onCloseDrawer?: () => void
+}) {
   const state = useAppStore(sidebarFields, sameSidebarState)
   const [query, setQuery] = useState('')
   const trimmedQuery = query.trim()
@@ -48,21 +55,23 @@ function SidebarView() {
   }, [])
   const collapsed = new Set(state.sidebarView.collapsed)
   const [showAll, setShowAll] = useState<Set<string>>(new Set())
+  const sidebarHidden = compact ? !compactDrawerOpen : state.sidebarCollapsed
+  const closeDrawerIfCompact = () => { if (compact) onCloseDrawer?.() }
   return (
     <>
-      <aside className={`sidebar-shell${state.sidebarCollapsed ? ' is-collapsed' : ''}`} aria-label="项目与任务导航">
-        <div id="left-sidebar" className="sidebar sidebar-expanded" inert={state.sidebarCollapsed} aria-hidden={state.sidebarCollapsed}>
+      <aside className={`sidebar-shell${sidebarHidden ? ' is-collapsed' : ''}`} aria-label="项目与任务导航">
+        <div id="left-sidebar" className="sidebar sidebar-expanded" inert={sidebarHidden} aria-hidden={sidebarHidden}>
           <div className="sidebar-topbar">
             <span className="sidebar-wordmark">{APP_NAME}</span>
             <SidebarToggle
-              expanded={!state.sidebarCollapsed}
+              expanded={!sidebarHidden}
               controls="left-sidebar"
-              onClick={() => appStore.toggleSidebar()}
+              onClick={() => compact ? onCloseDrawer?.() : appStore.toggleSidebar()}
             />
           </div>
           <div className="sidebar-body">
             <header className="sidebar-brand">
-              <button className={`sidebar-new-task${state.selectedSessionId === null ? ' is-active' : ''}`} type="button" onClick={() => appStore.newTask()}>
+              <button className="sidebar-new-task" type="button" onClick={() => { appStore.newTask(); closeDrawerIfCompact() }}>
                 <SquarePen size={15} strokeWidth={1.65} className="sidebar-nav-icon" aria-hidden="true" />
                 <span>新建任务</span>
               </button>
@@ -93,7 +102,7 @@ function SidebarView() {
                 searchInput.current?.focus()
               }}><X size={13} aria-hidden="true" /></button>}
             </div>
-            {trimmedQuery && <SessionSearchResults query={trimmedQuery} selectedSessionId={state.selectedSessionId} />}
+            {trimmedQuery && <SessionSearchResults query={trimmedQuery} selectedSessionId={state.selectedSessionId} onPick={closeDrawerIfCompact} />}
             {!trimmedQuery && <section className="sidebar-section">
               <div className="section-heading">
                 <span>项目</span>
@@ -130,7 +139,8 @@ function SidebarView() {
                     {sessions.length > 0 && <Disclosure open={expanded}><SessionList activeKey={state.selectedSessionId}>
                       {visible.map(session => <SessionButton key={session.threadId} session={session} title={titleOf(session)}
                         selected={session.threadId === state.selectedSessionId} live={state.liveSessions[session.threadId]}
-                        unread={state.unreadSessions.has(session.threadId)} onRename={() => setDialog({ kind: 'rename', session })}
+                        unread={state.unreadSessions.has(session.threadId)} onPick={closeDrawerIfCompact}
+                        onRename={() => setDialog({ kind: 'rename', session })}
                         onDelete={() => setDialog({ kind: 'delete', session, title: titleOf(session) })} />)}
                       {sessions.length > 5 && (
                         <button
@@ -143,7 +153,7 @@ function SidebarView() {
                             return next
                           })}
                         >
-                          {showAll.has(root) ? '收起' : `显示更多 (${sessions.length - 5})`}
+                          {showAll.has(root) ? '收起' : `更多 (${sessions.length - 5})`}
                         </button>
                       )}
                     </SessionList></Disclosure>}
@@ -157,7 +167,7 @@ function SidebarView() {
                 className="sidebar-footer-button"
                 onClick={() => {
                   appStore.setSettingsOpen(true)
-                  if (isCompactViewport()) appStore.toggleSidebar()
+                  closeDrawerIfCompact()
                 }}
               >
                 <SettingsIcon size={15} strokeWidth={1.65} className="sidebar-nav-icon" aria-hidden="true" />
@@ -183,7 +193,7 @@ function SidebarView() {
   )
 }
 
-function SessionSearchResults({ query, selectedSessionId }: { query: string; selectedSessionId: string | null }) {
+function SessionSearchResults({ query, selectedSessionId, onPick }: { query: string; selectedSessionId: string | null; onPick: () => void }) {
   const [result, setResult] = useState<{ query: string; hits: SessionSearchHit[]; error?: string } | null>(null)
   const request = useRef(0)
   useEffect(() => {
@@ -215,7 +225,7 @@ function SessionSearchResults({ query, selectedSessionId }: { query: string; sel
             aria-current={hit.sessionId === selectedSessionId || undefined}
             onClick={() => {
               void appStore.openSearchHit(hit.sessionId, hit.entryId)
-              if (isCompactViewport()) appStore.toggleSidebar()
+              onPick()
             }}
           >
             <span className="sidebar-search-hit-head">
@@ -231,22 +241,48 @@ function SessionSearchResults({ query, selectedSessionId }: { query: string; sel
 }
 
 function WorkspaceButton({ workspace, selected, expanded, hasSessions, onToggle, onRemove }: { workspace: Workspace; selected: boolean; expanded: boolean; hasSessions: boolean; onToggle: () => void; onRemove: () => void }) {
+  const [menuState, setMenuState] = useState<{ open: boolean; point: MenuPoint | null }>({ open: false, point: null })
+  const anchor = useRef<HTMLButtonElement>(null)
   const name = workspaceName(workspace)
   return (
-    <div className={`workspace-row${selected ? ' is-selected' : ''}`}>
+    <div
+      className={`workspace-row${selected ? ' is-selected' : ''}`}
+      onContextMenu={event => {
+        event.preventDefault()
+        setMenuState({ open: true, point: { x: event.clientX, y: event.clientY } })
+      }}
+    >
       <button
+        ref={anchor}
         type="button"
         className="workspace-button"
         onClick={onToggle}
+        onKeyDown={event => {
+          if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+            event.preventDefault()
+            setMenuState({ open: true, point: null })
+          }
+        }}
         aria-expanded={expanded}
+        aria-haspopup="menu"
       >
         {hasSessions && expanded
           ? <FolderOpen size={13.5} strokeWidth={1.65} className="workspace-folder" aria-hidden="true" />
           : <Folder size={13.5} strokeWidth={1.65} className={`workspace-folder${hasSessions ? '' : ' is-empty'}`} aria-hidden="true" />}
         <span className="workspace-name"><strong>{name}</strong></span>
       </button>
-      <button type="button" className="icon-button workspace-remove" onClick={onRemove} aria-label={`移除项目 ${name}`} aria-haspopup="dialog"><Minus size={14} strokeWidth={1.7} aria-hidden="true" /></button>
       <button type="button" className="icon-button workspace-new" onClick={() => appStore.newTask(workspaceKey(workspace.root))} aria-label={`在 ${name} 新建任务`}><Plus size={14} strokeWidth={1.7} aria-hidden="true" /></button>
+      {menuState.open && (
+        <Menu
+          anchor={anchor}
+          point={menuState.point}
+          label={`项目菜单 ${name}`}
+          onClose={() => setMenuState({ open: false, point: null })}
+          entries={[
+            { id: 'remove', label: '移除项目', icon: <Trash2 size={13} strokeWidth={1.7} />, danger: true, onSelect: onRemove },
+          ]}
+        />
+      )}
     </div>
   )
 }
@@ -257,6 +293,7 @@ function SessionButton({
   live,
   title,
   unread,
+  onPick,
   onRename,
   onDelete,
 }: {
@@ -265,6 +302,7 @@ function SessionButton({
   live: AppState['liveSessions'][string] | undefined
   title: string
   unread: boolean
+  onPick: () => void
   onRename: () => void
   onDelete: () => void
 }) {
@@ -284,11 +322,11 @@ function SessionButton({
       <button ref={anchor} type="button" className="session-main" aria-haspopup="menu" aria-expanded={menuState.open}
         onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); setMenuState({ open: true, point: null }) } }} onClick={() => {
         appStore.selectSession(session.threadId)
-        if (isCompactViewport()) appStore.toggleSidebar()
+        onPick()
       }}>
         <span className={`session-status status-${statusClass}`} aria-hidden="true" />
         <span className="session-label">
-          <strong className={live && live.phase !== 'idle' && !selected ? 'activity-shimmer' : undefined}>{title}</strong>
+          <strong>{title}</strong>
           {session.status !== null && <time dateTime={session.updatedAt}>{relativeTime(session.updatedAt)}</time>}
         </span>
         <span className="sr-only">{status.label}</span>

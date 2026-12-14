@@ -103,14 +103,8 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        let had_definitions = self.definitions.is_some();
-        if had_definitions {
-            let idle_cleared = with_writer_async(&self.session, context::clear_idle_tool_results).await?;
-            if idle_cleared {
-                self.file_reads.clear();
-                self.prefix_cache.invalidate();
-                self.definitions = None;
-            }
+        if self.definitions.is_some() && self.check_idle_cold().await? {
+            self.definitions = None;
         }
         self.ensure_definitions(on_event, cancellation).await?;
         let target = self.model_identity();
@@ -221,6 +215,7 @@ impl RequestContext {
         let identity = self.model_identity();
         let session = std::sync::Arc::clone(&self.session);
         let bash_tasks = std::sync::Arc::clone(&self.bash_tasks);
+        let image_cache = std::sync::Arc::clone(&self.image_cache);
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
             let step = with_writer(&session, |writer| {
                 compaction::plan_compaction_step(
@@ -247,7 +242,7 @@ impl RequestContext {
             let snapshots = (!snapshots.is_empty()).then_some(snapshots);
             let mut messages = definitions.messages;
             messages.extend(step.messages);
-            let images = context::load_images(&mut messages, &step.image_directory)?;
+            let images = context::load_images(&mut messages, &step.image_directory, &image_cache)?;
             messages.push(Message::user(COMPACTION_INSTRUCTION));
             let request = ModelTurnRequest {
                 messages,

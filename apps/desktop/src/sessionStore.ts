@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { reduceUnread, initialSyncState, acceptSessionStart, acceptSessionRead, resetBaseline, reduceStream, pruneStaleSelection, type SyncState } from './sync'
+import { coalesceTextDelta, reduceUnread, initialSyncState, acceptSessionStart, acceptSessionRead, resetBaseline, reduceStream, pruneStaleSelection, type SyncState, type TextDeltaFrame } from './sync'
 import { loadPersisted, persistedView, type PersistedView } from './viewPersistence'
 import { errorMessage, RpcClient } from './rpcClient'
 import type { SessionReadResult, StreamEnvelope, ThreadSummary, UserQuestionAnswer, SessionStartParams } from './protocol'
@@ -50,6 +50,7 @@ export interface AppState extends PersistedView, SyncState {
   settingsOpen: boolean
   fileTabs: readonly FileTab[]
   activeFileTab: string | null
+  filePanelHidden: boolean
 }
 
 
@@ -68,19 +69,24 @@ export class SessionStore {
     settingsOpen: false,
     fileTabs: [],
     activeFileTab: null,
+    filePanelHidden: false,
   }
   private readonly listeners = new Set<() => void>()
   private notification: number | null = null
   private viewSave: ReturnType<typeof setTimeout> | null = null
   private viewWrites = Promise.resolve()
-  readonly transport = new RpcClient(frame => this.onFrame(frame))
+  readonly transport = new RpcClient(
+    frame => this.onFrame(frame),
+    error => this.onConnectError(error),
+  )
   protected readonly drafts = new DraftStore(this.transport, drafts => this.patch({ drafts }))
   private queuedFrames: StreamEnvelope[] = []
-  private pendingDelta: (Extract<StreamEnvelope, { type: 'turn_event' }> & {
-    payload: Extract<Extract<StreamEnvelope, { type: 'turn_event' }>['payload'], { method: 'item/textDelta' }>
-  }) | null = null
+  private pendingDelta: TextDeltaFrame | null = null
 
   private resyncing: Promise<void> | null = null
+  private connectFailed = false
+  private bufferingSessionFrames = 0
+  private focusSeq = 0
   protected selectionRequest = 0
   private latestRead: symbol | null = null
 
@@ -126,12 +132,22 @@ export class SessionStore {
     if (workspaceRoot === undefined) return
     this.selectionRequest += 1
     if (sessionId === this.state.selectedSessionId) {
-      if (this.state.session === null) await this.readSession(sessionId)
+      if (this.state.session === null) {
+        this.syncFocus(sessionId)
+        await this.readSession(sessionId)
+      }
       return
     }
-    this.patch({ selectedWorkspaceRoot: workspaceRoot, selectedSessionId: sessionId, session: null,
-      sessionLoad: { status: 'loading', error: null } })
+    const workspaceChanged = workspaceRoot !== this.state.selectedWorkspaceRoot
+    this.patch({
+      selectedWorkspaceRoot: workspaceRoot,
+      selectedSessionId: sessionId,
+      session: null,
+      sessionLoad: { status: 'loading', error: null },
+      ...(workspaceChanged ? { filePanelHidden: true } : {}),
+    })
     this.saveSelection()
+    this.syncFocus(sessionId)
     await this.readSession(sessionId)
   }
 
@@ -141,23 +157,26 @@ export class SessionStore {
     this.selectionRequest += 1
     this.latestRead = null
     const collapsed = this.state.sidebarView.collapsed
+    const workspaceChanged = workspaceRoot !== this.state.selectedWorkspaceRoot
     this.patch({
       selectedWorkspaceRoot: workspaceRoot,
       selectedSessionId: null,
       session: null,
       sessionLoad: { status: 'idle', error: null },
+      ...(workspaceChanged ? { filePanelHidden: true } : {}),
       ...(collapsed.includes(workspaceRoot)
         ? { sidebarView: { ...this.state.sidebarView, collapsed: collapsed.filter(id => id !== workspaceRoot) } }
         : {}),
     })
     this.saveSelection()
     this.syncFocus(null)
-    if (this.resyncing === null) this.flushFrames()
+    if (this.resyncing === null && this.bufferingSessionFrames === 0) this.flushFrames()
   }
 
   private syncFocus(sessionId: string | null): void {
     if (this.state.bootstrap === null) return
-    void this.transport.rpc('session.focus', { sessionId }).catch(() => {})
+    const focusSeq = ++this.focusSeq
+    void this.transport.rpc('session.focus', { sessionId, focusSeq }).catch(() => {})
   }
 
   draftKey(): string | null {
@@ -182,6 +201,7 @@ export class SessionStore {
     try {
       const session = await this.transport.rpc('session.read', { sessionId })
       if (!this.readIsCurrent(request, sessionId)) return
+      this.discardPendingDelta(sessionId)
       const accepted = acceptSessionRead(this.state, session)
       this.applySync(accepted)
       this.patch({ sessionLoad: { status: 'idle', error: null } })
@@ -194,9 +214,37 @@ export class SessionStore {
     } finally {
       if (request === this.latestRead) {
         this.latestRead = null
-        if (this.resyncing === null) this.flushFrames()
+        if (this.resyncing === null && this.bufferingSessionFrames === 0) this.flushFrames()
       }
     }
+  }
+
+  protected async withSessionBuffer<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+    const buffered = this.state.selectedSessionId === sessionId
+    if (buffered) {
+      this.discardPendingDelta(sessionId)
+      this.bufferingSessionFrames += 1
+    }
+    try {
+      return await operation()
+    } finally {
+      if (buffered) {
+        this.bufferingSessionFrames -= 1
+        if (this.bufferingSessionFrames === 0 && this.resyncing === null && this.latestRead === null) {
+          this.flushFrames()
+        }
+      }
+    }
+  }
+
+  private onConnectError(error: unknown): void {
+    this.connectFailed = true
+    this.patch({
+      bootstrapLoad: {
+        status: 'error',
+        error: { message: errorMessage(error, '无法连接到工作台后端。') },
+      },
+    })
   }
 
   private readIsCurrent(request: symbol, sessionId: string): boolean {
@@ -204,13 +252,20 @@ export class SessionStore {
   }
 
   private onFrame(frame: StreamEnvelope): void {
+    this.connectFailed = false
     if (this.state.bootstrapLoad.status === 'error') return
-    if (this.resyncing !== null || this.latestRead != null
+    if (this.resyncing !== null || this.latestRead != null || this.bufferingSessionFrames > 0
       || (frame.type !== 'ready' && this.state.bootstrap === null)) {
       this.queuedFrames.push(frame)
       return
     }
     this.applyFrame(frame)
+  }
+
+  private discardPendingDelta(sessionId?: string): void {
+    if (this.pendingDelta !== null && (sessionId === undefined || this.pendingDelta.sessionId === sessionId)) {
+      this.pendingDelta = null
+    }
   }
 
   private commitPendingDelta(): void {
@@ -222,29 +277,15 @@ export class SessionStore {
 
   private applyFrame(frame: StreamEnvelope): void {
     if (frame.type === 'turn_event' && frame.payload.method === 'item/textDelta') {
-      const pending = this.pendingDelta
-      const baseRevision = pending?.revision ?? this.state.revision
-      if (frame.revision <= baseRevision) return
-      const payload = frame.payload
-      const prevPhase = this.state.liveSessions[frame.sessionId]?.phase
-      if (prevPhase === payload.phase) {
-        if (pending !== null
-          && pending.sessionId === frame.sessionId
-          && pending.payload.turnId === payload.turnId
-          && pending.payload.phase === payload.phase
-          && pending.payload.params.itemId === payload.params.itemId
-          && pending.payload.params.thinking === payload.params.thinking) {
-          this.pendingDelta = {
-            ...frame,
-            payload: {
-              ...payload,
-              params: { ...payload.params, delta: pending.payload.params.delta + payload.params.delta },
-            },
-          }
-          return
-        }
+      const step = coalesceTextDelta(this.state, this.pendingDelta, { ...frame, payload: frame.payload })
+      if (step.action === 'drop') return
+      if (step.action === 'merge') {
+        this.pendingDelta = step.next
+        return
+      }
+      if (step.action === 'replace') {
         this.commitPendingDelta()
-        this.pendingDelta = { ...frame, payload }
+        this.pendingDelta = step.next
         this.notification ??= requestAnimationFrame(this.notify)
         return
       }
@@ -272,6 +313,10 @@ export class SessionStore {
   resync(): Promise<void> {
     this.commitPendingDelta()
     if (this.resyncing !== null) return this.resyncing
+    if (this.connectFailed) {
+      this.connectFailed = false
+      this.transport.start()
+    }
     this.patch({ bootstrapLoad: { status: 'loading', error: null } })
     this.resyncing = (async () => {
       try {
@@ -284,6 +329,7 @@ export class SessionStore {
         this.applySync(resetBaseline(baseline))
         const { selectedSessionId } = this.state
         if (selectedSessionId !== null) {
+          this.syncFocus(selectedSessionId)
           await this.readSession(selectedSessionId)
           this.patch({ bootstrapLoad: { status: 'idle', error: null } })
         } else {
@@ -298,7 +344,7 @@ export class SessionStore {
         this.patch({ bootstrapLoad: { status: 'error', error: this.toActionError(error) } })
       } finally {
         this.resyncing = null
-        this.flushFrames()
+        if (this.bufferingSessionFrames === 0 && this.latestRead === null) this.flushFrames()
       }
     })()
     return this.resyncing
@@ -347,19 +393,37 @@ export class SessionStore {
   }
 
   protected applyRewoundSession(result: SessionReadResult): void {
-    this.commitPendingDelta()
     const id = result.history.summary.threadId
+    this.discardPendingDelta(id)
     if (this.state.selectedSessionId === id) {
       const accepted = acceptSessionRead(this.state, result)
-      if (accepted !== this.state) this.applySync(accepted)
-      else void this.readSession(id)
+      if (accepted !== this.state) {
+        this.applySync(accepted)
+        if (accepted.session !== null) {
+          const validIds = new Set<string>()
+          for (const turn of accepted.session.facts) {
+            for (const item of turn.items) {
+              if (item.type === 'message') validIds.add(item.id)
+            }
+          }
+          const draft = this.drafts.get(id)
+          if (draft.annotations.length > 0) {
+            const retained = draft.annotations.filter(item => validIds.has(item.messageId))
+            if (retained.length !== draft.annotations.length) {
+              this.drafts.set(id, { ...draft, annotations: retained })
+            }
+          }
+        }
+      } else {
+        void this.readSession(id)
+      }
     }
   }
 
   protected applySync(state: SyncState, progress = false): void {
     if (state === this.state) return
-    const { revision, bootstrap, session, liveSessions } = state
-    const patch: Partial<AppState> = { revision, bootstrap, session, liveSessions }
+    const { revision, bootstrap, session, liveSessions, modelCatalogRevision, summaryRevisions } = state
+    const patch: Partial<AppState> = { revision, bootstrap, session, liveSessions, modelCatalogRevision, summaryRevisions }
     let selectionDropped = false
     if (bootstrap !== null && bootstrap !== this.state.bootstrap) {
       const pruned = pruneStaleSelection(bootstrap, { ...this.state, session, liveSessions })
@@ -372,6 +436,9 @@ export class SessionStore {
         patch.selectedWorkspaceRoot = pruned.selectedWorkspaceRoot
         patch.selectedSessionId = pruned.selectedSessionId
         patch.sessionLoad = { status: 'idle', error: null }
+        if (pruned.selectedWorkspaceRoot !== this.state.selectedWorkspaceRoot) {
+          patch.filePanelHidden = true
+        }
       }
       const existingWorkspaces = new Set(bootstrap.workspaces.map(item => workspaceKey(item.root)))
       const retainedTabs = retainFileTabs(this.state, existingWorkspaces)
@@ -381,7 +448,7 @@ export class SessionStore {
     if (selectionDropped) {
       this.saveSelection()
       this.syncFocus(null)
-      if (this.resyncing === null) this.flushFrames()
+      if (this.resyncing === null && this.bufferingSessionFrames === 0) this.flushFrames()
     }
   }
 

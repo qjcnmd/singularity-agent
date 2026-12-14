@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { memo, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import { CONTEXT_GROUP_ORDER, workspaceName } from '../copy'
 import { focusableElements, navigateList, usePopoverFocus } from '../interactions'
@@ -32,52 +32,6 @@ function useContextModules(workspaceRoot: string | null, ready: boolean, setting
     return () => { active = false }
   }, [workspaceRoot, ready, settingsOpen, webSearchKey, reload])
   return { query, retry: () => setReload(value => value + 1) }
-}
-
-function useGlidingHover(open: boolean) {
-  const listRef = useRef<HTMLDivElement>(null)
-  const wasVisible = useRef(false)
-  const [box, setBox] = useState({ top: 0, height: 0, visible: false, animate: false })
-
-  useEffect(() => {
-    if (!open) {
-      wasVisible.current = false
-      setBox(current => current.visible ? { ...current, visible: false, animate: false } : current)
-    }
-  }, [open])
-
-  const onItemEnter = (target: HTMLElement) => {
-    const inner = listRef.current
-    if (!inner || target.getAttribute('aria-disabled') === 'true') {
-      wasVisible.current = false
-      setBox(current => current.visible ? { ...current, visible: false } : current)
-      return
-    }
-    let top = 0
-    for (let el: HTMLElement | null = target; el && el !== inner; el = el.offsetParent as HTMLElement | null) {
-      top += el.offsetTop
-    }
-    const height = target.offsetHeight
-    const animate = wasVisible.current
-    wasVisible.current = true
-    setBox(current => current.top === top && current.height === height && current.visible && current.animate === animate
-      ? current
-      : { top, height, visible: true, animate })
-  }
-
-  const onListLeave = () => {
-    wasVisible.current = false
-    setBox(current => current.visible ? { ...current, visible: false } : current)
-  }
-
-  const hoverStyle = {
-    transform: `translateY(${box.top}px)`,
-    height: box.height,
-    opacity: box.visible ? 1 : 0,
-    transition: box.animate ? undefined : 'opacity 130ms ease',
-  }
-
-  return { listRef, hoverStyle, onItemEnter, onListLeave }
 }
 
 const groupTitles: Record<ContextGroup, string> = { instructions: '指令', tools: '工具', skills: '技能', mcp: 'MCP' }
@@ -150,7 +104,7 @@ export const ContextCapsules = memo(function ContextCapsules() {
                   className={`ctx-pill${on ? '' : ' is-off'}`}
                   onClick={() => appStore.setModuleEnabled(skillModule.id, !on)}
                 >
-                  <IosCheck on={on} />
+                  <span className="ctx-toggle-dot" aria-hidden="true" />
                   <span>{title}</span>
                 </button>
               )
@@ -169,7 +123,7 @@ interface CapsulePopoverProps {
   panelLabel: string
   layoutDep: unknown
   renderTrigger: (props: { ref: RefObject<HTMLButtonElement | null>; popupId: string; open: boolean }) => ReactNode
-  children: (ctx: { onItemEnter: (target: HTMLElement) => void; hide: () => void }) => ReactNode
+  children: (ctx: { hide: () => void }) => ReactNode
 }
 
 function CapsulePopover({ focusOrder, panelRole, panelLabel, layoutDep, renderTrigger, children }: CapsulePopoverProps) {
@@ -177,7 +131,6 @@ function CapsulePopover({ focusOrder, panelRole, panelLabel, layoutDep, renderTr
   const popupId = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const popup = useRef<HTMLDivElement>(null)
-  const hover = useGlidingHover(open)
 
   usePopoverFocus(open, popup, focusOrder)
   useLayoutEffect(() => {
@@ -215,10 +168,9 @@ function CapsulePopover({ focusOrder, panelRole, panelLabel, layoutDep, renderTr
         }}
       >
         <div className="ctx-popover-panel" role={panelRole} aria-label={panelLabel}>
-          <div className="ctx-list" onPointerLeave={hover.onListLeave}>
-            <div ref={hover.listRef} className="ctx-listInner">
-              <span className="ctx-hoverPill" aria-hidden="true" style={hover.hoverStyle} />
-              {children({ onItemEnter: hover.onItemEnter, hide: () => popup.current?.hidePopover() })}
+          <div className="ctx-list">
+            <div className="ctx-listInner">
+              {children({ hide: () => popup.current?.hidePopover() })}
             </div>
           </div>
         </div>
@@ -262,7 +214,7 @@ function ContextGroupMenu({ title, modules, disabled }: {
         </button>
       )}
     >
-      {({ onItemEnter }) => modules.map(module => {
+      {() => modules.map(module => {
         const on = module.locked || !disabled.has(module.id)
         return (
           <button
@@ -273,8 +225,6 @@ function ContextGroupMenu({ title, modules, disabled }: {
             aria-disabled={module.locked}
             title={module.locked ? `${module.detail}（基础能力，不能关闭）` : module.detail}
             className={`ctx-item${module.locked ? ' is-locked' : on ? '' : ' is-off'}`}
-            onPointerEnter={event => onItemEnter(event.currentTarget)}
-            onFocus={event => onItemEnter(event.currentTarget)}
             onClick={() => { if (!module.locked) appStore.setModuleEnabled(module.id, !on) }}
           >
             <span className="ctx-item-main">
@@ -318,7 +268,7 @@ function ProjectMenu({ state }: { state: ProjectState }) {
         </button>
       )}
     >
-      {({ onItemEnter, hide }) => {
+      {({ hide }) => {
         const pick = (id: string) => {
           hide()
           if (id === 'add') appStore.openDirectoryPicker()
@@ -335,8 +285,6 @@ function ProjectMenu({ state }: { state: ProjectState }) {
                   type="button"
                   className="ctx-item"
                   aria-pressed={active}
-                  onPointerEnter={event => onItemEnter(event.currentTarget)}
-                  onFocus={event => onItemEnter(event.currentTarget)}
                   onClick={() => pick(id)}
                 >
                   <span className="ctx-item-main">
@@ -350,8 +298,6 @@ function ProjectMenu({ state }: { state: ProjectState }) {
             <button
               type="button"
               className="ctx-item"
-              onPointerEnter={event => onItemEnter(event.currentTarget)}
-              onFocus={event => onItemEnter(event.currentTarget)}
               onClick={() => pick('add')}
             >
               <span className="ctx-item-main">

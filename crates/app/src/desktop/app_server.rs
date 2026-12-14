@@ -66,8 +66,13 @@ impl AppServer {
         response.await.map_err(|_| stopping())?
     }
 
-    pub(crate) fn set_focused_session(&self, session_id: Option<String>) {
-        self.hub.set_focused_session(session_id);
+    pub(crate) fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
+        self.hub.set_focused_session(session_id, focus_seq);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset_focus(&self) {
+        self.hub.reset_focus();
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -95,6 +100,7 @@ impl AppServer {
         F: std::future::Future<Output = Result<T, mcp::McpError>>,
     {
         let cwd = self.mcp_directory(workspace_root).await?;
+        self.invalidate_session_prefixes().await?;
         let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new)?;
         self.invalidate_session_prefixes().await?;
         Ok(result)
@@ -154,7 +160,11 @@ impl AppServer {
         provider: ProviderConfigurationInput,
         api_key: Option<String>,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
-        self.update_models(move |models| models.save_provider(provider, api_key.as_deref())).await
+        let result = self
+            .update_models(move |models| models.save_provider(provider, api_key.as_deref()))
+            .await?;
+        self.invalidate_session_prefixes().await?;
+        Ok(result)
     }
 
     pub(crate) async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
@@ -165,7 +175,9 @@ impl AppServer {
         &self,
         provider_id: String,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
-        self.update_models(move |models| models.remove_provider(&provider_id)).await
+        let result = self.update_models(move |models| models.remove_provider(&provider_id)).await?;
+        self.invalidate_session_prefixes().await?;
+        Ok(result)
     }
 
     pub(crate) async fn save_web_search(

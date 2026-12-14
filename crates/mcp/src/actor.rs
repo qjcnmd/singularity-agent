@@ -209,7 +209,7 @@ impl McpActor {
 
     fn retire_where(&mut self, predicate: impl FnMut(&Key, &mut Slot) -> bool) {
         for (key, slot) in self.slots.extract_if(.., predicate) {
-            // Dropping the sender lets accepted discoveries finish before the worker closes.
+            slot.shutdown.cancel.cancel();
             self.closing.entry(key).or_default().push(slot.shutdown);
         }
     }
@@ -227,10 +227,16 @@ impl McpActor {
             let server = config.clone();
             self.workers.spawn(async move {
                 let _done = done;
-                for previous in wait_for {
-                    previous.cancelled().await;
+                let ready = signal
+                    .run_until_cancelled(async {
+                        for previous in wait_for {
+                            previous.cancelled().await;
+                        }
+                    })
+                    .await;
+                if ready.is_some() {
+                    connection_worker(key.1, cwd, server, inbox, status_tx, signal).await;
                 }
-                connection_worker(key.1, cwd, server, inbox, status_tx, signal).await;
             });
             Slot {
                 config,
@@ -306,12 +312,13 @@ async fn connection_worker(
         if connection.as_ref().is_some_and(|current| current.is_closed()) {
             close(connection.take()).await;
         }
+        let reused = connection.is_some();
         let operation = Box::pin(discover(&cwd, &config, &mut connection));
         let found = cancel.run_until_cancelled(signal.run_until_cancelled(operation)).await;
         match found {
             None => break,
             Some(None) => {
-                if connection.is_some() {
+                if !reused && connection.is_some() {
                     close(connection.take()).await;
                     settled = Status::Idle;
                 }
@@ -395,7 +402,7 @@ fn discovery_result(
 }
 
 async fn close(connection: Option<Arc<Connection>>) {
-    if let Some(connection) = connection.and_then(Arc::into_inner) {
+    if let Some(connection) = connection {
         connection.close().await;
     }
 }

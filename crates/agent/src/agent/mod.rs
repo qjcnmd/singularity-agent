@@ -5,7 +5,8 @@ pub mod modules;
 mod questions;
 pub(crate) mod request;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use model::{ModelClient, ProviderError};
 use thiserror::Error;
@@ -87,6 +88,7 @@ pub struct RequestContext {
     mcp: Arc<mcp::McpManager>,
     definitions: Option<request::RequestDefinitions>,
     prefix_cache: Arc<PrefixCache>,
+    image_cache: Arc<Mutex<HashMap<String, Arc<str>>>>,
     bash_tasks: Arc<crate::tools::BashTasks>,
     file_reads: Arc<crate::tools::FileReadTracker>,
     provider: ModelClient,
@@ -126,6 +128,7 @@ impl RequestContext {
             mcp,
             definitions: None,
             prefix_cache,
+            image_cache: Arc::default(),
             bash_tasks,
             file_reads,
             provider,

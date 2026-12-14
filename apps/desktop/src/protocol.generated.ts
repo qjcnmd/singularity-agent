@@ -106,7 +106,7 @@ export type SessionFileDiffParams = { workspaceRoot: string, path: string, };
 
 export type SessionFileDiffResult = { path: string, output: string, };
 
-export type SessionFocusParams = { sessionId: string | null, };
+export type SessionFocusParams = { sessionId: string | null, focusSeq?: number, };
 
 export type SessionImageParams = { sessionId: string, imageId: string, };
 

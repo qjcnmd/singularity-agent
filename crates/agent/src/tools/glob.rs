@@ -65,6 +65,13 @@ pub(super) struct CompiledGlob {
     include_hidden: bool,
 }
 
+#[cfg(test)]
+impl CompiledGlob {
+    pub(super) fn matches_and_prefix(&self, path: &str) -> (bool, &[String]) {
+        (self.matcher.is_match(path), &self.static_prefix)
+    }
+}
+
 pub(super) fn compile_glob(raw_pattern: &str) -> Result<CompiledGlob, ToolExecution> {
     let has_sep = raw_pattern.contains('/') || raw_pattern.contains('\\');
     let mut normalized = raw_pattern.replace('\\', "/");

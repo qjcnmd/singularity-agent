@@ -1,12 +1,10 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { appStore, actionOrigin, pendingKey, useAppStore, type AppState } from '../appStore'
 import { contextUsageStats, selectedSessionPhase } from '../sessionState'
 import { formatTokenCount } from '../copy'
 import { useDismissOnOutside, useTimedFlag } from '../interactions'
 import { ContextPanel } from './ContextPanel'
-import { Disclosure } from './Disclosure'
-import { ExpandChevron } from './ExpandChevron'
-import { LoaderCircle, X } from 'lucide-react'
+import { LoaderCircle } from 'lucide-react'
 
 function latestCompaction(facts: NonNullable<AppState['session']>['facts'] | undefined) {
   if (!facts) return undefined
@@ -37,7 +35,7 @@ function sameRunBodyState(a: RunBodyState, b: RunBodyState): boolean {
     && latestCompaction(a.session?.facts) === latestCompaction(b.session?.facts)
 }
 
-export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose?: () => void }) {
+export const RunPanelBody = memo(function RunPanelBody() {
   const state = useAppStore(runBodyFields, sameRunBodyState)
   const usage = state.session?.runtime.contextUsage
   const { percent, tone } = contextUsageStats(usage)
@@ -45,19 +43,23 @@ export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose?: 
   const sessionId = state.selectedSessionId
   const compaction = latestCompaction(state.session?.facts)
   const failure = state.session?.runtime.failure
-  const attempt = useRef<string | null>(null)
+  const attempt = useRef<{ sessionId: string | null; prevId: string } | null>(null)
   const compactButton = useRef<HTMLButtonElement>(null)
   const [compactDone, setCompactDone] = useTimedFlag(1200)
   const [confirmingCompact, setConfirmingCompact] = useState(false)
   useEffect(() => {
-    if (attempt.current === null) return
+    attempt.current = null
+  }, [sessionId])
+  useEffect(() => {
+    const pendingAttempt = attempt.current
+    if (pendingAttempt === null || pendingAttempt.sessionId !== sessionId) return
     if (failure?.source === 'compaction') attempt.current = null
-    else if (compaction && compaction.id !== attempt.current
+    else if (compaction && compaction.id !== pendingAttempt.prevId
       && (compaction.type === 'compaction' || compaction.status !== 'running')) {
       attempt.current = null
       setCompactDone(compaction.type === 'compaction')
     }
-  }, [compaction, failure, setCompactDone])
+  }, [sessionId, compaction, failure, setCompactDone])
   const compacting = phase === 'compacting' || state.pendingActions.has(pendingKey('session.compact', actionOrigin.session(sessionId)))
   const compactDisabled = !appStore.modelAvailable() || !state.session?.facts.length
     || phase !== 'idle' || compactDone || compacting
@@ -69,8 +71,10 @@ export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose?: 
     onEscape: event => { event.preventDefault(); setConfirmingCompact(false) },
   })
   const startCompact = () => {
-    attempt.current = compaction?.id ?? ''
-    void appStore.compact().then(accepted => { if (!accepted) attempt.current = null })
+    attempt.current = { sessionId, prevId: compaction?.id ?? '' }
+    void appStore.compact().then(accepted => {
+      if (!accepted && attempt.current?.sessionId === sessionId) attempt.current = null
+    })
   }
   const onCompactClick = () => {
     if (!confirmingCompact) {
@@ -81,55 +85,37 @@ export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose?: 
     startCompact()
   }
   return (
-      <RunSection
-        title="Context"
-        meta={usage && (
-          <div className="context-usage-block">
-            <div className="context-usage-row">
-              <span className="context-usage-text">
-                {`${formatTokenCount(usage.used).toLowerCase()} / ${formatTokenCount(usage.capacity).toLowerCase()}`}
-              </span>
-              <span className={`context-usage-percent${tone ? ` is-${tone}` : ''}`}>{percent}%</span>
-            </div>
-            <div className="context-usage-bar" role="progressbar" aria-label="上下文占用量" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-              <div className={`context-usage-bar-fill${tone ? ` is-${tone}` : ''}`} style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} />
-            </div>
+    <section className="run-section">
+      <div className="run-row">
+        <strong>上下文</strong>
+        <span className="run-row-summary">
+          <button ref={compactButton} type="button"
+            className={`status-chip compact-button${compacting || compactDone ? ' is-busy' : ''}${confirmingCompact ? ' is-confirm' : ''}`}
+            disabled={compactDisabled} onClick={onCompactClick}
+            aria-label={confirmingCompact ? '确认压缩上下文' : `压缩上下文，已使用 ${percent}%`}
+            aria-busy={compacting} title={confirmingCompact ? '再次点击以压缩上下文' : '压缩上下文'}>
+            {compacting ? <LoaderCircle size={13} className="spinner" aria-hidden="true" />
+              : compactDone ? <svg className="compact-tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 8.4l3.1 3.1 6.2-6.9" /></svg>
+              : confirmingCompact ? '确认' : '压缩'}
+          </button>
+        </span>
+      </div>
+      {usage && (
+        <div className="context-usage-block">
+          <div className="context-usage-row">
+            <span className="context-usage-text">
+              {`${formatTokenCount(usage.used).toLowerCase()} / ${formatTokenCount(usage.capacity).toLowerCase()}`}
+            </span>
+            <span className={`context-usage-percent${tone ? ` is-${tone}` : ''}`}>{percent}%</span>
           </div>
-        )}
-        summary={(
-          <div className="rail-popover-actions">
-            <button ref={compactButton} type="button"
-              className={`status-chip compact-button${compacting || compactDone ? ' is-busy' : ''}${confirmingCompact ? ' is-confirm' : ''}`}
-              disabled={compactDisabled} onClick={onCompactClick}
-              aria-label={confirmingCompact ? 'Confirm compact context' : `Compact context, ${percent}% used`}
-              aria-busy={compacting} title={confirmingCompact ? 'Click again to compact' : 'Compact context'}>
-              {compacting ? <LoaderCircle size={13} className="spinner" aria-hidden="true" />
-                : compactDone ? <svg className="compact-tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 8.4l3.1 3.1 6.2-6.9" /></svg>
-                : confirmingCompact ? 'Confirm' : 'Compact'}
-            </button>
-            {onClose && (
-              <button type="button" className="rail-popover-close" aria-label="收起上下文面板" title="收起" onClick={onClose}>
-                <X size={13} strokeWidth={1.8} aria-hidden="true" />
-              </button>
-            )}
+          <div className="context-usage-bar" role="progressbar" aria-label="上下文占用量" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+            <div className={`context-usage-bar-fill${tone ? ` is-${tone}` : ''}`} style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} />
           </div>
-        )}
-      >
+        </div>
+      )}
+      <div className="run-section-body">
         <ContextPanel />
-      </RunSection>
+      </div>
+    </section>
   )
 })
-
-function RunSection({ title, summary, meta, children }: { title: string; summary: ReactNode; meta?: ReactNode; children: ReactNode }) {
-  const [open, setOpen] = useState(false)
-  return <section className="run-section">
-    <div className="run-row">
-      <button type="button" className="run-row-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-        <strong>{title}</strong><ExpandChevron expanded={open} size={13} />
-      </button>
-      <span className="run-row-summary">{summary}</span>
-    </div>
-    {meta}
-    <Disclosure open={open}><div className="run-section-body">{children}</div></Disclosure>
-  </section>
-}

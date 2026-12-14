@@ -1,6 +1,6 @@
-import { motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
+import { useReducedMotion } from '../motion'
 import { appStore, useAppStore, type AppState } from '../appStore'
 import { hasRunningBackgroundTask } from '../sessionState'
 import { type TimelineRow } from '../timeline'
@@ -293,6 +293,14 @@ export function Conversation({ state, items }: Props) {
     restoredSession.current = sessionId
     let resizeRaf = 0
     const scheduleRestore = () => {
+      if (
+        appStore.viewportAnchor().mode === 'following'
+        && performance.now() >= disclosurePause.current
+        && !(anchorFrame.current && anchorRevision.current === appStore.viewportAnchorRevision)
+      ) {
+        restoreViewport()
+        return
+      }
       if (resizeRaf) return
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = 0
@@ -465,8 +473,7 @@ export function Conversation({ state, items }: Props) {
 
   return (
     <div className="conversation-surface" ref={surface}><div className="conversation-scroll" ref={viewport} tabIndex={0} aria-label="任务内容" onScroll={onScroll} onWheel={interruptFollow} onTouchStart={interruptFollow} onPointerDown={interruptFollow} onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) interruptFollow() }}>
-      <motion.div key={sessionId} ref={documentNode} className="conversation-document"
-        initial={reduced ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: .2, ease: 'easeOut' }}>
+      <div key={sessionId} ref={documentNode} className="conversation-document">
         {topSpacer > 0 && <div className="timeline-spacer" style={{ height: topSpacer }} aria-hidden="true" />}
         {visibleItems.map(item => (
           <TimelineItem
@@ -478,7 +485,7 @@ export function Conversation({ state, items }: Props) {
             cwd={state.session!.summary.cwd}
             userHome={state.bootstrap?.userHome}
             sessionId={sessionId ?? undefined}
-            canEdit={canEdit && !item.key.startsWith('pending:')}
+            canEdit={canEdit}
             editing={item.item.type === 'message' && item.item.role === 'user' && editingMessageId === item.item.id}
             onEditStart={startEdit}
             onEditCancel={cancelEdit}
@@ -486,7 +493,7 @@ export function Conversation({ state, items }: Props) {
         ))}
         {bottomSpacer > 0 && <div className="timeline-spacer" style={{ height: bottomSpacer }} aria-hidden="true" />}
         {badgeLayer}
-      </motion.div>
+      </div>
 
     </div>
       {floatingPopover}

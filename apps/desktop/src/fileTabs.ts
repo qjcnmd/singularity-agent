@@ -39,7 +39,7 @@ export function openChangedFilesTab(
   focusPath?: string,
 ): FileTabState {
   const id = `changes:${workspaceKey(cwd)}`
-  return upsertFileTab(state, { id, path: cwd, cwd, title: 'Changes', mode: 'changes', focusPath, opened: 0 })
+  return upsertFileTab(state, { id, path: cwd, cwd, title: '改动', mode: 'changes', focusPath, opened: 0 })
 }
 
 function filterFileTabs(
