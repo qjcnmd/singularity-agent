@@ -15,9 +15,9 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 
 涉及界面或交互改动时，按轻量开发态迭代（迭代期不跑 Release 打包）：
 
-1. **视觉比选与真实前端预览**：多方案视觉/大布局比选先用轻量 HTML 对比拍板；定案后直接改 `apps/desktop/src/` 真实前端，明显布局改动渲染截图自检。
-2. **开发态启动与预览**：运行 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked`。首次预览请用户在本机终端执行 `npm --prefix apps/desktop start`（连真实 `~/.singularity/`）；后续微调重跑构建后重启预览。
-3. **确认闸门**：用户确认界面与交互满意后，接通剩余后端/协议导出并进入门禁。
+1. **视觉比选与真实前端预览**：多方案视觉/大布局比选先用轻量 HTML 对比拍板；定案后直接改 `apps/desktop/src/` 真实前端。
+2. **快速热更新迭代（优先）**：纯前端 CSS/TSX 精修期间，不每次重编 Rust 或跑全量脚本——用临时 Vite 配置（放在会话 scratch 目录，不污染仓库）通过本地 WebSocket 桥接 `singularity.exe` 直起 Vite 开发服在浏览器实时预览（本机桥接路径见 `AGENTS.local.md`），每次改动约 0.1 秒热刷新生效，边看边调。涉及 Rust 窗口壳层或进入最终收口时，先停掉临时预览服释放 `~/.singularity` 锁，再跑 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked` 验收真实桌面端。
+3. **确认闸门**：用户确认界面与交互满意后，清理临时预览与无用代码、同步 E2E 选择器，接通剩余后端/协议导出并进入门禁。
 
 ## 2. 本地检查与收口分流
 
