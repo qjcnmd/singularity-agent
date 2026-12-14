@@ -1,3 +1,5 @@
+import { useState, type MouseEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { Circle, LoaderCircle } from 'lucide-react'
 import type { TodoItem } from '../todos'
 import { StepCheckIcon } from './StepCheckIcon'
@@ -8,23 +10,67 @@ const statusLabels: Record<TodoItem['status'], string> = {
   pending: '待办',
 }
 
+interface HoverPreview {
+  text: string
+  top: number
+  right: number
+}
+
 export function TodoList({ todos }: { todos: TodoItem[] }) {
+  const [preview, setPreview] = useState<HoverPreview | null>(null)
   if (todos.length === 0) return <p className="detail-empty todo-empty">暂无待办</p>
+
+  const onEnter = (event: MouseEvent<HTMLLIElement>, text: string) => {
+    const panelRect = event.currentTarget.closest('.inspector-panel')?.getBoundingClientRect()
+    if (!panelRect) {
+      setPreview(null)
+      return
+    }
+    const label = event.currentTarget.querySelector<HTMLElement>('.todo-text')
+    if (!label || label.scrollWidth <= label.clientWidth + 1) {
+      setPreview(null)
+      return
+    }
+    const rowRect = event.currentTarget.getBoundingClientRect()
+    setPreview({
+      text,
+      top: Math.max(12, Math.min(window.innerHeight - 96, rowRect.top - 4)),
+      right: Math.max(16, window.innerWidth - panelRect.left + 10),
+    })
+  }
+
   return (
-    <ul className="todo-list" aria-label="待办清单">
-      {todos.map((item, index) => (
-        <li key={index} className={`todo-item is-${item.status}`}>
-          <span className="todo-icon" aria-hidden="true">
-            {item.status === 'completed' ? (
-              <StepCheckIcon />
-            ) : item.status === 'in_progress'
-              ? <LoaderCircle size={14} className="spinner step-spinner" aria-hidden="true" />
-              : <Circle size={13} strokeWidth={1.75} aria-hidden="true" />}
-          </span>
-          <span className="sr-only">{statusLabels[item.status]}：</span>
-          <span className="todo-text">{item.content}</span>
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul className="todo-list" aria-label="待办清单" onMouseLeave={() => setPreview(null)}>
+        {todos.map((item, index) => (
+          <li
+            key={index}
+            className={`todo-item is-${item.status}`}
+            onMouseEnter={event => onEnter(event, item.content)}
+            onMouseLeave={() => setPreview(null)}
+          >
+            <span className="todo-icon" aria-hidden="true">
+              {item.status === 'completed' ? (
+                <StepCheckIcon />
+              ) : item.status === 'in_progress'
+                ? <LoaderCircle size={14} className="spinner step-spinner" aria-hidden="true" />
+                : <Circle size={13} strokeWidth={1.75} aria-hidden="true" />}
+            </span>
+            <span className="sr-only">{statusLabels[item.status]}：</span>
+            <span className="todo-text">{item.content}</span>
+          </li>
+        ))}
+      </ul>
+      {preview && createPortal(
+        <div
+          className="todo-hover-card"
+          role="tooltip"
+          style={{ top: `${preview.top}px`, right: `${preview.right}px` }}
+        >
+          {preview.text}
+        </div>,
+        document.body,
+      )}
+    </>
   )
 }

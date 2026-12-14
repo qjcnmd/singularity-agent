@@ -180,10 +180,9 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
                 else onOpenFile(file.rawPath)
               }}
             >
-              <span className={`changes-status is-${file.status}`} aria-hidden="true">{file.status === 'added' ? 'A' : 'M'}</span>
               <span className="changes-path">
+                {file.dir && <span className="changes-dir">{file.dir}/</span>}
                 <span className="changes-name">{file.name}</span>
-                {file.dir && <span className="changes-dir">{file.dir}</span>}
               </span>
               <FileChangeStats file={file} />
             </button>

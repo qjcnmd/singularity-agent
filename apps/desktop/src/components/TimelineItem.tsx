@@ -6,18 +6,16 @@ import { CopyButton } from './CopyButton'
 import { QuestionPanel } from './QuestionPanel'
 import { Disclosure } from './Disclosure'
 import { TurnChangesCard } from './EditDiff'
-import { ToolGroupRow } from './ToolGroupRow'
 import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Brain, ChevronLeft, ChevronRight, CircleAlert, FoldVertical, Pencil } from 'lucide-react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { Brain, ChevronLeft, ChevronRight, CircleAlert, FilePenLine, FileText, FoldVertical, Globe, HelpCircle, Pencil, Terminal } from 'lucide-react'
+import { motion, useReducedMotion } from 'motion/react'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { hasMessageAttachments } from '../drafts'
-import { pop } from '../motion'
 import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interactions'
-import { MarkdownBody } from './MarkdownBody'
+import { MarkdownBody, useStreamedText } from './MarkdownBody'
 import { compactionText, factStatusText } from '../copy'
-import { formatClock, compactionResultText, summarizeActivity, type ActivityGroup, type ActivityRowItem, type TimelineRow } from '../timeline'
+import { formatClock, compactionResultText, summarizeActivity, type ActivityGroup, type ActivityIconKind, type ActivityRowItem, type TimelineRow } from '../timeline'
 import type { BranchInfo, HistoryItem, SkillReference } from '../protocol'
 
 const previewLineCount = 8
@@ -46,6 +44,29 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
   const selectionGuard = useSelectionGuard(onDisclosureChange)
   const reduced = useReducedMotion()
   const [shouldAnimate] = useState(() => animateEnter && !reduced)
+  const userArticleRef = useRef<HTMLElement>(null)
+  const isUserMessage = item.type === 'message' && item.role === 'user'
+
+  useLayoutEffect(() => {
+    if (!shouldAnimate || !isUserMessage) return
+    const node = userArticleRef.current
+    if (!node) return
+    const bubble = node.querySelector<HTMLElement>('.message-bubble') ?? node
+    bubble.style.transformOrigin = 'bottom right'
+    const animation = bubble.animate(
+      [
+        { transform: 'translate3d(0, 22px, 0) scale(0.95)', opacity: 0 },
+        { transform: 'translate3d(0, 6px, 0) scale(0.99)', opacity: 1, offset: 0.32 },
+        { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+      ],
+      {
+        duration: 340,
+        easing: 'cubic-bezier(0.2, 0.9, 0.28, 1.02)',
+        fill: 'none',
+      },
+    )
+    return () => animation.cancel()
+  }, [shouldAnimate, isUserMessage])
 
   if (item.type === 'activity_group') {
     return <ActivityCard group={item} itemKey={itemKey} cwd={cwd} userHome={userHome} sessionId={sessionId} animateEnter={animateEnter} onDisclosureChange={onDisclosureChange} />
@@ -145,15 +166,14 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
       {item.role === 'assistant' && <TurnEndTime at={item.at} />}
     </>
   )
-  if (!shouldAnimate) {
-    return <article className={articleClass} data-item-id={itemKey} aria-label={articleLabel}>{articleBody}</article>
+  if (!shouldAnimate || isUser) {
+    return <article ref={isUser ? userArticleRef : undefined} className={articleClass} data-item-id={itemKey} aria-label={articleLabel}>{articleBody}</article>
   }
   return (
     <motion.article
-      initial={isUser ? { opacity: 0, y: 36, scale: .84 } : { opacity: 0, y: 4 }}
-      animate={isUser ? { opacity: 1, y: 0, scale: 1 } : { opacity: 1, y: 0 }}
-      transition={isUser ? { ...pop, opacity: { duration: .16 } } : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-      style={isUser ? { originX: 1, originY: 1 } : undefined}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
       className={articleClass}
       data-item-id={itemKey}
       aria-label={articleLabel}
@@ -268,27 +288,32 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
   }, [stepsDefaultExpanded])
   const guard = useSelectionGuard(onDisclosureChange)
   const tracksLiveTasks = group.rows.some(({ item }) =>
-    (item.type === 'tool' || item.type === 'tool_group') && toolTracksLiveTasks(item.name),
+    item.type === 'tool' && toolTracksLiveTasks(item.name),
   )
   const tasks = useBackgroundTasks(sessionId, tracksLiveTasks)
-  const { status, label, stepCount } = summarizeActivity(group.rows, tasks)
+  const { status, label, stepCount, icon } = summarizeActivity(group.rows, tasks)
   const soloRow = group.rows.length === 1 ? group.rows[0].item : null
   const isSoloThinking = soloRow !== null && soloRow.type === 'thinking'
-  const headerOnly = soloRow !== null && (soloRow.type === 'typing' || (soloRow.type === 'terminal' && soloRow.status === 'interrupted'))
+  const isSoloTyping = soloRow !== null && soloRow.type === 'typing'
+  const headerOnly = soloRow !== null && soloRow.type === 'terminal' && soloRow.status === 'interrupted'
   const collapsible = stepCount > 0
 
   const cardInner = isSoloThinking ? (
     <ReasoningRow item={soloRow} itemKey={group.rows[0].key} onDisclosureChange={onDisclosureChange} />
+  ) : isSoloTyping ? (
+    <TypingIndicator />
   ) : (
     <>
       <div className="activity-card-head">
         {collapsible ? (
           <button type="button" className="activity-card-header" aria-expanded={!collapsed} {...guard(() => setCollapsed(value => !value))}>
+            <ActivityGroupIcon kind={icon} />
             <span className={`activity-card-title step-text ${stepToneClass(status)}`}>{label}</span>
-            <ExpandChevron expanded={!collapsed} size={14} />
+            <ExpandChevron expanded={!collapsed} size={13} />
           </button>
         ) : (
           <div className="activity-card-header is-static">
+            {stepCount > 0 && <ActivityGroupIcon kind={icon} />}
             <span className={`activity-card-title step-text ${stepToneClass(status)}`}>{label}</span>
           </div>
         )}
@@ -296,28 +321,11 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
       {!headerOnly && (
         <div className={`content-disclosure${!collapsed || !collapsible ? ' is-open' : ''}`} inert={collapsible && collapsed} aria-hidden={collapsible && collapsed}>
           <div className="activity-card-body">
-            {shouldAnimate ? (
-              <AnimatePresence initial={false}>
-                {group.rows.map(row => (
-                  <motion.div
-                    key={row.key}
-                    className="activity-card-row"
-                    initial={{ height: 0 }}
-                    animate={{ height: 'auto' }}
-                    exit={row.item.type === 'typing' ? undefined : { opacity: 0, height: 0 }}
-                    transition={{ height: { duration: 0.2, ease: [0.23, 1, 0.32, 1] } }}
-                  >
-                    <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
-                  </motion.div>
-                ))}
-              </AnimatePresence>
-            ) : (
-              group.rows.map(row => (
-                <div key={row.key} className="activity-card-row">
-                  <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
-                </div>
-              ))
-            )}
+            {group.rows.map(row => (
+              <div key={row.key} className="activity-card-row">
+                <ActivityStepRow item={row.item} itemKey={row.key} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -330,9 +338,9 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
 
   return (
     <motion.section
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
       className="timeline-item activity-card"
       data-item-id={itemKey}
       aria-label={label}
@@ -342,11 +350,34 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
   )
 }
 
+function ActivityGroupIcon({ kind }: { kind: ActivityIconKind }) {
+  const props = { size: 14, strokeWidth: 1.65, className: 'step-icon', 'aria-hidden': true as const }
+  switch (kind) {
+    case 'terminal': return <Terminal {...props} />
+    case 'file': return <FileText {...props} />
+    case 'edit': return <FilePenLine {...props} />
+    case 'search': return <Globe {...props} />
+    case 'question': return <HelpCircle {...props} />
+    case 'thinking': return <Brain {...props} />
+    default: return null
+  }
+}
+
+function TypingIndicator() {
+  return (
+    <div className="typing-indicator" role="status" aria-label="正在等待回复">
+      <span className="typing-dot" />
+      <span className="typing-dot" />
+      <span className="typing-dot" />
+    </div>
+  )
+}
+
 const ActivityStepRow = memo(function ActivityStepRow({ item, itemKey, cwd, userHome, sessionId, onDisclosureChange }: Omit<Props, 'item'> & { item: ActivityRowItem }) {
   if (item.type === 'typing') {
     return (
-      <div className="activity-status-row" data-item-id={itemKey} aria-label="正在等待模型回复">
-        <StepText title="等待模型回复…" status="running" revealOnMount />
+      <div className="activity-status-row" data-item-id={itemKey} aria-label="正在等待回复">
+        <TypingIndicator />
       </div>
     )
   }
@@ -367,11 +398,6 @@ const ActivityStepRow = memo(function ActivityStepRow({ item, itemKey, cwd, user
       </div>
     )
   }
-  if (item.type === 'tool_group') {
-    return <ToolGroupRow group={item} itemKey={itemKey} sessionId={sessionId} onDisclosureChange={onDisclosureChange}>
-      {item.rows.map(row => <ToolCard key={row.key} item={row.item} itemKey={`${row.key}:group-child`} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />)}
-    </ToolGroupRow>
-  }
   if (item.type === 'thinking') return <ReasoningRow item={item} itemKey={itemKey} onDisclosureChange={onDisclosureChange} />
   if (item.type === 'compaction' || item.type === 'compaction_result') return <CompactionRow item={item} itemKey={itemKey} onDisclosureChange={onDisclosureChange} />
   return <ToolCard item={item} itemKey={itemKey} cwd={cwd} userHome={userHome} sessionId={sessionId} onDisclosureChange={onDisclosureChange} />
@@ -382,15 +408,18 @@ function ReasoningRow({ item, itemKey, onDisclosureChange }: Pick<Props, 'itemKe
   const guard = useSelectionGuard(onDisclosureChange)
   const collapseBody = useBodyCollapse(expanded ? () => setExpanded(false) : undefined, onDisclosureChange)
   const running = item.status === 'running'
-  const text = item.text.trim()
+  const rawText = item.text.trim()
+  const text = useStreamedText(rawText, running)
   const ticker = running && !expanded
   return <article className="timeline-item activity-step reasoning-row" data-item-id={itemKey}>
     <button type="button" className="activity-toggle" aria-expanded={expanded} {...guard(() => setExpanded(value => !value))}>
-      <Brain size={13} strokeWidth={1.65} className="step-icon" aria-hidden="true" />
+      <Brain size={13} strokeWidth={1.6} className="step-icon" aria-hidden="true" />
       <span className={`step-title step-text is-inline ${stepToneClass(item.status)}`}>{running ? '思考中' : '思考'}</span>
-      <span className={`step-summary reasoning-summary${ticker ? ' is-ticker' : ''}${item.status === 'completed' ? ' is-completed' : ''}`}>
-        {ticker ? <span>{text.replace(/\s+/g, ' ').slice(-400)}</span> : text.split('\n')[0]}
-      </span>
+      {!expanded && (
+        <span className={`step-summary reasoning-summary${ticker ? ' is-ticker' : ''}${item.status === 'completed' ? ' is-completed' : ''}`}>
+          {ticker ? <span>{text.replace(/\s+/g, ' ').slice(-400)}</span> : text.split('\n')[0]}
+        </span>
+      )}
       <ExpandChevron expanded={expanded} size={13} />
     </button>
     <Disclosure open={expanded}><div className="activity-expanded reasoning-body" {...collapseBody}>{text}</div></Disclosure>

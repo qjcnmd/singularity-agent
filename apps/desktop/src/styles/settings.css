@@ -3,8 +3,16 @@
 .modal-header h2 { margin: 0; font-size: 16px; font-weight: 600; }
 dialog.confirm-modal { width: 420px; }
 
-dialog.sg-settings-modal { background: var(--canvas); width: min(720px, calc(100vw - 64px)); height: min(620px, calc(100vh - 64px)); display: flex; flex-direction: column; }
-.settings-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+dialog.sg-settings-modal { background: var(--canvas); width: min(860px, calc(100vw - 48px)); height: min(630px, calc(100vh - 48px)); display: flex; flex-direction: column; }
+.settings-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 184px minmax(0, 1fr); }
+.settings-sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--sidebar); border-right: 1px solid var(--line); padding: 16px 10px 14px; }
+.settings-modal-title { margin: 0 0 12px 10px; font-size: 15px; font-weight: 600; color: var(--ink); }
+.settings-nav { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+.settings-nav .selection-slider { left: 0; right: 0; }
+.settings-nav-item { position: relative; z-index: 1; display: flex; align-items: center; height: 32px; padding: 0 11px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 400; text-align: left; cursor: pointer; transition: background var(--dur-fast), color var(--smooth-dur) var(--smooth); }
+.settings-nav-item:not(.is-selected):hover { background: var(--soft-fill); color: var(--ink); }
+.settings-nav-item.is-selected { color: var(--ink); font-weight: 500; }
+.settings-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); }
 .settings-close { position: absolute; top: 14px; right: 16px; z-index: 2; }
 .settings-pane { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
 .settings-pane-inner { width: 100%; padding: 22px 28px 28px; }
@@ -20,6 +28,14 @@ dialog.sg-settings-modal { background: var(--canvas); width: min(720px, calc(100
 .web-search-saved { display: inline-flex; align-items: center; gap: 6px; color: var(--positive); font-size: 12.5px; min-height: 20px; }
 
 @media (max-width: 720px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-sidebar { padding: 12px 12px 8px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .settings-modal-title { margin: 0 0 8px 4px; }
+  .settings-nav { flex-direction: row; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .settings-nav::-webkit-scrollbar { display: none; }
+  .settings-nav .selection-slider { display: none; }
+  .settings-nav-item { flex: none; white-space: nowrap; }
+  .settings-nav-item.is-selected { background: var(--selected); box-shadow: var(--selected-shadow); }
   .settings-close { top: 10px; right: 12px; }
   .settings-pane-inner { padding: 18px 18px 24px; }
 }
@@ -31,7 +47,8 @@ dialog.sg-settings-modal { background: var(--canvas); width: min(720px, calc(100
 .settings-add:disabled { color: var(--ink-faint); cursor: default; }
 .segmented { display: flex; padding: 2px; border-radius: 9px; background: var(--surface-muted); }
 .segmented button { height: 26px; padding: 0 12px; border: 0; border-radius: 7px; background: none; color: var(--ink-soft); font-size: 12.5px; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); }
-.segmented button[aria-checked=true] { background: var(--canvas); color: var(--ink); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); }
+.segmented button[aria-checked=true] { background: var(--canvas); color: var(--ink); box-shadow: 0 1px 2px rgb(0 0 0 / 10%), 0 0 0 1px rgb(0 0 0 / 5%); }
+[data-theme=dark] .segmented button[aria-checked=true] { background: #32323a; box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 1px 2px rgb(0 0 0 / 26%); }
 .accent-swatches { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .accent-swatch { width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: var(--swatch); box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%); cursor: pointer; transition: transform var(--dur-fast), box-shadow 140ms; }
 .accent-swatch:hover { transform: scale(1.1); }

@@ -1,22 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronRight } from 'lucide-react'
 import { animate, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from 'motion/react'
 
-const thumbSize = 28
-const trackHeight = 26
+const thumbSize = 24
+const trackHeight = 22
 const edge = trackHeight / 2
 const sliderSpring = { type: 'spring', stiffness: 520, damping: 36, mass: 0.7 } as const
 const instantTransition = { duration: 0 } as const
 const clamp = (value: number) => Math.min(1, Math.max(0, value))
 const along = (ratio: number) => `calc((100% - ${trackHeight}px) * ${ratio} + ${edge}px)`
 
-export function EffortSlider({ variants, selectedIndex, modelLabel, disabled, switchDisabled, onOpenModels, onCommit }: {
+export function EffortSlider({ variants, selectedIndex, disabled, onCommit }: {
   variants: string[]
   selectedIndex: number
-  modelLabel: string
   disabled?: boolean
-  switchDisabled?: boolean
-  onOpenModels: () => void
   onCommit: (index: number) => void
 }) {
   const last = Math.max(1, variants.length - 1)
@@ -87,13 +83,10 @@ export function EffortSlider({ variants, selectedIndex, modelLabel, disabled, sw
 
   return (
     <div className="effort">
-      <button type="button" className="effort-switch" disabled={switchDisabled} onClick={onOpenModels} aria-label={`切换模型，当前 ${modelLabel}`}>
+      <div className="effort-head">
+        <span className="effort-caption">推理强度</span>
         <span className="effort-title">{effortLabel}</span>
-        <span className="effort-model">
-          <span>{modelLabel}</span>
-          <ChevronRight size={13} strokeWidth={1.8} aria-hidden="true" />
-        </span>
-      </button>
+      </div>
       <fieldset className="effort-field" disabled={disabled}>
         <div className="track-wrap">
           <div ref={track} className="track" onPointerDown={press} onPointerMove={move} onPointerUp={release} onPointerCancel={release}>
@@ -118,7 +111,7 @@ export function EffortSlider({ variants, selectedIndex, modelLabel, disabled, sw
               step={1}
               disabled={disabled}
               value={clampedIndex}
-              aria-label="思考程度"
+              aria-label="推理强度"
               aria-valuetext={effortLabel}
               onChange={event => onCommit(Number(event.target.value))}
             />

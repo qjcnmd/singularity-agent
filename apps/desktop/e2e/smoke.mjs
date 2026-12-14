@@ -434,19 +434,15 @@ async function runStage3RestartAndRunPanel(ctx, env, mock) {
   await page.locator('.session-main').first().click()
   await page.getByText('EDITED_REWIND_REPLY_OK').waitFor({ state: 'visible', timeout: 20_000 })
 
-  await page.getByRole('button', { name: '运行状态面板' }).click()
-  const runPanel = page.getByRole('complementary', { name: '运行状态' })
+  await page.getByRole('button', { name: '展开状态面板' }).click()
+  const runPanel = page.getByRole('complementary', { name: '状态面板' })
   await runPanel.waitFor({ state: 'visible', timeout: 10_000 })
 
-  await page.getByRole('button', { name: '任务清单', exact: true }).click()
-  const todosPanel = page.getByRole('complementary', { name: '任务清单' })
-  await todosPanel.waitFor({ state: 'visible', timeout: 10_000 })
-  const todoList = todosPanel.getByRole('list', { name: '待办清单' })
+  const todoList = runPanel.getByRole('list', { name: '待办清单' })
   await todoList.waitFor({ state: 'visible', timeout: 10_000 })
   await todoList.getByText('Audit E2E step').waitFor({ state: 'visible', timeout: 10_000 })
   await todoList.getByText('Verify RunPanel').waitFor({ state: 'visible', timeout: 10_000 })
-  await todosPanel.getByText('1/2').waitFor({ state: 'visible', timeout: 10_000 })
-  await runPanel.waitFor({ state: 'visible', timeout: 5_000 })
+  await runPanel.getByText('1/2').waitFor({ state: 'visible', timeout: 10_000 })
 
   await runPanel.locator('.run-row-toggle', { hasText: 'Context' }).click()
   const contextPanel = runPanel.locator('.context-panel')
@@ -476,7 +472,6 @@ async function runStage3RestartAndRunPanel(ctx, env, mock) {
   await waitForIdle(page)
   await page.keyboard.press('Escape')
   await runPanel.waitFor({ state: 'hidden', timeout: 10_000 })
-  await todosPanel.waitFor({ state: 'hidden', timeout: 10_000 })
   await page.locator('.activity-card').last().locator('.activity-card-header').click()
   await page.getByText('上下文已压缩').waitFor({ state: 'visible', timeout: 10_000 })
 }
@@ -601,9 +596,10 @@ async function runStage5PersistenceAndSettings(page) {
   assert.equal(await composer.inputValue(), 'UNSENT_DRAFT_SURVIVES_RELOAD')
 
   const openSettingsSection = async name => {
-    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true }).click()
-    const dialog = page.getByRole('dialog', { name })
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '设置' })
     await dialog.waitFor({ state: 'visible', timeout: 10_000 })
+    await dialog.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name, exact: true }).click()
     return dialog
   }
 

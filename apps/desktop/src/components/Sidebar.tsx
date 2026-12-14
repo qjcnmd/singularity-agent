@@ -1,7 +1,7 @@
 import { SelectionSlider } from './SelectionSlider'
 import { APP_NAME } from '../identity'
 import { workspaceKey } from '../workspace'
-import { Folder, FolderOpen, Minus, Plus, PanelLeft, Search, SquarePen, X } from 'lucide-react'
+import { Folder, FolderOpen, Minus, Moon, Pencil, Plus, PanelLeft, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2, X } from 'lucide-react'
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import type { SessionSearchHit, ThreadSummary, Workspace } from '../protocol'
@@ -11,7 +11,7 @@ import { workspaceName } from '../copy'
 import { isCompactViewport } from '../interactions'
 import { sessionState } from '../sessionState'
 import { ConfirmDialog, Dialog } from './Dialog'
-import { Menu } from './Menu'
+import { Menu, type MenuPoint } from './Menu'
 import { Disclosure } from './Disclosure'
 
 type PendingDialog =
@@ -22,7 +22,7 @@ type PendingDialog =
 
 export const Sidebar = memo(SidebarView)
 
-const sidebarFields = ['bootstrap', 'liveSessions', 'selectedSessionId', 'selectedWorkspaceRoot', 'sidebarCollapsed', 'sidebarView', 'unreadSessions'] as const
+const sidebarFields = ['bootstrap', 'liveSessions', 'selectedSessionId', 'selectedWorkspaceRoot', 'sidebarCollapsed', 'sidebarView', 'unreadSessions', 'theme'] as const
 type SidebarState = Pick<AppState, typeof sidebarFields[number]>
 
 function sameSidebarState(previous: SidebarState, next: SidebarState): boolean {
@@ -113,6 +113,7 @@ function SidebarView() {
                       expanded={expanded}
                       hasSessions={sessions.length > 0}
                       onToggle={() => {
+                        if (sessions.length === 0) return
                         const next = new Set(collapsed)
                         if (next.has(root)) {
                           next.delete(root)
@@ -126,7 +127,7 @@ function SidebarView() {
                       }}
                       onRemove={() => setDialog({ kind: 'remove', workspace: item })}
                     />
-                    <Disclosure open={expanded}><SessionList activeKey={state.selectedSessionId}>
+                    {sessions.length > 0 && <Disclosure open={expanded}><SessionList activeKey={state.selectedSessionId}>
                       {visible.map(session => <SessionButton key={session.threadId} session={session} title={titleOf(session)}
                         selected={session.threadId === state.selectedSessionId} live={state.liveSessions[session.threadId]}
                         unread={state.unreadSessions.has(session.threadId)} onRename={() => setDialog({ kind: 'rename', session })}
@@ -145,11 +146,35 @@ function SidebarView() {
                           {showAll.has(root) ? '收起' : `显示更多 (${sessions.length - 5})`}
                         </button>
                       )}
-                    </SessionList></Disclosure>
+                    </SessionList></Disclosure>}
                   </section>
                 })}
               </div>
             </section>}
+            <footer className="sidebar-footer">
+              <button
+                type="button"
+                className="sidebar-footer-button"
+                onClick={() => {
+                  appStore.setSettingsOpen(true)
+                  if (isCompactViewport()) appStore.toggleSidebar()
+                }}
+              >
+                <SettingsIcon size={15} strokeWidth={1.65} className="sidebar-nav-icon" aria-hidden="true" />
+                <span>设置</span>
+              </button>
+              <button
+                type="button"
+                className="icon-button small sidebar-theme-toggle"
+                aria-label={state.theme === 'dark' ? '切换到浅色外观' : '切换到深色外观'}
+                title={state.theme === 'dark' ? '切换到浅色外观' : '切换到深色外观'}
+                onClick={() => appStore.setTheme(state.theme === 'dark' ? 'light' : 'dark')}
+              >
+                {state.theme === 'dark'
+                  ? <Sun size={15} strokeWidth={1.65} aria-hidden="true" />
+                  : <Moon size={15} strokeWidth={1.65} aria-hidden="true" />}
+              </button>
+            </footer>
           </div>
         </div>
       </aside>
@@ -243,14 +268,21 @@ function SessionButton({
   onRename: () => void
   onDelete: () => void
 }) {
-  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuState, setMenuState] = useState<{ open: boolean; point: MenuPoint | null }>({ open: false, point: null })
   const anchor = useRef<HTMLButtonElement>(null)
   const status = sessionState(session, live)
   const statusClass = live && live.phase !== 'idle' ? 'running' : unread && !selected ? status.className : 'idle'
   return (
-    <div data-selected={selected} className={`session-row${selected ? ' is-selected' : ''}`} onContextMenu={event => { event.preventDefault(); setMenuOpen(true) }}>
-      <button ref={anchor} type="button" className="session-main" aria-haspopup="menu" aria-expanded={menuOpen}
-        onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); setMenuOpen(true) } }} onClick={() => {
+    <div
+      data-selected={selected}
+      className={`session-row${selected ? ' is-selected' : ''}`}
+      onContextMenu={event => {
+        event.preventDefault()
+        setMenuState({ open: true, point: { x: event.clientX, y: event.clientY } })
+      }}
+    >
+      <button ref={anchor} type="button" className="session-main" aria-haspopup="menu" aria-expanded={menuState.open}
+        onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); setMenuState({ open: true, point: null }) } }} onClick={() => {
         appStore.selectSession(session.threadId)
         if (isCompactViewport()) appStore.toggleSidebar()
       }}>
@@ -261,7 +293,18 @@ function SessionButton({
         </span>
         <span className="sr-only">{status.label}</span>
       </button>
-      {menuOpen && <Menu anchor={anchor} label="任务菜单" onClose={() => setMenuOpen(false)} entries={[{ id: 'rename', label: '重命名', onSelect: onRename }, { id: 'delete', label: '删除任务', onSelect: onDelete }]} />}
+      {menuState.open && (
+        <Menu
+          anchor={anchor}
+          point={menuState.point}
+          label="任务菜单"
+          onClose={() => setMenuState({ open: false, point: null })}
+          entries={[
+            { id: 'rename', label: '重命名', icon: <Pencil size={13} strokeWidth={1.7} />, onSelect: onRename },
+            { id: 'delete', label: '删除任务', icon: <Trash2 size={13} strokeWidth={1.7} />, danger: true, onSelect: onDelete },
+          ]}
+        />
+      )}
     </div>
   )
 }
