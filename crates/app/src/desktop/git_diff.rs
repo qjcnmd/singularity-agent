@@ -237,9 +237,21 @@ fn git_binary() -> Option<&'static Path> {
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(exe));
-    let found = path_hits.find(|p| p.is_file()).or_else(find_git_fallback)?;
+    let found = path_hits.find(|p| is_executable_file(p)).or_else(find_git_fallback)?;
     let resolved = resolve_direct_git(found);
     Some(GIT_BINARY.get_or_init(|| resolved).as_path())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 #[cfg(windows)]
