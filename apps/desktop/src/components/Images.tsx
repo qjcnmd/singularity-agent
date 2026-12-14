@@ -9,14 +9,24 @@ import { errorMessage } from '../rpcClient'
 import { pathBaseName } from '../workspace'
 import { Dialog } from './Dialog'
 
-export function useAttachmentInput(addImages: (images: File[]) => void, addFiles: (paths: string[]) => void, disabled = false) {
+export function useAttachmentInput(
+  addImages: (key: string, images: File[]) => void,
+  addFiles: (key: string, paths: string[]) => void,
+  disabled = false,
+) {
   const card = useRef<HTMLDivElement>(null)
   const report = (error: unknown) => appStore.reportError(new Error(errorMessage(error)), actionOrigin.attachments)
-  const receivePaths = async (paths: string[]) => {
+  const receivePaths = async (
+    paths: string[],
+    startedKey = appStore.draftKey(),
+    startedWorkspace = appStore.getSnapshot().selectedWorkspaceRoot,
+  ) => {
+    if (startedKey === null) return
     const results = await Promise.allSettled(paths.map(async path => {
       const image = await invoke<ImageUpload | null>('desktop_read_attachment', { path })
       return image === null ? path : restoreImage(image)
     }))
+    if (appStore.draftKey() !== startedKey || appStore.getSnapshot().selectedWorkspaceRoot !== startedWorkspace) return
     const images: File[] = []
     const files: string[] = []
     for (const result of results) {
@@ -24,8 +34,8 @@ export function useAttachmentInput(addImages: (images: File[]) => void, addFiles
       else if (typeof result.value === 'string') files.push(result.value)
       else images.push(result.value)
     }
-    if (images.length) addImages(images)
-    if (files.length) addFiles(files)
+    if (images.length) addImages(startedKey, images)
+    if (files.length) addFiles(startedKey, files)
   }
   const receiveDrop = useEffectEvent((paths: string[]) => { if (!disabled) void receivePaths(paths) })
   useEffect(() => {
@@ -53,13 +63,26 @@ export function useAttachmentInput(addImages: (images: File[]) => void, addFiles
     }
   }, [])
   const onPaste = (event: ClipboardEvent) => {
-    if (disabled) return
+    const key = appStore.draftKey()
+    if (disabled || key === null) return
     const images = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'))
     if (!images.length) return
     event.preventDefault()
-    addImages(images)
+    addImages(key, images)
   }
-  return { card, onPaste, open: () => { void invoke<string[]>('desktop_pick_files').then(receivePaths).catch(report) }, disabled }
+  return {
+    card,
+    onPaste,
+    open: () => {
+      const startedKey = appStore.draftKey()
+      const startedWorkspace = appStore.getSnapshot().selectedWorkspaceRoot
+      if (startedKey === null) return
+      void invoke<string[]>('desktop_pick_files')
+        .then(paths => receivePaths(paths, startedKey, startedWorkspace))
+        .catch(report)
+    },
+    disabled,
+  }
 }
 
 const fileKeys = new WeakMap<File, string>()

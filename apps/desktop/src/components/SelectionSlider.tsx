@@ -13,7 +13,7 @@ export function SelectionSlider({ container, activeKey }: { container: RefObject
         setBox(current => current.visible ? { ...current, visible: false } : current)
         return
       }
-      const top = target.getBoundingClientRect().top - root.getBoundingClientRect().top
+      const top = target.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop
       const height = target.offsetHeight
       const animate = wasVisible.current
       wasVisible.current = true

@@ -66,5 +66,38 @@
 .user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .katex-display { overflow-x: auto; overflow-y: hidden; }
 
+.modal:not([open]) { display: none; }
+.modal { padding: 0; border: 0; border-radius: 16px; background: var(--raised); color: inherit; box-shadow: var(--shadow-floating); max-width: calc(100vw - 48px); max-height: calc(100vh - 48px); overflow: hidden; margin: auto; display: flex; flex-direction: column; font-size: 14px; }
+.modal::backdrop { background: rgb(20 20 30 / 28%); backdrop-filter: blur(3px); animation: fade-in 200ms ease-out; }
+.modal-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px 6px 24px; }
+.modal-header h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.modal button:disabled { opacity: .45; cursor: default; }
+dialog.confirm-modal { width: 420px; }
+.confirm-body { display: grid; gap: 14px; min-height: 0; padding: 10px 24px 20px; overflow-y: auto; }
+.confirm-body p { margin: 0; color: var(--ink-soft); }
+.confirm-body label { display: grid; gap: 6px; }
+.confirm-body input { width: 100%; min-height: 36px; padding: 7px 11px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--card); }
+.confirm-body footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.input { width: 100%; min-height: 36px; padding: 7px 11px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--card); color: inherit; outline: none; font-size: 13.5px; transition: border-color 140ms, box-shadow 140ms; }
+textarea.input { resize: vertical; line-height: 1.5; font-family: var(--font-sans); font-size: 12.5px; }
+.input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--ink) 28%, var(--line-strong)); }
+.input:focus { border-color: var(--accent); box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 16%, transparent); }
+.input:disabled { background: var(--surface-muted); color: var(--ink-faint); }
+.form-error { margin: 0; padding: 8px 11px; border-radius: 10px; background: var(--danger-soft); color: var(--danger-ink); font-size: 12.5px; user-select: text; }
+
 .modal[open] { animation: modal-pop var(--spring-dur) var(--spring); }
 @keyframes modal-pop { from { opacity: 0; transform: translateY(12px) scale(.96); } }
+@keyframes pane-enter { from { opacity: 0; transform: translateY(6px); } }
+@keyframes slide-in-x { from { opacity: 0; transform: translateX(14px); } }
+@keyframes inspector-enter { from { opacity: 0; transform: translateX(14px) scale(.985); } }
+@keyframes question-enter { from { opacity: 0; transform: translateY(8px); } }
+
+.action-toast { animation: fade-in var(--spring-dur) var(--spring); }
+.conversation-document { animation: fade-in 200ms ease-out; }
+.inspector-panel { animation: inspector-enter 240ms var(--smooth); }
+.question-body { animation: slide-in-x var(--smooth-dur) var(--smooth); }
+.settings-pane-inner { animation: pane-enter var(--smooth-dur) var(--smooth); }
+.instruction-editor { animation: fade-in 180ms ease-out; }
+.skill-detail { animation: slide-in-x var(--smooth-dur) var(--smooth); }
+.timeline-item.is-entering { animation: fade-in 160ms cubic-bezier(.22, 1, .36, 1); }
+.timeline-item.question-card.is-entering { animation: question-enter 220ms cubic-bezier(.22, 1, .36, 1); }

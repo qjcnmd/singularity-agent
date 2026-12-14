@@ -1,6 +1,5 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useState, useSyncExternalStore, type ReactNode } from 'react'
 import { FilePenLine, FileText, Globe, HelpCircle, ListChecks, Plug, Search, Sparkles, Terminal, Wrench } from 'lucide-react'
-import { useReducedMotion } from 'motion/react'
 import { appStore } from '../appStore'
 import { factStatusText } from '../copy'
 import { useSelectionGuard } from '../interactions'
@@ -113,7 +112,7 @@ const toolPresentations: Record<string, ToolPresentation> = {
   },
 }
 
-export function ToolStepIcon({ name }: { name: string }) {
+function ToolStepIcon({ name }: { name: string }) {
   const iconProps = { size: 13, strokeWidth: 1.65, className: 'step-icon', 'aria-hidden': true as const }
   switch (name) {
     case 'bash':
@@ -197,8 +196,6 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
           title={title}
           summary={summary}
           status={status}
-          revealOnMount={status === 'running' || status === 'pending'}
-          decodeKey={item.name === 'bash' ? itemKey : undefined}
         />
         {diffCounts && (diffCounts.added > 0 || diffCounts.deleted > 0) && (
           <span className="tool-diff-inline">
@@ -304,132 +301,20 @@ function ToolSection({ label, children }: { label: string; children: ReactNode }
   </section>
 }
 
-const stepGrowCapMs = 260
-const stepGrowCharMaxMs = 15
-const stepGrowFadeMs = 120
-const decodeGlyphs = '01/_-:.$#@*+=~'
-const decodedBashKeys = new Set<string>()
-
-function rememberDecodedKey(key: string) {
-  if (decodedBashKeys.size > 400) decodedBashKeys.clear()
-  decodedBashKeys.add(key)
-}
-
 export function stepToneClass(status: ToolStatus): string {
   if (status === 'running') return 'is-running'
   if (status === 'completed') return 'is-completed'
   return 'is-faint'
 }
 
-export function StepText({ title, summary, status, revealOnMount = false, decodeKey, role }: {
+export function StepText({ title, summary, status, role }: {
   title: string
   summary?: string
   status: ToolStatus
-  revealOnMount?: boolean
-  decodeKey?: string
   role?: 'status'
 }) {
-  const reduced = useReducedMotion()
-  const active = status === 'running' || status === 'pending'
-  const shouldDecode = Boolean(decodeKey && revealOnMount && active && !reduced && summary && !decodedBashKeys.has(decodeKey))
-  const [decodeTarget] = useState(() => (shouldDecode && summary ? summary : null))
-  const [decodedText, setDecodedText] = useState<string | null>(() => (decodeTarget ? '' : null))
-  const [snapshot] = useState(() => (!decodeTarget && revealOnMount && active && !reduced ? { title, summary: summary ?? '' } : null))
-  const [revealing, setRevealing] = useState(() => snapshot !== null)
-
-  useEffect(() => {
-    if (decodeTarget === null) return
-    if (!active) {
-      setDecodedText(null)
-      return
-    }
-    const chars = Array.from(decodeTarget)
-    const len = chars.length
-    if (len === 0) {
-      setDecodedText(null)
-      return
-    }
-    if (decodeKey) rememberDecodedKey(decodeKey)
-    const duration = Math.min(480, Math.max(280, 180 + Math.min(len, 52) * 5.5))
-    const start = performance.now()
-    let raf = 0
-    let lastTick = 0
-    const step = (now: number) => {
-      const progress = Math.min(1, (now - start) / duration)
-      if (progress >= 1) {
-        setDecodedText(null)
-        return
-      }
-      if (now - lastTick >= 28) {
-        lastTick = now
-        const settled = Math.floor(progress * len)
-        const frontier = Math.min(len, settled + 5)
-        let out = ''
-        for (let i = 0; i < frontier; i += 1) {
-          const ch = chars[i]
-          if (i < settled || ch === ' ') {
-            out += ch
-          } else {
-            const idx = (Math.floor(now / 32) + i * 7) % decodeGlyphs.length
-            out += decodeGlyphs[idx]
-          }
-        }
-        setDecodedText(out)
-      }
-      raf = requestAnimationFrame(step)
-    }
-    raf = requestAnimationFrame(step)
-    return () => cancelAnimationFrame(raf)
-  }, [decodeTarget, decodeKey, active])
-
-  useEffect(() => {
-    if (!revealing || snapshot === null) return
-    if (!active) {
-      setRevealing(false)
-      return
-    }
-    const totalChars = Array.from(snapshot.title).length + Array.from(snapshot.summary).length
-    const perChar = totalChars <= 1 ? 0 : Math.min(stepGrowCharMaxMs, stepGrowCapMs / (totalChars - 1))
-    const duration = Math.round(Math.max(0, totalChars - 1) * perChar) + stepGrowFadeMs + 10
-    const timer = window.setTimeout(() => setRevealing(false), duration)
-    return () => window.clearTimeout(timer)
-  }, [revealing, snapshot, active])
-
-  const tone = stepToneClass(status)
-  if (decodedText !== null) {
-    return (
-      <span className={`step-text ${tone}`} role={role}>
-        <span className="step-title">{title}</span>
-        <span className="step-summary">{decodedText}</span>
-      </span>
-    )
-  }
-  if (revealing && active && snapshot !== null) {
-    const titleChars = Array.from(snapshot.title)
-    const summaryChars = Array.from(snapshot.summary)
-    const totalChars = titleChars.length + summaryChars.length
-    const perChar = totalChars <= 1 ? 0 : Math.min(stepGrowCharMaxMs, stepGrowCapMs / (totalChars - 1))
-    let index = 0
-    return (
-      <span className={`step-text step-grow-line ${tone}`} role={role}>
-        <span className="step-title">
-          {titleChars.map((ch, i) => (
-            <span key={i} className="step-grow-char" style={{ animationDelay: `${Math.round(index++ * perChar)}ms` }}>{ch}</span>
-          ))}
-        </span>
-        {summaryChars.length > 0 && (
-          <span className="step-summary">
-            {summaryChars.map((ch, i) => (
-              <span key={i} className="step-grow-char" style={{ animationDelay: `${Math.round(index++ * perChar)}ms` }}>{ch}</span>
-            ))}
-          </span>
-        )}
-      </span>
-    )
-  }
-
   return (
-    <span className={`step-text ${tone}`} role={role}>
+    <span className={`step-text ${stepToneClass(status)}`} role={role}>
       <span className="step-title">{title}</span>
       {summary ? <span className="step-summary">{summary}</span> : null}
     </span>

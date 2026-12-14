@@ -51,17 +51,8 @@ fn read_image(path: &Path) -> Result<Option<ImageUpload>, String> {
     let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
         return Ok(None);
     };
-    let mime = match extension.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" | "dib" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "avif" => "image/avif",
-        "ico" => "image/x-icon",
-        "tif" | "tiff" => "image/tiff",
-        _ => return Ok(None),
+    let Some(mime) = agent::image_mime_for_extension(extension) else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
     let file = File::open(path).map_err(|error| error.to_string())?;

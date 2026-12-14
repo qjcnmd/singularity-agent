@@ -17,11 +17,17 @@ export function errorMessage(error: unknown, fallback?: string): string {
 }
 
 export class RpcClient {
-  constructor(private readonly onFrame: (frame: StreamEnvelope) => void) {}
+  constructor(
+    private readonly onFrame: (frame: StreamEnvelope) => void,
+    private readonly onConnectError?: (error: unknown) => void,
+  ) {}
 
   start(): void {
     const channel = new Channel<StreamEnvelope>(frame => this.onFrame(frame))
-    void invoke<StreamEnvelope>('desktop_connect', { channel }).then(frame => this.onFrame(frame), () => {})
+    void invoke<StreamEnvelope>('desktop_connect', { channel }).then(
+      frame => this.onFrame(frame),
+      error => { this.onConnectError?.(error) },
+    )
   }
 
   async rpc<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> {

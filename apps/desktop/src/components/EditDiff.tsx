@@ -1,11 +1,11 @@
 import { memo, useMemo, useRef, useState } from 'react'
-import { FileDiff } from 'lucide-react'
+import { useAppStore } from '../appStore'
 import { CodeTokens, prewarmCode, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
 import type { ChangedFile } from '../protocol'
 import { parseDiffSummary, type TurnFileEdit } from '../timeline'
 import { useFixedVirtualRange } from '../virtualList'
-import { normalizePath, pathBaseName, pathExtension, splitPathNameDir, workspaceRelativePath } from '../workspace'
+import { normalizePath, pathBaseName, pathExtension, splitPathNameDir, workspaceKey, workspaceRelativePath } from '../workspace'
 import { CopyButton } from './CopyButton'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
@@ -87,7 +87,7 @@ export const EditDiff = memo(function EditDiff({ path, output, onOpenFile, bare 
       <div className="edit-diff-scroll" tabIndex={0} role="region" aria-label={`${filename} 的代码差异`}>
         {diff ? diff.hunks.map((hunk, index) => <Hunk key={index} hunk={hunk} language={language} />) : <pre className="edit-diff-fallback">{output}</pre>}
       </div>
-      {diff?.truncated && <p className="edit-diff-note">差异内容较长，仅显示前面的部分。文件修改已全部完成。</p>}
+      {diff?.truncated && <p className="edit-diff-note">差异已截断（文件已完整写入）</p>}
   </div>
 })
 
@@ -139,6 +139,15 @@ function summarizeTurnFiles(edits: TurnFileEdit[], cwd: string): SummarizedTurnF
   return [...byKey.values()]
 }
 
+function isChangesTabVisible(
+  state: { fileTabs: readonly { id: string; mode: string; cwd: string }[]; activeFileTab: string | null; filePanelHidden: boolean },
+  wsKey: string,
+): boolean {
+  return !state.filePanelHidden && state.fileTabs.some(
+    tab => tab.id === state.activeFileTab && tab.mode === 'changes' && workspaceKey(tab.cwd) === wsKey,
+  )
+}
+
 export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile, onDisclosureChange }: {
   edits: TurnFileEdit[]
   cwd: string
@@ -148,8 +157,13 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
   onDisclosureChange: (element: HTMLElement) => void
 }) {
   const files = useMemo(() => summarizeTurnFiles(edits, cwd), [edits, cwd])
-  const [open, setOpen] = useState(() => files.length <= 8)
+  const [open, setOpen] = useState(false)
   const guard = useSelectionGuard(onDisclosureChange)
+  const wsKey = workspaceKey(cwd)
+  const fileState = useAppStore(['fileTabs', 'activeFileTab', 'filePanelHidden'], (prev, next) => (
+    isChangesTabVisible(prev, wsKey) === isChangesTabVisible(next, wsKey)
+  ))
+  const changesVisible = isChangesTabVisible(fileState, wsKey)
   const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(files)
   if (files.length === 0) return null
   return (
@@ -160,10 +174,9 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
           <DiffCounts added={totalAdded} deleted={totalDeleted} />
           <ExpandChevron expanded={open} size={13} />
         </button>
-        {onOpenChanges && (
-          <button type="button" className="turn-changes-review" onClick={() => onOpenChanges()}>
-            <FileDiff size={13} strokeWidth={1.8} aria-hidden="true" />
-            <span>查看改动</span>
+        {onOpenChanges && !changesVisible && (
+          <button type="button" className="quiet-button turn-changes-review" onClick={() => onOpenChanges()}>
+            查看改动
           </button>
         )}
       </div>

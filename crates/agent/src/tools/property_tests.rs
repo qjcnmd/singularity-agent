@@ -2,12 +2,14 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::registry::COMMAND_MODEL_MAX_BYTES;
 use super::{
-    CaptureState, FileReadTracker, PreparedTool, ToolRegistrySnapshot, bash, bash_tool, edit, edit_tool,
-    glob, grep, grep_tool, mcp, question_tool, read, read_tool, write, write_tool,
+    COMMAND_MAX_BYTES, CaptureState, FileReadTracker, PreparedTool, ToolRegistrySnapshot, bash, bash_tool,
+    edit, edit_tool, glob, grep, grep_tool, mcp, question_tool, read, read_tool, write, write_tool,
 };
 
 struct TempDir(PathBuf);
@@ -328,4 +330,101 @@ async fn edit_replace_all_multi_errors_anchor_snippet_and_compact_mcp_schema() {
     assert!(reg.preflight("bash", &json!({ "task_action": "list" })).is_ok());
     assert!(reg.preflight("bash", &json!({ "task_action": "output" })).is_err());
     assert!(reg.preflight("bash", &json!({ "task_action": "stop", "task_id": "t1" })).is_ok());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn capture_state_model_chunking_invariance_and_bounds(
+        lines in prop::collection::vec(
+            (
+                prop_oneof![
+                    Just("alpha line".to_owned()),
+                    Just("中文日志条目 🚀".to_owned()),
+                    Just(String::new()),
+                    "[a-z0-9_ ]{1,80}",
+                    Just("w".repeat(180)),
+                ],
+                1usize..=6,
+            ),
+            1..=140,
+        ),
+        chunk_sizes in prop::collection::vec(1usize..=257, 1..=64),
+        trailing_newline in any::<bool>(),
+    ) {
+        let mut full = String::new();
+        for (line, repeat) in &lines {
+            for _ in 0..*repeat {
+                full.push_str(line);
+                full.push('\n');
+            }
+        }
+        if !trailing_newline && full.ends_with('\n') {
+            full.pop();
+        }
+        let dir_whole = TempDir::new("cap-whole");
+        let mut whole = CaptureState::new(dir_whole.0.clone());
+        whole.ingest(&full);
+        let done_whole = whole.finish_with_model(false);
+
+        let dir_chunked = TempDir::new("cap-chunked");
+        let mut chunked = CaptureState::new(dir_chunked.0.clone());
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < full.len() {
+            let step = chunk_sizes[idx % chunk_sizes.len()];
+            idx += 1;
+            let mut next = full.ceil_char_boundary((pos + step).min(full.len()));
+            if next == pos {
+                next = full.ceil_char_boundary((pos + 1).min(full.len()));
+            }
+            chunked.ingest(&full[pos..next]);
+            pos = next;
+        }
+        let done_chunked = chunked.finish_with_model(false);
+
+        prop_assert_eq!(&done_chunked.display_content, &done_whole.display_content);
+        prop_assert_eq!(&done_chunked.model_content, &done_whole.model_content);
+        prop_assert_eq!(done_chunked.model_snapshot.total_bytes, full.len() as u64);
+        prop_assert!(done_whole.display_content.len() <= COMMAND_MAX_BYTES + 2048);
+        prop_assert!(done_whole.model_content.len() <= COMMAND_MODEL_MAX_BYTES + 2048);
+    }
+
+    #[test]
+    fn glob_extract_static_prefix_zero_false_negatives(
+        leading in prop_oneof![Just(""), Just("./"), Just("/"), Just(".\\")],
+        segs in prop::collection::vec(
+            prop_oneof![
+                Just("a"), Just("b"), Just("c"), Just("ab"), Just(".hidden"),
+                Just("*"), Just("**"), Just("a*"), Just("?"), Just("[ab]"), Just("{a,b}"),
+                Just("."), Just(".."),
+            ],
+            1..=5,
+        ),
+        use_backslash in any::<bool>(),
+        candidate_paths in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just("a"), Just("b"), Just("c"), Just("ab"), Just(".hidden"), Just("x")],
+                1..=5,
+            ),
+            1..=24,
+        ),
+    ) {
+        let sep = if use_backslash { "\\" } else { "/" };
+        let pattern = format!("{leading}{}", segs.join(sep));
+        if let Ok(compiled) = glob::compile_glob(&pattern) {
+            for path_segs in &candidate_paths {
+                let rel = path_segs.join("/");
+                let (matched, prefix) = compiled.matches_and_prefix(&rel);
+                if matched {
+                    prop_assert!(
+                        path_segs.len() >= prefix.len()
+                            && prefix.iter().zip(path_segs.iter()).all(|(p, s)| p == s),
+                        "pattern={pattern:?} matched {rel:?} but static_prefix={prefix:?} would prune it"
+                    );
+                }
+            }
+        }
+    }
 }

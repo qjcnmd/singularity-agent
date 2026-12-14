@@ -1,17 +1,26 @@
-import { loadLanguage, packTokens, tokenizeFull, type LanguageId } from './highlightEngine'
+import { loadLanguage, packTokens, tokenizeIncremental, type StreamGrammarState } from './highlightEngine'
+import type { LanguageId, WorkerRequest, WorkerResponse } from './highlightTypes'
 
-export type WorkerRequest =
-  | { type: 'warm'; lang: LanguageId }
-  | { type: 'tokenize'; id: number; code: string; lang: LanguageId }
-
-export type WorkerResponse =
-  | { type: 'done'; id: number; json: string }
-  | { type: 'error'; id: number }
-
+const MAX_STREAM_STATES = 32
 const warmed = new Set<LanguageId>()
+const streamStates = new Map<number, StreamGrammarState>()
+
+function setStreamState(streamId: number, state: StreamGrammarState): void {
+  if (streamStates.has(streamId)) {
+    streamStates.delete(streamId)
+  } else if (streamStates.size >= MAX_STREAM_STATES) {
+    const oldest = streamStates.keys().next().value
+    if (oldest !== undefined) streamStates.delete(oldest)
+  }
+  streamStates.set(streamId, state)
+}
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const message = event.data
+  if (message.type === 'release') {
+    streamStates.delete(message.streamId)
+    return
+  }
   if (message.type === 'warm') {
     if (warmed.has(message.lang)) return
     warmed.add(message.lang)
@@ -27,12 +36,29 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
     return
   }
+
   try {
     const highlighter = await loadLanguage(message.lang)
     warmed.add(message.lang)
-    const lines = tokenizeFull(highlighter, message.code, message.lang)
+    let base: StreamGrammarState | null = null
+    if (message.streamId > 0 && message.expectedCommittedEnd > 0) {
+      const cached = streamStates.get(message.streamId)
+      if (!cached || cached.lang !== message.lang || cached.committedEnd !== message.expectedCommittedEnd) {
+        self.postMessage({ type: 'miss', id: message.id } satisfies WorkerResponse)
+        return
+      }
+      base = cached
+    }
+    const { lines, replaceFromLine, nextState } = tokenizeIncremental(highlighter, message.delta, message.lang, base)
+    if (message.streamId > 0) setStreamState(message.streamId, nextState)
     const json = JSON.stringify(packTokens(lines))
-    self.postMessage({ type: 'done', id: message.id, json } satisfies WorkerResponse)
+    self.postMessage({
+      type: 'done',
+      id: message.id,
+      replaceFromLine,
+      committedEnd: nextState.committedEnd,
+      json,
+    } satisfies WorkerResponse)
   } catch {
     self.postMessage({ type: 'error', id: message.id } satisfies WorkerResponse)
   }

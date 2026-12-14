@@ -117,13 +117,20 @@ export function ProviderEditor({ state, provider, active, onDone }: ProviderEdit
           </div>
           <label className="sg-field">
             <span>API 密钥</span>
-            <input className="input" type="password" autoComplete="off" value={apiKey} onChange={event => setApiKey(event.target.value)} />
+            <input
+              className="input"
+              type="password"
+              autoComplete="off"
+              placeholder={provider?.credentialConfigured ? '已配置，留空保持不变' : undefined}
+              value={apiKey}
+              onChange={event => setApiKey(event.target.value)}
+            />
           </label>
             <section className="sg-model-catalog" aria-label="模型目录">
               <div className="sg-model-catalog-head">
                 <strong>模型目录</strong>
                 <span className="sg-row-actions">
-                  <button type="button" className="quiet-button" disabled={fetching || !baseUrl.trim()} onClick={() => void discover()}>{fetching ? '正在询问提供方…' : '获取可用模型'}</button>
+                  <button type="button" className="quiet-button" disabled={fetching || !baseUrl.trim()} onClick={() => void discover()}>{fetching ? '获取中…' : '获取模型'}</button>
                 </span>
               </div>
               {models.length === 0 && <p className="sg-model-empty">尚无模型。</p>}

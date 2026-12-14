@@ -7,9 +7,9 @@ import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
 
 const groupLabels: Record<ContextGroup, string> = {
-  instructions: 'Instructions',
-  tools: 'Tools',
-  skills: 'Skills',
+  instructions: '指令',
+  tools: '工具',
+  skills: '技能',
   mcp: 'MCP',
 }
 
@@ -65,7 +65,7 @@ function ContextGroupRow({ group, members }: { group: ContextGroup; members: Con
   const totalTokens = members.reduce((sum, module) => sum + module.tokens, 0)
   if (members.length === 1) {
     const solo = members[0]
-    const sublabel = solo.label.toLowerCase() === title.toLowerCase() ? null : solo.label
+    const sublabel = group === 'skills' || solo.label.toLowerCase() === title.toLowerCase() ? null : solo.label
     return <div className="context-group">
       <div className="context-group-row is-static" title={solo.detail}>
         <span className="context-group-name">

@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     active_leaf_id TEXT
 );
 
+CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC, id);
+
 CREATE TABLE IF NOT EXISTS entries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -39,7 +41,8 @@ CREATE TABLE IF NOT EXISTS search_docs (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
-    content_folded TEXT NOT NULL
+    content_folded TEXT NOT NULL,
+    cjk_bigrams TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS search_docs_session ON search_docs(session_id);
@@ -50,13 +53,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
     content=''
 );
 
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_cjk_fts USING fts5(
+    cjk_bigrams,
+    tokenize='ascii',
+    content=''
+);
+
 CREATE TRIGGER IF NOT EXISTS search_docs_insert AFTER INSERT ON search_docs BEGIN
     INSERT INTO entries_fts(rowid, content_folded) VALUES (new.rowid, new.content_folded);
+    INSERT INTO entries_cjk_fts(rowid, cjk_bigrams)
+    SELECT new.rowid, new.cjk_bigrams WHERE new.cjk_bigrams != '';
 END;
 
 CREATE TRIGGER IF NOT EXISTS search_docs_delete AFTER DELETE ON search_docs BEGIN
     INSERT INTO entries_fts(entries_fts, rowid, content_folded)
     VALUES ('delete', old.rowid, old.content_folded);
+    INSERT INTO entries_cjk_fts(entries_cjk_fts, rowid, cjk_bigrams)
+    SELECT 'delete', old.rowid, old.cjk_bigrams WHERE old.cjk_bigrams != '';
 END;
 
 CREATE TABLE IF NOT EXISTS drafts (

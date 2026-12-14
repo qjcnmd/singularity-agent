@@ -117,14 +117,17 @@ fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry
         }
         let mut succeeded = HashSet::new();
         while let Some(next_entry) = remaining.peek().copied() {
-            let Some(ContextEntry::Message(Message::ToolResult { tool_call_id, is_error, .. })) =
-                context_entry(next_entry)
-            else {
-                break;
-            };
-            remaining.next();
-            if !is_error {
-                succeeded.insert(tool_call_id.as_str());
+            match context_entry(next_entry) {
+                None => {
+                    remaining.next();
+                }
+                Some(ContextEntry::Message(Message::ToolResult { tool_call_id, is_error, .. })) => {
+                    remaining.next();
+                    if !is_error {
+                        succeeded.insert(tool_call_id.as_str());
+                    }
+                }
+                Some(_) => break,
             }
         }
         for call in todo_calls {
@@ -226,28 +229,11 @@ fn collect_activated_skills<'a>(
     while let Some(entry) = remaining.next() {
         match context_entry(entry) {
             Some(ContextEntry::Message(Message::User { content })) => {
-                for (index, block) in content.iter().enumerate() {
-                    if let ContentBlock::Text { text, .. } = block {
-                        if index > 0
-                            && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
-                        {
-                            record(name, path);
-                        } else if index == 0 {
-                            for segment in text.split("\n\n<skill>\n").skip(1) {
-                                let mut lines = segment.lines();
-                                if let Some(first_line) = lines.next()
-                                    && let Some(name) =
-                                        first_line.trim_end_matches('\r').strip_prefix("Name: ")
-                                {
-                                    let path = lines
-                                        .next()
-                                        .and_then(|line| line.trim_end_matches('\r').strip_prefix("Path: "))
-                                        .map(str::trim)
-                                        .filter(|value| !value.is_empty());
-                                    record(name.trim(), path);
-                                }
-                            }
-                        }
+                for block in content.iter().skip(1) {
+                    if let ContentBlock::Text { text, .. } = block
+                        && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
+                    {
+                        record(name, path);
                     }
                 }
             }
@@ -259,17 +245,22 @@ fn collect_activated_skills<'a>(
                 }
                 let mut succeeded: HashMap<&str, Option<String>> = HashMap::new();
                 while let Some(next_entry) = remaining.peek().copied() {
-                    let Some(ContextEntry::Message(
-                        result @ Message::ToolResult { tool_call_id, is_error, .. },
-                    )) = context_entry(next_entry)
-                    else {
-                        break;
-                    };
-                    remaining.next();
-                    if !is_error {
-                        let path = app_core::skills::parse_injected_skill_meta(&result.content_text())
-                            .and_then(|(_, path)| path.map(str::to_owned));
-                        succeeded.insert(tool_call_id.as_str(), path);
+                    match context_entry(next_entry) {
+                        None => {
+                            remaining.next();
+                        }
+                        Some(ContextEntry::Message(
+                            result @ Message::ToolResult { tool_call_id, is_error, .. },
+                        )) => {
+                            remaining.next();
+                            if !is_error {
+                                let path =
+                                    app_core::skills::parse_injected_skill_meta(&result.content_text())
+                                        .and_then(|(_, path)| path.map(str::to_owned));
+                                succeeded.insert(tool_call_id.as_str(), path);
+                            }
+                        }
+                        Some(_) => break,
                     }
                 }
                 for call in skill_calls {

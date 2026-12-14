@@ -124,7 +124,9 @@ pub(crate) struct ToolContext {
 pub(crate) enum ToolConcurrency {
     Parallel,
     PathRead(String),
+    WorkspaceRead,
     PathWrite(Vec<String>),
+    Serial,
     GlobalBarrier,
 }
 
@@ -184,13 +186,11 @@ impl PreparedTool {
             Self::Read(args) => ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path)),
             Self::Edit(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
             Self::Write(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
-            Self::Grep(_)
-            | Self::Glob(_)
-            | Self::Skill(_, _)
-            | Self::Todo(_)
-            | Self::McpSchema(_)
-            | Self::WebSearch(_, _)
-            | Self::WebFetch(_, _) => ToolConcurrency::Parallel,
+            Self::Grep(_) | Self::Glob(_) => ToolConcurrency::WorkspaceRead,
+            Self::Todo(_) => ToolConcurrency::Serial,
+            Self::Skill(_, _) | Self::McpSchema(_) | Self::WebSearch(_, _) | Self::WebFetch(_, _) => {
+                ToolConcurrency::Parallel
+            }
             Self::Bash(args) if matches!(args.task_action, Some(bash::TaskAction::List)) => {
                 ToolConcurrency::Parallel
             }

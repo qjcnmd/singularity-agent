@@ -5,8 +5,8 @@ import type { DraftAnnotation } from '../drafts'
 import { isPlainEnter, useDismissOnOutside } from '../interactions'
 import type { MessageAnnotation } from '../protocol'
 import {
-  captureSelectionAnnotation, clearAnnotationHighlights, enclosingEl, invalidateTextMap, pointInRange, rangeLeadRect,
-  requestAnnotationJump, resolveAnnotationRange, subscribeAnnotationJump, syncAnnotationHighlights,
+  captureMessageAnnotation, captureSelectionAnnotation, clearAnnotationHighlights, enclosingEl, invalidateTextMap, pointInRange, rangeLeadRect,
+  requestAnnotationJump, resolveAnnotationRange, subscribeAnnotationJump, subscribeMessageAnnotation, syncAnnotationHighlights,
   type CapturedAnnotation, type TextMap,
 } from '../annotations'
 import { Disclosure } from './Disclosure'
@@ -102,6 +102,7 @@ export function useConversationAnnotations({
   const hasHighlightsRef = useRef(false)
   const dismissedOnPointerDownRef = useRef(false)
   const focusedKeyRef = useRef<string | null>(null)
+  const editorOpenerRef = useRef<HTMLElement | null>(null)
   const observedBodiesRef = useRef<Set<HTMLElement>>(new Set())
   const pendingJumpRef = useRef<({ kind: 'draft'; annotationId: string } | { kind: 'sent'; messageId: string; quote: string }) | null>(null)
   const lastDocWidthRef = useRef(0)
@@ -318,14 +319,27 @@ export function useConversationAnnotations({
     inputRef.current.setSelectionRange(end, end)
   }, [editorKey, popoverMounted])
 
+  const restoreEditorFocus = useCallback(() => {
+    const opener = editorOpenerRef.current
+    editorOpenerRef.current = null
+    requestAnimationFrame(() => {
+      if (opener && opener.isConnected && !opener.closest('[inert], [aria-hidden="true"]')) {
+        opener.focus({ preventScroll: true })
+      } else {
+        viewportRef.current?.focus({ preventScroll: true })
+      }
+    })
+  }, [viewportRef])
+
   useDismissOnOutside(popoverRef, Boolean(editor), () => {
     dismissedOnPointerDownRef.current = true
+    editorOpenerRef.current = null
     setEditor(null)
   }, {
     capture: true,
     escapeCapture: false,
     ignore: event => event.target instanceof Element && Boolean(event.target.closest('.annotation-badge')),
-    onEscape: event => { event.preventDefault(); setEditor(null) },
+    onEscape: event => { event.preventDefault(); setEditor(null); restoreEditorFocus() },
   })
 
   const executeJump = useCallback((target: { kind: 'draft'; annotationId: string } | { kind: 'sent'; messageId: string; quote: string }, allowDefer: boolean) => {
@@ -381,6 +395,18 @@ export function useConversationAnnotations({
     executeJump(target, true)
   }), [executeJump])
 
+  useEffect(() => subscribeMessageAnnotation((messageId, opener) => {
+    const doc = documentRef.current
+    if (!doc) return
+    const body = findBody(doc, messageId)
+    if (!body) return
+    const captured = captureMessageAnnotation(body)
+    if (!captured) return
+    editorOpenerRef.current = opener
+    setTrigger(null)
+    setEditor({ mode: 'create', captured, comment: '' })
+  }), [documentRef])
+
   useLayoutEffect(() => {
     const pending = pendingJumpRef.current
     if (!pending) return
@@ -396,6 +422,7 @@ export function useConversationAnnotations({
       appStore.addAnnotation({ messageId, quote, comment, startOffset, endOffset, prefix, suffix })
     } else appStore.updateAnnotation(editor.annotationId, comment)
     setEditor(null)
+    restoreEditorFocus()
   }
 
   const badgeLayer = badges.length > 0 ? (
@@ -410,7 +437,11 @@ export function useConversationAnnotations({
             onClick={e => {
               e.stopPropagation()
               const target = annotations.find(x => x.id === b.id)
-              if (target) { setTrigger(null); setEditor({ mode: 'edit', annotationId: target.id, comment: target.comment }) }
+              if (target) {
+                editorOpenerRef.current = e.currentTarget
+                setTrigger(null)
+                setEditor({ mode: 'edit', annotationId: target.id, comment: target.comment })
+              }
             }}
           >{b.index}</button>
         )
@@ -430,7 +461,7 @@ export function useConversationAnnotations({
           />
           {editor.mode === 'edit' && (
             <button type="button" className="annotation-action-button is-danger" aria-label="删除批注" title="删除批注"
-              onClick={() => { appStore.removeAnnotation(editor.annotationId); setEditor(null) }}>
+              onClick={() => { appStore.removeAnnotation(editor.annotationId); setEditor(null); restoreEditorFocus() }}>
               <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
             </button>
           )}

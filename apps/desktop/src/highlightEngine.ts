@@ -1,4 +1,14 @@
-const LANGUAGE_LOADERS = {
+import type { GrammarState, ThemedToken } from '@shikijs/core'
+import type {
+  LanguageId,
+  PackedHighlight,
+  PackedPalette,
+  PackedToken,
+} from './highlightTypes'
+
+type LanguageLoader = () => Promise<{ default: Parameters<Highlighter['loadLanguage']> }>
+
+const LANGUAGE_LOADERS: Record<LanguageId, LanguageLoader> = {
   javascript: () => import('@shikijs/langs/javascript'),
   jsx: () => import('@shikijs/langs/jsx'),
   typescript: () => import('@shikijs/langs/typescript'),
@@ -19,53 +29,19 @@ const LANGUAGE_LOADERS = {
   cpp: () => import('@shikijs/langs/cpp'),
   java: () => import('@shikijs/langs/java'),
   diff: () => import('@shikijs/langs/diff'),
-} as const
+}
 
-export type LanguageId = keyof typeof LANGUAGE_LOADERS
 export type Highlighter = Awaited<ReturnType<typeof import('@shikijs/core')['createHighlighterCore']>>
 
-export interface HighlightToken {
-  content: string
-  htmlStyle?: Record<string, string>
-  fontStyle?: number
-  cachedStyle?: Record<string, string | number | undefined>
-}
-
-export type HighlightLine = readonly HighlightToken[]
-
-const LANGUAGE_ALIASES: Record<string, LanguageId> = {
-  js: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  ts: 'typescript',
-  mts: 'typescript',
-  cts: 'typescript',
-  rs: 'rust',
-  py: 'python',
-  yml: 'yaml',
-  md: 'markdown',
-  htm: 'html',
-  sh: 'bash',
-  zsh: 'bash',
-  shell: 'bash',
-  ps1: 'powershell',
-  pwsh: 'powershell',
-  h: 'c',
-  hpp: 'cpp',
-  cc: 'cpp',
-  cxx: 'cpp',
-  'c++': 'cpp',
-}
-
-export function languageIdFor(language: string): LanguageId | 'text' {
-  const name = language.trim().split(/\s+/)[0].toLowerCase()
-  if (Object.hasOwn(LANGUAGE_LOADERS, name)) return name as LanguageId
-  return Object.hasOwn(LANGUAGE_ALIASES, name) ? LANGUAGE_ALIASES[name] : 'text'
+export interface StreamGrammarState {
+  lang: LanguageId
+  committedEnd: number
+  committedLineCount: number
+  grammarState: GrammarState | undefined
 }
 
 let highlighterPromise: Promise<Highlighter> | null = null
 const languagePromises = new Map<LanguageId, Promise<Highlighter>>()
-export const loadedLanguages = new Map<LanguageId, Highlighter>()
 
 function loadHighlighter(): Promise<Highlighter> {
   highlighterPromise ??= Promise.all([
@@ -89,7 +65,6 @@ export function loadLanguage(language: LanguageId): Promise<Highlighter> {
   if (!pending) {
     pending = Promise.all([loadHighlighter(), LANGUAGE_LOADERS[language]()]).then(async ([highlighter, grammar]) => {
       await highlighter.loadLanguage(...grammar.default)
-      loadedLanguages.set(language, highlighter)
       return highlighter
     }).catch(error => {
       languagePromises.delete(language)
@@ -100,24 +75,61 @@ export function loadLanguage(language: LanguageId): Promise<Highlighter> {
   return pending
 }
 
-export function tokenizeFull(highlighter: Highlighter, code: string, lang: LanguageId): HighlightLine[] {
+function tokenizeSegment(
+  highlighter: Highlighter,
+  code: string,
+  lang: LanguageId,
+  grammarState: GrammarState | undefined,
+): { lines: ThemedToken[][]; grammarState: GrammarState | undefined } {
   const result = highlighter.codeToTokens(code, {
     lang,
     themes: { light: 'github-light', dark: 'github-dark' },
     defaultColor: false,
+    grammarState,
   })
-  return result.tokens.map(line => line.map(token => ({
-    content: token.content,
-    htmlStyle: token.htmlStyle,
-    fontStyle: token.fontStyle,
-  })))
+  return { lines: result.tokens, grammarState: result.grammarState }
 }
 
-export type PackedPalette = Array<Record<string, string | number | undefined>>
-export type PackedToken = [string, number]
-export type PackedHighlight = { p: PackedPalette; l: PackedToken[][] }
+export function tokenizeIncremental(
+  highlighter: Highlighter,
+  delta: string,
+  lang: LanguageId,
+  base: StreamGrammarState | null,
+): { lines: ThemedToken[][]; replaceFromLine: number; nextState: StreamGrammarState } {
+  const replaceFromLine = base ? base.committedLineCount : 0
+  let committedEnd = base ? base.committedEnd : 0
+  let committedLineCount = replaceFromLine
+  let grammarState = base?.grammarState
 
-export function packTokens(lines: HighlightLine[]): PackedHighlight {
+  const deltaLastNl = delta.lastIndexOf('\n')
+  let lines: ThemedToken[][]
+
+  if (deltaLastNl >= 0) {
+    // Strip trailing CR before LF so CRLF segments tokenize identically to full-file Shiki output.
+    const sliceEnd = deltaLastNl > 0 && delta.charCodeAt(deltaLastNl - 1) === 13 ? deltaLastNl - 1 : deltaLastNl
+    const committed = tokenizeSegment(highlighter, delta.slice(0, sliceEnd), lang, grammarState)
+    grammarState = committed.grammarState
+    committedEnd += deltaLastNl + 1
+    committedLineCount += committed.lines.length
+    const tail = delta.slice(deltaLastNl + 1)
+    if (tail.length > 0) {
+      const tailTokens = tokenizeSegment(highlighter, tail, lang, grammarState)
+      lines = committed.lines.concat(tailTokens.lines)
+    } else {
+      lines = [...committed.lines, []]
+    }
+  } else {
+    lines = tokenizeSegment(highlighter, delta, lang, grammarState).lines
+  }
+
+  return {
+    lines,
+    replaceFromLine,
+    nextState: { lang, committedEnd, committedLineCount, grammarState },
+  }
+}
+
+export function packTokens(lines: readonly (readonly ThemedToken[])[]): PackedHighlight {
   const palette: PackedPalette = []
   const indexByKey = new Map<string, number>()
   const packedLines: PackedToken[][] = lines.map(line => line.map(token => {
@@ -140,12 +152,4 @@ export function packTokens(lines: HighlightLine[]): PackedHighlight {
     return [token.content, idx]
   }))
   return { p: palette, l: packedLines }
-}
-
-export function unpackTokens(packed: PackedHighlight): HighlightLine[] {
-  const styles = packed.p
-  return packed.l.map(line => line.map(([content, idx]) => ({
-    content,
-    cachedStyle: styles[idx],
-  })))
 }

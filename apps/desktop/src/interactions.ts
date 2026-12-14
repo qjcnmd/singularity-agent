@@ -27,10 +27,6 @@ export function isPlainEnter(event: ReactKeyboardEvent): boolean {
     && event.nativeEvent.keyCode !== 229
 }
 
-export function isCompactViewport(): boolean {
-  return window.matchMedia('(max-width: 760px)').matches
-}
-
 function hasTextSelection(): boolean {
   const selection = window.getSelection()
   return selection !== null && !selection.isCollapsed && selection.toString() !== ''

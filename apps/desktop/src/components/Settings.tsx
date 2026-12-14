@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
-import { motion, useReducedMotion } from 'motion/react'
 import { CircleCheck, X } from 'lucide-react'
+import '../styles/pages.css'
+import '../styles/settings.css'
+import '../styles/mcp.css'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { palette } from '../bubbleColors'
 import { useTimedFlag } from '../interactions'
-import { smooth } from '../motion'
 import type { RedactedProvider } from '../protocol'
 import { messageFontSize } from '../viewPersistence'
 import { ProviderEditor } from './ProviderEditor'
@@ -15,7 +16,7 @@ import { SelectionSlider } from './SelectionSlider'
 import { InstructionsPage, PageFrame, SkillsPage } from './ManagePages'
 import { McpSettings } from './McpSettings'
 
-export type SettingsTab = 'appearance' | 'models' | 'web-search' | 'instructions' | 'skills' | 'mcp'
+type SettingsTab = 'appearance' | 'models' | 'web-search' | 'instructions' | 'skills' | 'mcp'
 type ProviderEditorState = null | 'new' | RedactedProvider
 
 const settingsTabs: ReadonlyArray<{ id: SettingsTab; label: string }> = [
@@ -31,7 +32,6 @@ export function Settings() {
   const { settingsOpen, pendingActions, selectedWorkspaceRoot } = useAppStore(['settingsOpen', 'pendingActions', 'selectedWorkspaceRoot'])
   const [tab, setTab] = useState<SettingsTab>('appearance')
   const navRef = useRef<HTMLElement>(null)
-  const reduced = useReducedMotion()
   const busy = [...pendingActions].some(key =>
     ['model.saveProvider', 'model.removeProvider', 'model.saveWebSearch'].some(method => key.startsWith(pendingKey(method, ''))))
 
@@ -61,26 +61,20 @@ export function Settings() {
             ))}
           </nav>
         </aside>
+        <button type="button" className="icon-button settings-close" data-autofocus disabled={busy} onClick={close} aria-label="关闭设置">
+          <X size={18} />
+        </button>
         <div className="settings-main">
-          <button type="button" className="icon-button settings-close" data-autofocus disabled={busy} onClick={close} aria-label="关闭设置">
-            <X size={18} />
-          </button>
           <div className="settings-pane">
             {settingsOpen && (
-              <motion.div
-                key={tab}
-                className="settings-pane-inner"
-                initial={reduced ? false : { opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={reduced ? { duration: 0 } : smooth}
-              >
+              <div key={tab} className="settings-pane-inner">
                 {tab === 'appearance' && <AppearanceSection />}
                 {tab === 'models' && <ModelsSection />}
                 {tab === 'web-search' && <WebSearchSection />}
                 {tab === 'instructions' && <InstructionsPage />}
                 {tab === 'skills' && <SkillsPage />}
                 {tab === 'mcp' && <PageFrame title="MCP"><McpSettings workspaceRoot={selectedWorkspaceRoot} /></PageFrame>}
-              </motion.div>
+              </div>
             )}
           </div>
         </div>
@@ -117,24 +111,30 @@ function AppearanceSection() {
         <div className="settings-row"><span>主题</span>
           <div className="segmented" role="radiogroup" aria-label="主题">
             {([['light', '浅色'], ['dark', '深色']] as const).map(([theme, label]) => (
-              <button key={theme} type="button" role="radio" aria-checked={state.theme === theme} onClick={() => appStore.setTheme(theme)}>{label}</button>
+              <label key={theme} className="segmented-option">
+                <input type="radio" name="settings-theme" checked={state.theme === theme} onChange={() => appStore.setTheme(theme)} />
+                <span>{label}</span>
+              </label>
             ))}
           </div>
         </div>
         <div className="settings-row"><span>强调色</span>
           <div className="accent-swatches" role="radiogroup" aria-label="强调色">
             {palette.map(color => (
-              <button
+              <label
                 key={color.id}
-                type="button"
                 className="accent-swatch"
-                role="radio"
-                aria-checked={state.accentColor === color.id}
-                aria-label={color.label}
                 title={color.label}
                 style={{ '--swatch': color.solid } as CSSProperties}
-                onClick={() => appStore.setAccentColor(color.id)}
-              />
+              >
+                <input
+                  type="radio"
+                  name="settings-accent"
+                  aria-label={color.label}
+                  checked={state.accentColor === color.id}
+                  onChange={() => appStore.setAccentColor(color.id)}
+                />
+              </label>
             ))}
           </div>
         </div>
@@ -167,10 +167,13 @@ function AppearanceSection() {
             <button type="button" className="icon-button small" aria-label="增大字号" disabled={state.messageFontSize >= messageFontSize.max} onClick={() => appStore.setMessageFontSize(state.messageFontSize + .5)}>+</button>
           </div>
         </div>
-        <div className="settings-row"><span>执行步骤</span>
+        <div className="settings-row"><span>默认执行步骤</span>
           <div className="segmented" role="radiogroup" aria-label="执行步骤默认状态">
-            {([[true, '默认展开'], [false, '默认收起']] as const).map(([expanded, label]) => (
-              <button key={label} type="button" role="radio" aria-checked={state.stepsDefaultExpanded === expanded} onClick={() => appStore.setStepsDefaultExpanded(expanded)}>{label}</button>
+            {([[true, '展开'], [false, '收起']] as const).map(([expanded, label]) => (
+              <label key={label} className="segmented-option">
+                <input type="radio" name="settings-steps-expanded" checked={state.stepsDefaultExpanded === expanded} onChange={() => appStore.setStepsDefaultExpanded(expanded)} />
+                <span>{label}</span>
+              </label>
             ))}
           </div>
         </div>
@@ -181,11 +184,17 @@ function AppearanceSection() {
 
 function ModelConfigErrorAlert({ title, error }: { title: string; error: string }) {
   const [refreshing, setRefreshing] = useState(false)
+  const [refreshError, setRefreshError] = useState<string | null>(null)
   async function reread() {
     if (refreshing) return
     setRefreshing(true)
-    try { await appStore.refreshModels() }
-    finally { setRefreshing(false) }
+    setRefreshError(null)
+    try {
+      const err = await appStore.refreshModels()
+      if (err !== null) setRefreshError(err)
+    } finally {
+      setRefreshing(false)
+    }
   }
   return (
     <div className="sg-model-config-error" role="alert">
@@ -194,6 +203,7 @@ function ModelConfigErrorAlert({ title, error }: { title: string; error: string 
         <summary>查看错误详情</summary>
         <pre>{error}</pre>
       </details>
+      {refreshError && <p role="alert" className="form-error">{refreshError}</p>}
       <button type="button" className="secondary-button" disabled={refreshing} onClick={() => void reread()}>
         {refreshing ? '读取中…' : '重新读取'}
       </button>
@@ -249,13 +259,10 @@ function ModelsSection() {
                   else openEditor(provider)
                 }}>
                   <span className="row-card-title">
-                    <span className="row-card-head-line">
-                      <strong>{provider.displayName || provider.providerId}</strong>
-                      <span className="proto-tag">{provider.apiProtocol === 'responses' ? 'Responses' : 'Messages'}</span>
-                    </span>
-                    <small>{provider.models.length} 个模型 · {provider.baseUrl}</small>
+                    <strong>{provider.displayName || provider.providerId}</strong>
+                    <small>{provider.apiProtocol === 'responses' ? 'Responses' : 'Messages'} · {provider.models.length} 个模型 · {provider.baseUrl}</small>
                   </span>
-                  <span className={`credential${provider.credentialConfigured ? ' on' : ''}`}>{provider.credentialConfigured ? '已配置密钥' : '无密钥'}</span>
+                  {!provider.credentialConfigured && <span className="credential-missing">未设密钥</span>}
                   <ExpandChevron expanded={expanded} size={16} />
                 </button>
                 {expanded && <span className="sg-row-actions">
@@ -333,9 +340,8 @@ function WebSearchSection() {
           <fieldset disabled={busy || unreadable} className="provider-fields">
             <div className="web-search-status-line">
               <span className="web-search-service">DeepSeek Search &amp; Fetch API</span>
-              <span className={`credential${credentialConfigured && !clearKey ? ' on' : ''}`}>
-                {clearKey ? '保存后清除密钥' : credentialConfigured ? '已配置密钥' : '无密钥'}
-              </span>
+              {clearKey && <span className="credential-missing">保存后清除密钥</span>}
+              {!clearKey && !credentialConfigured && <span className="credential-missing">未设密钥</span>}
             </div>
             <label className="sg-field">
               <span>API 地址</span>
@@ -355,7 +361,7 @@ function WebSearchSection() {
                   type="password"
                   autoComplete="off"
                   value={apiKey}
-                  placeholder={credentialConfigured && !clearKey ? '留空保留现有密钥' : '输入 DeepSeek API Key'}
+                  placeholder={credentialConfigured && !clearKey ? '已配置，留空保持不变' : '输入 DeepSeek API Key'}
                   onChange={event => { setApiKey(event.target.value); setClearKey(false); setSavedNotice(false) }}
                 />
                 {credentialConfigured && !clearKey && (

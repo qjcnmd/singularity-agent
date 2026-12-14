@@ -312,7 +312,7 @@ async function runStage1RichRendering(page, mock) {
   const mermaidBox = await page.locator('.mermaid-diagram svg').first().boundingBox()
   assert.ok(mermaidBox && mermaidBox.width > 40 && mermaidBox.height > 20, 'Mermaid SVG must have non-zero size under reducedMotion')
 
-  await page.getByRole('link', { name: 'readme.md' }).first().click()
+  await page.getByRole('button', { name: 'readme.md' }).first().click()
   const filePanel = page.getByRole('complementary', { name: '文件' })
   await filePanel.waitFor({ state: 'visible', timeout: 10_000 })
   await filePanel.getByText('WORKSPACE_FILE_UPDATED_E2E').waitFor({ state: 'visible', timeout: 10_000 })
@@ -321,9 +321,10 @@ async function runStage1RichRendering(page, mock) {
 
   const turnChanges = page.locator('.turn-changes-card').last()
   await turnChanges.waitFor({ state: 'visible', timeout: 10_000 })
+  await turnChanges.locator('.turn-changes-toggle').click()
   await turnChanges.locator('.turn-changes-row[title="readme.md"]').click()
   await filePanel.waitFor({ state: 'visible', timeout: 10_000 })
-  const changesTab = filePanel.getByRole('tab', { name: 'Changes' })
+  const changesTab = filePanel.getByRole('tab', { name: /^改动/ })
   await changesTab.waitFor({ state: 'visible', timeout: 10_000 })
   assert.equal(await changesTab.getAttribute('aria-selected'), 'true')
   const readmeDiff = filePanel.getByRole('region', { name: 'readme.md 的代码差异' })
@@ -333,7 +334,7 @@ async function runStage1RichRendering(page, mock) {
   const notesDiff = filePanel.getByRole('region', { name: 'notes.txt 的代码差异' })
   await notesDiff.waitFor({ state: 'visible', timeout: 10_000 })
   await notesDiff.getByText('E2E_NEW_NOTE_LINE').waitFor({ state: 'visible', timeout: 10_000 })
-  await filePanel.getByRole('button', { name: '关闭 Changes' }).click()
+  await filePanel.getByRole('button', { name: /^关闭 改动/ }).click()
   await filePanel.waitFor({ state: 'hidden', timeout: 10_000 })
 
   await reloadWindow(page)
@@ -444,26 +445,25 @@ async function runStage3RestartAndRunPanel(ctx, env, mock) {
   await todoList.getByText('Verify RunPanel').waitFor({ state: 'visible', timeout: 10_000 })
   await runPanel.getByText('1/2').waitFor({ state: 'visible', timeout: 10_000 })
 
-  await runPanel.locator('.run-row-toggle', { hasText: 'Context' }).click()
   const contextPanel = runPanel.locator('.context-panel')
   await contextPanel.waitFor({ state: 'visible', timeout: 15_000 })
-  const toolsGroup = contextPanel.getByRole('button', { name: /Tools/ })
+  const toolsGroup = contextPanel.getByRole('button', { name: /工具/ })
   await toolsGroup.waitFor({ state: 'visible', timeout: 10_000 })
   await toolsGroup.click()
   await contextPanel.locator('.context-item-row').first().waitFor({ state: 'visible', timeout: 10_000 })
 
   const compactBtn = runPanel.locator('.compact-button')
   await compactBtn.waitFor({ state: 'visible', timeout: 10_000 })
-  assert.equal((await compactBtn.textContent())?.trim(), 'Compact')
+  assert.equal((await compactBtn.textContent())?.trim(), '压缩')
   await compactBtn.click()
-  await runPanel.getByRole('button', { name: 'Confirm compact context' }).waitFor({ state: 'visible', timeout: 10_000 })
+  await runPanel.getByRole('button', { name: '确认压缩上下文' }).waitFor({ state: 'visible', timeout: 10_000 })
   await runPanel.locator('.context-usage-text').click()
-  await runPanel.getByRole('button', { name: /Compact context/ }).waitFor({ state: 'visible', timeout: 10_000 })
+  await runPanel.getByRole('button', { name: /压缩上下文/ }).waitFor({ state: 'visible', timeout: 10_000 })
 
   const cardsBeforeCompact = await page.locator('.activity-card').count()
   mock.enqueue(messagesTextEvents({ text: 'E2E_COMPACTED_CHECKPOINT_OK' }))
   await compactBtn.click()
-  await runPanel.getByRole('button', { name: 'Confirm compact context' }).click()
+  await runPanel.getByRole('button', { name: '确认压缩上下文' }).click()
   await page.waitForFunction(
     prevCount => document.querySelectorAll('.activity-card').length > prevCount,
     cardsBeforeCompact,
@@ -472,7 +472,6 @@ async function runStage3RestartAndRunPanel(ctx, env, mock) {
   await waitForIdle(page)
   await page.keyboard.press('Escape')
   await runPanel.waitFor({ state: 'hidden', timeout: 10_000 })
-  await page.locator('.activity-card').last().locator('.activity-card-header').click()
   await page.getByText('上下文已压缩').waitFor({ state: 'visible', timeout: 10_000 })
 }
 
@@ -635,7 +634,7 @@ async function runStage5PersistenceAndSettings(page) {
   await modelsDialog.getByLabel('显示名称').fill('E2E Local Updated')
   await modelsDialog.getByRole('button', { name: '保存配置' }).click()
   await modelsDialog.getByText('E2E Local Updated').waitFor({ state: 'visible', timeout: 10_000 })
-  await modelsDialog.getByText('已配置密钥').waitFor({ state: 'visible', timeout: 10_000 })
+  assert.equal(await modelsDialog.getByText('未设密钥').count(), 0, 'Configured provider must not show missing-key notice')
   assert.equal(await page.getByText('sk-e2e-secret-keep').count(), 0, 'API key must stay redacted in UI')
   await modelsDialog.getByRole('button', { name: '关闭设置' }).click()
 
@@ -643,7 +642,8 @@ async function runStage5PersistenceAndSettings(page) {
   const webKeyInput = webSearchDialog.getByLabel('API 密钥')
   await webKeyInput.fill('sk-e2e-web-secret')
   await webSearchDialog.getByRole('button', { name: '保存配置' }).click()
-  await webSearchDialog.getByText('已配置密钥').waitFor({ state: 'visible', timeout: 10_000 })
+  await webSearchDialog.getByText('已保存').waitFor({ state: 'visible', timeout: 10_000 })
+  await webSearchDialog.getByRole('button', { name: '清除密钥' }).waitFor({ state: 'visible', timeout: 10_000 })
   assert.equal(await webKeyInput.inputValue(), '', 'Web search key input must clear after save')
   assert.equal(await page.getByText('sk-e2e-web-secret').count(), 0, 'Web search API key must stay redacted in UI')
   await webSearchDialog.getByRole('button', { name: '关闭设置' }).click()

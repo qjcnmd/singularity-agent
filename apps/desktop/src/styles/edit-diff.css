@@ -15,7 +15,8 @@
 .edit-hunk { width: max-content; min-width: 100%; }
 .edit-hunk + .edit-hunk { border-top: 1px solid var(--line); margin-top: 5px; padding-top: 5px; }
 .edit-line { display: flex; min-height: 25px; border-left: 4px solid transparent; font-family: var(--font-sans); font-size: var(--block-font-size); line-height: 25px; }
-.edit-line-number { position: sticky; left: 0; flex: 0 0 52px; padding-right: 12px; text-align: right; color: var(--ink-soft); user-select: none; background: transparent; font-variant-numeric: tabular-nums; }
+.edit-line-number { position: sticky; left: 0; flex: 0 0 52px; padding-right: 12px; text-align: right; color: var(--ink-soft); user-select: none; background: var(--canvas); font-variant-numeric: tabular-nums; }
+.activity-output .edit-line-number { background: var(--card); }
 .timeline-body .edit-line > code, .edit-line > code { margin: 0; padding: 0 16px 0 0; border: 0; border-radius: 0; background: transparent; color: inherit; font: inherit; white-space: pre; tab-size: 4; }
 .edit-line-added { background: var(--diff-added-bg); border-left-color: var(--diff-added-bar); }
 .edit-line-deleted { background: var(--diff-deleted-bg); border-left-color: var(--diff-deleted-bar); }

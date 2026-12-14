@@ -10,6 +10,19 @@ const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Single source of truth for file extensions accepted as image uploads.
+/// Matches the 5 formats accepted by `InputImage::prepare` (PNG, JPEG, WebP, GIF, BMP).
+pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" | "jpe" | "jfif" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" | "dib" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputImage {
     pub attachment: ImageAttachment,

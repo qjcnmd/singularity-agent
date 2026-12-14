@@ -149,6 +149,9 @@ pub struct SessionParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionFocusParams {
     pub session_id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub focus_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

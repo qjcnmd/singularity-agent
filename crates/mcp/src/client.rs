@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Connection {
     peer: Peer<RoleClient>,
-    service: RunningService<RoleClient, Handler>,
+    service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
     config: ServerConfig,
 }
 
@@ -121,7 +121,7 @@ impl Connection {
             service.set_response_cache_config(rmcp::service::ClientCacheConfig::disabled()).await;
             Ok(Self {
                 peer: service.peer().clone(),
-                service,
+                service: tokio::sync::Mutex::new(Some(service)),
                 config: config.clone(),
             })
         };
@@ -203,14 +203,18 @@ impl Connection {
         Err(McpError::new(message))
     }
 
-    pub(crate) async fn close(mut self) {
+    pub(crate) async fn close(&self) {
+        let mut guard = self.service.lock().await;
+        let Some(mut service) = guard.take() else {
+            return;
+        };
         // rmcp 在 Windows 等待 1 轮 3s，在 Unix 依次等待 stdin EOF (3s) 与 SIGTERM (3s) 共 6s 后才执行 child.kill()；
         // 预留额外时间确保超时后能走到进程组 killpg(SIGKILL) 并完成回收。
         #[cfg(unix)]
         const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
         #[cfg(not(unix))]
         const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-        match self.service.close_with_timeout(CLOSE_TIMEOUT).await {
+        match service.close_with_timeout(CLOSE_TIMEOUT).await {
             Ok(Some(_)) => {}
             Ok(None) => tracing::warn!(timeout_secs = CLOSE_TIMEOUT.as_secs(), "MCP shutdown timed out"),
             Err(error) => {

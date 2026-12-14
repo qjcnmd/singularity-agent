@@ -58,7 +58,11 @@ async fn dispatch(
             blocking(move || app.read_instructions(p.workspace_root.as_deref())).await
         }
         RpcRequest::InstructionsSave(p) => {
-            blocking(move || app.save_instructions(p.workspace_root.as_deref(), &p.content)).await
+            let saver = Arc::clone(&app);
+            let doc = run_blocking(move || saver.save_instructions(p.workspace_root.as_deref(), &p.content))
+                .await?;
+            app.invalidate_session_prefixes().await?;
+            Ok(value(doc))
         }
         RpcRequest::FileRead(p) => blocking(move || app.read_text_file(&p.cwd, &p.path)).await,
         RpcRequest::WorkspaceAdd(p) => Ok(value(app.add_workspace(p.root).await?)),
@@ -72,11 +76,12 @@ async fn dispatch(
         RpcRequest::ContextPreview(p) => Ok(value(app.context_preview(p.workspace_root).await?)),
         RpcRequest::SessionStart(p) => Ok(value(app.start_session(p).await?)),
         RpcRequest::SessionRead(p) => {
-            app.set_focused_session(Some(p.session_id.clone()));
-            Ok(value(app.read_session(&p.session_id).await?))
+            let read = app.read_session(&p.session_id).await?;
+            app.set_focused_session(Some(p.session_id), None);
+            Ok(value(read))
         }
         RpcRequest::SessionFocus(p) => {
-            app.set_focused_session(p.session_id);
+            app.set_focused_session(p.session_id, p.focus_seq);
             Ok(value(()))
         }
         RpcRequest::SessionImageRead(p) => Ok(value(app.image_data(&p.session_id, &p.image_id).await?)),

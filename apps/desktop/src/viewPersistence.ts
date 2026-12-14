@@ -49,7 +49,7 @@ export function loadPersisted(raw?: unknown): PersistedView {
     sidebarCollapsed: false,
     sidebarView: { collapsed: [] },
     backgroundOpen: false,
-    stepsDefaultExpanded: true,
+    stepsDefaultExpanded: false,
     viewportAnchors: {},
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fallback

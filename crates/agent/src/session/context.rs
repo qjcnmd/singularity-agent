@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 
 use app_core::{estimate_json_tokens, estimate_tokens_of};
 use model::{ContentBlock, Message, ModelToolCall};
@@ -709,18 +710,48 @@ pub(super) fn message_content_mut(message: &mut Message) -> &mut Vec<ContentBloc
 pub(crate) fn load_images(
     messages: &mut [Message],
     directory: &std::path::Path,
-) -> std::io::Result<std::collections::HashMap<String, String>> {
-    let mut images = std::collections::HashMap::new();
-    for message in messages {
-        for image in message.images() {
-            images.insert(image.id.clone(), crate::image::load_image(directory, image)?);
+    cache: &Mutex<HashMap<String, Arc<str>>>,
+) -> std::io::Result<HashMap<String, String>> {
+    let mut seen = HashSet::new();
+    let mut cached = HashMap::<String, Arc<str>>::new();
+    let mut missing = Vec::new();
+    {
+        let guard = cache.lock().expect("image cache lock poisoned");
+        for message in messages.iter() {
+            for image in message.images() {
+                if !seen.insert(image.id.clone()) {
+                    continue;
+                }
+                if let Some(data_url) = guard.get(&image.id) {
+                    cached.insert(image.id.clone(), Arc::clone(data_url));
+                } else {
+                    missing.push(image.clone());
+                }
+            }
         }
+    }
+    if seen.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if !missing.is_empty() {
+        let mut loaded = Vec::with_capacity(missing.len());
+        for image in &missing {
+            let data_url: Arc<str> = Arc::from(crate::image::load_image(directory, image)?);
+            loaded.push((image.id.clone(), data_url));
+        }
+        let mut guard = cache.lock().expect("image cache lock poisoned");
+        for (id, data_url) in loaded {
+            cached.insert(id.clone(), Arc::clone(&data_url));
+            guard.insert(id, data_url);
+        }
+    }
+    for message in messages.iter_mut() {
         let captions = image_captions(message, directory);
         if !captions.is_empty() {
             message_content_mut(message).push(ContentBlock::text(captions));
         }
     }
-    Ok(images)
+    Ok(cached.into_iter().map(|(id, data_url)| (id, data_url.to_string())).collect())
 }
 
 pub(crate) fn resolve_context_entries(session: &SessionData) -> Vec<&SessionEntry> {

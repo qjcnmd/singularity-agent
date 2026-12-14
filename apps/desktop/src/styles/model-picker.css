@@ -10,7 +10,9 @@
 .sg-root > .model-popover {
   position: fixed;
   inset: auto;
-  width: 244px;
+  min-width: 244px;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 16px));
   margin: 0;
   padding: 0;
   border: 0;
@@ -42,7 +44,6 @@
 
 .sg-root > .model-popover > .sg-card { overflow: hidden; border-radius: 14px; background: var(--raised); box-shadow: var(--shadow-floating); }
 .sg-menu { position: relative; padding: 0; }
-.sg-view { width: 100%; }
 .sg-menu .candidate-message { margin: 0; padding: 6px 10px; color: var(--ink-faint); font-size: 12.5px; }
 
 .sg-modelView { padding: 6px 5px 5px; }
@@ -81,13 +82,15 @@
 .track:active { cursor: grabbing; }
 
 .track-clip { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; pointer-events: none; }
-.track-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px 0 0 999px; background: var(--accent); }
+.track-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px 0 0 999px; background: var(--accent); transition: width var(--smooth-dur) var(--smooth); }
+.track-fill[data-dragging="true"] { transition: none; }
 
 .track-stops { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .track-stop { position: absolute; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%; background: color-mix(in srgb, var(--ink) 22%, transparent); transition: background 140ms ease; }
 .track-stop[data-covered="true"] { background: rgb(255 255 255 / 62%); }
 
-.track-thumb { position: absolute; top: -1px; z-index: 3; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 16%), 0 0 0 1px rgb(0 0 0 / 8%); pointer-events: none; transition: scale 110ms ease, box-shadow 130ms ease; }
+.track-thumb { position: absolute; top: -1px; z-index: 3; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 16%), 0 0 0 1px rgb(0 0 0 / 8%); pointer-events: none; transition: left var(--smooth-dur) var(--smooth), scale 110ms ease, box-shadow 130ms ease; }
+.track-thumb[data-dragging="true"] { transition: scale 110ms ease, box-shadow 130ms ease; }
 [data-theme=dark] .track-thumb { box-shadow: 0 2px 8px rgb(0 0 0 / 50%), 0 0 0 1px rgb(255 255 255 / 16%); }
 .track-thumb[data-pressed="true"] { scale: 1.05; box-shadow: 0 2px 8px rgb(0 0 0 / 22%), 0 0 0 1px rgb(0 0 0 / 10%); }
 [data-theme=dark] .track-thumb[data-pressed="true"] { box-shadow: 0 4px 12px rgb(0 0 0 / 62%), 0 0 0 1px rgb(255 255 255 / 22%); }

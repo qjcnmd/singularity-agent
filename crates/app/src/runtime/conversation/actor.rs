@@ -95,6 +95,7 @@ impl SessionActor {
     pub(super) async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
         loop {
             let command = tokio::select! {
+                biased;
                 command = receiver.recv() => {
                     let Some(command) = command else { break };
                     command
@@ -181,6 +182,7 @@ impl SessionActor {
                 );
             }
             Some(WorkerKind::BackgroundShutdown) => {
+                self.background_tasks.clear();
                 if let Some(shutdown) = &mut self.shutdown {
                     shutdown.background =
                         BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
@@ -247,7 +249,7 @@ impl SessionActor {
         context_window: u64,
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
-        if self.state.closing {
+        if self.state.closing || self.state.turn.is_busy() {
             let _ = reply.send(Err(ConversationError::Busy));
             return;
         }
@@ -265,6 +267,7 @@ impl SessionActor {
                 if result.is_ok() {
                     actor.state.model = selection;
                     actor.state.last_context_window = Some(context_window);
+                    actor.view.context = None;
                     actor.resources.prefix_cache.invalidate();
                     actor.publish_changed();
                 }
@@ -340,7 +343,7 @@ impl SessionActor {
             }
             BackgroundShutdown::Waiting => false,
             // BashTasks signals completion before sending some terminal updates.
-            BackgroundShutdown::Finished(_) if !self.background_tasks.is_empty() => false,
+            BackgroundShutdown::Finished(Ok(())) if !self.background_tasks.is_empty() => false,
             BackgroundShutdown::Finished(_) => {
                 let shutdown = self.shutdown.take().expect("shutdown request awaiting completion");
                 let BackgroundShutdown::Finished(result) = shutdown.background else {

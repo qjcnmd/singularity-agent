@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use app_core::workspace_key;
@@ -15,13 +16,22 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         let root_key = workspace_root.map(|root| workspace_key(Path::new(root)));
-        let use_fts = query.chars().count() >= 3;
         let query = fold(query);
+        let mut chars = query.chars();
+        let (first, second, third) = (chars.next(), chars.next(), chars.next());
         let db = self.lock();
-        let (condition, pattern) = if use_fts {
+        let (condition, pattern) = if third.is_some() {
             (
                 "d.rowid IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?1)",
                 format!("\"{}\"", query.replace('"', "\"\"")),
+            )
+        } else if let (Some(a), Some(b)) = (first, second)
+            && !a.is_ascii()
+            && !b.is_ascii()
+        {
+            (
+                "d.rowid IN (SELECT rowid FROM entries_cjk_fts WHERE entries_cjk_fts MATCH ?1) AND instr(d.content_folded, ?3) > 0",
+                format!("\"{query}\""),
             )
         } else {
             ("instr(d.content_folded, ?1) > 0", query.clone())
@@ -71,6 +81,29 @@ fn fold(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
+fn extract_non_ascii_bigrams(folded: &str) -> String {
+    let mut seen = HashSet::new();
+    let mut out = String::new();
+    let mut prev: Option<char> = None;
+    for ch in folded.chars() {
+        if ch.is_ascii() {
+            prev = None;
+            continue;
+        }
+        if let Some(first) = prev
+            && seen.insert((first, ch))
+        {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(first);
+            out.push(ch);
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
 fn snippet(content: &str, folded_start: usize) -> String {
     let mut remaining = folded_start.saturating_sub(1);
     let start = content
@@ -115,10 +148,12 @@ pub(super) fn index_entry(
             .collect::<Vec<_>>()
             .join("\n");
         if !content.trim().is_empty() {
+            let folded = fold(&content);
+            let bigrams = extract_non_ascii_bigrams(&folded);
             txn.execute(
-                "INSERT INTO search_docs(rowid, entry_id, session_id, role, content, content_folded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![seq, entry.id(), session_id, role, content, fold(&content)],
+                "INSERT INTO search_docs(rowid, entry_id, session_id, role, content, content_folded, cjk_bigrams)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![seq, entry.id(), session_id, role, content, folded, bigrams],
             )?;
         }
     }

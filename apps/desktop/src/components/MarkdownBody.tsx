@@ -1,8 +1,16 @@
 import { createContext, createElement, useContext, Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { useReducedMotion } from 'motion/react'
-import ReactMarkdown, { type Components } from 'react-markdown'
+import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
+import { useReducedMotion } from '../motion'
+import { toJsxRuntime } from 'hast-util-to-jsx-runtime'
+import { urlAttributes } from 'html-url-attributes'
+import { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import remarkParse from 'remark-parse'
+import remarkRehype from 'remark-rehype'
+import { unified } from 'unified'
+import { visit } from 'unist-util-visit'
+import { VFile } from 'vfile'
 import { appStore } from '../appStore'
 import { CodeTokens, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
@@ -12,22 +20,27 @@ import { MermaidDiagram } from './MermaidDiagram'
 
 export function MarkdownBody({ text, streaming = false }: { text: string; streaming?: boolean }) {
   const visible = useStreamedText(text, streaming)
-  const blocks = useMemo(() => (streaming ? splitMarkdownBlocks(visible) : null), [streaming, visible])
+  const blocks = useMemo(() => splitMarkdownBlocks(visible), [visible])
+  useEffect(() => {
+    if (streaming && !katexRenderer && !loadingKatex && visible.includes('$')) {
+      void ensureKatexLoaded()
+    }
+  }, [streaming, visible])
   return (
     <Streaming.Provider value={streaming}>
-      {blocks !== null ? (
-        blocks.map((block, index) => (
-          <MarkdownBlock key={index} text={block} animate={index === blocks.length - 1} />
-        ))
-      ) : (
-        <RenderedMarkdown text={visible} />
-      )}
+      {blocks.map((block, index) => (
+        <MarkdownBlock key={index} text={block} animate={streaming && index === blocks.length - 1} />
+      ))}
     </Streaming.Provider>
   )
 }
 
 const MarkdownBlock = memo(function MarkdownBlock({ text, animate }: { text: string; animate: boolean }) {
-  return <AnimateStream.Provider value={animate}><RenderedMarkdown text={text} /></AnimateStream.Provider>
+  return (
+    <IsFinalStreamingBlock.Provider value={animate}>
+      <AnimateStream.Provider value={animate}><RenderedMarkdown text={text} /></AnimateStream.Provider>
+    </IsFinalStreamingBlock.Provider>
+  )
 })
 
 export function useStreamedText(text: string, streaming: boolean) {
@@ -99,33 +112,76 @@ let katexRenderer: KatexRenderer | undefined
 let loadingKatex: Promise<KatexRenderer | undefined> | undefined
 const RequestKatex = createContext<(needed: true) => void>(() => {})
 
+function ensureKatexLoaded(): Promise<KatexRenderer | undefined> {
+  if (katexRenderer) return Promise.resolve(katexRenderer)
+  loadingKatex ??= Promise.all([
+    import('rehype-katex'),
+    import('katex/dist/katex.min.css'),
+  ]).then(([{ default: renderer }]) => katexRenderer = renderer, () => {
+    loadingKatex = undefined
+    return undefined
+  })
+  return loadingKatex
+}
+
+const baseMarkdownProcessor = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkMath)
+  .use(remarkRehype, { allowDangerousHtml: true })
+  .freeze()
+
+let katexMarkdownProcessor: typeof baseMarkdownProcessor | undefined
+
+function getMarkdownProcessor(katex: KatexRenderer | undefined) {
+  if (!katex) return baseMarkdownProcessor
+  katexMarkdownProcessor ??= baseMarkdownProcessor().use(katex).freeze()
+  return katexMarkdownProcessor
+}
+
+function renderMarkdown(text: string, katex: KatexRenderer | undefined) {
+  const processor = getMarkdownProcessor(katex)
+  const file = new VFile(text || ' ')
+  const tree = processor.runSync(processor.parse(file), file)
+  visit(tree, (node, index, parent) => {
+    if (node.type === 'raw' && parent && typeof index === 'number') {
+      parent.children[index] = { type: 'text', value: node.value }
+      return index
+    }
+    if (node.type === 'element') {
+      for (const key in urlAttributes) {
+        if (Object.hasOwn(urlAttributes, key) && Object.hasOwn(node.properties, key)) {
+          const value = node.properties[key]
+          const test = urlAttributes[key]
+          if (test === null || test.includes(node.tagName)) {
+            node.properties[key] = defaultUrlTransform(String(value || ''))
+          }
+        }
+      }
+    }
+  })
+  return toJsxRuntime(tree, {
+    Fragment,
+    components: markdownComponents,
+    ignoreInvalidStyle: true,
+    jsx,
+    jsxs,
+    passKeys: true,
+    passNode: true,
+  })
+}
+
 const RenderedMarkdown = memo(function RenderedMarkdown({ text }: { text: string }) {
   const [rehypeKatex, setRehypeKatex] = useState(() => katexRenderer)
   const [needsKatex, requestKatex] = useState(false)
   useEffect(() => {
     if (!needsKatex || rehypeKatex) return
     let active = true
-    loadingKatex ??= Promise.all([
-      import('rehype-katex'),
-      import('katex/dist/katex.min.css'),
-    ]).then(([{ default: renderer }]) => katexRenderer = renderer, () => {
-      loadingKatex = undefined
-      return undefined
-    })
-    void loadingKatex.then(renderer => { if (active && renderer) setRehypeKatex(() => renderer) })
+    void ensureKatexLoaded().then(renderer => { if (active && renderer) setRehypeKatex(() => renderer) })
     return () => { active = false }
   }, [needsKatex, rehypeKatex])
-  return (
-    <RequestKatex.Provider value={requestKatex}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={rehypeKatex ? [rehypeKatex] : undefined}
-        components={markdownComponents}
-      >
-        {text || ' '}
-      </ReactMarkdown>
-    </RequestKatex.Provider>
-  )
+  const content = useMemo(() => renderMarkdown(text, rehypeKatex), [text, rehypeKatex])
+  return <RequestKatex.Provider value={requestKatex}>{content}</RequestKatex.Provider>
 })
 
 function MathSource({ children }: { children: ReactNode }) {
@@ -135,7 +191,8 @@ function MathSource({ children }: { children: ReactNode }) {
 }
 
 function MarkdownTable({ children }: { children?: ReactNode }) {
-  return <div className="markdown-table-scroll"><table>{children}</table></div>
+  const streaming = useContext(Streaming)
+  return <div className="markdown-table-scroll"><table className={streaming ? 'is-streaming' : undefined}>{children}</table></div>
 }
 
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
@@ -162,12 +219,12 @@ function InlineCode({ children, className }: { children?: ReactNode; className?:
     const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
     if (cwd) appStore.openFile(path, cwd)
   }
-  return <code className="file-link" role="link" tabIndex={0} title={`在文件栏打开 ${path}`} {...selectionGuard(open)}
-    onKeyDown={event => { if (event.key === 'Enter') open() }}>{children}</code>
+  return <button type="button" className="file-link" title={`在文件栏打开 ${path}`} {...selectionGuard(open)}><code>{children}</code></button>
 }
 
 const Streaming = createContext(false)
 const AnimateStream = createContext(false)
+const IsFinalStreamingBlock = createContext(false)
 const streamFadeMs = 180
 const streamChunkStyle = { animationDuration: `${streamFadeMs}ms` }
 
@@ -250,10 +307,13 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const text = String(props?.children ?? '').replace(/\n$/, '')
   const language = /language-([\w-]+)/.exec(props?.className ?? '')?.[1] ?? ''
   const streaming = useContext(Streaming)
+  const isFinalStreaming = useContext(IsFinalStreamingBlock)
   const body = language ? <HighlightedCode code={text} language={language} /> : <pre><code><StreamText>{text}</StreamText></code></pre>
-  const block = <div className="code-block"><div className="code-block-header"><span>{language || '代码'}</span><CopyButton text={text} label="复制代码" /></div>{body}</div>
+  const block = language
+    ? <div className="code-block"><div className="code-block-header"><span>{language}</span><CopyButton text={text} label="复制代码" iconOnly /></div>{body}</div>
+    : <div className="code-block is-plain"><div className="code-block-float"><CopyButton text={text} label="复制代码" iconOnly /></div>{body}</div>
   if (props?.className?.split(' ').includes('language-math')) return <MathSource>{block}</MathSource>
-  return language === 'mermaid' && !streaming ? <MermaidDiagram code={text} fallback={block} /> : block
+  return language === 'mermaid' && (!streaming || !isFinalStreaming) ? <MermaidDiagram code={text} fallback={block} /> : block
 }
 
 const HighlightedCode = memo(function HighlightedCode({ code, language }: { code: string; language: string }) {

@@ -106,6 +106,7 @@ impl Bridge {
 )]
 pub(super) fn desktop_connect(state: State<'_, Bridge>, channel: Channel<StreamEnvelope>) -> StreamEnvelope {
     let mut stream = state.stream.lock().expect("stream channel lock poisoned");
+    state.server.reset_focus();
     let revision = state.server.revision();
     *stream = Some((revision, channel));
     StreamEnvelope { revision, event: StreamEvent::Ready }

@@ -10,7 +10,7 @@ function ReasoningOptions({ options, selected, onChange }: {
   onChange: (variants: string[]) => void
 }) {
   return <fieldset className="model-reasoning-options">
-    <legend>可用的思考程度</legend>
+    <legend>推理强度</legend>
     <div className="reasoning-options-grid">{options.map(option => {
       const checked = selected.some(variant => variant === option)
       return <button type="button" className="reasoning-option" key={option} aria-pressed={checked} onClick={() => onChange(checked
@@ -77,8 +77,8 @@ export function ModelEditor({ index, initial, protocol, onConfirm, onClose }: Mo
             <input aria-label="上下文窗口" className="input" aria-required="true" value={draft.contextText} onChange={event => patch({ contextText: event.target.value })} />
           </label>
           <label className="sg-field">
-            <span>最大输出 Token</span>
-            <input aria-label="最大输出 Token" className="input" aria-required="true" value={draft.outputText} onChange={event => patch({ outputText: event.target.value })} />
+            <span>最大输出</span>
+            <input aria-label="最大输出" className="input" aria-required="true" value={draft.outputText} onChange={event => patch({ outputText: event.target.value })} />
           </label></div>
           <ReasoningOptions options={options} selected={variants} onChange={reasoningVariants => patch({ reasoningVariants })} />
         </div>
