@@ -126,7 +126,13 @@ fn bash_spec_limits_and_background_head_tail_output() {
     assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_000 })).is_ok());
     assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_001 })).is_err());
     assert!(reg.preflight("bash", &json!({ "command": "x", "description": "removed" })).is_err());
+    #[cfg(windows)]
     assert!(bash::spec().description.contains("MSYS_NO_PATHCONV=1"));
+    #[cfg(not(windows))]
+    {
+        let desc = bash::spec().description;
+        assert!(desc.contains("POSIX bash") && !desc.contains("MSYS_NO_PATHCONV=1"));
+    }
 
     let tmp = TempDir::new("bg-head-tail");
     let mut cap = CaptureState::new(tmp.0.clone());

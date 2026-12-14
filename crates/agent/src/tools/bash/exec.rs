@@ -2,7 +2,11 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+#[cfg(windows)]
+use process_wrap::tokio::{CreationFlags, JobObject};
 use protocol::{BackgroundTaskState, CommandOutputSnapshot};
 use tokio::process::Command;
 use tokio::time::{Instant, Interval};
@@ -11,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution};
 
 use super::pump::OutputStreams;
-use super::shell::{augmented_git_bash_path, bash_path};
+#[cfg(windows)]
+use super::shell::augmented_git_bash_path;
+use super::shell::bash_path;
 use super::spec::BashArgs;
 use crate::tools::output::CaptureState;
 
@@ -43,8 +49,23 @@ impl Outcome {
     }
 }
 
+struct ManagedChild {
+    inner: Box<dyn ChildWrapper>,
+    #[cfg(unix)]
+    finished: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.inner.start_kill();
+        }
+    }
+}
+
 pub(super) struct Process {
-    child: Box<dyn ChildWrapper>,
+    child: ManagedChild,
     output: OutputStreams,
     capture: CaptureState,
     progress: Interval,
@@ -80,18 +101,24 @@ impl Process {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if let Some(path_env) = augmented_git_bash_path(&shell) {
-                command.env("PATH", path_env);
-            }
-            // Windows Python defaults to the ANSI code page (e.g. CP936) on piped stdio; force UTF-8 unless overridden.
-            if std::env::var_os("PYTHONUTF8").is_none() {
-                command.env("PYTHONUTF8", "1");
+            #[cfg(windows)]
+            {
+                if let Some(path_env) = augmented_git_bash_path(&shell) {
+                    command.env("PATH", path_env);
+                }
+                // Windows Python defaults to the ANSI code page (e.g. CP936) on piped stdio; force UTF-8 unless overridden.
+                if std::env::var_os("PYTHONUTF8").is_none() {
+                    command.env("PYTHONUTF8", "1");
+                }
             }
             let mut wrapped = CommandWrap::from(command);
+            #[cfg(windows)]
             wrapped
                 .wrap(CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW))
                 .wrap(JobObject)
                 .wrap(KillOnDrop);
+            #[cfg(unix)]
+            wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
             let child = wrapped
                 .spawn()
                 .map_err(|error| format!("failed to spawn shell {}: {error}", shell.display()))?;
@@ -106,7 +133,11 @@ impl Process {
         let mut progress = tokio::time::interval(Duration::from_millis(100));
         progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Ok(Self {
-            child,
+            child: ManagedChild {
+                inner: child,
+                #[cfg(unix)]
+                finished: false,
+            },
             output,
             capture: CaptureState::new(output_directory.to_path_buf()),
             progress,
@@ -123,7 +154,7 @@ impl Process {
                 ms = wait_deadline(self.timeout) => return ProcessEvent::Finished(Outcome::Failed(format!(
                     "Command timed out after {ms} ms and was terminated"
                 ))),
-                status = self.child.inner_mut().wait() => return ProcessEvent::Finished(match status {
+                status = self.child.inner.inner_mut().wait() => return ProcessEvent::Finished(match status {
                     Ok(status) => match status.code() {
                         Some(code) => Outcome::Exited(code),
                         None => Outcome::Failed("Command terminated without an exit code".to_string()),
@@ -160,12 +191,18 @@ impl Process {
         mut self,
         mut outcome: Outcome,
     ) -> (ToolExecution, Outcome, CommandOutputSnapshot) {
+        #[cfg(unix)]
+        {
+            self.child.finished = true;
+        }
         let mut failures = Vec::new();
-        if let Err(error) = self.child.start_kill() {
+        if let Err(error) = self.child.inner.start_kill()
+            && !is_already_gone(&error)
+        {
             failures.push(format!("failed to terminate the command process tree: {error}"));
         }
         // 包装层的 wait 等待整个作业退出，包括主进程留下的后代。
-        match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
+        match tokio::time::timeout(Duration::from_secs(5), self.child.inner.wait()).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => failures.push(format!("failed to wait for the command process tree: {error}")),
             Err(_) => failures.push("the command process tree did not exit within 5000 ms".into()),
@@ -261,6 +298,20 @@ async fn wait_deadline(timeout: Option<(Instant, u64)>) -> u64 {
             ms
         }
         None => std::future::pending().await,
+    }
+}
+
+fn is_already_gone(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // POSIX ESRCH: process group already has no live members (normal exit without descendants).
+        const ESRCH: i32 = 3;
+        error.raw_os_error() == Some(ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }
 

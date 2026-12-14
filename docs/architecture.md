@@ -4,7 +4,7 @@ Singularity 是面向 Windows 本地的单用户桌面 AI 编程工作台：Taur
 
 ## 进程与 Crates 分层
 
-* **双入口共享装配**（[startup.rs](../crates/app/src/startup.rs)）：GUI（`singularity-desktop.exe`，同进程 Tauri `invoke` + `Channel` 流，Windows 本地命名管道单实例唤起）与无头 stdio JSON-RPC（`singularity.exe`，512 槽有界写入）共享数据目录定位、`instance.lock` 与 `AppServer`；诊断日志写入 `logs/singularity.log`。
+* **双入口共享装配**（[startup.rs](../crates/app/src/startup.rs)）：GUI（`singularity-desktop.exe`，Windows-only，同进程 Tauri `invoke` + `Channel` 流，Windows 本地命名管道单实例唤起）与无头 stdio JSON-RPC（`singularity`，支持 Windows 与 Linux，512 槽有界写入）共享数据目录定位、`instance.lock` 与 `AppServer`；诊断日志写入 `logs/singularity.log`。
 * **单向依赖**（由 `scripts/check.ps1 -Scope arch` 强制）：`app → agent → {model, mcp} → {app_core, protocol}`。
   * `app_core`：产品身份常量、数据根目录、规范工作区路径、分层 `AGENTS.md` / `SKILL.md` 加载、UTF-8 BOM 剥离、原子写盘与启发式 Token 估算。
   * `protocol`：共享 RPC 契约、DTO、流事件与 TypeScript 绑定导出。
@@ -23,7 +23,7 @@ Singularity 是面向 Windows 本地的单用户桌面 AI 编程工作台：Taur
 
 ## 运行边界
 
-1. **单实例本地桌面应用**：面向 Windows 本地单用户，数据集中保存在 `~/.singularity`（或 `SINGULARITY_HOME`）并加独占目录锁；不处理多实例并发写入，不扩展跨平台服务端或网络接入。
+1. **单实例本地应用**：桌面 GUI 面向 Windows 本地单用户，无头 stdio CLI（`singularity`）同时支持 Windows 与 Linux 本地运行；数据集中保存在 `~/.singularity`（或 `SINGULARITY_HOME`）并加独占目录锁；不处理多实例并发写入，不扩展跨平台服务端或网络接入。
 2. **项目归类而非强沙箱**：工作区登记只决定 `AGENTS.md`、项目 Skills、MCP 目录键和默认工作目录，不对文件或命令施加内核级路径限制。
 3. **存储格式**：SQLite schema 固定 v1（由 `scripts/check.ps1 -Scope arch` 校验），不写旧格式迁移。
 4. **本地直接交互模式**：不包含后台常驻守护进程、定时任务、外部 IM 网关或自动评测基础设施；扩展取舍见[已确认的取舍](decisions.md)。

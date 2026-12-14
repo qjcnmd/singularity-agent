@@ -495,10 +495,16 @@ fn assemble_developer_instructions(tool_guidelines: &[&str]) -> String {
 }
 
 fn assemble_environment_section(cwd: &str, today_utc: &str) -> String {
+    #[cfg(windows)]
+    let (platform, shell) = ("Windows", "bash (Git Bash on Windows)");
+    #[cfg(target_os = "linux")]
+    let (platform, shell) = ("Linux", "bash");
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    let (platform, shell) = (std::env::consts::OS, "bash");
     format!(
         "# Environment\n\
-         - Platform: Windows\n\
-         - Command shell: bash (Git Bash on Windows)\n\
+         - Platform: {platform}\n\
+         - Command shell: {shell}\n\
          - Current working directory: {cwd}\n\
          - Date (UTC): {today_utc}"
     )

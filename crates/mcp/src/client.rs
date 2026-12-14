@@ -204,10 +204,15 @@ impl Connection {
     }
 
     pub(crate) async fn close(mut self) {
-        // 给 rmcp 内部 3 秒优雅退出的基础上预留额外时间，确保超时后能完成 kill。
-        match self.service.close_with_timeout(Duration::from_secs(5)).await {
+        // rmcp 在 Windows 等待 1 轮 3s，在 Unix 依次等待 stdin EOF (3s) 与 SIGTERM (3s) 共 6s 后才执行 child.kill()；
+        // 预留额外时间确保超时后能走到进程组 killpg(SIGKILL) 并完成回收。
+        #[cfg(unix)]
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
+        #[cfg(not(unix))]
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+        match self.service.close_with_timeout(CLOSE_TIMEOUT).await {
             Ok(Some(_)) => {}
-            Ok(None) => tracing::warn!("MCP shutdown timed out after 5s"),
+            Ok(None) => tracing::warn!(timeout_secs = CLOSE_TIMEOUT.as_secs(), "MCP shutdown timed out"),
             Err(error) => {
                 tracing::warn!(error = %self.config.redact(error.to_string()), "MCP shutdown failed");
             }
@@ -239,12 +244,21 @@ async fn connect_stdio(
         .map_err(|error| McpError::new(format!("无法启动 MCP：{error}")))?;
     command.args(args).envs(env).current_dir(directory);
     let command = {
-        use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+        use process_wrap::tokio::{CommandWrap, KillOnDrop};
         let mut wrapped = CommandWrap::from(command);
-        wrapped
-            .wrap(CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW))
-            .wrap(JobObject)
-            .wrap(KillOnDrop);
+        #[cfg(windows)]
+        {
+            use process_wrap::tokio::{CreationFlags, JobObject};
+            wrapped
+                .wrap(CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW))
+                .wrap(JobObject)
+                .wrap(KillOnDrop);
+        }
+        #[cfg(unix)]
+        {
+            use process_wrap::tokio::ProcessGroup;
+            wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
+        }
         wrapped
     };
     let (transport, stderr) = TokioChildProcess::builder(command)

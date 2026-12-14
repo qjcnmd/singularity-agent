@@ -1,6 +1,8 @@
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 pub(super) fn bash_path() -> Result<PathBuf, String> {
     find_bash_on_windows().ok_or_else(|| {
         "Git Bash is required but bash.exe was not found. Install Git for Windows from https://git-scm.com/install/windows, or add the Git bin directory containing bash.exe to PATH."
@@ -8,7 +10,39 @@ pub(super) fn bash_path() -> Result<PathBuf, String> {
     })
 }
 
+#[cfg(unix)]
+pub(super) fn bash_path() -> Result<PathBuf, String> {
+    find_bash_on_unix()
+        .ok_or_else(|| "Bash is required but `bash` was not found at /bin/bash or in PATH.".to_string())
+}
+
+#[cfg(unix)]
+fn find_bash_on_unix() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    static BASH_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(cached) = BASH_PATH.get() {
+        return Some(cached.clone());
+    }
+    let is_executable = |candidate: &Path| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+    };
+    let mut candidates = vec![PathBuf::from("/bin/bash"), PathBuf::from("/usr/bin/bash")];
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !dir.as_os_str().is_empty() {
+                candidates.push(dir.join("bash"));
+            }
+        }
+    }
+    let found = candidates.into_iter().find(|candidate| is_executable(candidate))?;
+    let _ = BASH_PATH.set(found.clone());
+    Some(found)
+}
+
 // System32 下的 bash.exe 是 WSL 启动器。
+#[cfg(windows)]
 fn is_system32_bash_launcher(candidate: &Path, system_root: &str) -> bool {
     if !system_root.is_empty() && !starts_with_ignore_ascii_case(candidate, Path::new(system_root)) {
         return false;
@@ -22,6 +56,7 @@ fn is_system32_bash_launcher(candidate: &Path, system_root: &str) -> bool {
     file_name.eq_ignore_ascii_case("bash.exe") && directory.eq_ignore_ascii_case("System32")
 }
 
+#[cfg(windows)]
 fn starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
     let mut components = path.components();
     prefix.components().all(|expected| {
@@ -31,6 +66,7 @@ fn starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn find_bash_on_windows() -> Option<PathBuf> {
     static BASH_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if let Some(cached) = BASH_PATH.get() {
@@ -65,6 +101,7 @@ fn find_bash_on_windows() -> Option<PathBuf> {
 
 /// Prepend `Git\mingw64\bin` and `Git\usr\bin` ahead of `PATH` when invoking `Git\usr\bin\bash.exe`
 /// directly so Unix utilities (`find`, `sort`, `ls`, ...) take precedence over `C:\Windows\System32`.
+#[cfg(windows)]
 pub(super) fn augmented_git_bash_path(bash_exe: &Path) -> Option<OsString> {
     let usr_bin = bash_exe.parent()?;
     if !usr_bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
