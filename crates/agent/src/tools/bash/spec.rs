@@ -89,10 +89,15 @@ impl BashArgs {
 }
 
 pub(crate) fn spec() -> model::ToolDefinition {
+    #[cfg(windows)]
+    let shell_guidance = "Run a Bash command in workspace cwd (no leading `cd` needed; Git Bash on Windows; POSIX syntax; prefix `MSYS_NO_PATHCONV=1` for Windows `/flag` args; non-interactive). On Windows, native python/node cannot open POSIX `/tmp/...` paths—use relative scratch paths or `$TMP`.";
+    #[cfg(not(windows))]
+    let shell_guidance =
+        "Run a Bash command in workspace cwd (no leading `cd` needed; POSIX bash; non-interactive).";
     model::ToolDefinition {
         name: BASH_TOOL_NAME.to_string(),
         description: format!(
-            "Run a Bash command in workspace cwd (no leading `cd` needed; Git Bash on Windows; POSIX syntax; prefix `MSYS_NO_PATHCONV=1` for Windows `/flag` args; non-interactive). On Windows, native python/node cannot open POSIX `/tmp/...` paths—use relative scratch paths or `$TMP`. Chain independent inspection, build/test, or cleanup commands with `&&` in one call instead of multiple turns. Output over {} keeps head/tail and saves full output to disk. Verify paths and guard vars (`${{VAR:?}}`) before deleting/moving. If running past `yield_time_ms` (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns a `task_id` and notifies via `<background-task>` on completion (do not poll; manage tasks with `task_action`).",
+            "{shell_guidance} Chain independent inspection, build/test, or cleanup commands with `&&` in one call instead of multiple turns. Output over {} keeps head/tail and saves full output to disk. Verify paths and guard vars (`${{VAR:?}}`) before deleting/moving. If running past `yield_time_ms` (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns a `task_id` and notifies via `<background-task>` on completion (do not poll; manage tasks with `task_action`).",
             crate::tools::registry::command_cap_summary()
         ),
         parameters_schema: json!({

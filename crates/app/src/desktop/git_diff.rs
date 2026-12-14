@@ -1,6 +1,8 @@
 mod parse;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -230,12 +232,19 @@ fn git_binary() -> Option<&'static Path> {
         return Some(path.as_path());
     }
     let exe = if cfg!(windows) { "git.exe" } else { "git" };
-    let path_hits = std::env::var_os("PATH")
+    let mut path_hits = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(exe));
-    let fallbacks = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+    let found = path_hits.find(|p| p.is_file()).or_else(find_git_fallback)?;
+    let resolved = resolve_direct_git(found);
+    Some(GIT_BINARY.get_or_init(|| resolved).as_path())
+}
+
+#[cfg(windows)]
+fn find_git_fallback() -> Option<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
         .into_iter()
         .filter_map(std::env::var_os)
         .flat_map(|root| {
@@ -245,10 +254,13 @@ fn git_binary() -> Option<&'static Path> {
                 base.join("Git\\cmd\\git.exe"),
                 base.join("Git\\bin\\git.exe"),
             ]
-        });
-    let found = path_hits.chain(fallbacks).find(|p| p.is_file())?;
-    let resolved = resolve_direct_git(found);
-    Some(GIT_BINARY.get_or_init(|| resolved).as_path())
+        })
+        .find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn find_git_fallback() -> Option<PathBuf> {
+    None
 }
 
 fn resolve_direct_git(found: PathBuf) -> PathBuf {

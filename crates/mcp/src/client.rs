@@ -239,12 +239,21 @@ async fn connect_stdio(
         .map_err(|error| McpError::new(format!("无法启动 MCP：{error}")))?;
     command.args(args).envs(env).current_dir(directory);
     let command = {
-        use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+        use process_wrap::tokio::{CommandWrap, KillOnDrop};
         let mut wrapped = CommandWrap::from(command);
-        wrapped
-            .wrap(CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW))
-            .wrap(JobObject)
-            .wrap(KillOnDrop);
+        #[cfg(windows)]
+        {
+            use process_wrap::tokio::{CreationFlags, JobObject};
+            wrapped
+                .wrap(CreationFlags(windows::Win32::System::Threading::CREATE_NO_WINDOW))
+                .wrap(JobObject)
+                .wrap(KillOnDrop);
+        }
+        #[cfg(unix)]
+        {
+            use process_wrap::tokio::ProcessGroup;
+            wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
+        }
         wrapped
     };
     let (transport, stderr) = TokioChildProcess::builder(command)

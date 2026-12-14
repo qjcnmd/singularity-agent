@@ -4,7 +4,10 @@ use crate::display_path;
 
 pub fn workspace_key(path: &Path) -> String {
     let normalized: PathBuf = path.components().collect();
+    #[cfg(windows)]
     let mut key = display_path(&normalized).to_lowercase();
+    #[cfg(not(windows))]
+    let mut key = display_path(&normalized);
     if key.starts_with("//") && key.len() > 2 && key.ends_with('/') {
         key.pop();
     }

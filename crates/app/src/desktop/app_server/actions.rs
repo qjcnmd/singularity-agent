@@ -179,7 +179,14 @@ fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
         (Component::RootDir, Component::RootDir) => true,
         (Component::Prefix(a), Component::Prefix(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
         (Component::Normal(a), Component::Normal(b)) => {
-            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            #[cfg(windows)]
+            {
+                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                a == b
+            }
         }
         _ => false,
     }
