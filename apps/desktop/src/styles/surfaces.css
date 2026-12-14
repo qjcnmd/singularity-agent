@@ -12,9 +12,13 @@
 
 @keyframes fade-in { from { opacity: 0; } }
 
-.context-menu { min-width: 160px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; overscroll-behavior: contain; padding: 5px; border: 0; border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-floating); animation: menu-enter 160ms var(--ease-out); }
-.context-menu button { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; height: 32px; padding: 0 10px; border: 0; text-align: left; background: transparent; color: var(--ink); border-radius: 7px; font-size: 13.5px; cursor: pointer; }
-.context-menu button:hover, .context-menu button:focus-visible { background: var(--soft-fill); }
+.context-menu { min-width: 136px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; overscroll-behavior: contain; padding: 4px; border: 0; border-radius: 10px; background: var(--raised); box-shadow: var(--shadow-floating); transform-origin: top left; animation: menu-enter 90ms var(--ease-out); }
+.context-menu button { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 9px; border: 0; text-align: left; background: transparent; color: var(--ink); border-radius: 6px; font-size: 12.5px; cursor: pointer; transition: background 80ms ease, color 80ms ease; }
+.context-menu button:hover, .context-menu button:focus-visible { background: var(--soft-fill); outline: none; }
+.context-menu button.is-danger { color: var(--danger); }
+.context-menu button.is-danger:hover, .context-menu button.is-danger:focus-visible { background: var(--danger-soft); color: var(--danger); }
+.context-menu-icon { flex: none; display: inline-flex; color: var(--ink-faint); }
+.context-menu button.is-danger .context-menu-icon { color: currentColor; }
 .context-menu, .protocol-dropdown {
   position: fixed;
   position-anchor: auto;
@@ -54,7 +58,7 @@
   .picker-disclosure.is-open, .picker-disclosure:popover-open { opacity: 0; transform: translateY(6px) scale(.96); }
 }
 .picker-disclosure > div { overflow: hidden; background: var(--raised); border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line-strong), var(--shadow-floating); }
-@keyframes menu-enter { from { opacity: 0; transform: translateY(-4px) scale(.96); } to { opacity: 1; transform: none; } }
+@keyframes menu-enter { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
 
 .code-token { color: var(--shiki-light); }
 [data-theme=dark] .code-token { color: var(--shiki-dark); }

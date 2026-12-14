@@ -132,17 +132,23 @@ class AppStore extends SessionStore {
     const disabledModules = this.state.disabledModules
     const navigation = this.selectionRequest
     this.setViewportAnchor(defaultAnchor())
-    void this.drafts.flush(key)
     return this.action('session.submit', actionOrigin.session(sessionId), async () => {
       const input = { text: draft.text, images: await Promise.all(draft.images.map(imageUpload)), files: draft.files }
-      if (sessionId === null) {
-        if (selection === null) throw new Error('请选择模型')
-        await this.startSession({ ...input, workspaceRoot, selection, disabledModules }, navigation)
-      } else {
-        const annotations = draft.annotations.map(({ messageId, quote, comment }) => ({ messageId, quote, comment }))
-        await this.transport.rpc('session.submit', { ...input, sessionId, annotations })
+      this.drafts.clearIfUnchanged(key, draft)
+      try {
+        if (sessionId === null) {
+          if (selection === null) throw new Error('请选择模型')
+          await this.startSession({ ...input, workspaceRoot, selection, disabledModules }, navigation)
+        } else {
+          const annotations = draft.annotations.map(({ messageId, quote, comment }) => ({ messageId, quote, comment }))
+          await this.transport.rpc('session.submit', { ...input, sessionId, annotations })
+        }
+      } catch (error) {
+        if (!hasDraftContent(this.drafts.get(key))) {
+          this.drafts.set(key, draft)
+        }
+        throw error
       }
-      await this.drafts.clearIfUnchanged(key, draft)
     })
   }
 

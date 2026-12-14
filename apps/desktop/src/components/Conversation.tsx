@@ -39,7 +39,11 @@ export function Conversation({ state, items }: Props) {
   const viewport = useRef<HTMLDivElement>(null)
   const documentNode = useRef<HTMLDivElement>(null)
   const observedTop = useRef(0)
-  const frame = useRef(0)
+  const smoothCleanup = useRef<(() => void) | null>(null)
+  const clearSmoothScroll = useCallback(() => {
+    smoothCleanup.current?.()
+    smoothCleanup.current = null
+  }, [])
   const anchorFrame = useRef(0)
   const anchorRevision = useRef(0)
   const cancelAnchorScan = useCallback(() => {
@@ -55,10 +59,15 @@ export function Conversation({ state, items }: Props) {
   const heightsRef = useRef<Map<string, number>>(new Map())
   const settledSessionRef = useRef<string | null>(null)
   const seenKeysRef = useRef<Set<string>>(new Set())
+  const lastScrollHeightRef = useRef<number>(0)
+  const lastTailUserKeyRef = useRef<string | null>(null)
+  const pushAnimRef = useRef<Animation | null>(null)
   if (settledSessionRef.current !== sessionId) {
     settledSessionRef.current = sessionId
     heightsRef.current = new Map()
     seenKeysRef.current = new Set(items.map(item => item.key))
+    lastScrollHeightRef.current = 0
+    lastTailUserKeyRef.current = null
   } else if (seenKeysRef.current.size === 0 && items.length > 0 && restoredSession.current !== sessionId) {
     seenKeysRef.current = new Set(items.map(item => item.key))
   }
@@ -127,8 +136,7 @@ export function Conversation({ state, items }: Props) {
     const idx = list.findIndex(row => row.item.type === 'message' && row.item.id === messageId)
     if (idx < 0) return false
     cancelAnchorScan()
-    cancelAnimationFrame(frame.current)
-    frame.current = 0
+    clearSmoothScroll()
     let previous = idx
     while (previous >= 0 && !list[previous].stable) previous -= 1
     let forward = idx + 1
@@ -149,7 +157,7 @@ export function Conversation({ state, items }: Props) {
       observedTop.current = node.scrollTop
     }
     return true
-  }, [cancelAnchorScan])
+  }, [cancelAnchorScan, clearSmoothScroll])
 
   useLayoutEffect(() => {
     if (!virtualized) return
@@ -161,29 +169,84 @@ export function Conversation({ state, items }: Props) {
   const updateScrollState = useCallback((node: HTMLDivElement) => {
     setAwayFromLatest(node.scrollHeight - node.clientHeight - node.scrollTop >= 32)
   }, [])
-  const followLatest = useCallback(() => {
+  const followLatest = useCallback((smooth = false) => {
     const node = viewport.current
-    if (!node || frame.current || performance.now() < disclosurePause.current) return
-    let previous = performance.now()
-    let scrollPosition = node.scrollTop
-    const follow = (now: number) => {
-      const distance = Math.max(0, node.scrollHeight - node.clientHeight) - scrollPosition
-      scrollPosition += reduced || Math.abs(distance) < .5 ? distance : distance * (1 - Math.exp(-(now - previous) / 55))
-      node.scrollTop = scrollPosition
-      observedTop.current = node.scrollTop
-      previous = now
-      if (!reduced && Math.abs(distance) >= .5) frame.current = requestAnimationFrame(follow)
-      else { frame.current = 0; updateScrollState(node) }
+    if (!node || performance.now() < disclosurePause.current) return
+    clearSmoothScroll()
+    const target = Math.max(0, node.scrollHeight - node.clientHeight)
+    if (smooth && !reduced && Math.abs(target - node.scrollTop) > 1) {
+      const finish = () => {
+        clearSmoothScroll()
+        observedTop.current = node.scrollTop
+        updateScrollState(node)
+      }
+      const timer = setTimeout(finish, 900)
+      node.addEventListener('scrollend', finish, { once: true })
+      smoothCleanup.current = () => {
+        clearTimeout(timer)
+        node.removeEventListener('scrollend', finish)
+      }
+      node.scrollTo({ top: target, behavior: 'smooth' })
+    } else {
+      node.scrollTop = target
     }
-    frame.current = requestAnimationFrame(follow)
-  }, [reduced, updateScrollState])
+    observedTop.current = target
+    updateScrollState(node)
+  }, [clearSmoothScroll, reduced, updateScrollState])
   useLayoutEffect(() => () => {
-    cancelAnimationFrame(frame.current)
-    frame.current = 0
+    clearSmoothScroll()
+    pushAnimRef.current?.cancel()
+    pushAnimRef.current = null
     cancelAnchorScan()
     if (disclosureTimer.current) clearTimeout(disclosureTimer.current)
     disclosurePause.current = 0
-  }, [sessionId, cancelAnchorScan])
+  }, [sessionId, cancelAnchorScan, clearSmoothScroll])
+
+  useLayoutEffect(() => {
+    const node = viewport.current
+    const doc = documentNode.current
+    if (!node || !doc || sessionId === null) return
+    const tail = items.at(-1)
+    const prevTail = items.at(-2)
+    const candidate = tail?.item.type === 'message' && tail.item.role === 'user'
+      ? tail
+      : tail?.item.type === 'activity_group' && prevTail?.item.type === 'message' && prevTail.item.role === 'user'
+        ? prevTail
+        : null
+    const tailUserKey = candidate?.key ?? null
+    const prevHeight = lastScrollHeightRef.current
+    const prevTailUser = lastTailUserKeyRef.current
+    const nextHeight = node.scrollHeight
+    lastScrollHeightRef.current = nextHeight
+    lastTailUserKeyRef.current = tailUserKey
+
+    if (
+      !reduced
+      && restoredSession.current === sessionId
+      && tailUserKey !== null
+      && tailUserKey !== prevTailUser
+      && !seenKeysRef.current.has(tailUserKey)
+      && appStore.viewportAnchor().mode === 'following'
+      && prevHeight > 0
+      && nextHeight > node.clientHeight
+    ) {
+      const delta = nextHeight - prevHeight
+      if (delta > 4 && delta <= 240) {
+        pushAnimRef.current?.cancel()
+        pushAnimRef.current = doc.animate(
+          [
+            { transform: `translate3d(0, ${delta}px, 0)` },
+            { transform: 'translate3d(0, 0, 0)' },
+          ],
+          {
+            duration: 300,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'none',
+          },
+        )
+      }
+    }
+  }, [itemIdentity, sessionId, reduced, items])
 
   useLayoutEffect(() => {
     const node = viewport.current
@@ -193,8 +256,7 @@ export function Conversation({ state, items }: Props) {
       if ((anchorFrame.current && anchorRevision.current === appStore.viewportAnchorRevision) || performance.now() < disclosurePause.current) return
       if (latest.mode === 'following') {
         if (restoredSession.current === sessionId) { followLatest(); return }
-        cancelAnimationFrame(frame.current)
-        frame.current = 0
+        clearSmoothScroll()
         node.scrollTop = node.scrollHeight
         observedTop.current = node.scrollTop
         updateScrollState(node)
@@ -243,10 +305,9 @@ export function Conversation({ state, items }: Props) {
     return () => {
       observer.disconnect()
       cancelAnimationFrame(resizeRaf)
-      cancelAnimationFrame(frame.current)
-      frame.current = 0
+      clearSmoothScroll()
     }
-  }, [itemIdentity, visibleIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState])
+  }, [itemIdentity, visibleIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState, clearSmoothScroll])
 
   const saveReadingPosition = (node: HTMLDivElement, element: HTMLElement) => {
     const anchorElement = element.closest<HTMLElement>('.activity-card') ?? element
@@ -269,8 +330,7 @@ export function Conversation({ state, items }: Props) {
     const item = element.closest<HTMLElement>('[data-item-id]')
     const node = viewport.current
     if (item === undefined || item === null || node === null) return
-    cancelAnimationFrame(frame.current)
-    frame.current = 0
+    clearSmoothScroll()
     disclosurePause.current = performance.now() + 400
     saveReadingPosition(node, item)
     if (disclosureTimer.current) clearTimeout(disclosureTimer.current)
@@ -279,7 +339,7 @@ export function Conversation({ state, items }: Props) {
       if (node.scrollHeight - node.clientHeight - node.scrollTop < 32) { appStore.setViewportAnchor(defaultAnchor()); followLatest() }
       updateScrollState(node)
     }, 400)
-  }, [cancelAnchorScan, followLatest, updateScrollState])
+  }, [cancelAnchorScan, clearSmoothScroll, followLatest, updateScrollState])
 
   const scheduleAnchorScan = useCallback((node: HTMLDivElement) => {
     const revision = appStore.viewportAnchorRevision
@@ -316,7 +376,16 @@ export function Conversation({ state, items }: Props) {
     const node = viewport.current
     if (node === null) return
     if (virtualized) syncWindow(node)
-    if (frame.current || performance.now() < disclosurePause.current) return
+    if (smoothCleanup.current) {
+      observedTop.current = node.scrollTop
+      const floor = Math.max(0, node.scrollHeight - node.clientHeight)
+      if (floor - node.scrollTop < 4) {
+        clearSmoothScroll()
+        updateScrollState(node)
+      }
+      return
+    }
+    if (performance.now() < disclosurePause.current) return
     updateScrollState(node)
     const anchor = appStore.viewportAnchor()
     const floor = Math.max(0, node.scrollHeight - node.clientHeight)
@@ -336,29 +405,27 @@ export function Conversation({ state, items }: Props) {
     const node = viewport.current
     if (!node) return
     appStore.setViewportAnchor(defaultAnchor())
-    followLatest()
+    followLatest(true)
     setAwayFromLatest(false)
     node.focus({ preventScroll: true })
   }
 
   const interruptFollow = useCallback(() => {
-    cancelAnimationFrame(frame.current)
-    frame.current = 0
+    clearSmoothScroll()
     const node = viewport.current
     if (!node) return
     if (node.scrollHeight - node.clientHeight - node.scrollTop < 32) return
     scheduleAnchorScan(node)
-  }, [scheduleAnchorScan])
+  }, [clearSmoothScroll, scheduleAnchorScan])
 
   const anchorForJump = useCallback((target: HTMLElement) => {
     cancelAnchorScan()
-    cancelAnimationFrame(frame.current)
-    frame.current = 0
+    clearSmoothScroll()
     const node = viewport.current
     if (!node) return
     const item = target.closest<HTMLElement>('[data-item-id]')
     if (item) saveReadingPosition(node, item)
-  }, [cancelAnchorScan])
+  }, [cancelAnchorScan, clearSmoothScroll])
 
   const { liveSessions } = useAppStore(
     ['liveSessions'],

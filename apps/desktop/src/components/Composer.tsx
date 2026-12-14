@@ -4,10 +4,8 @@ import { actionOrigin, appStore, useAppStore, pendingKey, type AppState } from '
 import { hasDraftContent } from '../drafts'
 import { ModelPicker } from './ModelPicker'
 import { ContextCapsules } from './ContextCapsules'
-import { motion, useReducedMotion } from 'motion/react'
 import { inputTrigger, useSkillCandidates } from '../inputCandidates'
 import { isPlainEnter } from '../interactions'
-import { smooth } from '../motion'
 import { DraftImages, FileChips, useAttachmentInput } from './Images'
 import { DraftAnnotationsTray } from './Annotations'
 import { selectedSessionPhase } from '../sessionState'
@@ -36,7 +34,6 @@ function sameComposerState(a: ComposerState, b: ComposerState): boolean {
 }
 
 function ComposerView() {
-  const reducedMotion = useReducedMotion()
   const state = useAppStore(composerFields, sameComposerState)
   const { text: draft, images: imageDraft, files: fileDraft, annotations: annotationDraft } = appStore.inputDraft()
   const sessionId = state.selectedSessionId
@@ -135,9 +132,7 @@ function ComposerView() {
     </button>
   )
   return (
-    <motion.section ref={region} className="composer-region" aria-label="任务输入区"
-      layout={reducedMotion ? false : 'position'}
-      transition={{ layout: reducedMotion ? { duration: 0 } : smooth }}>
+    <section ref={region} className="composer-region" aria-label="任务输入区">
       {sessionId === null && <ContextCapsules />}
       <div ref={candidateAnchor} className="composer-candidate-anchor">
         <div className={`picker-disclosure${showCandidateSurface ? ' is-open' : ''}`} inert={!showCandidateSurface} aria-hidden={!showCandidateSurface}><div>
@@ -179,7 +174,18 @@ function ComposerView() {
           </div>
         </div></div>
       </div>
-      <div ref={attachmentInput.card} onPaste={attachmentInput.onPaste} className="composer-card">
+      <div
+        ref={attachmentInput.card}
+        onPaste={attachmentInput.onPaste}
+        onMouseDown={event => {
+          if (inputDisabled) return
+          const target = event.target instanceof Element ? event.target : null
+          if (target?.closest('button, a, input, textarea, [role="button"], [role="option"], [popover]')) return
+          event.preventDefault()
+          textarea.current?.focus()
+        }}
+        className="composer-card"
+      >
         <DraftAnnotationsTray
           annotations={annotationDraft}
           remove={id => appStore.removeAnnotation(id)}
@@ -245,6 +251,6 @@ function ComposerView() {
           <div className="composer-actions"><ModelPicker state={state} />{sendButton}</div>
         </div>
       </div>
-    </motion.section>
+    </section>
   )
 }

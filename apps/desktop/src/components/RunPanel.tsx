@@ -20,33 +20,6 @@ function latestCompaction(facts: NonNullable<AppState['session']>['facts'] | und
   return undefined
 }
 
-const runPanelFields = ['session'] as const
-type RunPanelState = Pick<AppState, typeof runPanelFields[number]>
-
-function sameRunPanelState(a: RunPanelState, b: RunPanelState): boolean {
-  return a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
-}
-
-export const RunPanelTrigger = memo(function RunPanelTrigger({ active, onToggle }: { active: boolean; onToggle: () => void }) {
-  const state = useAppStore(runPanelFields, sameRunPanelState)
-  const usage = state.session?.runtime.contextUsage
-  const { percent, tone } = contextUsageStats(usage)
-  return (
-    <button
-      type="button"
-      className={`rail-icon run-panel-trigger${usage ? ' has-pct' : ''}${active ? ' is-active' : ''}`}
-      aria-label="运行状态面板"
-      data-tip={usage ? `上下文 ${percent}%` : '运行状态'}
-      aria-expanded={active}
-      aria-controls="run-panel"
-      onClick={onToggle}
-    >
-      <ContextRing percent={percent} tone={tone} hasUsage={Boolean(usage)} />
-      {usage && <span className={`rail-pct${tone ? ` is-${tone}` : ''}`}>{percent}%</span>}
-    </button>
-  )
-})
-
 const runBodyFields = ['bootstrap', 'session', 'selectedSessionId', 'liveSessions', 'pendingActions'] as const
 type RunBodyState = Pick<AppState, typeof runBodyFields[number]>
 
@@ -64,7 +37,7 @@ function sameRunBodyState(a: RunBodyState, b: RunBodyState): boolean {
     && latestCompaction(a.session?.facts) === latestCompaction(b.session?.facts)
 }
 
-export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose: () => void }) {
+export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose?: () => void }) {
   const state = useAppStore(runBodyFields, sameRunBodyState)
   const usage = state.session?.runtime.contextUsage
   const { percent, tone } = contextUsageStats(usage)
@@ -111,11 +84,16 @@ export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose: (
       <RunSection
         title="Context"
         meta={usage && (
-          <div className="context-usage-row">
-            <span className="context-usage-text">
-              {`${formatTokenCount(usage.used).toLowerCase()} / ${formatTokenCount(usage.capacity).toLowerCase()}`}
-            </span>
-            <span className={`context-usage-percent${tone ? ` is-${tone}` : ''}`}>{percent}%</span>
+          <div className="context-usage-block">
+            <div className="context-usage-row">
+              <span className="context-usage-text">
+                {`${formatTokenCount(usage.used).toLowerCase()} / ${formatTokenCount(usage.capacity).toLowerCase()}`}
+              </span>
+              <span className={`context-usage-percent${tone ? ` is-${tone}` : ''}`}>{percent}%</span>
+            </div>
+            <div className="context-usage-bar" role="progressbar" aria-label="上下文占用量" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+              <div className={`context-usage-bar-fill${tone ? ` is-${tone}` : ''}`} style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} />
+            </div>
           </div>
         )}
         summary={(
@@ -129,9 +107,11 @@ export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose: (
                 : compactDone ? <svg className="compact-tick" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 8.4l3.1 3.1 6.2-6.9" /></svg>
                 : confirmingCompact ? 'Confirm' : 'Compact'}
             </button>
-            <button type="button" className="rail-popover-close" aria-label="收起上下文面板" title="收起" onClick={onClose}>
-              <X size={13} strokeWidth={1.8} aria-hidden="true" />
-            </button>
+            {onClose && (
+              <button type="button" className="rail-popover-close" aria-label="收起上下文面板" title="收起" onClick={onClose}>
+                <X size={13} strokeWidth={1.8} aria-hidden="true" />
+              </button>
+            )}
           </div>
         )}
       >
@@ -139,15 +119,6 @@ export const RunPanelBody = memo(function RunPanelBody({ onClose }: { onClose: (
       </RunSection>
   )
 })
-
-function ContextRing({ percent, tone, hasUsage }: { percent: number; tone: '' | 'warning' | 'danger'; hasUsage: boolean }) {
-  return <svg className="context-ring" width="18" height="18" viewBox="0 0 20 20" aria-hidden="true">
-    <circle className={`context-ring-track${hasUsage ? '' : ' is-empty'}`} cx="10" cy="10" r="7.5" />
-    {hasUsage && percent > 0 && (
-      <circle className={`context-ring-arc${tone ? ` is-${tone}` : ''}`} cx="10" cy="10" r="7.5" pathLength={100} strokeDasharray={`${percent} 100`} transform="rotate(-90 10 10)" />
-    )}
-  </svg>
-}
 
 function RunSection({ title, summary, meta, children }: { title: string; summary: ReactNode; meta?: ReactNode; children: ReactNode }) {
   const [open, setOpen] = useState(false)

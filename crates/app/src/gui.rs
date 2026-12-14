@@ -41,8 +41,8 @@ impl WindowTheme {
 
     fn background(self) -> Color {
         match self {
-            Self::Light => Color(251, 251, 252, 255),
-            Self::Dark => Color(20, 20, 22, 255),
+            Self::Light => Color(249, 249, 249, 255),
+            Self::Dark => Color(17, 17, 19, 255),
         }
     }
 }

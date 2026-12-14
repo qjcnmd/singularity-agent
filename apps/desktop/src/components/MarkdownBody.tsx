@@ -30,7 +30,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, animate }: { text: str
   return <AnimateStream.Provider value={animate}><RenderedMarkdown text={text} /></AnimateStream.Provider>
 })
 
-function useStreamedText(text: string, streaming: boolean) {
+export function useStreamedText(text: string, streaming: boolean) {
   const reducedMotion = useReducedMotion()
   const [visible, setVisible] = useState(text)
   const targetRef = useRef(text)

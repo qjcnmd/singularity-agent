@@ -3,7 +3,6 @@ import { hasErrorItem } from './execution'
 import type { HistoryItem, PendingQuestion, SessionModelUsage, SessionRuntime, ThreadTurn, ToolStatus, VisibleBackgroundTask } from './protocol'
 
 type ToolItem = Extract<HistoryItem, { type: 'tool' }>
-export type ToolGroup = { type: 'tool_group'; name: string; rows: Array<{ key: string; item: ToolItem }> }
 type TerminalItem = { type: 'terminal'; status: 'failed' | 'interrupted'; text: string; at?: string }
 type TypingItem = { type: 'typing' }
 type TurnStatsItem = { type: 'stats'; at: string }
@@ -11,7 +10,6 @@ export type TurnFileEdit = { path: string; added: number; deleted: number; creat
 type TurnChangesItem = { type: 'turn_changes'; edits: TurnFileEdit[] }
 export type ActivityRowItem =
   | Extract<HistoryItem, { type: 'thinking' | 'tool' | 'compaction' | 'compaction_result' }>
-  | ToolGroup
   | TerminalItem
   | TypingItem
 export type ActivityGroup = {
@@ -19,7 +17,7 @@ export type ActivityGroup = {
   rows: Array<{ key: string; item: ActivityRowItem }>
 }
 
-type TimelineContent = HistoryItem | ToolGroup | ActivityGroup
+type TimelineContent = HistoryItem | ActivityGroup
   | TerminalItem
   | TypingItem
   | TurnChangesItem
@@ -72,7 +70,7 @@ export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | unde
   if (result === rows) result = [...result]
   for (const message of runtime.pendingMessages) {
     if (savedMessages.has(message.itemId)) continue
-    result.push({ key: `pending:${message.itemId}`, stable: false,
+    result.push({ key: `user:${message.itemId}`, stable: false,
       item: {
         id: message.itemId,
         type: 'message',
@@ -91,7 +89,6 @@ export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | unde
 function isActivityItem(item: TimelineContent): item is ActivityRowItem {
   return item.type === 'thinking'
     || item.type === 'tool'
-    || item.type === 'tool_group'
     || item.type === 'compaction'
     || item.type === 'compaction_result'
     || item.type === 'typing'
@@ -176,7 +173,7 @@ function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {
 }
 
 function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow[] {
-  const items = mergeAdjacentThinking(turn.items).filter(item =>
+  const rawItems = mergeAdjacentThinking(turn.items).filter(item =>
     !(item.type === 'message'
       && item.role === 'assistant'
       && item.text.trim() === ''
@@ -184,6 +181,13 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
       && !item.files?.length
       && item.status !== 'failed'),
   )
+  const items = rawItems.map((item, index) => (
+    item.type === 'thinking'
+    && item.status === 'running'
+    && index < rawItems.length - 1
+      ? { ...item, status: 'completed' as const }
+      : item
+  ))
   const turnEdits = turn.status !== 'running' ? extractTurnEdits(turn.items) : []
   const hasTurnChanges = turnEdits.length > 0
   const lastStepIndex = items.findLastIndex(item => item.type !== 'compaction' && item.type !== 'compaction_result')
@@ -206,7 +210,10 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
     const stripEndTime = index < lastStepIndex || hasTurnChanges
     return {
       key: item.type === 'compaction' || item.type === 'compaction_result'
-        ? `compaction:${item.id}` : `content:${turn.turnId}:${item.id}`,
+        ? `compaction:${item.id}`
+        : item.type === 'message' && item.role === 'user'
+          ? `user:${item.id}`
+          : `content:${turn.turnId}:${item.id}`,
       stable: !('status' in item) || item.status !== 'running' || item.type === 'tool',
       item: item.type === 'message'
         && item.role === 'assistant'
@@ -215,7 +222,9 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
     }
   })
   const trailingCompactions = result.splice(lastStepIndex + 1)
-  const working = turn.items.some(item => 'status' in item && (item.status === 'running' || item.status === 'pending'))
+  const working = items.some(item =>
+    'status' in item && (item.status === 'running' || item.status === 'pending'),
+  )
   const pushInterruptedTerminal = turn.status === 'interrupted' && !turn.manuallyStopped
   const pushFailedTerminal = turn.status === 'failed' && !hasErrorItem(turn, turn.error) && (turn.error || !failureFromRuntime)
   if (turn.status === 'running' && !working) result.push({ key: `content:${turn.turnId}:typing`, stable: false, item: { type: 'typing' } })
@@ -240,24 +249,7 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
     })
   }
   result.push(...trailingCompactions)
-  return groupAdjacentTools(result)
-}
-
-function groupAdjacentTools(rows: RawTimelineRow[]): RawTimelineRow[] {
-  const grouped: RawTimelineRow[] = []
-  for (const row of rows) {
-    const tool = row.item
-    const previous = grouped.at(-1)
-    if (tool.type !== 'tool' || tool.name === 'ask_user_question') {
-      grouped.push(row)
-    } else if (previous?.item.type === 'tool' && previous.item.name === tool.name) {
-      grouped[grouped.length - 1] = { ...previous, item: { type: 'tool_group', name: tool.name,
-        rows: [{ key: previous.key, item: previous.item }, { key: row.key, item: tool }] } }
-    } else if (previous?.item.type === 'tool_group' && previous.item.name === tool.name) {
-      previous.item.rows.push({ key: row.key, item: tool })
-    } else grouped.push(row)
-  }
-  return grouped
+  return result
 }
 
 function mergeAdjacentThinking(items: HistoryItem[]): HistoryItem[] {
@@ -305,6 +297,50 @@ export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = [])
   return { status, shown }
 }
 
+export type ActivityIconKind = 'terminal' | 'file' | 'edit' | 'search' | 'question' | 'thinking' | 'steps'
+
+function summarizeCompletedActions(rows: ActivityGroup['rows'], stepCount: number): { label: string; icon: ActivityIconKind } {
+  const counts = new Map<string, number>()
+  let thinkingCount = 0
+  for (const { item } of rows) {
+    if (item.type === 'thinking') {
+      thinkingCount += 1
+    } else if (item.type === 'tool') {
+      counts.set(item.name, (counts.get(item.name) ?? 0) + 1)
+    }
+  }
+  const readCount = (counts.get('read') ?? 0) + (counts.get('glob') ?? 0) + (counts.get('grep') ?? 0)
+  const editCount = (counts.get('edit') ?? 0) + (counts.get('write') ?? 0)
+  const bashCount = counts.get('bash') ?? 0
+  const webCount = (counts.get('web_search') ?? 0) + (counts.get('web_fetch') ?? 0)
+  const askCount = counts.get('ask_user_question') ?? 0
+  const parts: string[] = []
+  let icon: ActivityIconKind = 'steps'
+  if (askCount > 0) {
+    parts.push('已询问问题')
+    icon = 'question'
+  }
+  if (editCount > 0) {
+    parts.push(parts.length === 0 ? '已编辑文件' : '编辑了文件')
+    if (icon === 'steps') icon = 'edit'
+  }
+  if (readCount > 0) {
+    parts.push(parts.length === 0 ? '已读取文件' : '读取了文件')
+    if (icon === 'steps') icon = 'file'
+  }
+  if (bashCount > 0) {
+    parts.push(parts.length === 0 ? '已运行命令' : '运行了命令')
+    if (icon === 'steps') icon = 'terminal'
+  }
+  if (webCount > 0) {
+    parts.push(parts.length === 0 ? '已检索网页' : '检索了网页')
+    if (icon === 'steps') icon = 'search'
+  }
+  if (parts.length > 0) return { label: parts.slice(0, 3).join('、'), icon }
+  if (thinkingCount > 0 && stepCount === thinkingCount) return { label: '已思考', icon: 'thinking' }
+  return { label: stepCount > 1 ? `已执行 ${stepCount} 个步骤` : '已完成', icon: 'steps' }
+}
+
 export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBackgroundTask[] | undefined) {
   let stepCount = 0
   let hasFailedTool = false
@@ -322,17 +358,6 @@ export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBac
     if (item.type === 'terminal') {
       if (item.status === 'failed') turnFailed = true
       else { hasInterrupted = true; terminalText = item.text }
-      continue
-    }
-    if (item.type === 'tool_group') {
-      stepCount += item.rows.length
-      for (const sub of item.rows) {
-        const status = toolDisplay(sub.item, tasks).status
-        if (status === 'running') runningKind = 'tool_group'
-        else if (status === 'failed') hasFailedTool = true
-        else if (status === 'interrupted') hasInterrupted = true
-        else if (status === 'completed') hasCompleted = true
-      }
       continue
     }
     stepCount += 1
@@ -356,27 +381,29 @@ export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBac
     : hasCompleted || hasFailedTool ? 'completed'
     : 'pending'
   let label: string
+  let icon: ActivityIconKind = 'steps'
   if (runningKind !== null) {
-    if (runningKind === 'thinking') label = '思考中'
+    if (runningKind === 'thinking') { label = '思考中'; icon = 'thinking' }
     else if (!multi && runningKind === 'compaction_result') label = compactionText.running
     else label = '执行中'
   } else if (hasTyping) {
-    label = stepCount > 0 ? '等待回复' : '等待模型回复…'
+    label = stepCount > 0 ? '处理中' : ''
   } else if (status === 'failed') {
     label = '执行失败'
   } else if (status === 'interrupted') {
     if (terminalText !== null) label = terminalText
-    else if (!multi && rows[0]?.item.type === 'thinking') label = '思考过程'
+    else if (!multi && rows[0]?.item.type === 'thinking') { label = '已思考'; icon = 'thinking' }
     else if (!multi && rows[0]?.item.type === 'compaction_result') label = compactionText.unfinished
-    else label = multi ? '执行了多个步骤' : '执行过程'
+    else ({ label, icon } = summarizeCompletedActions(rows, stepCount))
   } else if (status === 'completed') {
-    label = !multi && rows[0]?.item.type === 'thinking'
-      ? '思考过程'
-      : multi
-        ? '执行了多个步骤'
-        : '已完成'
+    if (!multi && rows[0]?.item.type === 'thinking') {
+      label = '已思考'
+      icon = 'thinking'
+    } else {
+      ({ label, icon } = summarizeCompletedActions(rows, stepCount))
+    }
   } else {
     label = '等待执行'
   }
-  return { status, label, stepCount }
+  return { status, label, stepCount, icon }
 }

@@ -5,7 +5,7 @@ import { appStore } from '../appStore'
 import { factStatusText } from '../copy'
 import { useSelectionGuard } from '../interactions'
 import { sessionBackgroundTasks } from '../sessionState'
-import { formatTurnDuration, toolDisplay } from '../timeline'
+import { formatTurnDuration, parseDiffSummary, toolDisplay } from '../timeline'
 import { parseTodos, todoSummary } from '../todos'
 import { displayPath, workspaceRelativePath } from '../workspace'
 import type { HistoryItem, ReadSource, ToolStatus, UserQuestion, UserQuestionAnswer, VisibleBackgroundTask } from '../protocol'
@@ -40,6 +40,7 @@ const fileToolSpec = (extra?: Partial<ToolPresentation>): ToolPresentation => ({
 
 const toolPresentations: Record<string, ToolPresentation> = {
   bash: {
+    title: '运行命令',
     background: true,
     tracksLiveTasks: true,
     argument: textField('command'),
@@ -50,8 +51,9 @@ const toolPresentations: Record<string, ToolPresentation> = {
       return firstLine(description || command || taskAction)
     },
   },
-  read: fileToolSpec(),
+  read: fileToolSpec({ title: '读取文件' }),
   grep: {
+    title: '搜索内容',
     argument: input => {
       const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
       const scope = [input.path, input.glob]
@@ -63,6 +65,7 @@ const toolPresentations: Record<string, ToolPresentation> = {
     },
   },
   glob: {
+    title: '查找文件',
     argument: input => {
       const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
       const path = typeof input.path === 'string' ? input.path.trim() : ''
@@ -70,8 +73,8 @@ const toolPresentations: Record<string, ToolPresentation> = {
       return pattern || path || null
     },
   },
-  edit: fileToolSpec({ diffOutput: true }),
-  write: fileToolSpec({ diffOutput: true }),
+  edit: fileToolSpec({ title: '编辑文件', diffOutput: true }),
+  write: fileToolSpec({ title: '写入文件', diffOutput: true }),
   web_search: { title: '联网搜索', argument: textField('query') },
   web_fetch: { title: '读取网页', argument: textField('url') },
   skill: { title: '读取技能', argument: textField('name') },
@@ -178,16 +181,39 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
     ? displayPath(filePath, cwd, userHome)
     : (spec?.summary ? spec.summary(input) : firstLine(argument ?? '')) || firstLine(item.result?.output ?? '')
 
+  const durationText = shown.result?.durationMs !== undefined && shown.result.durationMs >= 1000
+    ? formatTurnDuration(shown.result.durationMs)
+    : undefined
+  const isBashCommand = item.name === 'bash' && !isTaskAction && argument !== null
+  const diffCounts = spec?.diffOutput && shown.status === 'completed' && !shown.result?.isError
+    ? parseDiffSummary(firstLine(shown.result?.output ?? ''))
+    : null
+
   return (
     <article className="timeline-item activity-step" data-item-id={itemKey} aria-label={`${title}，${factStatusText[status]}`}>
       <button type="button" className="activity-toggle" {...selectionGuard(() => setExpanded(value => !value))} aria-expanded={expanded}>
         <ToolStepIcon name={item.name} />
-        <StepText title={title} summary={summary} status={status} revealOnMount={status === 'running' || status === 'pending'} />
+        <StepText
+          title={title}
+          summary={summary}
+          status={status}
+          revealOnMount={status === 'running' || status === 'pending'}
+          decodeKey={item.name === 'bash' ? itemKey : undefined}
+        />
+        {diffCounts && (diffCounts.added > 0 || diffCounts.deleted > 0) && (
+          <span className="tool-diff-inline">
+            {diffCounts.added > 0 && <span className="rail-diff-added">+{diffCounts.added}</span>}
+            {diffCounts.deleted > 0 && <span className="rail-diff-deleted">-{diffCounts.deleted}</span>}
+          </span>
+        )}
         <ExpandChevron expanded={expanded} />
       </button>
       <Disclosure open={expanded}><div className="activity-expanded">
-        {shown.result?.durationMs !== undefined && <div className="tool-duration">耗时 {formatTurnDuration(shown.result.durationMs)}</div>}
-        <div className="timeline-body activity-output"><ToolOutput item={shown} spec={spec} filePath={filePath} command={item.name === 'bash' && !isTaskAction ? argument : null} cwd={cwd} />{sessionId && item.result?.images && <AttachedImages sessionId={sessionId} images={item.result.images} />}</div>
+        <div className="timeline-body activity-output">
+          {durationText && !isBashCommand && <div className="tool-output-duration">耗时 {durationText}</div>}
+          <ToolOutput item={shown} spec={spec} filePath={filePath} command={isBashCommand ? argument : null} duration={durationText} cwd={cwd} />
+          {sessionId && item.result?.images && <AttachedImages sessionId={sessionId} images={item.result.images} />}
+        </div>
       </div></Disclosure>
     </article>
   )
@@ -215,8 +241,8 @@ function QuestionAnswers({ questions, output }: { questions?: UserQuestion[]; ou
   </div>
 }
 
-function ToolOutput({ item: fact, spec, filePath, command, cwd }: {
-  item: ToolItem; spec: ToolPresentation | undefined; filePath: string | null; command: string | null; cwd: string
+function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
+  item: ToolItem; spec: ToolPresentation | undefined; filePath: string | null; command: string | null; duration?: string; cwd: string
 }) {
   const input = fact.args
   const background = spec?.background === true
@@ -230,7 +256,7 @@ function ToolOutput({ item: fact, spec, filePath, command, cwd }: {
     if (todos !== null) return <TodoList todos={todos} />
   }
   const rawOutput = fact.result?.output ?? ''
-  if (command !== null) return <CommandOutput command={command} output={rawOutput} />
+  if (command !== null) return <CommandOutput command={command} output={rawOutput} duration={duration} />
   let output = rawOutput
   if (background && rawOutput !== '') {
     try {
@@ -281,6 +307,13 @@ function ToolSection({ label, children }: { label: string; children: ReactNode }
 const stepGrowCapMs = 260
 const stepGrowCharMaxMs = 15
 const stepGrowFadeMs = 120
+const decodeGlyphs = '01/_-:.$#@*+=~'
+const decodedBashKeys = new Set<string>()
+
+function rememberDecodedKey(key: string) {
+  if (decodedBashKeys.size > 400) decodedBashKeys.clear()
+  decodedBashKeys.add(key)
+}
 
 export function stepToneClass(status: ToolStatus): string {
   if (status === 'running') return 'is-running'
@@ -288,17 +321,66 @@ export function stepToneClass(status: ToolStatus): string {
   return 'is-faint'
 }
 
-export function StepText({ title, summary, status, revealOnMount = false, role }: {
+export function StepText({ title, summary, status, revealOnMount = false, decodeKey, role }: {
   title: string
   summary?: string
   status: ToolStatus
   revealOnMount?: boolean
+  decodeKey?: string
   role?: 'status'
 }) {
   const reduced = useReducedMotion()
   const active = status === 'running' || status === 'pending'
-  const [snapshot] = useState(() => (revealOnMount && active && !reduced ? { title, summary: summary ?? '' } : null))
+  const shouldDecode = Boolean(decodeKey && revealOnMount && active && !reduced && summary && !decodedBashKeys.has(decodeKey))
+  const [decodeTarget] = useState(() => (shouldDecode && summary ? summary : null))
+  const [decodedText, setDecodedText] = useState<string | null>(() => (decodeTarget ? '' : null))
+  const [snapshot] = useState(() => (!decodeTarget && revealOnMount && active && !reduced ? { title, summary: summary ?? '' } : null))
   const [revealing, setRevealing] = useState(() => snapshot !== null)
+
+  useEffect(() => {
+    if (decodeTarget === null) return
+    if (!active) {
+      setDecodedText(null)
+      return
+    }
+    const chars = Array.from(decodeTarget)
+    const len = chars.length
+    if (len === 0) {
+      setDecodedText(null)
+      return
+    }
+    if (decodeKey) rememberDecodedKey(decodeKey)
+    const duration = Math.min(480, Math.max(280, 180 + Math.min(len, 52) * 5.5))
+    const start = performance.now()
+    let raf = 0
+    let lastTick = 0
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration)
+      if (progress >= 1) {
+        setDecodedText(null)
+        return
+      }
+      if (now - lastTick >= 28) {
+        lastTick = now
+        const settled = Math.floor(progress * len)
+        const frontier = Math.min(len, settled + 5)
+        let out = ''
+        for (let i = 0; i < frontier; i += 1) {
+          const ch = chars[i]
+          if (i < settled || ch === ' ') {
+            out += ch
+          } else {
+            const idx = (Math.floor(now / 32) + i * 7) % decodeGlyphs.length
+            out += decodeGlyphs[idx]
+          }
+        }
+        setDecodedText(out)
+      }
+      raf = requestAnimationFrame(step)
+    }
+    raf = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(raf)
+  }, [decodeTarget, decodeKey, active])
 
   useEffect(() => {
     if (!revealing || snapshot === null) return
@@ -314,6 +396,14 @@ export function StepText({ title, summary, status, revealOnMount = false, role }
   }, [revealing, snapshot, active])
 
   const tone = stepToneClass(status)
+  if (decodedText !== null) {
+    return (
+      <span className={`step-text ${tone}`} role={role}>
+        <span className="step-title">{title}</span>
+        <span className="step-summary">{decodedText}</span>
+      </span>
+    )
+  }
   if (revealing && active && snapshot !== null) {
     const titleChars = Array.from(snapshot.title)
     const summaryChars = Array.from(snapshot.summary)
