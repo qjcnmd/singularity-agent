@@ -130,6 +130,7 @@ impl SessionActor {
             {
                 action(&mut self);
             }
+            self.begin_pending_operation();
             if self.advance_shutdown() {
                 break;
             }
@@ -171,6 +172,7 @@ impl SessionActor {
                     token.cancel();
                 }
                 let summary = self.view.summary.clone();
+                let summary_version = self.view.summary_version;
                 self.settle(
                     source,
                     Err(protocol::TurnErrorDetail {
@@ -178,7 +180,7 @@ impl SessionActor {
                         item_id: None,
                     }),
                     None,
-                    summary,
+                    (summary_version, summary),
                 );
             }
             Some(WorkerKind::BackgroundShutdown) => {
@@ -215,7 +217,6 @@ impl SessionActor {
             let _ = mailbox.send(Command::Run(Box::new(move |actor| {
                 actor.writing = false;
                 complete(actor, result);
-                actor.begin_pending_operation();
             })));
         });
     }
@@ -229,11 +230,11 @@ impl SessionActor {
             move |resources| {
                 let mut writer = lock_writer(&resources.writer);
                 writer.append_metadata(SessionMetadata::ThreadName { name })?;
-                Ok::<_, agent::session::SessionError>(writer.data().summary().clone())
+                Ok::<_, agent::session::SessionError>(writer.data().summary_snapshot())
             },
             |actor, result| match result {
-                Ok(summary) => {
-                    actor.publish_summary(summary);
+                Ok((version, summary)) => {
+                    actor.publish_summary(version, summary);
                     let _ = reply.send(Ok(()));
                 }
                 Err(error) => {
@@ -268,6 +269,7 @@ impl SessionActor {
                     actor.state.model = selection;
                     actor.state.last_context_window = Some(context_window);
                     actor.view.context = None;
+                    actor.state.cancel_inspect();
                     actor.resources.prefix_cache.invalidate();
                     actor.publish_changed();
                 }
@@ -342,9 +344,13 @@ impl SessionActor {
                 false
             }
             BackgroundShutdown::Waiting => false,
-            // BashTasks signals completion before sending some terminal updates.
-            BackgroundShutdown::Finished(Ok(())) if !self.background_tasks.is_empty() => false,
+            BackgroundShutdown::Finished(Ok(()))
+                if !self.background_tasks.is_empty() && self.resources.bash_tasks.is_busy() =>
+            {
+                false
+            }
             BackgroundShutdown::Finished(_) => {
+                self.background_tasks.clear();
                 let shutdown = self.shutdown.take().expect("shutdown request awaiting completion");
                 let BackgroundShutdown::Finished(result) = shutdown.background else {
                     unreachable!("background shutdown already finished")

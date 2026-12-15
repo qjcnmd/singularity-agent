@@ -111,9 +111,15 @@ pub fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     use std::io::Write;
 
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    #[cfg(unix)]
+    let existing_permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
     let temporary = parent.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
     let result = (|| -> std::io::Result<()> {
         let mut handle = std::fs::File::create_new(&temporary)?;
+        #[cfg(unix)]
+        if let Some(permissions) = existing_permissions {
+            handle.set_permissions(permissions)?;
+        }
         handle.write_all(bytes)?;
         handle.sync_all()?;
         Ok(())

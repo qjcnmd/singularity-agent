@@ -1,3 +1,4 @@
+mod clearing;
 pub(crate) mod compaction;
 pub(crate) mod context;
 mod format;

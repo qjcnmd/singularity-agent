@@ -22,6 +22,7 @@ use protocol::TurnEvent;
 pub enum AgentEvent {
     Turn(TurnEvent),
     SessionSummaryChanged {
+        version: u64,
         summary: protocol::ThreadSummary,
     },
     ProviderAttempt {
@@ -94,7 +95,7 @@ pub struct RequestContext {
     provider: ModelClient,
     models: Arc<model::ModelConfigManager>,
     config: AgentConfig,
-    preloaded_instructions: bool,
+    preloaded_generation: Option<u64>,
 }
 
 impl std::fmt::Debug for RequestContext {
@@ -120,7 +121,7 @@ impl RequestContext {
         prefix_cache: Arc<PrefixCache>,
         bash_tasks: Arc<crate::tools::BashTasks>,
         file_reads: Arc<crate::tools::FileReadTracker>,
-        preloaded_instructions: bool,
+        preloaded_generation: Option<u64>,
     ) -> Self {
         Self {
             session,
@@ -134,7 +135,7 @@ impl RequestContext {
             provider,
             models,
             config,
-            preloaded_instructions,
+            preloaded_generation,
         }
     }
 
@@ -279,13 +280,13 @@ impl Agent {
         .into_iter()
         .next()
         .expect("user input produces a history item");
-        let (saved_at, summary) =
+        let (saved_at, version, summary) =
             self.append_message(&request.message_id, message, display, &input.images).await?;
         lock_inbox(&self.inbox).confirm_saved(&request.message_id);
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
-        on_event(AgentEvent::SessionSummaryChanged { summary });
+        on_event(AgentEvent::SessionSummaryChanged { version, summary });
         on_event(AgentEvent::Turn(TurnEvent::ItemUpdated { item }));
         Ok(())
     }
@@ -296,7 +297,7 @@ impl Agent {
         message: Message,
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
-    ) -> Result<(String, protocol::ThreadSummary)> {
+    ) -> Result<(String, u64, protocol::ThreadSummary)> {
         let session = Arc::clone(&self.requests.session);
         let id = id.to_string();
         let images = images.to_vec();
@@ -309,7 +310,8 @@ impl Agent {
             }
             with_writer(&session, |writer| {
                 let saved_at = writer.append_message_with_id(&id, message, None, display)?;
-                Ok::<_, SessionError>((saved_at, writer.data().summary().clone()))
+                let (version, summary) = writer.data().summary_snapshot();
+                Ok::<_, SessionError>((saved_at, version, summary))
             })
         })
         .await

@@ -183,7 +183,7 @@ impl ConversationResources {
 
     fn prepare_request_context(&self, selection: &ModelSelection) -> Result<RequestContext, TurnErrorDetail> {
         let provider = ModelClient::new(&self.models, selection).map_err(preparation_error)?;
-        let (config, preloaded) = if self.prefix_cache.is_locked() {
+        let (config, preloaded_generation) = if self.prefix_cache.is_locked() {
             (
                 AgentConfig {
                     instruction_home: self.home.clone(),
@@ -191,10 +191,11 @@ impl ConversationResources {
                     disabled_modules: self.disabled_modules.clone(),
                     interactive_ui: self.interactive_ui,
                 },
-                false,
+                None,
             )
         } else {
-            (self.load_agent_config().map_err(preparation_error)?, true)
+            let generation = self.prefix_cache.generation();
+            (self.load_agent_config().map_err(preparation_error)?, Some(generation))
         };
         Ok(RequestContext::new(
             provider,
@@ -205,7 +206,7 @@ impl ConversationResources {
             Arc::clone(&self.prefix_cache),
             Arc::clone(&self.bash_tasks),
             Arc::clone(&self.file_reads),
-            preloaded,
+            preloaded_generation,
         ))
     }
 }

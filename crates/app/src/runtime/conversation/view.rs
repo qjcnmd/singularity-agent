@@ -14,6 +14,7 @@ use protocol::{
 pub(super) struct ConversationView {
     pub(super) last_event_revision: u64,
     pub(super) summary: ThreadSummary,
+    pub(super) summary_version: u64,
     pub(super) activity: Activity,
     pub(super) failure: Option<SessionFailure>,
     usage: protocol::SessionModelUsage,
@@ -31,6 +32,7 @@ impl ConversationView {
         Self {
             last_event_revision: initial_revision,
             summary,
+            summary_version: 0,
             activity: Activity::default(),
             failure: None,
             usage,
@@ -182,7 +184,11 @@ impl SessionActor {
         });
     }
 
-    pub(super) fn publish_summary(&mut self, summary: ThreadSummary) {
+    pub(super) fn publish_summary(&mut self, version: u64, summary: ThreadSummary) {
+        if version < self.view.summary_version {
+            return;
+        }
+        self.view.summary_version = version;
         self.view.summary = summary.clone();
         self.publish(StreamEvent::SessionSummaryChanged { summary });
     }
@@ -190,7 +196,9 @@ impl SessionActor {
     pub(super) fn on_event(&mut self, source: SessionOperation, event: AgentEvent) {
         match event {
             AgentEvent::SessionStateChanged => self.publish_changed(),
-            AgentEvent::SessionSummaryChanged { summary } => self.publish_summary(summary),
+            AgentEvent::SessionSummaryChanged { version, summary } => {
+                self.publish_summary(version, summary);
+            }
             AgentEvent::ProviderAttempt { observation } => {
                 crate::runtime::history::accumulate_request_usage(&mut self.view.usage, &observation);
                 self.publish_changed();

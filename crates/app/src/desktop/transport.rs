@@ -55,11 +55,22 @@ pub(crate) async fn run(
         })?;
         writer_tx.send(ready).await.map_err(|_| "desktop pipe writer closed".to_string())?;
         let mut pending_write: Option<Vec<u8>> = None;
+        let mut stdin_open = true;
         loop {
+            if !stdin_open && requests.is_empty() && pending_write.is_none() {
+                break;
+            }
             tokio::select! {
                 biased;
-                line = input.next_line() => {
-                    let Some(line) = line.map_err(|e| format!("read desktop pipe: {e}"))? else { break };
+                permit = writer_tx.reserve(), if pending_write.is_some() => {
+                    let permit = permit.map_err(|_| "desktop pipe writer closed".to_string())?;
+                    permit.send(pending_write.take().expect("pending_write is guarded by is_some"));
+                }
+                line = input.next_line(), if stdin_open && pending_write.is_none() => {
+                    let Some(line) = line.map_err(|e| format!("read desktop pipe: {e}"))? else {
+                        stdin_open = false;
+                        continue;
+                    };
                     let call: Request = serde_json::from_str(&line)
                         .map_err(|e| format!("invalid desktop pipe envelope: {e}"))?;
                     let app = Arc::clone(&app);
@@ -77,10 +88,6 @@ pub(crate) async fn run(
                         encode_line(&Response { id: call_id, response })
                     });
                     pending_requests.insert(handle.id(), call_id);
-                }
-                permit = writer_tx.reserve(), if pending_write.is_some() => {
-                    let permit = permit.map_err(|_| "desktop pipe writer closed".to_string())?;
-                    permit.send(pending_write.take().expect("pending_write is guarded by is_some"));
                 }
                 result = requests.join_next_with_id(), if !requests.is_empty() && pending_write.is_none() => {
                     pending_write = match result.expect("nonempty RPC task set") {

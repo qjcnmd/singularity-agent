@@ -39,6 +39,11 @@ impl ConversationState {
         }
     }
 
+    pub(super) fn cancel_inspect(&mut self) {
+        self.inspect_cancel.cancel();
+        self.inspect_cancel = CancellationToken::new();
+    }
+
     pub(super) fn mark_closing(&mut self) {
         self.closing = true;
         self.inspect_cancel.cancel();

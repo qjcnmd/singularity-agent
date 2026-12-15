@@ -313,18 +313,27 @@ async fn connection_worker(
             close(connection.take()).await;
         }
         let reused = connection.is_some();
-        let operation = Box::pin(discover(&cwd, &config, &mut connection));
-        let found = cancel.run_until_cancelled(signal.run_until_cancelled(operation)).await;
+        let found = Box::pin(discover(&cwd, &config, &mut connection, &cancel, &signal)).await;
+        if cancel.is_cancelled() {
+            break;
+        }
+        if signal.is_cancelled() {
+            if !reused && connection.is_some() {
+                close(connection.take()).await;
+                settled = Status::Idle;
+            }
+            status.send_replace(settled.clone());
+            continue;
+        }
         match found {
-            None => break,
-            Some(None) => {
+            None => {
                 if !reused && connection.is_some() {
                     close(connection.take()).await;
                     settled = Status::Idle;
                 }
                 status.send_replace(settled.clone());
             }
-            Some(Some(result)) => {
+            Some(result) => {
                 if result.is_err() {
                     close(connection.take()).await;
                 }
@@ -342,14 +351,24 @@ async fn discover(
     cwd: &Path,
     config: &ServerConfig,
     connection: &mut Option<Arc<Connection>>,
-) -> Result<Vec<rmcp::model::Tool>, McpError> {
+    cancel: &CancellationToken,
+    signal: &CancellationToken,
+) -> Option<Result<Vec<rmcp::model::Tool>, McpError>> {
     if connection.is_none() {
-        *connection = Some(Arc::new(Connection::connect(cwd, config.clone()).await?));
+        let connected = match Connection::connect(cwd, config.clone(), cancel, signal).await {
+            Ok(connected) => connected,
+            Err(error) => {
+                return (!cancel.is_cancelled() && !signal.is_cancelled()).then_some(Err(error));
+            }
+        };
+        *connection = Some(Arc::new(connected));
     }
     let current = connection.as_ref().expect("MCP handshake installed the connection");
-    let mut tools = current.tools().await?;
-    tools.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(tools)
+    let listed = Box::pin(cancel.run_until_cancelled(signal.run_until_cancelled(current.tools()))).await??;
+    Some(listed.map(|mut tools| {
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
+    }))
 }
 
 fn discovery_result(

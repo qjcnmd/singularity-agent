@@ -95,6 +95,7 @@ pub(super) fn compile_glob(raw_pattern: &str) -> Result<CompiledGlob, ToolExecut
     let include_hidden = pattern_targets_hidden(&effective);
     let matcher = GlobBuilder::new(&effective)
         .literal_separator(true)
+        .case_insensitive(cfg!(windows))
         .build()
         .map_err(|error| error_result(format!("Invalid glob pattern: {error}")))?
         .compile_matcher();
@@ -195,7 +196,13 @@ pub(super) fn walk_files<'s, V>(
                 if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     return false;
                 }
-                return entry.file_name().to_str() == Some(prefix[depth - 1].as_str());
+                return entry.file_name().to_str().is_some_and(|name| {
+                    if cfg!(windows) {
+                        name.eq_ignore_ascii_case(prefix[depth - 1].as_str())
+                    } else {
+                        name == prefix[depth - 1].as_str()
+                    }
+                });
             }
             true
         })
