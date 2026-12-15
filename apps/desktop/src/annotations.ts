@@ -200,41 +200,9 @@ export function syncAnnotationHighlights(groups: { base?: Range[]; active?: Rang
 
 export const clearAnnotationHighlights = () => syncAnnotationHighlights({})
 
-export function captureMessageAnnotation(body: HTMLElement): CapturedAnnotation | null {
-  const messageId = body.dataset.annotatableMessageId
-  if (!messageId) return null
-  const map = collectTextMap(body)
-  const raw = map.fullText
-  const startOffset = raw.length - raw.trimStart().length
-  if (startOffset >= raw.length) return null
-  const newline = raw.indexOf('\n', startOffset)
-  const rawEnd = Math.min(raw.length, newline !== -1 ? newline : raw.length, startOffset + 80)
-  const endOffset = rawEnd - (raw.slice(startOffset, rawEnd).length - raw.slice(startOffset, rawEnd).trimEnd().length)
-  const range = rangeFromOffsets(map, startOffset, endOffset)
-  if (!range) return null
-  return {
-    messageId,
-    quote: raw.slice(startOffset, endOffset),
-    startOffset,
-    endOffset,
-    prefix: raw.slice(Math.max(0, startOffset - CONTEXT_RADIUS), startOffset),
-    suffix: raw.slice(endOffset, endOffset + CONTEXT_RADIUS),
-    range,
-  }
-}
-
 const jumpListeners = new Set<(target: AnnotationJumpTarget) => void>()
 export const requestAnnotationJump = (target: AnnotationJumpTarget) => { for (const fn of jumpListeners) fn(target) }
 export const subscribeAnnotationJump = (fn: (target: AnnotationJumpTarget) => void) => {
   jumpListeners.add(fn)
   return () => { jumpListeners.delete(fn) }
-}
-
-const annotateListeners = new Set<(messageId: string, opener: HTMLElement | null) => void>()
-export const requestMessageAnnotation = (messageId: string, opener: HTMLElement | null = null) => {
-  for (const fn of annotateListeners) fn(messageId, opener)
-}
-export const subscribeMessageAnnotation = (fn: (messageId: string, opener: HTMLElement | null) => void) => {
-  annotateListeners.add(fn)
-  return () => { annotateListeners.delete(fn) }
 }

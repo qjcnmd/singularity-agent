@@ -87,7 +87,7 @@
 .ctx-pill.is-primary { color: var(--ink); }
 .ctx-pill.is-off { opacity: .55; }
 .ctx-pill.is-off > span:last-child { text-decoration: line-through; text-decoration-color: color-mix(in srgb, currentColor 55%, transparent); }
-.ctx-toggle-dot { flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--ink-soft); opacity: .75; transition: opacity 150ms ease, background 150ms ease; }
+.ctx-toggle-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); opacity: 1; transition: opacity 150ms ease, background 150ms ease; }
 .ctx-pill.is-off .ctx-toggle-dot { background: var(--ink-faint); opacity: .35; }
 .ctx-pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ctx-pill-icon { flex: none; opacity: .7; }

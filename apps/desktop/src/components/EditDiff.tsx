@@ -1,4 +1,5 @@
-import { memo, useMemo, useRef, useState } from 'react'
+import { memo, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../appStore'
 import { CodeTokens, prewarmCode, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
@@ -6,6 +7,7 @@ import type { ChangedFile } from '../protocol'
 import { parseDiffSummary, type TurnFileEdit } from '../timeline'
 import { useFixedVirtualRange } from '../virtualList'
 import { normalizePath, pathBaseName, pathExtension, splitPathNameDir, workspaceKey, workspaceRelativePath } from '../workspace'
+import { routeWorkspaceFileOrDiff, useWorkspaceChangedFiles } from '../workspaceChanges'
 import { CopyButton } from './CopyButton'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
@@ -79,7 +81,7 @@ export const EditDiff = memo(function EditDiff({ path, output, onOpenFile, bare 
   return <div className={`edit-diff${bare ? ' is-bare' : ''}`}>
       {!bare && <div className="edit-diff-header">
         {onOpenFile
-          ? <button type="button" className="edit-filename edit-filename-button" title={`查看 ${path} 合并差异`} onClick={onOpenFile}>{filename}</button>
+          ? <button type="button" className="edit-filename edit-filename-button" title={`打开 ${path}`} onClick={onOpenFile}>{filename}</button>
           : <span className="edit-filename" title={path}>{filename}</span>}
         {diff && <DiffCounts added={diff.added} deleted={diff.deleted} showZero labelled />}
         {diff && <CopyButton text={output.split('\n').slice(1).join('\n')} label="复制差异" iconOnly />}
@@ -160,6 +162,8 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
   const [open, setOpen] = useState(false)
   const guard = useSelectionGuard(onDisclosureChange)
   const wsKey = workspaceKey(cwd)
+  const changedFiles = useWorkspaceChangedFiles(cwd)
+  const hasGitChanges = (changedFiles?.length ?? 0) > 0
   const fileState = useAppStore(['fileTabs', 'activeFileTab', 'filePanelHidden'], (prev, next) => (
     isChangesTabVisible(prev, wsKey) === isChangesTabVisible(next, wsKey)
   ))
@@ -174,7 +178,7 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
           <DiffCounts added={totalAdded} deleted={totalDeleted} />
           <ExpandChevron expanded={open} size={13} />
         </button>
-        {onOpenChanges && !changesVisible && (
+        {onOpenChanges && hasGitChanges && !changesVisible && (
           <button type="button" className="quiet-button turn-changes-review" onClick={() => onOpenChanges()}>
             查看改动
           </button>
@@ -188,9 +192,14 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
               type="button"
               className="turn-changes-row"
               title={file.inWorkspace ? file.relPath : file.rawPath}
-              onClick={() => {
-                if (file.inWorkspace && onOpenChanges) onOpenChanges(file.relPath)
-                else onOpenFile(file.rawPath)
+              onClick={(event: MouseEvent<HTMLButtonElement>) => {
+                if (event.ctrlKey || event.metaKey) {
+                  void invoke('desktop_open_path', { cwd, path: file.rawPath }).catch(() => {
+                    onOpenFile(file.rawPath)
+                  })
+                  return
+                }
+                routeWorkspaceFileOrDiff(cwd, file.inWorkspace ? file.relPath : null, file.rawPath, onOpenChanges, onOpenFile)
               }}
             >
               <span className="changes-path">

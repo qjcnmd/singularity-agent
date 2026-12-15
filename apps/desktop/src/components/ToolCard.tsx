@@ -7,6 +7,7 @@ import { sessionBackgroundTasks } from '../sessionState'
 import { formatTurnDuration, parseDiffSummary, toolDisplay } from '../timeline'
 import { parseTodos, todoSummary } from '../todos'
 import { displayPath, workspaceRelativePath } from '../workspace'
+import { routeWorkspaceFileOrDiff } from '../workspaceChanges'
 import type { HistoryItem, ReadSource, ToolStatus, UserQuestion, UserQuestionAnswer, VisibleBackgroundTask } from '../protocol'
 import { CommandOutput } from './CommandOutput'
 import { Disclosure } from './Disclosure'
@@ -265,8 +266,13 @@ function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
   if (spec?.diffOutput && filePath !== null && fact.status === 'completed') {
     const relPath = workspaceRelativePath(filePath, cwd)
     return <EditDiff path={filePath} output={output} onOpenFile={() => {
-      if (relPath !== null) appStore.openChangedFiles(cwd, relPath)
-      else appStore.openFile(filePath, cwd)
+      routeWorkspaceFileOrDiff(
+        cwd,
+        relPath,
+        filePath,
+        focusPath => appStore.openChangedFiles(cwd, focusPath),
+        path => appStore.openFile(path, cwd),
+      )
     }} />
   }
   const readSource = fact.result?.readSource

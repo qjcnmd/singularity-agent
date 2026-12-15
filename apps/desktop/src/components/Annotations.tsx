@@ -5,8 +5,8 @@ import type { DraftAnnotation } from '../drafts'
 import { isPlainEnter, useDismissOnOutside } from '../interactions'
 import type { MessageAnnotation } from '../protocol'
 import {
-  captureMessageAnnotation, captureSelectionAnnotation, clearAnnotationHighlights, enclosingEl, invalidateTextMap, pointInRange, rangeLeadRect,
-  requestAnnotationJump, resolveAnnotationRange, subscribeAnnotationJump, subscribeMessageAnnotation, syncAnnotationHighlights,
+  captureSelectionAnnotation, clearAnnotationHighlights, enclosingEl, invalidateTextMap, pointInRange, rangeLeadRect,
+  requestAnnotationJump, resolveAnnotationRange, subscribeAnnotationJump, syncAnnotationHighlights,
   type CapturedAnnotation, type TextMap,
 } from '../annotations'
 import { Disclosure } from './Disclosure'
@@ -399,18 +399,6 @@ export function useConversationAnnotations({
     pendingJumpRef.current = null
     executeJump(target, true)
   }), [executeJump])
-
-  useEffect(() => subscribeMessageAnnotation((messageId, opener) => {
-    const doc = documentRef.current
-    if (!doc) return
-    const body = findBody(doc, messageId)
-    if (!body) return
-    const captured = captureMessageAnnotation(body)
-    if (!captured) return
-    editorOpenerRef.current = opener
-    setTrigger(null)
-    setEditor({ mode: 'create', captured, comment: '' })
-  }), [documentRef])
 
   useLayoutEffect(() => {
     const pending = pendingJumpRef.current

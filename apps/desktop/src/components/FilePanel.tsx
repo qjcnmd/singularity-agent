@@ -1,9 +1,10 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { RotateCw, X } from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
+import { ExternalLink, FolderOpen, RotateCw, X } from 'lucide-react'
 import { appStore, useAppStore, type FileTab } from '../appStore'
 import type { ChangedFile, SessionFileDiffResult, TextDocument } from '../protocol'
 import { errorMessage } from '../rpcClient'
-import { normalizePath, pathExtension, splitPathNameDir, workspaceKey } from '../workspace'
+import { normalizePath, pathExtension, resolvedFilePath, splitPathNameDir, workspaceKey } from '../workspace'
 import {
   getCachedChangedFiles,
   getCachedFileDiff,
@@ -12,6 +13,7 @@ import {
   loadFileDiff,
   workspaceChangedRefreshKey,
 } from '../workspaceChanges'
+import { CopyButton } from './CopyButton'
 import { CodeView, MarkdownDocumentView } from './DocumentView'
 import { preloadLanguages } from '../highlight'
 import { Disclosure } from './Disclosure'
@@ -29,6 +31,7 @@ type DiffLoadState =
   | { status: 'error'; error: string }
 
 const isMarkdown = (path: string) => ['md', 'markdown'].includes(pathExtension(path))
+const isHtml = (path: string) => ['html', 'htm'].includes(pathExtension(path))
 
 function splitPathSegments(path: string): string[] {
   const normalized = normalizePath(path).replace(/\/+$/, '')
@@ -90,6 +93,7 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
   })
   const [documents, setDocuments] = useState<Record<string, TabLoadState>>({})
   const [sources, setSources] = useState<ReadonlySet<string>>(new Set())
+  const [actionError, setActionError] = useState<{ tabId: string; message: string } | null>(null)
   const [attempt, setAttempt] = useState(0)
   const handledAttemptRef = useRef(0)
   const active = state.fileTabs.find(tab => tab.id === state.activeFileTab) ?? null
@@ -103,6 +107,8 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
   const activeCwd = active?.cwd
   const activePath = active?.mode === 'file' ? active.path : undefined
   const activeOpened = active?.opened
+
+  useEffect(() => { setActionError(null) }, [activeId, attempt])
 
   useEffect(() => {
     if (activeId === undefined || activeMode === undefined || activeCwd === undefined) return
@@ -198,11 +204,67 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
           </>
         ) : (
           <>
-            <span className="file-path" title={shown?.path ?? active.path}><bdi>{shown?.path ?? active.path}</bdi></span>
-            {isMarkdown(active.path) && shown && <button type="button" className="quiet-button" onClick={toggleSource}>{showSource ? '预览' : '源码'}</button>}
+            <span className="file-path" title={shown?.path ?? resolvedFilePath(active.path, active.cwd, state.bootstrap?.userHome)}>
+              <bdi>{shown?.path ?? resolvedFilePath(active.path, active.cwd, state.bootstrap?.userHome)}</bdi>
+            </span>
+            <div className="file-toolbar-actions">
+              {isMarkdown(active.path) && shown && <button type="button" className="quiet-button" onClick={toggleSource}>{showSource ? '预览' : '源码'}</button>}
+              <CopyButton text={shown?.path ?? resolvedFilePath(active.path, active.cwd, state.bootstrap?.userHome)} label="复制路径" iconOnly />
+              <button
+                type="button"
+                className="icon-button small"
+                aria-label="在文件资源管理器中显示"
+                title="在文件资源管理器中显示"
+                onClick={() => {
+                  const tabId = active.id
+                  setActionError(null)
+                  void invoke('desktop_reveal_path', { cwd: active.cwd, path: active.path }).catch(error => {
+                    setActionError({ tabId, message: errorMessage(error) })
+                  })
+                }}
+              >
+                <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
+              </button>
+              {isHtml(active.path) ? (
+                <button
+                  type="button"
+                  className="quiet-button file-open-external"
+                  title="在默认浏览器中打开"
+                  onClick={() => {
+                    const tabId = active.id
+                    setActionError(null)
+                    void invoke('desktop_open_path', { cwd: active.cwd, path: active.path }).catch(error => {
+                      setActionError({ tabId, message: errorMessage(error) })
+                    })
+                  }}
+                >
+                  <ExternalLink size={12} strokeWidth={1.9} aria-hidden="true" />
+                  浏览器打开
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="icon-button small"
+                  aria-label="用默认程序打开"
+                  title="用默认程序打开"
+                  onClick={() => {
+                    const tabId = active.id
+                    setActionError(null)
+                    void invoke('desktop_open_path', { cwd: active.cwd, path: active.path }).catch(error => {
+                      setActionError({ tabId, message: errorMessage(error) })
+                    })
+                  }}
+                >
+                  <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </>
         )}
       </div>
+      {actionError && active.mode === 'file' && actionError.tabId === active.id && (
+        <p className="file-action-error form-error" role="alert">{actionError.message}</p>
+      )}
       <div className="file-body" role="tabpanel" aria-label={active.title}>
         {tabState.status === 'loading' && <p className="detail-empty" role="status">读取中…</p>}
         {tabState.status === 'error' && <p className="detail-empty form-error" role="alert">{tabState.error}

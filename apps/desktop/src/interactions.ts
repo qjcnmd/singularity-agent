@@ -34,7 +34,7 @@ function hasTextSelection(): boolean {
 
 export function useSelectionGuard(beforeActivate?: (element: HTMLElement) => void) {
   const selectedAtPointerDown = useRef(false)
-  return (activate?: () => void) => ({
+  return (activate?: (event: MouseEvent<HTMLElement>) => void) => ({
     onPointerDown: () => {
       selectedAtPointerDown.current = hasTextSelection()
     },
@@ -48,7 +48,7 @@ export function useSelectionGuard(beforeActivate?: (element: HTMLElement) => voi
       selectedAtPointerDown.current = false
       if (activate) {
         beforeActivate?.(event.currentTarget)
-        activate()
+        activate(event)
       }
     },
   })

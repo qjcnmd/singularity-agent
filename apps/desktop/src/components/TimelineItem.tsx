@@ -7,11 +7,10 @@ import { Disclosure } from './Disclosure'
 import { TurnChangesCard } from './EditDiff'
 import { StepText, stepToneClass, ToolCard, toolTracksLiveTasks, useBackgroundTasks } from './ToolCard'
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Brain, ChevronLeft, ChevronRight, CircleAlert, FilePenLine, FileText, FoldVertical, Globe, HelpCircle, Layers, MessageSquarePlus, Pencil, Terminal } from 'lucide-react'
+import { Brain, ChevronLeft, ChevronRight, CircleAlert, FilePenLine, FileText, FoldVertical, Globe, HelpCircle, Layers, Pencil, Terminal } from 'lucide-react'
 import { useReducedMotion } from '../motion'
 
 const QuestionPanel = lazy(() => import('./QuestionPanel').then(module => ({ default: module.QuestionPanel })))
-import { requestMessageAnnotation } from '../annotations'
 import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
 import { hasMessageAttachments } from '../drafts'
 import { isPlainEnter, useBodyCollapse, useSelectionGuard } from '../interactions'
@@ -168,22 +167,7 @@ export const TimelineItem = memo(function TimelineItem({ item, itemKey, cwd, use
           )}
         </div>
       )}
-      {item.role === 'assistant' && (annotatableId || item.at) && (
-        <div className="assistant-meta">
-          <TurnEndTime at={item.at} />
-          {annotatableId && (
-            <button
-              type="button"
-              className="user-meta-button"
-              aria-label="批注回复"
-              title="批注回复"
-              onClick={event => requestMessageAnnotation(annotatableId, event.currentTarget)}
-            >
-              <MessageSquarePlus size={13} strokeWidth={1.8} aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      )}
+      {item.role === 'assistant' && <TurnEndTime at={item.at} />}
     </>
   )
   return (

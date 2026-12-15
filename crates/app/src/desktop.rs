@@ -1,5 +1,5 @@
 mod app_server;
-mod file_view;
+pub(crate) mod file_view;
 mod git_diff;
 pub(crate) mod rpc;
 pub(crate) mod stream_hub;
