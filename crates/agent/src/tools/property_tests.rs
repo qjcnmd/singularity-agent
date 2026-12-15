@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -8,9 +8,26 @@ use tokio_util::sync::CancellationToken;
 
 use super::registry::COMMAND_MODEL_MAX_BYTES;
 use super::{
-    COMMAND_MAX_BYTES, CaptureState, FileReadTracker, PreparedTool, ToolRegistrySnapshot, bash, bash_tool,
-    edit, edit_tool, glob, grep, grep_tool, mcp, question_tool, read, read_tool, write, write_tool,
+    COMMAND_MAX_BYTES, COMMAND_MAX_LINES, CaptureState, FileReadTracker, PreparedTool, ToolRegistrySnapshot,
+    WEB_MAX_BYTES, WEB_MAX_LINES, bash, bash_tool, edit, edit_execute, edit_tool, format_head_bounded, glob,
+    grep, grep_tool, mcp, question_tool, read, read_tool, write, write_tool,
 };
+
+fn test_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create tool property test tokio runtime")
+    })
+}
+
+fn unicode_seed_strategy(min_len: usize, max_len: usize) -> impl Strategy<Value = String> {
+    const CHARS: &[char] = &['a', 'Z', '0', ' ', '\n', '中', '文', '测', '试', '🚀', 'é'];
+    prop::collection::vec(proptest::sample::select(CHARS), min_len..max_len)
+        .prop_map(|chars| chars.into_iter().collect())
+}
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -352,16 +369,29 @@ proptest! {
         ),
         chunk_sizes in prop::collection::vec(1usize..=257, 1..=64),
         trailing_newline in any::<bool>(),
+        single_line in any::<bool>(),
     ) {
         let mut full = String::new();
-        for (line, repeat) in &lines {
-            for _ in 0..*repeat {
-                full.push_str(line);
-                full.push('\n');
+        if single_line {
+            full.push_str("HEAD_MARK_");
+            for (line, repeat) in &lines {
+                for _ in 0..*repeat {
+                    full.push_str(&line.replace('\n', "x"));
+                }
             }
-        }
-        if !trailing_newline && full.ends_with('\n') {
-            full.pop();
+            full.push_str("_TAIL_MARK");
+        } else {
+            full.push_str("HEAD_MARK\n");
+            for (line, repeat) in &lines {
+                for _ in 0..*repeat {
+                    full.push_str(line);
+                    full.push('\n');
+                }
+            }
+            full.push_str("TAIL_MARK\n");
+            if !trailing_newline && full.ends_with('\n') {
+                full.pop();
+            }
         }
         let dir_whole = TempDir::new("cap-whole");
         let mut whole = CaptureState::new(dir_whole.0.clone());
@@ -387,8 +417,126 @@ proptest! {
         prop_assert_eq!(&done_chunked.display_content, &done_whole.display_content);
         prop_assert_eq!(&done_chunked.model_content, &done_whole.model_content);
         prop_assert_eq!(done_chunked.model_snapshot.total_bytes, full.len() as u64);
-        prop_assert!(done_whole.display_content.len() <= COMMAND_MAX_BYTES + 2048);
+        let total_lines = full.bytes().filter(|b| *b == b'\n').count()
+            + usize::from(!full.is_empty() && !full.ends_with('\n'));
+        if total_lines <= COMMAND_MAX_LINES && full.len() <= COMMAND_MAX_BYTES {
+            prop_assert_eq!(&done_whole.display_content, &full);
+            prop_assert!(done_whole.display_spill_note.is_none() && done_chunked.display_spill_note.is_none());
+        } else {
+            prop_assert!(done_whole.display_content.len() <= COMMAND_MAX_BYTES + 2048);
+            prop_assert!(
+                done_whole.display_content.contains("HEAD_MARK")
+                    && done_whole.display_content.contains("TAIL_MARK")
+            );
+            for note in [&done_whole.display_spill_note, &done_chunked.display_spill_note] {
+                let path = note
+                    .as_deref()
+                    .expect("spill note")
+                    .strip_prefix("Full output: ")
+                    .expect("prefix");
+                prop_assert_eq!(std::fs::read_to_string(path).expect("read spill"), full.as_str());
+            }
+        }
         prop_assert!(done_whole.model_content.len() <= COMMAND_MODEL_MAX_BYTES + 2048);
+    }
+
+    #[test]
+    fn format_head_bounded_preserves_utf8_and_spills_exact_content(
+        seed in unicode_seed_strategy(4, 32),
+        repeat in 1usize..=1_500,
+        single_line in any::<bool>(),
+    ) {
+        let tmp = TempDir::new("head-bounded");
+        let content = if single_line {
+            seed.replace('\n', "x").repeat(repeat)
+        } else {
+            let line = seed.replace('\n', " ");
+            (0..repeat).map(|i| format!("{i}:{line}")).collect::<Vec<_>>().join("\n")
+        };
+        let out = format_head_bounded(&content, &tmp.0);
+        if content.lines().count() <= WEB_MAX_LINES && content.len() <= WEB_MAX_BYTES {
+            prop_assert_eq!(out, content);
+        } else {
+            prop_assert!(out.contains("Full output: "), "missing spill note");
+            let path_str = out.rsplit("Full output: ").next().expect("spill path").trim();
+            prop_assert_eq!(std::fs::read_to_string(path_str).expect("read spill"), content);
+            let head_body = out.split("\n\n[Showing ").next().expect("head body");
+            prop_assert!(head_body.len() <= WEB_MAX_BYTES && head_body.lines().count() <= WEB_MAX_LINES);
+        }
+    }
+
+    #[test]
+    fn edit_tolerant_matching_preserves_uniqueness_bom_and_crlf(
+        bom in any::<bool>(),
+        crlf in any::<bool>(),
+        indent_spaces in 1usize..=8,
+        mode in 0u8..=3,
+        duplicate in any::<bool>(),
+    ) {
+        let (eol, pad) = (if crlf { "\r\n" } else { "\n" }, " ".repeat(indent_spaces));
+        let (block, old_query, new_text, expected_replaced) = match mode {
+            0 => (
+                format!("{pad}let alpha = 1;{eol}{pad}let beta = 2;"),
+                format!("{pad}let alpha = 1;\n{pad}let beta = 2;"),
+                format!("{pad}let alpha = 1;\n{pad}let beta = 99;"),
+                format!("{pad}let alpha = 1;{eol}{pad}let beta = 99;"),
+            ),
+            1 => (
+                format!("{pad}let alpha = 1;   {eol}{pad}let beta = 2;  "),
+                format!("{pad}let alpha = 1;\n{pad}let beta = 2;"),
+                format!("{pad}let alpha = 1;\n{pad}let beta = 99;"),
+                format!("{pad}let alpha = 1;{eol}{pad}let beta = 99;"),
+            ),
+            2 => (
+                format!("{pad}// don\u{2019}t \u{2013} \u{201C}touch\u{201D}\u{00A0}here{eol}{pad}let v = 1;"),
+                format!("{pad}// don't - \"touch\" here\n{pad}let v = 1;"),
+                format!("{pad}// updated\n{pad}let v = 2;"),
+                format!("{pad}// updated{eol}{pad}let v = 2;"),
+            ),
+            _ => (
+                format!("{pad}fn demo() {{{eol}{pad}    let v = 1;{eol}{pad}}}"),
+                "fn demo() {\n    let v = 1;\n}".into(),
+                "fn demo() {\n    let v = 2;\n}".into(),
+                format!("{pad}fn demo() {{{eol}{pad}    let v = 2;{eol}{pad}}}"),
+            ),
+        };
+        let prefix = if bom { "\u{feff}" } else { "" };
+        let body = if duplicate {
+            format!("header{eol}{block}{eol}mid{eol}{block}{eol}footer{eol}")
+        } else {
+            format!("header{eol}{block}{eol}footer{eol}")
+        };
+        let file = format!("{prefix}{body}");
+        let tmp = TempDir::new("edit-tolerant");
+        let file_path = tmp.0.join("demo.rs");
+        std::fs::write(&file_path, &file).expect("write demo.rs");
+
+        let mut registry = ToolRegistrySnapshot::default();
+        registry.add_builtin([edit_tool()]);
+        let Ok(PreparedTool::Edit(args)) = registry.preflight(
+            "edit",
+            &json!({ "path": "demo.rs", "edits": [{ "old_text": old_query, "new_text": new_text }] }),
+        ) else {
+            panic!("valid edit args must preflight");
+        };
+        let file_reads = Arc::new(FileReadTracker::default());
+        let canonical = file_path.canonicalize().expect("canonical demo.rs");
+        let meta = std::fs::metadata(&canonical).expect("demo.rs metadata");
+        file_reads.record_metadata(app_core::workspace_key(&canonical), &meta);
+        let exec = test_runtime().block_on(edit_execute(
+            args,
+            tmp.0.clone(),
+            file_reads,
+            CancellationToken::new(),
+        ));
+        let disk = std::fs::read_to_string(&file_path).expect("read demo.rs");
+        if duplicate {
+            prop_assert!(exec.is_error, "duplicate match must fail across all tolerance tiers");
+            prop_assert_eq!(disk, file, "failed edit must leave original file untouched");
+        } else {
+            prop_assert!(!exec.is_error, "unique tolerant match must succeed: {}", exec.content);
+            prop_assert_eq!(disk, format!("{prefix}header{eol}{expected_replaced}{eol}footer{eol}"));
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub(crate) fn messages_stream_request_payload(
 
 fn encode_messages(
     rest: &[Message],
-    images: &HashMap<String, String>,
+    images: &HashMap<String, std::sync::Arc<str>>,
     selection: &SelectedModel,
     provider_name: &str,
     endpoint: &str,
@@ -171,7 +171,7 @@ fn apply_rolling_message_cache_control(messages: &mut [Value]) {
 
 fn encode_user_blocks(
     message: &Message,
-    images: &HashMap<String, String>,
+    images: &HashMap<String, std::sync::Arc<str>>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     let text = message.content_text();
@@ -187,7 +187,7 @@ fn encode_user_blocks(
 
 fn encode_tool_result_content(
     message: &Message,
-    images: &HashMap<String, String>,
+    images: &HashMap<String, std::sync::Arc<str>>,
 ) -> Result<Value, ProviderError> {
     if message.images().next().is_none() {
         return Ok(json!(message.content_text()));

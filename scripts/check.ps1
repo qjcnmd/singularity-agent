@@ -532,8 +532,13 @@ try {
     }
 
     if ($Scope -in @('rust', 'all')) {
-        if ($Scope -eq 'rust' -and -not (Test-Path -LiteralPath (Join-Path $repoRoot 'apps/desktop/dist/index.html') -PathType Leaf)) {
+        if ($IsWindows -and $Scope -eq 'rust' -and -not (Test-Path -LiteralPath (Join-Path $repoRoot 'apps/desktop/dist/index.html') -PathType Leaf)) {
             throw "apps/desktop/dist/index.html is missing; run 'npm --prefix apps/desktop run build' before -Scope rust."
+        }
+        if ($Scope -eq 'rust') {
+            Invoke-Step 'Verify protocol.generated.ts has no drift' {
+                cargo run -p protocol --features typescript --example export_types --locked -- --check
+            }
         }
         if ($Check) {
             Invoke-Step 'Check Rust workspace formatting' {
@@ -557,7 +562,7 @@ try {
         }
     }
 
-    if ($Scope -in @('desktop', 'all') -and -not $SkipE2E) {
+    if ($IsWindows -and $Scope -in @('desktop', 'all') -and -not $SkipE2E) {
         Invoke-Step 'Build Tauri desktop binary' {
             cargo build -p app --bin singularity-desktop --locked
         }

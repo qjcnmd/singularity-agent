@@ -1,4 +1,4 @@
-export const LANGUAGE_IDS = [
+const LANGUAGE_IDS = [
   'javascript',
   'jsx',
   'typescript',
@@ -23,7 +23,7 @@ export const LANGUAGE_IDS = [
 
 export type LanguageId = (typeof LANGUAGE_IDS)[number]
 
-export interface HighlightToken {
+interface HighlightToken {
   content: string
   cachedStyle?: Record<string, string | number | undefined>
 }

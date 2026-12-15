@@ -106,10 +106,7 @@ export function App() {
       } else {
         filePanelOpenerRef.current = document.querySelector<HTMLElement>('.header-panel-toggle')
       }
-      const raf = requestAnimationFrame(() => {
-        document.querySelector<HTMLElement>('.file-panel [role="tab"][aria-selected="true"], .file-panel button:not(:disabled)')?.focus({ preventScroll: true })
-      })
-      return () => cancelAnimationFrame(raf)
+      return
     }
     if (!filePanelVisible && wasVisible && !drawerOpen) {
       const active = document.activeElement
@@ -173,10 +170,10 @@ export function App() {
 
   return <div className="app-frame">
     <div className="app-shell" style={style}>
-      <Sidebar compact={compact} compactDrawerOpen={drawerOpen} onCloseDrawer={handleCloseDrawer} />
+      <Sidebar compact={compact} compactDrawerOpen={drawerOpen} inertBackground={filePanelOverlay} onCloseDrawer={handleCloseDrawer} />
       {drawerOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={handleCloseDrawer} />}
       {!compact && !state.sidebarCollapsed
-        ? <ResizeSeparator className="sidebar-resize" label="调整侧栏宽度" value={state.sidebarWidth} onChange={value => appStore.setSidebarWidth(value)} />
+        ? <ResizeSeparator className="sidebar-resize" label="调整侧栏宽度" inert={filePanelOverlay} value={state.sidebarWidth} onChange={value => appStore.setSidebarWidth(value)} />
         : <div className="sidebar-resize-placeholder" />}
       <MainContent
         inertBackground={drawerOpen || filePanelOverlay}
@@ -201,6 +198,7 @@ export function App() {
           className="sidebar-fixed-toggle"
           expanded={false}
           controls="left-sidebar"
+          inert={filePanelOverlay}
           onClick={() => compact ? setCompactDrawerOpen(true) : appStore.toggleSidebar()}
         />
       )}
@@ -312,7 +310,7 @@ const MainContent = memo(function MainContent({
     </div>
   )
 })
-function ResizeSeparator({ label, value, onChange, reversed = false, className = '' }: { label: string; value: number; onChange: (value: number) => void; reversed?: boolean; className?: string }) {
+function ResizeSeparator({ label, value, onChange, reversed = false, inert = false, className = '' }: { label: string; value: number; onChange: (value: number) => void; reversed?: boolean; inert?: boolean; className?: string }) {
   const start = useRef<{ x: number; value: number } | null>(null)
   return (
     <div
@@ -321,7 +319,9 @@ function ResizeSeparator({ label, value, onChange, reversed = false, className =
       aria-label={label}
       aria-orientation="vertical"
       aria-valuenow={value}
-      tabIndex={0}
+      aria-hidden={inert || undefined}
+      inert={inert}
+      tabIndex={inert ? -1 : 0}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId)
         start.current = { x: event.clientX, value }

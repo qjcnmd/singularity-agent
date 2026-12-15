@@ -205,29 +205,30 @@ impl RequestContext {
         let tools = definitions.tools.clone();
         let mut messages = definitions.messages.clone();
         let model = self.provider.model_configuration();
-        let image_cache = std::sync::Arc::clone(&self.image_cache);
-        let (request, input_tokens) = tokio::task::spawn_blocking(move || {
+        let mut image_cache = std::mem::take(&mut self.image_cache);
+        let (image_cache, result) = tokio::task::spawn_blocking(move || {
             let input_tokens = prepared.input_tokens;
             messages.extend(prepared.messages);
-            let images = context::load_images(&mut messages, &prepared.image_directory, &image_cache)?;
-            image_cache
-                .lock()
-                .expect("image cache lock poisoned")
-                .retain(|id, _| images.contains_key(id));
-            Ok::<_, std::io::Error>((
-                ModelTurnRequest {
-                    messages,
-                    images,
-                    tools,
-                    max_output_tokens: output_budget_tokens(model, input_tokens),
-                    prompt_cache_key: Some(prepared.session_id),
-                },
-                input_tokens,
-            ))
+            let result = context::load_images(&mut messages, &prepared.image_directory, &mut image_cache)
+                .map(|images| {
+                    image_cache.retain(|id, _| images.contains_key(id));
+                    (
+                        ModelTurnRequest {
+                            messages,
+                            images,
+                            tools,
+                            max_output_tokens: output_budget_tokens(model, input_tokens),
+                            prompt_cache_key: Some(prepared.session_id),
+                        },
+                        input_tokens,
+                    )
+                });
+            (image_cache, result)
         })
         .await
-        .expect("context worker completes while the runtime is running")
-        .map_err(|error| (AgentError::from(error), 0))?;
+        .expect("context worker completes while the runtime is running");
+        self.image_cache = image_cache;
+        let (request, input_tokens) = result.map_err(|error| (AgentError::from(error), 0))?;
         execute_request(
             &self.provider,
             &self.session,

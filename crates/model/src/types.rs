@@ -209,7 +209,7 @@ fn content_text(content: &[ContentBlock]) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelTurnRequest {
     pub messages: Vec<Message>,
-    pub images: std::collections::HashMap<String, String>,
+    pub images: std::collections::HashMap<String, std::sync::Arc<str>>,
     pub tools: Vec<ToolDefinition>,
     pub max_output_tokens: u32,
     pub prompt_cache_key: Option<String>,

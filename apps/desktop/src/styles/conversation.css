@@ -169,10 +169,11 @@
   color: var(--ink);
 }
 
-.activity-output pre { margin: 0; border: 0; border-radius: 0; padding: 10px 14px; background: transparent !important; color: var(--ink-soft); font-family: var(--font-sans); font-size: 12.5px; line-height: 1.6; }
+.activity-output pre { margin: 0; border: 0; border-radius: 0; padding: 10px 14px; background: transparent; color: var(--ink-soft); font-family: var(--font-sans); font-size: 12.5px; line-height: 1.6; }
 .terminal-command { display: flex; align-items: flex-start; gap: 8px; padding: 8px 8px 8px 14px; color: var(--ink); font-family: var(--font-sans); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-command > span:first-child { color: var(--ink-faint); user-select: none; }
-.terminal-command code { flex: 1; min-width: 0; background: transparent !important; padding: 0 !important; border: 0 !important; font-family: inherit !important; font-size: inherit !important; font-weight: 400 !important; color: inherit !important; }
+.timeline-body.activity-output .terminal-command > code,
+[data-theme=dark] .timeline-body.activity-output .terminal-command > code { flex: 1; min-width: 0; background: transparent; padding: 0; border: 0; font-family: inherit; font-size: inherit; font-weight: 400; color: inherit; }
 .command-output-actions { flex: none; display: inline-flex; align-items: center; gap: 4px; margin: -2px 0; }
 .command-output-duration { color: var(--ink-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .command-output-actions .quiet-button { display: inline-flex; align-items: center; justify-content: center; padding: 4px; min-width: 24px; min-height: 24px; height: 24px; }
@@ -185,7 +186,7 @@
 .activity-output .tool-output-header + pre { padding-top: 0; }
 .question-answer-result { padding: 6px 14px; }
 .question-answer-result + .question-answer-result { border-top: 1px solid var(--line); }
-.question-result-title { color: var(--ink-soft); margin-bottom: 2px !important; }
+.question-answer-result > .question-result-title { color: var(--ink-soft); margin-bottom: 2px; }
 .tool-lines { overflow-x: auto; font: inherit; }
 .tool-line { display: flex; white-space: pre; min-height: 1.5em; }
 .tool-line-number { min-width: 3.5em; padding-right: 1em; text-align: right; color: var(--ink-soft); font-variant-numeric: tabular-nums; user-select: none; flex-shrink: 0; }

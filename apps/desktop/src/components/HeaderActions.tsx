@@ -1,7 +1,7 @@
 import { memo, useCallback } from 'react'
 import { SlidersHorizontal } from 'lucide-react'
 import { appStore, useAppStore, type AppState } from '../appStore'
-import { contextUsageStats, sessionBackgroundTasks } from '../sessionState'
+import { contextUsageStats, runningTaskCount } from '../sessionState'
 
 const headerFields = [
   'selectedSessionId',
@@ -11,17 +11,11 @@ const headerFields = [
 ] as const
 type HeaderState = Pick<AppState, typeof headerFields[number]>
 
-function runningTaskCount(state: Pick<AppState, 'liveSessions' | 'selectedSessionId'>): number {
-  return sessionBackgroundTasks(state.liveSessions, state.selectedSessionId)
-    .filter(task => task.state.status === 'running')
-    .length
-}
-
 function sameHeaderState(a: HeaderState, b: HeaderState): boolean {
   return a.selectedSessionId === b.selectedSessionId
     && a.backgroundOpen === b.backgroundOpen
     && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
-    && runningTaskCount(a) === runningTaskCount(b)
+    && runningTaskCount(a.liveSessions, a.selectedSessionId) === runningTaskCount(b.liveSessions, b.selectedSessionId)
 }
 
 export const HeaderActions = memo(function HeaderActions({
@@ -34,7 +28,7 @@ export const HeaderActions = memo(function HeaderActions({
   onToggleFilePanel: () => void
 }) {
   const state = useAppStore(headerFields, sameHeaderState)
-  const running = state.selectedSessionId ? runningTaskCount(state) : 0
+  const running = runningTaskCount(state.liveSessions, state.selectedSessionId)
   const usage = state.session?.runtime.contextUsage
   const { percent, tone } = contextUsageStats(usage)
   const inspectorOpen = !filePanelVisible && !compactDrawerOpen && state.backgroundOpen

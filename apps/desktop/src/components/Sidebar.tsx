@@ -37,10 +37,12 @@ function sameSidebarState(previous: SidebarState, next: SidebarState): boolean {
 function SidebarView({
   compact = false,
   compactDrawerOpen = false,
+  inertBackground = false,
   onCloseDrawer,
 }: {
   compact?: boolean
   compactDrawerOpen?: boolean
+  inertBackground?: boolean
   onCloseDrawer?: () => void
 }) {
   const state = useAppStore(sidebarFields, sameSidebarState)
@@ -56,11 +58,12 @@ function SidebarView({
   const collapsed = new Set(state.sidebarView.collapsed)
   const [showAll, setShowAll] = useState<Set<string>>(new Set())
   const sidebarHidden = compact ? !compactDrawerOpen : state.sidebarCollapsed
+  const sidebarInert = sidebarHidden || inertBackground
   const closeDrawerIfCompact = () => { if (compact) onCloseDrawer?.() }
   return (
     <>
       <aside className={`sidebar-shell${sidebarHidden ? ' is-collapsed' : ''}`} aria-label="项目与任务导航">
-        <div id="left-sidebar" className="sidebar sidebar-expanded" inert={sidebarHidden} aria-hidden={sidebarHidden}>
+        <div id="left-sidebar" className="sidebar sidebar-expanded" inert={sidebarInert} aria-hidden={sidebarInert}>
           <div className="sidebar-topbar">
             <span className="sidebar-wordmark">{APP_NAME}</span>
             <SidebarToggle
@@ -417,13 +420,14 @@ function relativeTime(value: string): string {
   return days < 7 ? `${days}天` : new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' }).format(then)
 }
 
-export function SidebarToggle({ expanded, controls, className, onClick }: {
+export function SidebarToggle({ expanded, controls, className, inert = false, onClick }: {
   expanded: boolean
   controls: string
   className?: string
+  inert?: boolean
   onClick: () => void
 }) {
-  return <button type="button" className={`icon-button topbar-icon-button${className ? ` ${className}` : ''}`} aria-label={expanded ? '收起侧栏' : '展开侧栏'} aria-expanded={expanded} aria-controls={controls} onClick={onClick}>
+  return <button type="button" className={`icon-button topbar-icon-button${className ? ` ${className}` : ''}`} aria-label={expanded ? '收起侧栏' : '展开侧栏'} aria-expanded={expanded} aria-controls={controls} aria-hidden={inert || undefined} inert={inert} tabIndex={inert ? -1 : undefined} onClick={onClick}>
     <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
   </button>
 }

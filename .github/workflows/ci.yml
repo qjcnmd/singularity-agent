@@ -304,7 +304,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.96.0 --profile minimal
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -312,5 +312,8 @@ jobs:
           prefix-key: "v1-rust-linux-check-dbg0"
           cache-bin: "false"
 
-      - name: Check workspace compiles on Linux
-        run: cargo check --workspace --bins --tests --locked
+      - name: Clippy workspace on Linux
+        run: cargo clippy --workspace --all-targets --all-features --locked --no-deps -- -D warnings
+
+      - name: Run Rust workspace tests on Linux
+        run: cargo test --workspace --locked

@@ -298,12 +298,6 @@ impl CaptureState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn finish(self) -> (String, Option<String>) {
-        let done = self.finish_with_model(false);
-        (done.display_content, done.display_spill_note)
-    }
-
     fn spill_note(&self) -> Option<String> {
         self.spill.as_ref().map(|spill| spill_note_from_result(spill.as_ref()))
     }

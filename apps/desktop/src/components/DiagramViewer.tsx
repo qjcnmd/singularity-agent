@@ -26,8 +26,11 @@ export function DiagramViewer({ svg, width, height, onClose }: { svg: string; wi
       return { height: minStageHeight, view: { x: 0, y: 0, scale: 1 } }
     }
     const maxStageHeight = Math.min(760, innerHeight * .8)
-    const scale = Math.min((clientWidth - fitMargin * 2) / width, (maxStageHeight - fitMargin * 2) / height, maxFitScale)
-    const fittedHeight = Math.max(minStageHeight, height * scale + fitMargin * 2)
+    const availWidth = Math.max(1, clientWidth - fitMargin * 2)
+    const availHeight = Math.max(1, maxStageHeight - fitMargin * 2)
+    const scale = Math.max(minScale, Math.min(availWidth / width, availHeight / height, maxFitScale))
+    const maxFittedHeight = Math.max(minStageHeight, maxStageHeight)
+    const fittedHeight = Math.min(maxFittedHeight, Math.max(minStageHeight, height * scale + fitMargin * 2))
     return {
       height: fittedHeight,
       view: { x: (clientWidth - width * scale) / 2, y: (fittedHeight - height * scale) / 2, scale },

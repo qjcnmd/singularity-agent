@@ -20,8 +20,8 @@ Rust 后端与桌面壳采用单向依赖 `app → agent → {model, mcp} → {a
 | `crates/core/` (`app_core`) | 产品身份常量、数据根目录定位、工作区路径规范化、分层 `AGENTS.md` 与 `SKILL.md` 加载、原子写盘与 Token 估算 |
 | `crates/model/` | `config.json` 读写脱敏、独立联网工具客户端（`web.rs`）、协议无关 `ModelClient`、SSE 切帧与 Messages / Responses 双协议编解码 |
 | `crates/mcp/` | `mcp.json` 校验与多路径凭据脱敏、基于 `McpActor` 复用的 `McpManager` 连接池与 rmcp 客户端 |
-| `crates/agent/` | Agent 主循环、模块化上下文组装、并发工具调度、统一 SQLite WAL/DAG/FTS5 存储、单轮折叠压缩与内置工具集（含 `bash`/`read`/`grep`/`glob`/`edit`/`write`/`todo`/`view_image`/`web_*`/`skill`/`ask_user_question`/`mcp_*`） |
-| `crates/app/` | `singularity-desktop.exe` Tauri v2 单进程桌面入口、`singularity.exe` 无头 stdio 入口、滚动诊断日志、同进程 `Channel` 与 `StreamHub` 事件中心、项目只读 Git 差异查询、`AppServer` / `RegistryActor` / `SessionActor` 并发协调与后端黑盒不变量测试 |
+| `crates/agent/` | Agent 主循环、模块化上下文组装、并发工具调度、统一 SQLite WAL/DAG/FTS5 存储、单轮折叠压缩与内置工具集（含 `bash`/`read`/`grep`/`glob`/`edit`/`write`/`todo`/`web_*`/`skill`/`ask_user_question`/`mcp_*`） |
+| `crates/app/` | `singularity-desktop.exe` Tauri v2 单进程桌面入口（Windows）、`singularity` 无头 stdio 入口（Windows & Linux）、滚动诊断日志、同进程 `Channel` 与 `StreamHub` 事件中心、项目只读 Git 差异查询、`AppServer` / `RegistryActor` / `SessionActor` 并发协调与后端黑盒不变量测试 |
 | `apps/desktop/` | React 桌面工作台界面、Tauri IPC 桥接与 Playwright WebView2 CDP 端到端冒烟套件 |
 
 ## 文档
