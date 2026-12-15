@@ -1,6 +1,6 @@
 # 架构说明
 
-Singularity 是面向 Windows 本地的单用户桌面 AI 编程工作台：Tauri v2 用 WebView2 渲染 `apps/desktop/` React 界面，并在 Rust 桌面进程内运行 `AppServer`。完整执行流见 [architecture.html](../architecture.html)。
+Singularity 是本地单用户 AI 编程工作台：桌面 GUI（`singularity-desktop.exe`，Windows-only）通过 Tauri v2 + WebView2 渲染 `apps/desktop/` React 界面并在进程内运行 `AppServer`；无头服务（`singularity`，Windows & Linux）通过 stdio JSON-RPC 暴露同一套 `AppServer` 能力。完整执行流见 [architecture.html](../architecture.html)。
 
 ## 进程与 Crates 分层
 
@@ -20,6 +20,54 @@ Singularity 是面向 Windows 本地的单用户桌面 AI 编程工作台：Taur
 * **`McpActor` & 停机**：独占连接槽位表；停机顺序严格为「排空应用请求 → 并发停止会话 → 取消并等待 MCP 当前及已撤销连接」。
 * **`StreamHub`**：单一临界区内校验焦点过滤、分配全局 `revision` 并 `try_reserve` 投递；满载处理遵循[已确认的取舍](decisions.md)。
 * **前端单一来源**（`apps/desktop/src/`）：`AppStore` / `SessionStore` 对齐后端 `revision`；`bootstrapLoad.status === 'error'` 时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
+
+## 核心状态机视图
+
+### `RegistryActor` 会话生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> Creating : create_session
+    [*] --> Opening : open_session
+    Creating --> Active : loaded
+    Opening --> Active : loaded
+    Opening --> [*] : open_failed
+    Active --> Evicting : lru_evict_idle
+    Evicting --> Opening : waiter_reopen
+    Evicting --> [*] : evicted
+    Active --> Deleting : delete_or_remove_ws
+    Deleting --> [*] : drained_and_deleted
+```
+
+### `SessionActor` 回合、压缩与溢出恢复生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running : send_or_resume
+    Idle --> Compacting : manual_compact
+    Running --> Compacting : auto_90pct_or_overflow
+    Compacting --> Running : compacted_or_tail_cleared
+    Running --> Stopping : cancel_token
+    Compacting --> Stopping : cancel_token
+    Running --> Idle : settled_or_failed
+    Compacting --> Idle : manual_settled
+    Stopping --> Idle : stopped
+```
+
+### 前端 `StreamHub` 与 `revision` 同步生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> Bootstrapping
+    Bootstrapping --> Synced : bootstrap_ok
+    Bootstrapping --> FrozenError : bootstrap_error
+    FrozenError --> Bootstrapping : retry_or_reload
+    Synced --> Coalescing : text_delta_raf
+    Coalescing --> Synced : flush_newer_revision
+    Synced --> Synced : accept_newer_or_drop_stale
+    Synced --> Bootstrapping : resync_or_reload
+```
 
 ## 运行边界
 

@@ -1,6 +1,6 @@
 # Singularity 仓库指令
 
-Windows 本地单用户桌面 AI 编程工作台（Rust `crates/` + Tauri v2 / React `apps/desktop/`）。
+Windows 本地单用户桌面端 + Windows/Linux 无头服务 AI 编程工作台（Rust `crates/` + Tauri v2 / React `apps/desktop/`；所有 `crates/` 改动须通过 Linux CI 编译与测试）。
 
 ## 按需阅读
 
@@ -16,9 +16,9 @@ Windows 本地单用户桌面 AI 编程工作台（Rust `crates/` + Tauri v2 / R
 ## 决策边界
 
 * **先问再做**：不越出[架构说明#运行边界](docs/architecture.md#运行边界)；未明确要求的界面/文案变化、常驻测试套件新增独立场景或依赖、大块删改既有机制、`architecture.html` 结构改版前先确认。
-* **存储与验收**：不写 SQLite 旧格式迁移（改存储格式直接退出应用并清空 `~/.singularity/singularity.db*` 与 `sessions/`）；实机 QA 走 `wf-qa` 隔离 `SINGULARITY_HOME` 直连真实模型，仅更新运行包或改存储格式时先退出占锁实例。
+* **存储与锁**：不写 SQLite 旧格式迁移（改存储格式直接退出应用并清空 `~/.singularity/singularity.db*` 与 `sessions/`）；仅更新运行包或改存储格式时先退出占锁实例。
 
 ## 红线与检查
 
-* **红线**：生产代码与功能验收只用真实模型，进程内不做 Mock；常驻测试隔离 `SINGULARITY_HOME` 并遵守[测试保留与清理标准](docs/development.md#测试保留与清理标准)，临时验证测试通过后即删。
-* **门禁与同步**：按影响面跑 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all>`（`crates/protocol/src/` 改动须跑 `-Scope protocol` 同步前端类型）；`architecture.html` 仅在架构/主流程结构性变更或用户明确要求时更新，不在局部微调时改动。应用生产代码改动门禁全绿后按 `wf-dev §2` 触发独立 `wf-qa` 实机验收。
+* **红线**：生产代码与功能验收只用真实模型，进程内不做 Mock；测试保留与隔离细则见[测试保留与清理标准](docs/development.md#测试保留与清理标准)。
+* **门禁与同步**：按影响面跑 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all>`（`crates/protocol/src/` 改动须跑 `-Scope protocol` 同步前端类型）；`architecture.html` 仅在架构/主流程结构性变更或用户明确要求时更新。仅触及真实厂商协议编解码、新增或修改主交互链路、持久化/运行时状态机或发版前，门禁全绿后按 [wf-dev §2](.agents/skills/wf-dev/SKILL.md) 触发独立 `wf-qa` 实机验收。

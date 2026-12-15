@@ -7,31 +7,28 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 
 ## 1. 开工对齐、子代理分工与 UI 迭代
 
-* **干净基线与范围对齐**：工作区有无关未提交改动先提醒拆分。从开放调研转入写代码前，用 5 行列清「做什么 / 复用哪些模块 / 同步哪些平行入口 / 不做什么 / 怎么验收」；跨模块共享状态或新交互先讲清思路与耦合代价。
-* **子代理分工**：
-  * 调研/排查鼓励派子代理；同一批写代码最多配 1 个实现子代理，简报明确目标、`docs/decisions.md`、复用清单与“排错先跑最小 Scope”。简报中的验收标准即全部标准，子代理不自行加码额外门禁；基线已有问题一行带过不阻断。局部小改由主代理直接完成。
-  * 送审前主代理先查 `git diff --stat` 与新增函数；净增 > 300 行或亮 `Large batch` 黄灯时，抽读新增大文件与同步原语排查过度设计与过度防御。
-* **单主题与阶段收口**：每批只做单一主题，业务改动与工作流/规则修改分开提交。每个大主题或 PR 合入后顺口提醒可新开干净会话，但不硬性打断用户要求连续推进的任务。
+* **干净基线与范围对齐**：工作区有无关未提交改动先提醒拆分。从开放调研转入写代码前，用 5～6 行列清「做什么 / 复用哪些模块 / 同步哪些平行入口 / 不做什么 / 预期验收证据（写明完工时用哪份截图、RPC 轨迹或黑盒不变量测试证明完成）」；跨模块共享状态或新交互先讲清思路与耦合代价。
+* **子代理分工**：调研/排查鼓励派子代理；同一批写代码最多配 1 个实现子代理，简报明确目标、`docs/decisions.md`、复用清单与“排错先跑最小 Scope”。简报中的验收标准即全部标准，子代理不自行加码额外门禁；基线已有问题一行带过不阻断。局部小改由主代理直接完成。
+* **单主题批次**：每批只做单一主题，业务改动与工作流/规则修改分开提交。
 
 涉及界面或交互改动时，按轻量开发态迭代（迭代期不跑 Release 打包）：
 
 1. **视觉比选与真实前端预览**：多方案视觉/大布局比选先用轻量 HTML 对比拍板；定案后直接改 `apps/desktop/src/` 真实前端，显著布局或样式改动保留改前/改后对比截图（Before/After）核验。
-2. **快速热更新迭代（优先）**：纯前端 CSS/TSX 精修期间，不每次重编 Rust 或跑全量脚本——用临时 Vite 配置（放在会话 scratch 目录，不污染仓库）通过本地 WebSocket 桥接 `singularity.exe` 直起 Vite 开发服在浏览器实时预览（本机桥接路径见 `AGENTS.local.md`），每次改动约 0.1 秒热刷新生效，边看边调。涉及 Rust 窗口壳层或进入最终收口时，先停掉临时预览服释放 `~/.singularity` 锁，再跑 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked` 验收真实桌面端。
+2. **快速热更新迭代（优先）**：纯前端 CSS/TSX 精修期间，不每次重编 Rust——使用仓库内置 `npm --prefix apps/desktop run dev:bridge`（默认隔离在 `outputs/dev-preview-home`，不触碰日常 `~/.singularity`）直连本地后端并开启 Vite 热更新预览，约 0.1 秒生效。涉及 Rust 窗口壳层或进入最终收口时，先停掉预览桥，再跑 `npm --prefix apps/desktop run build` 与 `cargo build -p app --bin singularity-desktop --locked` 验收真实桌面端。
 3. **确认闸门**：用户确认界面与交互满意后，清理临时预览与无用代码、同步 E2E 选择器，接通剩余后端/协议导出并进入门禁。
 
 ## 2. 本地检查与收口分流
 
-按影响面运行 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all>`（排错先跑最小 Scope 如 `-Scope rust` / `-Scope desktop -SkipE2E`，全绿后补跑完整 Scope）。若 `size` 亮出测试增量、巨批或混装黄灯，先说明原因。
+按影响面运行 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all>`（排错先跑最小 Scope 如 `-Scope rust` / `-Scope desktop -SkipE2E`，全绿后补跑完整 Scope）。若 `check.ps1` 输出 `GATE_DECISION`，直接按其结论执行分流；若 `size` 亮出测试增量、巨批或混装黄灯，先说明原因。
 
 * **自测与测试盘点**：送审前验证核心路径与边界；涉及大架构、协议或并发改造的，收口前主动附新增边界的黑盒测试覆盖盘点。
-* **应用改动实机 QA**：
-  * 改动 `crates/` 后端或 `apps/desktop/` 前端逻辑且门禁全绿后，按 [wf-qa](../wf-qa/SKILL.md) 模式 A 派独立空白上下文 QA 子代理做 1 轮真实模型隔离验收，修完确认的功能缺陷后再收口；自主推进时未完成 `wf-qa` 也不得合入或更新桌面包。
-  * 豁免范围：纯文档/脚本/测试跳过；纯静态样式/文案微调改做渲染截图自检；纯死代码删除或零行为变化的内部整理且自动化门禁（Rust + E2E）已完整覆盖时，可在汇报中说明后跳过真机 QA。
+* **应用改动实机 QA（窄化触发）**：
+  * 仅在改动触及**真实厂商协议编解码、新增或修改主交互链路、持久化/运行时状态机，或发版前**，且门禁全绿后，按 [wf-qa](../wf-qa/SKILL.md) 模式 A 派独立空白上下文 QA 子代理做 1 轮真实模型隔离验收；日常应用改动由本地与 CI 的 `apps/desktop/e2e/smoke.mjs`（含失败现场留存）兜底，纯静态样式/文案微调改做渲染截图自检。
   * 若审查 R1/R2 修复改动了交互、持久化或运行时状态机，合入前对受影响路径补跑定向 `wf-qa`。
-* **自主判定审查或免审**（不再询问用户 2 选 1；若用户预先显式指定「免审」或「必须审查」则以用户为准）：
-  * **自动走空白上下文独立审查（§3）**：命中任一条即直接拉起子代理——触及核心高风险面（`crates/protocol/`、并发/锁序/Actor/子进程回收、压缩/持久化、Tauri IPC、可执行门禁脚本 `scripts/`、`Cargo.*`/`package*.json`），或净增 > 100 行 / 改动 > 3 个生产文件，或引入新机制与流程/架构重排。
-  * **自动免审直接入库（§4）**：不命中上述高风险面，且属于纯文档/规则微调（含 `.agents/` 小改）、配置/样式微调、测试局部修补，或 ≤ 3 个文件且净增 ≤ 100 行的低风险小改。
-  * 无论走审查还是免审，收口汇报中用一句话写明「已自动走独立审查（触发项）」或「已自动免审（原因）」，并简报改动行为、实测发现与手测项。
+* **自主判定审查或免审**（不再询问用户 2 选 1；若用户预先显式指定则以用户为准）：
+  * **自动走空白上下文独立审查（§3）**：命中任一条即拉起审查——触及核心高风险面（`crates/protocol/`、并发/锁序/Actor/子进程回收、压缩/持久化、Tauri IPC、可执行门禁脚本 `scripts/`、`Cargo.*`/`package*.json`），或净增 > 150 行 / 改动 > 4 个生产文件，或引入新机制与流程/架构重排。（高风险小改仍须独立审查，但不强制切 PR。）
+  * **自动免审直接入库（§4）**：不命中上述高风险面，且属于纯文档/规则微调、配置/样式微调、测试局部修补，或 ≤ 4 个生产文件且净增 ≤ 150 行的低风险小改。
+  * 收口汇报用一句话写明「已自动走独立审查（触发项）」或「已自动免审（原因）」，并简报改动行为、实测发现与手测项。
 
 ## 3. 独立审查与 `.reviews/` 归档
 
@@ -42,9 +39,9 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
    * 第 2 轮另附：R1 已修复的阻断项与驳回理由，不把非阻断项带入复审。
    * 审查准则、证据等级与输出格式统一见 [review-rubric.md](review-rubric.md)。
 2. **执行并归档 `.reviews/`**：
-   * 以同一 4 段简报启动全新空白上下文子代理：涉及代码逻辑、并发、协议或持久化时派完整执行能力子代理（`self`），允许在 `$env:TEMP` 写临时脚本、跑定向测试与复现并在结束前清净，但不修改仓库源码；纯文档或配置小改可用轻量 `research` 子代理。
-   * 要求其完整读取 [review-rubric.md](review-rubric.md)、输出标准 `## Verdict` 与证据等级，并对简报声称通过的门禁至少核查一次脚本实际命令。
-   * 收回后主代理**原样落盘** `.reviews/<yyyy-MM-dd_HHmmss>_wf-dev_r<N>_<shortHead>.md`（完整保留 YAML frontmatter `ts, reviewer: "subagent", model, kind, round, head, verdict`、`# Review Brief` 与未改动的 `# Review Report`；事后分诊处置写在独立段落或对话中，不覆盖原始报告）。
+   * 以同一 4 段简报启动全新空白上下文子代理：涉及代码逻辑、并发、协议或持久化时派具备完整命令执行能力的子代理，允许在临时目录写验证脚本并清理，但不修改仓库源码；纯文档或配置小改可用轻量只读子代理。
+   * 要求其完整读取 [review-rubric.md](review-rubric.md)、输出标准 `## Verdict` 与证据等级，并对简报声称通过的门禁至少核查一次实际命令。
+   * 收回后主代理**原样落盘** `.reviews/<yyyy-MM-dd_HHmmss>_wf-dev_r<N>_<shortHead>.md`（保留 YAML frontmatter `ts, reviewer: "subagent", model, kind, round, head, verdict`、`# Review Brief` 与未改动的 `# Review Report`），落盘后立即运行 `pwsh -File scripts/check.ps1 -Scope arch -Check` 校验归档格式。
 3. **去黑盒分流与 2 轮熔断**：
    * 收到报告严禁盲修；每轮审查后在回复里贴极简白话清单（修了哪几条、驳回哪几条及理由、`.reviews/` 链接）。
    * **分流准则**：`[静态推导]` 仅作非阻断备注、默认驳回（核实为必错缺陷才按确定性缺陷处理）；`[已复现]` 或 `[确定性缺陷]` 中，≤ 30 行且不引新机制、不改既有体验的直接修；单条 > 30 行或需新增解析器/拦截器/协议/状态的，按 `docs/decisions.md` 与运行边界优先驳回，存在真实取舍则说明触发场景、代价与「拒收并记入 `docs/decisions.md`」选项交用户拍板。
@@ -53,5 +50,5 @@ description: Singularity 开发与交付流程：开工对齐与子代理分工�
 ## 4. 入库、PR 分流与打包
 
 * **中小改动**：完成 §2 分流（及触发时的 §3 审查）后直接提交 `main` 并 `git push origin main`，随后跟踪 GitHub Actions CI（`gh run watch`）确认触发的 CI 作业全绿后再汇报完成。
-* **大改动或依赖变更**（> 5 个代码文件、净增 > 200 行或改 `Cargo.toml`/`Cargo.lock`/`apps/desktop/package*.json`）：切分支提交推送并 `gh pr create`，待所有触发的 CI 作业全绿后 `gh pr merge --squash --delete-branch`、同步本地 `main` 并确认 `main` CI 转绿。
+* **分支 + PR 触发条件**（净增 > 150 行、改动 > 4 个生产文件，或改动 `Cargo.toml`/`Cargo.lock`/`apps/desktop/package*.json`/跨平台基础设施与 CI）：切分支提交推送并 `gh pr create`，待所有触发的 CI 作业全绿后 `gh pr merge --squash --delete-branch`、同步本地 `main` 并确认 `main` CI 转绿。
 * **交付摘要与运行包**：汇报检查结果、白话审查摘要与提交/PR 链接；桌面运行包仅在整批应用生产代码改动最终收口或用户要求时按 `docs/development.md §3` 及 `AGENTS.local.md` 更新一次。
