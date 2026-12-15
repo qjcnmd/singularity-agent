@@ -2,19 +2,20 @@
 .SYNOPSIS
     Manage an isolated SINGULARITY_HOME + WebView2 CDP environment for wf-qa exploratory testing.
 .PARAMETER Action
-    prepare : create temp home/workspace Git fixture, copy config.json, pick free CDP port, write state JSON.
-    launch  : start singularity-desktop.exe (run with IsDaemon: true), wait for CDP ready, then Wait-Process.
+    prepare : verify build freshness, clean prior worktree QA process, create temp home/workspace Git fixture, copy config.json, pick free CDP port, write state JSON.
+    launch  : start singularity-desktop.exe (run with IsDaemon: true), retry CDP port bind up to 2 times on TOCTOU failure, wait for CDP ready, then Wait-Process.
+    status  : print current worktree QA state JSON and process liveness without modifying state.
     cleanup : terminate lingering desktop process, retry-delete temp dir (up to 12s), and remove state JSON.
 .PARAMETER StateFile
-    Optional path to the QA state JSON file (default: $env:TEMP\singularity-qa-state.json).
+    Optional path to the QA state JSON file (default: $env:TEMP\singularity-qa-state-<worktree-hash>.json).
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('prepare', 'launch', 'cleanup')]
+    [ValidateSet('prepare', 'launch', 'status', 'cleanup')]
     [string]$Action,
 
-    [string]$StateFile = (Join-Path $env:TEMP 'singularity-qa-state.json')
+    [string]$StateFile = ''
 )
 
 Set-StrictMode -Version Latest
@@ -22,6 +23,19 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+function Get-WorktreeHash([string]$RootPath) {
+    $normalized = [System.IO.Path]::GetFullPath($RootPath).TrimEnd('\', '/').Replace('\', '/').ToLowerInvariant()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalized)
+    $hashBytes = [System.Security.Cryptography.SHA256]::HashData($bytes)
+    return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()).Substring(0, 8)
+}
+
+$worktreeHash = Get-WorktreeHash $repoRoot
+$defaultSessionName = "qa-$worktreeHash"
+if (-not $StateFile) {
+    $StateFile = Join-Path $env:TEMP "singularity-qa-state-$worktreeHash.json"
+}
 
 function Write-Utf8File([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, $utf8NoBom)
@@ -37,11 +51,53 @@ function Get-FreeTcpPort {
     }
 }
 
+function Get-NewestFileUtc([string]$BaseDir, [scriptblock]$Filter = { $true }) {
+    if (-not (Test-Path -LiteralPath $BaseDir -PathType Container)) { return $null }
+    $newest = $null
+    foreach ($f in Get-ChildItem -Path $BaseDir -Recurse -File) {
+        if (-not (& $Filter $f)) { continue }
+        if ($null -eq $newest -or $f.LastWriteTimeUtc -gt $newest.LastWriteTimeUtc) {
+            $newest = $f
+        }
+    }
+    return $newest
+}
+
+function Stop-QaDesktopProcess([object]$PidValue) {
+    if ($null -eq $PidValue) { return }
+    $pidInt = 0
+    if (-not [int]::TryParse([string]$PidValue, [ref]$pidInt) -or $pidInt -le 0) { return }
+    $p = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
+    if ($p -and $p.ProcessName -like 'singularity-desktop*') {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        Wait-Process -Id $p.Id -Timeout 5 -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-QaDirWithRetry([string]$DirPath) {
+    if (-not $DirPath -or -not (Test-Path -LiteralPath $DirPath)) { return }
+    for ($i = 0; $i -lt 60; $i++) {
+        try {
+            Remove-Item -LiteralPath $DirPath -Recurse -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($i -eq 59) { throw "Failed to remove QA temp dir '$DirPath': $_" }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
 function Invoke-Prepare {
     $distIndex = Join-Path $repoRoot 'apps/desktop/dist/index.html'
     if (-not (Test-Path -LiteralPath $distIndex -PathType Leaf)) {
         throw "apps/desktop/dist/index.html is missing; run 'npm --prefix apps/desktop run build' first."
     }
+    $distTimeUtc = (Get-Item -LiteralPath $distIndex).LastWriteTimeUtc
+    $newestFrontend = Get-NewestFileUtc (Join-Path $repoRoot 'apps/desktop/src')
+    if ($null -ne $newestFrontend -and $newestFrontend.LastWriteTimeUtc -gt $distTimeUtc) {
+        throw "apps/desktop/dist/index.html is stale (older than $($newestFrontend.FullName)); run 'npm --prefix apps/desktop run build' first."
+    }
+
     Push-Location $repoRoot
     try {
         $metaRaw = (& cargo metadata --no-deps --locked --format-version 1) -join "`n"
@@ -54,14 +110,50 @@ function Invoke-Prepare {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Desktop debug binary missing: $exe; run 'cargo build -p app --bin singularity-desktop --locked' first."
     }
+    $exeTimeUtc = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
+    $newestCrate = Get-NewestFileUtc (Join-Path $repoRoot 'crates') {
+        param($f)
+        $rel = $f.FullName.Replace('\', '/')
+        if ($rel -match '/(tests|gen)/') { return $false }
+        $f.Extension -eq '.rs' -or $f.Name -in @('Cargo.toml', 'tauri.conf.json')
+    }
+    if ($null -ne $newestCrate -and $newestCrate.LastWriteTimeUtc -gt $exeTimeUtc) {
+        throw "Desktop debug binary is stale ($exe is older than $($newestCrate.FullName)); run 'cargo build -p app --bin singularity-desktop --locked' first."
+    }
+    if ($distTimeUtc -gt $exeTimeUtc) {
+        throw "Desktop debug binary is stale ($exe is older than $distIndex); run 'cargo build -p app --bin singularity-desktop --locked' first."
+    }
 
-    $srcConfig = Join-Path $env:USERPROFILE '.singularity\config.json'
-    if (-not (Test-Path -LiteralPath $srcConfig -PathType Leaf)) {
-        throw "User model config not found: $srcConfig"
+    if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
+        try {
+            $prevState = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
+            Stop-QaDesktopProcess $prevState.pid
+            Remove-QaDirWithRetry ([string]$prevState.qaRoot)
+        } catch {
+            Write-Warning "Failed to clean previous QA state '$StateFile': $_"
+        }
+        Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $srcConfig = $null
+    if ($env:SINGULARITY_HOME) {
+        $envConfig = Join-Path $env:SINGULARITY_HOME 'config.json'
+        if (Test-Path -LiteralPath $envConfig -PathType Leaf) {
+            $srcConfig = $envConfig
+        }
+    }
+    if (-not $srcConfig) {
+        $fallbackConfig = Join-Path $env:USERPROFILE '.singularity\config.json'
+        if (Test-Path -LiteralPath $fallbackConfig -PathType Leaf) {
+            $srcConfig = $fallbackConfig
+        }
+    }
+    if (-not $srcConfig) {
+        throw "User model config not found in `$env:SINGULARITY_HOME\config.json or $(Join-Path $env:USERPROFILE '.singularity\config.json')"
     }
 
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $qaRoot = Join-Path $env:TEMP "singularity-qa-$id"
+    $qaRoot = Join-Path $env:TEMP "singularity-qa-$worktreeHash-$id"
     $qaHome = Join-Path $qaRoot 'home'
     $qaWs = Join-Path $qaRoot 'workspace'
     [void][System.IO.Directory]::CreateDirectory($qaHome)
@@ -90,13 +182,15 @@ export function clampPercent(value) {
     }
 
     $state = [ordered]@{
-        id     = $id
-        port   = Get-FreeTcpPort
-        exe    = $exe
-        qaRoot = $qaRoot
-        qaHome = $qaHome
-        qaWs   = $qaWs
-        pid    = $null
+        id          = $id
+        sessionName = $defaultSessionName
+        stateFile   = $StateFile
+        port        = Get-FreeTcpPort
+        exe         = $exe
+        qaRoot      = $qaRoot
+        qaHome      = $qaHome
+        qaWs        = $qaWs
+        pid         = $null
     }
     $json = $state | ConvertTo-Json -Depth 4
     Write-Utf8File $StateFile $json
@@ -108,64 +202,101 @@ function Invoke-Launch {
         throw "State file not found: $StateFile; run '-Action prepare' first."
     }
     $state = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
-    $env:SINGULARITY_HOME = [string]$state.qaHome
-    $env:SINGULARITY_CDP_PORT = [string]$state.port
+    $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
+    Stop-QaDesktopProcess $state.pid
 
-    $proc = Start-Process -FilePath ([string]$state.exe) -PassThru
-    $state.pid = $proc.Id
-    Write-Utf8File $StateFile ($state | ConvertTo-Json -Depth 4)
-
-    $cdpUrl = "http://127.0.0.1:$($state.port)/json/list"
-    $deadline = (Get-Date).AddSeconds(30)
-    $ready = $false
-    while ((Get-Date) -lt $deadline) {
-        if ($proc.HasExited) {
-            throw "singularity-desktop.exe exited early with code $($proc.ExitCode)."
+    $maxAttempts = 3
+    $proc = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        if ($attempt -gt 1) {
+            $state.port = Get-FreeTcpPort
         }
-        try {
-            $resp = Invoke-RestMethod -Uri $cdpUrl -TimeoutSec 2
-            if (@($resp) | Where-Object { $_.url -like 'https://tauri.localhost/*' }) {
-                $ready = $true
+        $env:SINGULARITY_HOME = [string]$state.qaHome
+        $env:SINGULARITY_CDP_PORT = [string]$state.port
+
+        $proc = Start-Process -FilePath ([string]$state.exe) -PassThru
+        $state.pid = $proc.Id
+        Write-Utf8File $StateFile ($state | ConvertTo-Json -Depth 4)
+
+        $cdpUrl = "http://127.0.0.1:$($state.port)/json/list"
+        $deadline = (Get-Date).AddSeconds(30)
+        $ready = $false
+        $failReason = "Timed out waiting for WebView2 CDP at $cdpUrl."
+        while ((Get-Date) -lt $deadline) {
+            if ($proc.HasExited) {
+                $failReason = "singularity-desktop.exe exited early with code $($proc.ExitCode)."
                 break
             }
-        } catch {
-            # WebView2 CDP not listening yet
+            try {
+                $resp = Invoke-RestMethod -Uri $cdpUrl -TimeoutSec 2
+                if (@($resp) | Where-Object { $_.url -like 'https://tauri.localhost/*' }) {
+                    $ready = $true
+                    break
+                }
+            } catch {
+                # WebView2 CDP not listening yet
+            }
+            Start-Sleep -Milliseconds 250
         }
-        Start-Sleep -Milliseconds 250
+        if ($ready) {
+            Write-Host "QA_READY sessionName=$sessionName port=$($state.port) pid=$($proc.Id) qaRoot=$($state.qaRoot)"
+            Wait-Process -Id $proc.Id
+            return
+        }
+        if (-not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+        }
+        if ($attempt -lt $maxAttempts) {
+            Write-Warning "Desktop CDP launch attempt $attempt/$maxAttempts failed on port $($state.port) ($failReason); retrying with a fresh port..."
+        } else {
+            throw $failReason
+        }
     }
-    if (-not $ready) {
-        if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-        throw "Timed out waiting for WebView2 CDP at $cdpUrl."
+}
+
+function Invoke-Status {
+    if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
+        $empty = [ordered]@{
+            sessionName = $defaultSessionName
+            stateFile   = $StateFile
+            exists      = $false
+            running     = $false
+        }
+        Write-Output ($empty | ConvertTo-Json -Depth 4)
+        return
     }
-    Write-Host "QA_READY port=$($state.port) pid=$($proc.Id) qaRoot=$($state.qaRoot)"
-    Wait-Process -Id $proc.Id
+    $state = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
+    $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
+    $running = $false
+    if ($null -ne $state.pid) {
+        $p = Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -like 'singularity-desktop*') { $running = $true }
+    }
+    $report = [ordered]@{
+        sessionName = $sessionName
+        stateFile   = $StateFile
+        exists      = $true
+        running     = $running
+        port        = $state.port
+        pid         = $state.pid
+        qaRoot      = $state.qaRoot
+        qaHome      = $state.qaHome
+        qaWs        = $state.qaWs
+    }
+    Write-Output ($report | ConvertTo-Json -Depth 4)
 }
 
 function Invoke-Cleanup {
     if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
-        Write-Host "QA_CLEANED state_exists=False (already clean)"
+        Write-Host "QA_CLEANED sessionName=$defaultSessionName state_exists=False (already clean)"
         return
     }
     $state = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
-    if ($null -ne $state.pid) {
-        $p = Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue
-        if ($p) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            Wait-Process -Id $p.Id -Timeout 5 -ErrorAction SilentlyContinue
-        }
-    }
+    $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
+    Stop-QaDesktopProcess $state.pid
     $qaRoot = [string]$state.qaRoot
-    if ($qaRoot -and (Test-Path -LiteralPath $qaRoot)) {
-        for ($i = 0; $i -lt 60; $i++) {
-            try {
-                Remove-Item -LiteralPath $qaRoot -Recurse -Force -ErrorAction Stop
-                break
-            } catch {
-                if ($i -eq 59) { throw "Failed to remove QA temp dir '$qaRoot': $_" }
-                Start-Sleep -Milliseconds 200
-            }
-        }
-    }
+    Remove-QaDirWithRetry $qaRoot
     Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
 
     Push-Location $repoRoot
@@ -177,11 +308,12 @@ function Invoke-Cleanup {
     } finally {
         Pop-Location
     }
-    Write-Host "QA_CLEANED qaRoot_exists=$(Test-Path -LiteralPath $qaRoot) state_exists=$(Test-Path -LiteralPath $StateFile)"
+    Write-Host "QA_CLEANED sessionName=$sessionName qaRoot_exists=$(Test-Path -LiteralPath $qaRoot) state_exists=$(Test-Path -LiteralPath $StateFile)"
 }
 
 switch ($Action) {
     'prepare' { Invoke-Prepare }
     'launch'  { Invoke-Launch }
+    'status'  { Invoke-Status }
     'cleanup' { Invoke-Cleanup }
 }

@@ -71,6 +71,7 @@ impl Drop for TestEnv {
 }
 
 pub(crate) struct BackendClient {
+    home: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
     next_id: u64,
@@ -141,6 +142,7 @@ impl BackendClient {
         });
 
         let mut client = Self {
+            home: home.to_path_buf(),
             child,
             stdin: Some(stdin),
             next_id: 0,
@@ -157,6 +159,25 @@ impl BackendClient {
 
     pub(crate) fn stderr_text(&self) -> String {
         self.stderr.lock().expect("stderr lock").clone()
+    }
+
+    pub(crate) fn log_tail(&self, max_lines: usize) -> String {
+        let log_path = self.home.join("logs").join("singularity.log");
+        match std::fs::read_to_string(&log_path) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                if lines.is_empty() {
+                    return "<empty singularity.log>".to_string();
+                }
+                let start = lines.len().saturating_sub(max_lines);
+                lines[start..].join("\n")
+            }
+            Err(err) => format!("<unavailable {}: {err}>", log_path.display()),
+        }
+    }
+
+    fn diagnostics(&self) -> String {
+        format!("stderr:\n{}\nsingularity.log (last 80 lines):\n{}", self.stderr_text(), self.log_tail(80))
     }
 
     pub(crate) async fn rpc_send(&mut self, method: &str, params: Value) -> oneshot::Receiver<Value> {
@@ -183,8 +204,8 @@ impl BackendClient {
         let rx = self.rpc_send(method, params).await;
         tokio::time::timeout(DEFAULT_TIMEOUT, rx)
             .await
-            .unwrap_or_else(|_| panic!("RPC {method} timed out; stderr:\n{}", self.stderr_text()))
-            .unwrap_or_else(|_| panic!("RPC {method} channel closed; stderr:\n{}", self.stderr_text()))
+            .unwrap_or_else(|_| panic!("RPC {method} timed out;\n{}", self.diagnostics()))
+            .unwrap_or_else(|_| panic!("RPC {method} channel closed;\n{}", self.diagnostics()))
     }
 
     pub(crate) async fn rpc_ok(&mut self, method: &str, params: Value) -> Value {
@@ -192,8 +213,8 @@ impl BackendClient {
         assert_eq!(
             response.get("type").and_then(Value::as_str),
             Some("success"),
-            "RPC {method} failed: {response}; stderr:\n{}",
-            self.stderr_text()
+            "RPC {method} failed: {response};\n{}",
+            self.diagnostics()
         );
         response.get("result").cloned().unwrap_or(Value::Null)
     }
@@ -231,13 +252,13 @@ impl BackendClient {
                 .await
                 .unwrap_or_else(|_| {
                     panic!(
-                        "timed out waiting for stream event; buffered={:?}; stderr:\n{}",
+                        "timed out waiting for stream event; buffered={:?};\n{}",
                         self.buffered_events,
-                        self.stderr_text()
+                        self.diagnostics()
                     )
                 })
                 .unwrap_or_else(|| {
-                    panic!("backend event stream ended unexpectedly; stderr:\n{}", self.stderr_text())
+                    panic!("backend event stream ended unexpectedly;\n{}", self.diagnostics())
                 });
             let matched = pred(&frame);
             self.buffered_events.push(frame.clone());
@@ -259,9 +280,9 @@ impl BackendClient {
         drop(self.stdin.take());
         let status = tokio::time::timeout(DEFAULT_TIMEOUT, self.child.wait())
             .await
-            .expect("backend graceful exit timeout")
+            .unwrap_or_else(|_| panic!("backend graceful exit timeout;\n{}", self.diagnostics()))
             .expect("wait backend exit");
-        assert!(status.success(), "backend exited with {status}; stderr:\n{}", self.stderr_text());
+        assert!(status.success(), "backend exited with {status};\n{}", self.diagnostics());
     }
 
     #[expect(clippy::too_many_arguments, reason = "test harness RPC builder helper")]

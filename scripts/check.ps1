@@ -41,7 +41,10 @@ function Test-ProdSourcePath([string]$RelPath) {
     $p = $RelPath.Replace('\', '/')
     if ($p -match '(^|/)(tests|e2e|node_modules|dist)(/|$)') { return $false }
     ($p -match '^crates/[^/]+/src/.+\.rs$' -and $p -notmatch '(^|/)property_tests\.rs$') -or
+        ($p -eq 'crates/app/build.rs') -or
+        ($p -eq 'crates/protocol/examples/export_types.rs') -or
         ($p -match '^apps/desktop/src/.+\.(ts|tsx)$' -and $p -ne 'apps/desktop/src/protocol.generated.ts') -or
+        ($p -eq 'apps/desktop/vite.config.ts') -or
         ($p -match '^apps/desktop/src/styles/.+\.css$') -or
         ($p -match '^scripts/.+\.ps1$')
 }
@@ -70,6 +73,76 @@ function Test-BusinessPath([string]$RelPath) {
     $p -match '^(crates|apps/desktop)/'
 }
 
+function Test-DepOrCiPath([string]$RelPath) {
+    if (-not $RelPath) { return $false }
+    $p = $RelPath.Replace('\', '/')
+    ($p -match '(^|/)Cargo\.(toml|lock)$') -or
+        ($p -match '^apps/desktop/package(-lock)?\.json$') -or
+        ($p -match '^\.github/workflows/.+')
+}
+
+function Test-HighRiskPath([string]$RelPath) {
+    if (-not $RelPath) { return $false }
+    $p = $RelPath.Replace('\', '/')
+    (Test-DepOrCiPath $p) -or
+        ($p -match '^crates/protocol/') -or
+        ($p -match '^crates/app/src/(gui|desktop|runtime)/') -or
+        ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
+        ($p -match '^crates/agent/src/tools/bash/') -or
+        ($p -match '^crates/mcp/src/') -or
+        ($p -match '^scripts/.+\.ps1$')
+}
+
+function Get-GitDiffBase([string]$HeadSha) {
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if ($env:GITHUB_BASE_REF) {
+        $baseRef = $env:GITHUB_BASE_REF.Trim()
+        if ($baseRef) {
+            $candidates.Add("origin/$baseRef")
+            $candidates.Add($baseRef)
+        }
+    }
+    $candidates.Add('origin/main')
+
+    $foundNamedBase = $false
+    foreach ($ref in $candidates) {
+        $null = & git rev-parse --verify $ref 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $foundNamedBase = $true
+            $mb = (& git merge-base $ref HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $mb) {
+                $mbSha = ([string]$mb).Trim()
+                if ($mbSha -cne $HeadSha) {
+                    return [pscustomobject]@{
+                        Base         = $mbSha
+                        DeltaLabel   = "Branch/unpushed delta vs $ref"
+                        TestDeltaRef = $ref
+                    }
+                }
+            }
+            break
+        }
+    }
+
+    if (-not $foundNamedBase) {
+        $prev = (& git rev-parse --verify 'HEAD~1' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $prev) {
+            return [pscustomobject]@{
+                Base         = ([string]$prev).Trim()
+                DeltaLabel   = 'Fallback delta vs HEAD~1 (shallow/no base ref)'
+                TestDeltaRef = 'HEAD~1'
+            }
+        }
+    }
+
+    $global:LASTEXITCODE = 0
+    return [pscustomobject]@{
+        Base         = 'HEAD'
+        DeltaLabel   = 'Working-tree delta vs HEAD'
+        TestDeltaRef = 'HEAD'
+    }
+}
+
 function Get-RepoRelativePath([string]$BaseDir, [string]$FullPath) {
     $prefix = $BaseDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     if ($FullPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -86,7 +159,7 @@ function Invoke-SizeCheck {
     $batchFileWarnCount = 20
     $batchNetWarnLines = 500
 
-    $roots = @('crates', 'apps/desktop/src', 'scripts')
+    $roots = @(@('crates', 'apps/desktop/src', 'apps/desktop/vite.config.ts', 'scripts') | Where-Object { Test-Path -LiteralPath $_ })
     $files = @(Get-ChildItem -Path $roots -Recurse -File | ForEach-Object {
         $rel = Get-RepoRelativePath $repoRoot $_.FullName
         if (Test-ProdSourcePath $rel) {
@@ -114,26 +187,16 @@ function Invoke-SizeCheck {
 
     $net = 0; $testNet = 0; $changedProdFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $hasBusinessChange = $false; $hasWorkflowChange = $false
+    $hasHighRiskChange = $false; $hasDepOrCiChange = $false
 
     if (Get-Command git -ErrorAction SilentlyContinue) {
         $headRef = (& git rev-parse --verify HEAD 2>$null)
         if ($LASTEXITCODE -eq 0 -and $headRef) {
             $headSha = ([string]$headRef).Trim()
-            $diffBase = 'HEAD'
-            $deltaLabel = 'Working-tree delta vs HEAD'
-            $testDeltaRef = 'HEAD'
-            $null = & git rev-parse --verify origin/main 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $mb = (& git merge-base origin/main HEAD 2>$null)
-                if ($LASTEXITCODE -eq 0 -and $mb) {
-                    $mbSha = ([string]$mb).Trim()
-                    if ($mbSha -cne $headSha) {
-                        $diffBase = $mbSha
-                        $deltaLabel = 'Branch/unpushed delta vs origin/main'
-                        $testDeltaRef = 'origin/main'
-                    }
-                }
-            }
+            $baseInfo = Get-GitDiffBase $headSha
+            $diffBase = $baseInfo.Base
+            $deltaLabel = $baseInfo.DeltaLabel
+            $testDeltaRef = $baseInfo.TestDeltaRef
             $gitOpts = @('-c', 'core.quotepath=false', '-c', 'core.safecrlf=false')
             $ins = 0; $del = 0; $newFiles = 0
             $testIns = 0; $testDel = 0; $newTestFiles = 0
@@ -143,6 +206,8 @@ function Invoke-SizeCheck {
                 $rel = $parts[2]
                 if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
                 if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
+                if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
+                if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
                 if ($parts[0] -match '^\d+$') {
                     if (Test-ProdSourcePath $rel) {
                         $ins += [int]$parts[0]; $del += [int]$parts[1]
@@ -159,6 +224,8 @@ function Invoke-SizeCheck {
             foreach ($rel in @(& git @gitOpts ls-files --others --exclude-standard)) {
                 if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
                 if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
+                if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
+                if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
                 if (Test-ProdSourcePath $rel) {
                     $newFiles++
                     $null = $changedProdFiles.Add($rel)
@@ -207,11 +274,18 @@ function Invoke-SizeCheck {
         Write-Host "  Warning: Mixed business code and workflow/rule changes (AGENTS.md / scripts / .agents / .github/workflows); keep single-topic commits separate." -ForegroundColor Yellow
     }
 
+    $reviewRequired = $hasHighRiskChange -or ($net -gt 100) -or ($changedProdFiles.Count -gt 3)
+    $prRequired = $hasDepOrCiChange -or ($net -gt 150) -or ($changedProdFiles.Count -gt 4)
+    $reviewFlag = if ($reviewRequired) { 'true' } else { 'false' }
+    $prFlag = if ($prRequired) { 'true' } else { 'false' }
+    Write-Host "GATE_DECISION: review_required=$reviewFlag pr_required=$prFlag"
+
     $overLimit = @($files | Where-Object { $_.Lines -gt $maxLines } | Sort-Object Lines -Descending)
     if ($overLimit.Count -gt 0) {
         foreach ($item in $overLimit) {
             Write-Host "  $($item.Path) ($($item.Lines) > $maxLines)" -ForegroundColor Red
         }
+        Write-Host "  FIX FOR AGENT: Split oversized file(s) along cohesive module/responsibility boundaries rather than mechanically compacting formatting." -ForegroundColor Yellow
         throw "Production source files exceed $maxLines-line hard limit ($($overLimit.Count) file(s))."
     }
 }
@@ -243,11 +317,11 @@ function Invoke-WorkspaceDagCheck {
         $allowed = @($allowedEdges[$name])
         $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         foreach ($dep in @($pkg.dependencies)) {
-            if ($null -ne $dep.kind -and $dep.kind -ne 'normal') { continue }
             $depName = [string]$dep.name
-            if ($workspaceNames.Contains($depName) -and $seen.Add($depName) -and ($depName -cnotin $allowed)) {
+            $depKind = if ($null -ne $dep.kind -and [string]$dep.kind) { [string]$dep.kind } else { 'normal' }
+            if ($workspaceNames.Contains($depName) -and $seen.Add("${depName}|${depKind}") -and ($depName -cnotin $allowed)) {
                 $allowedText = if ($allowed.Count -gt 0) { $allowed -join ', ' } else { 'none' }
-                $violations.Add("forbidden workspace dependency: $name -> $depName (allowed: $allowedText)")
+                $violations.Add("forbidden workspace $depKind dependency: $name -> $depName (allowed: $allowedText)")
             }
         }
     }
@@ -258,6 +332,7 @@ function Invoke-WorkspaceDagCheck {
     }
     if ($violations.Count -gt 0) {
         foreach ($v in $violations) { Write-Host "  $v" -ForegroundColor Red }
+        Write-Host "  FIX FOR AGENT: Respect workspace DAG (app -> agent -> {model, mcp} -> {app_core, protocol}) across normal, dev, and build dependencies; move shared types to protocol or app_core." -ForegroundColor Yellow
         throw "Workspace crate-DAG check failed ($($violations.Count) violation(s))."
     }
     Write-Host "  Workspace crate DAG verified ($($workspaceNames.Count) crates)"
@@ -286,8 +361,44 @@ function Invoke-IdentityParityCheck {
     Write-Host "  Cross-language identity constants verified ($($pairs.Count) pairs)"
 }
 
+function ConvertTo-GfmHeadingSlug([string]$Heading) {
+    $text = $Heading.Trim()
+    $text = [regex]::Replace($text, '\[([^\]]+)\]\([^)]*\)', '$1')
+    $text = [regex]::Replace($text, '<[^>]+>', '')
+    $text = $text -replace '[`*_~]', ''
+    $text = $text.Trim().ToLowerInvariant()
+    $text = [regex]::Replace($text, '[^\p{L}\p{N}\s_-]', '')
+    return ($text -replace ' ', '-')
+}
+
+function Get-MarkdownHeadingSlugs([string]$FilePath) {
+    $slugs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $counts = @{}
+    $inFence = $false
+    foreach ($line in [System.IO.File]::ReadAllLines($FilePath)) {
+        if ($line -match '^\s{0,3}(`{3,}|~{3,})') {
+            $inFence = -not $inFence
+            continue
+        }
+        if ($inFence) { continue }
+        $hm = [regex]::Match($line, '^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$')
+        if (-not $hm.Success) { continue }
+        $baseSlug = ConvertTo-GfmHeadingSlug $hm.Groups[1].Value
+        if (-not $baseSlug) { continue }
+        if ($counts.ContainsKey($baseSlug)) {
+            $counts[$baseSlug]++
+            $null = $slugs.Add("$baseSlug-$($counts[$baseSlug])")
+        } else {
+            $counts[$baseSlug] = 0
+            $null = $slugs.Add($baseSlug)
+        }
+    }
+    return $slugs
+}
+
 function Invoke-DocMapParityCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
+    $hasReviewSchemaError = $false
 
     $archPath = Join-Path $repoRoot 'architecture.html'
     $archLines = [System.IO.File]::ReadAllLines($archPath)
@@ -316,17 +427,38 @@ function Invoke-DocMapParityCheck {
     if (Test-Path -LiteralPath $skillsDir -PathType Container) {
         $mdFiles += @(Get-ChildItem -Path $skillsDir -Filter '*.md' -Recurse -File | ForEach-Object { $_.FullName })
     }
+    $slugCache = @{}
     foreach ($mf in $mdFiles) {
         $baseDir = Split-Path -Parent $mf
         $relMd = Get-RepoRelativePath $repoRoot $mf
         $mdLines = [System.IO.File]::ReadAllLines($mf)
+        $inFence = $false
         for ($i = 0; $i -lt $mdLines.Length; $i++) {
-            foreach ($m in [regex]::Matches($mdLines[$i], '\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)')) {
+            if ($mdLines[$i] -match '^\s{0,3}(`{3,}|~{3,})') {
+                $inFence = -not $inFence
+                continue
+            }
+            if ($inFence) { continue }
+            $scanLine = [regex]::Replace($mdLines[$i], '`[^`]*`', '')
+            foreach ($m in [regex]::Matches($scanLine, '\[[^\]]+\]\(([^)#]*)(?:#([^)]+))?\)')) {
                 $target = $m.Groups[1].Value.Trim()
+                $anchor = if ($m.Groups[2].Success) { $m.Groups[2].Value.Trim() } else { '' }
+                if (-not $target -and -not $anchor) { continue }
                 if ($target -match '^(?:https?://|mailto:|file://)') { continue }
-                $resolved = [System.IO.Path]::GetFullPath((Join-Path $baseDir $target))
-                if (-not (Test-Path -LiteralPath $resolved)) {
+                $resolved = if ($target) { [System.IO.Path]::GetFullPath((Join-Path $baseDir $target)) } else { [System.IO.Path]::GetFullPath($mf) }
+                if ($target -and -not (Test-Path -LiteralPath $resolved)) {
                     $issues.Add("${relMd}:$($i + 1) has broken relative link '$target'")
+                    continue
+                }
+                if ($anchor -and $resolved.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+                    $cacheKey = $resolved.ToLowerInvariant()
+                    if (-not $slugCache.ContainsKey($cacheKey)) {
+                        $slugCache[$cacheKey] = Get-MarkdownHeadingSlugs $resolved
+                    }
+                    $decodedAnchor = [System.Uri]::UnescapeDataString($anchor).ToLowerInvariant()
+                    if (-not $slugCache[$cacheKey].Contains($decodedAnchor)) {
+                        $issues.Add("${relMd}:$($i + 1) has broken anchor '#$anchor' in '$(Get-RepoRelativePath $repoRoot $resolved)'")
+                    }
                 }
             }
         }
@@ -336,31 +468,57 @@ function Invoke-DocMapParityCheck {
     $recentReviewCount = 0
     if (Test-Path -LiteralPath $reviewsDir -PathType Container) {
         $cutoff = (Get-Date).AddHours(-2)
-        foreach ($rf in @(Get-ChildItem -Path $reviewsDir -Filter '*.md' -File | Where-Object { $_.LastWriteTime -ge $cutoff })) {
+        $shortHead = ''
+        if (Get-Command git -ErrorAction SilentlyContinue) {
+            $rawHead = (& git rev-parse --short HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $rawHead) { $shortHead = ([string]$rawHead).Trim() }
+            $global:LASTEXITCODE = 0
+        }
+        $scopedReviews = @(Get-ChildItem -Path $reviewsDir -Filter '*.md' -File | Where-Object {
+            ($_.LastWriteTime -ge $cutoff) -or
+                ($shortHead -and ($_.Name -match "(?:^|[_-])$([regex]::Escape($shortHead))(?:[_-]|\.md$)"))
+        })
+        foreach ($rf in $scopedReviews) {
             $recentReviewCount++
             $relRf = Get-RepoRelativePath $repoRoot $rf.FullName
             $rfText = [System.IO.File]::ReadAllText($rf.FullName).Replace("`r`n", "`n")
             $fmMatch = [regex]::Match($rfText, '(?ms)\A---\n(.*?)\n---\n')
-            if (-not $fmMatch.Success -or
-                $fmMatch.Groups[1].Value -notmatch '(?m)^ts:\s*\S' -or
-                $fmMatch.Groups[1].Value -notmatch '(?m)^reviewer:\s*\S' -or
-                $fmMatch.Groups[1].Value -notmatch '(?m)^verdict:\s*\S') {
-                $issues.Add("$relRf is missing required YAML frontmatter (ts/reviewer/verdict)")
+            $requiredFm = @('ts', 'reviewer', 'model', 'kind', 'round', 'head', 'verdict')
+            $missingFm = @()
+            if (-not $fmMatch.Success) {
+                $missingFm = $requiredFm
+            } else {
+                foreach ($key in $requiredFm) {
+                    if ($fmMatch.Groups[1].Value -notmatch "(?m)^${key}:\s*\S") { $missingFm += $key }
+                }
+            }
+            if ($missingFm.Count -gt 0) {
+                $issues.Add("$relRf is missing required YAML frontmatter field(s): $($missingFm -join ', ')")
+                $hasReviewSchemaError = $true
             }
             if ($rfText -notmatch '(?m)^# Review Brief\b') {
                 $issues.Add("$relRf is missing '# Review Brief' section")
+                $hasReviewSchemaError = $true
+            }
+            if ($rfText -notmatch '(?m)^# Review Report\b') {
+                $issues.Add("$relRf is missing '# Review Report' section")
+                $hasReviewSchemaError = $true
             }
             if ($rfText -notmatch '(?m)^## Verdict\b') {
                 $issues.Add("$relRf is missing '## Verdict' section")
+                $hasReviewSchemaError = $true
             }
         }
     }
 
     if ($issues.Count -gt 0) {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
+        if ($hasReviewSchemaError) {
+            Write-Host "  FIX FOR AGENT: Ensure scoped .reviews/*.md files include YAML frontmatter (ts, reviewer, model, kind, round, head, verdict) plus '# Review Brief', '# Review Report', and '## Verdict' headings." -ForegroundColor Yellow
+        }
         throw "Documentation/map parity check failed ($($issues.Count) issue(s))."
     }
-    $reviewNote = if ($recentReviewCount -gt 0) { ", $recentReviewCount recent review(s)" } else { '' }
+    $reviewNote = if ($recentReviewCount -gt 0) { ", $recentReviewCount scoped review(s)" } else { '' }
     Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs$reviewNote)"
 }
 
@@ -407,25 +565,41 @@ function Invoke-VersionAndSchemaPinCheck {
     Write-Host "  Version (0.1.0), SQLite schema (v1), and KaTeX/Mermaid exact pins verified"
 }
 
+function Get-LineNumberAt([string]$Text, [int]$Index) {
+    if ($Index -le 0) { return 1 }
+    return ([regex]::Matches($Text.Substring(0, $Index), "`n").Count + 1)
+}
+
 function Invoke-CssMotionGuardCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
     $cssDir = Join-Path $repoRoot 'apps/desktop/src/styles'
     $cssFiles = @(Get-ChildItem -Path $cssDir -Filter '*.css' -File | Sort-Object Name)
+    $transitionAllPattern = '(?i)(?<![A-Za-z0-9_-])transition(?:-property)?\s*:[^;{}]*?(?<![A-Za-z0-9_-])all(?![A-Za-z0-9_-])'
+    $scaleFuncZeroPattern = '(?i)(?<![A-Za-z0-9_-])scale(?:[xyz]|3d)?\(\s*(?:[^)]*,\s*)?(?:0+(?:\.0+)?|\.0+)%?(?:\s*,|\s*\))'
+    $scalePropZeroPattern = '(?i)(?<![A-Za-z0-9_-])scale\s*:\s*(?:[^;{}]*\s+)?(?:0+(?:\.0+)?|\.0+)%?(?=\s|[;}]|$)'
     foreach ($cf in $cssFiles) {
         $rel = Get-RepoRelativePath $repoRoot $cf.FullName
-        $lines = [System.IO.File]::ReadAllLines($cf.FullName)
-        for ($i = 0; $i -lt $lines.Length; $i++) {
-            $line = [regex]::Replace($lines[$i], '/\*.*?\*/', '')
-            if ($line -match '(?i)\btransition\s*:\s*all\b') {
-                $issues.Add("${rel}:$($i + 1) forbids 'transition: all'; transition explicit properties instead.")
-            }
-            if ($line -match '(?i)\bscale\(\s*0\s*\)') {
-                $issues.Add("${rel}:$($i + 1) forbids 'scale(0)'; animate from a non-zero scale (e.g. 0.95) with opacity instead.")
-            }
+        $raw = [System.IO.File]::ReadAllText($cf.FullName).Replace("`r`n", "`n")
+        $stripped = [regex]::Replace($raw, '/\*[\s\S]*?\*/', {
+            param($m)
+            "`n" * ([regex]::Matches($m.Value, "`n").Count)
+        })
+        foreach ($m in [regex]::Matches($stripped, $transitionAllPattern)) {
+            $lineNo = Get-LineNumberAt $stripped $m.Index
+            $issues.Add("${rel}:${lineNo} forbids 'transition: all'; transition explicit properties instead.")
+        }
+        foreach ($m in [regex]::Matches($stripped, $scaleFuncZeroPattern)) {
+            $lineNo = Get-LineNumberAt $stripped $m.Index
+            $issues.Add("${rel}:${lineNo} forbids zero scale ('$($m.Value.Trim())'); animate from a non-zero scale (e.g. 0.95) with opacity instead.")
+        }
+        foreach ($m in [regex]::Matches($stripped, $scalePropZeroPattern)) {
+            $lineNo = Get-LineNumberAt $stripped $m.Index
+            $issues.Add("${rel}:${lineNo} forbids zero 'scale' property ('$($m.Value.Trim())'); animate from a non-zero scale (e.g. 0.95) with opacity instead.")
         }
     }
     if ($issues.Count -gt 0) {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
+        Write-Host "  FIX FOR AGENT: Replace 'transition: all' with explicit CSS properties (e.g. opacity, transform, background-color) and animate scale from a non-zero value (e.g. 0.95) with opacity instead of 0." -ForegroundColor Yellow
         throw "CSS motion guard check failed ($($issues.Count) issue(s))."
     }
     Write-Host "  CSS motion guard verified ($($cssFiles.Count) stylesheets)"
@@ -436,15 +610,7 @@ function Test-CargoManifestOrLockChanged {
     $headRef = (& git rev-parse --verify HEAD 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $headRef) { return $false }
     $headSha = ([string]$headRef).Trim()
-    $diffBase = 'HEAD'
-    $null = & git rev-parse --verify origin/main 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $mb = (& git merge-base origin/main HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $mb) {
-            $mbSha = ([string]$mb).Trim()
-            if ($mbSha -cne $headSha) { $diffBase = $mbSha }
-        }
-    }
+    $diffBase = (Get-GitDiffBase $headSha).Base
     $changed = @(& git -c core.quotepath=false diff --name-only $diffBase 2>$null) +
         @(& git -c core.quotepath=false ls-files --others --exclude-standard 2>$null)
     $global:LASTEXITCODE = 0
@@ -555,9 +721,16 @@ try {
         Invoke-Step 'Run Rust workspace tests' {
             cargo test --workspace --locked
         }
-        if ((Test-CargoManifestOrLockChanged) -and (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
-            Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
-                cargo deny --workspace --all-features --locked check advisories bans licenses sources
+        $cargoDepsChanged = Test-CargoManifestOrLockChanged
+        if ($cargoDepsChanged -or $Scope -eq 'rust') {
+            if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
+                if ($cargoDepsChanged) {
+                    Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
+                        cargo deny --workspace --all-features --locked check advisories bans licenses sources
+                    }
+                }
+            } else {
+                Write-Host "  Warning: 'cargo-deny' is not installed; skipping local supply-chain check (CI enforces it). Install with: cargo install cargo-deny --locked" -ForegroundColor Yellow
             }
         }
     }

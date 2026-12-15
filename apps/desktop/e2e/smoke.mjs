@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -96,11 +96,52 @@ function createIsolatedEnv(root, baseUrl) {
   return { home, workspace }
 }
 
-async function launchWindow({ executable, home }, newWorkspace) {
+function pushRing(buffer, entry, limit) {
+  buffer.push(entry)
+  if (buffer.length > limit) buffer.splice(0, buffer.length - limit)
+}
+
+async function saveFailureArtifacts({ page, consoleEvents, mock, home, error }) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const artifactDir = resolve(desktopDir, '..', '..', 'outputs', 'e2e-failures', `${stamp}-${process.pid}`)
+  mkdirSync(artifactDir, { recursive: true })
+  if (page && !page.isClosed()) {
+    await page.screenshot({ path: join(artifactDir, 'failure.png'), timeout: 5_000 }).catch(err => {
+      writeFileSync(join(artifactDir, 'screenshot-error.txt'), String(err), 'utf8')
+    })
+    const aria = await page.locator('body').ariaSnapshot({ timeout: 5_000 }).catch(err => `<ariaSnapshot failed: ${err}>`)
+    const dom = await page.evaluate(() => ({
+      title: document.title,
+      url: location.href,
+      activeTag: document.activeElement?.tagName ?? null,
+      textSample: (document.body?.innerText ?? '').slice(0, 8_000),
+    })).catch(err => ({ evalError: String(err) }))
+    writeFileSync(join(artifactDir, 'dom-snapshot.txt'), `=== ARIA SNAPSHOT ===\n${aria}\n\n=== DOM SUMMARY ===\n${JSON.stringify(dom, null, 2)}\n`, 'utf8')
+  }
+  const recentMockRequests = mock.requests().slice(-20).map(req => ({
+    method: req.method,
+    url: req.url,
+    messageCount: Array.isArray(req.body?.messages) ? req.body.messages.length : null,
+    rawPreview: req.raw.slice(0, 1_500),
+  }))
+  writeFileSync(join(artifactDir, 'console-and-mock.json'), JSON.stringify({
+    error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+    consoleEvents: consoleEvents.slice(-50),
+    recentMockRequests,
+  }, null, 2), 'utf8')
+  const logPath = home ? join(home, 'logs', 'singularity.log') : null
+  if (logPath && existsSync(logPath)) {
+    const lines = readFileSync(logPath, 'utf8').split(/\r?\n/)
+    writeFileSync(join(artifactDir, 'singularity.log.tail.txt'), `${lines.slice(-150).join('\n')}\n`, 'utf8')
+  }
+  console.error(`Saved E2E failure artifacts to: ${artifactDir}`)
+}
+
+async function launchWindow({ executable, home }, newWorkspace, consoleEvents = []) {
   const cdpPort = await reserveCdpPort()
   const child = spawn(executable, {
     cwd: dirname(executable),
-    env: { ...process.env, SINGULARITY_HOME: home, SINGULARITY_CDP_PORT: String(cdpPort), SINGULARITY_LOG: 'warn' },
+    env: { ...process.env, SINGULARITY_HOME: home, SINGULARITY_CDP_PORT: String(cdpPort), SINGULARITY_LOG: 'info' },
     stdio: 'inherit',
   })
   let exitStatus
@@ -138,6 +179,12 @@ async function launchWindow({ executable, home }, newWorkspace) {
 
     const context = browser.contexts()[0]
     const page = context.pages()[0] ?? await context.waitForEvent('page', { timeout: 20_000 })
+    page.on('console', msg => {
+      pushRing(consoleEvents, { ts: new Date().toISOString(), kind: 'console', type: msg.type(), text: msg.text() }, 50)
+    })
+    page.on('pageerror', err => {
+      pushRing(consoleEvents, { ts: new Date().toISOString(), kind: 'pageerror', type: 'error', text: err.stack ?? err.message }, 50)
+    })
     await page.waitForFunction(() => typeof window.__TAURI_INTERNALS__?.invoke === 'function', undefined, { timeout: 20_000 })
     if (newWorkspace) {
       const added = await desktopRpc(page, { method: 'workspace.add', params: { root: newWorkspace } })
@@ -399,7 +446,7 @@ async function runStage2AnnotationAndRewind(page, mock) {
 }
 
 async function assertSingleInstanceGuard(env, page) {
-  const envCopy = { ...process.env, SINGULARITY_HOME: env.home, SINGULARITY_LOG: 'warn' }
+  const envCopy = { ...process.env, SINGULARITY_HOME: env.home, SINGULARITY_LOG: 'info' }
   delete envCopy.SINGULARITY_CDP_PORT
   const second = spawn(env.executable, {
     cwd: dirname(env.executable),
@@ -428,7 +475,7 @@ async function assertSingleInstanceGuard(env, page) {
 async function runStage3RestartAndRunPanel(ctx, env, mock) {
   console.log('  [3/5] cold restart, single-instance guard & RunPanel (Context lazy load, Todos, Compact -> Confirm)')
   await ctx.window.close()
-  ctx.window = await launchWindow(env)
+  ctx.window = await launchWindow(env, undefined, ctx.consoleEvents)
   const { page } = ctx.window
   await assertSingleInstanceGuard(env, page)
   await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -700,17 +747,18 @@ async function removeDirWithRetry(dir) {
 async function main() {
   const executable = desktopExecutable()
   const mock = await startMockModelServer()
-  const ctx = { window: null }
+  const ctx = { window: null, consoleEvents: [] }
   let root
+  let env
   try {
     root = mkdtempSync(join(tmpdir(), 'singularity-e2e-'))
-    const env = { ...createIsolatedEnv(root, mock.baseUrl), executable }
+    env = { ...createIsolatedEnv(root, mock.baseUrl), executable }
     console.log(
       packagedOnly
         ? `Running packaged E2E smoke: ${executable}`
         : `Running full desktop E2E smoke: ${executable}`,
     )
-    ctx.window = await launchWindow(env, env.workspace)
+    ctx.window = await launchWindow(env, env.workspace, ctx.consoleEvents)
     if (packagedOnly) {
       await runPackagedSmoke(ctx.window.page, mock)
     } else {
@@ -719,6 +767,17 @@ async function main() {
     await ctx.window.close()
     ctx.window = null
     console.log('Desktop E2E smoke passed.')
+  } catch (error) {
+    await saveFailureArtifacts({
+      page: ctx.window?.page,
+      consoleEvents: ctx.consoleEvents,
+      mock,
+      home: env?.home,
+      error,
+    }).catch(artifactError => {
+      console.error('Failed to save E2E failure artifacts:', artifactError)
+    })
+    throw error
   } finally {
     await ctx.window?.dispose().catch(() => {})
     await mock.close().catch(() => {})
