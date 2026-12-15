@@ -324,7 +324,7 @@ function SessionButton({
     >
       <button ref={anchor} type="button" className="session-main" aria-haspopup="menu" aria-expanded={menuState.open}
         onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); setMenuState({ open: true, point: null }) } }} onClick={() => {
-        appStore.selectSession(session.threadId)
+        void appStore.selectSession(session.threadId)
         onPick()
       }}>
         <span className={`session-status status-${statusClass}`} aria-hidden="true" />

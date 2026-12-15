@@ -27,7 +27,7 @@ class AppStore extends SessionStore {
     const id = this.draftKey()
     if (id === null) return
     const draft = this.inputDraft()
-    void this.drafts.set(id, { ...draft, text })
+    this.drafts.set(id, { ...draft, text })
   }
 
   inputDraft(): Draft {
@@ -37,19 +37,19 @@ class AppStore extends SessionStore {
 
   setImages(id: string, images: Draft['images'], append = false): void {
     const draft = this.drafts.get(id)
-    void this.drafts.set(id, { ...draft, images: append ? [...draft.images, ...images] : images })
+    this.drafts.set(id, { ...draft, images: append ? [...draft.images, ...images] : images })
   }
 
   setFiles(id: string, files: string[], append = false): void {
     const draft = this.drafts.get(id)
-    void this.drafts.set(id, { ...draft, files: append ? [...new Set([...draft.files, ...files])] : files })
+    this.drafts.set(id, { ...draft, files: append ? [...new Set([...draft.files, ...files])] : files })
   }
 
   addAnnotation(annotation: Omit<DraftAnnotation, 'id'>): void {
     const key = this.draftKey()
     if (key === null || this.state.selectedSessionId === null) return
     const draft = this.inputDraft()
-    void this.drafts.set(key, {
+    this.drafts.set(key, {
       ...draft,
       annotations: [...draft.annotations, { ...annotation, id: crypto.randomUUID() }],
     })
@@ -60,14 +60,14 @@ class AppStore extends SessionStore {
     if (key === null) return
     const draft = this.inputDraft()
     const annotations = draft.annotations.map(item => (item.id === id ? { ...item, comment } : item))
-    void this.drafts.set(key, { ...draft, annotations })
+    this.drafts.set(key, { ...draft, annotations })
   }
 
   removeAnnotation(id: string): void {
     const key = this.draftKey()
     if (key === null) return
     const draft = this.inputDraft()
-    void this.drafts.set(key, {
+    this.drafts.set(key, {
       ...draft,
       annotations: draft.annotations.filter(item => item.id !== id),
     })
@@ -78,7 +78,7 @@ class AppStore extends SessionStore {
     if (key === null) return
     const draft = this.inputDraft()
     if (draft.annotations.length === 0) return
-    void this.drafts.set(key, { ...draft, annotations: [] })
+    this.drafts.set(key, { ...draft, annotations: [] })
   }
 
   setModuleEnabled(id: string, enabled: boolean): void {
@@ -137,7 +137,7 @@ class AppStore extends SessionStore {
     this.setViewportAnchor(defaultAnchor())
     return this.action('session.submit', actionOrigin.session(sessionId), async () => {
       const input = { text: draft.text, images: await Promise.all(draft.images.map(imageUpload)), files: draft.files }
-      this.drafts.clearIfUnchanged(key, draft)
+      await this.drafts.clearIfUnchanged(key, draft)
       try {
         if (sessionId === null) {
           if (selection === null) throw new Error('请选择模型')

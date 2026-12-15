@@ -193,8 +193,10 @@ export function useConversationAnnotations({
     const available = Math.max(0, surface.clientWidth - rightInset - 24)
     const editorWidth = Math.min(360, available > 0 ? available : 220)
     const w = curEditor ? editorWidth : 76
-    const hasCurrentPopover = popoverRef.current !== null && Boolean(popoverRef.current.querySelector(curEditor ? '.annotation-editor' : '.annotation-trigger-button'))
-    const h = hasCurrentPopover ? popoverRef.current!.offsetHeight : (curEditor ? 52 : 34)
+    const popover = popoverRef.current
+    const h = popover !== null && popover.querySelector(curEditor ? '.annotation-editor' : '.annotation-trigger-button') !== null
+      ? popover.offsetHeight
+      : (curEditor ? 52 : 34)
     const coords = computePopoverCoords(anchorRange, surface, viewport, rightInset, w, h)
     const nextCoords = coords ? (curEditor ? { ...coords, editorWidth } : coords) : null
     setPopoverCoords(prev => (coordsEqual(prev, nextCoords) ? prev : nextCoords))

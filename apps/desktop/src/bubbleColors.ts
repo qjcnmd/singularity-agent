@@ -18,7 +18,7 @@ export const palette: readonly PaletteColor[] = [
 ]
 
 export function resolveAccentId(id: string | undefined): string {
-  return palette.some(color => color.id === id) ? id! : defaultAccentColor
+  return id !== undefined && palette.some(color => color.id === id) ? id : defaultAccentColor
 }
 
 export const defaultAccentColor = 'blue' as const

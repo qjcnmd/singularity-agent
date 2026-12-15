@@ -109,7 +109,7 @@ export const RunPanelBody = memo(function RunPanelBody() {
             <span className={`context-usage-percent${tone ? ` is-${tone}` : ''}`}>{percent}%</span>
           </div>
           <div className="context-usage-bar" role="progressbar" aria-label="上下文占用量" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-            <div className={`context-usage-bar-fill${tone ? ` is-${tone}` : ''}`} style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} />
+            <div className={`context-usage-bar-fill${tone ? ` is-${tone}` : ''}`} style={{ transform: `scaleX(${Math.min(100, Math.max(0, percent)) / 100})` }} />
           </div>
         </div>
       )}

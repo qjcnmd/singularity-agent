@@ -29,14 +29,18 @@ export function EffortSlider({ variants, selectedIndex, disabled, onCommit }: {
   }, [clampedIndex, last])
 
   const ratioAt = (clientX: number, grabOffset: number) => {
-    const rect = track.current!.getBoundingClientRect()
+    const element = track.current
+    if (!element) return ratio
+    const rect = element.getBoundingClientRect()
     return clamp((clientX - grabOffset - rect.left - edge) / Math.max(1, rect.width - trackHeight))
   }
 
   const press = (event: React.PointerEvent) => {
     if (disabled || event.button !== 0 || event.currentTarget.closest('fieldset:disabled')) return
+    const element = track.current
+    if (!element) return
     event.currentTarget.setPointerCapture(event.pointerId)
-    const rect = track.current!.getBoundingClientRect()
+    const rect = element.getBoundingClientRect()
     const thumbCenter = rect.left + edge + (rect.width - trackHeight) * ratio
     const onThumb = Math.abs(event.clientX - thumbCenter) <= thumbSize / 2 + 2
     drag.current = { grabOffset: onThumb ? event.clientX - thumbCenter : 0 }

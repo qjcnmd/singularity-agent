@@ -470,12 +470,14 @@ export function Conversation({ state, items }: Props) {
         <section className="empty-state" aria-live="polite">
           <h2>任务读取失败</h2>
           {state.sessionLoad.error.message && <p>{state.sessionLoad.error.message}</p>}
-          <button type="button" className="secondary-button" onClick={() => appStore.retrySession()}>重试读取</button>
+          <button type="button" className="secondary-button" onClick={() => void appStore.retrySession()}>重试读取</button>
         </section>
       )
     }
     return <div className="conversation-surface" aria-busy="true" />
   }
+
+  const cwd = state.session.summary.cwd
 
   return (
     <div className="conversation-surface" ref={surface}><div className="conversation-scroll" ref={viewport} tabIndex={0} aria-label="任务内容" onScroll={onScroll} onWheel={event => interruptFollow(event.deltaY < 0)} onTouchStart={() => interruptFollow()} onPointerDown={() => interruptFollow()} onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) interruptFollow(['ArrowUp', 'PageUp', 'Home'].includes(event.key)) }}>
@@ -488,7 +490,7 @@ export function Conversation({ state, items }: Props) {
             itemKey={item.key}
             animateEnter={!seenKeysRef.current.has(item.key)}
             onDisclosureChange={preserveDisclosurePosition}
-            cwd={state.session!.summary.cwd}
+            cwd={cwd}
             userHome={state.bootstrap?.userHome}
             sessionId={sessionId ?? undefined}
             canEdit={canEdit}

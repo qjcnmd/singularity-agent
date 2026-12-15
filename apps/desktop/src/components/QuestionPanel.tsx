@@ -6,14 +6,16 @@ import type { PendingQuestion, UserQuestionAnswer } from '../protocol'
 
 export function QuestionPanel({ request }: { request: PendingQuestion }) {
   const state = useAppStore(['selectedSessionId', 'questionDrafts', 'pendingActions', 'actionErrors'])
-  const sessionId = state.selectedSessionId!
-  const saved = state.questionDrafts[sessionId]
+  const sessionId = state.selectedSessionId
+  const saved = sessionId !== null ? state.questionDrafts[sessionId] : undefined
   const draft: AppState['questionDrafts'][string] = saved?.itemId === request.itemId ? saved : {
     itemId: request.itemId, index: 0,
     answers: request.questions.map(question => ({ id: question.id, selected: [], text: '', skipped: false })),
   }
   const { index, answers } = draft
-  const setIndex = (index: number, values = answers) => appStore.setQuestionDraft(sessionId, { ...draft, answers: values, index })
+  const setIndex = (index: number, values = answers) => {
+    if (sessionId !== null) appStore.setQuestionDraft(sessionId, { ...draft, answers: values, index })
+  }
   const body = useRef<HTMLFieldSetElement>(null)
   const origin = actionOrigin.control(state.selectedSessionId, request.itemId)
   const submitting = state.pendingActions.has(pendingKey('session.answerQuestion', origin))
@@ -76,8 +78,10 @@ export function QuestionPanel({ request }: { request: PendingQuestion }) {
                   onClick={() => choose(option.label)} onKeyDown={event => {
                     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
                     event.preventDefault()
-                    const buttons = [...event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>('button')]
-                    buttons[(at + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length].focus()
+                    const parent = event.currentTarget.parentElement
+                    if (!parent) return
+                    const buttons = [...parent.querySelectorAll<HTMLButtonElement>('button')]
+                    buttons[(at + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus()
                   }}>
                   <span className="question-option-mark" aria-hidden="true">{question.multiSelect ? answer.selected.includes(option.label) ? '✓' : '' : at + 1}</span>
                   <span className="question-option-text">

@@ -7,6 +7,12 @@ import { ConfirmDialog, Dialog } from './Dialog'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
 
+type ModalState =
+  | { kind: 'closed' }
+  | { kind: 'create' }
+  | { kind: 'edit'; server: McpServerInput }
+  | { kind: 'remove'; server: McpServerInput }
+
 const connectionLabels: Record<McpConnectionStatus, string> = {
   not_connected: '尚未连接', connecting: '连接中…', connected: '已连接', failed: '连接失败',
 }
@@ -19,8 +25,7 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
   const [loadError, setLoadError] = useState<string | null>(null)
   const [mutationError, setMutationError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<string | null>(null)
-  const [editor, setEditor] = useState<McpServerInput | 'new' | null>(null)
-  const [removing, setRemoving] = useState<McpServerInput | null>(null)
+  const [modal, setModal] = useState<ModalState>({ kind: 'closed' })
   const requestId = useRef(0)
   const workspaceEpoch = useRef(0)
   const reconnectIds = useRef(new Map<string, number>())
@@ -45,8 +50,7 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
   useEffect(() => {
     workspaceEpoch.current += 1
     reconnectIds.current.clear()
-    setEditor(null)
-    setRemoving(null)
+    setModal({ kind: 'closed' })
     setExpanded(null)
     setLoading(true)
     setLoadError(null)
@@ -119,8 +123,7 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
     } finally { setBusy(false) }
   }
 
-  const closeEditor = () => { if (!busy) { setMutationError(null); setEditor(null) } }
-  const closeRemoving = () => { if (!busy) { setMutationError(null); setRemoving(null) } }
+  const closeModal = () => { if (!busy) { setMutationError(null); setModal({ kind: 'closed' }) } }
 
   return <section aria-label="MCP" aria-busy={loading}>
     {loadError && <p role="alert" className="form-error">{loadError} <button type="button" className="quiet-button" disabled={busy || loading} onClick={() => void retryLoad()}>重新读取</button></p>}
@@ -143,8 +146,8 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
               <ExpandChevron expanded={open} size={15} />
             </button>
             {open && <span className="sg-row-actions">
-              <button type="button" className="quiet-button" disabled={busy || loading} aria-label={`编辑 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setEditor(server) }}>编辑</button>
-              <button type="button" className="quiet-button danger" disabled={busy || loading} aria-label={`删除 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setRemoving(server) }}>删除</button>
+              <button type="button" className="quiet-button" disabled={busy || loading} aria-label={`编辑 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setModal({ kind: 'edit', server }) }}>编辑</button>
+              <button type="button" className="quiet-button danger" disabled={busy || loading} aria-label={`删除 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setModal({ kind: 'remove', server }) }}>删除</button>
             </span>}
           </div>
           {(result.error || result.status === 'failed' || result.tools.length > 0) && (
@@ -158,26 +161,39 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
           )}
         </div>
       })}
-      <button type="button" className="settings-row settings-add" disabled={busy || loading} onClick={() => { setMutationError(null); setEditor('new') }}>添加 MCP</button>
+      <button type="button" className="settings-row settings-add" disabled={busy || loading} onClick={() => { setMutationError(null); setModal({ kind: 'create' }) }}>添加 MCP</button>
     </div>
-    <Dialog open={editor !== null} onClose={closeEditor} labelledBy="mcp-editor-title" className="mcp-editor-modal">
-      <header className="modal-header"><h2 id="mcp-editor-title">{editor === 'new' ? '添加 MCP' : '编辑 MCP'}</h2><button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={closeEditor}><X size={18} /></button></header>
-      {editor !== null && <McpEditor key={editor === 'new' ? 'new' : editor.serverId} server={editor === 'new' ? undefined : editor} onCancel={closeEditor} busy={busy} error={mutationError} onSave={async server => {
-        if (editor === 'new' && servers.some(current => current.server.serverId === server.serverId)) throw new Error('该 MCP 名称已存在，请编辑已有服务器。')
-        if (await mutate(() => appStore.transport.rpc('mcp.save', { server, workspaceRoot }))) {
-          setMutationError(null)
-          setEditor(null)
-        }
-      }} />}
+    <Dialog open={modal.kind === 'create' || modal.kind === 'edit'} onClose={closeModal} labelledBy="mcp-editor-title" className="mcp-editor-modal">
+      <header className="modal-header"><h2 id="mcp-editor-title">{modal.kind === 'create' ? '添加 MCP' : '编辑 MCP'}</h2><button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={closeModal}><X size={18} /></button></header>
+      {(modal.kind === 'create' || modal.kind === 'edit') && (
+        <McpEditor
+          key={modal.kind === 'create' ? 'new' : modal.server.serverId}
+          server={modal.kind === 'edit' ? modal.server : undefined}
+          onCancel={closeModal}
+          busy={busy}
+          error={mutationError}
+          onSave={async server => {
+            if (modal.kind === 'create' && servers.some(current => current.server.serverId === server.serverId)) throw new Error('该 MCP 名称已存在，请编辑已有服务器。')
+            if (await mutate(() => appStore.transport.rpc('mcp.save', { server, workspaceRoot }))) {
+              setMutationError(null)
+              setModal({ kind: 'closed' })
+            }
+          }}
+        />
+      )}
     </Dialog>
     <ConfirmDialog
-      open={removing !== null}
-      onClose={closeRemoving}
+      open={modal.kind === 'remove'}
+      onClose={closeModal}
       onConfirm={() => {
-        if (removing) void mutate(() => appStore.transport.rpc('mcp.remove', { serverId: removing.serverId, workspaceRoot })).then(saved => { if (saved) { setMutationError(null); setRemoving(null) } })
+        if (modal.kind !== 'remove') return
+        const targetId = modal.server.serverId
+        void mutate(() => appStore.transport.rpc('mcp.remove', { serverId: targetId, workspaceRoot })).then(saved => {
+          if (saved) { setMutationError(null); setModal({ kind: 'closed' }) }
+        })
       }}
       title="删除 MCP"
-      message={`删除“${removing?.serverId ?? ''}”的配置？`}
+      message={`删除“${modal.kind === 'remove' ? modal.server.serverId : ''}”的配置？`}
       confirmLabel="删除"
       danger
       pending={busy}

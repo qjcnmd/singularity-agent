@@ -40,11 +40,18 @@ export function InstructionsPage() {
     if (!targetExists) setTarget(null)
   }, [targetExists])
   const tabListRef = useRef<HTMLElement>(null)
+  const saveEpochRef = useRef(0)
   const targets: ReadonlyArray<string | null> = [null, ...(workspaces?.map(workspace => workspaceKey(workspace.root)) ?? [])]
   const key = effectiveTarget ?? 'global'
   const saved = documents[key]
   const text = drafts[key] ?? saved?.content ?? ''
   const dirty = saved !== undefined && text !== saved.content
+  useEffect(() => {
+    saveEpochRef.current += 1
+    setSaving(false)
+    setShowSaved(false)
+    return () => { saveEpochRef.current += 1 }
+  }, [effectiveTarget, setShowSaved])
   useEffect(() => {
     let active = true
     setLoading(true)
@@ -56,16 +63,23 @@ export function InstructionsPage() {
     return () => { active = false }
   }, [effectiveTarget, key, reload])
   async function save() {
+    const epoch = ++saveEpochRef.current
+    const saveTarget = effectiveTarget
+    const saveKey = key
     setSaving(true)
     setShowSaved(false)
     setError(null)
     try {
-      const document = await appStore.transport.rpc('instructions.save', { workspaceRoot: effectiveTarget, content: text })
-      setDocuments(current => ({ ...current, [key]: document }))
-      setDrafts(current => { const next = { ...current }; delete next[key]; return next })
+      const document = await appStore.transport.rpc('instructions.save', { workspaceRoot: saveTarget, content: text })
+      if (epoch !== saveEpochRef.current) return
+      setDocuments(current => ({ ...current, [saveKey]: document }))
+      setDrafts(current => { const next = { ...current }; delete next[saveKey]; return next })
       setShowSaved(true)
-    } catch (error) { setError(errorMessage(error)) }
-    finally { setSaving(false) }
+    } catch (error) {
+      if (epoch === saveEpochRef.current) setError(errorMessage(error))
+    } finally {
+      if (epoch === saveEpochRef.current) setSaving(false)
+    }
   }
   return <PageFrame title="自定义指令">
     <div className="instructions-layout">

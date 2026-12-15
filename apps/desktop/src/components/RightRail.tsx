@@ -6,12 +6,13 @@ import { formatSessionMetrics } from '../timeline'
 import { latestTodos, todoProgress } from '../todos'
 import { BackgroundTasks } from './BackgroundTasks'
 import { sumDiffCounts } from './EditDiff'
-import { useWorkspaceChangedFiles } from './FilePanel'
+import { useWorkspaceChangedFiles } from '../workspaceChanges'
 import { RunPanelBody } from './RunPanel'
 import { TodoList } from './TodoList'
 import { workspaceKey } from '../workspace'
 
 const inspectorFields = [
+  'bootstrap',
   'selectedSessionId',
   'selectedWorkspaceRoot',
   'session',
@@ -20,6 +21,14 @@ const inspectorFields = [
   'backgroundOpen',
 ] as const
 type InspectorState = Pick<AppState, typeof inspectorFields[number]>
+
+function resolveInspectorCwd(state: Pick<InspectorState, 'bootstrap' | 'selectedWorkspaceRoot' | 'session'>): string | null {
+  if (state.session?.summary.cwd) return state.session.summary.cwd
+  if (state.selectedWorkspaceRoot === null) return null
+  return state.bootstrap?.workspaces.find(
+    workspace => workspaceKey(workspace.root) === state.selectedWorkspaceRoot,
+  )?.root ?? null
+}
 
 function latestTodoItem(facts: NonNullable<AppState['session']>['facts'] | undefined) {
   if (!facts) return undefined
@@ -44,7 +53,7 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
     && a.selectedWorkspaceRoot === b.selectedWorkspaceRoot
     && a.fileTabs === b.fileTabs
     && a.backgroundOpen === b.backgroundOpen
-    && a.session?.summary.cwd === b.session?.summary.cwd
+    && resolveInspectorCwd(a) === resolveInspectorCwd(b)
     && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
     && a.session?.runtime.modelUsage === b.session?.runtime.modelUsage
     && latestTodoItem(a.session?.facts) === latestTodoItem(b.session?.facts)
@@ -61,7 +70,7 @@ export const RightInspector = memo(function RightInspector({
   onToggleFilePanel: () => void
 }) {
   const state = useAppStore(inspectorFields, sameInspectorState)
-  const cwd = state.session?.summary.cwd ?? state.selectedWorkspaceRoot
+  const cwd = resolveInspectorCwd(state)
   const visible = !filePanelVisible && !compactDrawerOpen && state.backgroundOpen
   const changedFiles = useWorkspaceChangedFiles(visible ? cwd : null)
   const changedCount = changedFiles?.length ?? 0

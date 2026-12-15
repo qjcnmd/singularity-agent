@@ -10,8 +10,8 @@ export function Dialog({ open, onClose, labelledBy, className = '', children }: 
 }) {
   const container = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
-    const dialog = container.current!
-    if (!open) return
+    const dialog = container.current
+    if (!open || !dialog) return
     dialog.showModal()
     dialog.querySelector<HTMLElement>('[data-autofocus]')?.focus({ preventScroll: true })
     return () => dialog.close()
