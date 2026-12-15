@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { appStore, useAppStore, type AppState } from './appStore'
 import type { ChangedFile, SessionFileDiffResult } from './protocol'
-import { workspaceKey } from './workspace'
+import { normalizePath, workspaceKey } from './workspace'
 
 const diffCache = new Map<string, SessionFileDiffResult>()
 const diffInflight = new Map<string, Promise<SessionFileDiffResult>>()
@@ -131,4 +131,29 @@ export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | un
   }, [cwd, wsKey, refreshKey])
 
   return files
+}
+
+export function routeWorkspaceFileOrDiff(
+  cwd: string,
+  relPath: string | null,
+  rawPath: string,
+  onOpenChanges: ((focusPath: string) => void) | undefined,
+  onOpenFile: (path: string) => void,
+): void {
+  if (relPath === null || !onOpenChanges) {
+    onOpenFile(rawPath)
+    return
+  }
+  const targetLower = normalizePath(relPath).toLowerCase()
+  const route = (list: readonly ChangedFile[]) => {
+    if (list.some(item => normalizePath(item.path).toLowerCase() === targetLower)) {
+      onOpenChanges(relPath)
+    } else {
+      onOpenFile(rawPath)
+    }
+  }
+  const version = workspaceChangedRefreshKey(appStore.getSnapshot(), cwd)
+  const cached = getCachedChangedFiles(cwd, version)
+  if (cached !== undefined) route(cached)
+  else void loadChangedFiles(cwd, false, version).then(route, () => onOpenFile(rawPath))
 }

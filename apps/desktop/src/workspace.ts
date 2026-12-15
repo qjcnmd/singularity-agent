@@ -101,6 +101,21 @@ function extractLocalFilePath(value: string): string {
   return normalizePath(decodePathPart(withoutHashOrQuery)).replace(/(?::\d+){1,2}$/, '')
 }
 
+function fileUrlToPath(url: URL): string {
+  let pathname = normalizePath(decodePathPart(url.pathname))
+  if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
+    pathname = `//${url.hostname}${pathname}`
+  } else if (/^\/[A-Za-z]:\//.test(pathname)) {
+    pathname = pathname.slice(1)
+  }
+  return pathname
+}
+
+export function resolvedFilePath(path: string, cwd: string, userHome?: string | null): string {
+  const url = resolveFileUrl(path, cwd, userHome)
+  return url ? fileUrlToPath(url) : path
+}
+
 export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
   const trimmed = rawHref.trim()
   if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith('//') || hasControlChar(trimmed)) {
@@ -122,14 +137,7 @@ export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
     const scheme = slashNormalized.slice(0, colon)
     if (/^file$/i.test(scheme)) {
       try {
-        const url = new URL(slashNormalized)
-        let pathname = normalizePath(decodePathPart(url.pathname))
-        if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
-          pathname = `//${url.hostname}${pathname}`
-        } else if (/^\/[A-Za-z]:\//.test(pathname)) {
-          pathname = pathname.slice(1)
-        }
-        const path = pathname.replace(/(?::\d+){1,2}$/, '')
+        const path = fileUrlToPath(new URL(slashNormalized)).replace(/(?::\d+){1,2}$/, '')
         return path ? { kind: 'file', path } : { kind: 'none' }
       } catch {
         return { kind: 'none' }

@@ -58,6 +58,9 @@
 .file-tab-close:hover { background: var(--surface-hover); color: var(--ink); }
 .file-card { flex: 1; min-height: 0; display: flex; flex-direction: column; min-width: 0; margin: 0; border-radius: 0; border: 0; background: var(--canvas); overflow: hidden; }
 .file-toolbar { display: flex; flex: none; align-items: center; gap: 8px; min-height: 36px; padding: 0 10px 0 16px; color: var(--ink-faint); font-size: 12px; }
+.file-toolbar-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; }
+.file-open-external { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-ink); font-size: 12px; }
+.file-action-error { margin: 0; padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: 12px; }
 .file-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; user-select: text; }
 .file-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; user-select: text; }
 .file-body > .detail-empty { padding: 16px; }

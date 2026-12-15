@@ -1,4 +1,5 @@
-import { createContext, createElement, useContext, Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, createElement, useContext, Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 import { useReducedMotion } from '../motion'
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime'
@@ -199,6 +200,16 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
   return <div className="markdown-table-scroll"><table className={streaming ? 'is-streaming' : undefined}>{children}</table></div>
 }
 
+function activateLocalFile(path: string, cwd: string, event: MouseEvent<HTMLElement>) {
+  if (event.ctrlKey || event.metaKey) {
+    void invoke('desktop_open_path', { cwd, path }).catch(() => {
+      appStore.openFile(path, cwd)
+    })
+  } else {
+    appStore.openFile(path, cwd)
+  }
+}
+
 const InsideLink = createContext(false)
 
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
@@ -213,13 +224,13 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
     )
   }
   if (target.kind === 'file') {
-    const open = () => {
+    const open = (event: MouseEvent<HTMLElement>) => {
       const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
-      if (cwd) appStore.openFile(target.path, cwd)
+      if (cwd) activateLocalFile(target.path, cwd, event)
     }
     return (
       <InsideLink.Provider value={true}>
-        <button type="button" className="file-link markdown-file-link" title={`在文件栏打开 ${target.path}`} {...selectionGuard(open)}>
+        <button type="button" className="file-link markdown-file-link" title={`在文件栏打开 ${target.path}（Ctrl+点击用默认程序打开）`} {...selectionGuard(open)}>
           <StreamText>{children}</StreamText>
         </button>
       </InsideLink.Provider>
@@ -232,6 +243,7 @@ export const PathBase = createContext<string | null>(null)
 
 const pathLike = /^(?:(?:~|[A-Za-z]:|\.{1,2})[\\/]|[\\/]|[\p{L}\p{M}\p{N}_.@+() -]+[\\/])(?:[\p{L}\p{M}\p{N}_.@+() -]+[\\/])*(?:\.[\p{L}\p{M}\p{N}_.@+() -]+|[\p{L}\p{M}\p{N}_.@+() -]+\.[A-Za-z0-9]{1,10})(?::\d+){0,2}$/u
 const fileNameLike = /^(?:\.[\p{L}\p{M}\p{N}_.@+() -]+|[\p{L}\p{M}\p{N}_.@+() -]+\.(?:md|markdown|txt|json|jsonc|toml|ya?ml|ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|c|h|cpp|css|html|sh|ps1|lock|env))(?::\d+){0,2}$/iu
+const inlineUrlLike = /^https?:\/\/\S+$/i
 
 function InlineCode({ children, className }: { children?: ReactNode; className?: string }) {
   const base = useContext(PathBase)
@@ -239,16 +251,22 @@ function InlineCode({ children, className }: { children?: ReactNode; className?:
   const insideLink = useContext(InsideLink)
   const selectionGuard = useSelectionGuard()
   const text = typeof children === 'string' ? children.trim() : ''
+  if (!streaming && !insideLink && !className && inlineUrlLike.test(text)) {
+    const target = classifyMarkdownHref(text)
+    if (target.kind === 'external') {
+      return <a href={target.href} target="_blank" rel="noreferrer" title="在默认浏览器中打开" {...selectionGuard()}><code><StreamText>{children}</StreamText></code></a>
+    }
+  }
   if (streaming || insideLink || className || !(pathLike.test(text) || fileNameLike.test(text))) {
     const code = <code className={className}><StreamText>{children}</StreamText></code>
     return className?.split(' ').includes('language-math') ? <MathSource>{code}</MathSource> : code
   }
   const path = text.replace(/(?::\d+){1,2}$/, '')
-  const open = () => {
+  const open = (event: MouseEvent<HTMLElement>) => {
     const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
-    if (cwd) appStore.openFile(path, cwd)
+    if (cwd) activateLocalFile(path, cwd, event)
   }
-  return <button type="button" className="file-link" title={`在文件栏打开 ${path}`} {...selectionGuard(open)}><code>{children}</code></button>
+  return <button type="button" className="file-link" title={`在文件栏打开 ${path}（Ctrl+点击用默认程序打开）`} {...selectionGuard(open)}><code>{children}</code></button>
 }
 
 const Streaming = createContext(false)

@@ -26,9 +26,6 @@
 .user-meta-button:disabled { opacity: .38; cursor: default; }
 .turn-stats { align-self: flex-start; margin: 0; height: 0; overflow: visible; color: var(--ink-faint); font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; opacity: 0; pointer-events: none; transition: opacity 150ms var(--ease-out); }
 .timeline-assistant > .turn-stats { position: absolute; top: 100%; left: 0; margin-top: 2px; height: auto; }
-.assistant-meta { display: inline-flex; align-items: center; gap: 4px; position: absolute; top: 100%; left: 0; margin-top: 2px; opacity: 0; transition: opacity 150ms var(--ease-out); }
-.assistant-meta .turn-stats { position: static; margin: 0; height: auto; opacity: 1; pointer-events: auto; }
-.timeline-assistant:hover > .assistant-meta, .timeline-assistant:focus-within > .assistant-meta { opacity: 1; }
 .timeline-assistant:hover > .turn-stats, .timeline-assistant:focus-within > .turn-stats,
 .timeline-item.turn-stats:hover, .activity-card:hover + .timeline-item.turn-stats,
 .turn-changes-card:hover + .timeline-item.turn-stats, .turn-changes-card:focus-within + .timeline-item.turn-stats { opacity: .82; }

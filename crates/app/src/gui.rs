@@ -2,6 +2,7 @@ mod attachments;
 mod bridge;
 mod instance;
 
+use std::os::windows::process::CommandExt as _;
 use std::sync::atomic::Ordering;
 
 use app_core::identity::APP_NAME;
@@ -108,6 +109,8 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
             bridge::desktop_reload,
             bridge::desktop_show,
             bridge::desktop_quit,
+            desktop_open_path,
+            desktop_reveal_path,
             attachments::desktop_pick_files,
             attachments::desktop_read_attachment,
         ])
@@ -248,4 +251,40 @@ fn activate(app: &tauri::AppHandle) {
     {
         tracing::warn!(%error, "could not activate desktop window");
     }
+}
+
+fn resolve_existing_windows_path(cwd: &str, path: &str) -> Result<String, String> {
+    let resolved = crate::desktop::file_view::resolve_path(cwd, path);
+    let canonical = std::fs::canonicalize(&resolved).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => format!("文件不存在：{}", app_core::display_path(&resolved)),
+        _ => format!("{}: {error}", app_core::display_path(&resolved)),
+    })?;
+    Ok(app_core::display_path(&canonical).replace('/', "\\"))
+}
+
+#[tauri::command]
+async fn desktop_open_path(cwd: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = resolve_existing_windows_path(&cwd, &path)?;
+        open::that_detached(&target).map_err(|error| format!("无法打开 {target}：{error}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn desktop_reveal_path(cwd: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = resolve_existing_windows_path(&cwd, &path)?;
+        if target.contains('"') {
+            return Err(format!("路径包含不支持的引号：{target}"));
+        }
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{target}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法在资源管理器中定位 {target}：{error}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

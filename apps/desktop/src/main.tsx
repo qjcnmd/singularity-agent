@@ -22,6 +22,13 @@ window.addEventListener('keydown', event => {
   event.preventDefault()
   if (!event.repeat) void invoke('desktop_reload')
 })
+window.addEventListener('contextmenu', event => {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('input, textarea, [contenteditable="true"]')) return
+  const selection = window.getSelection()
+  if (selection && !selection.isCollapsed && selection.toString().trim() !== '') return
+  event.preventDefault()
+})
 
 createRoot(root).render(
   <StrictMode>
