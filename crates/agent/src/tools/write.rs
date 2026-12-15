@@ -89,8 +89,7 @@ fn execute_locked(
                         if args.content.trim().is_empty() {
                             return Err(format!("Cannot overwrite {}: read the file first.", args.path));
                         }
-                        let before = read_opened_text_file(file, &args.path)
-                            .map_err(|_| format!("Cannot overwrite {}: read the file first.", args.path))?;
+                        let before = read_opened_text_file(file, &args.path)?;
                         if !write_witnesses_existing(&before, &args.content) {
                             return Err(format!("Cannot overwrite {}: read the file first.", args.path));
                         }
@@ -189,11 +188,10 @@ fn top_level_decl_ident(line: &str) -> Option<&str> {
     if line.is_empty() || line.starts_with([' ', '\t']) {
         return None;
     }
-    let (mut s, mut exported) = (line, false);
-    if let Some(rest) = s.strip_prefix("async def ").or_else(|| s.strip_prefix("def ")) {
+    if let Some(rest) = line.strip_prefix("async def ").or_else(|| line.strip_prefix("def ")) {
         return parse_nontrivial_ident(rest);
     }
-    if let Some(rest) = s.strip_prefix("func ") {
+    if let Some(rest) = line.strip_prefix("func ") {
         let rest = rest.trim_start();
         let after_recv = if let Some(after) = rest.strip_prefix('(') {
             after.split_once(')')?.1.trim_start()
@@ -201,24 +199,6 @@ fn top_level_decl_ident(line: &str) -> Option<&str> {
             rest
         };
         return parse_nontrivial_ident(after_recv);
-    }
-    if let Some(rest) = s.strip_prefix("export ") {
-        exported = true;
-        s = rest.trim_start();
-        for kw in ["default ", "declare "] {
-            if let Some(r) = s.strip_prefix(kw) {
-                s = r.trim_start();
-            }
-        }
-    }
-    if let Some(rest) = s.strip_prefix("pub") {
-        if let Some(a) = rest.strip_prefix('(').and_then(|r| r.split_once(')')).map(|(_, a)| a)
-            && a.starts_with(' ')
-        {
-            s = a.trim_start();
-        } else if let Some(a) = rest.strip_prefix(' ') {
-            s = a.trim_start();
-        }
     }
     const MODS: &[&str] = &[
         "public ",
@@ -234,12 +214,7 @@ fn top_level_decl_ident(line: &str) -> Option<&str> {
         "unsafe ",
         "default ",
     ];
-    while let Some(rest) = MODS
-        .iter()
-        .find_map(|kw| (!exported || *kw != "const ").then(|| s.strip_prefix(kw)).flatten())
-    {
-        s = rest.trim_start();
-    }
+    let (s, exported) = super::read::strip_decl_modifiers(line, MODS);
     if let Some(rest) = s.strip_prefix("impl")
         && rest.starts_with([' ', '<'])
     {

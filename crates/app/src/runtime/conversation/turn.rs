@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use agent::agent::{Agent, AgentConfig, AgentError, AgentEvent, RequestContext, UserQuestions};
-use agent::session::{LedgerRecord, lock_writer, with_writer_async};
+use agent::session::LedgerRecord;
 use model::ModelClient;
 use protocol::{ModelSelection, TurnErrorDetail, TurnEvent, TurnStatus};
 use tokio_util::sync::CancellationToken;
@@ -84,7 +84,7 @@ impl ConversationResources {
             user_stopped,
         };
         let finished_at =
-            match with_writer_async(&self.writer, move |writer| writer.append_record(record)).await {
+            match self.handles.session.write_async(move |writer| writer.append_record(record)).await {
                 Ok(timestamp) => timestamp,
                 Err(storage_error) => {
                     let message = match error {
@@ -152,19 +152,17 @@ impl ConversationResources {
         }
         let context = self.prepare_request_context(selection)?;
         let context_window = context.context_window();
-        let agent = Agent::new(
-            context,
-            Arc::clone(&self.steering_inbox),
-            Arc::clone(questions),
-            Arc::clone(&self.bash_tasks),
-            Arc::clone(&self.file_reads),
-        );
+        let agent = Agent::new(context, self.steering_inbox.clone(), Arc::clone(questions));
         if token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }
         let started_at = match saved_start {
             Some(started_at) => started_at,
-            None => lock_writer(&self.writer).append_operation_started(turn_id).map_err(preparation_error)?,
+            None => self
+                .handles
+                .session
+                .with_sync(|writer| writer.append_operation_started(turn_id))
+                .map_err(preparation_error)?,
         };
         Ok(PreparedTurn::Ready(Box::new(ReadyTurn { agent, started_at, context_window })))
     }
@@ -182,8 +180,8 @@ impl ConversationResources {
     }
 
     fn prepare_request_context(&self, selection: &ModelSelection) -> Result<RequestContext, TurnErrorDetail> {
-        let provider = ModelClient::new(&self.models, selection).map_err(preparation_error)?;
-        let (config, preloaded_generation) = if self.prefix_cache.is_locked() {
+        let provider = ModelClient::new(&self.handles.models, selection).map_err(preparation_error)?;
+        let (config, preloaded_generation) = if self.handles.prefix_cache.is_locked() {
             (
                 AgentConfig {
                     instruction_home: self.home.clone(),
@@ -194,20 +192,10 @@ impl ConversationResources {
                 None,
             )
         } else {
-            let generation = self.prefix_cache.generation();
+            let generation = self.handles.prefix_cache.generation();
             (self.load_agent_config().map_err(preparation_error)?, Some(generation))
         };
-        Ok(RequestContext::new(
-            provider,
-            Arc::clone(&self.models),
-            config,
-            Arc::clone(&self.writer),
-            Arc::clone(&self.mcp),
-            Arc::clone(&self.prefix_cache),
-            Arc::clone(&self.bash_tasks),
-            Arc::clone(&self.file_reads),
-            preloaded_generation,
-        ))
+        Ok(RequestContext::new(provider, config, self.handles.clone(), preloaded_generation))
     }
 }
 
@@ -246,8 +234,8 @@ impl Conversation {
                     agent::agent::modules::inspect(
                         Path::new(&self.resources.cwd),
                         &config,
-                        Arc::clone(&self.resources.models),
-                        &self.resources.mcp,
+                        Arc::clone(&self.resources.handles.models),
+                        &self.resources.handles.mcp,
                         context_window,
                         &cancel,
                     ).await?,

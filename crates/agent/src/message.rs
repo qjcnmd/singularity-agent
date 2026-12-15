@@ -2,7 +2,7 @@ use crate::session::MessageDisplay;
 use crate::tools::ToolExecution;
 use model::{ContentBlock, Message};
 
-pub fn user_visible_text<'a>(
+pub(crate) fn user_visible_text<'a>(
     display: Option<&'a MessageDisplay>,
     index: usize,
     text: &'a str,
@@ -115,27 +115,26 @@ pub(crate) fn tool_result_message(
     tool_call_id: &str,
     execution: &ToolExecution,
 ) -> (Message, Option<MessageDisplay>) {
-    let mut content = vec![ContentBlock::text(execution.content.clone())];
-    content.extend(execution.images.iter().map(|image| ContentBlock::Image(image.attachment.clone())));
-    let output = execution.display.as_ref().map(|display| display.output.clone());
-    let background_task_id =
-        execution.display.as_ref().and_then(|display| display.background_task_id.clone());
+    let mut content = vec![ContentBlock::text(execution.content().to_owned())];
+    content.extend(execution.images().iter().map(|image| ContentBlock::Image(image.attachment.clone())));
+    let output = execution.display().map(|display| display.output.clone());
+    let background_task_id = execution.display().and_then(|display| display.background_task_id.clone());
     let display = (output.is_some()
         || background_task_id.is_some()
-        || execution.duration_ms.is_some()
-        || execution.read_source.is_some()
-        || execution.file_created.is_some())
+        || execution.duration_ms().is_some()
+        || execution.read_source().is_some()
+        || execution.file_created().is_some())
     .then_some(MessageDisplay::Tool {
         output,
         background_task_id,
-        duration_ms: execution.duration_ms,
-        read_source: execution.read_source,
-        file_created: execution.file_created,
+        duration_ms: execution.duration_ms(),
+        read_source: execution.read_source(),
+        file_created: execution.file_created(),
     });
     let message = Message::ToolResult {
         content,
         tool_call_id: tool_call_id.to_string(),
-        is_error: execution.is_error,
+        is_error: execution.is_error(),
     };
     (message, display)
 }

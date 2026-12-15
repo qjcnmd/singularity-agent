@@ -383,7 +383,7 @@ fn strip_compaction_images(messages: &mut [Message]) {
     }
 }
 
-fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64) -> u64 {
+pub(super) fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64) -> u64 {
     let sum = |ms: &[Message]| -> u64 { ms.iter().map(message_token_estimate).sum() };
     let mut is_tool_output = Vec::with_capacity(messages.len());
     let mut preserved_headers: Vec<Vec<bool>> = Vec::with_capacity(messages.len());

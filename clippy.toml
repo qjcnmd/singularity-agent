@@ -1,5 +1,11 @@
+allow-unwrap-in-tests = true
+allow-panic-in-tests = true
+cognitive-complexity-threshold = 30
+future-size-threshold = 8192
+
 disallowed-methods = [
     { path = "reqwest::Client::new", reason = "Use model::transport::http::client_builder (or mcp::client::connect_http) so rustls ring, Policy::none(), and USER_AGENT are enforced." },
     { path = "reqwest::Client::builder", reason = "Use model::transport::http::client_builder (or mcp::client::connect_http) so rustls ring, Policy::none(), and USER_AGENT are enforced." },
     { path = "std::env::home_dir", reason = "Use app_core::resolve_home to respect SINGULARITY_HOME isolation; only approved OS-home sites may opt out with #[expect]." },
+    { path = "std::sync::PoisonError::into_inner", reason = "Never silently swallow poisoned locks; propagate poison panics explicitly instead of recovering potentially corrupted state." },
 ]

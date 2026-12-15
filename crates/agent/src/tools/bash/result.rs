@@ -5,7 +5,7 @@ use protocol::{BackgroundTask, BackgroundTaskState, CommandOutputSnapshot};
 use crate::tools::output::format_spill_note;
 use crate::tools::registry::{ToolDisplay, ToolExecution};
 
-pub(in crate::tools) fn output_text(output: &CommandOutputSnapshot) -> String {
+pub(super) fn output_text(output: &CommandOutputSnapshot) -> String {
     let mut result = if output.text.is_empty() {
         "(no output)".to_owned()
     } else {
@@ -35,15 +35,18 @@ pub(super) fn task_result(
     if include_output {
         summary["output"] = serde_json::json!(task.output);
     }
-    let mut result = ToolExecution::text(content);
-    result.display = Some(Box::new(ToolDisplay {
-        output: serde_json::to_string(&summary).expect("task result serializes"),
-        background_task_id: track_live_task.then(|| task.task_id.clone()),
-    }));
-    result.is_error = matches!(task.state,
+    let is_error = matches!(task.state,
         BackgroundTaskState::Exited { exit_code, .. } if exit_code != 0)
         || matches!(task.state, BackgroundTaskState::Failed { .. } | BackgroundTaskState::Interrupted);
-    result
+    let result = if is_error {
+        ToolExecution::error(content)
+    } else {
+        ToolExecution::text(content)
+    };
+    result.with_display(ToolDisplay {
+        output: serde_json::to_string(&summary).expect("task result serializes"),
+        background_task_id: track_live_task.then(|| task.task_id.clone()),
+    })
 }
 
 pub(super) fn state_text(state: &BackgroundTaskState) -> String {

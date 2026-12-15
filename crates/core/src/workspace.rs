@@ -2,20 +2,35 @@ use std::path::{Path, PathBuf};
 
 use crate::display_path;
 
-pub fn workspace_key(path: &Path) -> String {
-    let normalized: PathBuf = path.components().collect();
-    #[cfg(windows)]
-    let mut key = display_path(&normalized).to_lowercase();
-    #[cfg(not(windows))]
-    let mut key = display_path(&normalized);
-    if key.starts_with("//") && key.len() > 2 && key.ends_with('/') {
-        key.pop();
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkspaceKey(String);
+
+impl WorkspaceKey {
+    pub fn from_path(path: &Path) -> Self {
+        let normalized: PathBuf = path.components().collect();
+        #[cfg(windows)]
+        let mut key = display_path(&normalized).to_lowercase();
+        #[cfg(not(windows))]
+        let mut key = display_path(&normalized);
+        if key.starts_with("//") && key.len() > 2 && key.ends_with('/') {
+            key.pop();
+        }
+        Self(key)
     }
-    key
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-pub fn same_saved_path(left: &str, right: &str) -> bool {
-    workspace_key(Path::new(left)) == workspace_key(Path::new(right))
+impl AsRef<str> for WorkspaceKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+pub fn workspace_key(path: &Path) -> String {
+    WorkspaceKey::from_path(path).0
 }
 
 pub fn canonicalize_workspace(path: impl AsRef<Path>) -> Result<PathBuf, String> {

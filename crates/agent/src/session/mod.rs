@@ -19,11 +19,11 @@ pub(crate) use format::{text_item_id, thinking_item_id, tool_item_id};
 pub use manager::{SessionData, SessionManager};
 pub use store::SessionStore;
 
-pub fn session_images_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+fn session_images_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
     sessions_dir.join("images").join(session_id)
 }
 
-pub fn session_outputs_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+fn session_outputs_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
     sessions_dir.join("outputs").join(session_id)
 }
 
@@ -31,22 +31,47 @@ pub(crate) fn new_entry_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-pub type SessionWriter = std::sync::Arc<std::sync::Mutex<SessionManager>>;
+#[derive(Clone, Debug)]
+pub struct SessionWriter(std::sync::Arc<std::sync::Mutex<SessionManager>>);
 
-pub fn lock_writer(writer: &SessionWriter) -> std::sync::MutexGuard<'_, SessionManager> {
-    writer.lock().expect("session writer lock poisoned")
-}
+impl SessionWriter {
+    pub fn new(manager: SessionManager) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(manager)))
+    }
 
-pub(crate) fn with_writer<R>(writer: &SessionWriter, operation: impl FnOnce(&mut SessionManager) -> R) -> R {
-    operation(&mut lock_writer(writer))
-}
+    pub fn with_sync<R>(&self, operation: impl FnOnce(&mut SessionManager) -> R) -> R {
+        let mut guard = self.0.lock().expect("session writer lock poisoned");
+        operation(&mut guard)
+    }
 
-pub async fn with_writer_async<T: Send + 'static>(
-    writer: &SessionWriter,
-    operation: impl FnOnce(&mut SessionManager) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let writer = std::sync::Arc::clone(writer);
-    tokio::task::spawn_blocking(move || with_writer(&writer, operation))
-        .await
-        .expect("session writer completes while the runtime is running")
+    pub fn try_with_data<R>(&self, operation: impl FnOnce(&SessionData) -> R) -> Option<R> {
+        let guard = match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Some(self.0.lock().expect("session writer lock poisoned"))
+            }
+        };
+        guard.map(|guard| operation(guard.data()))
+    }
+
+    pub async fn write_async<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut SessionManager) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let writer = self.clone();
+        tokio::task::spawn_blocking(move || writer.with_sync(operation))
+            .await
+            .expect("session writer completes while the runtime is running")
+    }
+
+    pub async fn read_async<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&SessionData) -> T + Send + 'static,
+    ) -> T {
+        let writer = self.clone();
+        tokio::task::spawn_blocking(move || writer.with_sync(|manager| operation(manager.data())))
+            .await
+            .expect("session reader completes while the runtime is running")
+    }
 }

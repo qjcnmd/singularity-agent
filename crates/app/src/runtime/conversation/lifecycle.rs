@@ -5,8 +5,7 @@ use super::activity::Activity;
 use super::actor::{SessionActor, WorkerKind};
 use super::state::TurnLifecycle;
 use super::{Command, ConversationError, Operation};
-use agent::agent::{QueuedInput, SteeringInbox, UserInput, UserQuestions};
-use agent::session::lock_writer;
+use agent::agent::{QueuedInput, UserInput, UserQuestions};
 use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnStatus};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -29,10 +28,10 @@ impl SessionActor {
     fn begin_operation(&mut self, operation: &Operation) {
         self.state.cancel_inspect();
         self.state.turn = TurnLifecycle::Running {
+            compacting: operation.source == SessionOperation::Compaction,
             token: operation.token.clone(),
             user_stopped: Arc::clone(&operation.user_stopped),
         };
-        self.state.compacting = operation.source == SessionOperation::Compaction;
         self.state.questions = Arc::clone(&operation.questions);
         self.view
             .begin((operation.source == SessionOperation::Turn).then(|| operation.turn_id.clone()));
@@ -58,7 +57,6 @@ impl SessionActor {
             self.view.failure = failure;
         }
         self.view.activity = Activity::default();
-        self.state.compacting = false;
         self.state.turn = TurnLifecycle::Idle;
         let context_usage = latest_context
             .and_then(|latest| latest.resolve(&self.state.model, self.state.last_context_window));
@@ -97,11 +95,7 @@ impl SessionActor {
             SessionPhase::Running | SessionPhase::Compacting => false,
             SessionPhase::Stopping => return Err(ConversationError::Busy),
         };
-        self.resources
-            .steering_inbox
-            .lock()
-            .expect("turn inbox lock poisoned")
-            .enqueue(QueuedInput::new(input));
+        self.resources.steering_inbox.enqueue(QueuedInput::new(input));
         self.state.auto_resume = true;
         if start {
             self.start_operation(SessionOperation::Turn);
@@ -120,13 +114,13 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
-        let TurnLifecycle::Running { token, user_stopped } = &self.state.turn else {
+        let TurnLifecycle::Running { token, user_stopped, .. } = &self.state.turn else {
             return Err(ConversationError::Busy);
         };
         // Publish user_stopped before cancelling so workers waking on token observe it.
         user_stopped.store(true, Ordering::Release);
         token.cancel();
-        self.resources.steering_inbox.lock().expect("turn inbox lock poisoned").cancel();
+        self.resources.steering_inbox.cancel();
         self.state.auto_resume = false;
         self.publish_changed();
         Ok(())
@@ -150,13 +144,13 @@ impl SessionActor {
                 SessionOperation::Turn => resources.run_single_turn(&operation, &mailbox, &mut emit).await,
                 SessionOperation::Compaction => resources.compact_thread(&operation, &mut emit).await,
             };
-            let (latest_context, summary_snapshot) = tokio::task::spawn_blocking(move || {
-                let writer = lock_writer(&resources.writer);
-                let data = writer.data();
-                (crate::runtime::history::latest_context_usage(data.entries()), data.summary_snapshot())
-            })
-            .await
-            .expect("session settle snapshot completes while the runtime is running");
+            let (latest_context, summary_snapshot) = resources
+                .handles
+                .session
+                .read_async(|data| {
+                    (crate::runtime::history::latest_context_usage(data.entries()), data.summary_snapshot())
+                })
+                .await;
             let _ = mailbox.send(Command::Run(Box::new(move |actor| {
                 actor.settle(source, result, latest_context, summary_snapshot);
             })));
@@ -187,27 +181,34 @@ impl SessionActor {
         self.write(
             move |resources| -> Result<_, ConversationError> {
                 resources
+                    .handles
                     .models
                     .validate_selection(&operation.selection)
                     .map_err(|error| ConversationError::Message(error.to_string()))?;
-                let mut writer = lock_writer(&resources.writer);
-                operation.started_at =
-                    Some(writer.rewind_before_message(&message_id, operation.turn_id.clone(), &input)?);
-                let data = writer.data();
-                let summary_snapshot = data.summary_snapshot();
-                let usage = crate::runtime::history::session_usage(data.entries());
-                let context_usage = crate::runtime::history::context_usage(
-                    data.entries(),
-                    &operation.selection,
-                    context_window,
-                );
-                let mut projector = resources.history_cache.lock().expect("history cache lock poisoned");
-                projector.reset();
-                let history = projector.sync(data);
-                drop(projector);
-                resources.file_reads.rehydrate_from_session(data);
-                drop(writer);
-                resources.bash_tasks.reload_recorded();
+                let (usage, context_usage, summary_snapshot, history) =
+                    resources.handles.session.with_sync(|writer| -> Result<_, ConversationError> {
+                        operation.started_at = Some(writer.rewind_before_message(
+                            &message_id,
+                            operation.turn_id.clone(),
+                            &input,
+                        )?);
+                        let data = writer.data();
+                        let summary_snapshot = data.summary_snapshot();
+                        let usage = crate::runtime::history::session_usage(data.entries());
+                        let context_usage = crate::runtime::history::context_usage(
+                            data.entries(),
+                            &operation.selection,
+                            context_window,
+                        );
+                        let mut projector =
+                            resources.history_cache.lock().expect("history cache lock poisoned");
+                        projector.reset();
+                        let history = projector.sync(data);
+                        drop(projector);
+                        resources.handles.file_reads.rehydrate_from_session(data);
+                        Ok((usage, context_usage, summary_snapshot, history))
+                    })?;
+                resources.handles.bash_tasks.reload_recorded();
                 Ok((operation, usage, context_usage, summary_snapshot, history))
             },
             |actor, outcome| {
@@ -239,33 +240,45 @@ impl SessionActor {
         let old_context_window = self.state.last_context_window;
         self.write(
             move |resources| {
-                let (switched, selection, summary_snapshot, usage, context_usage, context_window, history) = {
-                    let mut writer = lock_writer(&resources.writer);
-                    let switched = writer.switch_branch(&entry_id)?;
-                    let data = writer.data();
-                    let selection = data.latest_selection().clone();
-                    let summary_snapshot = data.summary_snapshot();
-                    let context_window = if switched {
-                        resources.models.context_window(&selection)
-                    } else {
-                        old_context_window
-                    };
-                    let usage = switched.then(|| crate::runtime::history::session_usage(data.entries()));
-                    let context_usage =
-                        crate::runtime::history::context_usage(data.entries(), &selection, context_window);
-                    let mut projector = resources.history_cache.lock().expect("history cache lock poisoned");
-                    if switched {
-                        projector.reset();
-                    }
-                    let history = projector.sync(data);
-                    drop(projector);
-                    if switched {
-                        resources.file_reads.rehydrate_from_session(data);
-                    }
-                    (switched, selection, summary_snapshot, usage, context_usage, context_window, history)
-                };
+                let (switched, selection, summary_snapshot, usage, context_usage, context_window, history) =
+                    resources.handles.session.with_sync(|writer| {
+                        let switched = writer.switch_branch(&entry_id)?;
+                        let data = writer.data();
+                        let selection = data.latest_selection().clone();
+                        let summary_snapshot = data.summary_snapshot();
+                        let context_window = if switched {
+                            resources.handles.models.context_window(&selection)
+                        } else {
+                            old_context_window
+                        };
+                        let usage = switched.then(|| crate::runtime::history::session_usage(data.entries()));
+                        let context_usage = crate::runtime::history::context_usage(
+                            data.entries(),
+                            &selection,
+                            context_window,
+                        );
+                        let mut projector =
+                            resources.history_cache.lock().expect("history cache lock poisoned");
+                        if switched {
+                            projector.reset();
+                        }
+                        let history = projector.sync(data);
+                        drop(projector);
+                        if switched {
+                            resources.handles.file_reads.rehydrate_from_session(data);
+                        }
+                        Ok::<_, agent::session::SessionError>((
+                            switched,
+                            selection,
+                            summary_snapshot,
+                            usage,
+                            context_usage,
+                            context_window,
+                            history,
+                        ))
+                    })?;
                 if switched {
-                    resources.bash_tasks.reload_recorded();
+                    resources.handles.bash_tasks.reload_recorded();
                 }
                 Ok::<_, agent::session::SessionError>((
                     selection,
@@ -298,8 +311,8 @@ impl SessionActor {
     fn reset_branch_runtime(&mut self, usage: protocol::SessionModelUsage) {
         self.view.reset(usage);
         self.state.cancel_inspect();
-        *self.resources.steering_inbox.lock().expect("turn inbox lock poisoned") = SteeringInbox::default();
-        self.resources.prefix_cache.invalidate();
+        self.resources.steering_inbox.clear();
+        self.resources.handles.prefix_cache.invalidate();
     }
 
     fn check_branch_idle(&self, operation: &str) -> Result<(), ConversationError> {
@@ -309,7 +322,7 @@ impl SessionActor {
         if self.state.turn.is_busy() {
             return Err(ConversationError::Message(format!("当前任务正在运行，请先停止后再{operation}。")));
         }
-        if self.resources.bash_tasks.is_busy() || !self.background_tasks.is_empty() {
+        if self.resources.handles.bash_tasks.is_busy() || !self.background_tasks.is_empty() {
             return Err(ConversationError::Message(format!(
                 "当前任务仍有运行中的后台命令，请先停止后再{operation}。"
             )));

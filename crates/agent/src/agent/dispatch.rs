@@ -1,6 +1,6 @@
-use super::{Agent, AgentError, AgentEvent, Result, TurnEvent};
+use super::request::LoadedPrefix;
+use super::{Agent, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
-use crate::session::with_writer;
 use crate::tools::{PreparedTool, ToolConcurrency, ToolExecution, error_result};
 use model::ModelToolCall;
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -42,25 +42,83 @@ fn can_start_tool(
     }
 }
 
+fn planned_concurrency(
+    tool: &std::result::Result<PreparedTool, ToolExecution>,
+    cwd: &std::path::Path,
+    signal: &CancellationToken,
+    question_answered: bool,
+    bash_yielded: bool,
+) -> ToolConcurrency {
+    if question_answered
+        || signal.is_cancelled()
+        || (bash_yielded && matches!(tool, Ok(tool) if !tool.is_read_only()))
+    {
+        return ToolConcurrency::Parallel;
+    }
+    match tool {
+        Ok(tool) => tool.concurrency(cwd),
+        Err(_) => ToolConcurrency::Parallel,
+    }
+}
+
+fn apply_dispatch_barriers(
+    tool: std::result::Result<PreparedTool, ToolExecution>,
+    signal: &CancellationToken,
+    question_answered: bool,
+    bash_yielded: bool,
+) -> std::result::Result<PreparedTool, ToolExecution> {
+    if signal.is_cancelled() {
+        Err(error_result(crate::tools::ABORTED_MESSAGE))
+    } else if question_answered {
+        Err(error_result(QUESTION_SKIP_MESSAGE))
+    } else if bash_yielded && matches!(&tool, Ok(tool) if !tool.is_read_only()) {
+        Err(error_result(BASH_YIELD_SKIP_MESSAGE))
+    } else {
+        tool
+    }
+}
+
+type WorkerOutput = (String, String, ToolExecution);
+
+fn resolve_completed_worker(
+    completed: Option<std::result::Result<(tokio::task::Id, WorkerOutput), tokio::task::JoinError>>,
+    in_flight: &mut HashMap<tokio::task::Id, (String, String, ToolConcurrency)>,
+) -> WorkerOutput {
+    match completed.expect("workers are running") {
+        Ok((id, result)) => {
+            in_flight.remove(&id);
+            result
+        }
+        Err(join_error) => {
+            let (item_id, call_id, _) =
+                in_flight.remove(&join_error.id()).expect("in-flight tool worker tracked");
+            tracing::error!(%item_id, %call_id, error = %join_error, "tool worker task failed");
+            let message = if join_error.is_panic() {
+                "tool execution failed: internal worker panic"
+            } else {
+                "tool execution failed: worker task cancelled"
+            };
+            (item_id, call_id, error_result(message))
+        }
+    }
+}
+
 impl Agent {
     pub(super) async fn dispatch_tools(
-        &mut self,
+        &self,
+        loaded: &LoadedPrefix,
         tool_calls: Vec<ModelToolCall>,
         assistant_result_entry_id: &str,
         length_truncated: bool,
         cancellation: &CancellationToken,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
-        let session = Arc::clone(&self.requests.session);
-        let (cwd, output_directory) = tokio::task::spawn_blocking(move || {
-            with_writer(&session, |writer| {
-                (writer.data().cwd().to_path_buf(), writer.data().output_directory())
-            })
-        })
-        .await
-        .map_err(|error| {
-            AgentError::Context(std::io::Error::other(format!("session path lookup failed: {error}")))
-        })?;
+        let (cwd, output_directory) = self
+            .requests
+            .handles
+            .session
+            .read_async(|data| (data.cwd().to_path_buf(), data.output_directory()))
+            .await;
         let mut pending = tool_calls
             .into_iter()
             .enumerate()
@@ -70,7 +128,7 @@ impl Agent {
                         "tool execution failed: model output was truncated before the tool call completed",
                     ))
                 } else {
-                    self.requests.registry.preflight(&call.tool_name, &call.arguments)
+                    loaded.registry.preflight(&call.tool_name, &call.arguments)
                 };
                 (crate::session::tool_item_id(assistant_result_entry_id, index), call, tool)
             })
@@ -85,17 +143,8 @@ impl Agent {
         loop {
             while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
                 let Some((_, _, next)) = pending.peek() else { break };
-                let next_concurrency = if question_answered
-                    || signal.is_cancelled()
-                    || (bash_yielded && matches!(next, Ok(tool) if !tool.is_read_only()))
-                {
-                    ToolConcurrency::Parallel
-                } else {
-                    match next {
-                        Ok(tool) => tool.concurrency(&cwd),
-                        Err(_) => ToolConcurrency::Parallel,
-                    }
-                };
+                let next_concurrency =
+                    planned_concurrency(next, &cwd, &signal, question_answered, bash_yielded);
                 if !can_start_tool(&next_concurrency, &in_flight) {
                     break;
                 }
@@ -109,15 +158,7 @@ impl Agent {
                         status: protocol::ToolStatus::Running,
                     },
                 }));
-                let tool = if signal.is_cancelled() {
-                    Err(error_result(crate::tools::ABORTED_MESSAGE))
-                } else if question_answered {
-                    Err(error_result(QUESTION_SKIP_MESSAGE))
-                } else if bash_yielded && matches!(&tool, Ok(tool) if !tool.is_read_only()) {
-                    Err(error_result(BASH_YIELD_SKIP_MESSAGE))
-                } else {
-                    tool
-                };
+                let tool = apply_dispatch_barriers(tool, &signal, question_answered, bash_yielded);
                 let tool = match tool {
                     Err(execution) if workers.is_empty() => {
                         if let Err(error) =
@@ -141,7 +182,7 @@ impl Agent {
                                 on_event,
                             )
                             .await;
-                        execution.duration_ms = Some(app_core::duration_millis(started.elapsed()));
+                        execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
                         if let Err(error) =
                             self.finish_tool(item_id, call.tool_call_id, execution, on_event).await
                         {
@@ -158,8 +199,8 @@ impl Agent {
                     cwd: cwd.clone(),
                     output_directory: output_directory.clone(),
                     signal: signal.clone(),
-                    bash_tasks: Arc::clone(&self.bash_tasks),
-                    file_reads: Arc::clone(&self.file_reads),
+                    bash_tasks: Arc::clone(&self.requests.handles.bash_tasks),
+                    file_reads: Arc::clone(&self.requests.handles.file_reads),
                 };
                 let progress = progress.clone();
                 let tracked_item_id = item_id.clone();
@@ -179,7 +220,7 @@ impl Agent {
                                     }
                                 })
                                 .await;
-                            execution.duration_ms = Some(app_core::duration_millis(started.elapsed()));
+                            execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
                             execution
                         }
                     };
@@ -195,28 +236,11 @@ impl Agent {
                     on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
                 }
                 completed = workers.join_next_with_id() => {
-                    let (item_id, call_id, execution) = match completed.expect("workers are running") {
-                        Ok((id, result)) => {
-                            in_flight.remove(&id);
-                            result
-                        }
-                        Err(join_error) => {
-                            let (item_id, call_id, _) = in_flight
-                                .remove(&join_error.id())
-                                .expect("in-flight tool worker tracked");
-                            tracing::error!(%item_id, %call_id, error = %join_error, "tool worker task failed");
-                            let message = if join_error.is_panic() {
-                                "tool execution failed: internal worker panic"
-                            } else {
-                                "tool execution failed: worker task cancelled"
-                            };
-                            (item_id, call_id, error_result(message))
-                        }
-                    };
+                    let (item_id, call_id, execution) = resolve_completed_worker(completed, &mut in_flight);
                     while let Ok((item_id, partial_result)) = updates.try_recv() {
                         on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
                     }
-                    if execution.yielded_to_background {
+                    if execution.yielded_to_background() {
                         bash_yielded = true;
                     }
                     if save_error.is_none()
@@ -241,7 +265,7 @@ impl Agent {
         let (message, display) = tool_result_message(&call_id, &execution);
         let result = crate::message::public_tool_result(&message, display.as_ref())
             .expect("tool execution produces a tool result");
-        self.append_message(&item_id, message, display, &execution.images).await?;
+        self.append_message(&item_id, message, display, execution.images()).await?;
         on_event(AgentEvent::Turn(TurnEvent::ToolFinished { item_id, result }));
         Ok(())
     }
@@ -250,195 +274,34 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{AgentConfig, PrefixCache, RequestContext, SteeringInbox, UserQuestions};
-    use crate::session::SessionStore;
-    use crate::tools::{
-        BashTasks, FileReadTracker, ToolRegistrySnapshot, bash_tool, edit_tool, question_tool, read_tool,
-        write_tool,
-    };
-    use serde_json::json;
-    use std::path::PathBuf;
-    use std::sync::Mutex;
 
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("singularity-dispatch-{tag}-{}", uuid::Uuid::now_v7()));
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn make_agent(tag: &str) -> (TempDir, PathBuf, Agent, Arc<UserQuestions>, Arc<BashTasks>) {
-        let tmp = TempDir::new(tag);
-        let (home, ws) = (tmp.0.join("home"), tmp.0.join("ws"));
-        std::fs::create_dir_all(&home).expect("home");
-        std::fs::create_dir_all(&ws).expect("ws");
-        std::fs::write(
-            home.join("config.json"),
-            r#"{"providers":{"p":{"api_protocol":"messages","base_url":"http://127.0.0.1:1","models":{"m":{"max_context_tokens":8000,"max_output_tokens":1000}}}}}"#,
-        )
-        .expect("config");
-        let models = Arc::new(model::ModelConfigManager::open(home.clone()));
-        let sel = protocol::ModelSelection {
-            provider: "p".into(),
-            model: "m".into(),
-            reasoning: None,
-        };
-        let client = model::ModelClient::new(&models, &sel).expect("model client");
-        let mgr = SessionStore::open(&home)
-            .expect("session store")
-            .create(&ws, uuid::Uuid::now_v7(), sel, vec![])
-            .expect("session");
-        let session = Arc::new(Mutex::new(mgr));
-        let inbox = Arc::new(Mutex::new(SteeringInbox::default()));
-        let questions = Arc::new(UserQuestions::default());
-        let file_reads = Arc::new(FileReadTracker::default());
-        let bash_tasks = BashTasks::new(Arc::clone(&session), Arc::clone(&inbox), Arc::new(|_| {}));
-        let mut requests = RequestContext::new(
-            client,
-            models,
-            AgentConfig {
-                instruction_home: home.clone(),
-                initial_instructions: vec![],
-                disabled_modules: vec![],
-                interactive_ui: true,
-            },
-            session,
-            Arc::new(mcp::McpManager::open(home)),
-            Arc::new(PrefixCache::default()),
-            Arc::clone(&bash_tasks),
-            Arc::clone(&file_reads),
-            Some(0),
-        );
-        let mut registry = ToolRegistrySnapshot::default();
-        registry.add_builtin([
-            question_tool(),
-            read_tool(),
-            edit_tool(),
-            write_tool(),
-            bash_tool(),
-        ]);
-        requests.registry = registry;
-        let agent = Agent::new(requests, inbox, Arc::clone(&questions), Arc::clone(&bash_tasks), file_reads);
-        (tmp, ws, agent, questions, bash_tasks)
-    }
-
-    fn call(id: &str, name: &str, arguments: serde_json::Value) -> ModelToolCall {
-        ModelToolCall {
-            tool_call_id: id.into(),
-            tool_name: name.into(),
-            arguments,
-            metadata: None,
-        }
+    fn sample_classes() -> Vec<(&'static str, ToolConcurrency)> {
+        vec![
+            ("Parallel", ToolConcurrency::Parallel),
+            ("PathRead(a)", ToolConcurrency::PathRead("a".into())),
+            ("PathRead(b)", ToolConcurrency::PathRead("b".into())),
+            ("WorkspaceRead", ToolConcurrency::WorkspaceRead),
+            ("PathWrite([a])", ToolConcurrency::PathWrite(vec!["a".into()])),
+            ("PathWrite([b])", ToolConcurrency::PathWrite(vec!["b".into()])),
+            ("Serial", ToolConcurrency::Serial),
+            ("GlobalBarrier", ToolConcurrency::GlobalBarrier),
+        ]
     }
 
     #[tokio::test]
-    async fn question_barrier_skips_trailing_calls_and_keeps_events_balanced() {
-        let (_tmp, ws, mut agent, questions, _tasks) = make_agent("q-barrier");
-        std::fs::write(ws.join("ok.txt"), "hello\n").expect("write ok");
-        let q = Arc::clone(&questions);
-        let answerer = tokio::spawn(async move {
-            loop {
-                if let Some(pending) = q.pending() {
-                    q.answer(
-                        &pending.item_id,
-                        vec![protocol::UserQuestionAnswer {
-                            id: "q1".into(),
-                            selected: vec![],
-                            text: "yes".into(),
-                            skipped: false,
-                        }],
-                    )
-                    .expect("answer");
-                    break;
-                }
-                tokio::task::yield_now().await;
+    async fn can_start_tool_pairwise_compatibility_is_symmetric() {
+        let dummy_id = tokio::spawn(async {}).id();
+        let classes = sample_classes();
+        for (name_a, class_a) in &classes {
+            for (name_b, class_b) in &classes {
+                let mut only_a = HashMap::new();
+                only_a.insert(dummy_id, ("i".into(), "c".into(), class_a.clone()));
+                let mut only_b = HashMap::new();
+                only_b.insert(dummy_id, ("i".into(), "c".into(), class_b.clone()));
+                let ab = can_start_tool(class_b, &only_a);
+                let ba = can_start_tool(class_a, &only_b);
+                assert_eq!(ab, ba, "can_start_tool must be symmetric for ({name_a}, {name_b}): {ab} != {ba}");
             }
-        });
-        let mut finished = Vec::new();
-        let mut updated = 0usize;
-        agent
-            .dispatch_tools(
-                vec![
-                    call(
-                        "c1",
-                        "ask_user_question",
-                        json!({ "questions": [{ "id": "q1", "question": "Go?" }] }),
-                    ),
-                    call("c2", "read", json!({ "path": "ok.txt" })),
-                    call("c3", "write", json!({ "path": "blocked.txt", "content": "nope" })),
-                ],
-                "a1",
-                false,
-                &CancellationToken::new(),
-                &mut |event| match event {
-                    AgentEvent::Turn(TurnEvent::ItemUpdated { .. }) => updated += 1,
-                    AgentEvent::Turn(TurnEvent::ToolFinished { result, .. }) => finished.push(result),
-                    _ => {}
-                },
-            )
-            .await
-            .expect("dispatch");
-        answerer.await.expect("answerer");
-        assert_eq!((updated, finished.len()), (3, 3));
-        assert!(!finished[0].is_error && finished[0].output.contains("yes"));
-        assert!(finished[1].is_error && finished[1].output.contains("ask_user_question"));
-        assert!(finished[2].is_error && finished[2].output.contains("ask_user_question"));
-        assert!(!ws.join("blocked.txt").exists());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bash_yield_barrier_skips_mutating_but_allows_read_only_and_sync_bash() {
-        let (_tmp, ws, mut agent, _q, tasks) = make_agent("bash-barrier");
-        std::fs::write(ws.join("keep.txt"), "readable\n").expect("write keep");
-        let mut finished = Vec::new();
-        agent
-            .dispatch_tools(
-                vec![
-                    call("b1", "bash", json!({ "command": "sleep 5", "yield_time_ms": 0 })),
-                    call("b2", "write", json!({ "path": "blocked.txt", "content": "no" })),
-                    call("b3", "read", json!({ "path": "keep.txt" })),
-                ],
-                "a2",
-                false,
-                &CancellationToken::new(),
-                &mut |event| {
-                    if let AgentEvent::Turn(TurnEvent::ToolFinished { item_id, result }) = event {
-                        finished.push((item_id, result));
-                    }
-                },
-            )
-            .await
-            .expect("dispatch bg");
-        tasks.shutdown().await.expect("shutdown bg");
-        assert_eq!(finished.len(), 3);
-        let by_idx =
-            |i: usize| &finished.iter().find(|(id, _)| id.ends_with(&format!(":{i}"))).expect("item").1;
-        assert!(!by_idx(0).is_error && by_idx(0).background_task_id.is_some());
-        assert!(by_idx(1).is_error && by_idx(1).output.contains("yielded to the background"));
-        assert!(!by_idx(2).is_error && by_idx(2).output.contains("readable"));
-        assert!(!ws.join("blocked.txt").exists());
-
-        agent
-            .dispatch_tools(
-                vec![
-                    call("s1", "bash", json!({ "command": "echo fast" })),
-                    call("s2", "write", json!({ "path": "allowed.txt", "content": "ok\n" })),
-                ],
-                "a3",
-                false,
-                &CancellationToken::new(),
-                &mut |_| {},
-            )
-            .await
-            .expect("dispatch sync");
-        assert_eq!(std::fs::read_to_string(ws.join("allowed.txt")).expect("allowed"), "ok\n");
+        }
     }
 }

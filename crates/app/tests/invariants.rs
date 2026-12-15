@@ -1,3 +1,8 @@
+#[expect(
+    clippy::panic,
+    clippy::cognitive_complexity,
+    reason = "integration test harness helpers panic on assertion/timeout failures and host the mock HTTP server"
+)]
 #[path = "invariants/harness/mod.rs"]
 mod harness;
 #[path = "invariants/scenarios_compaction.rs"]

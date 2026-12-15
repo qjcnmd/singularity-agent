@@ -4,9 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent::agent::{PrefixCache, SteeringInboxHandle};
-use agent::session::{SessionMetadata, SessionWriter, lock_writer};
-use agent::tools::{BashTasks, FileReadTracker};
+use agent::agent::{SessionHandles, SteeringInboxHandle};
+use agent::session::SessionMetadata;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -19,14 +18,9 @@ pub(super) struct ConversationResources {
     pub(super) cwd: String,
     pub(super) disabled_modules: Vec<String>,
     pub(super) home: PathBuf,
-    pub(super) models: Arc<model::ModelConfigManager>,
-    pub(super) mcp: Arc<mcp::McpManager>,
-    pub(super) writer: SessionWriter,
+    pub(super) handles: SessionHandles,
     pub(super) history_cache: Mutex<crate::runtime::history::HistoryProjector>,
     pub(super) steering_inbox: SteeringInboxHandle,
-    pub(super) bash_tasks: Arc<BashTasks>,
-    pub(super) file_reads: Arc<FileReadTracker>,
-    pub(super) prefix_cache: Arc<PrefixCache>,
     pub(super) interactive_ui: bool,
 }
 
@@ -228,9 +222,10 @@ impl SessionActor {
         }
         self.write(
             move |resources| {
-                let mut writer = lock_writer(&resources.writer);
-                writer.append_metadata(SessionMetadata::ThreadName { name })?;
-                Ok::<_, agent::session::SessionError>(writer.data().summary_snapshot())
+                resources.handles.session.with_sync(|writer| {
+                    writer.append_metadata(SessionMetadata::ThreadName { name })?;
+                    Ok::<_, agent::session::SessionError>(writer.data().summary_snapshot())
+                })
             },
             |actor, result| match result {
                 Ok((version, summary)) => {
@@ -261,8 +256,9 @@ impl SessionActor {
         let saved = selection.clone();
         self.write(
             move |resources| {
-                lock_writer(&resources.writer)
-                    .append_metadata(SessionMetadata::ThreadSettings { selection: saved })
+                resources.handles.session.with_sync(|writer| {
+                    writer.append_metadata(SessionMetadata::ThreadSettings { selection: saved })
+                })
             },
             move |actor, result| {
                 if result.is_ok() {
@@ -270,7 +266,7 @@ impl SessionActor {
                     actor.state.last_context_window = Some(context_window);
                     actor.view.context = None;
                     actor.state.cancel_inspect();
-                    actor.resources.prefix_cache.invalidate();
+                    actor.resources.handles.prefix_cache.invalidate();
                     actor.publish_changed();
                 }
                 let _ = reply.send(result.map(|_| ()).map_err(Into::into));
@@ -289,7 +285,7 @@ impl SessionActor {
     fn has_work(&self) -> bool {
         self.writing
             || !self.background_tasks.is_empty()
-            || self.state.has_work(&self.resources.bash_tasks, &self.resources.steering_inbox)
+            || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
     }
 
     pub(super) fn is_shutting_down(&self) -> bool {
@@ -329,7 +325,7 @@ impl SessionActor {
         match &shutdown.background {
             BackgroundShutdown::Pending => {
                 shutdown.background = BackgroundShutdown::Waiting;
-                let tasks = Arc::clone(&self.resources.bash_tasks);
+                let tasks = Arc::clone(&self.resources.handles.bash_tasks);
                 let mailbox = self.mailbox.clone();
                 self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
                     let result = tasks.shutdown().await;
@@ -345,7 +341,7 @@ impl SessionActor {
             }
             BackgroundShutdown::Waiting => false,
             BackgroundShutdown::Finished(Ok(()))
-                if !self.background_tasks.is_empty() && self.resources.bash_tasks.is_busy() =>
+                if !self.background_tasks.is_empty() && self.resources.handles.bash_tasks.is_busy() =>
             {
                 false
             }
@@ -359,7 +355,7 @@ impl SessionActor {
                     self.background_error(message.clone());
                 }
                 if shutdown.exit {
-                    self.resources.prefix_cache.invalidate();
+                    self.resources.handles.prefix_cache.invalidate();
                 }
                 for reply in shutdown.replies {
                     let _ = reply.send(result.clone());

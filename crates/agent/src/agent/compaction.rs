@@ -1,6 +1,6 @@
 use super::{AgentError, AgentEvent, RequestContext, Result, TurnEvent};
 use crate::request_execution::{execute_request, output_budget_tokens};
-use crate::session::{CompactionEntry, compaction, context, with_writer, with_writer_async};
+use crate::session::{CompactionEntry, compaction, context};
 use model::{Message, ModelTurnRequest, ModelTurnResponse};
 use protocol::{HistoryItem, TurnStatus};
 use tokio_util::sync::CancellationToken;
@@ -82,16 +82,18 @@ impl RequestContext {
 
     async fn build_prepared_context(&self) -> Result<context::PreparedContext> {
         let target = self.model_identity();
-        let overhead_tokens = self.request_definitions().estimated_tokens;
-        Ok(with_writer_async(&self.session, move |writer| {
-            let data = writer.data();
-            let entries = context::resolve_context_entries(data);
-            let cleared = context::cleared_tool_result_ids(data);
-            let tokens =
-                context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
-            Ok(context::PreparedContext::new(data, &entries, tokens, &cleared))
-        })
-        .await?)
+        let overhead_tokens = self.loaded_prefix().definitions.estimated_tokens;
+        Ok(self
+            .handles
+            .session
+            .read_async(move |data| {
+                let entries = context::resolve_context_entries(data);
+                let cleared = context::cleared_tool_result_ids(data);
+                let tokens =
+                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
+                context::PreparedContext::new(data, &entries, tokens, &cleared)
+            })
+            .await)
     }
 
     pub(super) async fn prepare_before_request(
@@ -103,50 +105,52 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        if self.definitions.is_some() && self.check_idle_cold().await? {
-            self.definitions = None;
+        if self.loaded.is_some() && self.check_idle_cold().await? {
+            self.loaded = None;
         }
-        self.ensure_definitions(on_event, cancellation).await?;
+        let overhead_tokens = self.ensure_prefix(on_event, cancellation).await?.definitions.estimated_tokens;
         let target = self.model_identity();
-        let overhead_tokens = self.request_definitions().estimated_tokens;
         let trigger = self.trigger_tokens();
         let pressure_clear_target = self.pressure_clear_target_tokens();
-        let inspection = with_writer_async(&self.session, move |writer| {
-            let data = writer.data();
-            let entries = context::resolve_context_entries(data);
-            let cleared = context::cleared_tool_result_ids(data);
-            let tokens =
-                context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
-            if !allow_auto_compact || tokens < trigger {
-                return Ok(PressureInspection::Ready(context::PreparedContext::new(
-                    data, &entries, tokens, &cleared,
-                )));
-            }
-            let to_clear = context::select_pressure_clearable_entry_ids(&entries, &cleared);
-            if !to_clear.is_empty() {
-                let post_clear = context::estimate_tokens_after_clearing(
-                    data,
-                    &entries,
-                    (&target.0, &target.1),
-                    overhead_tokens,
-                    &cleared,
-                    &to_clear,
-                );
-                if post_clear <= pressure_clear_target {
-                    writer.append_record(crate::session::LedgerRecord::ToolResultsCleared {
-                        entry_ids: to_clear,
-                    })?;
-                    return Ok(PressureInspection::PressureCleared);
+        let inspection = self
+            .handles
+            .session
+            .write_async(move |writer| {
+                let data = writer.data();
+                let entries = context::resolve_context_entries(data);
+                let cleared = context::cleared_tool_result_ids(data);
+                let tokens =
+                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
+                if !allow_auto_compact || tokens < trigger {
+                    return Ok(PressureInspection::Ready(context::PreparedContext::new(
+                        data, &entries, tokens, &cleared,
+                    )));
                 }
-            }
-            Ok(PressureInspection::NeedsCompaction)
-        })
-        .await?;
+                let to_clear = context::select_pressure_clearable_entry_ids(&entries, &cleared);
+                if !to_clear.is_empty() {
+                    let post_clear = context::estimate_tokens_after_clearing(
+                        data,
+                        &entries,
+                        (&target.0, &target.1),
+                        overhead_tokens,
+                        &cleared,
+                        &to_clear,
+                    );
+                    if post_clear <= pressure_clear_target {
+                        writer.append_record(crate::session::LedgerRecord::ToolResultsCleared {
+                            entry_ids: to_clear,
+                        })?;
+                        return Ok(PressureInspection::PressureCleared);
+                    }
+                }
+                Ok(PressureInspection::NeedsCompaction)
+            })
+            .await?;
 
         match inspection {
             PressureInspection::Ready(context) => Ok(PreRequestOutcome::Ready(context)),
             PressureInspection::PressureCleared => {
-                self.file_reads.clear();
+                self.handles.file_reads.clear();
                 Ok(PreRequestOutcome::Ready(self.build_prepared_context().await?))
             }
             PressureInspection::NeedsCompaction => {
@@ -170,14 +174,17 @@ impl RequestContext {
     ) -> Result<()> {
         let retain_tokens = compaction::retention_budget_tokens(self.provider.model_configuration());
         let identity = self.model_identity();
-        let (idle_cleared, has_prefix) = with_writer_async(&self.session, move |writer| {
-            precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
-        })
-        .await?;
+        let (idle_cleared, has_prefix) = self
+            .handles
+            .session
+            .write_async(move |writer| {
+                precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
+            })
+            .await?;
         if idle_cleared {
-            self.file_reads.clear();
-            self.prefix_cache.invalidate();
-            self.definitions = None;
+            self.handles.file_reads.clear();
+            self.handles.prefix_cache.invalidate();
+            self.loaded = None;
         }
         if !has_prefix {
             compaction_unneeded(on_event, cancellation);
@@ -186,7 +193,7 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        self.ensure_definitions(on_event, cancellation).await?;
+        self.ensure_prefix(on_event, cancellation).await?;
         let compacted = self.compact_now(on_event, cancellation, CompactionMode::Manual).await?;
         if !compacted {
             compaction_unneeded(on_event, cancellation);
@@ -210,26 +217,27 @@ impl RequestContext {
             }
         };
         let instruction_tokens = context::message_token_estimate(&Message::user(COMPACTION_INSTRUCTION));
-        let definitions = self.request_definitions().clone();
+        let definitions = self.loaded_prefix().definitions.clone();
         let model = self.provider.model_configuration();
         let identity = self.model_identity();
-        let session = std::sync::Arc::clone(&self.session);
-        let bash_tasks = std::sync::Arc::clone(&self.bash_tasks);
+        let session = self.handles.session.clone();
+        let bash_tasks = std::sync::Arc::clone(&self.handles.bash_tasks);
         let mut image_cache = std::mem::take(&mut self.image_cache);
         let (image_cache, prepared) = tokio::task::spawn_blocking(move || {
             let prepared = (|| -> Result<_> {
-                let step = with_writer(&session, |writer| {
-                    compaction::plan_compaction_step(
-                        writer.data(),
-                        retain_tokens,
-                        (&identity.0, &identity.1),
-                        definitions.estimated_tokens,
-                        instruction_tokens,
-                        model,
-                        overflow_input_tokens,
-                    )
-                })
-                .map_err(|msg| AgentError::InvalidCompaction(msg.into()))?;
+                let step = session
+                    .with_sync(|writer| {
+                        compaction::plan_compaction_step(
+                            writer.data(),
+                            retain_tokens,
+                            (&identity.0, &identity.1),
+                            definitions.estimated_tokens,
+                            instruction_tokens,
+                            model,
+                            overflow_input_tokens,
+                        )
+                    })
+                    .map_err(|msg| AgentError::InvalidCompaction(msg.into()))?;
                 let Some(step) = step else {
                     return Ok(None);
                 };
@@ -293,7 +301,7 @@ impl RequestContext {
         let step_result = async {
             let (response, _, _) = execute_request(
                 &self.provider,
-                &self.session,
+                &self.handles.session,
                 &request,
                 on_event,
                 cancellation,
@@ -309,7 +317,9 @@ impl RequestContext {
                 first_kept_entry_id: Some(first_kept_entry_id),
             };
             let id = item_id.clone();
-            with_writer_async(&self.session, move |writer| writer.append_compaction_with_id(&id, entry))
+            self.handles
+                .session
+                .write_async(move |writer| writer.append_compaction_with_id(&id, entry))
                 .await?;
             Ok(summary)
         }
@@ -317,9 +327,9 @@ impl RequestContext {
 
         match step_result {
             Ok(summary) => {
-                self.file_reads.clear();
-                self.prefix_cache.invalidate();
-                self.definitions = None;
+                self.handles.file_reads.clear();
+                self.handles.prefix_cache.invalidate();
+                self.loaded = None;
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: HistoryItem::Compaction { id: item_id, summary },
                 }));

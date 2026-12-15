@@ -24,6 +24,6 @@ pub(super) fn load_image(full_path: &Path, display_path: &str, signal: &Cancella
         "Read image: {display_path} ({} × {})",
         image.attachment.width, image.attachment.height
     ));
-    result.images.push(image);
+    result.push_image(image);
     result
 }

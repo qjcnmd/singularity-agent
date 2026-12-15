@@ -7,11 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const MAX_SKILL_BODY_BYTES: usize = 50 * 1024;
+const MAX_SKILL_BODY_BYTES: usize = 50 * 1024;
 const MAX_SKILL_FILE_READ_BYTES: usize = 128 * 1024;
-pub const MAX_CATALOG_DESCRIPTION_CHARS: usize = 120;
-pub const MIN_CATALOG_TOKENS_CAP: u64 = 512;
-pub const MAX_CATALOG_TOKENS_CAP: u64 = 2000;
+const MAX_CATALOG_DESCRIPTION_CHARS: usize = 120;
+const MIN_CATALOG_TOKENS_CAP: u64 = 512;
+const MAX_CATALOG_TOKENS_CAP: u64 = 2000;
 
 pub fn skill_catalog_budget_tokens(context_window: Option<u64>) -> u64 {
     context_window.map_or(MAX_CATALOG_TOKENS_CAP, |window| {
@@ -300,10 +300,6 @@ impl SkillCatalog {
 
     pub fn model_skills(&self) -> impl Iterator<Item = &Skill> {
         self.skills.iter().filter(|skill| !skill.disable_model_invocation)
-    }
-
-    pub fn prompt(&self) -> String {
-        self.prompt_with_budget(MAX_CATALOG_TOKENS_CAP)
     }
 
     pub fn prompt_with_budget(&self, budget_tokens: u64) -> String {

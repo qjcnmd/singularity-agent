@@ -6,6 +6,10 @@ fn main() {
 }
 
 #[cfg(not(windows))]
+#[expect(
+    clippy::print_stderr,
+    reason = "unsupported-platform entry point reports to stderr"
+)]
 fn main() {
     eprintln!("Singularity Desktop requires Windows and Microsoft Edge WebView2.");
     std::process::exit(1);

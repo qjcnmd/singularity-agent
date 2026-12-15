@@ -239,12 +239,10 @@ async fn bound_output(content: String, output_directory: PathBuf, max_model_byte
     })
     .await
     .expect("web output formatting completes while the runtime is running");
-    let mut exec = ToolExecution::text(model_text);
-    exec.display = Some(Box::new(ToolDisplay {
+    ToolExecution::text(model_text).with_display(ToolDisplay {
         output: bounded_display,
         background_task_id: None,
-    }));
-    exec
+    })
 }
 
 fn format_search_results(query: &str, results: &[SearchResultItem]) -> String {

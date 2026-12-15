@@ -75,16 +75,30 @@ pub(crate) fn command_cap_summary() -> String {
     format!("{COMMAND_MODEL_MAX_LINES} lines or {}KB", COMMAND_MODEL_MAX_BYTES / 1024)
 }
 
+#[derive(Debug, Default)]
+pub(crate) enum ToolOutcomeMeta {
+    #[default]
+    Plain,
+    Read(protocol::ReadSource),
+    Written {
+        file_created: bool,
+    },
+    Background,
+}
+
+#[derive(Debug)]
+enum ToolOutcome {
+    Ok(ToolOutcomeMeta),
+    Error,
+}
+
 #[derive(Debug)]
 pub(crate) struct ToolExecution {
-    pub content: String,
-    pub display: Option<Box<ToolDisplay>>,
-    pub images: Vec<crate::image::InputImage>,
-    pub is_error: bool,
-    pub duration_ms: Option<u64>,
-    pub read_source: Option<protocol::ReadSource>,
-    pub file_created: Option<bool>,
-    pub yielded_to_background: bool,
+    content: String,
+    display: Option<Box<ToolDisplay>>,
+    images: Vec<crate::image::InputImage>,
+    outcome: ToolOutcome,
+    duration_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -99,17 +113,116 @@ impl ToolExecution {
             content: content.into(),
             display: None,
             images: Vec::new(),
-            is_error: false,
+            outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
             duration_ms: None,
-            read_source: None,
-            file_created: None,
-            yielded_to_background: false,
         }
     }
 
-    pub(crate) fn with_read_source(mut self, source: protocol::ReadSource) -> Self {
-        self.read_source = Some(source);
+    pub(crate) fn error(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            display: None,
+            images: Vec::new(),
+            outcome: ToolOutcome::Error,
+            duration_ms: None,
+        }
+    }
+
+    pub(crate) fn with_display(mut self, display: ToolDisplay) -> Self {
+        self.display = Some(Box::new(display));
         self
+    }
+
+    pub(crate) fn with_display_box(mut self, display: Option<Box<ToolDisplay>>) -> Self {
+        self.display = display;
+        self
+    }
+
+    pub(crate) fn with_read_source(mut self, source: protocol::ReadSource) -> Self {
+        if !self.is_error() {
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Read(source));
+        }
+        self
+    }
+
+    pub(crate) fn with_file_created(mut self, file_created: bool) -> Self {
+        if !self.is_error() {
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created });
+        }
+        self
+    }
+
+    pub(crate) fn with_background_yield(mut self) -> Self {
+        if !self.is_error() {
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Background);
+        }
+        self
+    }
+
+    pub(crate) fn mark_error(&mut self) {
+        self.outcome = ToolOutcome::Error;
+    }
+
+    pub(crate) fn set_duration_ms(&mut self, duration_ms: u64) {
+        self.duration_ms = Some(duration_ms);
+    }
+
+    pub(crate) fn push_image(&mut self, image: crate::image::InputImage) {
+        self.images.push(image);
+    }
+
+    pub(crate) fn append_content(&mut self, suffix: &str) {
+        self.content.push_str(suffix);
+    }
+
+    pub(crate) fn replace_content(&mut self, content: String) {
+        self.content = content;
+    }
+
+    pub(crate) fn content(&self) -> &str {
+        &self.content
+    }
+
+    pub(crate) fn display(&self) -> Option<&ToolDisplay> {
+        self.display.as_deref()
+    }
+
+    pub(crate) fn take_display(&mut self) -> Option<Box<ToolDisplay>> {
+        self.display.take()
+    }
+
+    pub(crate) fn into_display_or_content(self) -> String {
+        self.display.map_or(self.content, |display| display.output)
+    }
+
+    pub(crate) fn images(&self) -> &[crate::image::InputImage] {
+        &self.images
+    }
+
+    pub(crate) fn is_error(&self) -> bool {
+        matches!(self.outcome, ToolOutcome::Error)
+    }
+
+    pub(crate) fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    pub(crate) fn read_source(&self) -> Option<protocol::ReadSource> {
+        match self.outcome {
+            ToolOutcome::Ok(ToolOutcomeMeta::Read(source)) => Some(source),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn file_created(&self) -> Option<bool> {
+        match self.outcome {
+            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created }) => Some(file_created),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn yielded_to_background(&self) -> bool {
+        matches!(self.outcome, ToolOutcome::Ok(ToolOutcomeMeta::Background))
     }
 }
 
@@ -121,6 +234,7 @@ pub(crate) struct ToolContext {
     pub file_reads: Arc<super::FileReadTracker>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ToolConcurrency {
     Parallel,
     PathRead(String),
@@ -174,7 +288,7 @@ pub(crate) enum PreparedTool {
     Skill(skill::SkillArgs, Arc<SkillCatalog>),
     Todo(todo::TodoArgs),
     Question(super::question::QuestionArgs),
-    Bash(bash::BashArgs),
+    Bash(bash::BashCommand),
     McpSchema(Vec<McpTool>),
     Mcp(McpTool, serde_json::Map<String, Value>),
     WebSearch(web::WebSearchArgs, Arc<model::WebSearchAccess>),
@@ -191,8 +305,13 @@ impl PreparedTool {
             | Self::McpSchema(_)
             | Self::WebSearch(_, _)
             | Self::WebFetch(_, _) => true,
-            Self::Bash(args) => matches!(args.task_action, Some(bash::TaskAction::List)),
-            Self::Edit(_) | Self::Write(_) | Self::Todo(_) | Self::Question(_) | Self::Mcp(_, _) => false,
+            Self::Bash(bash::BashCommand::ListTasks) => true,
+            Self::Bash(_)
+            | Self::Edit(_)
+            | Self::Write(_)
+            | Self::Todo(_)
+            | Self::Question(_)
+            | Self::Mcp(_, _) => false,
         }
     }
 
@@ -212,9 +331,7 @@ impl PreparedTool {
             Self::Skill(_, _) | Self::McpSchema(_) | Self::WebSearch(_, _) | Self::WebFetch(_, _) => {
                 ToolConcurrency::Parallel
             }
-            Self::Bash(args) if matches!(args.task_action, Some(bash::TaskAction::List)) => {
-                ToolConcurrency::Parallel
-            }
+            Self::Bash(bash::BashCommand::ListTasks) => ToolConcurrency::Parallel,
             Self::Question(_) | Self::Bash(_) | Self::Mcp(_, _) => ToolConcurrency::GlobalBarrier,
         }
     }
@@ -376,9 +493,7 @@ impl ToolRegistrySnapshot {
 }
 
 pub(crate) fn error_result(message: impl Into<String>) -> ToolExecution {
-    let mut execution = ToolExecution::text(message);
-    execution.is_error = true;
-    execution
+    ToolExecution::error(message)
 }
 
 pub(crate) fn deserialize_args_or_error<T: DeserializeOwned>(args: &Value) -> Result<T, ToolExecution> {

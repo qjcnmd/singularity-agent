@@ -48,6 +48,10 @@ impl WindowTheme {
 }
 
 /// Run the Windows workbench with an in-process application server.
+#[expect(
+    clippy::print_stderr,
+    reason = "desktop fatal startup failure reports to stderr"
+)]
 pub fn run() {
     if let Err(error) = launch() {
         tracing::error!(%error, "desktop startup failed");

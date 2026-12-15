@@ -1,3 +1,5 @@
+#![deny(clippy::indexing_slicing, clippy::string_slice)]
+
 use super::app_server::{AppServer, blocking as run_blocking, conversation_error};
 use protocol::{RpcError, RpcRequest};
 use serde::Serialize;
@@ -14,6 +16,10 @@ pub(crate) async fn handle(
         .inspect_err(|error| tracing::warn!(error = %error.message, "RPC request failed"))
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "central RPC dispatch table maps every RpcRequest variant in one flat match"
+)]
 async fn dispatch(
     app: Arc<AppServer>,
     request: RpcRequest,

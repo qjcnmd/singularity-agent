@@ -1,3 +1,5 @@
+#![deny(clippy::indexing_slicing, clippy::string_slice)]
+
 use crate::McpError;
 use protocol::{McpServerInput, McpTransportConfig};
 use serde::{Deserialize, Serialize};

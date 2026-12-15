@@ -229,6 +229,11 @@ async fn tool_scheduling_question_barrier_and_queued_input() {
                     }]
                 }),
             ),
+            (
+                "c_after_ask",
+                "write",
+                json!({ "path": "after_ask_blocked.txt", "content": "nope" }),
+            ),
         ],
         100,
         50,
@@ -319,6 +324,10 @@ async fn tool_scheduling_question_barrier_and_queued_input() {
     assert!(req2.contains("ECHO:fast"));
     assert!(req2.contains("SIMULATED_MCP_FAILURE"));
     assert!(req2.contains("canary"));
+    let after_ask = find_tool_result(&reqs[1].body, "c_after_ask");
+    assert_eq!(after_ask.get("is_error").and_then(Value::as_bool), Some(true));
+    assert!(after_ask.to_string().contains("ask_user_question"));
+    assert!(!env.workspace.join("after_ask_blocked.txt").exists());
     let req3 = reqs[2].body.to_string();
     assert!(
         req3.contains("ORIGINAL_SKILL_V1"),
@@ -346,17 +355,19 @@ async fn background_bash_resume_and_cleanup() {
     let env = TestEnv::new("bg-bash");
     let server = MockModelServer::start().await;
     let ws = env.workspace_str();
+    std::fs::write(env.workspace.join("keep.txt"), "readable\n").expect("write keep");
 
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
-        vec![(
-            "bg_short",
-            "bash",
-            json!({
-                "command": "while [ ! -f bg_go ]; do sleep 0.05; done; echo BG_DONE_MARKER",
-                "yield_time_ms": 0
-            }),
-        )],
+        vec![
+            (
+                "bg_short",
+                "bash",
+                json!({ "command": "while [ ! -f bg_go ]; do sleep 0.05; done; echo BG_DONE_MARKER", "yield_time_ms": 0 }),
+            ),
+            ("bg_blocked", "write", json!({ "path": "blocked.txt", "content": "no" })),
+            ("bg_read", "read", json!({ "path": "keep.txt" })),
+        ],
         100,
         30,
         "tool_use",
@@ -369,33 +380,28 @@ async fn background_bash_resume_and_cleanup() {
         20,
         "end_turn",
     )));
-    server.enqueue(ScriptedResponse::sse(messages_text_sse(
-        None,
-        "observed background completion",
-        160,
-        0,
-        20,
-        "end_turn",
-    )));
-
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
-        vec![(
-            "bg_long",
-            "bash",
-            json!({
-                "command": "sleep 60",
-                "yield_time_ms": 0
-            }),
-        )],
-        180,
+        vec![
+            ("sync_fast", "bash", json!({ "command": "echo fast" })),
+            ("sync_write", "write", json!({ "path": "allowed.txt", "content": "ok\n" })),
+        ],
+        160,
+        30,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "observed bg", 180, 0, 20, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("bg_long", "bash", json!({ "command": "sleep 60", "yield_time_ms": 0 }))],
+        190,
         30,
         "tool_use",
     )));
     server.enqueue(ScriptedResponse::sse(messages_text_sse(
         None,
         "long job started",
-        200,
+        210,
         0,
         20,
         "end_turn",
@@ -409,15 +415,28 @@ async fn background_bash_resume_and_cleanup() {
     let session_id = client.start_session(&ws, "local", "demo", None, "run bg task", vec![], vec![]).await;
 
     client.wait_settled(&session_id).await;
+    let reqs_after_yield = server.model_requests();
+    assert_eq!(reqs_after_yield.len(), 2);
+    assert_ne!(find_tool_result(&reqs_after_yield[1].body, "bg_short")["is_error"], Value::Bool(true));
+    let bg_blocked = find_tool_result(&reqs_after_yield[1].body, "bg_blocked");
+    assert!(
+        bg_blocked["is_error"] == Value::Bool(true)
+            && bg_blocked.to_string().contains("yielded to the background")
+    );
+    assert!(!env.workspace.join("blocked.txt").exists());
+    let bg_read = find_tool_result(&reqs_after_yield[1].body, "bg_read");
+    assert!(bg_read["is_error"] != Value::Bool(true) && bg_read.to_string().contains("readable"));
+
     std::fs::write(env.workspace.join("bg_go"), "go\n").expect("write background sentinel");
     client.wait_settled(&session_id).await;
 
     let reqs = server.model_requests();
-    assert_eq!(reqs.len(), 3, "background completion must auto-resume follow-up turn");
+    assert_eq!(reqs.len(), 4, "background completion must auto-resume follow-up turn");
     assert!(
         reqs[2].body.to_string().contains("BG_DONE_MARKER"),
-        "auto-resumed turn must deliver background output to model"
+        "auto-resumed turn must deliver bg output"
     );
+    assert_eq!(std::fs::read_to_string(env.workspace.join("allowed.txt")).expect("allowed"), "ok\n");
 
     client.submit(&session_id, "start long job").await;
     client.wait_settled(&session_id).await;

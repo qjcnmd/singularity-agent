@@ -1,3 +1,5 @@
+mod outline;
+
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek};
@@ -12,18 +14,11 @@ use super::registry::{
     ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, READ_TOOL_NAME, ToolDisplay, ToolExecution,
     default_cap_summary, default_max_kb, error_result,
 };
+pub(super) use outline::strip_decl_modifiers;
+use outline::{AUTO_OUTLINE_MIN_BYTES, try_large_file_preview};
 
 const MAX_LINE_COUNT_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const MIN_DEDUP_READ_BYTES: usize = 512;
-const AUTO_OUTLINE_MIN_LINES: usize = 350;
-const AUTO_OUTLINE_MIN_BYTES: u64 = 14 * 1024;
-const AUTO_OUTLINE_HEAD_LINES: usize = 80;
-const AUTO_PREVIEW_HEAD_LINES: usize = 120;
-const AUTO_PREVIEW_MAX_BYTES: usize = 16 * 1024;
-const AUTO_OUTLINE_MAP_MAX_BYTES: usize = 4 * 1024;
-const AUTO_OUTLINE_MIN_DECLS: usize = 3;
-const AUTO_OUTLINE_SCAN_MAX_BYTES: usize = 4 * 1024 * 1024;
-const AUTO_OUTLINE_LINE_MAX_CHARS: usize = 120;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +79,7 @@ pub(crate) fn execute(
         Ok(_) => {}
         Err(error) => return error_result(format!("Could not read file: {}. {error}", args.path)),
     }
-    let (execution, read_span, full_text) = if args.offset.is_none()
+    let (mut execution, read_span, full_text) = if args.offset.is_none()
         && args.limit.is_none()
         && let Some(file_bytes) = metadata.as_ref().map(std::fs::Metadata::len)
         && file_bytes > AUTO_OUTLINE_MIN_BYTES
@@ -101,11 +96,11 @@ pub(crate) fn execute(
     } else {
         execute_reader(&args.path, args.offset, args.limit, &mut reader, signal)
     };
-    if !execution.is_error
+    if !execution.is_error()
         && let (Some(key), Some(metadata)) = (canonical_key, metadata.as_ref())
     {
         if let Some((start_line, end_line)) = read_span {
-            if execution.content.len() >= MIN_DEDUP_READ_BYTES
+            if execution.content().len() >= MIN_DEDUP_READ_BYTES
                 && file_reads.is_span_in_context(&key, metadata, start_line, end_line)
             {
                 return ToolExecution::text(format!(
@@ -122,9 +117,11 @@ pub(crate) fn execute(
                 file_reads.record_reread_diff_snapshot(key, metadata, full_text);
                 let mut diff_exec = ToolExecution::text(format!(
                     "[Re-read diff vs previous read; pass offset=1 to read full file.]\n{diff}"
-                ));
-                diff_exec.display = execution.display;
-                diff_exec.read_source = execution.read_source;
+                ))
+                .with_display_box(execution.take_display());
+                if let Some(source) = execution.read_source() {
+                    diff_exec = diff_exec.with_read_source(source);
+                }
                 return diff_exec;
             }
             file_reads.record_read_span_and_snapshot(key, metadata, start_line, end_line, full_text);
@@ -284,12 +281,12 @@ fn execute_reader(
         && state.selected_bytes <= MAX_SINGLE_SNAPSHOT_BYTES)
         .then(|| state.selected.join("\n"));
     let (llm_output, display_output) = render_read_output(start_line_display, &state);
-    let mut execution =
-        ToolExecution::text(llm_output).with_read_source(read_source(start_line_display, &state));
-    execution.display = Some(Box::new(ToolDisplay {
-        output: display_output,
-        background_task_id: None,
-    }));
+    let execution = ToolExecution::text(llm_output)
+        .with_read_source(read_source(start_line_display, &state))
+        .with_display(ToolDisplay {
+            output: display_output,
+            background_task_id: None,
+        });
     (execution, read_span, full_text)
 }
 
@@ -441,303 +438,8 @@ fn read_directory_listing(dir: &Path, display_path: &str) -> ToolExecution {
         let _ = write!(out, "\n[Showing {shown}/{total} entries; use glob to filter.]");
     }
     let trimmed = out.trim_end().to_owned();
-    let mut exec = ToolExecution::text(trimmed.clone());
-    exec.display = Some(Box::new(ToolDisplay {
+    ToolExecution::text(trimmed.clone()).with_display(ToolDisplay {
         output: trimmed,
         background_task_id: None,
-    }));
-    exec
-}
-
-fn try_large_file_preview(
-    path: &str,
-    file_bytes: u64,
-    reader: &mut impl BufRead,
-    signal: &CancellationToken,
-) -> Option<(ToolExecution, Option<(usize, usize)>)> {
-    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    let is_md = matches!(ext.to_ascii_lowercase().as_str(), "md" | "mdx" | "markdown");
-    let is_c_like = matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" | "cs"
-    );
-    let (mut head_lines, mut head_bytes, mut head_capped) = (Vec::new(), 0usize, false);
-    let (mut decl_entries, mut decl_bytes, mut total_decls, mut decl_capped) =
-        (Vec::new(), 0usize, 0usize, false);
-    let (mut in_fence, mut line_number, mut scanned_bytes, mut exact_lines) = (false, 0usize, 0usize, true);
-    loop {
-        if signal.is_cancelled() {
-            return Some((error_result(ABORTED_MESSAGE), None));
-        }
-        let mut line_reader = std::io::Read::take(&mut *reader, (DEFAULT_MAX_BYTES + 4) as u64);
-        let (line, hit_newline) = match read_line_bytes(&mut line_reader) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => return Some((error_result(format!("Could not read file: {path}. {error}")), None)),
-        };
-        if !hit_newline {
-            match reader.skip_until(b'\n') {
-                Ok(skipped) => scanned_bytes = scanned_bytes.saturating_add(skipped),
-                Err(error) => {
-                    return Some((error_result(format!("Could not read file: {path}. {error}")), None));
-                }
-            }
-        }
-        let slice = if line_number == 0 {
-            app_core::strip_utf8_bom_bytes(&line)
-        } else {
-            &line
-        };
-        line_number += 1;
-        scanned_bytes = scanned_bytes.saturating_add(line.len() + 1);
-        let text = String::from_utf8_lossy(slice);
-        if !head_capped && head_lines.len() < AUTO_PREVIEW_HEAD_LINES {
-            let prefix_len = line_number.ilog10() as usize + 3;
-            let next_bytes = head_bytes + prefix_len + text.len() + usize::from(!head_lines.is_empty());
-            if next_bytes > AUTO_PREVIEW_MAX_BYTES {
-                if head_lines.is_empty() {
-                    let prefix =
-                        &text[..text.floor_char_boundary(AUTO_PREVIEW_MAX_BYTES.saturating_sub(prefix_len))];
-                    head_lines.push(format!("{prefix}…[truncated]"));
-                }
-                head_capped = true;
-            } else {
-                head_lines.push(text.as_ref().to_owned());
-                head_bytes = next_bytes;
-            }
-        }
-        if is_outline_decl(&text, is_md, is_c_like, &mut in_fence) {
-            total_decls += 1;
-            if !decl_capped {
-                let trimmed = text.trim();
-                let indent = if text.starts_with([' ', '\t']) { "  " } else { "" };
-                let snippet = match trimmed.char_indices().nth(AUTO_OUTLINE_LINE_MAX_CHARS) {
-                    Some((idx, _)) => &trimmed[..idx],
-                    None => trimmed,
-                };
-                let entry = format!("{indent}L{line_number}: {snippet}");
-                if decl_bytes + entry.len() < AUTO_OUTLINE_MAP_MAX_BYTES.saturating_sub(64) {
-                    decl_bytes += entry.len() + 1;
-                    decl_entries.push(entry);
-                } else {
-                    decl_capped = true;
-                }
-            }
-        }
-        if scanned_bytes >= AUTO_OUTLINE_SCAN_MAX_BYTES {
-            match count_remaining_lines(reader, signal) {
-                Ok((remaining, exact)) => {
-                    line_number = line_number.saturating_add(remaining);
-                    exact_lines = exact;
-                    break;
-                }
-                Err(_) if signal.is_cancelled() => return Some((error_result(ABORTED_MESSAGE), None)),
-                Err(error) => {
-                    return Some((error_result(format!("Could not read file: {path}. {error}")), None));
-                }
-            }
-        }
-    }
-    if line_number <= AUTO_OUTLINE_MIN_LINES {
-        return None;
-    }
-    let is_outline = total_decls >= AUTO_OUTLINE_MIN_DECLS;
-    let head_shown = head_lines.len().min(if is_outline {
-        AUTO_OUTLINE_HEAD_LINES
-    } else {
-        AUTO_PREVIEW_HEAD_LINES
-    });
-    let shown = &head_lines[..head_shown];
-    let display_head = shown.join("\n");
-    let mut numbered_head = String::with_capacity(display_head.len() + head_shown * 6);
-    for (idx, line) in shown.iter().enumerate() {
-        if idx > 0 {
-            numbered_head.push('\n');
-        }
-        let _ = write!(numbered_head, "{}| {line}", idx + 1);
-    }
-    let size_str = format_dir_file_size(file_bytes);
-    let total_str = if exact_lines {
-        line_number.to_string()
-    } else {
-        format!(">{line_number}")
-    };
-    let footer = if is_outline {
-        let mut map =
-            format!("[Structure outline ({total_decls} declarations, {total_str} lines, {size_str}):]\n");
-        map.push_str(&decl_entries.join("\n"));
-        if decl_entries.len() < total_decls {
-            let _ = write!(map, "\n... ({} more declarations omitted)", total_decls - decl_entries.len());
-        }
-        let _ = write!(
-            map,
-            "\n\n[Showing lines 1-{head_shown} of {total_str} ({size_str}). Use read(path, offset, limit) to inspect specific ranges, or offset=1 for raw start.]"
-        );
-        map
-    } else {
-        format!(
-            "[Large file ({total_str} lines, {size_str}): showing lines 1-{head_shown}. Use read(path, offset, limit) to slice or bash to query/filter.]"
-        )
-    };
-    let mut execution =
-        ToolExecution::text(format!("{numbered_head}\n\n{footer}")).with_read_source(protocol::ReadSource {
-            start_line: 1,
-            line_count: head_shown as u64,
-        });
-    execution.display = Some(Box::new(ToolDisplay {
-        output: format!("{display_head}\n\n{footer}"),
-        background_task_id: None,
-    }));
-    Some((execution, (head_shown > 0).then_some((1, head_shown))))
-}
-
-fn starts_with_ident(s: &str) -> bool {
-    s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-}
-
-fn is_outline_decl(line: &str, is_md: bool, is_c_like: bool, in_fence: &mut bool) -> bool {
-    let trimmed = line.trim();
-    if is_md {
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            *in_fence = !*in_fence;
-            return false;
-        }
-        return !*in_fence
-            && !line.starts_with([' ', '\t'])
-            && trimmed
-                .strip_prefix("### ")
-                .or_else(|| trimmed.strip_prefix("## "))
-                .or_else(|| trimmed.strip_prefix("# "))
-                .is_some_and(|h| !h.trim().is_empty());
-    }
-    if trimmed.is_empty() || ["//", "/*", "*", "#", "--", "<!--", ";"].iter().any(|p| trimmed.starts_with(p))
-    {
-        return false;
-    }
-    let indent: usize = line
-        .bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .map(|b| if b == b'\t' { 4 } else { 1 })
-        .sum();
-    if indent > 8 {
-        return false;
-    }
-    if let Some(rest) = trimmed.strip_prefix("async def ").or_else(|| trimmed.strip_prefix("def ")) {
-        return starts_with_ident(rest) && trimmed.contains('(');
-    }
-    if indent == 0
-        && let Some(rest) = trimmed.strip_prefix("func ")
-    {
-        return (starts_with_ident(rest) || rest.starts_with('(')) && trimmed.contains('(');
-    }
-    let (mut s, mut exported) = (trimmed, false);
-    if let Some(rest) = s.strip_prefix("export ") {
-        exported = true;
-        s = rest.trim_start();
-        for kw in ["default ", "declare "] {
-            if let Some(r) = s.strip_prefix(kw) {
-                s = r.trim_start();
-            }
-        }
-    }
-    if let Some(rest) = s.strip_prefix("pub") {
-        if let Some(a) = rest.strip_prefix('(').and_then(|r| r.split_once(')')).map(|(_, a)| a)
-            && a.starts_with(' ')
-        {
-            s = a.trim_start();
-        } else if let Some(a) = rest.strip_prefix(' ') {
-            s = a.trim_start();
-        }
-    }
-    const MODS: &[&str] = &[
-        "public ",
-        "private ",
-        "protected ",
-        "internal ",
-        "static ",
-        "final ",
-        "abstract ",
-        "sealed ",
-        "virtual ",
-        "override ",
-        "readonly ",
-        "synchronized ",
-        "partial ",
-        "default ",
-        "const ",
-        "async ",
-        "unsafe ",
-        "inline ",
-        "constexpr ",
-    ];
-    while let Some(rest) = MODS
-        .iter()
-        .find_map(|kw| (!exported || *kw != "const ").then(|| s.strip_prefix(kw)).flatten())
-    {
-        s = rest.trim_start();
-    }
-    if let Some(rest) = s.strip_prefix("fn ").or_else(|| s.strip_prefix("function ")) {
-        return (starts_with_ident(rest) || rest.starts_with('(')) && trimmed.contains('(');
-    }
-    if s.starts_with("impl<") || s.strip_prefix("impl ").is_some_and(starts_with_ident) {
-        return true;
-    }
-    if [
-        "class ",
-        "struct ",
-        "enum ",
-        "trait ",
-        "interface ",
-        "mod ",
-        "namespace ",
-        "record ",
-    ]
-    .iter()
-    .any(|kw| s.strip_prefix(kw).is_some_and(starts_with_ident))
-        && !trimmed.ends_with(',')
-    {
-        return true;
-    }
-    if let Some(rest) = s.strip_prefix("type ") {
-        return (exported || indent == 0)
-            && starts_with_ident(rest)
-            && (rest.contains(['=', '<'])
-                || rest.contains("struct")
-                || rest.contains("interface")
-                || rest.contains("func"));
-    }
-    if exported && let Some(rest) = s.strip_prefix("const ").or_else(|| s.strip_prefix("let ")) {
-        return starts_with_ident(rest);
-    }
-    if is_c_like && indent <= 4 {
-        if trimmed.starts_with("template<") || trimmed.starts_with("template ") {
-            return true;
-        }
-        if trimmed.contains('(')
-            && (trimmed.ends_with('{') || trimmed.ends_with(')'))
-            && starts_with_ident(trimmed)
-        {
-            let word = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-            return !matches!(
-                word,
-                "if" | "else"
-                    | "for"
-                    | "while"
-                    | "switch"
-                    | "catch"
-                    | "return"
-                    | "sizeof"
-                    | "alignof"
-                    | "typedef"
-                    | "using"
-                    | "new"
-                    | "delete"
-                    | "throw"
-                    | "try"
-                    | "do"
-                    | "case"
-            );
-        }
-    }
-    false
+    })
 }

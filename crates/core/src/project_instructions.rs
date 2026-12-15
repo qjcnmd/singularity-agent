@@ -61,12 +61,18 @@ pub struct InstructionFile {
 }
 
 fn instruction_directories(workspace_root: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let depth = cwd
-        .strip_prefix(workspace_root)
-        .expect("cwd 必在 workspace root 之下")
-        .components()
-        .count();
-    let mut directories = cwd.ancestors().take(depth + 1).map(Path::to_path_buf).collect::<Vec<_>>();
+    let mut directories = Vec::new();
+    let mut reached_root = false;
+    for ancestor in cwd.ancestors() {
+        directories.push(ancestor.to_path_buf());
+        if ancestor == workspace_root {
+            reached_root = true;
+            break;
+        }
+    }
+    if !reached_root {
+        return vec![cwd.to_path_buf()];
+    }
     directories.reverse();
     directories
 }

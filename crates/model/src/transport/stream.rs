@@ -200,6 +200,39 @@ pub(crate) fn provider_stream_unterminated_error(
 }
 
 #[cfg(test)]
+pub(crate) fn drive_sse_decoder_chunks<D: SseStreamDecoder>(
+    chunks: &[&[u8]],
+    decoder: &mut D,
+) -> Result<(), ProviderError> {
+    let mut frames = SseFrameDecoder::default();
+    let mut complete = Vec::new();
+    for chunk in chunks {
+        frames.push_into(chunk, &mut complete).map_err(D::frame_malformed)?;
+        for line in complete.split_inclusive(|byte| *byte == b'\n') {
+            if frames.process_line(line).map_err(D::frame_malformed)? {
+                decoder.dispatch_event(frames.event_data())?;
+                frames.clear_event();
+                if decoder.protocol_complete() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if frames.has_trailing_event() {
+        decoder.dispatch_event(frames.event_data())?;
+        frames.clear_event();
+        if decoder.protocol_complete() {
+            return Ok(());
+        }
+        return Err(decoder.frame_unterminated());
+    }
+    if frames.has_unterminated() {
+        return Err(decoder.frame_unterminated());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn decode_sse_chunks(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, bool) {
     let mut frames = SseFrameDecoder::default();
     let mut complete = Vec::new();

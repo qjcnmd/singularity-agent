@@ -18,7 +18,7 @@ use super::pump::OutputStreams;
 #[cfg(windows)]
 use super::shell::augmented_git_bash_path;
 use super::shell::bash_path;
-use super::spec::BashArgs;
+use super::spec::RunCommand;
 use crate::tools::output::CaptureState;
 
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
@@ -86,10 +86,10 @@ impl Process {
         }
     }
 
-    pub(super) async fn spawn(args: &BashArgs, cwd: &Path, output_directory: &Path) -> Result<Self, String> {
-        let command_text = args.command_str().to_owned();
+    pub(super) async fn spawn(run: &RunCommand, cwd: &Path, output_directory: &Path) -> Result<Self, String> {
+        let command_text = run.command.clone();
         let cwd = cwd.to_path_buf();
-        let timeout_ms = args.timeout_ms.map(std::num::NonZeroU64::get);
+        let timeout_ms = run.timeout_ms.map(std::num::NonZeroU64::get);
         let (mut child, started, timeout) = tokio::task::spawn_blocking(move || {
             let shell = bash_path()?;
             let started = Instant::now();
@@ -258,14 +258,17 @@ fn build_finished_execution(
     started: Instant,
 ) -> ToolExecution {
     let ui_display = finished_output(display_content, display_spill_note, outcome, truncated);
-    let mut execution =
-        ToolExecution::text(finished_output(model_content, model_spill_note, outcome, truncated));
-    execution.display = Some(Box::new(ToolDisplay {
+    let model_text = finished_output(model_content, model_spill_note, outcome, truncated);
+    let mut execution = if matches!(outcome, Outcome::Exited(0)) {
+        ToolExecution::text(model_text)
+    } else {
+        ToolExecution::error(model_text)
+    }
+    .with_display(ToolDisplay {
         output: ui_display,
         background_task_id: None,
-    }));
-    execution.is_error = !matches!(outcome, Outcome::Exited(0));
-    execution.duration_ms = Some(app_core::duration_millis(started.elapsed()));
+    });
+    execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
     execution
 }
 

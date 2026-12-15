@@ -137,7 +137,9 @@ pub(super) async fn desktop_rpc(
         ParsedRpcRequest::Err(error) => return Ok(RpcResponse::Error { error: RpcError::new(error) }),
     };
     if state.shutdown.is_cancelled() {
-        return Err("工作台正在退出。".into());
+        return Ok(RpcResponse::Error {
+            error: RpcError::new("工作台正在退出。")
+        });
     }
     let response = if matches!(request, RpcRequest::DirectoryPick(_)) {
         let path = rfd::AsyncFileDialog::new()
@@ -150,7 +152,9 @@ pub(super) async fn desktop_rpc(
     } else {
         let _accepted = state.requests.read().await;
         if state.shutdown.is_cancelled() {
-            return Err("工作台正在退出。".into());
+            return Ok(RpcResponse::Error {
+                error: RpcError::new("工作台正在退出。")
+            });
         }
         rpc::handle(&state.server, request, &state.shutdown).await
     };

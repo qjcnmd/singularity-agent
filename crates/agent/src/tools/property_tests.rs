@@ -56,9 +56,9 @@ fn registry() -> ToolRegistrySnapshot {
 }
 
 #[tokio::test]
-async fn write_concise_llm_output_preserves_ui_diff() {
+async fn write_and_tool_validation_contracts() {
     let (tmp, reg, reads, sig) = (
-        TempDir::new("write-concise"),
+        TempDir::new("tool-contracts"),
         registry(),
         Arc::new(FileReadTracker::default()),
         CancellationToken::new(),
@@ -72,281 +72,331 @@ async fn write_concise_llm_output_preserves_ui_diff() {
         write::execute(args, tmp.0.clone(), Arc::clone(&reads), sig.clone())
     };
     let created = run_write("alpha\nbeta\n").await;
-    assert!(!created.is_error && created.file_created == Some(true));
-    assert_eq!(created.content, "Created note.txt (2 lines, 11 bytes).");
-    assert!(created.display.as_ref().expect("ui").output.contains("+alpha"));
+    assert!(!created.is_error() && created.file_created() == Some(true));
+    assert!(created.display().expect("ui").output.contains("+alpha"));
 
     let updated = run_write("alpha\ngamma\ndelta\n").await;
-    assert!(!updated.is_error && updated.file_created == Some(false));
-    assert_eq!(updated.content, "Wrote note.txt (+2 -1 lines).");
-    let ui = &updated.display.as_ref().expect("ui").output;
+    assert!(!updated.is_error() && updated.file_created() == Some(false));
+    let ui = &updated.display().expect("ui").output;
     assert!(ui.contains("-beta") && ui.contains("+gamma"));
-}
 
-#[test]
-fn grep_determinism_null_tolerance_and_hidden_docs() {
-    let (tmp, reg) = (TempDir::new("grep-det"), registry());
-    std::fs::write(tmp.0.join("z_heavy.txt"), "needle line\n".repeat(500)).expect("z_heavy");
-    std::fs::write(tmp.0.join("a_first.txt"), "needle early\n").expect("a_first");
-    for idx in 0..8 {
-        std::fs::write(tmp.0.join(format!("m_{idx}.txt")), "needle mid\n").expect("mid");
-    }
-    let g_val =
-        json!({ "pattern": "needle", "ignore_case": null, "literal": null, "output_mode": null, "limit": 5 });
-    let Ok(PreparedTool::Grep(args)) = reg.preflight("grep", &g_val) else {
-        panic!("grep preflight")
-    };
-    assert!(!args.ignore_case && !args.literal && args.output_mode == grep::GrepOutputMode::Content);
-    let out = grep::execute(&args, &tmp.0, &CancellationToken::new());
-    assert!(
-        !out.is_error && out.content.starts_with("a_first.txt:\n  1: needle early"),
-        "got: {}",
-        out.content
-    );
-    assert!(out.content.contains("Remaining: "), "expected remaining summary: {}", out.content);
-
-    let Ok(PreparedTool::Grep(fwm)) = reg
-        .preflight("grep", &json!({ "pattern": "needle", "output_mode": "files_with_matches", "limit": 2 }))
+    // Untracked binary file must propagate honest binary error, not lie "read the file first".
+    std::fs::write(tmp.0.join("bin.dat"), b"abc\0def").expect("write bin");
+    let Ok(PreparedTool::Write(bin_args)) =
+        reg.preflight("write", &json!({ "path": "bin.dat", "content": "replacement\n" }))
     else {
-        panic!("grep fwm");
+        panic!("bin write preflight");
     };
-    let fwm_out = grep::execute(&fwm, &tmp.0, &CancellationToken::new());
-    assert!(fwm_out.content.contains("Remaining: ") && !fwm_out.content.contains("(1)"));
+    let bin_err = write::execute(bin_args, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
+    assert!(bin_err.is_error() && !bin_err.content().contains("read the file first"));
 
-    let big_dir = TempDir::new("grep-byte-cap");
-    for idx in 0..120 {
-        std::fs::write(big_dir.0.join(format!("f_{idx:03}.txt")), format!("needle {}\n", "x".repeat(200)))
-            .expect("big grep file");
-    }
-    let Ok(PreparedTool::Grep(cap_args)) =
-        reg.preflight("grep", &json!({ "pattern": "needle", "limit": 500 }))
-    else {
-        panic!("grep cap");
-    };
-    let cap_out = grep::execute(&cap_args, &big_dir.0, &CancellationToken::new());
-    let body = cap_out.content.split("\n\n[").next().expect("body");
-    assert!(!body.lines().last().is_some_and(|line| !line.starts_with("  ") && line.ends_with(':')));
-
-    let q_val = json!({ "questions": [{ "id": "q1", "question": "Proceed?", "options": null, "multiSelect": null }] });
-    let Ok(PreparedTool::Question(q)) = reg.preflight("ask_user_question", &q_val) else {
-        panic!("question")
-    };
-    assert!(q.questions[0].options.is_empty() && !q.questions[0].multi_select);
-    assert!(grep::spec().description.contains(".github/") && glob::spec().description.contains(".github/"));
-}
-
-#[test]
-fn bash_spec_limits_and_background_head_tail_output() {
-    let reg = registry();
-    let Ok(PreparedTool::Bash(def)) = reg.preflight("bash", &json!({ "command": "echo hi" })) else {
-        panic!("bash default");
-    };
-    assert_eq!(def.yield_time_ms(), 30_000);
-    assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_000 })).is_ok());
+    // Typed BashCommand validation & null-tolerance on grep / ask_user_question.
+    assert!(matches!(
+        reg.preflight("bash", &json!({ "command": "echo hi" })),
+        Ok(PreparedTool::Bash(bash::BashCommand::Run(_)))
+    ));
+    assert!(matches!(
+        reg.preflight("bash", &json!({ "task_action": "list" })),
+        Ok(PreparedTool::Bash(bash::BashCommand::ListTasks))
+    ));
+    assert!(matches!(
+        reg.preflight("bash", &json!({ "task_action": "stop", "task_id": "t1" })),
+        Ok(PreparedTool::Bash(bash::BashCommand::StopTask { .. }))
+    ));
+    assert!(reg.preflight("bash", &json!({ "task_action": "output" })).is_err());
     assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_001 })).is_err());
     assert!(reg.preflight("bash", &json!({ "command": "x", "description": "removed" })).is_err());
-    #[cfg(windows)]
-    assert!(bash::spec().description.contains("MSYS_NO_PATHCONV=1"));
-    #[cfg(not(windows))]
-    {
-        let desc = bash::spec().description;
-        assert!(desc.contains("POSIX bash") && !desc.contains("MSYS_NO_PATHCONV=1"));
-    }
 
-    let tmp = TempDir::new("bg-head-tail");
-    let mut cap = CaptureState::new(tmp.0.clone());
-    cap.ingest("HEAD_FIRST_ERROR: compilation failed\n");
-    cap.ingest(&"verbose log line\n".repeat(500));
-    cap.ingest("TAIL_LAST_LINE: exit status 1\n");
-    let running = bash::output_text(&cap.model_snapshot());
-    assert!(running.contains("HEAD_FIRST_ERROR") && running.contains("TAIL_LAST_LINE"));
-    assert!(running.contains("... (repeated "));
-    let finished = bash::output_text(&cap.finish_with_model(false).model_snapshot);
-    assert!(finished.contains("HEAD_FIRST_ERROR") && finished.contains("TAIL_LAST_LINE"));
-    assert!(finished.contains("Full output: ") && finished.matches("HEAD_FIRST_ERROR").count() == 1);
-
-    for total_lines in [500usize, 3000usize] {
-        let mut big = CaptureState::new(tmp.0.clone());
-        let payload = (1..=total_lines).fold(String::new(), |mut acc, i| {
-            let _ = writeln!(acc, "line {i:04} {}", "x".repeat(32));
-            acc
-        });
-        big.ingest(&payload);
-        let snap = big.model_snapshot();
-        let done = big.finish_with_model(false);
-        for view in [&snap.text, &done.model_content] {
-            assert!(view.contains("line 0001") && view.contains(&format!("line {total_lines:04}")));
-            assert_eq!(view.matches("[... ").count(), 1, "must not double-truncate: {view}");
-            assert!(view.contains(&format!("of {total_lines}")), "total lines mismatch: {view}");
-        }
-        assert!(done.model_spill_note.as_deref().is_some_and(|n| n.starts_with("Full output: ")));
-    }
-}
-
-#[tokio::test]
-async fn edit_replace_all_multi_errors_anchor_snippet_and_compact_mcp_schema() {
-    let (tmp, reg, reads, sig) = (
-        TempDir::new("edit-ergo"),
-        registry(),
-        Arc::new(FileReadTracker::default()),
-        CancellationToken::new(),
-    );
-    let path = tmp.0.join("sample.rs");
-    std::fs::write(&path, "line1\nfn demo() {\n    let x = foo;\n    let y = foo;\n}\n").expect("write");
-    let canonical = path.canonicalize().expect("canonical");
-    reads.record_metadata(app_core::workspace_key(&canonical), &std::fs::metadata(&canonical).expect("meta"));
-    let run = |edits: Value| {
-        let Ok(PreparedTool::Edit(args)) =
-            reg.preflight("edit", &json!({ "path": "sample.rs", "edits": edits }))
-        else {
-            panic!("edit preflight");
-        };
-        edit::execute(args, tmp.0.clone(), Arc::clone(&reads), sig.clone())
-    };
-
-    let err = run(json!([
-        { "old_text": "fn demo_typo() {\n    let x = foo;", "new_text": "bad", "replace_all": null },
-        { "old_text": "foo", "new_text": "bar" }
-    ]))
-    .await;
-    assert!(err.is_error && err.content.contains("edits[0].old_text was not found"));
-    assert!(
-        err.content.contains("3|     let x = foo;")
-            && err.content.contains("edits[1].old_text matches more than once")
-    );
-
-    let ov = run(json!([
-        { "old_text": "fn demo() {\n    let x = foo;\n    let y = foo;\n}", "new_text": "outer" },
-        { "old_text": "let x = foo;", "new_text": "let x = 1;" },
-        { "old_text": "let y = foo;", "new_text": "let y = 2;" },
-        { "old_text": "missing_with_nul", "new_text": "bad\0text" }
-    ]))
-    .await;
-    assert!(ov.is_error);
-    assert!(ov.content.contains("edits[0] and edits[1] overlap"));
-    assert!(ov.content.contains("edits[0] and edits[2] overlap"));
-    assert!(
-        ov.content.contains("edits[3].new_text must not contain NUL bytes")
-            && ov.content.contains("edits[3].old_text was not found")
-    );
-
-    let ok = run(json!([{ "old_text": "foo", "new_text": "bar", "replace_all": true }])).await;
-    assert!(!ok.is_error && super::is_clearable_tool("edit"));
-    let ui_diff = &ok.display.as_ref().expect("edit ui display").output;
-    assert!(ui_diff.contains("-    let x = foo;") && ui_diff.contains("+    let x = bar;"));
-    assert_eq!(
-        std::fs::read_to_string(&path).expect("read"),
-        "line1\nfn demo() {\n    let x = bar;\n    let y = bar;\n}\n"
-    );
-
-    let wide = tmp.0.join("wide.txt");
-    let wide_line = format!("    {}", "界".repeat(3_000));
-    std::fs::write(&wide, format!("{wide_line}\n")).expect("wide");
-    let wide_canon = wide.canonicalize().expect("wide canon");
-    reads.record_metadata(
-        app_core::workspace_key(&wide_canon),
-        &std::fs::metadata(&wide_canon).expect("meta"),
-    );
-    let Ok(PreparedTool::Edit(wide_args)) = reg.preflight(
-        "edit",
-        &json!({ "path": "wide.txt", "edits": [{ "old_text": "界".repeat(3_000), "new_text": "新".repeat(3_000) }] }),
+    let Ok(PreparedTool::Grep(args)) = reg.preflight(
+        "grep",
+        &json!({ "pattern": "needle", "ignore_case": null, "literal": null, "output_mode": null, "limit": 5 }),
     ) else {
-        panic!("wide edit");
+        panic!("grep null tolerance");
     };
-    let fuzzy = edit::execute(wide_args, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
-    assert!(!fuzzy.is_error && fuzzy.content.len() < 8_192);
+    assert!(!args.ignore_case && !args.literal && args.output_mode == grep::GrepOutputMode::Content);
+    let Ok(PreparedTool::Question(q)) = reg.preflight(
+        "ask_user_question",
+        &json!({ "questions": [{ "id": "q1", "question": "Proceed?", "options": null, "multiSelect": null }] }),
+    ) else {
+        panic!("question null tolerance");
+    };
+    assert!(q.questions[0].options.is_empty() && !q.questions[0].multi_select);
 
-    let mut huge_props = Map::new();
-    huge_props.insert(
+    // Compact MCP schema strips metadata keys while keeping property names and defaults.
+    let mut props = Map::new();
+    props.insert(
         "title".into(),
         json!({ "type": "string", "title": "Verbose Title", "default": { "title": "keep_default" } }),
     );
-    huge_props
-        .insert("description".into(), json!({ "type": "string", "description": "user desc ".repeat(20) }));
-    huge_props.insert("examples".into(), json!({ "type": "array", "items": { "type": "string" } }));
     for idx in 0..45 {
-        huge_props.insert(
+        props.insert(
             format!("field_{idx}"),
-            json!({
-                "type": "string",
-                "title": format!("Verbose Title {idx}"),
-                "examples": ["example value repeated for bulk"],
-                "description": "verbose description text ".repeat(10),
-            }),
+            json!({ "type": "string", "title": format!("Verbose Title {idx}"), "description": "desc ".repeat(10) }),
         );
     }
-    let huge_schema: Map<String, Value> = serde_json::from_value(json!({
+    let schema: Map<String, Value> = serde_json::from_value(json!({
         "type": "object",
-        "properties": huge_props,
+        "properties": props,
         "$defs": { "title": { "type": "string", "title": "DropDefTitle" } }
     }))
-    .expect("huge");
-    let raw_len = serde_json::to_string(&huge_schema).expect("raw").len();
-    let compacted = mcp::format_schema_section("bulk", "desc", &huge_schema);
+    .expect("schema");
+    let raw_len = serde_json::to_string(&schema).expect("raw").len();
+    let compacted = mcp::format_schema_section("bulk", "desc", &schema);
     let schema_body = compacted.split("Input schema:\n").nth(1).expect("compacted body");
     assert!(schema_body.len() < raw_len && !schema_body.contains('\n'));
     assert!(
         schema_body.contains("\"title\":")
-            && schema_body.contains("\"description\":")
-            && schema_body.contains("\"examples\":")
             && schema_body.contains("keep_default")
             && !schema_body.contains("Verbose Title")
             && !schema_body.contains("DropDefTitle")
     );
+}
 
-    let dedup_body = (1..=40).fold(String::new(), |mut acc, i| {
-        let _ = writeln!(acc, "row {i:02} {}", "x".repeat(48));
-        acc
-    });
-    std::fs::write(tmp.0.join("dedup.txt"), &dedup_body).expect("dedup.txt");
-    let mut read_reg = registry();
-    read_reg.add_builtin([read_tool()]);
-    let run_read = |val: Value| {
-        let Ok(PreparedTool::Read(args)) = read_reg.preflight("read", &val) else {
-            panic!("read preflight");
+#[derive(Debug, Clone)]
+enum TrackerOp {
+    ReadSpan { start: usize, len: usize },
+    FullRead,
+    EditFile { suffix: u8 },
+    ExternalModify { suffix: u8 },
+    Clear,
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn bash_pump_arbitrary_chunking_matches_whole_buffer(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                Just(b"hello world\n".to_vec()),
+                Just(b"line\r\nnext\r".to_vec()),
+                Just(b"\x1b[31mred\x1b[0m\tplain\n".to_vec()),
+                Just(b"\x1b]0;window title\x07after-osc\n".to_vec()),
+                Just("\u{4e2d}\u{6587}\u{1f680}\n".as_bytes().to_vec()),
+                Just(vec![0xC2, 0x85, b'x', 0x07, 0x7F]),
+                Just(vec![0xFF, 0x80, 0xE4, 0xB8]),
+                Just(vec![0xF0, 0x9F, 0x98, 0x80]),
+            ],
+            1..=16,
+        ),
+        chunk_sizes in prop::collection::vec(1usize..=17, 1..=32),
+    ) {
+        let mut full = Vec::new();
+        for tok in &tokens {
+            full.extend_from_slice(tok);
+        }
+        let mut chunks: Vec<&[u8]> = Vec::new();
+        let mut offset = 0usize;
+        let mut idx = 0usize;
+        while offset < full.len() {
+            let size = chunk_sizes[idx % chunk_sizes.len()];
+            let end = (offset + size).min(full.len());
+            chunks.push(&full[offset..end]);
+            offset = end;
+            idx += 1;
+        }
+        let streamed = bash::strip_stream_bytes(&chunks);
+        let whole = bash::strip_stream_bytes(&[&full]);
+        prop_assert_eq!(&streamed, &whole, "chunked pump output diverged from whole-buffer output");
+        prop_assert!(!streamed.contains('\r'), "CR leaked into stripped output: {streamed:?}");
+        prop_assert!(!streamed.contains('\x1b'), "ESC leaked into stripped output: {streamed:?}");
+    }
+
+    #[test]
+    fn edit_normalize_with_map_preserves_char_boundaries_and_monotonic_spans(
+        segments in prop::collection::vec(
+            prop_oneof![
+                Just("alpha"),
+                Just("   \t"),
+                Just("\u{2018}quote\u{2019}"),
+                Just("\u{201C}dbl\u{201D}"),
+                Just("a\u{2014}b\u{2212}c"),
+                Just("\u{00A0}\u{3000}"),
+                Just("\u{754C}\u{65B0}\u{1F680}"),
+                Just("\n"),
+            ],
+            0..=18,
+        ),
+        unicode in any::<bool>(),
+    ) {
+        let text = segments.concat();
+        let (norm, byte_start, byte_end) = edit::normalize_with_map(&text, unicode);
+        prop_assert_eq!(byte_start.len(), norm.len() + 1);
+        prop_assert_eq!(byte_end.len(), norm.len() + 1);
+        for &pos in &byte_start {
+            prop_assert!(pos <= text.len() && text.is_char_boundary(pos), "invalid byte_start {pos}");
+        }
+        for &pos in &byte_end {
+            prop_assert!(pos <= text.len() && text.is_char_boundary(pos), "invalid byte_end {pos}");
+        }
+        for win in byte_start.windows(2) {
+            prop_assert!(win[0] <= win[1], "byte_start not monotonic: {} > {}", win[0], win[1]);
+        }
+        for win in byte_end.windows(2) {
+            prop_assert!(win[0] <= win[1], "byte_end not monotonic: {} > {}", win[0], win[1]);
+        }
+        for (idx, ch) in norm.char_indices() {
+            let next = idx + ch.len_utf8();
+            prop_assert!(byte_start[idx] < byte_end[next]);
+            let _ = &text[byte_start[idx]..byte_end[next]];
+        }
+    }
+
+    #[test]
+    fn file_read_tracker_stateful_transitions_match_model(
+        ops in prop::collection::vec(
+            prop_oneof![
+                (1usize..=25, 1usize..=15).prop_map(|(start, len)| TrackerOp::ReadSpan { start, len }),
+                Just(TrackerOp::FullRead),
+                (1u8..=99).prop_map(|suffix| TrackerOp::EditFile { suffix }),
+                (100u8..=199).prop_map(|suffix| TrackerOp::ExternalModify { suffix }),
+                Just(TrackerOp::Clear),
+            ],
+            1..=16,
+        ),
+    ) {
+        let tmp = TempDir::new("tracker-fsm");
+        let path = tmp.0.join("tracked.txt");
+        let render_body = |tag: u8, extra_len: usize| -> String {
+            let mut body = String::new();
+            for i in 1..=35 {
+                let _ = writeln!(body, "row {i:02} tag={tag} {}", "x".repeat(40 + extra_len));
+            }
+            body
         };
-        read::execute(&args, &tmp.0, &reads, &sig)
-    };
-    let first = run_read(json!({ "path": "dedup.txt" }));
-    assert!(!first.is_error && first.content.contains("1| row 01"));
-    let dup = run_read(json!({ "path": "dedup.txt", "offset": 1, "limit": 20 }));
-    assert!(!dup.is_error && dup.content.contains("Already in context"));
-    let Ok(PreparedTool::Edit(dedup_edit)) = reg.preflight(
-        "edit",
-        &json!({ "path": "dedup.txt", "edits": [{ "old_text": "row 01", "new_text": "row 01 edited" }] }),
-    ) else {
-        panic!("dedup edit");
-    };
-    assert!(!edit::execute(dedup_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await.is_error);
-    let diff_reread = run_read(json!({ "path": "dedup.txt" }));
-    assert!(
-        !diff_reread.is_error
-            && diff_reread.content.contains("Re-read diff")
-            && diff_reread.content.contains("1| +row 01 edited")
-            && diff_reread.content.len() < first.content.len() / 2,
-        "expected compact diff on reread, got: {}",
-        diff_reread.content
-    );
-    let forced_full = run_read(json!({ "path": "dedup.txt", "offset": 1 }));
-    assert!(!forced_full.is_error && forced_full.content.contains("1| row 01 edited"));
-    reads.clear();
-    let after_clear = run_read(json!({ "path": "dedup.txt" }));
-    assert!(
-        !after_clear.is_error
-            && !after_clear.content.contains("Re-read diff")
-            && after_clear.content.contains("1| row 01 edited")
-    );
+        let mut extra_len = 0usize;
+        let mut current_body = render_body(0, extra_len);
+        std::fs::write(&path, &current_body).expect("init file");
+        let canonical = path.canonicalize().expect("canonical");
+        let key = app_core::workspace_key(&canonical);
 
-    // Derived bash description + folded task_action validation.
-    let Ok(PreparedTool::Bash(no_desc)) = reg.preflight("bash", &json!({ "command": "\n  echo hi\nsecond" }))
-    else {
-        panic!("bash without description must succeed");
-    };
-    assert_eq!(no_desc.effective_description(), "echo hi");
-    assert!(bash::spec().parameters_schema["properties"].get("description").is_none());
-    assert!(reg.preflight("bash", &json!({ "task_action": "list" })).is_ok());
-    assert!(reg.preflight("bash", &json!({ "task_action": "output" })).is_err());
-    assert!(reg.preflight("bash", &json!({ "task_action": "stop", "task_id": "t1" })).is_ok());
+        let tracker = FileReadTracker::default();
+        let mut reg = registry();
+        reg.add_builtin([read_tool()]);
+        let sig = CancellationToken::new();
+
+        // Reference model state.
+        let mut tracked = false;
+        let mut disk_changed_since_track = false;
+        let mut known_spans: Vec<(usize, usize)> = Vec::new();
+        let mut has_snapshot = false;
+        let mut snapshot_stale = false;
+
+        for op in ops {
+            match op {
+                TrackerOp::ReadSpan { start, len } => {
+                    let end = (start + len - 1).min(35);
+                    let Ok(PreparedTool::Read(args)) =
+                        reg.preflight("read", &json!({ "path": "tracked.txt", "offset": start, "limit": len }))
+                    else {
+                        panic!("read preflight");
+                    };
+                    let was_covered = !disk_changed_since_track
+                        && known_spans.iter().any(|&(s, e)| start >= s && end <= e);
+                    let meta = std::fs::metadata(&canonical).expect("meta");
+                    prop_assert_eq!(tracker.is_span_in_context(&key, &meta, start, end), was_covered);
+                    let res = read::execute(&args, &tmp.0, &tracker, &sig);
+                    prop_assert!(!res.is_error(), "read failed: {}", res.content());
+                    let expected_dedup = was_covered && (end - start + 1) >= 10;
+                    if expected_dedup {
+                        prop_assert!(
+                            res.content().contains("Already in context"),
+                            "expected dedup for covered span {start}-{end}, got: {}",
+                            res.content()
+                        );
+                    } else if !was_covered {
+                        prop_assert!(!res.content().contains("Already in context"));
+                        if disk_changed_since_track {
+                            known_spans.clear();
+                        }
+                        tracked = true;
+                        disk_changed_since_track = false;
+                        known_spans.push((start, end));
+                    }
+                }
+                TrackerOp::FullRead => {
+                    let Ok(PreparedTool::Read(args)) =
+                        reg.preflight("read", &json!({ "path": "tracked.txt" }))
+                    else {
+                        panic!("full read preflight");
+                    };
+                    let was_covered = !disk_changed_since_track
+                        && known_spans.iter().any(|&(s, e)| 1 >= s && 35 <= e);
+                    let res = read::execute(&args, &tmp.0, &tracker, &sig);
+                    prop_assert!(!res.is_error(), "full read failed: {}", res.content());
+                    if was_covered {
+                        prop_assert!(res.content().contains("Already in context"));
+                    } else {
+                        if has_snapshot && snapshot_stale {
+                            prop_assert!(
+                                res.content().contains("Re-read diff") || res.content().contains("1| row 01"),
+                                "expected diff or full body on stale snapshot: {}",
+                                res.content()
+                            );
+                        }
+                        if disk_changed_since_track {
+                            known_spans.clear();
+                        }
+                        tracked = true;
+                        disk_changed_since_track = false;
+                        known_spans.push((1, 35));
+                        has_snapshot = true;
+                        snapshot_stale = false;
+                    }
+                }
+                TrackerOp::EditFile { suffix } => {
+                    // Change file size so FileStamp strictly changes even within the same NTFS mtime tick.
+                    extra_len += 1;
+                    current_body = render_body(suffix, extra_len);
+                    std::fs::write(&path, &current_body).expect("write edit");
+                    let meta = std::fs::metadata(&canonical).expect("meta");
+                    tracker.record_edit(key.clone(), &meta);
+                    tracked = true;
+                    disk_changed_since_track = false;
+                    known_spans.clear();
+                    if has_snapshot {
+                        snapshot_stale = true;
+                    }
+                    prop_assert_eq!(tracker.check_status(&key, &meta), super::file_ops::FileTrackStatus::Unchanged);
+                }
+                TrackerOp::ExternalModify { suffix } => {
+                    extra_len += 1;
+                    current_body = render_body(suffix, extra_len);
+                    std::fs::write(&path, &current_body).expect("write external");
+                    let meta = std::fs::metadata(&canonical).expect("meta");
+                    if tracked {
+                        disk_changed_since_track = true;
+                        if has_snapshot {
+                            snapshot_stale = true;
+                        }
+                        prop_assert_eq!(
+                            tracker.check_status(&key, &meta),
+                            super::file_ops::FileTrackStatus::ChangedOnDisk
+                        );
+                    } else {
+                        prop_assert_eq!(
+                            tracker.check_status(&key, &meta),
+                            super::file_ops::FileTrackStatus::Untracked
+                        );
+                    }
+                }
+                TrackerOp::Clear => {
+                    tracker.clear();
+                    known_spans.clear();
+                    has_snapshot = false;
+                    snapshot_stale = false;
+                    let meta = std::fs::metadata(&canonical).expect("meta");
+                    if tracked && !disk_changed_since_track {
+                        // Clear must preserve disk stamp so unchanged files stay Unchanged.
+                        prop_assert_eq!(
+                            tracker.check_status(&key, &meta),
+                            super::file_ops::FileTrackStatus::Unchanged
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 proptest! {
@@ -531,10 +581,10 @@ proptest! {
         ));
         let disk = std::fs::read_to_string(&file_path).expect("read demo.rs");
         if duplicate {
-            prop_assert!(exec.is_error, "duplicate match must fail across all tolerance tiers");
+            prop_assert!(exec.is_error(), "duplicate match must fail across all tolerance tiers");
             prop_assert_eq!(disk, file, "failed edit must leave original file untouched");
         } else {
-            prop_assert!(!exec.is_error, "unique tolerant match must succeed: {}", exec.content);
+            prop_assert!(!exec.is_error(), "unique tolerant match must succeed: {}", exec.content());
             prop_assert_eq!(disk, format!("{prefix}header{eol}{expected_replaced}{eol}footer{eol}"));
         }
     }

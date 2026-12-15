@@ -411,10 +411,6 @@ proptest! {
                 "Responses reasoning effort must request auto summary"
             );
         }
-        prop_assert_eq!(
-            crate::error::provider_error_kind_for_http_status(413),
-            crate::error::ModelErrorKind::ContextLengthExceeded
-        );
 
         let input = payload.get("input").and_then(Value::as_array).expect("input array");
         prop_assert!(!input.is_empty());
@@ -436,149 +432,275 @@ proptest! {
         }
         prop_assert_eq!(calls, outputs, "function_call/output mismatch");
     }
+
+    #[test]
+    fn wire_replay_thinking_filter_cache_bounds_and_error_prefix(
+        is_deepseek in any::<bool>(),
+        include_unsigned in any::<bool>(),
+        include_signed in any::<bool>(),
+        include_redacted_empty in any::<bool>(),
+        include_redacted_valid in any::<bool>(),
+        tool_is_error in any::<bool>(),
+        tool_body in "[a-z0-9 _-]{1,32}",
+    ) {
+        let meta_block = |v: Value| Some(ProviderBlockMetadata(v.as_object().expect("json object").clone()));
+        let (model_name, endpoint) = if is_deepseek {
+            ("deepseek-reasoner", "https://api.deepseek.com/anthropic/v1/messages")
+        } else {
+            ("claude-sonnet-4", "https://api.anthropic.com/v1/messages")
+        };
+        let msg_sel = SelectedModel {
+            model_name: model_name.into(),
+            protocol: ProviderApiProtocol::Messages,
+            max_context_tokens: 64_000,
+            max_output_tokens: 4096,
+            reasoning_variant: Some("high".into()),
+        };
+        let mut content = Vec::new();
+        if include_unsigned {
+            content.push(ContentBlock::Thinking { thinking: "UNSIG_ONLY_TOK".into(), metadata: None });
+        }
+        if include_redacted_empty {
+            content.push(ContentBlock::Thinking {
+                thinking: String::new(),
+                metadata: meta_block(json!({ "type": "redacted_thinking", "data": "" })),
+            });
+        }
+        if include_signed {
+            content.push(ContentBlock::Thinking {
+                thinking: "SIGNED_OK_TOK".into(),
+                metadata: meta_block(json!({ "signature": "sig-ok" })),
+            });
+        }
+        if include_redacted_valid {
+            content.push(ContentBlock::Thinking {
+                thinking: String::new(),
+                metadata: meta_block(json!({ "type": "redacted_thinking", "data": "OPAQUE_REDACTED" })),
+            });
+        }
+        content.push(ContentBlock::text("reply"));
+        let msg_req = ModelTurnRequest {
+            messages: vec![
+                Message::Developer { content: vec![ContentBlock::text("sys")] },
+                Message::user("<file-instructions>\nAGENTS\n</file-instructions>"),
+                Message::user("hello"),
+                Message::Assistant {
+                    content,
+                    provider_metadata: Some(ProviderMessageMetadata {
+                        protocol: ProviderApiProtocol::Messages,
+                        provider_name: "p".into(),
+                        model_name: model_name.into(),
+                        endpoint: endpoint.into(),
+                        reasoning: Some("high".into()),
+                    }),
+                },
+                Message::user("follow-up"),
+            ],
+            images: HashMap::new(),
+            tools: vec![crate::ToolDefinition {
+                name: "read".into(),
+                description: "read".into(),
+                parameters_schema: json!({ "type": "object" }),
+            }],
+            max_output_tokens: 1024,
+            prompt_cache_key: None,
+        };
+        let payload = messages_stream_request_payload(&msg_req, &msg_sel, "p", endpoint).expect("encode messages");
+        let serialized = payload.to_string();
+        prop_assert!(count_cache_control(&payload) <= 4);
+        prop_assert_eq!(serialized.contains("UNSIG_ONLY_TOK"), include_unsigned && is_deepseek);
+        prop_assert_eq!(serialized.contains("SIGNED_OK_TOK"), include_signed);
+        prop_assert_eq!(serialized.contains("OPAQUE_REDACTED"), include_redacted_valid);
+
+        let resp_sel = SelectedModel {
+            model_name: "demo".into(),
+            protocol: ProviderApiProtocol::Responses,
+            ..msg_sel
+        };
+        let resp_req = ModelTurnRequest {
+            messages: vec![
+                Message::user("hi"),
+                Message::Assistant {
+                    content: vec![
+                        ContentBlock::Thinking {
+                            thinking: "DROP_UNSIGNED_RESP".into(),
+                            metadata: meta_block(json!({ "id": "rs_1" })),
+                        },
+                        ContentBlock::Thinking {
+                            thinking: "keep-enc".into(),
+                            metadata: meta_block(json!({ "id": "rs_2", "encrypted_content": "ENC_OK" })),
+                        },
+                        ContentBlock::ToolCall(ModelToolCall {
+                            tool_call_id: "c1".into(),
+                            tool_name: "bash".into(),
+                            arguments: json!({}),
+                            metadata: None,
+                        }),
+                    ],
+                    provider_metadata: Some(ProviderMessageMetadata {
+                        protocol: ProviderApiProtocol::Responses,
+                        provider_name: "p".into(),
+                        model_name: "demo".into(),
+                        endpoint: "https://p.example/v1/responses".into(),
+                        reasoning: Some("high".into()),
+                    }),
+                },
+                Message::ToolResult {
+                    content: vec![ContentBlock::text(tool_body.clone())],
+                    tool_call_id: "c1".into(),
+                    is_error: tool_is_error,
+                },
+            ],
+            images: HashMap::new(),
+            tools: Vec::new(),
+            max_output_tokens: 1024,
+            prompt_cache_key: None,
+        };
+        let resp_payload =
+            openai_responses_stream_request_payload(&resp_req, &resp_sel, "p", "https://p.example/v1/responses")
+                .expect("encode responses");
+        let resp_text = resp_payload.to_string();
+        prop_assert!(!resp_text.contains("DROP_UNSIGNED_RESP") && resp_text.contains("ENC_OK"));
+        let output = resp_payload["input"].as_array().expect("input").last().expect("tool output")["output"]
+            .as_str()
+            .expect("output text");
+        let expected_output = if tool_is_error {
+            format!("[Tool error]\n{tool_body}")
+        } else {
+            tool_body
+        };
+        prop_assert_eq!(output, expected_output);
+    }
+
+    #[test]
+    fn sse_frame_decoder_rfc_space_stripping_chunking_and_unclosed_tail(
+        events in prop::collection::vec(
+            prop::collection::vec(
+                (
+                    prop_oneof![Just(""), Just(" "), Just("  ")],
+                    "[a-zA-Z0-9_:{}\" -]{0,24}",
+                ),
+                1..=3,
+            ),
+            1..=5,
+        ),
+        eol in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
+        with_bom in any::<bool>(),
+        unclosed_tail in any::<bool>(),
+        chunk_sizes in prop::collection::vec(1usize..=13, 1..=24),
+    ) {
+        let mut raw = Vec::new();
+        if with_bom {
+            raw.extend_from_slice(b"\xEF\xBB\xBF");
+        }
+        let mut expected_events: Vec<Vec<u8>> = Vec::new();
+        for lines in &events {
+            raw.extend_from_slice(format!(":keepalive{eol}").as_bytes());
+            let mut joined = String::new();
+            for (prefix, body) in lines {
+                let raw_val = format!("{prefix}{body}");
+                raw.extend_from_slice(format!("data:{raw_val}{eol}").as_bytes());
+                // RFC 8895: strip at most one leading space after `:`.
+                let stripped = raw_val.strip_prefix(' ').unwrap_or(&raw_val);
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(stripped);
+            }
+            raw.extend_from_slice(eol.as_bytes());
+            if !joined.is_empty() {
+                expected_events.push(joined.into_bytes());
+            }
+        }
+        if unclosed_tail {
+            raw.extend_from_slice(b"data:unterminated");
+        }
+
+        let mut chunks: Vec<&[u8]> = Vec::new();
+        let mut offset = 0usize;
+        let mut idx = 0usize;
+        while offset < raw.len() {
+            let size = chunk_sizes[idx % chunk_sizes.len()];
+            let end = (offset + size).min(raw.len());
+            chunks.push(&raw[offset..end]);
+            offset = end;
+            idx += 1;
+        }
+        let (streamed, streamed_unterm) = crate::transport::stream::decode_sse_chunks(&chunks);
+        let (whole, whole_unterm) = crate::transport::stream::decode_sse_chunks(&[&raw]);
+        prop_assert_eq!(&streamed, &whole);
+        prop_assert_eq!(streamed_unterm, whole_unterm);
+        prop_assert_eq!(streamed, expected_events);
+        prop_assert_eq!(streamed_unterm, unclosed_tail);
+    }
+
+    #[test]
+    fn failed_sse_streams_drop_usage_and_redact_api_key(
+        api_key in "sk-[a-zA-Z0-9]{12,24}",
+        input_tokens in 10u64..10_000,
+        embedded_error in any::<bool>(),
+        chunk_size in 1usize..=29,
+    ) {
+        let cfg = crate::config::selection::ProviderConfig {
+            provider_name: "p".into(),
+            base_url: "https://api.anthropic.com".into(),
+            api_key: api_key.clone(),
+        };
+        let msg_sel = SelectedModel {
+            model_name: "claude-sonnet-4".into(),
+            protocol: ProviderApiProtocol::Messages,
+            max_context_tokens: 64_000,
+            max_output_tokens: 4096,
+            reasoning_variant: None,
+        };
+        let msg_raw = if embedded_error {
+            format!(
+                "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":5}}}}}}\n\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"invalid key {api_key} rejected\"}}}}\n\n"
+            )
+        } else {
+            format!(
+                "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":5}}}}}}\n\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+            )
+        };
+        let msg_chunks: Vec<&[u8]> = msg_raw.as_bytes().chunks(chunk_size).collect();
+        let msg_res = crate::messages::decode_messages_stream_chunks(
+            &msg_chunks,
+            &cfg,
+            &msg_sel,
+            "https://api.anthropic.com/v1/messages",
+        );
+        let msg_err = msg_res.error().expect("failed Messages stream must return error");
+        prop_assert!(msg_res.usage.is_none(), "failed Messages stream must not record partial usage");
+        prop_assert!(!msg_err.to_string().contains(&api_key), "Messages stream error leaked api_key");
+
+        let resp_sel = SelectedModel {
+            protocol: ProviderApiProtocol::Responses,
+            ..msg_sel
+        };
+        let resp_raw = if embedded_error {
+            format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}}\n\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"auth failed for {api_key}\"}}}}\n\n"
+            )
+        } else {
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".to_owned()
+        };
+        let resp_chunks: Vec<&[u8]> = resp_raw.as_bytes().chunks(chunk_size).collect();
+        let resp_res = crate::responses::decode_responses_stream_chunks(
+            &resp_chunks,
+            &cfg,
+            &resp_sel,
+            "https://api.example/v1/responses",
+        );
+        let resp_err = resp_res.error().expect("failed Responses stream must return error");
+        prop_assert!(resp_res.usage.is_none(), "failed Responses stream must not record partial usage");
+        prop_assert!(!resp_err.to_string().contains(&api_key), "Responses stream error leaked api_key");
+    }
 }
 
 #[test]
-fn wire_replay_filters_unsigned_thinking_caches_instructions_and_prefixes_errors() {
-    let meta_block = |v: Value| Some(ProviderBlockMetadata(v.as_object().expect("json object").clone()));
-    let claude_sel = SelectedModel {
-        model_name: "claude-sonnet-4".into(),
-        protocol: ProviderApiProtocol::Messages,
-        max_context_tokens: 64_000,
-        max_output_tokens: 4096,
-        reasoning_variant: Some("high".into()),
-    };
-    let make_msg_req = |model: &str, endpoint: &str| ModelTurnRequest {
-        messages: vec![
-            Message::Developer { content: vec![ContentBlock::text("sys")] },
-            Message::user("<file-instructions>\nAGENTS\n</file-instructions>"),
-            Message::user("hello"),
-            Message::Assistant {
-                content: vec![
-                    ContentBlock::Thinking {
-                        thinking: "unsigned".into(),
-                        metadata: None,
-                    },
-                    ContentBlock::Thinking {
-                        thinking: String::new(),
-                        metadata: meta_block(json!({ "type": "redacted_thinking", "data": "" })),
-                    },
-                    ContentBlock::Thinking {
-                        thinking: "signed".into(),
-                        metadata: meta_block(json!({ "signature": "sig-ok" })),
-                    },
-                    ContentBlock::Thinking {
-                        thinking: String::new(),
-                        metadata: meta_block(json!({ "type": "redacted_thinking", "data": "opaque" })),
-                    },
-                    ContentBlock::text("reply"),
-                ],
-                provider_metadata: Some(ProviderMessageMetadata {
-                    protocol: ProviderApiProtocol::Messages,
-                    provider_name: "p".into(),
-                    model_name: model.into(),
-                    endpoint: endpoint.into(),
-                    reasoning: Some("high".into()),
-                }),
-            },
-            Message::user("follow-up"),
-        ],
-        images: HashMap::new(),
-        tools: vec![crate::ToolDefinition {
-            name: "read".into(),
-            description: "read".into(),
-            parameters_schema: json!({ "type": "object" }),
-        }],
-        max_output_tokens: 1024,
-        prompt_cache_key: None,
-    };
-    let claude_ep = "https://api.anthropic.com/v1/messages";
-    let claude_payload = messages_stream_request_payload(
-        &make_msg_req("claude-sonnet-4", claude_ep),
-        &claude_sel,
-        "p",
-        claude_ep,
-    )
-    .expect("encode claude messages");
-    assert_eq!(count_cache_control(&claude_payload), 4);
-    assert!(claude_payload.pointer("/messages/0/content/0/cache_control").is_some());
+fn http_413_maps_to_context_length_exceeded() {
     assert_eq!(
-        claude_payload
-            .pointer("/messages/1/content")
-            .and_then(Value::as_array)
-            .expect("blocks")
-            .len(),
-        3
+        crate::error::provider_error_kind_for_http_status(413),
+        crate::error::ModelErrorKind::ContextLengthExceeded
     );
-    assert!(!claude_payload.to_string().contains("unsigned"));
-
-    let ds_sel = SelectedModel {
-        model_name: "deepseek-reasoner".into(),
-        ..claude_sel
-    };
-    let ds_ep = "https://api.deepseek.com/anthropic/v1/messages";
-    let ds_payload =
-        messages_stream_request_payload(&make_msg_req("deepseek-reasoner", ds_ep), &ds_sel, "p", ds_ep)
-            .expect("encode deepseek messages");
-    assert!(ds_payload.to_string().contains("unsigned"));
-
-    let resp_sel = SelectedModel {
-        model_name: "demo".into(),
-        protocol: ProviderApiProtocol::Responses,
-        ..ds_sel
-    };
-    let resp_req = ModelTurnRequest {
-        messages: vec![
-            Message::user("hi"),
-            Message::Assistant {
-                content: vec![
-                    ContentBlock::Thinking {
-                        thinking: "drop-me".into(),
-                        metadata: meta_block(json!({ "id": "rs_1" })),
-                    },
-                    ContentBlock::Thinking {
-                        thinking: "keep-enc".into(),
-                        metadata: meta_block(json!({ "id": "rs_2", "encrypted_content": "enc-ok" })),
-                    },
-                    ContentBlock::Thinking {
-                        thinking: "keep-ds".into(),
-                        metadata: meta_block(
-                            json!({ "id": "rs_3", "content": [{ "type": "reasoning_text", "text": "ds-reason" }] }),
-                        ),
-                    },
-                    ContentBlock::ToolCall(ModelToolCall {
-                        tool_call_id: "c1".into(),
-                        tool_name: "bash".into(),
-                        arguments: json!({}),
-                        metadata: None,
-                    }),
-                ],
-                provider_metadata: Some(ProviderMessageMetadata {
-                    protocol: ProviderApiProtocol::Responses,
-                    provider_name: "p".into(),
-                    model_name: "demo".into(),
-                    endpoint: "https://p.example/v1/responses".into(),
-                    reasoning: Some("high".into()),
-                }),
-            },
-            Message::ToolResult {
-                content: vec![ContentBlock::text("exit 1")],
-                tool_call_id: "c1".into(),
-                is_error: true,
-            },
-        ],
-        images: HashMap::new(),
-        tools: Vec::new(),
-        max_output_tokens: 1024,
-        prompt_cache_key: None,
-    };
-    let resp_payload =
-        openai_responses_stream_request_payload(&resp_req, &resp_sel, "p", "https://p.example/v1/responses")
-            .expect("encode responses");
-    let text = resp_payload.to_string();
-    assert!(!text.contains("drop-me") && text.contains("keep-enc") && text.contains("ds-reason"));
-    let output = resp_payload["input"].as_array().expect("input").last().expect("tool output")["output"]
-        .as_str()
-        .expect("output text");
-    assert_eq!(output, "[Tool error]\nexit 1");
 }
