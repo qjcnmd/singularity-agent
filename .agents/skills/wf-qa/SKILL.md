@@ -30,7 +30,7 @@ description: Singularity 真实模型探索式实机 QA：派独立空白上下�
 | 模型与推理强度 | 模型选择触发按钮 → `getByRole('dialog', { name: '模型与推理强度' })`、`getByLabel('推理强度')` |
 | 顶栏右上角状态面板 | `getByRole('button', { name: '展开状态面板' })` → `getByRole('complementary', { name: '状态面板' })`（含上下文进度条、`.compact-button`「压缩 → 确认压缩上下文」、未提交改动、`getByRole('list', { name: '待办清单' })`、`section[aria-label="后台命令"]`） |
 | 文件与代码差异栏 | `getByRole('complementary', { name: '文件' })`、`.turn-changes-card`、`getByRole('tab', { name: /^改动/ })` |
-| 左下角设置弹窗 | `getByRole('button', { name: '设置', exact: true })` → `getByRole('dialog', { name: '设置' })` → `navigation[aria-label="设置分类"]`（外观 / 模型 / 联网搜索 / 自定义指令 / Skills / MCP）→ `getByRole('button', { name: '关闭设置' })` |
+| 左下角设置弹窗 | `getByRole('button', { name: '设置', exact: true })` → `getByRole('dialog', { name: '设置' })` → `getByRole('navigation', { name: '设置分类' })`（外观 / 模型 / 联网搜索 / 自定义指令 / Skills / MCP）→ `getByRole('button', { name: '关闭设置' })` |
 | 消息编辑与分支 | `getByRole('button', { name: '编辑消息' })`、`getByLabel('编辑消息内容')`、`getByRole('button', { name: '上一个分支' })` / `'下一个分支'` |
 
 * **模式 A（`wf-dev` 自动验收）**：围绕本次改动及受影响的关联主流程，覆盖正常操作、取消/中断、重复点击、异常边界与 `playwright-cli reload` 刷新持久化；涉及界面/弹窗改动时同步核查布局抖动与键盘焦点。
