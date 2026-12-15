@@ -93,53 +93,55 @@ impl Connection {
         self.peer.is_transport_closed()
     }
 
-    pub(crate) async fn connect(cwd: &Path, config: ServerConfig) -> Result<Self, McpError> {
+    pub(crate) async fn connect(
+        cwd: &Path,
+        config: ServerConfig,
+        cancel: &CancellationToken,
+        signal: &CancellationToken,
+    ) -> Result<Self, McpError> {
+        if cancel.is_cancelled() || signal.is_cancelled() {
+            return Err(McpError::new("MCP 连接已取消。"));
+        }
         let stderr_capture = StderrCapture::default();
         let root = reqwest::Url::from_directory_path(cwd)
             .map_err(|()| McpError::new(format!("MCP 项目目录无法转换为文件 URI：{}", cwd.display())))?
             .to_string();
         let handler = Handler { root };
         let startup = Duration::from_secs(config.startup_timeout_sec);
-        let connect = async {
-            let service = match &config.transport {
-                McpTransportConfig::Stdio { command, args, cwd: configured_cwd, env } => {
-                    connect_stdio(
-                        cwd,
-                        handler,
-                        &stderr_capture,
-                        command,
-                        args,
-                        configured_cwd.as_deref(),
-                        env,
-                    )
-                    .await?
+        let result = match &config.transport {
+            McpTransportConfig::Stdio { .. } => {
+                connect_stdio(cwd, handler, &stderr_capture, &config.transport, startup, cancel, signal).await
+            }
+            McpTransportConfig::Http { url, headers } => {
+                tokio::select! {
+                    biased;
+                    () = either_cancelled(cancel, signal) => Err(McpError::new("MCP 连接已取消。")),
+                    res = tokio::time::timeout(startup, connect_http(handler, startup, url, headers)) => {
+                        res.unwrap_or_else(|_| {
+                            Err(McpError::new(format!("MCP 初始化超过 {} 秒。", config.startup_timeout_sec)))
+                        })
+                    }
                 }
-                McpTransportConfig::Http { url, headers } => {
-                    connect_http(handler, startup, url, headers).await?
-                }
-            };
-            service.set_response_cache_config(rmcp::service::ClientCacheConfig::disabled()).await;
-            Ok(Self {
-                peer: service.peer().clone(),
-                service: tokio::sync::Mutex::new(Some(service)),
-                config: config.clone(),
-            })
+            }
         };
-        let result = tokio::time::timeout(startup, connect).await.unwrap_or_else(|_| {
-            Err(McpError::new(format!("MCP 初始化超过 {} 秒。", config.startup_timeout_sec)))
-        });
-        match result {
-            Ok(connection) => Ok(connection),
+        let service = match result {
+            Ok(service) => service,
             Err(error) => {
                 let logs = stderr_capture.read_tail().await;
                 let message = error.to_string();
-                Err(McpError::new(config.redact(if logs.is_empty() {
+                return Err(McpError::new(config.redact(if logs.is_empty() {
                     message
                 } else {
                     format!("{message}\n{logs}")
-                })))
+                })));
             }
-        }
+        };
+        service.set_response_cache_config(rmcp::service::ClientCacheConfig::disabled()).await;
+        Ok(Self {
+            peer: service.peer().clone(),
+            service: tokio::sync::Mutex::new(Some(service)),
+            config,
+        })
     }
 
     pub(crate) async fn tools(&self) -> Result<Vec<Tool>, McpError> {
@@ -224,29 +226,94 @@ impl Connection {
     }
 }
 
+#[derive(Debug)]
+struct TrackedChildWrap(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl process_wrap::tokio::CommandWrapper for TrackedChildWrap {
+    fn wrap_child(
+        &mut self,
+        child: Box<dyn process_wrap::tokio::ChildWrapper>,
+        _core: &process_wrap::tokio::CommandWrap,
+    ) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
+        Ok(Box::new(TrackedChild {
+            inner: Some(child),
+            _reaped: self.0.take(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct TrackedChild {
+    inner: Option<Box<dyn process_wrap::tokio::ChildWrapper>>,
+    _reaped: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for TrackedChild {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(inner) = self.inner.as_mut() {
+            let _ = inner.start_kill();
+        }
+    }
+}
+
+impl process_wrap::tokio::ChildWrapper for TrackedChild {
+    fn inner(&self) -> &dyn process_wrap::tokio::ChildWrapper {
+        self.inner.as_deref().expect("tracked MCP child still owned")
+    }
+
+    fn inner_mut(&mut self) -> &mut dyn process_wrap::tokio::ChildWrapper {
+        self.inner.as_deref_mut().expect("tracked MCP child still owned")
+    }
+
+    fn into_inner(mut self: Box<Self>) -> Box<dyn process_wrap::tokio::ChildWrapper> {
+        self.inner.take().expect("tracked MCP child still owned")
+    }
+
+    #[cfg(windows)]
+    fn process_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.inner().process_handle()
+    }
+}
+
+async fn either_cancelled(cancel: &CancellationToken, signal: &CancellationToken) {
+    tokio::select! {
+        () = cancel.cancelled() => {}
+        () = signal.cancelled() => {}
+    }
+}
+
 async fn connect_stdio(
     cwd: &Path,
     handler: Handler,
     stderr_capture: &StderrCapture,
-    command: &str,
-    args: &[String],
-    configured_cwd: Option<&str>,
-    env: &std::collections::BTreeMap<String, String>,
+    transport: &McpTransportConfig,
+    startup: Duration,
+    cancel: &CancellationToken,
+    signal: &CancellationToken,
 ) -> Result<RunningService<RoleClient, Handler>, McpError> {
+    let McpTransportConfig::Stdio { command, args, cwd: configured_cwd, env } = transport else {
+        unreachable!("connect_stdio only receives stdio transport config")
+    };
     // 剥离 Windows verbatim 前缀后再拼接相对路径与设置 current_dir，避免 Win32/cmd.exe 拒绝。
     let base = PathBuf::from(app_core::display_path(cwd));
-    let directory = configured_cwd.map(|path| base.join(path)).unwrap_or(base);
+    let directory = configured_cwd.as_deref().map(|path| base.join(path)).unwrap_or(base);
     let directory = std::path::absolute(&directory).unwrap_or(directory);
     let executable: PathBuf = if Path::new(command).components().count() > 1 {
         directory.join(command)
     } else {
         command.into()
     };
-    let mut command = tokio::task::spawn_blocking(move || which_command(executable))
-        .await
-        .map_err(|error| McpError::new(format!("无法启动 MCP：{error}")))?
-        .map_err(|error| McpError::new(format!("无法启动 MCP：{error}")))?;
+    let mut command = tokio::select! {
+        biased;
+        () = either_cancelled(cancel, signal) => return Err(McpError::new("MCP 连接已取消。")),
+        res = tokio::task::spawn_blocking(move || which_command(executable)) => {
+            res.map_err(|error| McpError::new(format!("无法启动 MCP：{error}")))?
+                .map_err(|error| McpError::new(format!("无法启动 MCP：{error}")))?
+        }
+    };
     command.args(args).envs(env).current_dir(directory);
+    let (reaped_tx, reaped_rx) = tokio::sync::oneshot::channel();
     let command = {
         use process_wrap::tokio::{CommandWrap, KillOnDrop};
         let mut wrapped = CommandWrap::from(command);
@@ -263,6 +330,7 @@ async fn connect_stdio(
             use process_wrap::tokio::ProcessGroup;
             wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
         }
+        wrapped.wrap(TrackedChildWrap(Some(reaped_tx)));
         wrapped
     };
     let (transport, stderr) = TokioChildProcess::builder(command)
@@ -272,10 +340,22 @@ async fn connect_stdio(
     if let Some(stderr) = stderr {
         stderr_capture.attach(stderr);
     }
-    handler
-        .serve(transport)
-        .await
-        .map_err(|error| McpError::new(format!("MCP 初始化失败：{error}")))
+    let outcome = {
+        let serve = handler.serve(transport);
+        tokio::pin!(serve);
+        tokio::select! {
+            biased;
+            () = either_cancelled(cancel, signal) => Err(McpError::new("MCP 连接已取消。")),
+            () = tokio::time::sleep(startup) => {
+                Err(McpError::new(format!("MCP 初始化超过 {} 秒。", startup.as_secs())))
+            }
+            res = &mut serve => res.map_err(|error| McpError::new(format!("MCP 初始化失败：{error}"))),
+        }
+    };
+    if outcome.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), reaped_rx).await;
+    }
+    outcome
 }
 
 async fn connect_http(

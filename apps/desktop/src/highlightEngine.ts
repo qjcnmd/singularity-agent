@@ -35,6 +35,7 @@ export type Highlighter = Awaited<ReturnType<typeof import('@shikijs/core')['cre
 
 export interface StreamGrammarState {
   lang: LanguageId
+  epoch: number
   committedEnd: number
   committedLineCount: number
   grammarState: GrammarState | undefined
@@ -42,6 +43,11 @@ export interface StreamGrammarState {
 
 let highlighterPromise: Promise<Highlighter> | null = null
 const languagePromises = new Map<LanguageId, Promise<Highlighter>>()
+let grammarEpoch = 0
+
+export function currentGrammarEpoch(): number {
+  return grammarEpoch
+}
 
 function loadHighlighter(): Promise<Highlighter> {
   highlighterPromise ??= Promise.all([
@@ -65,6 +71,7 @@ export function loadLanguage(language: LanguageId): Promise<Highlighter> {
   if (!pending) {
     pending = Promise.all([loadHighlighter(), LANGUAGE_LOADERS[language]()]).then(async ([highlighter, grammar]) => {
       await highlighter.loadLanguage(...grammar.default)
+      grammarEpoch += 1
       return highlighter
     }).catch(error => {
       languagePromises.delete(language)
@@ -125,7 +132,7 @@ export function tokenizeIncremental(
   return {
     lines,
     replaceFromLine,
-    nextState: { lang, committedEnd, committedLineCount, grammarState },
+    nextState: { lang, epoch: grammarEpoch, committedEnd, committedLineCount, grammarState },
   }
 }
 

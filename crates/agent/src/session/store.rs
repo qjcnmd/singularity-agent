@@ -149,6 +149,7 @@ impl SessionStore {
             attachments: self.attachments.clone(),
             cwd: PathBuf::from(&summary.cwd).components().collect(),
             summary,
+            summary_version: 0,
             entries,
             model,
             disabled_modules,
@@ -189,6 +190,7 @@ impl SessionStore {
             txn.commit()?;
             Ok(())
         })();
+        drop(db);
         for (original, temporary) in staged.into_iter().rev() {
             if result.is_ok() {
                 if let Err(error) = std::fs::remove_dir_all(&temporary) {

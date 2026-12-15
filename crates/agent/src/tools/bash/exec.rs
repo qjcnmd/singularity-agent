@@ -98,6 +98,8 @@ impl Process {
             command
                 .args(["-c", &command_text])
                 .current_dir(&cwd)
+                .env_remove("BASH_ENV")
+                .env_remove("ENV")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());

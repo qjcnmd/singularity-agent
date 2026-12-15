@@ -253,6 +253,7 @@ impl Conversation {
         self.resources.prefix_cache.invalidate();
         let _ = self.mailbox.send(Command::Run(Box::new(|actor| {
             actor.view.context = None;
+            actor.state.cancel_inspect();
         })));
     }
 

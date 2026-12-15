@@ -90,6 +90,8 @@ impl BackendClient {
             .env("USERPROFILE", isolated_home)
             .env("HOME", isolated_home)
             .env("SINGULARITY_LOG", "warn")
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

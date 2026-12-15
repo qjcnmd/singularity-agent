@@ -77,11 +77,11 @@ async fn dispatch(
         RpcRequest::SessionStart(p) => Ok(value(app.start_session(p).await?)),
         RpcRequest::SessionRead(p) => {
             let read = app.read_session(&p.session_id).await?;
-            app.set_focused_session(Some(p.session_id), None);
+            app.set_focused_session(Some(p.session_id), None, false);
             Ok(value(read))
         }
         RpcRequest::SessionFocus(p) => {
-            app.set_focused_session(p.session_id, p.focus_seq);
+            app.set_focused_session(p.session_id, p.focus_seq, true);
             Ok(value(()))
         }
         RpcRequest::SessionImageRead(p) => Ok(value(app.image_data(&p.session_id, &p.image_id).await?)),

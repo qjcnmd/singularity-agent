@@ -140,6 +140,7 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
     let mut file_hits = Vec::new();
     let mut read_errors = 0usize;
     let mut first_read_error: Option<(String, String)> = None;
+    let mut skipped_large = 0usize;
     let mut stopped_early = false;
 
     let opts = FileSearchOpts {
@@ -152,8 +153,17 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
     if metadata.is_file() {
         let mut searcher = build_searcher(context_lines);
         match search_single_file(&mut searcher, &opts, &search_path, cwd) {
-            Ok(Some(hit)) => file_hits.push(hit),
-            Ok(None) => {}
+            Ok(SingleFileSearch::Hit(hit)) => file_hits.push(hit),
+            Ok(SingleFileSearch::NoMatch) => {}
+            Ok(SingleFileSearch::SkippedLarge) => {
+                let shown = args
+                    .path
+                    .as_deref()
+                    .map_or_else(|| Cow::Owned(format_display_path(&search_path, cwd)), Cow::Borrowed);
+                return error_result(format!(
+                    "Could not search file: {shown}. file exceeds 32 MiB search limit"
+                ));
+            }
             Err(error) => {
                 if signal.is_cancelled() {
                     return error_result(ABORTED_MESSAGE);
@@ -174,7 +184,7 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
             let mut searcher = build_searcher(context_lines);
             move |entry: &ignore::DirEntry| {
                 match search_single_file(&mut searcher, opts_ref, entry.path(), cwd) {
-                    Ok(Some(hit)) => {
+                    Ok(SingleFileSearch::Hit(hit)) => {
                         if !claim_slot(matched_ref, stop_ref, MAX_COLLECT_FILES) {
                             return WalkState::Quit;
                         }
@@ -183,7 +193,10 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
                             return WalkState::Quit;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(SingleFileSearch::NoMatch) => {}
+                    Ok(SingleFileSearch::SkippedLarge) => {
+                        shared_ref.lock().expect("grep results mutex poisoned").skipped_large += 1;
+                    }
                     Err(error) => {
                         if opts_ref.signal.is_cancelled() {
                             return WalkState::Quit;
@@ -207,6 +220,7 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
         file_hits = collected.hits;
         read_errors = collected.read_errors;
         first_read_error = collected.first_read_error;
+        skipped_large = collected.skipped_large;
         stopped_early = stop_flag.load(Ordering::Relaxed);
     } else {
         let shown = args.path.as_deref().unwrap_or(".");
@@ -219,6 +233,11 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
     if file_hits.is_empty() {
         if let Some((path, err)) = first_read_error {
             return error_result(format!("Could not search file: {path}. {err}"));
+        }
+        if skipped_large > 0 {
+            return ToolExecution::text(format!(
+                "No matches found.\n\n[Note: skipped {skipped_large} file(s) exceeding 32 MiB search limit]"
+            ));
         }
         return ToolExecution::text("No matches found.");
     }
@@ -360,6 +379,9 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
     if let Some((path, err)) = first_read_error {
         let _ = write!(output, "\n\n[Note: skipped {read_errors} unreadable file(s); first: {path}: {err}]");
     }
+    if skipped_large > 0 {
+        let _ = write!(output, "\n\n[Note: skipped {skipped_large} file(s) exceeding 32 MiB search limit]");
+    }
 
     ToolExecution::text(output)
 }
@@ -380,9 +402,13 @@ fn build_matcher(args: &GrepArgs) -> Result<grep_regex::RegexMatcher, grep_regex
     }
 }
 
+const MAX_SEARCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const SEARCHER_HEAP_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
 fn build_searcher(context_lines: usize) -> Searcher {
     SearcherBuilder::new()
         .binary_detection(BinaryDetection::quit(b'\x00'))
+        .heap_limit(Some(SEARCHER_HEAP_LIMIT_BYTES))
         .line_number(true)
         .line_terminator(LineTerminator::crlf())
         .multi_line(true)
@@ -439,6 +465,13 @@ struct CollectedSearch {
     hits: Vec<FileHit>,
     read_errors: usize,
     first_read_error: Option<(String, String)>,
+    skipped_large: usize,
+}
+
+enum SingleFileSearch {
+    Hit(FileHit),
+    NoMatch,
+    SkippedLarge,
 }
 
 struct FileSearchOpts<'a> {
@@ -468,11 +501,14 @@ fn search_single_file(
     opts: &FileSearchOpts<'_>,
     path: &Path,
     cwd: &Path,
-) -> io::Result<Option<FileHit>> {
+) -> io::Result<SingleFileSearch> {
     if opts.signal.is_cancelled() {
         return Err(io::Error::other(ABORTED_MESSAGE));
     }
     let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_SEARCH_FILE_BYTES {
+        return Ok(SingleFileSearch::SkippedLarge);
+    }
     let mut sink = FileSink {
         opts,
         entries: Vec::new(),
@@ -488,9 +524,9 @@ fn search_single_file(
         &mut sink,
     )?;
     if sink.match_count == 0 && !sink.hit_byte_limit {
-        return Ok(None);
+        return Ok(SingleFileSearch::NoMatch);
     }
-    Ok(Some(FileHit {
+    Ok(SingleFileSearch::Hit(FileHit {
         display: format_display_path(path, cwd),
         match_count: sink.match_count,
         entries: sink.entries,

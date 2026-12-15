@@ -26,6 +26,7 @@ pub struct SessionData {
     pub(super) cwd: PathBuf,
     pub(super) entries: Vec<SessionEntry>,
     pub(super) summary: ThreadSummary,
+    pub(super) summary_version: u64,
     pub(super) model: ModelSelection,
     pub(super) disabled_modules: Vec<String>,
     pub(super) branches: HashMap<String, BranchInfo>,
@@ -38,6 +39,10 @@ impl SessionData {
 
     pub fn summary(&self) -> &ThreadSummary {
         &self.summary
+    }
+
+    pub fn summary_snapshot(&self) -> (u64, ThreadSummary) {
+        (self.summary_version, self.summary.clone())
     }
 
     pub(crate) fn cwd(&self) -> &Path {
@@ -165,6 +170,7 @@ impl SessionManager {
         }
         let timestamp = entry.timestamp().to_owned();
         self.data.summary = summary;
+        self.data.summary_version += 1;
         self.data.entries.push(entry);
         Ok(timestamp)
     }
@@ -197,42 +203,41 @@ impl SessionManager {
             display,
         };
         let (summary, selection) = self.project_branch(kept.iter().chain(&new_entries).chain([&replacement]));
-        let mut db = self.store.lock();
-        let txn = db.transaction()?;
-        let origin_id: String = txn.query_row(
-            "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
-            params![target_id, self.data.session_id()],
-            |row| row.get(0),
-        )?;
-        let mut leaf = kept.last().map(SessionEntry::id);
-        for entry in &new_entries {
-            insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
-            leaf = Some(entry.id());
-        }
-        insert_entry(&txn, self.data.session_id(), leaf, Some(&origin_id), &replacement)?;
-        let leaf = Some(replacement.id());
-        update_session(&txn, &summary, &selection, self.data.leaf(), leaf)?;
-        let branches = branch_info(&txn, self.data.session_id(), leaf)?;
         let directory = self.data.image_directory();
-        let saved = (|| -> Result<()> {
-            for image in &input.images {
-                image.save(&directory)?;
+        for (saved_count, image) in input.images.iter().enumerate() {
+            if let Err(error) = image.save(&directory) {
+                cleanup_uncommitted_images(&directory, &input.images[..saved_count]);
+                return Err(error.into());
             }
-            txn.commit()?;
-            Ok(())
-        })();
-        if let Err(error) = saved {
-            for image in &input.images {
-                let path = directory.join(&image.attachment.id);
-                if let Err(cleanup) = std::fs::remove_file(&path)
-                    && cleanup.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(?path, %cleanup, "failed to clean up uncommitted edit image");
-                }
-            }
-            return Err(error);
         }
+        let saved = {
+            let mut db = self.store.lock();
+            let txn = db.transaction()?;
+            let origin_id: String = txn.query_row(
+                "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
+                params![target_id, self.data.session_id()],
+                |row| row.get(0),
+            )?;
+            let mut leaf = kept.last().map(SessionEntry::id);
+            for entry in &new_entries {
+                insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
+                leaf = Some(entry.id());
+            }
+            insert_entry(&txn, self.data.session_id(), leaf, Some(&origin_id), &replacement)?;
+            let leaf = Some(replacement.id());
+            update_session(&txn, &summary, &selection, self.data.leaf(), leaf)?;
+            let branches = branch_info(&txn, self.data.session_id(), leaf)?;
+            txn.commit().map(|()| branches).map_err(SessionError::from)
+        };
+        let branches = match saved {
+            Ok(branches) => branches,
+            Err(error) => {
+                cleanup_uncommitted_images(&directory, &input.images);
+                return Err(error);
+            }
+        };
         self.data.summary = summary;
+        self.data.summary_version += 1;
         self.data.model = selection;
         self.data.entries.truncate(cut_idx);
         self.data.entries.extend(new_entries);
@@ -269,6 +274,7 @@ impl SessionManager {
         update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
         txn.commit()?;
         self.data.summary = summary;
+        self.data.summary_version += 1;
         self.data.model = selection;
         self.data.entries = entries;
         self.data.branches = branches;
@@ -294,6 +300,17 @@ impl SessionManager {
             }
         }
         (summary, selection.clone())
+    }
+}
+
+fn cleanup_uncommitted_images(directory: &Path, images: &[crate::image::InputImage]) {
+    for image in images {
+        let path = directory.join(&image.attachment.id);
+        if let Err(cleanup) = std::fs::remove_file(&path)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(?path, %cleanup, "failed to clean up uncommitted edit image");
+        }
     }
 }
 

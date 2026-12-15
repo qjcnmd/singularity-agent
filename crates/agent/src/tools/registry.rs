@@ -147,6 +147,21 @@ fn normalized_path_key(cwd: &Path, raw: &str) -> String {
             _ => normalized.push(component.as_os_str()),
         }
     }
+    let mut tail = Vec::new();
+    let mut probe = normalized.as_path();
+    while let Some(parent) = probe.parent() {
+        if let Some(name) = probe.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canonical_parent) = parent.canonicalize() {
+            let mut resolved = canonical_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return app_core::workspace_key(&resolved);
+        }
+        probe = parent;
+    }
     app_core::workspace_key(&normalized)
 }
 
@@ -183,7 +198,13 @@ impl PreparedTool {
 
     pub(crate) fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
         match self {
-            Self::Read(args) => ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path)),
+            Self::Read(args) => {
+                if super::file_ops::resolve_tool_path(cwd, &args.path).is_dir() {
+                    ToolConcurrency::WorkspaceRead
+                } else {
+                    ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path))
+                }
+            }
             Self::Edit(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
             Self::Write(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
             Self::Grep(_) | Self::Glob(_) => ToolConcurrency::WorkspaceRead,

@@ -37,7 +37,7 @@ struct LockedPrefix {
 
 #[derive(Default)]
 pub struct PrefixCache {
-    locked: Mutex<Option<LockedPrefix>>,
+    locked: Mutex<(u64, Option<LockedPrefix>)>,
 }
 
 impl std::fmt::Debug for PrefixCache {
@@ -47,20 +47,30 @@ impl std::fmt::Debug for PrefixCache {
 }
 
 impl PrefixCache {
+    pub fn generation(&self) -> u64 {
+        self.locked.lock().expect("prefix cache lock poisoned").0
+    }
+
     pub fn invalidate(&self) {
-        *self.locked.lock().expect("prefix cache lock poisoned") = None;
+        let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
     }
 
     pub fn is_locked(&self) -> bool {
-        self.locked.lock().expect("prefix cache lock poisoned").is_some()
+        self.locked.lock().expect("prefix cache lock poisoned").1.is_some()
     }
 
-    fn get(&self) -> Option<LockedPrefix> {
-        self.locked.lock().expect("prefix cache lock poisoned").clone()
+    fn get(&self) -> (u64, Option<LockedPrefix>) {
+        let guard = self.locked.lock().expect("prefix cache lock poisoned");
+        (guard.0, guard.1.clone())
     }
 
-    fn set(&self, prefix: LockedPrefix) {
-        *self.locked.lock().expect("prefix cache lock poisoned") = Some(prefix);
+    fn set(&self, expected_generation: u64, prefix: LockedPrefix) {
+        let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
+        if guard.0 == expected_generation {
+            guard.1 = Some(prefix);
+        }
     }
 }
 
@@ -85,6 +95,40 @@ impl RequestContext {
         Ok(idle_cold)
     }
 
+    pub(super) async fn clear_overflow_tail(
+        &mut self,
+        overflow_input_tokens: u64,
+        definition_tokens: u64,
+    ) -> Result<bool> {
+        let model = self.provider.model_configuration();
+        let window = model.context_window();
+        let min_out = crate::request_execution::min_compaction_output_tokens(model);
+        let base_limit = window.saturating_sub(min_out);
+        let margin = crate::request_execution::input_safety_margin(window, base_limit);
+        let window_limit = base_limit.saturating_sub(margin);
+        let shrink = min_out.max(overflow_input_tokens / 5).max(1);
+        let target_limit = window_limit.min(overflow_input_tokens.saturating_sub(shrink));
+        let identity = self.model_identity();
+        let cleared = with_writer_async(&self.session, move |writer| {
+            let entry_ids = context::select_overflow_tail_clearable_entry_ids(
+                writer.data(),
+                (&identity.0, &identity.1),
+                definition_tokens,
+                target_limit,
+            );
+            if entry_ids.is_empty() {
+                return Ok(false);
+            }
+            writer.append_record(crate::session::LedgerRecord::ToolResultsCleared { entry_ids })?;
+            Ok(true)
+        })
+        .await?;
+        if cleared {
+            self.file_reads.clear();
+        }
+        Ok(cleared)
+    }
+
     pub(super) async fn ensure_definitions(
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
@@ -94,18 +138,23 @@ impl RequestContext {
             return Ok(());
         }
         let _ = self.check_idle_cold().await?;
-        if let Some(locked) = self.prefix_cache.get() {
+        let (generation, cached) = self.prefix_cache.get();
+        if let Some(locked) = cached {
             on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
             self.registry = locked.registry;
             self.definitions = Some(locked.definitions);
             return Ok(());
         }
-        let (definitions, context) = self.load_definitions(cancellation).await?;
-        self.prefix_cache.set(LockedPrefix {
-            definitions: definitions.clone(),
-            registry: self.registry.clone(),
-            context: context.clone(),
-        });
+        let use_preloaded = self.preloaded_generation.take().is_some_and(|pre| pre == generation);
+        let (definitions, context) = self.load_definitions(use_preloaded, cancellation).await?;
+        self.prefix_cache.set(
+            generation,
+            LockedPrefix {
+                definitions: definitions.clone(),
+                registry: self.registry.clone(),
+                context: context.clone(),
+            },
+        );
         on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context }));
         self.definitions = Some(definitions);
         Ok(())
@@ -113,10 +162,11 @@ impl RequestContext {
 
     pub(super) async fn load_definitions(
         &mut self,
+        use_preloaded: bool,
         cancellation: &CancellationToken,
     ) -> Result<(RequestDefinitions, Vec<protocol::ContextModule>)> {
         let cwd = with_writer_async(&self.session, |writer| Ok(writer.data().cwd().to_path_buf())).await?;
-        if !std::mem::take(&mut self.preloaded_instructions) {
+        if !use_preloaded {
             let instruction_cwd = cwd.clone();
             let instruction_home = self.config.instruction_home.clone();
             self.config.initial_instructions = tokio::task::spawn_blocking(move || {
@@ -230,19 +280,24 @@ impl Agent {
                 Err((error, _)) => return Err(error),
             };
         tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
-        match self
+        let definition_tokens = self.requests.request_definitions().estimated_tokens;
+        let compacted = match self
             .requests
             .compact_now(on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
             .await
         {
-            Ok(true) => {}
-            Ok(false) => return Err(AgentError::Provider(overflow)),
+            Ok(compacted) => compacted,
             Err(AgentError::Aborted) => return Err(AgentError::Aborted),
             Err(error) if error.is_session_failure() => return Err(error),
             Err(error) => {
-                tracing::warn!(error = %error, "overflow compaction failed; preserving original overflow error");
-                return Err(AgentError::Provider(overflow));
+                tracing::warn!(error = %error, "overflow compaction failed; attempting tail tool-result fallback");
+                false
             }
+        };
+        let tail_cleared =
+            self.requests.clear_overflow_tail(overflow_input_tokens, definition_tokens).await?;
+        if !compacted && !tail_cleared {
+            return Err(AgentError::Provider(overflow));
         }
         auto_attempted = true;
         let prepared = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;

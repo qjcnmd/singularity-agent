@@ -20,17 +20,18 @@ impl SessionStore {
         let mut chars = query.chars();
         let (first, second, third) = (chars.next(), chars.next(), chars.next());
         let db = self.lock();
-        let (condition, pattern) = if third.is_some() {
+        let (condition, pattern) = if third.is_some() && !query.contains('\0') {
             (
                 "d.rowid IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?1)",
                 format!("\"{}\"", query.replace('"', "\"\"")),
             )
         } else if let (Some(a), Some(b)) = (first, second)
+            && third.is_none()
             && !a.is_ascii()
             && !b.is_ascii()
         {
             (
-                "d.rowid IN (SELECT rowid FROM entries_cjk_fts WHERE entries_cjk_fts MATCH ?1) AND instr(d.content_folded, ?3) > 0",
+                "d.rowid IN (SELECT rowid FROM entries_cjk_fts WHERE entries_cjk_fts MATCH ?1)",
                 format!("\"{query}\""),
             )
         } else {

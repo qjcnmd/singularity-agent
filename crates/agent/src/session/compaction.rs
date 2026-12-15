@@ -18,7 +18,7 @@ pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 
     (message_budget * 15 / 100).max(1)
 }
 
-fn balanced_units(active: &[&SessionEntry]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn balanced_units(active: &[&SessionEntry]) -> Vec<std::ops::Range<usize>> {
     let msg_start = usize::from(matches!(active.first(), Some(SessionEntry::Compaction { .. })));
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, entry) in active.iter().enumerate().skip(msg_start) {
@@ -341,6 +341,9 @@ pub(crate) fn plan_compaction_step(
 
     let image_directory = data.image_directory();
     let mut messages = project_messages(&active[..split_idx], &cleared);
+    if overflow_input_tokens.is_some() {
+        strip_compaction_images(&mut messages);
+    }
     let mut projected: u64 = messages
         .iter()
         .map(|m| message_with_captions_tokens(m, &image_directory, Some(identity)))
@@ -365,6 +368,19 @@ pub(crate) fn plan_compaction_step(
         todo_snapshot,
         skills_snapshot,
     }))
+}
+
+fn strip_compaction_images(messages: &mut [Message]) {
+    for message in messages {
+        for block in message_content_mut(message) {
+            if let ContentBlock::Image(img) = block {
+                *block = ContentBlock::text(format!(
+                    "[Image omitted for compaction: {}; {} × {}]",
+                    img.name, img.width, img.height
+                ));
+            }
+        }
+    }
 }
 
 fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64) -> u64 {

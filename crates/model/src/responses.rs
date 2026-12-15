@@ -264,6 +264,14 @@ pub(crate) fn openai_responses_input(
             Message::Assistant { content, .. } => {
                 let same_provider =
                     message_metadata_for(message, selection, provider_name, endpoint).is_some();
+                let dropped_reasoning = same_provider
+                    && content.iter().any(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::Thinking { metadata, .. }
+                                if !has_replayable_reasoning(metadata.as_ref())
+                        )
+                    });
                 for block in content {
                     let (fields, metadata): (Vec<(&str, Value)>, Option<&ProviderBlockMetadata>) = match block
                     {
@@ -304,6 +312,9 @@ pub(crate) fn openai_responses_input(
                     } else {
                         serde_json::Map::new()
                     };
+                    if dropped_reasoning && !matches!(block, ContentBlock::Thinking { .. }) {
+                        map.remove("id");
+                    }
                     for (key, value) in fields {
                         map.insert(key.to_string(), value);
                     }

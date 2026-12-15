@@ -315,7 +315,7 @@ mod tests {
             Arc::new(PrefixCache::default()),
             Arc::clone(&bash_tasks),
             Arc::clone(&file_reads),
-            true,
+            Some(0),
         );
         let mut registry = ToolRegistrySnapshot::default();
         registry.add_builtin([

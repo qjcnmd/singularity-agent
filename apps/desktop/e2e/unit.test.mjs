@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { registerHooks } from 'node:module'
 import path from 'node:path'
+import { unified } from 'unified'
+import remarkParse from 'remark-parse'
+import remarkMath from 'remark-math'
 import { describe, it } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { splitMarkdownBlocks } from '../src/markdownBlocks.ts'
@@ -283,47 +286,38 @@ describe('splitMarkdownBlocks property invariants', () => {
     () => 'Paragraph with **bold**, `inline.ts`, and [link](https://example.com).',
     () => '## Section Heading\nFollowed by a second line.',
     () => '```ts\nconst a = 1;\n\n// blank line inside fence\n# not a heading\n```',
+    () => '```yaml\n[section]: value\n\nkey: 1\n```',
     () => '~~~rust\nfn main() {\n\n    println!("hi");\n}\n~~~',
     () => '$$\n\\sum_{i=1}^n i\n\n= \\frac{n(n+1)}{2}\n$$',
+    () => '$$$\na + b\n\n= c\n$$$',
+    () => '    const x = 1;\n    const y = 2;',
     () => '| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |',
     () => '- item one\n\n  continuation paragraph\n\n- item two',
     () => '> quote line 1\n>\n> quote line 2',
   ]
 
+  const mdParser = unified().use(remarkParse).use(remarkMath)
+
+  function stripPositions(node) {
+    if (Array.isArray(node)) return node.map(stripPositions)
+    if (!node || typeof node !== 'object') return node
+    const out = {}
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'position') continue
+      out[key] = stripPositions(value)
+    }
+    return out
+  }
+
+  function parseTopLevel(text) {
+    return stripPositions(mdParser.parse(text).children)
+  }
+
   function nonBlankLines(text) {
     return text.replace(/\r\n/g, '\n').split('\n').filter(line => line.trim() !== '')
   }
 
-  function hasUnclosedFenceOrMath(block) {
-    let fenceChar = null
-    let fenceLen = 0
-    let inMath = false
-    for (const raw of block.replace(/\r\n/g, '\n').split('\n')) {
-      const trimmed = raw.trimEnd()
-      if (fenceChar !== null) {
-        const m = /^ {0,3}(`{3,}|~{3,})$/.exec(trimmed)
-        if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) {
-          fenceChar = null
-          fenceLen = 0
-        }
-        continue
-      }
-      if (inMath) {
-        if (raw.trim() === '$$') inMath = false
-        continue
-      }
-      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw)
-      if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
-        fenceChar = open[1][0]
-        fenceLen = open[1].length
-        continue
-      }
-      if (raw.trim() === '$$') inMath = true
-    }
-    return fenceChar !== null || inMath
-  }
-
-  it('preserves all non-blank content, never splits closed fences/math, and keeps closed prefixes stable while streaming', () => {
+  it('preserves all non-blank content, matches remark-math top-level AST equivalence, and keeps closed prefixes stable while streaming', () => {
     const rng = mulberry32(0x1a2b3c4d)
     for (let trial = 0; trial < 150; trial += 1) {
       const count = 2 + Math.floor(rng() * 7)
@@ -338,10 +332,12 @@ describe('splitMarkdownBlocks property invariants', () => {
         `trial ${trial}: non-blank lines must be preserved losslessly`,
       )
 
-      // 2. Closed fences & $$ blocks must never be split across adjacent blocks
-      for (const block of fullBlocks) {
-        assert.equal(hasUnclosedFenceOrMath(block), false, `trial ${trial}: block had unclosed fence/math:\n${block}`)
-      }
+      // 2. Splitting must preserve exact remark-parse + remark-math top-level AST
+      assert.deepEqual(
+        fullBlocks.flatMap(parseTopLevel),
+        parseTopLevel(full),
+        `trial ${trial}: split blocks diverged from full remark-math AST`,
+      )
 
       // 3. Streaming prefix stability: appending new text never mutates already-closed blocks
       let prevBlocks = []
@@ -358,6 +354,17 @@ describe('splitMarkdownBlocks property invariants', () => {
         }
         prevBlocks = curBlocks
       }
+    }
+
+    // Targeted regressions for fenced reference defs, 4-space indented $$ code, and $$$ math fences
+    for (const [md, expectedBlocks] of [
+      ['Intro\n\n```yaml\n[section]: value\n```\n\nPara A\n\nPara B', 4],
+      ['Intro\n\n    $$a + b\n\nPara A\n\nPara B', 4],
+      ['Intro\n\n$$$\na + b\n$$$\n\nPara A', 3],
+    ]) {
+      const blocks = splitMarkdownBlocks(md)
+      assert.equal(blocks.length, expectedBlocks)
+      assert.deepEqual(blocks.flatMap(parseTopLevel), parseTopLevel(md))
     }
   })
 })

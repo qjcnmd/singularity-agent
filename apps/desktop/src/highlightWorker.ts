@@ -1,4 +1,4 @@
-import { loadLanguage, packTokens, tokenizeIncremental, type StreamGrammarState } from './highlightEngine'
+import { currentGrammarEpoch, loadLanguage, packTokens, tokenizeIncremental, type StreamGrammarState } from './highlightEngine'
 import type { LanguageId, WorkerRequest, WorkerResponse } from './highlightTypes'
 
 const MAX_STREAM_STATES = 32
@@ -43,7 +43,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     let base: StreamGrammarState | null = null
     if (message.streamId > 0 && message.expectedCommittedEnd > 0) {
       const cached = streamStates.get(message.streamId)
-      if (!cached || cached.lang !== message.lang || cached.committedEnd !== message.expectedCommittedEnd) {
+      if (
+        !cached
+        || cached.lang !== message.lang
+        || cached.epoch !== currentGrammarEpoch()
+        || cached.committedEnd !== message.expectedCommittedEnd
+      ) {
+        streamStates.delete(message.streamId)
         self.postMessage({ type: 'miss', id: message.id } satisfies WorkerResponse)
         return
       }
@@ -60,6 +66,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       json,
     } satisfies WorkerResponse)
   } catch {
-    self.postMessage({ type: 'error', id: message.id } satisfies WorkerResponse)
+    if (message.streamId > 0) streamStates.delete(message.streamId)
+    self.postMessage({
+      type: message.streamId > 0 && message.expectedCommittedEnd > 0 ? 'miss' : 'error',
+      id: message.id,
+    } satisfies WorkerResponse)
   }
 }

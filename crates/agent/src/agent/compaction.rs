@@ -244,11 +244,20 @@ impl RequestContext {
             messages.extend(step.messages);
             let images = context::load_images(&mut messages, &step.image_directory, &image_cache)?;
             messages.push(Message::user(COMPACTION_INSTRUCTION));
+            let compaction_output_cap = if overflow_input_tokens.is_some() {
+                crate::request_execution::min_compaction_output_tokens(model)
+            } else {
+                crate::request_execution::min_compaction_output_tokens(model)
+                    .saturating_mul(2)
+                    .min(16_384)
+            };
+            let max_output_tokens = output_budget_tokens(model, step.estimated_request_input)
+                .min(u32::try_from(compaction_output_cap).unwrap_or(u32::MAX));
             let request = ModelTurnRequest {
                 messages,
                 images,
                 tools: definitions.tools,
-                max_output_tokens: output_budget_tokens(model, step.estimated_request_input),
+                max_output_tokens,
                 prompt_cache_key: Some(step.session_id),
             };
             Ok(Some((request, step.first_kept_entry_id, step.raw_prefix_tokens, snapshots)))

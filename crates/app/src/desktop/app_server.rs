@@ -66,11 +66,15 @@ impl AppServer {
         response.await.map_err(|_| stopping())?
     }
 
-    pub(crate) fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
-        self.hub.set_focused_session(session_id, focus_seq);
+    pub(crate) fn set_focused_session(
+        &self,
+        session_id: Option<String>,
+        focus_seq: Option<u64>,
+        explicit: bool,
+    ) {
+        self.hub.set_focused_session(session_id, focus_seq, explicit);
     }
 
-    #[cfg(windows)]
     pub(crate) fn reset_focus(&self) {
         self.hub.reset_focus();
     }
@@ -94,16 +98,18 @@ impl AppServer {
     async fn mcp_mutate<T, F>(
         self: &Arc<Self>,
         workspace_root: Option<String>,
+        invalidate_on_error: bool,
         op: impl FnOnce(Arc<mcp::McpManager>, PathBuf) -> F,
     ) -> Result<T, RpcError>
     where
         F: std::future::Future<Output = Result<T, mcp::McpError>>,
     {
         let cwd = self.mcp_directory(workspace_root).await?;
-        self.invalidate_session_prefixes().await?;
-        let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new)?;
-        self.invalidate_session_prefixes().await?;
-        Ok(result)
+        let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new);
+        if result.is_ok() || invalidate_on_error {
+            self.invalidate_session_prefixes().await?;
+        }
+        result
     }
 
     pub(crate) async fn mcp_list(
@@ -119,7 +125,7 @@ impl AppServer {
         workspace_root: Option<String>,
         server: protocol::McpServerInput,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
-        self.mcp_mutate(workspace_root, |mcp, cwd| async move { mcp.save(server, &cwd).await })
+        self.mcp_mutate(workspace_root, false, |mcp, cwd| async move { mcp.save(server, &cwd).await })
             .await
     }
 
@@ -128,7 +134,7 @@ impl AppServer {
         workspace_root: Option<String>,
         server_id: &str,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
-        self.mcp_mutate(workspace_root, |mcp, cwd| async move { mcp.remove(server_id, &cwd).await })
+        self.mcp_mutate(workspace_root, false, |mcp, cwd| async move { mcp.remove(server_id, &cwd).await })
             .await
     }
 
@@ -138,10 +144,9 @@ impl AppServer {
         server_id: &str,
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<protocol::McpServerState, RpcError> {
-        self.mcp_mutate(
-            workspace_root,
-            |mcp, cwd| async move { mcp.reconnect(server_id, &cwd, shutdown).await },
-        )
+        self.mcp_mutate(workspace_root, true, |mcp, cwd| async move {
+            mcp.reconnect(server_id, &cwd, shutdown).await
+        })
         .await
     }
 

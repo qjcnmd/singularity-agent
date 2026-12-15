@@ -7,6 +7,7 @@ use crate::runtime::Conversation;
 
 impl AppServer {
     pub(crate) async fn bootstrap(self: &Arc<Self>) -> Result<AppBootstrap, RpcError> {
+        self.reset_focus();
         let app = Arc::clone(self);
         self.request(move |actor, reply| {
             let sessions = actor.sessions();

@@ -52,14 +52,18 @@ impl Drop for BackgroundEntryGuard {
             return;
         };
         let message = "后台任务监控异常中断".to_owned();
-        if let Ok(mut entries) = self.manager.entries.try_lock() {
+        if let Ok(mut entries) = self.manager.entries.lock() {
             entries.remove(&self.task_id);
         }
-        if let Ok(mut recorded) = self.manager.recorded.try_lock()
-            && let Some(task) = recorded.get_mut(&self.task_id)
-            && task.state.is_running()
-        {
-            task.state = BackgroundTaskState::Failed { message: message.clone(), duration_ms: 0 };
+        let failed_task = self.manager.recorded.lock().ok().and_then(|mut recorded| {
+            let task = recorded.get_mut(&self.task_id)?;
+            if task.state.is_running() {
+                task.state = BackgroundTaskState::Failed { message: message.clone(), duration_ms: 0 };
+            }
+            Some(task.clone())
+        });
+        if let Some(task) = failed_task {
+            (self.manager.on_update)(BashTaskUpdate::Failed { task, error: message.clone() });
         }
         done_tx.send_replace(Some(Err(CompletionError::Cleanup(message))));
     }
@@ -363,9 +367,14 @@ impl BashTasks {
             return process.finish(Outcome::Failed(error.to_string())).await.0;
         }
         (self.on_update)(BashTaskUpdate::Updated(task));
+        let guard = BackgroundEntryGuard {
+            manager: Arc::clone(self),
+            task_id: task_id.clone(),
+            done_tx: Some(done_tx),
+        };
         if signal.is_cancelled() || entry.cancel.is_cancelled() {
             entry.cancel.cancel();
-            self.clone().run_background(entry, done_tx, process).await;
+            self.clone().run_background(entry, guard, process).await;
             let manager = Arc::clone(self);
             let id = task_id.clone();
             let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
@@ -385,7 +394,7 @@ impl BashTasks {
         result.yielded_to_background = true;
         let manager = self.clone();
         tokio::spawn(async move {
-            manager.run_background(entry, done_tx, process).await;
+            manager.run_background(entry, guard, process).await;
         });
         result
     }
@@ -406,15 +415,10 @@ impl BashTasks {
     async fn run_background(
         self: Arc<Self>,
         entry: Arc<Entry>,
-        done_tx: watch::Sender<Option<Result<(), CompletionError>>>,
+        guard: BackgroundEntryGuard,
         mut process: Process,
     ) {
-        let task_id = entry.task.lock().expect("bash task lock").task_id.clone();
-        let guard = BackgroundEntryGuard {
-            manager: Arc::clone(&self),
-            task_id: task_id.clone(),
-            done_tx: Some(done_tx),
-        };
+        let task_id = guard.task_id.clone();
         let outcome = loop {
             match process.next(&entry.cancel).await {
                 ProcessEvent::Progress(display) => {
@@ -458,8 +462,8 @@ impl BashTasks {
                         .enqueue(crate::agent::QueuedInput::background(task.task_id.clone()));
                 }
                 *entry.task.lock().expect("bash task lock") = task.clone();
-                guard.finish(completion);
                 (self.on_update)(BashTaskUpdate::Updated(task));
+                guard.finish(completion);
             }
             Err(error) => {
                 let error = error.to_string();
@@ -469,8 +473,8 @@ impl BashTasks {
                 };
                 self.recorded.lock().expect("bash task recorded lock").insert(task_id, task.clone());
                 *entry.task.lock().expect("bash task lock") = task.clone();
-                guard.finish(completion);
                 (self.on_update)(BashTaskUpdate::Failed { task, error });
+                guard.finish(completion);
             }
         }
     }
