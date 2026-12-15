@@ -125,9 +125,9 @@ function SavedImage({ sessionId, image }: { sessionId: string; image: ImageAttac
         error => { if (active) setError(errorMessage(error)) },
       )
     }
-    const element = tile.current!
+    const element = tile.current
     let observer: IntersectionObserver | undefined
-    if (attempt > 0) read()
+    if (attempt > 0 || !element) read()
     else {
       observer = new IntersectionObserver((entries, observer) => {
         if (!active || !entries.some(entry => entry.isIntersecting)) return

@@ -304,7 +304,15 @@ const markdownComponents: Components = {
 
 function CodeBlock({ children }: { children?: ReactNode }) {
   const props = isValidElement<{ children?: ReactNode; className?: string }>(children) ? children.props : undefined
-  const text = String(props?.children ?? '').replace(/\n$/, '')
+  const raw = props?.children
+  const text = (typeof raw === 'string'
+    ? raw
+    : typeof raw === 'number'
+      ? String(raw)
+      : Array.isArray(raw)
+        ? raw.filter((item): item is string | number => typeof item === 'string' || typeof item === 'number').join('')
+        : ''
+  ).replace(/\n$/, '')
   const language = /language-([\w-]+)/.exec(props?.className ?? '')?.[1] ?? ''
   const streaming = useContext(Streaming)
   const isFinalStreaming = useContext(IsFinalStreamingBlock)

@@ -1,11 +1,24 @@
 import { pathBaseName, resolveFileUrl, workspaceKey } from './workspace'
 
-export interface FileTab {
-  id: string; path: string; cwd: string; title: string
-  mode: 'file' | 'changes'
+export interface OpenFileTab {
+  id: string
+  mode: 'file'
+  path: string
+  cwd: string
+  title: string
+  opened: number
+}
+
+export interface ChangesFileTab {
+  id: string
+  mode: 'changes'
+  cwd: string
+  title: string
   focusPath?: string
   opened: number
 }
+
+export type FileTab = OpenFileTab | ChangesFileTab
 
 interface FileTabState {
   fileTabs: readonly FileTab[]
@@ -14,9 +27,12 @@ interface FileTabState {
 
 function upsertFileTab(state: FileTabState, tab: FileTab): FileTabState {
   const fileTabs = state.fileTabs.some(item => item.id === tab.id)
-    ? state.fileTabs.map(item => item.id === tab.id
-      ? { ...item, focusPath: tab.focusPath, opened: item.opened + 1 }
-      : item)
+    ? state.fileTabs.map(item => {
+      if (item.id !== tab.id) return item
+      return tab.mode === 'changes' && item.mode === 'changes'
+        ? { ...item, focusPath: tab.focusPath, opened: item.opened + 1 }
+        : { ...item, opened: item.opened + 1 }
+    })
     : [...state.fileTabs, tab]
   return { fileTabs, activeFileTab: tab.id }
 }
@@ -30,7 +46,7 @@ export function openFileTab(
 ): FileTabState | null {
   const resolved = resolveFileUrl(path, cwd, userHome)
   if (!resolved) return null
-  return upsertFileTab(state, { id: resolved.href.toLowerCase(), path, cwd, title, mode: 'file', opened: 0 })
+  return upsertFileTab(state, { id: resolved.href.toLowerCase(), mode: 'file', path, cwd, title, opened: 0 })
 }
 
 export function openChangedFilesTab(
@@ -39,7 +55,7 @@ export function openChangedFilesTab(
   focusPath?: string,
 ): FileTabState {
   const id = `changes:${workspaceKey(cwd)}`
-  return upsertFileTab(state, { id, path: cwd, cwd, title: '改动', mode: 'changes', focusPath, opened: 0 })
+  return upsertFileTab(state, { id, mode: 'changes', cwd, title: '改动', focusPath, opened: 0 })
 }
 
 function filterFileTabs(

@@ -28,7 +28,7 @@ export function ProtocolPicker({ value, onChange }: { value: ProviderApiProtocol
       event.preventDefault()
     } else if (!open && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
       event.preventDefault()
-      anchor.current!.click()
+      anchor.current?.click()
     }
   }}>
     <button ref={anchor} type="button" className="input protocol-trigger" aria-label="API 协议" aria-haspopup="listbox" aria-controls={id} aria-expanded={open} popoverTarget={id}>
@@ -37,7 +37,7 @@ export function ProtocolPicker({ value, onChange }: { value: ProviderApiProtocol
     <div ref={popup} id={id} popover="auto" className="protocol-dropdown" onToggle={event => setOpen(event.newState === 'open')}><Disclosure open={open}><div className="protocol-options" role="listbox" aria-label="API 协议">
       {protocols.map(([id, label]) => <button key={id} type="button" role="option" aria-selected={value === id} onClick={() => {
         onChange(id)
-        popup.current!.hidePopover()
+        popup.current?.hidePopover()
         anchor.current?.focus()
       }}><span>{label}</span>{value === id && <Check size={15} aria-hidden="true" />}</button>)}
     </div></Disclosure></div>

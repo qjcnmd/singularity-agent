@@ -38,6 +38,41 @@ export type DraftSnapshot = Readonly<Record<string, Draft>>
 
 type SavedDraft = Omit<Draft, 'images'> & { images: ImageUpload[] }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isImageUpload(value: unknown): value is ImageUpload {
+  return isRecord(value) && typeof value.name === 'string' && typeof value.dataUrl === 'string'
+}
+
+function isDraftAnnotation(value: unknown): value is DraftAnnotation {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.messageId === 'string'
+    && typeof value.quote === 'string'
+    && typeof value.comment === 'string'
+    && typeof value.startOffset === 'number'
+    && typeof value.endOffset === 'number'
+    && typeof value.prefix === 'string'
+    && typeof value.suffix === 'string'
+}
+
+function parseSavedDraft(value: unknown): SavedDraft | null {
+  if (!isRecord(value)) return null
+  if (typeof value.text !== 'string' || !Array.isArray(value.images)
+    || !Array.isArray(value.files) || !Array.isArray(value.annotations)) return null
+  if (!value.images.every(isImageUpload)
+    || !value.files.every((file): file is string => typeof file === 'string')
+    || !value.annotations.every(isDraftAnnotation)) return null
+  return {
+    text: value.text,
+    images: value.images,
+    files: value.files,
+    annotations: value.annotations,
+  }
+}
+
 export class DraftStore {
   private snapshot: DraftSnapshot = {}
   private pendingSaves = new Map<string, ReturnType<typeof setTimeout>>()
@@ -49,9 +84,8 @@ export class DraftStore {
     const drafts: Array<[string, Draft]> = []
     for (const [key, value] of Object.entries(saved)) {
       try {
-        const draft = value as unknown as SavedDraft
-        if (typeof draft.text !== 'string' || !Array.isArray(draft.images)
-          || !Array.isArray(draft.files) || !Array.isArray(draft.annotations)) continue
+        const draft = parseSavedDraft(value)
+        if (draft === null) continue
         drafts.push([key, { ...draft, images: draft.images.map(restoreImage) }])
       } catch {}
     }
@@ -152,7 +186,14 @@ export function imageUpload(file: File): Promise<ImageUpload> {
   if (saved) return saved
   const upload = new Promise<ImageUpload>((resolve, reject) => {
     const reader = new FileReader()
-    reader.onload = () => resolve({ name: file.name, dataUrl: String(reader.result) })
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        imageUploads.delete(file)
+        reject(new Error(`无法读取 ${file.name}：图片编码结果无效`))
+        return
+      }
+      resolve({ name: file.name, dataUrl: reader.result })
+    }
     reader.onerror = () => {
       imageUploads.delete(file)
       reject(new Error(`无法读取 ${file.name}：${reader.error?.message}`))

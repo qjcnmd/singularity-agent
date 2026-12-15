@@ -93,7 +93,7 @@ function ComposerView() {
     }
     measure()
     const observer = new ResizeObserver(measure)
-    observer.observe(anchor.parentElement!)
+    if (anchor.parentElement) observer.observe(anchor.parentElement)
     window.addEventListener('resize', measure)
     return () => { observer.disconnect(); window.removeEventListener('resize', measure) }
   }, [showCandidateSurface])
@@ -104,8 +104,9 @@ function ComposerView() {
 
   const region = useRef<HTMLElement>(null)
   useEffect(() => {
-    const node = region.current!
-    const main = node.closest<HTMLElement>('.app-main')!
+    const node = region.current
+    const main = node?.closest<HTMLElement>('.app-main')
+    if (!node || !main) return
     const observer = new ResizeObserver(() => main.style.setProperty('--composer-height', `${node.offsetHeight}px`))
     observer.observe(node)
     return () => { observer.disconnect(); main.style.removeProperty('--composer-height') }

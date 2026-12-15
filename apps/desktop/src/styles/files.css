@@ -95,9 +95,6 @@
 .timeline-body .skill-link { display: inline; padding: 0 3px; border: 0; border-radius: 4px; background: transparent; color: var(--accent-ink); font: inherit; font-weight: 500; line-height: inherit; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); }
 .timeline-body .skill-link:hover, .timeline-body .skill-link:focus-visible { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 @media (min-width: 960px) {
-  .main-column {
-    transition: margin-right 280ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
   .app-shell:has(.file-panel-shell:not(.is-collapsed):not(.is-drawer-hidden)) .main-column {
     margin-right: min(var(--file-panel-width), calc(100vw - 420px));
   }

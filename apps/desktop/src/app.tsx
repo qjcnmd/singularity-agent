@@ -254,7 +254,7 @@ const MainContent = memo(function MainContent({
     return summary ? sessionTitles(list)(summary) : ''
   }, [workspaceSessions, state.selectedSessionId, selectedSummary])
   const visibleError = state.actionErrorOrigin !== null && !hasInlineActionError(state.actionErrorOrigin)
-    ? state.actionErrors[state.actionErrorOrigin]
+    ? (state.actionErrors[state.actionErrorOrigin] ?? null)
     : null
   useEffect(() => {
     const origin = state.actionErrorOrigin

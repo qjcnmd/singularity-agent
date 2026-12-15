@@ -7,18 +7,18 @@ interface ErrorBoundaryState {
 }
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { error: null }
+  override state: ErrorBoundaryState = { error: null }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return { error }
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error(`${APP_NAME} UI error:`, error, info.componentStack)
     void invoke('desktop_show').catch(() => {})
   }
 
-  render() {
+  override render() {
     if (!this.state.error) return this.props.children
     return (
       <div className="error-boundary" role="alert">

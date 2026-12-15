@@ -3,12 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
-    "build": "tsc -b && vite build",
-    "lint": "oxlint -c .oxlintrc.json --deny-warnings src e2e",
-    "typecheck": "tsc -b",
+    "build": "tsc -b && tsc -p e2e/tsconfig.json --noEmit && vite build",
+    "lint": "oxlint -c .oxlintrc.json --type-aware --report-unused-disable-directives --deny-warnings src e2e",
+    "typecheck": "tsc -b && tsc -p e2e/tsconfig.json --noEmit",
     "start": "cargo run --locked -p app --bin singularity-desktop",
-    "test:unit": "node --test e2e/unit.test.mjs",
+    "test:unit": "node --test e2e/unit.test.ts",
     "test:e2e": "node e2e/smoke.mjs"
   },
   "dependencies": {
@@ -32,9 +35,13 @@
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.1.1",
+    "fast-check": "^4.11.0",
     "oxlint": "^1.94.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "playwright-core": "^1.65.1",
+    "remark-parse": "^11.0.0",
     "typescript": "7.0.2",
+    "unified": "^11.0.5",
     "vite": "8.2.4"
   },
   "overrides": {

@@ -84,8 +84,10 @@ function acceptLiveSession(state: SyncState, sessionId: string, incoming: LiveSe
 
 function acceptBootstrap(state: SyncState, bootstrap: AppBootstrap): SyncState {
   if (state.bootstrap !== null && bootstrap.revision < state.bootstrap.revision) return state
-  const keepCatalog = state.bootstrap !== null && state.modelCatalogRevision > bootstrap.revision
-  const modelCatalogRevision = keepCatalog ? state.modelCatalogRevision : bootstrap.revision
+  const preservedCatalog = state.bootstrap !== null && state.modelCatalogRevision > bootstrap.revision
+    ? state.bootstrap.modelCatalog
+    : null
+  const modelCatalogRevision = preservedCatalog !== null ? state.modelCatalogRevision : bootstrap.revision
 
   let sessionsByWorkspace = bootstrap.sessionsByWorkspace
   const nextSummaryRevisions: Record<string, number> = {}
@@ -113,10 +115,10 @@ function acceptBootstrap(state: SyncState, bootstrap: AppBootstrap): SyncState {
     if (patchedWorkspaces !== null) sessionsByWorkspace = patchedWorkspaces
   }
 
-  const mergedBootstrap: AppBootstrap = keepCatalog || sessionsByWorkspace !== bootstrap.sessionsByWorkspace
+  const mergedBootstrap: AppBootstrap = preservedCatalog !== null || sessionsByWorkspace !== bootstrap.sessionsByWorkspace
     ? {
       ...bootstrap,
-      modelCatalog: keepCatalog ? state.bootstrap!.modelCatalog : bootstrap.modelCatalog,
+      modelCatalog: preservedCatalog ?? bootstrap.modelCatalog,
       sessionsByWorkspace,
     }
     : bootstrap

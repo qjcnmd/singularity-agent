@@ -78,8 +78,9 @@ export function DiagramViewer({ svg, width, height, onClose }: { svg: string; wi
   }, [zoomAtCenter, panBy, resetView])
 
   const zoom = (event: WheelEvent<HTMLDivElement>) => {
-    if (!view) return
-    const rect = stage.current!.getBoundingClientRect()
+    const element = stage.current
+    if (!view || !element) return
+    const rect = element.getBoundingClientRect()
     const pointerX = event.clientX - rect.left, pointerY = event.clientY - rect.top
     const scale = Math.min(maxScale, Math.max(minScale, view.scale * Math.exp(-event.deltaY * .0015)))
     const ratio = scale / view.scale

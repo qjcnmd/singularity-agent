@@ -24,7 +24,8 @@ export function Menu({ anchor, point, entries, onClose, label }: {
 }) {
   const container = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
-    const menu = container.current!
+    const menu = container.current
+    if (!menu) return
     if (point) {
       menu.style.positionAnchor = 'none'
       menu.style.margin = '0'
@@ -62,7 +63,7 @@ export function Menu({ anchor, point, entries, onClose, label }: {
           type="button"
           role="menuitem"
           className={entry.danger ? 'is-danger' : undefined}
-          onClick={() => { container.current!.hidePopover(); onClose(); entry.onSelect() }}
+          onClick={() => { container.current?.hidePopover(); onClose(); entry.onSelect() }}
         >
           {entry.icon && <span className="context-menu-icon" aria-hidden="true">{entry.icon}</span>}
           <span>{entry.label}</span>

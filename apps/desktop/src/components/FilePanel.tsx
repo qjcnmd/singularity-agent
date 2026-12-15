@@ -1,134 +1,34 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { RotateCw, X } from 'lucide-react'
-import { appStore, useAppStore, type AppState, type FileTab } from '../appStore'
+import { appStore, useAppStore, type FileTab } from '../appStore'
 import type { ChangedFile, SessionFileDiffResult, TextDocument } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { normalizePath, pathExtension, splitPathNameDir, workspaceKey } from '../workspace'
+import {
+  getCachedChangedFiles,
+  getCachedFileDiff,
+  getLatestChangedFiles,
+  loadChangedFiles,
+  loadFileDiff,
+  workspaceChangedRefreshKey,
+} from '../workspaceChanges'
 import { CodeView, MarkdownDocumentView } from './DocumentView'
 import { preloadLanguages } from '../highlight'
 import { Disclosure } from './Disclosure'
 import { DiffCounts, EditDiff, FileChangeStats, prewarmDiffHighlight, sumDiffCounts } from './EditDiff'
 
-type Loaded = { document?: TextDocument; changes?: ChangedFile[]; error?: string }
+type TabLoadState =
+  | { status: 'loading' }
+  | { status: 'file'; document: TextDocument }
+  | { status: 'changes'; changes: ChangedFile[] }
+  | { status: 'error'; error: string }
 
-const diffCache = new Map<string, SessionFileDiffResult>()
-const diffInflight = new Map<string, Promise<SessionFileDiffResult>>()
-const changedFilesCache = new Map<string, ChangedFile[]>()
-const changedFilesInflight = new Map<string, Promise<ChangedFile[]>>()
-const latestChangedFiles = new Map<string, ChangedFile[]>()
-const changedFilesListeners = new Set<() => void>()
-
-function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
-  return `${workspaceRoot}\0${path}\0${version}`
-}
-
-function setBounded<V>(cache: Map<string, V>, key: string, value: V, limit = 80): void {
-  if (cache.size >= limit && !cache.has(key)) {
-    const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
-  }
-  cache.set(key, value)
-}
-
-function loadChangedFiles(workspaceRoot: string, force = false, version = ''): Promise<ChangedFile[]> {
-  const key = `${workspaceRoot}\0${version}`
-  if (!force) {
-    const pending = changedFilesInflight.get(key)
-    if (pending) return pending
-  }
-  const request = appStore.transport.rpc('session.changedFiles', { workspaceRoot }).then(
-    files => {
-      setBounded(changedFilesCache, key, files, 20)
-      setBounded(latestChangedFiles, workspaceKey(workspaceRoot), files, 20)
-      for (const listener of changedFilesListeners) listener()
-      return files
-    },
-  ).finally(() => {
-    if (changedFilesInflight.get(key) === request) changedFilesInflight.delete(key)
-  })
-  changedFilesInflight.set(key, request)
-  return request
-}
-
-function loadFileDiff(workspaceRoot: string, path: string, version: string, force = false): Promise<SessionFileDiffResult> {
-  const key = diffCacheKey(workspaceRoot, path, version)
-  if (!force) {
-    const cached = diffCache.get(key)
-    if (cached) return Promise.resolve(cached)
-    const pending = diffInflight.get(key)
-    if (pending) return pending
-  }
-  const request = appStore.transport.rpc('session.fileDiff', { workspaceRoot, path }).then(
-    diff => {
-      setBounded(diffCache, key, diff)
-      return diff
-    },
-  ).finally(() => {
-    if (diffInflight.get(key) === request) diffInflight.delete(key)
-  })
-  diffInflight.set(key, request)
-  return request
-}
+type DiffLoadState =
+  | { status: 'loading' }
+  | { status: 'ready'; diff: SessionFileDiffResult }
+  | { status: 'error'; error: string }
 
 const isMarkdown = (path: string) => ['md', 'markdown'].includes(pathExtension(path))
-const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'mcp_call'])
-
-function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
-  if (!cwd) return ''
-  const wsKey = workspaceKey(cwd)
-  const sessions = state.bootstrap?.sessionsByWorkspace[wsKey] ?? []
-  const sessionKeys = sessions.map(item => {
-    const live = state.liveSessions[item.threadId]
-    const tasks = live?.backgroundTasks.map(task => `${task.taskId}:${task.state.status}`).join(',') ?? ''
-    return `${item.threadId}:${item.updatedAt}:${item.status ?? ''}:${live?.phase ?? ''}:${tasks}`
-  }).join('|')
-  const current = state.session && workspaceKey(state.session.summary.cwd) === wsKey ? state.session : null
-  const lastTurn = current?.facts.at(-1)
-  const completedTools = lastTurn?.items.reduce(
-    (count, item) => count + (item.type === 'tool' && item.status === 'completed' && MUTATING_TOOLS.has(item.name) ? 1 : 0),
-    0,
-  ) ?? 0
-  return `${sessionKeys}#${current?.summary.threadId ?? ''}:${current?.facts.length ?? ''}:${lastTurn?.status ?? ''}:${completedTools}`
-}
-
-export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | undefined {
-  const state = useAppStore(['bootstrap', 'liveSessions', 'session'], (prev, next) => (
-    workspaceChangedRefreshKey(prev, cwd) === workspaceChangedRefreshKey(next, cwd)
-  ))
-  const refreshKey = workspaceChangedRefreshKey(state, cwd)
-  const wsKey = cwd ? workspaceKey(cwd) : null
-  const [files, setFiles] = useState<ChangedFile[] | undefined>(() => (wsKey ? latestChangedFiles.get(wsKey) : undefined))
-
-  useEffect(() => {
-    if (!wsKey) return
-    const sync = () => setFiles(latestChangedFiles.get(wsKey))
-    changedFilesListeners.add(sync)
-    return () => { changedFilesListeners.delete(sync) }
-  }, [wsKey])
-
-  useEffect(() => {
-    if (!cwd || !wsKey) {
-      setFiles(undefined)
-      return
-    }
-    const cached = changedFilesCache.get(`${cwd}\0${refreshKey}`)
-    if (cached) {
-      setFiles(cached)
-      return
-    }
-    setFiles(latestChangedFiles.get(wsKey))
-    let active = true
-    void (async () => {
-      try {
-        const next = await loadChangedFiles(cwd, false, refreshKey)
-        if (active) setFiles(next)
-      } catch {}
-    })()
-    return () => { active = false }
-  }, [cwd, wsKey, refreshKey])
-
-  return files
-}
 
 function splitPathSegments(path: string): string[] {
   const normalized = normalizePath(path).replace(/\/+$/, '')
@@ -188,42 +88,41 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
     const tab = next.fileTabs.find(item => item.id === next.activeFileTab) ?? null
     return workspaceChangedRefreshKey(previous, tab?.cwd ?? null) === workspaceChangedRefreshKey(next, tab?.cwd ?? null)
   })
-  const [documents, setDocuments] = useState<Record<string, Loaded>>({})
+  const [documents, setDocuments] = useState<Record<string, TabLoadState>>({})
   const [sources, setSources] = useState<ReadonlySet<string>>(new Set())
   const [attempt, setAttempt] = useState(0)
   const handledAttemptRef = useRef(0)
   const active = state.fileTabs.find(tab => tab.id === state.activeFileTab) ?? null
   const refreshKey = workspaceChangedRefreshKey(state, active?.cwd ?? null)
-  const loaded = active ? documents[active.id] : undefined
-  const shown = loaded?.document
-  const shownChanges = loaded?.error ? undefined : loaded?.changes
+  const tabState: TabLoadState = active ? (documents[active.id] ?? { status: 'loading' }) : { status: 'loading' }
+  const shown = tabState.status === 'file' ? tabState.document : undefined
+  const shownChanges = tabState.status === 'changes' ? tabState.changes : undefined
 
   const activeId = active?.id
   const activeMode = active?.mode
   const activeCwd = active?.cwd
-  const activePath = active?.path
+  const activePath = active?.mode === 'file' ? active.path : undefined
   const activeOpened = active?.opened
 
   useEffect(() => {
-    if (activeId === undefined || activeMode === undefined || activeCwd === undefined || activePath === undefined) return
+    if (activeId === undefined || activeMode === undefined || activeCwd === undefined) return
     let current = true
     const force = attempt !== handledAttemptRef.current
     if (force) handledAttemptRef.current = attempt
-    const update = (patch: Loaded) => setDocuments(all => ({ ...all, [activeId]: { ...all[activeId], ...patch } }))
+    const setTabState = (next: TabLoadState) => setDocuments(all => ({ ...all, [activeId]: next }))
     if (activeMode === 'changes') {
-      const cacheKey = `${activeCwd}\0${refreshKey}`
       const cached = !force
-        ? (changedFilesCache.get(cacheKey) ?? latestChangedFiles.get(workspaceKey(activeCwd)))
+        ? (getCachedChangedFiles(activeCwd, refreshKey) ?? getLatestChangedFiles(activeCwd))
         : undefined
-      if (cached) update({ changes: cached, error: undefined })
+      if (cached) setTabState({ status: 'changes', changes: cached })
       void loadChangedFiles(activeCwd, force, refreshKey).then(
-        changes => { if (current) update({ changes, error: undefined }) },
-        error => { if (current) update({ changes: undefined, error: errorMessage(error) }) },
+        changes => { if (current) setTabState({ status: 'changes', changes }) },
+        error => { if (current) setTabState({ status: 'error', error: errorMessage(error) }) },
       )
-    } else {
+    } else if (activePath !== undefined) {
       void appStore.transport.rpc('file.read', { cwd: activeCwd, path: activePath }).then(
-        document => { if (current) update({ document, error: undefined }) },
-        error => { if (current) update({ document: undefined, error: errorMessage(error) }) },
+        document => { if (current) setTabState({ status: 'file', document }) },
+        error => { if (current) setTabState({ status: 'error', error: errorMessage(error) }) },
       )
     }
     return () => { current = false }
@@ -239,14 +138,14 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
   }, [state.fileTabs])
 
   if (!active) return null
-  const isChanges = active.mode === 'changes'
   const showSource = sources.has(active.id)
   const toggleSource = () => setSources(all => { const next = new Set(all); if (next.has(active.id)) next.delete(active.id); else next.add(active.id); return next })
-  const toolbarPath = shown?.path ?? active.path
-  const ready = isChanges ? shownChanges : shown
   const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(shownChanges)
   const retryActive = () => {
-    setDocuments(all => all[active.id] ? { ...all, [active.id]: { ...all[active.id], error: undefined } } : all)
+    setDocuments(all => {
+      const current = all[active.id]
+      return current?.status === 'error' ? { ...all, [active.id]: { status: 'loading' } } : all
+    })
     setAttempt(value => value + 1)
   }
   const changesCwds = state.fileTabs.filter(tab => tab.mode === 'changes').map(tab => tab.cwd)
@@ -269,15 +168,18 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
   return <aside className="file-panel" aria-label="文件">
     <div className="file-tabs-bar">
       <div className="file-tabs" role="tablist" aria-label="打开的文件" onKeyDown={handleTabListKeyDown}>
-        {state.fileTabs.map(tab => (
-          <TabButton
-            key={tab.id}
-            tab={tab}
-            selected={tab.id === active.id}
-            changesCwds={changesCwds}
-            changesCount={tab.mode === 'changes' ? documents[tab.id]?.changes?.length : undefined}
-          />
-        ))}
+        {state.fileTabs.map(tab => {
+          const tabDoc = documents[tab.id]
+          return (
+            <TabButton
+              key={tab.id}
+              tab={tab}
+              selected={tab.id === active.id}
+              changesCwds={changesCwds}
+              changesCount={tab.mode === 'changes' && tabDoc?.status === 'changes' ? tabDoc.changes.length : undefined}
+            />
+          )
+        })}
       </div>
       {onHidePanel && (
         <button type="button" className="icon-button small file-panel-close" aria-label="收起文件栏" title="收起文件栏" onClick={onHidePanel}>
@@ -287,7 +189,7 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
     </div>
     <div className="file-card">
       <div className="file-toolbar">
-        {isChanges ? (
+        {active.mode === 'changes' ? (
           <>
             <DiffCounts added={totalAdded} deleted={totalDeleted} />
             <button type="button" className="icon-button small changes-refresh" aria-label="刷新改动文件" title="刷新" onClick={retryActive}>
@@ -296,16 +198,16 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
           </>
         ) : (
           <>
-            <span className="file-path" title={toolbarPath}><bdi>{toolbarPath}</bdi></span>
+            <span className="file-path" title={shown?.path ?? active.path}><bdi>{shown?.path ?? active.path}</bdi></span>
             {isMarkdown(active.path) && shown && <button type="button" className="quiet-button" onClick={toggleSource}>{showSource ? '预览' : '源码'}</button>}
           </>
         )}
       </div>
       <div className="file-body" role="tabpanel" aria-label={active.title}>
-        {!ready && !loaded?.error && <p className="detail-empty" role="status">读取中…</p>}
-        {loaded?.error && <p className="detail-empty form-error" role="alert">{loaded.error}
+        {tabState.status === 'loading' && <p className="detail-empty" role="status">读取中…</p>}
+        {tabState.status === 'error' && <p className="detail-empty form-error" role="alert">{tabState.error}
           <button type="button" className="quiet-button" onClick={retryActive}>重试</button></p>}
-        {isChanges
+        {active.mode === 'changes'
           ? shownChanges && (
             <ChangedFilesView
               key={active.id}
@@ -460,9 +362,9 @@ const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refre
 }) {
   const [retry, setRetry] = useState(0)
   const handledRetryRef = useRef(0)
-  const [state, setState] = useState<{ diff?: SessionFileDiffResult; error?: string }>(() => {
-    const cached = diffCache.get(diffCacheKey(workspaceRoot, path, refreshToken))
-    return cached ? { diff: cached } : {}
+  const [state, setState] = useState<DiffLoadState>(() => {
+    const cached = getCachedFileDiff(workspaceRoot, path, refreshToken)
+    return cached ? { status: 'ready', diff: cached } : { status: 'loading' }
   })
 
   useEffect(() => {
@@ -470,24 +372,24 @@ const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refre
     const force = retry !== handledRetryRef.current
     if (force) handledRetryRef.current = retry
     if (!force) {
-      const cached = diffCache.get(diffCacheKey(workspaceRoot, path, refreshToken))
+      const cached = getCachedFileDiff(workspaceRoot, path, refreshToken)
       if (cached) {
-        setState(previous => (previous.diff === cached && !previous.error ? previous : { diff: cached }))
+        setState(previous => (previous.status === 'ready' && previous.diff === cached ? previous : { status: 'ready', diff: cached }))
         return () => { active = false }
       }
     }
-    setState(previous => previous.error ? { diff: previous.diff } : previous)
+    setState(previous => (previous.status === 'error' ? { status: 'loading' } : previous))
     void loadFileDiff(workspaceRoot, path, refreshToken, force).then(
-      diff => { if (active) setState({ diff }) },
-      error => { if (active) setState({ error: errorMessage(error) }) },
+      diff => { if (active) setState({ status: 'ready', diff }) },
+      error => { if (active) setState({ status: 'error', error: errorMessage(error) }) },
     )
     return () => { active = false }
   }, [workspaceRoot, path, refreshToken, retry])
 
   return (
     <div className="changes-inline-diff">
-      {!state.diff && !state.error && <p className="changes-inline-status">加载差异中…</p>}
-      {state.error && (
+      {state.status === 'loading' && <p className="changes-inline-status">加载差异中…</p>}
+      {state.status === 'error' && (
         <p className="changes-inline-status form-error" role="alert">
           {state.error}
           <button type="button" className="quiet-button" onClick={() => setRetry(value => value + 1)}>
@@ -495,7 +397,7 @@ const InlineFileDiff = memo(function InlineFileDiff({ workspaceRoot, path, refre
           </button>
         </p>
       )}
-      {state.diff && <EditDiff path={state.diff.path} output={state.diff.output} bare />}
+      {state.status === 'ready' && <EditDiff path={state.diff.path} output={state.diff.output} bare />}
     </div>
   )
 })
