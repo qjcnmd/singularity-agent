@@ -71,3 +71,84 @@ export function resolveFileUrl(path: string, cwd: string, userHome?: string | nu
     return null
   }
 }
+
+export type MarkdownLinkTarget =
+  | { kind: 'external'; href: string }
+  | { kind: 'file'; path: string }
+  | { kind: 'none' }
+
+const externalHrefScheme = /^(?:https?|mailto|ircs?|xmpp)$/i
+const bareFileWithLine = /^[^\\/:?#]+\.[A-Za-z0-9]{1,10}(?::\d+){1,2}$/
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function decodePathPart(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function extractLocalFilePath(value: string): string {
+  const withoutHashOrQuery = value.split(/[?#]/, 1)[0] ?? ''
+  return normalizePath(decodePathPart(withoutHashOrQuery)).replace(/(?::\d+){1,2}$/, '')
+}
+
+export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
+  const trimmed = rawHref.trim()
+  if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith('//') || hasControlChar(trimmed)) {
+    return { kind: 'none' }
+  }
+  const slashNormalized = trimmed.replace(/%5c/gi, '/')
+  if (/^[A-Za-z]:[\\/]/.test(slashNormalized)) {
+    const path = extractLocalFilePath(slashNormalized)
+    return path ? { kind: 'file', path } : { kind: 'none' }
+  }
+  const withoutHashOrQuery = slashNormalized.split(/[?#]/, 1)[0] ?? ''
+  if (bareFileWithLine.test(withoutHashOrQuery)) {
+    const path = extractLocalFilePath(trimmed)
+    return path ? { kind: 'file', path } : { kind: 'none' }
+  }
+  const colon = slashNormalized.indexOf(':')
+  const firstBoundary = slashNormalized.search(/[\\/?#]/)
+  if (colon !== -1 && (firstBoundary === -1 || colon < firstBoundary)) {
+    const scheme = slashNormalized.slice(0, colon)
+    if (/^file$/i.test(scheme)) {
+      try {
+        const url = new URL(slashNormalized)
+        let pathname = normalizePath(decodePathPart(url.pathname))
+        if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
+          pathname = `//${url.hostname}${pathname}`
+        } else if (/^\/[A-Za-z]:\//.test(pathname)) {
+          pathname = pathname.slice(1)
+        }
+        const path = pathname.replace(/(?::\d+){1,2}$/, '')
+        return path ? { kind: 'file', path } : { kind: 'none' }
+      } catch {
+        return { kind: 'none' }
+      }
+    }
+    if (externalHrefScheme.test(scheme)) {
+      if (/^https?$/i.test(scheme)) {
+        if (!/^https?:\/\//i.test(trimmed)) return { kind: 'none' }
+        try {
+          const url = new URL(trimmed)
+          if (url.hostname.toLowerCase() === 'tauri.localhost') return { kind: 'none' }
+        } catch {
+          return { kind: 'none' }
+        }
+      }
+      return { kind: 'external', href: trimmed }
+    }
+    return { kind: 'none' }
+  }
+  const path = extractLocalFilePath(trimmed)
+  return path ? { kind: 'file', path } : { kind: 'none' }
+}

@@ -88,10 +88,12 @@
 .turn-changes-list { display: grid; border-top: 1px solid var(--line); padding: 4px 0; background: var(--canvas); }
 .turn-changes-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 0 12px; border: 0; background: transparent; color: var(--ink-soft); font-size: 12.5px; text-align: left; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); }
 .turn-changes-row:hover { background: var(--soft-fill); color: var(--ink); }
-.timeline-body .file-link { display: inline; padding: 0; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; line-height: inherit; cursor: pointer; vertical-align: baseline; }
-.timeline-body .file-link > code { text-decoration: underline dotted transparent; text-underline-offset: 3px; transition: text-decoration-color var(--dur-fast); }
-.timeline-body .file-link:hover > code, .timeline-body .file-link:focus-visible > code { text-decoration-color: currentColor; }
-.timeline-body .file-link:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent); outline-offset: 1px; }
+.file-link { display: inline; padding: 0; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; line-height: inherit; cursor: pointer; vertical-align: baseline; }
+.file-link > code { text-decoration: underline dotted transparent; text-underline-offset: 3px; transition: text-decoration-color var(--dur-fast); }
+.file-link:hover > code, .file-link:focus-visible > code { text-decoration-color: currentColor; }
+.file-link:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent); outline-offset: 1px; }
+.file-link.markdown-file-link { color: var(--accent-ink); text-align: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.file-link.markdown-file-link > code { text-decoration: inherit; }
 .timeline-body .skill-link { display: inline; padding: 0 3px; border: 0; border-radius: 4px; background: transparent; color: var(--accent-ink); font: inherit; font-weight: 500; line-height: inherit; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); }
 .timeline-body .skill-link:hover, .timeline-body .skill-link:focus-visible { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 @media (min-width: 960px) {

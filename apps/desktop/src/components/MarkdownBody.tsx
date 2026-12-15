@@ -15,6 +15,7 @@ import { appStore } from '../appStore'
 import { CodeTokens, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
 import { splitMarkdownBlocks } from '../markdownBlocks'
+import { classifyMarkdownHref } from '../workspace'
 import { CopyButton } from './CopyButton'
 import { MermaidDiagram } from './MermaidDiagram'
 
@@ -154,7 +155,10 @@ function renderMarkdown(text: string, katex: KatexRenderer | undefined) {
           const value = node.properties[key]
           const test = urlAttributes[key]
           if (test === null || test?.includes(node.tagName)) {
-            node.properties[key] = defaultUrlTransform(String(value || ''))
+            const raw = String(value || '')
+            node.properties[key] = node.tagName === 'a' && key === 'href'
+              ? (classifyMarkdownHref(raw).kind === 'none' ? '' : raw)
+              : defaultUrlTransform(raw)
           }
         }
       }
@@ -195,9 +199,33 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
   return <div className="markdown-table-scroll"><table className={streaming ? 'is-streaming' : undefined}>{children}</table></div>
 }
 
+const InsideLink = createContext(false)
+
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const base = useContext(PathBase)
   const selectionGuard = useSelectionGuard()
-  return <a href={href} target="_blank" rel="noreferrer" {...selectionGuard()}><StreamText>{children}</StreamText></a>
+  const target = classifyMarkdownHref(href ?? '')
+  if (target.kind === 'external') {
+    return (
+      <InsideLink.Provider value={true}>
+        <a href={target.href} target="_blank" rel="noreferrer" {...selectionGuard()}><StreamText>{children}</StreamText></a>
+      </InsideLink.Provider>
+    )
+  }
+  if (target.kind === 'file') {
+    const open = () => {
+      const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
+      if (cwd) appStore.openFile(target.path, cwd)
+    }
+    return (
+      <InsideLink.Provider value={true}>
+        <button type="button" className="file-link markdown-file-link" title={`在文件栏打开 ${target.path}`} {...selectionGuard(open)}>
+          <StreamText>{children}</StreamText>
+        </button>
+      </InsideLink.Provider>
+    )
+  }
+  return <InsideLink.Provider value={true}><StreamText>{children}</StreamText></InsideLink.Provider>
 }
 
 export const PathBase = createContext<string | null>(null)
@@ -208,9 +236,10 @@ const fileNameLike = /^(?:\.[\p{L}\p{M}\p{N}_.@+() -]+|[\p{L}\p{M}\p{N}_.@+() -]
 function InlineCode({ children, className }: { children?: ReactNode; className?: string }) {
   const base = useContext(PathBase)
   const streaming = useContext(Streaming)
+  const insideLink = useContext(InsideLink)
   const selectionGuard = useSelectionGuard()
   const text = typeof children === 'string' ? children.trim() : ''
-  if (streaming || className || !(pathLike.test(text) || fileNameLike.test(text))) {
+  if (streaming || insideLink || className || !(pathLike.test(text) || fileNameLike.test(text))) {
     const code = <code className={className}><StreamText>{children}</StreamText></code>
     return className?.split(' ').includes('language-math') ? <MathSource>{code}</MathSource> : code
   }

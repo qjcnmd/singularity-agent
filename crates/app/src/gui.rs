@@ -147,6 +147,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .on_new_window(|url, _| {
                     if matches!(url.scheme(), "http" | "https")
+                        && url.host_str() != Some("tauri.localhost")
                         && let Err(error) = open::that_detached(url.as_str())
                     {
                         tracing::warn!(%error, "could not open external link");
