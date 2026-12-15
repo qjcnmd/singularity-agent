@@ -45,6 +45,7 @@ function Test-ProdSourcePath([string]$RelPath) {
         ($p -eq 'crates/protocol/examples/export_types.rs') -or
         ($p -match '^apps/desktop/src/.+\.(ts|tsx)$' -and $p -ne 'apps/desktop/src/protocol.generated.ts') -or
         ($p -eq 'apps/desktop/vite.config.ts') -or
+        ($p -match '^apps/desktop/scripts/.+\.mjs$') -or
         ($p -match '^apps/desktop/src/styles/.+\.css$') -or
         ($p -match '^scripts/.+\.ps1$')
 }
@@ -104,13 +105,13 @@ function Get-GitDiffBase([string]$HeadSha) {
     }
     $candidates.Add('origin/main')
 
-    $foundNamedBase = $false
+    $foundMergeBase = $false
     foreach ($ref in $candidates) {
         $null = & git rev-parse --verify $ref 2>$null
         if ($LASTEXITCODE -eq 0) {
-            $foundNamedBase = $true
             $mb = (& git merge-base $ref HEAD 2>$null)
             if ($LASTEXITCODE -eq 0 -and $mb) {
+                $foundMergeBase = $true
                 $mbSha = ([string]$mb).Trim()
                 if ($mbSha -cne $HeadSha) {
                     return [pscustomobject]@{
@@ -119,12 +120,12 @@ function Get-GitDiffBase([string]$HeadSha) {
                         TestDeltaRef = $ref
                     }
                 }
+                break
             }
-            break
         }
     }
 
-    if (-not $foundNamedBase) {
+    if (-not $foundMergeBase) {
         $prev = (& git rev-parse --verify 'HEAD~1' 2>$null)
         if ($LASTEXITCODE -eq 0 -and $prev) {
             return [pscustomobject]@{
@@ -159,7 +160,7 @@ function Invoke-SizeCheck {
     $batchFileWarnCount = 20
     $batchNetWarnLines = 500
 
-    $roots = @(@('crates', 'apps/desktop/src', 'apps/desktop/vite.config.ts', 'scripts') | Where-Object { Test-Path -LiteralPath $_ })
+    $roots = @(@('crates', 'apps/desktop/src', 'apps/desktop/vite.config.ts', 'apps/desktop/scripts', 'scripts') | Where-Object { Test-Path -LiteralPath $_ })
     $files = @(Get-ChildItem -Path $roots -Recurse -File | ForEach-Object {
         $rel = Get-RepoRelativePath $repoRoot $_.FullName
         if (Test-ProdSourcePath $rel) {
@@ -365,7 +366,8 @@ function ConvertTo-GfmHeadingSlug([string]$Heading) {
     $text = $Heading.Trim()
     $text = [regex]::Replace($text, '\[([^\]]+)\]\([^)]*\)', '$1')
     $text = [regex]::Replace($text, '<[^>]+>', '')
-    $text = $text -replace '[`*_~]', ''
+    $text = $text -replace '[`*~]', ''
+    $text = $text -replace '(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])', ''
     $text = $text.Trim().ToLowerInvariant()
     $text = [regex]::Replace($text, '[^\p{L}\p{N}\s_-]', '')
     return ($text -replace ' ', '-')
@@ -439,7 +441,7 @@ function Invoke-DocMapParityCheck {
                 continue
             }
             if ($inFence) { continue }
-            $scanLine = [regex]::Replace($mdLines[$i], '`[^`]*`', '')
+            $scanLine = [regex]::Replace($mdLines[$i], '`[^`]*`', 'CODE')
             foreach ($m in [regex]::Matches($scanLine, '\[[^\]]+\]\(([^)#]*)(?:#([^)]+))?\)')) {
                 $target = $m.Groups[1].Value.Trim()
                 $anchor = if ($m.Groups[2].Success) { $m.Groups[2].Value.Trim() } else { '' }

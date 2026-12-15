@@ -69,6 +69,24 @@ mkdirSync(home, { recursive: true })
 const backend = spawn(bin, { cwd: repoRoot, env: { ...process.env, SINGULARITY_HOME: home, SINGULARITY_INTERACTIVE_UI: '1' }, stdio: ['pipe', 'pipe', 'inherit'] })
 const clients = new Set(), pending = new Map()
 let nextBridgeId = 1, lastRevision = 0
+let vite = null, shuttingDown = false
+
+const server = createServer((_req, res) => { res.writeHead(426).end('WebSocket bridge only') })
+function shutdown(code = 0) {
+  if (shuttingDown) return
+  shuttingDown = true
+  for (const sock of clients) sock.destroy()
+  server.close()
+  if (vite && !vite.killed && vite.exitCode === null) vite.kill()
+  if (!backend.killed && backend.exitCode === null) {
+    backend.stdin.end()
+    setTimeout(() => { if (backend.exitCode === null) backend.kill() }, 1500).unref()
+  }
+  process.exitCode = code
+}
+backend.once('exit', code => { if (!shuttingDown) { console.error(`[dev-bridge] backend exited (${code})`); shutdown(code ?? 1) } })
+process.on('SIGINT', () => shutdown(0))
+process.on('SIGTERM', () => shutdown(0))
 
 createInterface({ input: backend.stdout }).on('line', line => {
   if (!line.trim()) return
@@ -83,7 +101,6 @@ createInterface({ input: backend.stdout }).on('line', line => {
   for (const sock of clients) sendWsFrame(sock, line)
 })
 
-const server = createServer((_req, res) => { res.writeHead(426).end('WebSocket bridge only') })
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key']
   if (typeof key !== 'string') { socket.destroy(); return }
@@ -106,26 +123,11 @@ server.on('upgrade', (req, socket) => {
 })
 
 server.listen(Number(process.env.SINGULARITY_BRIDGE_PORT ?? 0), '127.0.0.1', () => {
+  if (shuttingDown || backend.exitCode !== null) { shutdown(backend.exitCode ?? 1); return }
   const wsUrl = `ws://127.0.0.1:${server.address().port}`
   console.log(`[dev-bridge] backend=${bin}\n[dev-bridge] SINGULARITY_HOME=${home}\n[dev-bridge] ws=${wsUrl}`)
-  const vite = spawn(process.execPath, [resolve(desktopDir, 'node_modules', 'vite', 'bin', 'vite.js'), ...process.argv.slice(2)], {
+  vite = spawn(process.execPath, [resolve(desktopDir, 'node_modules', 'vite', 'bin', 'vite.js'), ...process.argv.slice(2)], {
     cwd: desktopDir, stdio: 'inherit', env: { ...process.env, SINGULARITY_DEV_BRIDGE: '1', SINGULARITY_BRIDGE_WS_URL: wsUrl },
   })
-  let shuttingDown = false
-  const shutdown = (code = 0) => {
-    if (shuttingDown) return
-    shuttingDown = true
-    for (const sock of clients) sock.destroy()
-    server.close()
-    if (!vite.killed && vite.exitCode === null) vite.kill()
-    if (!backend.killed && backend.exitCode === null) {
-      backend.stdin.end()
-      setTimeout(() => { if (backend.exitCode === null) backend.kill() }, 1500).unref()
-    }
-    process.exitCode = code
-  }
   vite.once('exit', code => shutdown(code ?? 0))
-  backend.once('exit', code => { if (!shuttingDown) { console.error(`[dev-bridge] backend exited (${code})`); shutdown(code ?? 1) } })
-  process.on('SIGINT', () => shutdown(0))
-  process.on('SIGTERM', () => shutdown(0))
 })

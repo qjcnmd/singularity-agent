@@ -114,7 +114,7 @@ function Invoke-Prepare {
     $newestCrate = Get-NewestFileUtc (Join-Path $repoRoot 'crates') {
         param($f)
         $rel = $f.FullName.Replace('\', '/')
-        if ($rel -match '/(tests|gen)/') { return $false }
+        if ($rel -match '/(tests|gen|examples)/' -or $f.Name -eq 'property_tests.rs' -or $rel -match '/crates/app/src/main\.rs$') { return $false }
         $f.Extension -eq '.rs' -or $f.Name -in @('Cargo.toml', 'tauri.conf.json')
     }
     if ($null -ne $newestCrate -and $newestCrate.LastWriteTimeUtc -gt $exeTimeUtc) {
