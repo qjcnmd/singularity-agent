@@ -572,6 +572,32 @@ function Get-LineNumberAt([string]$Text, [int]$Index) {
     return ([regex]::Matches($Text.Substring(0, $Index), "`n").Count + 1)
 }
 
+function Invoke-RustInlineTestGuardCheck {
+    $issues = [System.Collections.Generic.List[string]]::new()
+    $rsFiles = @(Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Filter '*.rs' -Recurse -File | ForEach-Object {
+        $rel = Get-RepoRelativePath $repoRoot $_.FullName
+        if ($rel -match '^crates/[^/]+/src/.+\.rs$' -and $rel -notmatch '(^|/)property_tests\.rs$') {
+            [pscustomobject]@{ Rel = $rel; FullName = $_.FullName }
+        }
+    } | Sort-Object Rel)
+    $pattern = '(?:#\s*\[\s*(?:tokio::)?test\b|\bmod\s+tests\b)'
+    foreach ($rf in $rsFiles) {
+        $lines = [System.IO.File]::ReadAllLines($rf.FullName)
+        for ($i = 0; $i -lt $lines.Length; $i++) {
+            $code = ($lines[$i] -split '//', 2)[0]
+            if ($code -match $pattern) {
+                $issues.Add("$($rf.Rel):$($i + 1) contains inline test marker ('$($lines[$i].Trim())')")
+            }
+        }
+    }
+    if ($issues.Count -gt 0) {
+        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
+        Write-Host "  FIX FOR AGENT: Production crates/*/src/**/*.rs files forbid inline #[test], #[tokio::test], and 'mod tests'; move tests into property_tests.rs (declared via 'mod property_tests;') or crates/<crate>/tests/." -ForegroundColor Yellow
+        throw "Rust inline-test guard check failed ($($issues.Count) issue(s))."
+    }
+    Write-Host "  Rust inline-test guard verified ($($rsFiles.Count) production .rs files)"
+}
+
 function Invoke-CssMotionGuardCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
     $cssDir = Join-Path $repoRoot 'apps/desktop/src/styles'
@@ -635,6 +661,9 @@ try {
     if ($Scope -in @('arch', 'rust', 'all')) {
         Invoke-Step 'Verify Rust workspace crate DAG' {
             Invoke-WorkspaceDagCheck
+        }
+        Invoke-Step 'Verify no inline tests in production Rust sources' {
+            Invoke-RustInlineTestGuardCheck
         }
     }
 
