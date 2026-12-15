@@ -20,6 +20,7 @@ app_core = { path = "../core" }
 protocol = { path = "../protocol" }
 time.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

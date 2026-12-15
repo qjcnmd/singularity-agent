@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct ConversationState {
     pub(super) model: ModelSelection,
     pub(super) turn: TurnLifecycle,
-    pub(super) compacting: bool,
     pub(super) questions: Arc<agent::agent::UserQuestions>,
     pub(super) last_context_window: Option<u64>,
     pub(super) auto_resume: bool,
@@ -21,7 +20,6 @@ impl ConversationState {
         Self {
             model,
             turn: TurnLifecycle::Idle,
-            compacting: false,
             questions: Arc::new(agent::agent::UserQuestions::default()),
             last_context_window,
             auto_resume: true,
@@ -34,9 +32,19 @@ impl ConversationState {
         match &self.turn {
             TurnLifecycle::Idle => SessionPhase::Idle,
             TurnLifecycle::Running { token, .. } if token.is_cancelled() => SessionPhase::Stopping,
-            TurnLifecycle::Running { .. } if self.compacting => SessionPhase::Compacting,
-            TurnLifecycle::Running { .. } => SessionPhase::Running,
+            TurnLifecycle::Running { compacting: true, .. } => SessionPhase::Compacting,
+            TurnLifecycle::Running { compacting: false, .. } => SessionPhase::Running,
         }
+    }
+
+    pub(super) fn set_compacting(&mut self, value: bool) -> bool {
+        if let TurnLifecycle::Running { compacting, .. } = &mut self.turn
+            && *compacting != value
+        {
+            *compacting = value;
+            return true;
+        }
+        false
     }
 
     pub(super) fn cancel_inspect(&mut self) {
@@ -58,23 +66,20 @@ impl ConversationState {
     }
 
     pub(super) fn has_active_inbox(&self, steering_inbox: &SteeringInboxHandle) -> bool {
-        let inbox = steering_inbox.lock().expect("turn inbox lock poisoned");
         if self.auto_resume {
-            !inbox.pending().is_empty()
+            !steering_inbox.is_empty()
         } else {
-            inbox.pending().iter().any(|entry| entry.user_input().is_some())
+            steering_inbox.has_user_input()
         }
     }
 
     pub(super) fn has_pending_resume(&self, steering_inbox: &SteeringInboxHandle) -> bool {
-        self.auto_resume
-            && !self.closing
-            && !steering_inbox.lock().expect("turn inbox lock poisoned").pending().is_empty()
+        self.auto_resume && !self.closing && !steering_inbox.is_empty()
     }
 
     pub(super) fn pause_background_resume(&mut self, steering_inbox: &SteeringInboxHandle) {
         self.auto_resume = false;
-        steering_inbox.lock().expect("turn inbox lock poisoned").cancel();
+        steering_inbox.cancel();
         if let TurnLifecycle::Running { token, .. } = &self.turn {
             token.cancel();
         }
@@ -84,6 +89,7 @@ impl ConversationState {
 pub(super) enum TurnLifecycle {
     Idle,
     Running {
+        compacting: bool,
         token: CancellationToken,
         user_stopped: Arc<AtomicBool>,
     },

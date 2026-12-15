@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -55,7 +55,7 @@ pub(crate) enum FileTrackStatus {
 
 #[derive(Debug, Default)]
 struct TrackerState {
-    files: HashMap<String, TrackedFile>,
+    files: BTreeMap<String, TrackedFile>,
     next_seq: u64,
 }
 
@@ -279,7 +279,7 @@ impl FileReadTracker {
         const MTIME_GRACE: Duration = Duration::from_secs(2);
         let cwd = data.cwd();
         let mut call_map: HashMap<&str, (&str, &serde_json::Value)> = HashMap::new();
-        let mut latest_seen: HashMap<PathBuf, SystemTime> = HashMap::new();
+        let mut latest_seen: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
         for entry in data.entries() {
             let SessionEntry::Message { message, timestamp, .. } = entry else {
                 continue;
@@ -323,7 +323,7 @@ impl FileReadTracker {
                 _ => {}
             }
         }
-        let mut hydrated_files = HashMap::new();
+        let mut hydrated_files = BTreeMap::new();
         for (path, seen_at) in latest_seen {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
@@ -605,12 +605,10 @@ pub(super) fn format_diff_result(
             message.push_str("\n... (diff preview truncated)");
         }
     }
-    let mut execution = ToolExecution::text(message);
-    execution.display = Some(Box::new(ToolDisplay {
+    ToolExecution::text(message).with_display(ToolDisplay {
         output: report.display_output,
         background_task_id: None,
-    }));
-    execution
+    })
 }
 
 pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
@@ -620,11 +618,8 @@ pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after
     } else {
         format!("Created {path} ({} lines, {} bytes).", report.added, after.len())
     };
-    let mut execution = ToolExecution::text(message);
-    execution.file_created = Some(!existed);
-    execution.display = Some(Box::new(ToolDisplay {
+    ToolExecution::text(message).with_file_created(!existed).with_display(ToolDisplay {
         output: report.display_output,
         background_task_id: None,
-    }));
-    execution
+    })
 }

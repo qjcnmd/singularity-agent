@@ -111,7 +111,10 @@ impl ModelConfigManager {
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {
         let _access = self.lock();
         match read_user_config_file(&self.directory) {
-            Ok(Some(data)) => catalog_from_data(&data),
+            Ok(Some(data)) => {
+                warn_if_malformed_web_search(data.web_search.as_ref());
+                catalog_from_data(&data)
+            }
             Ok(None) => empty_catalog(None, redacted_web_search(None)),
             Err(error) => empty_catalog(Some(error.to_string()), redacted_web_search(None)),
         }
@@ -266,6 +269,19 @@ fn web_search_base_url(raw: &str) -> &str {
 
 fn same_url_origin(existing_url: &str, target_url: &reqwest::Url) -> bool {
     reqwest::Url::parse(existing_url).is_ok_and(|existing| existing.origin() == target_url.origin())
+}
+
+fn warn_if_malformed_web_search(web: Option<&UserConfigWebSearch>) {
+    let Some(web) = web else {
+        return;
+    };
+    if let Err(error) = validate_api_key(&web.api_key) {
+        tracing::warn!(reason = %error, "ignoring malformed web_search api_key in config");
+    }
+    let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
+    if let Err(error) = validate_base_url(base_url) {
+        tracing::warn!(reason = %error, "ignoring malformed web_search base_url in config");
+    }
 }
 
 fn redacted_web_search(web: Option<&UserConfigWebSearch>) -> RedactedWebSearchConfig {

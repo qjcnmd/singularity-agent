@@ -12,7 +12,7 @@ use model::{ModelClient, ProviderError};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-pub use self::inbox::{LoadedSkill, QueuedInput, SteeringInbox, SteeringInboxHandle, UserInput};
+pub use self::inbox::{QueuedInput, SteeringInboxHandle, UserInput};
 pub use self::questions::UserQuestions;
 pub use self::request::PrefixCache;
 pub use crate::image::InputImage;
@@ -31,10 +31,9 @@ pub enum AgentEvent {
     SessionStateChanged,
 }
 
-use self::inbox::{QueuedInputKind, lock_inbox};
+use self::inbox::QueuedInputKind;
 use crate::message::public_items;
-use crate::session::{MessageDisplay, SessionError, SessionWriter, with_writer};
-use crate::tools::ToolRegistrySnapshot;
+use crate::session::{MessageDisplay, SessionError, SessionWriter};
 use model::Message;
 
 #[derive(Debug, Clone)]
@@ -83,17 +82,21 @@ impl AgentError {
 
 pub(crate) type Result<T> = std::result::Result<T, AgentError>;
 
+#[derive(Clone)]
+pub struct SessionHandles {
+    pub session: SessionWriter,
+    pub models: Arc<model::ModelConfigManager>,
+    pub mcp: Arc<mcp::McpManager>,
+    pub prefix_cache: Arc<PrefixCache>,
+    pub bash_tasks: Arc<crate::tools::BashTasks>,
+    pub file_reads: Arc<crate::tools::FileReadTracker>,
+}
+
 pub struct RequestContext {
-    session: SessionWriter,
-    registry: ToolRegistrySnapshot,
-    mcp: Arc<mcp::McpManager>,
-    definitions: Option<request::RequestDefinitions>,
-    prefix_cache: Arc<PrefixCache>,
+    handles: SessionHandles,
+    loaded: Option<request::LoadedPrefix>,
     image_cache: HashMap<String, Arc<str>>,
-    bash_tasks: Arc<crate::tools::BashTasks>,
-    file_reads: Arc<crate::tools::FileReadTracker>,
     provider: ModelClient,
-    models: Arc<model::ModelConfigManager>,
     config: AgentConfig,
     preloaded_generation: Option<u64>,
 }
@@ -103,37 +106,22 @@ impl std::fmt::Debug for RequestContext {
         f.debug_struct("RequestContext")
             .field("provider", &self.provider)
             .field("config", &self.config)
-            .field("definitions_loaded", &self.definitions.is_some())
+            .field("prefix_loaded", &self.loaded.is_some())
             .finish_non_exhaustive()
     }
 }
 impl RequestContext {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "constructor wires owned runtime collaborators explicitly"
-    )]
     pub fn new(
         provider: ModelClient,
-        models: Arc<model::ModelConfigManager>,
         config: AgentConfig,
-        session: SessionWriter,
-        mcp: Arc<mcp::McpManager>,
-        prefix_cache: Arc<PrefixCache>,
-        bash_tasks: Arc<crate::tools::BashTasks>,
-        file_reads: Arc<crate::tools::FileReadTracker>,
+        handles: SessionHandles,
         preloaded_generation: Option<u64>,
     ) -> Self {
         Self {
-            session,
-            registry: ToolRegistrySnapshot::default(),
-            mcp,
-            definitions: None,
-            prefix_cache,
+            handles,
+            loaded: None,
             image_cache: HashMap::new(),
-            bash_tasks,
-            file_reads,
             provider,
-            models,
             config,
             preloaded_generation,
         }
@@ -151,26 +139,12 @@ impl RequestContext {
 #[derive(Debug)]
 pub struct Agent {
     requests: RequestContext,
-    bash_tasks: Arc<crate::tools::BashTasks>,
-    file_reads: Arc<crate::tools::FileReadTracker>,
     questions: Arc<UserQuestions>,
     inbox: SteeringInboxHandle,
 }
 impl Agent {
-    pub fn new(
-        requests: RequestContext,
-        inbox: SteeringInboxHandle,
-        questions: Arc<UserQuestions>,
-        bash_tasks: Arc<crate::tools::BashTasks>,
-        file_reads: Arc<crate::tools::FileReadTracker>,
-    ) -> Self {
-        Self {
-            requests,
-            bash_tasks,
-            file_reads,
-            questions,
-            inbox,
-        }
+    pub fn new(requests: RequestContext, inbox: SteeringInboxHandle, questions: Arc<UserQuestions>) -> Self {
+        Self { requests, questions, inbox }
     }
 
     pub async fn run(
@@ -178,10 +152,10 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        self.bash_tasks.reconcile_interrupted().await?;
+        self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
-        self.requests.ensure_definitions(on_event, cancellation).await?;
+        self.requests.ensure_prefix(on_event, cancellation).await?;
 
         loop {
             self.drain_inputs(on_event, cancellation).await?;
@@ -205,7 +179,9 @@ impl Agent {
             }));
             let has_tool_calls = !tool_calls.is_empty();
             if has_tool_calls {
+                let loaded = self.requests.loaded_prefix();
                 self.dispatch_tools(
+                    loaded,
                     tool_calls,
                     &assistant_result_entry_id,
                     length_truncated,
@@ -220,14 +196,14 @@ impl Agent {
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
-            if !has_tool_calls && lock_inbox(&self.inbox).pending().is_empty() {
+            if !has_tool_calls && self.inbox.is_empty() {
                 return Ok(());
             }
         }
     }
 
     pub(super) fn has_pending_inputs(&self) -> bool {
-        !lock_inbox(&self.inbox).pending().is_empty()
+        !self.inbox.is_empty()
     }
 
     async fn drain_inputs(
@@ -239,8 +215,7 @@ impl Agent {
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
-            let next = lock_inbox(&self.inbox).next();
-            let Some(request) = next else { break };
+            let Some(request) = self.inbox.next() else { break };
             self.append_user_input(&request, on_event).await?;
         }
         Ok(())
@@ -254,7 +229,7 @@ impl Agent {
         let input = match &request.input {
             QueuedInputKind::User(input) => input,
             QueuedInputKind::Background { task_id } => {
-                let tasks = Arc::clone(&self.bash_tasks);
+                let tasks = Arc::clone(&self.requests.handles.bash_tasks);
                 let id = task_id.clone();
                 let text = tokio::task::spawn_blocking(move || tasks.completion_message(&id))
                     .await
@@ -264,7 +239,7 @@ impl Agent {
                     content: vec![model::ContentBlock::text(text)],
                 };
                 self.append_message(&request.message_id, message, None, &[]).await?;
-                lock_inbox(&self.inbox).confirm_saved(&request.message_id);
+                self.inbox.confirm_saved(&request.message_id);
                 return Ok(());
             }
         };
@@ -282,7 +257,7 @@ impl Agent {
         .expect("user input produces a history item");
         let (saved_at, version, summary) =
             self.append_message(&request.message_id, message, display, &input.images).await?;
-        lock_inbox(&self.inbox).confirm_saved(&request.message_id);
+        self.inbox.confirm_saved(&request.message_id);
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
@@ -298,17 +273,17 @@ impl Agent {
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
     ) -> Result<(String, u64, protocol::ThreadSummary)> {
-        let session = Arc::clone(&self.requests.session);
+        let session = self.requests.handles.session.clone();
         let id = id.to_string();
         let images = images.to_vec();
         Ok(tokio::task::spawn_blocking(move || {
             if !images.is_empty() {
-                let directory = with_writer(&session, |writer| writer.data().image_directory());
+                let directory = session.with_sync(|writer| writer.data().image_directory());
                 for image in images {
                     image.save(&directory)?;
                 }
             }
-            with_writer(&session, |writer| {
+            session.with_sync(|writer| {
                 let saved_at = writer.append_message_with_id(&id, message, None, display)?;
                 let (version, summary) = writer.data().summary_snapshot();
                 Ok::<_, SessionError>((saved_at, version, summary))

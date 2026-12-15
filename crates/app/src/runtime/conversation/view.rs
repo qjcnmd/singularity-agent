@@ -5,7 +5,7 @@ use super::activity::Activity;
 use super::actor::SessionActor;
 use super::state::TurnLifecycle;
 use agent::agent::AgentEvent;
-use agent::session::{SessionError, lock_writer};
+use agent::session::SessionError;
 use protocol::{
     SessionFailure, SessionOperation, SessionPhase, SessionReadResult, SessionRuntime, StreamEvent,
     ThreadSummary, TurnEvent, TurnEventEnvelope, TurnStatus,
@@ -83,24 +83,7 @@ impl SessionActor {
                 TurnLifecycle::Running { .. } => self.state.questions.pending(),
                 TurnLifecycle::Idle => None,
             },
-            pending_messages: self
-                .resources
-                .steering_inbox
-                .lock()
-                .expect("turn inbox lock poisoned")
-                .pending()
-                .iter()
-                .filter_map(|request| {
-                    request.user_input().map(|input| protocol::PendingUserMessage {
-                        item_id: request.item_id(),
-                        text: input.text.clone(),
-                        images: input.images.iter().map(|image| image.attachment.clone()).collect(),
-                        files: input.files.clone(),
-                        annotations: input.annotations.clone(),
-                        skills: input.skill_references(),
-                    })
-                })
-                .collect(),
+            pending_messages: self.resources.steering_inbox.pending_messages(),
             failure: self.view.failure.clone(),
         }
     }
@@ -115,23 +98,22 @@ impl SessionActor {
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
         self.workers.spawn_blocking(move || {
-            let (leaf, latest_context, history) = {
-                let writer = lock_writer(&resources.writer);
+            let (leaf, latest_context, history) = resources.handles.session.with_sync(|writer| {
                 let data = writer.data();
                 let leaf = data.entries().last().map(|entry| entry.id().to_owned());
                 let latest_context = crate::runtime::history::latest_context_usage(data.entries());
                 let history = resources.history_cache.lock().expect("history cache lock poisoned").sync(data);
                 (leaf, latest_context, history)
-            };
+            });
             let _ = mailbox.send(Command::Ordered(Box::new(move |actor| {
-                let is_fresh = match actor.resources.writer.try_lock() {
-                    Ok(writer) => {
-                        writer.data().entries().last().map(agent::session::SessionEntry::id)
-                            == leaf.as_deref()
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => false,
-                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("session writer lock poisoned"),
-                };
+                let is_fresh = actor
+                    .resources
+                    .handles
+                    .session
+                    .try_with_data(|data| {
+                        data.entries().last().map(agent::session::SessionEntry::id) == leaf.as_deref()
+                    })
+                    .unwrap_or(false);
                 if !is_fresh {
                     actor.read(reply);
                     return;
@@ -149,7 +131,7 @@ impl SessionActor {
         context_usage: Option<protocol::ContextUsage>,
         mut history: protocol::ThreadHistory,
     ) -> SessionReadResult {
-        let background_tasks = self.resources.bash_tasks.list().into_iter().map(Into::into).collect();
+        let background_tasks = self.resources.handles.bash_tasks.list().into_iter().map(Into::into).collect();
         let runtime = self.runtime_with_context_usage(context_usage);
         self.view.activity.merge(&mut history);
         SessionReadResult {
@@ -166,16 +148,14 @@ impl SessionActor {
     }
 
     pub(super) fn publish_changed(&mut self) {
-        match self.resources.writer.try_lock() {
-            Ok(writer) => {
-                self.view.context_usage = crate::runtime::history::context_usage(
-                    writer.data().entries(),
-                    &self.state.model,
-                    self.state.last_context_window,
-                );
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-            Err(std::sync::TryLockError::Poisoned(_)) => panic!("session writer lock poisoned"),
+        if let Some(usage) = self.resources.handles.session.try_with_data(|data| {
+            crate::runtime::history::context_usage(
+                data.entries(),
+                &self.state.model,
+                self.state.last_context_window,
+            )
+        }) {
+            self.view.context_usage = usage;
         }
         let payload = self.runtime_with_context_usage(self.view.context_usage.clone());
         self.publish(StreamEvent::SessionChanged {
@@ -211,21 +191,20 @@ impl SessionActor {
                                 protocol::HistoryItem::Compaction { .. }
                                 | protocol::HistoryItem::CompactionResult { .. },
                         } => {
-                            self.state.compacting = matches!(
-                                event,
-                                TurnEvent::ItemUpdated {
-                                    item: protocol::HistoryItem::CompactionResult {
-                                        status: TurnStatus::Running,
-                                        ..
+                            if let TurnLifecycle::Running { compacting, .. } = &mut self.state.turn {
+                                *compacting = matches!(
+                                    event,
+                                    TurnEvent::ItemUpdated {
+                                        item: protocol::HistoryItem::CompactionResult {
+                                            status: TurnStatus::Running,
+                                            ..
+                                        }
                                     }
-                                }
-                            );
+                                );
+                            }
                             true
                         }
-                        TurnEvent::MessageDiscarded { .. } if self.state.compacting => {
-                            self.state.compacting = false;
-                            true
-                        }
+                        TurnEvent::MessageDiscarded { .. } => self.state.set_compacting(false),
                         _ => false,
                     }
                 } else {

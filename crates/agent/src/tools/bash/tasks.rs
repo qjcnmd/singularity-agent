@@ -9,15 +9,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::session::{
-    LedgerRecord, SessionEntry, SessionError, new_entry_id, with_writer, with_writer_async,
-};
+use crate::session::{LedgerRecord, SessionEntry, SessionError, new_entry_id};
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution, error_result};
 use model::{ContentBlock, Message};
 
 use super::exec::{Outcome, Process, ProcessEvent};
 use super::result::{output_text, state_text, task_result, task_summary};
-use super::spec::{BashArgs, TaskAction};
+use super::spec::BashCommand;
 
 #[derive(Debug)]
 pub enum BashTaskUpdate {
@@ -39,7 +37,7 @@ struct BackgroundEntryGuard {
 
 impl BackgroundEntryGuard {
     fn finish(mut self, completion: Result<(), CompletionError>) {
-        self.manager.entries.lock().expect("bash task entries lock").remove(&self.task_id);
+        self.manager.lock_table().entries.remove(&self.task_id);
         if let Some(done_tx) = self.done_tx.take() {
             done_tx.send_replace(Some(completion));
         }
@@ -52,11 +50,9 @@ impl Drop for BackgroundEntryGuard {
             return;
         };
         let message = "后台任务监控异常中断".to_owned();
-        if let Ok(mut entries) = self.manager.entries.lock() {
-            entries.remove(&self.task_id);
-        }
-        let failed_task = self.manager.recorded.lock().ok().and_then(|mut recorded| {
-            let task = recorded.get_mut(&self.task_id)?;
+        let failed_task = self.manager.table.lock().ok().and_then(|mut table| {
+            table.entries.remove(&self.task_id);
+            let task = table.recorded.get_mut(&self.task_id)?;
             if task.state.is_running() {
                 task.state = BackgroundTaskState::Failed { message: message.clone(), duration_ms: 0 };
             }
@@ -82,9 +78,13 @@ impl CompletionError {
     }
 }
 
+struct BashTaskTable {
+    entries: BTreeMap<String, Arc<Entry>>,
+    recorded: BTreeMap<String, BackgroundTask>,
+}
+
 pub struct BashTasks {
-    entries: Mutex<BTreeMap<String, Arc<Entry>>>,
-    recorded: Mutex<BTreeMap<String, BackgroundTask>>,
+    table: Mutex<BashTaskTable>,
     on_update: Arc<dyn Fn(BashTaskUpdate) + Send + Sync>,
     writer: crate::session::SessionWriter,
     inbox: crate::agent::SteeringInboxHandle,
@@ -93,8 +93,8 @@ pub struct BashTasks {
 impl std::fmt::Debug for BashTasks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("BashTasks");
-        if let Ok(entries) = self.entries.try_lock() {
-            debug.field("active_entries", &entries.len());
+        if let Ok(table) = self.table.try_lock() {
+            debug.field("active_entries", &table.entries.len());
         }
         debug.finish_non_exhaustive()
     }
@@ -106,19 +106,22 @@ impl BashTasks {
         inbox: crate::agent::SteeringInboxHandle,
         on_update: Arc<dyn Fn(BashTaskUpdate) + Send + Sync>,
     ) -> Arc<Self> {
-        let recorded = with_writer(&writer, |writer| load_recorded_tasks(writer.data().entries()));
+        let recorded = writer.with_sync(|writer| load_recorded_tasks(writer.data().entries()));
         Arc::new(Self {
-            entries: Mutex::new(BTreeMap::new()),
-            recorded: Mutex::new(recorded),
+            table: Mutex::new(BashTaskTable { entries: BTreeMap::new(), recorded }),
             on_update,
             writer,
             inbox,
         })
     }
 
+    fn lock_table(&self) -> std::sync::MutexGuard<'_, BashTaskTable> {
+        self.table.lock().expect("bash task table lock poisoned")
+    }
+
     pub fn reload_recorded(&self) {
-        let snapshot = with_writer(&self.writer, |writer| load_recorded_tasks(writer.data().entries()));
-        *self.recorded.lock().expect("bash task recorded lock") = snapshot;
+        let snapshot = self.writer.with_sync(|writer| load_recorded_tasks(writer.data().entries()));
+        self.lock_table().recorded = snapshot;
     }
 
     pub fn list(&self) -> Vec<BackgroundTask> {
@@ -128,41 +131,39 @@ impl BashTasks {
     /// 进程崩溃重启或切回旧分支后，把账本中仍标记 Running 但无活进程的任务落盘为 Interrupted 并通知模型。
     pub(crate) async fn reconcile_interrupted(self: &Arc<Self>) -> Result<(), SessionError> {
         let has_orphans = {
-            let recorded = self.recorded.lock().expect("bash task recorded lock");
-            let entries = self.entries.lock().expect("bash task entries lock");
-            recorded
+            let table = self.lock_table();
+            table
+                .recorded
                 .values()
-                .any(|task| task.state.is_running() && !entries.contains_key(&task.task_id))
+                .any(|task| task.state.is_running() && !table.entries.contains_key(&task.task_id))
         };
         if !has_orphans {
             return Ok(());
         }
         let manager = Arc::clone(self);
-        let reconciled = with_writer_async(&self.writer, move |writer| {
-            let orphans: Vec<BackgroundTask> = {
-                let recorded = manager.recorded.lock().expect("bash task recorded lock");
-                let entries = manager.entries.lock().expect("bash task entries lock");
-                recorded
-                    .values()
-                    .filter(|task| task.state.is_running() && !entries.contains_key(&task.task_id))
-                    .map(|task| clone_task(task, &BackgroundTaskState::Interrupted))
-                    .collect()
-            };
-            for task in &orphans {
-                writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: task.clone() })?;
-                let message = Message::Notification {
-                    content: vec![ContentBlock::text(interrupted_message(task))],
+        let reconciled = self
+            .writer
+            .write_async(move |writer| {
+                let orphans: Vec<BackgroundTask> = {
+                    let table = manager.lock_table();
+                    table
+                        .recorded
+                        .values()
+                        .filter(|task| task.state.is_running() && !table.entries.contains_key(&task.task_id))
+                        .map(|task| clone_task(task, &BackgroundTaskState::Interrupted))
+                        .collect()
                 };
-                writer.append_message_with_id(&new_entry_id(), message, None, None)?;
-                manager
-                    .recorded
-                    .lock()
-                    .expect("bash task recorded lock")
-                    .insert(task.task_id.clone(), task.clone());
-            }
-            Ok(orphans)
-        })
-        .await?;
+                for task in &orphans {
+                    writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: task.clone() })?;
+                    let message = Message::Notification {
+                        content: vec![ContentBlock::text(interrupted_message(task))],
+                    };
+                    writer.append_message_with_id(&new_entry_id(), message, None, None)?;
+                    manager.lock_table().recorded.insert(task.task_id.clone(), task.clone());
+                }
+                Ok(orphans)
+            })
+            .await?;
         for task in reconciled {
             (self.on_update)(BashTaskUpdate::Updated(task));
         }
@@ -170,17 +171,12 @@ impl BashTasks {
     }
 
     fn project_tasks<T>(&self, project: impl Fn(&BackgroundTask, &BackgroundTaskState) -> T) -> Vec<T> {
-        let recorded = self.recorded.lock().expect("bash task recorded lock");
-        let entries = self.entries.lock().expect("bash task entries lock");
-        recorded.values().map(|task| current_task(task, &entries, &project)).collect()
+        let table = self.lock_table();
+        table.recorded.values().map(|task| current_task(task, &table.entries, &project)).collect()
     }
 
     pub fn is_busy(&self) -> bool {
-        self.entries
-            .lock()
-            .expect("bash task entries lock")
-            .values()
-            .any(|entry| entry.done.borrow().is_none())
+        self.lock_table().entries.values().any(|entry| entry.done.borrow().is_none())
     }
 
     pub(crate) fn tool_list(&self) -> ToolExecution {
@@ -190,17 +186,16 @@ impl BashTasks {
                 task_summary(task, state),
             )
         });
-        let mut result = ToolExecution::text(if tasks.is_empty() {
+        ToolExecution::text(if tasks.is_empty() {
             "(no background tasks)".into()
         } else {
             tasks.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n\n")
-        });
-        result.display = Some(Box::new(ToolDisplay {
+        })
+        .with_display(ToolDisplay {
             output: serde_json::to_string(&tasks.into_iter().map(|(_, summary)| summary).collect::<Vec<_>>())
                 .expect("task summaries serialize"),
             background_task_id: None,
-        }));
-        result
+        })
     }
 
     pub(crate) fn output(&self, task_id: &str, signal: &CancellationToken) -> ToolExecution {
@@ -255,8 +250,7 @@ impl BashTasks {
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
-        let entries: Vec<_> =
-            self.entries.lock().expect("bash task entries lock").values().cloned().collect();
+        let entries: Vec<_> = self.lock_table().entries.values().cloned().collect();
         for entry in &entries {
             entry.cancel.cancel();
         }
@@ -277,7 +271,7 @@ impl BashTasks {
 
     pub(crate) async fn execute<F: Future<Output = ()> + Send>(
         self: &Arc<Self>,
-        args: BashArgs,
+        command: BashCommand,
         cwd: PathBuf,
         output_directory: PathBuf,
         signal: CancellationToken,
@@ -286,26 +280,24 @@ impl BashTasks {
         if signal.is_cancelled() {
             return error_result(ABORTED_MESSAGE);
         }
-        if let Some(action) = args.task_action {
-            let task_id = args.task_id.as_deref().unwrap_or_default().to_owned();
-            return match action {
-                TaskAction::List => {
-                    let manager = Arc::clone(self);
-                    tokio::task::spawn_blocking(move || manager.tool_list())
-                        .await
-                        .expect("task_list worker completes")
-                }
-                TaskAction::Output => {
-                    let manager = Arc::clone(self);
-                    tokio::task::spawn_blocking(move || manager.output(&task_id, &signal))
-                        .await
-                        .expect("task_output worker completes")
-                }
-                TaskAction::Stop => self.tool_stop(&task_id).await,
-            };
-        }
-        let yield_ms = args.yield_time_ms();
-        let mut process = match Process::spawn(&args, &cwd, &output_directory).await {
+        let run = match command {
+            BashCommand::ListTasks => {
+                let manager = Arc::clone(self);
+                return tokio::task::spawn_blocking(move || manager.tool_list())
+                    .await
+                    .expect("task_list worker completes");
+            }
+            BashCommand::TaskOutput { task_id } => {
+                let manager = Arc::clone(self);
+                return tokio::task::spawn_blocking(move || manager.output(&task_id, &signal))
+                    .await
+                    .expect("task_output worker completes");
+            }
+            BashCommand::StopTask { task_id } => return self.tool_stop(&task_id).await,
+            BashCommand::Run(run) => run,
+        };
+        let yield_ms = run.yield_time_ms;
+        let mut process = match Process::spawn(&run, &cwd, &output_directory).await {
             Ok(process) => process,
             Err(error) => return error_result(error),
         };
@@ -327,8 +319,8 @@ impl BashTasks {
             return process.finish(Outcome::Stopped).await.0;
         }
         process.persist_output();
-        let description = args.effective_description();
-        let command = args.command_str().to_owned();
+        let description = run.effective_description();
+        let command = run.command;
         let task = BackgroundTask {
             task_id: Uuid::now_v7().to_string(),
             command,
@@ -348,21 +340,16 @@ impl BashTasks {
         let started_task = task.clone();
         let started_task_id = task_id.clone();
         let started_entry = Arc::clone(&entry);
-        let started = crate::session::with_writer_async(&self.writer, move |writer| {
-            writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: started_task.clone() })?;
-            manager
-                .recorded
-                .lock()
-                .expect("bash task recorded lock")
-                .insert(started_task_id.clone(), started_task);
-            manager
-                .entries
-                .lock()
-                .expect("bash task entries lock")
-                .insert(started_task_id, started_entry);
-            Ok(())
-        })
-        .await;
+        let started = self
+            .writer
+            .write_async(move |writer| {
+                writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: started_task.clone() })?;
+                let mut table = manager.lock_table();
+                table.recorded.insert(started_task_id.clone(), started_task);
+                table.entries.insert(started_task_id, started_entry);
+                Ok(())
+            })
+            .await;
         if let Err(error) = started {
             return process.finish(Outcome::Failed(error.to_string())).await.0;
         }
@@ -374,14 +361,14 @@ impl BashTasks {
         };
         if signal.is_cancelled() || entry.cancel.is_cancelled() {
             entry.cancel.cancel();
-            self.clone().run_background(entry, guard, process).await;
+            Box::pin(Arc::clone(self).run_background(entry, guard, process)).await;
             let manager = Arc::clone(self);
             let id = task_id.clone();
             let mut result = tokio::task::spawn_blocking(move || manager.take_output(&id, true))
                 .await
                 .expect("bash output read completes while the runtime is running")
                 .unwrap_or_else(error_result);
-            result.is_error = true;
+            result.mark_error();
             return result;
         }
         let manager = Arc::clone(self);
@@ -390,25 +377,25 @@ impl BashTasks {
             .await
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
-        result.content.push_str("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use bash with task_action=\"output\" only when current output helps you act now.");
-        result.yielded_to_background = true;
-        let manager = self.clone();
+        result.append_content("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use bash with task_action=\"output\" only when current output helps you act now.");
+        let result = result.with_background_yield();
+        let manager = Arc::clone(self);
         tokio::spawn(async move {
-            manager.run_background(entry, guard, process).await;
+            Box::pin(manager.run_background(entry, guard, process)).await;
         });
         result
     }
 
     fn entry(&self, task_id: &str) -> Option<Arc<Entry>> {
-        self.entries.lock().expect("bash task entries lock").get(task_id).cloned()
+        self.lock_table().entries.get(task_id).cloned()
     }
 
     fn task(&self, task_id: &str) -> Result<BackgroundTask, String> {
-        let recorded = self.recorded.lock().expect("bash task recorded lock");
-        let entries = self.entries.lock().expect("bash task entries lock");
-        recorded
+        let table = self.lock_table();
+        table
+            .recorded
             .get(task_id)
-            .map(|task| current_task(task, &entries, clone_task))
+            .map(|task| current_task(task, &table.entries, clone_task))
             .ok_or_else(|| format!("Unknown background task: {task_id}"))
     }
 
@@ -435,15 +422,18 @@ impl BashTasks {
             }
         };
         let (result, outcome, model_output) = process.finish(outcome).await;
+        let duration_ms = result.duration_ms().expect("process duration");
         let mut task = entry.task.lock().expect("bash task lock").clone();
-        task.output = result.display.map_or(result.content, |display| display.output);
+        task.output = result.into_display_or_content();
         task.model_output = model_output;
-        task.state = outcome.state(result.duration_ms.expect("process duration"));
+        task.state = outcome.state(duration_ms);
         let saved_task = task.clone();
-        let saved = crate::session::with_writer_async(&self.writer, move |writer| {
-            writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: saved_task })
-        })
-        .await;
+        let saved = self
+            .writer
+            .write_async(move |writer| {
+                writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: saved_task })
+            })
+            .await;
         let completion = match (&outcome, &saved) {
             (Outcome::CleanupFailed(message), _) => Err(CompletionError::Cleanup(message.clone())),
             (_, Err(error)) => Err(CompletionError::Store(error.to_string())),
@@ -451,15 +441,12 @@ impl BashTasks {
         };
         match saved {
             Ok(_) => {
-                self.recorded.lock().expect("bash task recorded lock").insert(task_id, task.clone());
+                self.lock_table().recorded.insert(task_id, task.clone());
                 if matches!(
                     task.state,
                     BackgroundTaskState::Exited { .. } | BackgroundTaskState::Failed { .. }
                 ) {
-                    self.inbox
-                        .lock()
-                        .expect("turn inbox lock poisoned")
-                        .enqueue(crate::agent::QueuedInput::background(task.task_id.clone()));
+                    self.inbox.enqueue(crate::agent::QueuedInput::background(task.task_id.clone()));
                 }
                 *entry.task.lock().expect("bash task lock") = task.clone();
                 (self.on_update)(BashTaskUpdate::Updated(task));
@@ -469,9 +456,9 @@ impl BashTasks {
                 let error = error.to_string();
                 task.state = BackgroundTaskState::Failed {
                     message: format!("保存后台命令结果失败：{error}"),
-                    duration_ms: result.duration_ms.expect("process duration"),
+                    duration_ms,
                 };
-                self.recorded.lock().expect("bash task recorded lock").insert(task_id, task.clone());
+                self.lock_table().recorded.insert(task_id, task.clone());
                 *entry.task.lock().expect("bash task lock") = task.clone();
                 (self.on_update)(BashTaskUpdate::Failed { task, error });
                 guard.finish(completion);

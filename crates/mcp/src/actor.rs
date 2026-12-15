@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use app_core::WorkspaceKey;
 use protocol::{McpConnectionStatus, McpServerState, McpToolInfo};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -21,10 +22,10 @@ type Reply<T> = oneshot::Sender<Result<T, McpError>>;
 pub(super) type DiscoveryReply = oneshot::Receiver<McpServerDiscovery>;
 
 pub(super) enum Command {
-    List(String, Reply<Vec<McpServerState>>),
-    State(String, String, Reply<McpServerState>),
+    List(WorkspaceKey, Reply<Vec<McpServerState>>),
+    State(WorkspaceKey, String, Reply<McpServerState>),
     Update {
-        directory: String,
+        workspace: WorkspaceKey,
         id: String,
         server: Option<ServerConfig>,
         reply: Reply<Vec<McpServerState>>,
@@ -41,7 +42,7 @@ pub(super) enum Command {
         signal: CancellationToken,
         reply: Reply<DiscoveryReply>,
     },
-    Disconnect(String, Reply<Vec<CancellationToken>>),
+    Disconnect(WorkspaceKey, Reply<Vec<CancellationToken>>),
     Shutdown(Reply<()>),
 }
 
@@ -74,13 +75,17 @@ impl Slot {
     }
 }
 
-type Key = (String, String);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SlotKey {
+    workspace: WorkspaceKey,
+    server_id: String,
+}
 
 #[derive(Default)]
 pub(super) struct McpActor {
-    slots: BTreeMap<Key, Slot>,
+    slots: BTreeMap<SlotKey, Slot>,
     // Reconnects must wait for a preceding retirement even if it came from a config edit.
-    closing: BTreeMap<Key, Vec<SlotShutdown>>,
+    closing: BTreeMap<SlotKey, Vec<SlotShutdown>>,
     workers: JoinSet<()>,
 }
 
@@ -119,18 +124,18 @@ impl McpActor {
 
     async fn handle(&mut self, home: &Path, command: Command) {
         match command {
-            Command::List(directory, reply) => {
-                let result = read(home).await.map(|config| self.states(config, &directory));
+            Command::List(workspace, reply) => {
+                let result = read(home).await.map(|config| self.states(config, &workspace));
                 let _ = reply.send(result);
             }
-            Command::State(directory, id, reply) => {
+            Command::State(workspace, id, reply) => {
                 let result = read(home).await.and_then(|mut config| {
                     let server = config.servers.remove(&id).ok_or_else(McpError::not_found)?;
-                    Ok(self.state(directory, id, server))
+                    Ok(self.state(workspace, id, server))
                 });
                 let _ = reply.send(result);
             }
-            Command::Update { directory, id, server, reply } => {
+            Command::Update { workspace, id, server, reply } => {
                 let home = home.to_owned();
                 let updated_id = id.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -146,10 +151,10 @@ impl McpActor {
                 .await
                 .expect("MCP configuration worker completes")
                 .map(|config| {
-                    self.retire_where(|(_, key_id), slot| {
-                        *key_id == id || config.servers.get(key_id) != Some(&slot.config)
+                    self.retire_where(|key, slot| {
+                        key.server_id == id || config.servers.get(&key.server_id) != Some(&slot.config)
                     });
-                    self.states(config, &directory)
+                    self.states(config, &workspace)
                 });
                 let _ = reply.send(result);
             }
@@ -159,14 +164,14 @@ impl McpActor {
                         return Vec::new();
                     }
                     self.retire_stale(&config);
-                    let directory = app_core::workspace_key(&cwd);
+                    let workspace = WorkspaceKey::from_path(&cwd);
                     config
                         .servers
                         .into_iter()
                         .filter(|(id, _)| !skip.contains(id))
-                        .map(|(id, server)| {
-                            self.slot((directory.clone(), id), cwd.clone(), server, Status::Idle)
-                                .discover(signal.clone())
+                        .map(|(server_id, server)| {
+                            let key = SlotKey { workspace: workspace.clone(), server_id };
+                            self.slot(key, cwd.clone(), server, Status::Idle).discover(signal.clone())
                         })
                         .collect()
                 });
@@ -178,19 +183,22 @@ impl McpActor {
                         return Err(crate::stopped());
                     }
                     let server = config.servers.get(&id).cloned().ok_or_else(McpError::not_found)?;
-                    let key = (app_core::workspace_key(&cwd), id);
+                    let key = SlotKey {
+                        workspace: WorkspaceKey::from_path(&cwd),
+                        server_id: id,
+                    };
                     self.retire_stale(&config);
                     self.retire_where(|current, _| current == &key);
                     Ok(self.slot(key, cwd, server, Status::Connecting).discover(signal))
                 });
                 let _ = reply.send(result);
             }
-            Command::Disconnect(directory, reply) => {
-                self.retire_where(|(key, _), _| key == &directory);
+            Command::Disconnect(workspace, reply) => {
+                self.retire_where(|key, _| key.workspace == workspace);
                 let closed = self
                     .closing
                     .iter()
-                    .filter(|((key, _), _)| key == &directory)
+                    .filter(|(key, _)| key.workspace == workspace)
                     .flat_map(|(_, slots)| slots)
                     .map(|slot| {
                         slot.cancel.cancel();
@@ -204,17 +212,17 @@ impl McpActor {
     }
 
     fn retire_stale(&mut self, config: &Configuration) {
-        self.retire_where(|(_, id), slot| config.servers.get(id) != Some(&slot.config));
+        self.retire_where(|key, slot| config.servers.get(&key.server_id) != Some(&slot.config));
     }
 
-    fn retire_where(&mut self, predicate: impl FnMut(&Key, &mut Slot) -> bool) {
+    fn retire_where(&mut self, predicate: impl FnMut(&SlotKey, &mut Slot) -> bool) {
         for (key, slot) in self.slots.extract_if(.., predicate) {
             slot.shutdown.cancel.cancel();
             self.closing.entry(key).or_default().push(slot.shutdown);
         }
     }
 
-    fn slot(&mut self, key: Key, cwd: PathBuf, config: ServerConfig, initial: Status) -> &Slot {
+    fn slot(&mut self, key: SlotKey, cwd: PathBuf, config: ServerConfig, initial: Status) -> &Slot {
         self.slots.entry(key.clone()).or_insert_with(|| {
             let wait_for: Vec<_> =
                 self.closing.get(&key).into_iter().flatten().map(|slot| slot.closed.clone()).collect();
@@ -235,7 +243,7 @@ impl McpActor {
                     })
                     .await;
                 if ready.is_some() {
-                    connection_worker(key.1, cwd, server, inbox, status_tx, signal).await;
+                    connection_worker(key.server_id, cwd, server, inbox, status_tx, signal).await;
                 }
             });
             Slot {
@@ -247,16 +255,17 @@ impl McpActor {
         })
     }
 
-    fn states(&self, config: Configuration, directory: &str) -> Vec<McpServerState> {
+    fn states(&self, config: Configuration, workspace: &WorkspaceKey) -> Vec<McpServerState> {
         config
             .servers
             .into_iter()
-            .map(|(id, config)| self.state(directory.to_owned(), id, config))
+            .map(|(id, config)| self.state(workspace.clone(), id, config))
             .collect()
     }
 
-    fn state(&self, directory: String, id: String, config: ServerConfig) -> McpServerState {
-        let slot = self.slots.get(&(directory, id.clone())).filter(|slot| slot.config == config);
+    fn state(&self, workspace: WorkspaceKey, id: String, config: ServerConfig) -> McpServerState {
+        let key = SlotKey { workspace, server_id: id.clone() };
+        let slot = self.slots.get(&key).filter(|slot| slot.config == config);
         let mut state = McpServerState {
             server: config.into_input(id),
             status: McpConnectionStatus::NotConnected,

@@ -1,6 +1,6 @@
 use crate::agent::{AgentError, AgentEvent};
 use crate::message::public_items;
-use crate::session::{LedgerRecord, SessionError, SessionWriter, with_writer_async};
+use crate::session::{LedgerRecord, SessionError, SessionWriter};
 use app_core::duration_millis;
 use model::{
     ModelClient, ModelConfigurationSnapshot, ModelErrorKind, ModelTurnRequest, ModelTurnResponse,
@@ -118,13 +118,13 @@ pub(crate) async fn execute_request(
                 .then(|| response.assistant_message.clone());
         let persisted = observation.clone();
         let entry_id = id.clone();
-        let saved = with_writer_async(session, move |writer| match message {
-            Some(message) => writer.append_message_with_id(&entry_id, message, Some(persisted), None),
-            None => {
-                writer.append_record_with_id(entry_id, LedgerRecord::ModelRequest { observation: persisted })
-            }
-        })
-        .await;
+        let saved = session
+            .write_async(move |writer| match message {
+                Some(message) => writer.append_message_with_id(&entry_id, message, Some(persisted), None),
+                None => writer
+                    .append_record_with_id(entry_id, LedgerRecord::ModelRequest { observation: persisted }),
+            })
+            .await;
         let saved_at = match saved {
             Ok(timestamp) => timestamp,
             Err(storage) => {

@@ -1,10 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use model::Message;
+use model::{ContentBlock, Message, ModelToolCall, ProviderBlockMetadata, ProviderMessageMetadata};
 use proptest::prelude::*;
-use protocol::ModelSelection;
+use protocol::{ImageAttachment, ModelSelection, ProviderApiProtocol};
+use serde_json::json;
 
-use super::SessionStore;
+use super::{CompactionEntry, LedgerRecord, SessionEntry, SessionStore, clearing, compaction, context};
 
 struct TempDir(PathBuf);
 
@@ -21,6 +23,61 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[derive(Debug, Clone)]
+enum DagOp {
+    AppendUser(String),
+    AppendAssistant(String),
+    AppendToolBatch { tool_count: usize, large_result: bool },
+    AppendCompaction,
+    AppendToolResultsCleared,
+    MidTurnRewind(String),
+    SwitchBranch(usize),
+}
+
+fn verify_active_context_balanced_tool_calls(entries: &[&SessionEntry]) -> Result<(), TestCaseError> {
+    let mut pending_calls: Option<HashSet<&str>> = None;
+    for entry in entries {
+        let SessionEntry::Message { message, .. } = entry else {
+            continue;
+        };
+        match message {
+            Message::Assistant { .. } => {
+                if let Some(remaining) = &pending_calls {
+                    prop_assert!(
+                        remaining.is_empty(),
+                        "unmatched tool calls before next assistant message: {remaining:?}"
+                    );
+                }
+                let ids: HashSet<&str> = message.tool_calls().map(|c| c.tool_call_id.as_str()).collect();
+                pending_calls = (!ids.is_empty()).then_some(ids);
+            }
+            Message::ToolResult { tool_call_id, .. } => {
+                let Some(remaining) = pending_calls.as_mut() else {
+                    prop_assert!(false, "orphaned ToolResult without preceding tool call: {tool_call_id}");
+                    unreachable!();
+                };
+                prop_assert!(
+                    remaining.remove(tool_call_id.as_str()),
+                    "unexpected or duplicate ToolResult id: {tool_call_id}"
+                );
+            }
+            Message::User { .. } | Message::Notification { .. } | Message::Developer { .. } => {
+                if let Some(remaining) = &pending_calls {
+                    prop_assert!(
+                        remaining.is_empty(),
+                        "unmatched tool calls before user/notification message: {remaining:?}"
+                    );
+                }
+                pending_calls = None;
+            }
+        }
+    }
+    if let Some(remaining) = &pending_calls {
+        prop_assert!(remaining.is_empty(), "trailing unmatched tool calls: {remaining:?}");
+    }
+    Ok(())
 }
 
 proptest! {
@@ -44,6 +101,7 @@ proptest! {
         ),
         delete_last in any::<bool>(),
         rewind_first in any::<bool>(),
+        sample_seed in 0usize..1000,
     ) {
         let tmp = TempDir::new("search-cjk");
         let home = tmp.0.join("home");
@@ -54,6 +112,7 @@ proptest! {
         let sel = ModelSelection { provider: "p".into(), model: "m".into(), reasoning: None };
 
         let mut session_ids = Vec::new();
+        let mut all_texts = Vec::new();
         for (s_idx, docs) in session_docs.iter().enumerate() {
             let sid = uuid::Uuid::now_v7();
             let mut mgr = store
@@ -61,6 +120,7 @@ proptest! {
                 .expect("create");
             for (m_idx, pieces) in docs.iter().enumerate() {
                 let text = pieces.join("");
+                all_texts.push(text.clone());
                 let msg = if m_idx % 2 == 0 {
                     Message::user(text)
                 } else {
@@ -79,6 +139,7 @@ proptest! {
                 )
                 .expect("input");
                 mgr.rewind_before_message("s0_m0:text:0", "rw_0".into(), &input).expect("rewind");
+                all_texts.push("改写后的量子压缩测试".into());
             }
             session_ids.push(sid.to_string());
         }
@@ -88,11 +149,26 @@ proptest! {
         }
 
         let conn = rusqlite::Connection::open(home.join("singularity.db")).expect("oracle conn");
-        let queries = [
+        let mut queries: Vec<String> = vec![
             "量", "量子", "压缩", "量子压", "，量", "αβ", "🚀🔥", "a量", "量b", "fn", "Fn", "code", "a量子",
             "不存在词", "abc\0def",
-        ];
-        for query in queries {
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        // Dynamically sample real substrings from generated documents so FTS parity is tested beyond static literals.
+        for (idx, text) in all_texts.iter().enumerate().take(6) {
+            let chars: Vec<char> = text.chars().collect();
+            if !chars.is_empty() {
+                let start = (sample_seed + idx) % chars.len();
+                let len = (1 + (sample_seed + idx) % 4).min(chars.len() - start);
+                let sub: String = chars[start..start + len].iter().collect();
+                if !sub.trim().is_empty() {
+                    queries.push(sub);
+                }
+            }
+        }
+        for query in &queries {
             let actual: Vec<(String, String)> = store
                 .search(query, None)
                 .expect("search")
@@ -120,6 +196,440 @@ proptest! {
                 .collect::<rusqlite::Result<_>>()
                 .expect("oracle collect");
             prop_assert_eq!(actual, expected, "mismatch for query {:?}", query);
+        }
+    }
+
+    #[test]
+    fn compaction_fold_oversized_messages_respects_budget_and_strips_metadata(
+        turns in prop::collection::vec(
+            (
+                1usize..=6,
+                prop::collection::vec((prop_oneof![Just("read"), Just("bash"), Just("grep")], 20usize..=400, any::<bool>()), 0..=3),
+                any::<bool>(),
+                any::<bool>(),
+            ),
+            1..=5,
+        ),
+        budget_scale in 10u64..=95,
+    ) {
+        let mut messages = Vec::new();
+        let mut call_seq = 0usize;
+        let mut expected_pairs: Vec<(usize, String, bool)> = Vec::new();
+        for (t_idx, (user_reps, tools, has_thinking, has_image)) in turns.into_iter().enumerate() {
+            let mut user_blocks = vec![ContentBlock::text(format!("user-{t_idx} {}", "u".repeat(user_reps * 60)))];
+            if has_image {
+                user_blocks.push(ContentBlock::Image(ImageAttachment {
+                    id: format!("img-{t_idx}"),
+                    name: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    width: 640,
+                    height: 480,
+                }));
+            }
+            messages.push(Message::User { content: user_blocks });
+
+            let mut assistant_blocks = Vec::new();
+            if has_thinking {
+                let meta: ProviderBlockMetadata =
+                    serde_json::from_value(json!({ "signature": "sig-secret" })).expect("block meta");
+                assistant_blocks.push(ContentBlock::Thinking {
+                    thinking: "private reasoning ".repeat(20),
+                    metadata: Some(meta),
+                });
+            }
+            assistant_blocks.push(ContentBlock::text(format!("assistant-{t_idx} {}", "a".repeat(80))));
+            let mut turn_results = Vec::new();
+            for (tool_name, out_len, is_error) in tools {
+                call_seq += 1;
+                let call_id = format!("call_{call_seq}");
+                assistant_blocks.push(ContentBlock::ToolCall(ModelToolCall {
+                    tool_call_id: call_id.clone(),
+                    tool_name: tool_name.into(),
+                    arguments: json!({ "path": format!("file_{call_seq}.rs"), "pad": "p".repeat(40) }),
+                    metadata: None,
+                }));
+                expected_pairs.push((call_seq, tool_name.into(), is_error));
+                let mut result_blocks = vec![ContentBlock::text("r".repeat(out_len))];
+                if has_image {
+                    result_blocks.push(ContentBlock::Image(ImageAttachment {
+                        id: format!("timg-{call_seq}"),
+                        name: "tool.png".into(),
+                        mime_type: "image/png".into(),
+                        width: 100,
+                        height: 100,
+                    }));
+                }
+                turn_results.push(Message::ToolResult {
+                    content: result_blocks,
+                    tool_call_id: call_id,
+                    is_error,
+                });
+            }
+            messages.push(Message::Assistant {
+                content: assistant_blocks,
+                provider_metadata: Some(ProviderMessageMetadata {
+                    protocol: ProviderApiProtocol::Messages,
+                    provider_name: "p".into(),
+                    model_name: "m".into(),
+                    endpoint: "https://example.test".into(),
+                    reasoning: Some("high".into()),
+                }),
+            });
+            messages.extend(turn_results);
+        }
+
+        let raw_tokens: u64 = messages.iter().map(context::message_token_estimate).sum();
+        let max_tokens = (raw_tokens * budget_scale / 100).max(1);
+        let folded_tokens = compaction::fold_oversized_messages(&mut messages, max_tokens);
+        let actual_tokens: u64 = messages.iter().map(context::message_token_estimate).sum();
+        prop_assert_eq!(folded_tokens, actual_tokens);
+
+        let mut all_text = String::new();
+        for msg in &messages {
+            prop_assert!(!matches!(msg, Message::ToolResult { .. }), "ToolResult must be folded");
+            if let Message::Assistant { provider_metadata, .. } = msg {
+                prop_assert!(provider_metadata.is_none(), "provider_metadata must be stripped");
+            }
+            for block in msg.content() {
+                match block {
+                    ContentBlock::Text { text, .. } => {
+                        all_text.push_str(text);
+                        all_text.push('\n');
+                    }
+                    ContentBlock::Thinking { .. } => prop_assert!(false, "Thinking block must be stripped"),
+                    ContentBlock::Image(_) => prop_assert!(false, "Image block must be replaced by text placeholder"),
+                    ContentBlock::ToolCall(_) => prop_assert!(false, "ToolCall block must be folded to text"),
+                }
+            }
+        }
+        for (tag, name, is_error) in expected_pairs {
+            let call_marker = format!("[Tool call #{tag}: {name}]");
+            let err_suffix = if is_error { " (error)" } else { "" };
+            let res_marker = format!("[Tool result #{tag}: {name}{err_suffix}]");
+            let call_pos = all_text.find(&call_marker);
+            let res_pos = all_text.find(&res_marker);
+            prop_assert!(call_pos.is_some(), "missing {call_marker}");
+            prop_assert!(res_pos.is_some(), "missing {res_marker}");
+            prop_assert!(call_pos < res_pos, "call marker must precede result marker for #{tag}");
+        }
+    }
+
+    #[test]
+    fn clearing_protects_recent_five_while_overflow_tail_clears_largest_in_final_unit(
+        prior_large in 0usize..=8,
+        tail_sizes in prop::collection::vec(2500usize..=12_000, 1..=7),
+        target_ratio_pct in 20u64..=90,
+    ) {
+        let tmp = TempDir::new("clearing-prop");
+        let home = tmp.0.join("home");
+        let ws = tmp.0.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let store = SessionStore::open(&home).expect("store");
+        let ws_info = store.add_workspace(&ws).expect("add ws");
+        let sel = ModelSelection { provider: "p".into(), model: "m".into(), reasoning: None };
+        let mut mgr = store
+            .create(std::path::Path::new(&ws_info.root), uuid::Uuid::now_v7(), sel, vec![])
+            .expect("create");
+
+        let mut all_clearable_ids = Vec::new();
+        for idx in 0..prior_large {
+            let cid = format!("p_{idx}");
+            mgr.append_message_with_id(
+                &format!("pa_{idx}"),
+                Message::Assistant {
+                    content: vec![ContentBlock::ToolCall(ModelToolCall {
+                        tool_call_id: cid.clone(),
+                        tool_name: "read".into(),
+                        arguments: json!({ "path": "a.rs" }),
+                        metadata: None,
+                    })],
+                    provider_metadata: None,
+                },
+                None,
+                None,
+            )
+            .expect("append prior assistant");
+            let rid = format!("pr_{idx}");
+            mgr.append_message_with_id(
+                &rid,
+                Message::ToolResult {
+                    content: vec![ContentBlock::text("p".repeat(3_000))],
+                    tool_call_id: cid,
+                    is_error: false,
+                },
+                None,
+                None,
+            )
+            .expect("append prior result");
+            all_clearable_ids.push(rid);
+        }
+
+        // Final balanced unit containing `tail_sizes.len()` large clearable tool results.
+        let tail_calls: Vec<ContentBlock> = (0..tail_sizes.len())
+            .map(|i| {
+                ContentBlock::ToolCall(ModelToolCall {
+                    tool_call_id: format!("t_{i}"),
+                    tool_name: "read".into(),
+                    arguments: json!({ "path": format!("t_{i}.rs") }),
+                    metadata: None,
+                })
+            })
+            .collect();
+        mgr.append_message_with_id(
+            "tail_asst",
+            Message::Assistant { content: tail_calls, provider_metadata: None },
+            None,
+            None,
+        )
+        .expect("append tail assistant");
+        let mut tail_id_to_size = HashMap::new();
+        for (i, &size) in tail_sizes.iter().enumerate() {
+            let rid = format!("tr_{i}");
+            mgr.append_message_with_id(
+                &rid,
+                Message::ToolResult {
+                    content: vec![ContentBlock::text("t".repeat(size))],
+                    tool_call_id: format!("t_{i}"),
+                    is_error: false,
+                },
+                None,
+                None,
+            )
+            .expect("append tail result");
+            all_clearable_ids.push(rid.clone());
+            tail_id_to_size.insert(rid, size);
+        }
+
+        let active = context::resolve_context_entries(mgr.data());
+        let empty = HashSet::new();
+        let pressure_ids = clearing::select_pressure_clearable_entry_ids(&active, &empty);
+        let protected_start = all_clearable_ids.len().saturating_sub(5);
+        let protected: HashSet<&str> = all_clearable_ids[protected_start..].iter().map(String::as_str).collect();
+        for id in &pressure_ids {
+            prop_assert!(!protected.contains(id.as_str()), "pressure clear breached recent-5 protection: {id}");
+        }
+
+        let current_tokens = context::context_token_estimate_for(&active, mgr.data(), Some(("p", "m")), &empty);
+        let target_limit = (current_tokens * target_ratio_pct / 100).max(1);
+        let overflow_ids =
+            clearing::select_overflow_tail_clearable_entry_ids(mgr.data(), ("p", "m"), 0, target_limit);
+        // Every overflow-cleared ID must come strictly from the final balanced unit and be ordered by descending size.
+        let mut prev_size = usize::MAX;
+        for id in &overflow_ids {
+            let size = tail_id_to_size.get(id).copied();
+            prop_assert!(size.is_some(), "overflow tail cleared non-tail entry {id}");
+            let size = size.expect("tail size");
+            prop_assert!(size <= prev_size, "overflow tail cleared out of descending size order");
+            prev_size = size;
+        }
+    }
+
+    #[test]
+    fn session_dag_ops_preserve_branch_isolation_and_balanced_tool_calls(
+        ops in prop::collection::vec(
+            prop_oneof![
+                prop_oneof![Just("hello"), Just("quantum"), Just("量子"), Just("branch")].prop_map(|s| DagOp::AppendUser(s.into())),
+                prop_oneof![Just("reply"), Just("done"), Just("结果")].prop_map(|s| DagOp::AppendAssistant(s.into())),
+                (1usize..=3, any::<bool>()).prop_map(|(tool_count, large_result)| DagOp::AppendToolBatch { tool_count, large_result }),
+                Just(DagOp::AppendCompaction),
+                Just(DagOp::AppendToolResultsCleared),
+                prop_oneof![Just("rewritten"), Just("改写分支")].prop_map(|s| DagOp::MidTurnRewind(s.into())),
+                (0usize..8).prop_map(DagOp::SwitchBranch),
+            ],
+            2..=18,
+        ),
+    ) {
+        let tmp = TempDir::new("dag-ops");
+        let home = tmp.0.join("home");
+        let ws = tmp.0.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let store = SessionStore::open(&home).expect("store");
+        let ws_info = store.add_workspace(&ws).expect("add ws");
+        let sel = ModelSelection { provider: "p".into(), model: "m".into(), reasoning: None };
+        let mut mgr = store
+            .create(std::path::Path::new(&ws_info.root), uuid::Uuid::now_v7(), sel, vec![])
+            .expect("create");
+
+        let mut seq = 0usize;
+        // Track exact entry ID sequence for every branch; mutations on active branch must never alter siblings.
+        let mut branches: Vec<Vec<String>> = vec![
+            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect(),
+        ];
+        let mut active_branch = 0usize;
+        let mut active_user_msg_ids: Vec<String> = Vec::new();
+        let mut active_tool_result_ids: Vec<String> = Vec::new();
+
+        for op in ops {
+            match op {
+                DagOp::AppendUser(text) => {
+                    seq += 1;
+                    let id = format!("u_{seq}");
+                    mgr.append_message_with_id(&id, Message::user(text), None, None).expect("append user");
+                    active_user_msg_ids.push(id);
+                    branches[active_branch] =
+                        mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                }
+                DagOp::AppendAssistant(text) => {
+                    seq += 1;
+                    let id = format!("a_{seq}");
+                    mgr.append_message_with_id(
+                        &id,
+                        Message::assistant(text, String::new(), Vec::new(), None),
+                        None,
+                        None,
+                    )
+                    .expect("append assistant");
+                    branches[active_branch] =
+                        mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                }
+                DagOp::AppendToolBatch { tool_count, large_result } => {
+                    seq += 1;
+                    let asst_id = format!("ta_{seq}");
+                    let calls: Vec<ContentBlock> = (0..tool_count)
+                        .map(|i| {
+                            ContentBlock::ToolCall(ModelToolCall {
+                                tool_call_id: format!("tc_{seq}_{i}"),
+                                tool_name: "read".into(),
+                                arguments: json!({ "path": "f.txt" }),
+                                metadata: None,
+                            })
+                        })
+                        .collect();
+                    mgr.append_message_with_id(
+                        &asst_id,
+                        Message::Assistant { content: calls, provider_metadata: None },
+                        None,
+                        None,
+                    )
+                    .expect("append tool calls");
+                    for i in 0..tool_count {
+                        let rid = format!("tr_{seq}_{i}");
+                        let body = if large_result { "x".repeat(2500) } else { "ok".into() };
+                        mgr.append_message_with_id(
+                            &rid,
+                            Message::ToolResult {
+                                content: vec![ContentBlock::text(body)],
+                                tool_call_id: format!("tc_{seq}_{i}"),
+                                is_error: false,
+                            },
+                            None,
+                            None,
+                        )
+                        .expect("append tool result");
+                        active_tool_result_ids.push(rid);
+                    }
+                    branches[active_branch] =
+                        mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                }
+                DagOp::AppendCompaction => {
+                    let active = context::resolve_context_entries(mgr.data());
+                    if let Some(first_kept) = active
+                        .iter()
+                        .rev()
+                        .find(|e| matches!(e, SessionEntry::Message { message: Message::User { .. }, .. }))
+                    {
+                        seq += 1;
+                        let entry = CompactionEntry {
+                            summary: format!("summary-{seq}"),
+                            first_kept_entry_id: Some(first_kept.id().to_owned()),
+                        };
+                        mgr.append_compaction_with_id(&format!("cmp_{seq}"), entry)
+                            .expect("append compaction");
+                        branches[active_branch] =
+                            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                    }
+                }
+                DagOp::AppendToolResultsCleared => {
+                    if let Some(rid) = active_tool_result_ids.first().cloned() {
+                        mgr.append_record(LedgerRecord::ToolResultsCleared { entry_ids: vec![rid] })
+                            .expect("append cleared");
+                        branches[active_branch] =
+                            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                    }
+                }
+                DagOp::MidTurnRewind(text) => {
+                    if let Some(target_msg_id) = active_user_msg_ids.last().cloned() {
+                        seq += 1;
+                        let input = crate::agent::UserInput::from_uploads(
+                            text,
+                            vec![],
+                            vec![],
+                            vec![],
+                            mgr.data().cwd(),
+                            &home,
+                        )
+                        .expect("rewind input");
+                        let item_id = super::text_item_id(&target_msg_id, 0);
+                        if mgr.rewind_before_message(&item_id, format!("turn_{seq}"), &input).is_ok() {
+                            branches.push(mgr.data().entries().iter().map(|e| e.id().to_owned()).collect());
+                            active_branch = branches.len() - 1;
+                            active_user_msg_ids = mgr
+                                .data()
+                                .entries()
+                                .iter()
+                                .filter_map(|e| match e {
+                                    SessionEntry::Message { id, message: Message::User { .. }, .. } => {
+                                        Some(id.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            active_tool_result_ids = mgr
+                                .data()
+                                .entries()
+                                .iter()
+                                .filter_map(|e| match e {
+                                    SessionEntry::Message { id, message: Message::ToolResult { .. }, .. } => {
+                                        Some(id.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                        }
+                    }
+                }
+                DagOp::SwitchBranch(pick) => {
+                    if branches.len() > 1 {
+                        let target = pick % branches.len();
+                        let expected_ids = &branches[target];
+                        let leaf_id = expected_ids.last().expect("branch has leaf");
+                        mgr.switch_branch(leaf_id).expect("switch branch");
+                        let actual_ids: Vec<String> =
+                            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                        prop_assert_eq!(
+                            &actual_ids,
+                            expected_ids,
+                            "sibling branch mutations must never interfere with saved branch {}",
+                            leaf_id
+                        );
+                        active_branch = target;
+                        active_user_msg_ids = mgr
+                            .data()
+                            .entries()
+                            .iter()
+                            .filter_map(|e| match e {
+                                SessionEntry::Message { id, message: Message::User { .. }, .. } => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        active_tool_result_ids = mgr
+                            .data()
+                            .entries()
+                            .iter()
+                            .filter_map(|e| match e {
+                                SessionEntry::Message { id, message: Message::ToolResult { .. }, .. } => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                    }
+                }
+            }
+            let active = context::resolve_context_entries(mgr.data());
+            verify_active_context_balanced_tool_calls(&active)?;
         }
     }
 }

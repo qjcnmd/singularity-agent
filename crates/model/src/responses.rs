@@ -1,5 +1,8 @@
 mod stream;
+
 pub(crate) use self::stream::read_responses_sse_stream;
+#[cfg(test)]
+pub(crate) use stream::decode_responses_stream_chunks;
 
 use serde_json::{Value, json};
 

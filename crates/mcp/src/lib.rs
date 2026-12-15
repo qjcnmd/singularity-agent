@@ -6,6 +6,7 @@ mod result;
 pub use result::{McpDiscovery, McpError, McpServerDiscovery, McpTool, McpToolResult};
 
 use actor::{Command, DiscoveryReply, McpActor};
+use app_core::WorkspaceKey;
 use protocol::{McpServerInput, McpServerState};
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -39,7 +40,7 @@ impl McpManager {
     }
 
     pub async fn list(&self, cwd: &Path) -> Result<Vec<McpServerState>, McpError> {
-        self.request(|reply| Command::List(app_core::workspace_key(cwd), reply)).await
+        self.request(|reply| Command::List(WorkspaceKey::from_path(cwd), reply)).await
     }
 
     pub async fn save(&self, input: McpServerInput, cwd: &Path) -> Result<Vec<McpServerState>, McpError> {
@@ -47,7 +48,7 @@ impl McpManager {
         let server = config::ServerConfig::from_input(input);
         server.validate(&id)?;
         self.request(|reply| Command::Update {
-            directory: app_core::workspace_key(cwd),
+            workspace: WorkspaceKey::from_path(cwd),
             id,
             server: Some(server),
             reply,
@@ -57,7 +58,7 @@ impl McpManager {
 
     pub async fn remove(&self, id: &str, cwd: &Path) -> Result<Vec<McpServerState>, McpError> {
         self.request(|reply| Command::Update {
-            directory: app_core::workspace_key(cwd),
+            workspace: WorkspaceKey::from_path(cwd),
             id: id.to_owned(),
             server: None,
             reply,
@@ -112,7 +113,7 @@ impl McpManager {
                     })
                     .await?;
                 let _ = response.await;
-                self.request(|reply| Command::State(app_core::workspace_key(cwd), id.to_owned(), reply))
+                self.request(|reply| Command::State(WorkspaceKey::from_path(cwd), id.to_owned(), reply))
                     .await
             })
             .await
@@ -121,7 +122,7 @@ impl McpManager {
 
     pub async fn disconnect_directory(&self, cwd: &Path) {
         if let Ok(closed) =
-            self.request(|reply| Command::Disconnect(app_core::workspace_key(cwd), reply)).await
+            self.request(|reply| Command::Disconnect(WorkspaceKey::from_path(cwd), reply)).await
         {
             for connection in closed {
                 connection.cancelled().await;

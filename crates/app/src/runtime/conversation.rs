@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent::agent::{QueuedInput, UserInput};
-use agent::session::{SavedImage, SessionError, lock_writer};
+use agent::agent::{SessionHandles, SteeringInboxHandle, UserInput};
+use agent::session::{SavedImage, SessionError, SessionWriter};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -59,21 +59,21 @@ pub(crate) enum ConversationError {
     Session(#[from] SessionError),
 }
 
+pub(crate) struct ConversationContext {
+    pub(crate) home: PathBuf,
+    pub(crate) models: Arc<model::ModelConfigManager>,
+    pub(crate) mcp: Arc<mcp::McpManager>,
+    pub(crate) hub: Arc<StreamHub>,
+    pub(crate) interactive_ui: bool,
+}
+
 impl Conversation {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "conversation bootstrap wires session and runtime handles directly"
-    )]
     pub(crate) fn new(
         session: agent::session::SessionManager,
         file_reads: agent::tools::FileReadTracker,
-        home: PathBuf,
-        models: Arc<model::ModelConfigManager>,
-        mcp: Arc<mcp::McpManager>,
-        initial_revision: u64,
-        hub: Arc<StreamHub>,
-        interactive_ui: bool,
+        context: ConversationContext,
     ) -> Arc<Self> {
+        let initial_revision = context.hub.revision();
         let data = session.data();
         let model = data.latest_selection().clone();
         let summary = data.summary().clone();
@@ -81,15 +81,15 @@ impl Conversation {
         let cwd = data.cwd_string();
         let disabled_modules = data.disabled_modules();
         let usage = crate::runtime::history::session_usage(data.entries());
-        let context_window = models.context_window(&model);
+        let context_window = context.models.context_window(&model);
         let context_usage = crate::runtime::history::context_usage(data.entries(), &model, context_window);
-        let writer = Arc::new(Mutex::new(session));
-        let steering_inbox = Arc::new(Mutex::new(agent::agent::SteeringInbox::default()));
+        let writer = SessionWriter::new(session);
+        let steering_inbox = SteeringInboxHandle::default();
         let (mailbox, receiver) = mpsc::unbounded_channel();
         let updates = mailbox.downgrade();
         let bash_tasks = agent::tools::BashTasks::new(
-            Arc::clone(&writer),
-            Arc::clone(&steering_inbox),
+            writer.clone(),
+            steering_inbox.clone(),
             Arc::new(move |update| {
                 if let Some(mailbox) = updates.upgrade() {
                     let _ =
@@ -97,24 +97,27 @@ impl Conversation {
                 }
             }),
         );
+        let handles = SessionHandles {
+            session: writer,
+            models: context.models,
+            mcp: context.mcp,
+            prefix_cache: Arc::new(agent::agent::PrefixCache::default()),
+            bash_tasks,
+            file_reads: Arc::new(file_reads),
+        };
         let resources = Arc::new(ConversationResources {
             cwd: cwd.clone(),
             disabled_modules,
-            home,
-            models,
-            mcp,
-            writer,
+            home: context.home,
+            handles,
             history_cache: Mutex::new(crate::runtime::history::HistoryProjector::default()),
             steering_inbox,
-            bash_tasks,
-            file_reads: Arc::new(file_reads),
-            prefix_cache: Arc::new(agent::agent::PrefixCache::default()),
-            interactive_ui,
+            interactive_ui: context.interactive_ui,
         });
         let evictable = Arc::new(AtomicBool::new(true));
         let actor = SessionActor::new(
             thread_id.clone(),
-            hub,
+            context.hub,
             Arc::clone(&resources),
             mailbox.clone(),
             Arc::clone(&evictable),
@@ -158,16 +161,7 @@ impl Conversation {
     }
 
     pub(crate) async fn pending_image_data(&self, image_id: &str) -> Option<String> {
-        let image = {
-            let inbox = self.resources.steering_inbox.lock().expect("turn inbox lock poisoned");
-            inbox
-                .pending()
-                .iter()
-                .filter_map(QueuedInput::user_input)
-                .flat_map(|input| &input.images)
-                .find(|image| image.attachment.id == image_id)
-                .cloned()
-        }?;
+        let image = self.resources.steering_inbox.pending_image(image_id)?;
         Some(
             tokio::task::spawn_blocking(move || image.data_url())
                 .await
@@ -180,13 +174,11 @@ impl Conversation {
             return Ok(Vec::new());
         }
         let image_ids = image_ids.to_vec();
-        let writer = Arc::clone(&self.resources.writer);
-        tokio::task::spawn_blocking(move || {
-            let writer = lock_writer(&writer);
-            image_ids.iter().map(|id| writer.data().image_attachment(id)).collect()
-        })
-        .await
-        .expect("saved image lookup completes while the runtime is running")
+        self.resources
+            .handles
+            .session
+            .read_async(move |data| image_ids.iter().map(|id| data.image_attachment(id)).collect())
+            .await
     }
 
     pub(crate) async fn answer_question(
@@ -236,7 +228,7 @@ impl Conversation {
         selection: &protocol::ModelSelection,
     ) -> Result<(), ConversationError> {
         let selection = selection.clone();
-        let models = Arc::clone(&self.resources.models);
+        let models = Arc::clone(&self.resources.handles.models);
         let (selection, context_window) = tokio::task::spawn_blocking(move || {
             models
                 .validate_selection(&selection)
@@ -250,7 +242,7 @@ impl Conversation {
     }
 
     pub(crate) fn invalidate_prefix(&self) {
-        self.resources.prefix_cache.invalidate();
+        self.resources.handles.prefix_cache.invalidate();
         let _ = self.mailbox.send(Command::Run(Box::new(|actor| {
             actor.view.context = None;
             actor.state.cancel_inspect();
@@ -313,7 +305,7 @@ impl Conversation {
     }
 
     pub(crate) fn bash_tasks(&self) -> &Arc<agent::tools::BashTasks> {
-        &self.resources.bash_tasks
+        &self.resources.handles.bash_tasks
     }
 
     async fn call<T: Send + 'static>(

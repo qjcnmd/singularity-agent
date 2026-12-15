@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+#[expect(clippy::print_stderr, reason = "codegen CLI reports errors to stderr")]
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,

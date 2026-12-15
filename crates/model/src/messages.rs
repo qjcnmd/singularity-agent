@@ -1,5 +1,8 @@
 mod stream;
+
 pub(crate) use self::stream::read_messages_sse_stream;
+#[cfg(test)]
+pub(crate) use stream::decode_messages_stream_chunks;
 
 use std::collections::HashMap;
 

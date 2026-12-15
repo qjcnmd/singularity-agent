@@ -1,7 +1,7 @@
 use super::compaction::{CompactionMode, PreRequestOutcome};
 use super::{Agent, AgentError, AgentEvent, RequestContext, Result, modules};
 use crate::request_execution::{execute_request, output_budget_tokens};
-use crate::session::{context, context::PreparedContext, with_writer_async};
+use crate::session::{context, context::PreparedContext};
 use crate::tools::ToolRegistrySnapshot;
 use model::Message;
 use model::{ModelTurnRequest, ModelTurnResponse};
@@ -29,9 +29,14 @@ impl RequestDefinitions {
 }
 
 #[derive(Clone)]
+pub(super) struct LoadedPrefix {
+    pub(super) definitions: RequestDefinitions,
+    pub(super) registry: ToolRegistrySnapshot,
+}
+
+#[derive(Clone)]
 struct LockedPrefix {
-    definitions: RequestDefinitions,
-    registry: ToolRegistrySnapshot,
+    prefix: LoadedPrefix,
     context: Vec<protocol::ContextModule>,
 }
 
@@ -76,21 +81,24 @@ impl PrefixCache {
 
 impl RequestContext {
     pub(super) async fn check_idle_cold(&mut self) -> Result<bool> {
-        let (idle_cold, idle_cleared) = with_writer_async(&self.session, |writer| {
-            let cold = context::is_session_idle_cold(writer.data(), &app_core::now_iso());
-            let cleared = if cold {
-                context::clear_idle_tool_results(writer)?
-            } else {
-                false
-            };
-            Ok((cold, cleared))
-        })
-        .await?;
+        let (idle_cold, idle_cleared) = self
+            .handles
+            .session
+            .write_async(|writer| {
+                let cold = context::is_session_idle_cold(writer.data(), &app_core::now_iso());
+                let cleared = if cold {
+                    context::clear_idle_tool_results(writer)?
+                } else {
+                    false
+                };
+                Ok((cold, cleared))
+            })
+            .await?;
         if idle_cleared {
-            self.file_reads.clear();
+            self.handles.file_reads.clear();
         }
         if idle_cold {
-            self.prefix_cache.invalidate();
+            self.handles.prefix_cache.invalidate();
         }
         Ok(idle_cold)
     }
@@ -109,63 +117,63 @@ impl RequestContext {
         let shrink = min_out.max(overflow_input_tokens / 5).max(1);
         let target_limit = window_limit.min(overflow_input_tokens.saturating_sub(shrink));
         let identity = self.model_identity();
-        let cleared = with_writer_async(&self.session, move |writer| {
-            let entry_ids = context::select_overflow_tail_clearable_entry_ids(
-                writer.data(),
-                (&identity.0, &identity.1),
-                definition_tokens,
-                target_limit,
-            );
-            if entry_ids.is_empty() {
-                return Ok(false);
-            }
-            writer.append_record(crate::session::LedgerRecord::ToolResultsCleared { entry_ids })?;
-            Ok(true)
-        })
-        .await?;
+        let cleared = self
+            .handles
+            .session
+            .write_async(move |writer| {
+                let entry_ids = context::select_overflow_tail_clearable_entry_ids(
+                    writer.data(),
+                    (&identity.0, &identity.1),
+                    definition_tokens,
+                    target_limit,
+                );
+                if entry_ids.is_empty() {
+                    return Ok(false);
+                }
+                writer.append_record(crate::session::LedgerRecord::ToolResultsCleared { entry_ids })?;
+                Ok(true)
+            })
+            .await?;
         if cleared {
-            self.file_reads.clear();
+            self.handles.file_reads.clear();
         }
         Ok(cleared)
     }
 
-    pub(super) async fn ensure_definitions(
+    pub(super) async fn ensure_prefix(
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<()> {
-        if self.definitions.is_some() {
-            return Ok(());
+    ) -> Result<&LoadedPrefix> {
+        if self.loaded.is_none() {
+            let _ = self.check_idle_cold().await?;
+            let (generation, cached) = self.handles.prefix_cache.get();
+            if let Some(locked) = cached {
+                on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
+                self.loaded = Some(locked.prefix);
+            } else {
+                let use_preloaded = self.preloaded_generation.take().is_some_and(|pre| pre == generation);
+                let (prefix, context) = self.load_prefix(use_preloaded, cancellation).await?;
+                self.handles.prefix_cache.set(
+                    generation,
+                    LockedPrefix {
+                        prefix: prefix.clone(),
+                        context: context.clone(),
+                    },
+                );
+                on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context }));
+                self.loaded = Some(prefix);
+            }
         }
-        let _ = self.check_idle_cold().await?;
-        let (generation, cached) = self.prefix_cache.get();
-        if let Some(locked) = cached {
-            on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
-            self.registry = locked.registry;
-            self.definitions = Some(locked.definitions);
-            return Ok(());
-        }
-        let use_preloaded = self.preloaded_generation.take().is_some_and(|pre| pre == generation);
-        let (definitions, context) = self.load_definitions(use_preloaded, cancellation).await?;
-        self.prefix_cache.set(
-            generation,
-            LockedPrefix {
-                definitions: definitions.clone(),
-                registry: self.registry.clone(),
-                context: context.clone(),
-            },
-        );
-        on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context }));
-        self.definitions = Some(definitions);
-        Ok(())
+        Ok(self.loaded_prefix())
     }
 
-    pub(super) async fn load_definitions(
+    async fn load_prefix(
         &mut self,
         use_preloaded: bool,
         cancellation: &CancellationToken,
-    ) -> Result<(RequestDefinitions, Vec<protocol::ContextModule>)> {
-        let cwd = with_writer_async(&self.session, |writer| Ok(writer.data().cwd().to_path_buf())).await?;
+    ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
+        let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
         if !use_preloaded {
             let instruction_cwd = cwd.clone();
             let instruction_home = self.config.instruction_home.clone();
@@ -179,20 +187,20 @@ impl RequestContext {
         let assembly = modules::load(
             &cwd,
             &self.config,
-            std::sync::Arc::clone(&self.models),
-            &self.mcp,
+            std::sync::Arc::clone(&self.handles.models),
+            &self.handles.mcp,
             Some(self.context_window()),
             cancellation,
         )
         .await?;
         let tools = assembly.registry.provider_schemas();
         let definitions = RequestDefinitions::new(assembly.messages, tools);
-        self.registry = assembly.registry;
-        Ok((definitions, assembly.modules))
+        let prefix = LoadedPrefix { definitions, registry: assembly.registry };
+        Ok((prefix, assembly.modules))
     }
 
-    pub(super) fn request_definitions(&self) -> &RequestDefinitions {
-        self.definitions.as_ref().expect("definitions are loaded before model requests")
+    pub(super) fn loaded_prefix(&self) -> &LoadedPrefix {
+        self.loaded.as_ref().expect("prefix is loaded before model requests")
     }
 
     async fn request_response(
@@ -201,37 +209,14 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> std::result::Result<(ModelTurnResponse, String, String), (AgentError, u64)> {
-        let definitions = self.request_definitions();
-        let tools = definitions.tools.clone();
-        let mut messages = definitions.messages.clone();
-        let model = self.provider.model_configuration();
-        let mut image_cache = std::mem::take(&mut self.image_cache);
-        let (image_cache, result) = tokio::task::spawn_blocking(move || {
-            let input_tokens = prepared.input_tokens;
-            messages.extend(prepared.messages);
-            let result = context::load_images(&mut messages, &prepared.image_directory, &mut image_cache)
-                .map(|images| {
-                    image_cache.retain(|id, _| images.contains_key(id));
-                    (
-                        ModelTurnRequest {
-                            messages,
-                            images,
-                            tools,
-                            max_output_tokens: output_budget_tokens(model, input_tokens),
-                            prompt_cache_key: Some(prepared.session_id),
-                        },
-                        input_tokens,
-                    )
-                });
-            (image_cache, result)
-        })
-        .await
-        .expect("context worker completes while the runtime is running");
-        self.image_cache = image_cache;
-        let (request, input_tokens) = result.map_err(|error| (AgentError::from(error), 0))?;
+        let loaded = self.loaded.as_ref().expect("prefix is loaded before model requests");
+        let (request, input_tokens) =
+            build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
+                .await
+                .map_err(|error| (AgentError::from(error), 0))?;
         execute_request(
             &self.provider,
-            &self.session,
+            &self.handles.session,
             &request,
             on_event,
             cancellation,
@@ -240,6 +225,40 @@ impl RequestContext {
         .await
         .map_err(|error| (error, input_tokens))
     }
+}
+
+async fn build_turn_request(
+    loaded: &LoadedPrefix,
+    prepared: PreparedContext,
+    model: model::ModelConfigurationSnapshot,
+    image_cache: &mut std::collections::HashMap<String, std::sync::Arc<str>>,
+) -> std::io::Result<(ModelTurnRequest, u64)> {
+    let tools = loaded.definitions.tools.clone();
+    let mut messages = loaded.definitions.messages.clone();
+    let mut owned_cache = std::mem::take(image_cache);
+    let (returned_cache, result) = tokio::task::spawn_blocking(move || {
+        let input_tokens = prepared.input_tokens;
+        messages.extend(prepared.messages);
+        let result =
+            context::load_images(&mut messages, &prepared.image_directory, &mut owned_cache).map(|images| {
+                owned_cache.retain(|id, _| images.contains_key(id));
+                (
+                    ModelTurnRequest {
+                        messages,
+                        images,
+                        tools,
+                        max_output_tokens: output_budget_tokens(model, input_tokens),
+                        prompt_cache_key: Some(prepared.session_id),
+                    },
+                    input_tokens,
+                )
+            });
+        (owned_cache, result)
+    })
+    .await
+    .expect("context worker completes while the runtime is running");
+    *image_cache = returned_cache;
+    result
 }
 
 impl Agent {
@@ -281,7 +300,7 @@ impl Agent {
                 Err((error, _)) => return Err(error),
             };
         tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
-        let definition_tokens = self.requests.request_definitions().estimated_tokens;
+        let definition_tokens = self.requests.loaded_prefix().definitions.estimated_tokens;
         let compacted = match self
             .requests
             .compact_now(on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })

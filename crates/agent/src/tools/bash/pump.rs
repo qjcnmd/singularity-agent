@@ -50,52 +50,27 @@ impl OutputStreams {
     }
 }
 
-struct OutputReader<R> {
-    reader: R,
-    stream: &'static str,
+struct TerminalStripper {
     decoder: Utf8Decoder,
     terminal: vte::Parser,
     /// The terminal parser leaves its ground state only on ESC, so this stays true until one reaches it.
     ground: bool,
-    buffer: Vec<u8>,
-    closed: bool,
 }
 
-impl<R: AsyncRead + Unpin> OutputReader<R> {
-    fn new(reader: R, stream: &'static str) -> Self {
+impl Default for TerminalStripper {
+    fn default() -> Self {
         Self {
-            reader,
-            stream,
             decoder: Utf8Decoder::default(),
             terminal: vte::Parser::new(),
             ground: true,
-            buffer: vec![0; PIPE_BUFFER_BYTES],
-            closed: false,
         }
     }
+}
 
-    async fn next(&mut self) -> Option<io::Result<String>> {
-        while !self.closed {
-            match self.reader.read(&mut self.buffer).await {
-                Ok(read) => {
-                    self.closed = read == 0;
-                    let text = self.decoder.decode(&self.buffer[..read], self.closed);
-                    let plain = self.strip_terminal(text);
-                    if !plain.is_empty() {
-                        return Some(Ok(plain));
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    self.closed = true;
-                    return Some(Err(io::Error::new(
-                        error.kind(),
-                        format!("failed to read {}: {error}", self.stream),
-                    )));
-                }
-            }
-        }
-        None
+impl TerminalStripper {
+    fn push_bytes(&mut self, bytes: &[u8], eof: bool) -> String {
+        let text = self.decoder.decode(bytes, eof);
+        self.strip_terminal(text)
     }
 
     fn strip_terminal(&mut self, text: String) -> String {
@@ -123,6 +98,60 @@ impl<R: AsyncRead + Unpin> OutputReader<R> {
         self.terminal.advance(&mut plain, text.as_bytes());
         plain.0
     }
+}
+
+struct OutputReader<R> {
+    reader: R,
+    stream: &'static str,
+    stripper: TerminalStripper,
+    buffer: Vec<u8>,
+    closed: bool,
+}
+
+impl<R: AsyncRead + Unpin> OutputReader<R> {
+    fn new(reader: R, stream: &'static str) -> Self {
+        Self {
+            reader,
+            stream,
+            stripper: TerminalStripper::default(),
+            buffer: vec![0; PIPE_BUFFER_BYTES],
+            closed: false,
+        }
+    }
+
+    async fn next(&mut self) -> Option<io::Result<String>> {
+        while !self.closed {
+            match self.reader.read(&mut self.buffer).await {
+                Ok(read) => {
+                    self.closed = read == 0;
+                    let plain = self.stripper.push_bytes(&self.buffer[..read], self.closed);
+                    if !plain.is_empty() {
+                        return Some(Ok(plain));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.closed = true;
+                    return Some(Err(io::Error::new(
+                        error.kind(),
+                        format!("failed to read {}: {error}", self.stream),
+                    )));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+pub(in crate::tools) fn strip_stream_bytes(chunks: &[&[u8]]) -> String {
+    let mut stripper = TerminalStripper::default();
+    let mut out = String::new();
+    for chunk in chunks {
+        out.push_str(&stripper.push_bytes(chunk, false));
+    }
+    out.push_str(&stripper.push_bytes(&[], true));
+    out
 }
 
 #[derive(Default)]

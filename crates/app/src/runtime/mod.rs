@@ -2,4 +2,4 @@ mod conversation;
 
 mod history;
 
-pub(crate) use conversation::{Conversation, ConversationError};
+pub(crate) use conversation::{Conversation, ConversationContext, ConversationError};

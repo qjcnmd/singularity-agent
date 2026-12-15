@@ -294,12 +294,13 @@ impl AppServer {
         Conversation::new(
             session,
             file_reads,
-            self.home.clone(),
-            Arc::clone(&self.models),
-            Arc::clone(&self.mcp),
-            self.hub.revision(),
-            Arc::clone(&self.hub),
-            self.interactive_ui,
+            crate::runtime::ConversationContext {
+                home: self.home.clone(),
+                models: Arc::clone(&self.models),
+                mcp: Arc::clone(&self.mcp),
+                hub: Arc::clone(&self.hub),
+                interactive_ui: self.interactive_ui,
+            },
         )
     }
 

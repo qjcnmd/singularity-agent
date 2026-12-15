@@ -359,6 +359,13 @@ impl MatchCache<'_> {
     }
 }
 
+struct EditTarget<'a> {
+    old: &'a str,
+    replace_all: bool,
+    index: usize,
+    path: &'a str,
+}
+
 fn find_matches<'a>(
     view: &'a str,
     old: &str,
@@ -395,12 +402,13 @@ fn find_matches<'a>(
     if !old.chars().any(|ch| !ch.is_whitespace()) {
         return Err(not_found_error(view, old, index, path, &mut cache.lines));
     }
+    let target = EditTarget { old, replace_all, index, path };
     for (unicode, label) in [
         (false, "ignoring trailing whitespace"),
         (true, "normalizing Unicode punctuation/spaces"),
     ] {
         let normalized = cache.normalized(view, unicode);
-        let plans = find_normalized_matches(view, normalized, old, unicode, replace_all, label, index, path)?;
+        let plans = find_normalized_matches(view, normalized, &target, unicode, label)?;
         if !plans.is_empty() {
             return Ok(plans);
         }
@@ -413,20 +421,14 @@ fn find_matches<'a>(
     Err(not_found_error(view, old, index, path, &mut cache.lines))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal match helper keeps view/normalization state explicit"
-)]
 fn find_normalized_matches(
     view: &str,
     normalized: &NormalizedView,
-    old: &str,
+    target: &EditTarget<'_>,
     unicode: bool,
-    replace_all: bool,
     mode_label: &str,
-    index: usize,
-    path: &str,
 ) -> Result<Vec<MatchPlan>, String> {
+    let EditTarget { old, replace_all, index, path } = *target;
     let (norm_old, _, _) = normalize_with_map(old, unicode);
     if !norm_old.chars().any(|ch| !ch.is_whitespace()) {
         return Ok(Vec::new());
@@ -487,7 +489,7 @@ fn normalize_char(ch: char, unicode: bool) -> char {
     }
 }
 
-fn normalize_with_map(text: &str, unicode: bool) -> (String, Vec<usize>, Vec<usize>) {
+pub(super) fn normalize_with_map(text: &str, unicode: bool) -> (String, Vec<usize>, Vec<usize>) {
     let mut norm = String::with_capacity(text.len());
     let mut byte_start = Vec::with_capacity(text.len() + 1);
     let mut byte_end = Vec::with_capacity(text.len() + 1);

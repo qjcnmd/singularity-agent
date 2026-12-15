@@ -6,7 +6,7 @@ mod workspace;
 
 pub use project_instructions::{InstructionFile, PROJECT_INSTRUCTIONS_FILE_NAME, load_agent_instructions};
 pub use user_home::resolve_home;
-pub use workspace::{canonicalize_workspace, same_saved_path, workspace_key};
+pub use workspace::{WorkspaceKey, canonicalize_workspace, workspace_key};
 
 pub(crate) const PROJECT_ROOT_MARKER: &str = ".git";
 

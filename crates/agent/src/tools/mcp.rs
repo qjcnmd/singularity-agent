@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use mcp::McpTool;
 use serde::Deserialize;
@@ -211,14 +210,17 @@ pub(super) async fn execute(
     tokio::task::spawn_blocking(move || {
         let mut execution = match result {
             Ok(result) => {
-                let mut execution = ToolExecution::text(result.content);
-                execution.is_error = result.is_error;
+                let mut execution = if result.is_error {
+                    ToolExecution::error(result.content)
+                } else {
+                    ToolExecution::text(result.content)
+                };
                 for data in result.images {
                     match InputImage::from_base64(format!("{}.image", tool.name), &data) {
-                        Ok(image) => execution.images.push(image),
+                        Ok(image) => execution.push_image(image),
                         Err(error) => {
-                            let _ = write!(execution.content, "\n\nMCP 图片无效：{error}");
-                            execution.is_error = true;
+                            execution.append_content(&format!("\n\nMCP 图片无效：{error}"));
+                            execution.mark_error();
                         }
                     }
                 }
@@ -226,7 +228,8 @@ pub(super) async fn execute(
             }
             Err(error) => error_result(error.to_string()),
         };
-        execution.content = super::output::format_head_tail_bounded(&execution.content, &output_directory);
+        let bounded = super::output::format_head_tail_bounded(execution.content(), &output_directory);
+        execution.replace_content(bounded);
         execution
     })
     .await

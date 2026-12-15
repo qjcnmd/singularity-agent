@@ -6,6 +6,6 @@ mod spec;
 mod tasks;
 
 #[cfg(test)]
-pub(super) use result::output_text;
-pub(crate) use spec::{BashArgs, TaskAction, spec};
+pub(super) use pump::strip_stream_bytes;
+pub(crate) use spec::{BashArgs, BashCommand, spec};
 pub use tasks::{BashTaskUpdate, BashTasks};

@@ -5,10 +5,10 @@ use std::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedSkill {
-    pub name: String,
-    pub path: String,
-    pub content: String,
+struct LoadedSkill {
+    name: String,
+    path: String,
+    content: String,
 }
 
 #[derive(Debug, Clone)]
@@ -17,7 +17,7 @@ pub struct UserInput {
     pub images: Vec<crate::image::InputImage>,
     pub files: Vec<String>,
     pub annotations: Vec<protocol::MessageAnnotation>,
-    pub skills: Vec<LoadedSkill>,
+    skills: Vec<LoadedSkill>,
 }
 
 impl UserInput {
@@ -359,36 +359,73 @@ impl QueuedInput {
 }
 
 #[derive(Debug, Default)]
-pub struct SteeringInbox {
+struct SteeringInbox {
     entries: VecDeque<QueuedInput>,
 }
 
-impl SteeringInbox {
-    pub fn cancel(&mut self) {
-        self.entries.retain(|entry| entry.user_input().is_none());
+#[derive(Debug, Clone, Default)]
+pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>);
+
+impl SteeringInboxHandle {
+    pub fn enqueue(&self, request: QueuedInput) {
+        self.lock().entries.push_back(request);
     }
 
-    pub fn enqueue(&mut self, request: QueuedInput) {
-        self.entries.push_back(request);
+    pub fn cancel(&self) {
+        self.lock().entries.retain(|entry| entry.user_input().is_none());
     }
 
-    pub fn pending(&self) -> &VecDeque<QueuedInput> {
-        &self.entries
+    pub fn clear(&self) {
+        self.lock().entries.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().entries.is_empty()
+    }
+
+    pub fn has_user_input(&self) -> bool {
+        self.lock().entries.iter().any(|entry| entry.user_input().is_some())
+    }
+
+    pub fn pending_messages(&self) -> Vec<protocol::PendingUserMessage> {
+        self.lock()
+            .entries
+            .iter()
+            .filter_map(|request| {
+                request.user_input().map(|input| protocol::PendingUserMessage {
+                    item_id: request.item_id(),
+                    text: input.text.clone(),
+                    images: input.images.iter().map(|image| image.attachment.clone()).collect(),
+                    files: input.files.clone(),
+                    annotations: input.annotations.clone(),
+                    skills: input.skill_references(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn pending_image(&self, image_id: &str) -> Option<crate::image::InputImage> {
+        self.lock()
+            .entries
+            .iter()
+            .filter_map(QueuedInput::user_input)
+            .flat_map(|input| &input.images)
+            .find(|image| image.attachment.id == image_id)
+            .cloned()
     }
 
     pub(super) fn next(&self) -> Option<QueuedInput> {
-        self.entries.front().cloned()
+        self.lock().entries.front().cloned()
     }
 
-    pub(super) fn confirm_saved(&mut self, message_id: &str) {
-        if self.entries.front().is_some_and(|entry| entry.message_id == message_id) {
-            self.entries.pop_front();
+    pub(super) fn confirm_saved(&self, message_id: &str) {
+        let mut inbox = self.lock();
+        if inbox.entries.front().is_some_and(|entry| entry.message_id == message_id) {
+            inbox.entries.pop_front();
         }
     }
-}
 
-pub type SteeringInboxHandle = Arc<Mutex<SteeringInbox>>;
-
-pub(super) fn lock_inbox(queue: &Mutex<SteeringInbox>) -> std::sync::MutexGuard<'_, SteeringInbox> {
-    queue.lock().expect("turn inbox lock poisoned")
+    fn lock(&self) -> std::sync::MutexGuard<'_, SteeringInbox> {
+        self.0.lock().expect("turn inbox lock poisoned")
+    }
 }

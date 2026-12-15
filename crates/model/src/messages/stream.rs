@@ -414,3 +414,16 @@ fn block_index(payload: &Value) -> Result<u64, ProviderError> {
 fn provider_messages_stream_malformed_error(reason: &'static str) -> ProviderError {
     provider_stream_malformed_error(MALFORMED_STREAM_MESSAGE, reason)
 }
+
+#[cfg(test)]
+pub(crate) fn decode_messages_stream_chunks(
+    chunks: &[&[u8]],
+    config: &ProviderConfig,
+    selection: &SelectedModel,
+    endpoint: &str,
+) -> ModelTurnResponse {
+    let mut noop = |_| {};
+    let mut decoder = MessagesSseDecoder::new(&mut noop, &config.api_key);
+    let result = crate::transport::stream::drive_sse_decoder_chunks(chunks, &mut decoder);
+    decoder.finish(result, config, selection, endpoint)
+}
