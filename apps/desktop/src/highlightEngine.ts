@@ -31,7 +31,7 @@ const LANGUAGE_LOADERS: Record<LanguageId, LanguageLoader> = {
   diff: () => import('@shikijs/langs/diff'),
 }
 
-export type Highlighter = Awaited<ReturnType<typeof import('@shikijs/core')['createHighlighterCore']>>
+type Highlighter = Awaited<ReturnType<typeof import('@shikijs/core')['createHighlighterCore']>>
 
 export interface StreamGrammarState {
   lang: LanguageId

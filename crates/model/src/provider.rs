@@ -57,10 +57,10 @@ pub(crate) fn reasoning_wire_decision(selection: &SelectedModel) -> ReasoningWir
 }
 
 pub(crate) fn image_data_url<'a>(
-    images: &'a HashMap<String, String>,
+    images: &'a HashMap<String, std::sync::Arc<str>>,
     image_id: &str,
 ) -> Result<&'a str, ProviderError> {
-    images.get(image_id).map(String::as_str).ok_or_else(|| {
+    images.get(image_id).map(AsRef::as_ref).ok_or_else(|| {
         ProviderError::new(ModelErrorKind::Other, format!("missing image data for attachment {image_id}"))
     })
 }

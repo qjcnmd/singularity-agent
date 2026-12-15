@@ -158,17 +158,16 @@ export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resi
     === (next.activeFileTab !== null && next.fileTabs.some(item => item.id === next.activeFileTab))
   ))
   const isOpen = hasActive.activeFileTab !== null && hasActive.fileTabs.some(item => item.id === hasActive.activeFileTab)
+  const visible = isOpen && !hiddenForDrawer
   useEffect(() => {
-    if (!isOpen || hiddenForDrawer) return
+    if (!visible) return
     if (document.activeElement?.closest('.file-panel-shell')) return
     const raf = requestAnimationFrame(() => {
       if (document.activeElement?.closest('.file-panel-shell')) return
       document.querySelector<HTMLElement>('.file-panel [role="tab"][aria-selected="true"], .file-panel button:not(:disabled)')?.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(raf)
-    // Only recover focus on first lazy mount when app.tsx's rAF fired before the chunk loaded.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [visible])
   if (!isOpen) return <div className="file-panel-shell is-collapsed" aria-hidden="true" inert />
   return (
     <div

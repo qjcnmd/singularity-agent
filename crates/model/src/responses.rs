@@ -245,7 +245,7 @@ fn parse_responses_message_content(content: Option<&Value>) -> Result<(String, b
 
 pub(crate) fn openai_responses_input(
     messages: &[Message],
-    images: &std::collections::HashMap<String, String>,
+    images: &std::collections::HashMap<String, std::sync::Arc<str>>,
     selection: &SelectedModel,
     provider_name: &str,
     endpoint: &str,
@@ -354,7 +354,7 @@ fn has_replayable_reasoning(metadata: Option<&ProviderBlockMetadata>) -> bool {
 
 fn responses_content(
     message: &Message,
-    images: &std::collections::HashMap<String, String>,
+    images: &std::collections::HashMap<String, std::sync::Arc<str>>,
     is_tool_error: bool,
 ) -> Result<Value, ProviderError> {
     let text = message.content_text();

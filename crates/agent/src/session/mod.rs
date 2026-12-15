@@ -3,6 +3,8 @@ pub(crate) mod compaction;
 pub(crate) mod context;
 mod format;
 mod manager;
+#[cfg(test)]
+mod property_tests;
 mod search;
 mod store;
 

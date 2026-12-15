@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect } from 'react'
 import { ChevronRight, FileDiff } from 'lucide-react'
 import { appStore, useAppStore, type AppState } from '../appStore'
-import { sessionBackgroundTasks } from '../sessionState'
+import { runningTaskCount } from '../sessionState'
 import { formatSessionMetrics } from '../timeline'
 import { latestTodos, todoProgress } from '../todos'
 import { BackgroundTasks } from './BackgroundTasks'
@@ -33,12 +33,6 @@ function latestTodoItem(facts: NonNullable<AppState['session']>['facts'] | undef
   return undefined
 }
 
-function runningTaskCount(state: Pick<AppState, 'liveSessions' | 'selectedSessionId'>): number {
-  return sessionBackgroundTasks(state.liveSessions, state.selectedSessionId)
-    .filter(task => task.state.status === 'running')
-    .length
-}
-
 function formatCompactDiff(count: number): string {
   if (count < 10_000) return String(count)
   const k = count / 1000
@@ -54,7 +48,7 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
     && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
     && a.session?.runtime.modelUsage === b.session?.runtime.modelUsage
     && latestTodoItem(a.session?.facts) === latestTodoItem(b.session?.facts)
-    && runningTaskCount(a) === runningTaskCount(b)
+    && runningTaskCount(a.liveSessions, a.selectedSessionId) === runningTaskCount(b.liveSessions, b.selectedSessionId)
 }
 
 export const RightInspector = memo(function RightInspector({
@@ -78,7 +72,7 @@ export const RightInspector = memo(function RightInspector({
   const hasFileTabs = workspaceFileTabs.length > 0
   const todos = state.selectedSessionId ? latestTodos(state.session?.facts) : []
   const { done: todosDone, total: todosTotal } = todoProgress(todos)
-  const running = state.selectedSessionId ? runningTaskCount(state) : 0
+  const running = runningTaskCount(state.liveSessions, state.selectedSessionId)
   const sessionMetrics = state.selectedSessionId ? formatSessionMetrics(state.session?.runtime.modelUsage) : ''
 
   const close = useCallback(() => {

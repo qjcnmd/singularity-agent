@@ -11,11 +11,18 @@ export function sessionBackgroundTasks(
   return sessionId ? liveSessions[sessionId]?.backgroundTasks ?? emptyTasks : emptyTasks
 }
 
+export function runningTaskCount(
+  liveSessions: SyncState['liveSessions'],
+  sessionId: string | null | undefined,
+): number {
+  return sessionBackgroundTasks(liveSessions, sessionId).filter(task => task.state.status === 'running').length
+}
+
 export function hasRunningBackgroundTask(
   liveSessions: SyncState['liveSessions'],
   sessionId: string | null | undefined,
 ): boolean {
-  return sessionBackgroundTasks(liveSessions, sessionId).some(task => task.state.status === 'running')
+  return runningTaskCount(liveSessions, sessionId) > 0
 }
 
 export function contextUsageStats(usage: ContextUsage | null | undefined): {

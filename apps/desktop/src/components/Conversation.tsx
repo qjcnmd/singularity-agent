@@ -190,7 +190,7 @@ export function Conversation({ state, items }: Props) {
     } else {
       node.scrollTop = target
     }
-    observedTop.current = target
+    observedTop.current = node.scrollTop
     updateScrollState(node)
   }, [clearSmoothScroll, reduced, updateScrollState])
   useLayoutEffect(() => () => {
@@ -349,9 +349,9 @@ export function Conversation({ state, items }: Props) {
     }, 400)
   }, [cancelAnchorScan, clearSmoothScroll, followLatest, updateScrollState])
 
-  const scheduleAnchorScan = useCallback((node: HTMLDivElement) => {
+  const scheduleAnchorScan = useCallback((node: HTMLDivElement, forceDetach = false) => {
     const revision = appStore.viewportAnchorRevision
-    if (anchorFrame.current && anchorRevision.current === revision) return
+    if (!forceDetach && anchorFrame.current && anchorRevision.current === revision) return
     cancelAnchorScan()
     anchorRevision.current = revision
     anchorFrame.current = requestAnimationFrame(() => {
@@ -361,7 +361,7 @@ export function Conversation({ state, items }: Props) {
         || appStore.viewportAnchorRevision !== revision) return
       const children = conversationDocument.children
       const top = node.scrollTop
-      if (node.scrollHeight - node.clientHeight - top < 32) {
+      if (!forceDetach && node.scrollHeight - node.clientHeight - top < 32) {
         if (performance.now() >= disclosurePause.current) appStore.setViewportAnchor(defaultAnchor())
         return
       }
@@ -397,15 +397,17 @@ export function Conversation({ state, items }: Props) {
     updateScrollState(node)
     const anchor = appStore.viewportAnchor()
     const floor = Math.max(0, node.scrollHeight - node.clientHeight)
-    const movedByReader = Math.abs(node.scrollTop - Math.min(observedTop.current, floor)) > 0.5
+    const previousTop = Math.min(observedTop.current, floor)
+    const movedByReader = Math.abs(node.scrollTop - previousTop) > 1
+    const scrollingUp = node.scrollTop < previousTop - 1
     observedTop.current = node.scrollTop
     if (!movedByReader) return
-    if (floor - node.scrollTop < 32) {
+    if (!scrollingUp && floor - node.scrollTop < 32) {
       cancelAnchorScan()
       if (anchor.mode !== 'following') appStore.setViewportAnchor(defaultAnchor())
       return
     }
-    scheduleAnchorScan(node)
+    scheduleAnchorScan(node, scrollingUp)
   }
 
   const returnToLatest = () => {
@@ -418,10 +420,14 @@ export function Conversation({ state, items }: Props) {
     node.focus({ preventScroll: true })
   }
 
-  const interruptFollow = useCallback(() => {
+  const interruptFollow = useCallback((movingUp = false) => {
     clearSmoothScroll()
     const node = viewport.current
     if (!node) return
+    if (movingUp) {
+      if (node.scrollHeight > node.clientHeight + 1) scheduleAnchorScan(node, true)
+      return
+    }
     if (node.scrollHeight - node.clientHeight - node.scrollTop < 32) return
     scheduleAnchorScan(node)
   }, [clearSmoothScroll, scheduleAnchorScan])
@@ -472,7 +478,7 @@ export function Conversation({ state, items }: Props) {
   }
 
   return (
-    <div className="conversation-surface" ref={surface}><div className="conversation-scroll" ref={viewport} tabIndex={0} aria-label="任务内容" onScroll={onScroll} onWheel={interruptFollow} onTouchStart={interruptFollow} onPointerDown={interruptFollow} onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) interruptFollow() }}>
+    <div className="conversation-surface" ref={surface}><div className="conversation-scroll" ref={viewport} tabIndex={0} aria-label="任务内容" onScroll={onScroll} onWheel={event => interruptFollow(event.deltaY < 0)} onTouchStart={() => interruptFollow()} onPointerDown={() => interruptFollow()} onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) interruptFollow(['ArrowUp', 'PageUp', 'Home'].includes(event.key)) }}>
       <div key={sessionId} ref={documentNode} className="conversation-document">
         {topSpacer > 0 && <div className="timeline-spacer" style={{ height: topSpacer }} aria-hidden="true" />}
         {visibleItems.map(item => (
