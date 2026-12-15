@@ -201,8 +201,12 @@ pub(super) fn desktop_flushed(state: State<'_, Bridge>, id: u32) {
 }
 
 #[tauri::command]
-pub(super) async fn desktop_reload(window: WebviewWindow) -> Result<(), String> {
-    reload(&window).await.map_err(|error| error.to_string())
+pub(super) fn desktop_reload(window: WebviewWindow) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = reload(&window).await {
+            tracing::warn!(%error, "could not reload desktop window");
+        }
+    });
 }
 
 pub(super) async fn reload(window: &WebviewWindow) -> tauri::Result<()> {
