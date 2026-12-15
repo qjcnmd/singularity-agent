@@ -39,6 +39,7 @@ export function acceptExecutionEvent(facts: ThreadTurn[], event: TurnEventEnvelo
   }
   if (index < 0) return facts
   let turn = facts[index]
+  if (turn === undefined) return facts
   switch (event.method) {
     case 'turn/started': turn = { ...turn, status: 'running', startedAt: event.params.startedAt }; break
     case 'item/updated': turn = upsert(turn, event.params.item); break

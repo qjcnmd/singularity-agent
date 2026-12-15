@@ -24,7 +24,7 @@ type DiffLine = { kind: 'context' | 'added' | 'deleted'; number: number; text: s
 type DiffHunk = { lines: DiffLine[] }
 
 function parseEditDiff(output: string) {
-  const [summary, ...lines] = output.split('\n')
+  const [summary = '', ...lines] = output.split('\n')
   const counts = parseDiffSummary(summary)
   if (!counts) return null
   let oldLine = 0

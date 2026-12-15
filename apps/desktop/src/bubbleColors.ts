@@ -25,6 +25,7 @@ export const defaultAccentColor = 'blue' as const
 
 export function bubbleVariables(accentColor: string): Record<string, string> {
   const chosen = palette.find(color => color.id === accentColor) ?? palette[0]
+  if (!chosen) return { '--accent': '#1783ff', '--ink-on-accent': '#ffffff' }
   return {
     '--accent': chosen.solid,
     '--ink-on-accent': chosen.ink,

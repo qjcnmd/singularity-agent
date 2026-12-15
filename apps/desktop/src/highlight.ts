@@ -32,10 +32,12 @@ function appendPlainTail(baseLines: HighlightLine[], tail: string): HighlightLin
     return parts.map(part => (part ? [{ content: part }] : []))
   }
   const next = baseLines.slice()
-  const last = next[next.length - 1]
-  if (parts[0]) next[next.length - 1] = [...last, { content: parts[0] }]
+  const last = next[next.length - 1] ?? []
+  const head = parts[0]
+  if (head) next[next.length - 1] = [...last, { content: head }]
   for (let i = 1; i < parts.length; i += 1) {
-    next.push(parts[i] ? [{ content: parts[i] }] : [])
+    const part = parts[i]
+    next.push(part ? [{ content: part }] : [])
   }
   return next
 }

@@ -78,9 +78,9 @@ const LANGUAGE_ALIASES: Record<string, LanguageId> = {
 }
 
 export function languageIdFor(language: string): LanguageId | 'text' {
-  const name = language.trim().split(/\s+/)[0].toLowerCase()
+  const name = (language.trim().split(/\s+/)[0] ?? '').toLowerCase()
   if (LANGUAGE_ID_SET.has(name)) return name as LanguageId
-  return Object.hasOwn(LANGUAGE_ALIASES, name) ? LANGUAGE_ALIASES[name] : 'text'
+  return Object.hasOwn(LANGUAGE_ALIASES, name) ? (LANGUAGE_ALIASES[name] ?? 'text') : 'text'
 }
 
 export function unpackTokens(packed: PackedHighlight): HighlightLine[] {

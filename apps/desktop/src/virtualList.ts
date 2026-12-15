@@ -20,7 +20,7 @@ export function computeVariableRange(
   let hi = count
   while (lo < hi) {
     const mid = (lo + hi) >> 1
-    if (offsets[mid + 1] <= minY) lo = mid + 1
+    if ((offsets[mid + 1] ?? 0) <= minY) lo = mid + 1
     else hi = mid
   }
   const start = lo
@@ -29,7 +29,7 @@ export function computeVariableRange(
   hi = count
   while (lo < hi) {
     const mid = (lo + hi) >> 1
-    if (offsets[mid] < maxY) lo = mid + 1
+    if ((offsets[mid] ?? 0) < maxY) lo = mid + 1
     else hi = mid
   }
   return { start, end: Math.max(start, Math.min(count, lo)) }

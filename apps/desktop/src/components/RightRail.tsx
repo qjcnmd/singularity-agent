@@ -33,10 +33,12 @@ function resolveInspectorCwd(state: Pick<InspectorState, 'bootstrap' | 'selected
 function latestTodoItem(facts: NonNullable<AppState['session']>['facts'] | undefined) {
   if (!facts) return undefined
   for (let t = facts.length - 1; t >= 0; t -= 1) {
-    const items = facts[t].items
+    const turn = facts[t]
+    if (!turn) continue
+    const items = turn.items
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const item = items[i]
-      if (item.type === 'tool' && item.name === 'todo' && item.status === 'completed' && !item.result?.isError) return item
+      if (item?.type === 'tool' && item.name === 'todo' && item.status === 'completed' && !item.result?.isError) return item
     }
   }
   return undefined

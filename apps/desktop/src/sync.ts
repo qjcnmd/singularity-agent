@@ -300,15 +300,18 @@ export function reduceUnread(
     for (const id in next) {
       if (id === selected || unread.has(id)) continue
       const prev = previous[id]
-      if (next[id].phase === 'idle' && prev !== undefined && prev.phase !== 'idle') { dirty = true; break }
+      const current = next[id]
+      if (current?.phase === 'idle' && prev !== undefined && prev.phase !== 'idle') { dirty = true; break }
     }
   }
   if (!dirty) return unread
   const result = new Set(unread)
   for (const id in next) {
     const runtime = next[id]
+    if (runtime === undefined) continue
+    const prev = previous[id]
     if (runtime.phase !== 'idle') result.delete(id)
-    else if (previous[id] !== undefined && previous[id].phase !== 'idle' && id !== selected) result.add(id)
+    else if (prev !== undefined && prev.phase !== 'idle' && id !== selected) result.add(id)
   }
   for (const id of result) if (next[id] === undefined) result.delete(id)
   if (selected !== null) result.delete(selected)

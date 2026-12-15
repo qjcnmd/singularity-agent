@@ -153,7 +153,7 @@ function renderMarkdown(text: string, katex: KatexRenderer | undefined) {
         if (Object.hasOwn(urlAttributes, key) && Object.hasOwn(node.properties, key)) {
           const value = node.properties[key]
           const test = urlAttributes[key]
-          if (test === null || test.includes(node.tagName)) {
+          if (test === null || test?.includes(node.tagName)) {
             node.properties[key] = defaultUrlTransform(String(value || ''))
           }
         }
@@ -268,10 +268,10 @@ function StreamingText({ text }: { text: string }) {
       setState(prev => {
         if (prev.chunks.length === 0) return prev
         let split = 0
-        while (split < prev.chunks.length && prev.chunks[split].expiresAt <= now) split += 1
+        while (split < prev.chunks.length && (prev.chunks[split]?.expiresAt ?? Infinity) <= now) split += 1
         if (split === 0) return prev
         let settled = prev.settled
-        for (let i = 0; i < split; i += 1) settled += prev.chunks[i].text
+        for (let i = 0; i < split; i += 1) settled += prev.chunks[i]?.text ?? ''
         return { ...prev, settled, chunks: prev.chunks.slice(split) }
       })
     }, delay)

@@ -9,10 +9,12 @@ import { LoaderCircle } from 'lucide-react'
 function latestCompaction(facts: NonNullable<AppState['session']>['facts'] | undefined) {
   if (!facts) return undefined
   for (let turnIndex = facts.length - 1; turnIndex >= 0; turnIndex--) {
-    const items = facts[turnIndex].items
+    const turn = facts[turnIndex]
+    if (!turn) continue
+    const items = turn.items
     for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex--) {
       const item = items[itemIndex]
-      if (item.type === 'compaction' || item.type === 'compaction_result') return item
+      if (item && (item.type === 'compaction' || item.type === 'compaction_result')) return item
     }
   }
   return undefined

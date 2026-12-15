@@ -99,7 +99,7 @@ export function navigateList(key: string, buttons: HTMLElement[]): boolean {
   else if (key === 'End') next = buttons.length - 1
   else if (index < 0) next = key === 'ArrowDown' ? 0 : buttons.length - 1
   else next = (index + (key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
-  buttons[next].focus()
+  buttons[next]?.focus()
   return true
 }
 

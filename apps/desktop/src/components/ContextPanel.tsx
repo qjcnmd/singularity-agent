@@ -63,8 +63,8 @@ function ContextGroupRow({ group, members }: { group: ContextGroup; members: Con
   const [open, setOpen] = useState(false)
   const title = groupLabels[group]
   const totalTokens = members.reduce((sum, module) => sum + module.tokens, 0)
-  if (members.length === 1) {
-    const solo = members[0]
+  const solo = members.length === 1 ? members[0] : undefined
+  if (solo !== undefined) {
     const sublabel = group === 'skills' || solo.label.toLowerCase() === title.toLowerCase() ? null : solo.label
     return <div className="context-group">
       <div className="context-group-row is-static" title={solo.detail}>

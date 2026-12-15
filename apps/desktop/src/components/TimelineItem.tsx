@@ -206,12 +206,12 @@ function BranchSwitcher({ branch, sessionId }: { branch: BranchInfo; sessionId: 
   return (
     <span className="user-branches" role="group" aria-label="消息分支">
       <button type="button" className="user-meta-button" aria-label="上一个分支" disabled={busy || !previous}
-        onClick={() => void appStore.switchBranch(sessionId, previous)}>
+        onClick={() => { if (previous) void appStore.switchBranch(sessionId, previous) }}>
         <ChevronLeft size={13} aria-hidden="true" />
       </button>
       <span>{branch.index} / {branch.total}</span>
       <button type="button" className="user-meta-button" aria-label="下一个分支" disabled={busy || !next}
-        onClick={() => void appStore.switchBranch(sessionId, next)}>
+        onClick={() => { if (next) void appStore.switchBranch(sessionId, next) }}>
         <ChevronRight size={13} aria-hidden="true" />
       </button>
     </span>
@@ -307,7 +307,7 @@ function ActivityCard({ group, itemKey, cwd, userHome, sessionId, animateEnter =
   )
   const tasks = useBackgroundTasks(sessionId, tracksLiveTasks)
   const { status, label, stepCount, icon } = summarizeActivity(group.rows, tasks)
-  const soloRow = group.rows.length === 1 ? group.rows[0] : null
+  const soloRow = group.rows.length === 1 ? (group.rows[0] ?? null) : null
   const collapsible = stepCount > 0
 
   const cardInner = soloRow !== null ? (
