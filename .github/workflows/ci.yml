@@ -79,7 +79,7 @@ jobs:
               foreach ($f in $files) {
                 $p = $f.Replace('\', '/')
                 Write-Host "  $p"
-                if ($p -match '^(\.github/workflows/|scripts/check\.ps1$)') {
+                if ($p -match '^(\.github/workflows/|scripts/)') {
                   $runDesktop = $true
                   $runRust = $true
                 } elseif ($p -match '^(crates/protocol/|apps/desktop/src/protocol\.generated\.ts$|apps/desktop/resources/)') {
@@ -283,6 +283,67 @@ jobs:
       - name: Run Rust property and backend invariant tests
         run: cargo test --workspace --locked
 
+  desktop-e2e:
+    name: Desktop E2E (Windows)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Exclude workspace and Cargo from Windows Defender
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE ".cargo") -ErrorAction SilentlyContinue
+
+      - name: Install pinned Node toolchain
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        run: npm --prefix apps/desktop ci
+
+      - name: Build desktop assets
+        run: npm --prefix apps/desktop run build
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-desktop-e2e-dbg0"
+          cache-bin: "false"
+
+      - name: Build Tauri desktop binary
+        run: cargo build -p app --bin singularity-desktop --locked
+
+      - name: Run desktop E2E smoke suite
+        run: npm --prefix apps/desktop run test:e2e
+
+      - name: Upload E2E failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-e2e-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: outputs/e2e-failures/
+          if-no-files-found: ignore
+          retention-days: 7
+
   rust-linux-check:
     name: Rust check (Linux headless)
     needs: changes
@@ -304,13 +365,16 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.96.0 --profile minimal --component clippy
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: "v1-rust-linux-check-dbg0"
           cache-bin: "false"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Clippy workspace on Linux
         run: cargo clippy --workspace --all-targets --all-features --locked --no-deps -- -D warnings

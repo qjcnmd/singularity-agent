@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, type Plugin, type PluginOption } from 'vite'
 import react from '@vitejs/plugin-react'
 
 function stripLegacyKatexFonts(): Plugin {
@@ -46,13 +46,121 @@ function stubElkjs(): Plugin {
   }
 }
 
-export default defineConfig({
-  base: './',
-  plugins: [react(), stubElkjs(), stripLegacyKatexFonts()],
-  worker: {
-    format: 'es',
-  },
-  build: {
-    target: 'es2023',
-  },
+function devBridgeTauriShim(wsUrl: string): Plugin {
+  const coreId = '\0virtual:dev-bridge-tauri-core'
+  const eventId = '\0virtual:dev-bridge-tauri-event'
+  const webviewId = '\0virtual:dev-bridge-tauri-webview'
+  const coreSource = `
+const WS_URL = ${JSON.stringify(wsUrl)};
+let socket = null;
+let socketReady = null;
+let nextId = 1;
+let activeChannel = null;
+let pendingConnect = [];
+const pendingRpc = new Map();
+
+function rejectAll(reason) {
+  for (const entry of pendingRpc.values()) entry.reject(reason);
+  pendingRpc.clear();
+  for (const entry of pendingConnect) entry.reject(reason);
+  pendingConnect = [];
+}
+
+function ensureSocket() {
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+    return socketReady;
+  }
+  socketReady = new Promise((resolve, reject) => {
+    const ws = new WebSocket(WS_URL);
+    socket = ws;
+    ws.addEventListener('open', () => resolve(ws));
+    ws.addEventListener('error', () => {
+      const err = new Error('Dev bridge WebSocket connection failed');
+      reject(err);
+      rejectAll(err);
+    });
+    ws.addEventListener('close', () => {
+      if (socket === ws) { socket = null; socketReady = null; }
+      rejectAll(new Error('Dev bridge WebSocket closed'));
+    });
+    ws.addEventListener('message', event => {
+      const msg = JSON.parse(String(event.data));
+      if (typeof msg.id === 'number') {
+        const entry = pendingRpc.get(msg.id);
+        if (entry) { pendingRpc.delete(msg.id); entry.resolve(msg.response); }
+        return;
+      }
+      if (msg.type === 'ready' && pendingConnect.length > 0) {
+        const waiters = pendingConnect;
+        pendingConnect = [];
+        for (const waiter of waiters) waiter.resolve(msg);
+        return;
+      }
+      activeChannel?.onmessage?.(msg);
+    });
+  });
+  return socketReady;
+}
+
+export class Channel {
+  constructor(onmessage) { this.onmessage = onmessage; }
+}
+
+export async function invoke(cmd, args) {
+  if (cmd === 'desktop_connect') {
+    activeChannel = args?.channel ?? null;
+    const ws = await ensureSocket();
+    return new Promise((resolve, reject) => {
+      pendingConnect.push({ resolve, reject });
+      ws.send(JSON.stringify({ type: 'connect' }));
+    });
+  }
+  if (cmd === 'desktop_rpc') {
+    const ws = await ensureSocket();
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pendingRpc.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, request: args?.request }));
+    });
+  }
+  if (cmd === 'desktop_reload') { window.location.reload(); return; }
+  if (cmd === 'desktop_pick_files') return [];
+  if (cmd === 'desktop_read_attachment') return null;
+  return undefined;
+}
+`
+  return {
+    name: 'dev-bridge-tauri-shim',
+    apply: 'serve',
+    enforce: 'pre',
+    resolveId(source) {
+      if (source === '@tauri-apps/api/core') return coreId
+      if (source === '@tauri-apps/api/event') return eventId
+      if (source === '@tauri-apps/api/webviewWindow') return webviewId
+      return null
+    },
+    load(id) {
+      if (id === coreId) return coreSource
+      if (id === eventId) return 'export async function listen() { return () => {} }\n'
+      if (id === webviewId) return 'export function getCurrentWebviewWindow() { return { onDragDropEvent: async () => () => {} } }\n'
+      return null
+    },
+  }
+}
+
+export default defineConfig(({ command }) => {
+  const plugins: PluginOption[] = [react(), stubElkjs(), stripLegacyKatexFonts()]
+  if (command === 'serve' && process.env.SINGULARITY_DEV_BRIDGE === '1') {
+    plugins.unshift(devBridgeTauriShim(process.env.SINGULARITY_BRIDGE_WS_URL ?? ''))
+  }
+  return {
+    base: './',
+    plugins,
+    worker: {
+      format: 'es',
+    },
+    build: {
+      target: 'es2023',
+    },
+  }
 })

@@ -8,9 +8,10 @@
   },
   "scripts": {
     "build": "tsc -b && tsc -p e2e/tsconfig.json --noEmit && vite build",
-    "lint": "oxlint -c .oxlintrc.json --type-aware --report-unused-disable-directives --deny-warnings src e2e",
+    "lint": "oxlint -c .oxlintrc.json --type-aware --report-unused-disable-directives --deny-warnings src e2e scripts",
     "typecheck": "tsc -b && tsc -p e2e/tsconfig.json --noEmit",
     "start": "cargo run --locked -p app --bin singularity-desktop",
+    "dev:bridge": "node scripts/dev-bridge.mjs",
     "test:unit": "node --test e2e/unit.test.ts",
     "test:e2e": "node e2e/smoke.mjs"
   },

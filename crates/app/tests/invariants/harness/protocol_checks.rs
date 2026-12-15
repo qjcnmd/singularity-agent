@@ -2,7 +2,24 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+fn count_cache_control(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(count_cache_control).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(count_cache_control).sum(),
+        _ => 0,
+    }
+}
+
 pub(super) fn check_messages_request_invariants(body: &Value) -> Result<(), String> {
+    let cache_control_count = count_cache_control(body);
+    if cache_control_count > 4 {
+        return Err(format!(
+            "Messages request explicit cache_control breakpoints ({cache_control_count}) exceed Anthropic limit of 4"
+        ));
+    }
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         for tool in tools {
             if tool.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {

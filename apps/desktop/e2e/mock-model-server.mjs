@@ -48,6 +48,73 @@ export function createGate() {
   return { promise, release }
 }
 
+function validateMessagesRequest(body) {
+  if (!body || typeof body !== 'object') return 'Messages request body must be valid JSON'
+  const { messages } = body
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return 'Messages request must contain a non-empty messages array'
+  }
+  let prevRole = null
+  const expectedToolIds = new Set()
+  for (let idx = 0; idx < messages.length; idx += 1) {
+    const msg = messages[idx]
+    const role = msg?.role
+    if (role !== 'user' && role !== 'assistant') {
+      return `unsupported Messages role '${String(role)}' at index ${idx}`
+    }
+    if (prevRole === role) {
+      return `Messages roles must strictly alternate (duplicate '${role}' at index ${idx})`
+    }
+    prevRole = role
+    const blocks = msg?.content
+    if (!Array.isArray(blocks) || blocks.length === 0) {
+      return `message content must be a non-empty block array at index ${idx}`
+    }
+    if (role === 'user') {
+      const seenResults = new Set()
+      for (const block of blocks) {
+        if (block?.type === 'tool_result') {
+          const id = block.tool_use_id
+          if (typeof id !== 'string' || id.length === 0) {
+            return `tool_result missing tool_use_id at index ${idx}`
+          }
+          if (!expectedToolIds.has(id)) {
+            return `orphaned tool_result '${id}' without preceding tool_use at index ${idx}`
+          }
+          if (seenResults.has(id)) {
+            return `duplicate tool_result id '${id}' at index ${idx}`
+          }
+          seenResults.add(id)
+        }
+      }
+      if (seenResults.size !== expectedToolIds.size) {
+        return `tool_use/tool_result mismatch at index ${idx}: expected [${[...expectedToolIds].join(', ')}], got [${[...seenResults].join(', ')}]`
+      }
+      expectedToolIds.clear()
+    } else {
+      if (expectedToolIds.size > 0) {
+        return `unanswered tool_use before next assistant message at index ${idx}`
+      }
+      for (const block of blocks) {
+        if (block?.type === 'tool_use') {
+          const id = block.id
+          if (typeof id !== 'string' || id.length === 0) {
+            return `tool_use missing id at index ${idx}`
+          }
+          if (expectedToolIds.has(id)) {
+            return `duplicate tool_use id '${id}' at index ${idx}`
+          }
+          expectedToolIds.add(id)
+        }
+      }
+    }
+  }
+  if (expectedToolIds.size > 0) {
+    return `dangling tool_use at end of Messages request: [${[...expectedToolIds].join(', ')}]`
+  }
+  return null
+}
+
 export async function startMockModelServer() {
   const queue = []
   const captured = []
@@ -65,6 +132,15 @@ export async function startMockModelServer() {
       }
     }
     captured.push({ method: req.method, url: req.url, raw: serialized, body })
+
+    if (req.url?.includes('/messages')) {
+      const validationError = validateMessagesRequest(body)
+      if (validationError) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: validationError } }))
+        return
+      }
+    }
 
     let entryIdx = queue.findIndex(item => item.matchText && serialized.includes(item.matchText))
     if (entryIdx < 0) entryIdx = queue.findIndex(item => !item.matchText)
