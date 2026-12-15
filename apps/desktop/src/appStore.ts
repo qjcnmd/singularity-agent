@@ -452,15 +452,13 @@ export function useAppStore<K extends keyof AppState>(
     const previous = cached.current
     if (previous !== null) {
       let allSame = true
-      for (let i = 0; i < fields.length; i += 1) {
-        const key = fields[i]
+      for (const key of fields) {
         if (!Object.is(previous[key], state[key])) { allSame = false; break }
       }
       if (allSame) return previous
     }
     const next = {} as Pick<AppState, K>
-    for (let i = 0; i < fields.length; i += 1) {
-      const key = fields[i]
+    for (const key of fields) {
       next[key] = state[key]
     }
     if (previous !== null && equal?.(previous, next)) return previous

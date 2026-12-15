@@ -29,10 +29,12 @@ export function parseTodos(args: unknown): TodoItem[] | null {
 export function latestTodos(facts: ThreadTurn[] | undefined): TodoItem[] {
   if (!facts) return []
   for (let turnIndex = facts.length - 1; turnIndex >= 0; turnIndex--) {
-    const items = facts[turnIndex].items
+    const turn = facts[turnIndex]
+    if (!turn) continue
+    const items = turn.items
     for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex--) {
       const item = items[itemIndex]
-      if (item.type !== 'tool' || item.name !== 'todo' || item.status !== 'completed' || item.result?.isError) continue
+      if (!item || item.type !== 'tool' || item.name !== 'todo' || item.status !== 'completed' || item.result?.isError) continue
       const parsed = parseTodos(item.args)
       if (parsed !== null) return parsed
     }

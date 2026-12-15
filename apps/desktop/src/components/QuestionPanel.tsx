@@ -23,7 +23,7 @@ export function QuestionPanel({ request }: { request: PendingQuestion }) {
   const disabled = submitting || stopping
   const question = request.questions[index]
   const answer = answers[index]
-  const answered = answer.selected.length > 0 || answer.text.trim().length > 0
+  const answered = answer !== undefined && (answer.selected.length > 0 || answer.text.trim().length > 0)
   const last = index === request.questions.length - 1
   const error = state.actionErrors[origin]
 
@@ -34,6 +34,8 @@ export function QuestionPanel({ request }: { request: PendingQuestion }) {
     body.current?.scrollTo(0, 0)
     body.current?.querySelector<HTMLElement>('button, textarea')?.focus({ preventScroll: true })
   }, [index])
+
+  if (!question || !answer) return null
 
   function update(patch: Partial<UserQuestionAnswer>, nextIndex = index) {
     const next = answers.map((value, at) => at === index ? { ...value, ...patch } : value)
@@ -50,7 +52,7 @@ export function QuestionPanel({ request }: { request: PendingQuestion }) {
     void appStore.answerQuestion(request.itemId, values)
   }
 
-  function choose(label: string) {
+  const choose = (label: string) => {
     update({ selected: question.multiSelect
       ? answer.selected.includes(label) ? answer.selected.filter(value => value !== label) : [...answer.selected, label]
       : [label], text: question.multiSelect ? answer.text : '', skipped: false }, !question.multiSelect && !last ? index + 1 : index)

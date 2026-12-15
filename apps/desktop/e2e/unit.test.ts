@@ -54,15 +54,13 @@ type NonReadyEnvelope = Exclude<StreamEnvelope, { type: 'ready' }>
 
 void describe('sessionTitles', () => {
   void it('numbers multiple untitled sessions chronologically and preserves explicit titles', () => {
-    const sessions: ThreadSummary[] = [
-      { threadId: 'b', cwd: 'C:/repo', createdAt: '2026-01-02T00:00:00Z', updatedAt: '', title: null, status: null, manuallyStopped: false },
-      { threadId: 'a', cwd: 'C:/repo', createdAt: '2026-01-01T00:00:00Z', updatedAt: '', title: '   ', status: null, manuallyStopped: false },
-      { threadId: 'c', cwd: 'C:/repo', createdAt: '2026-01-03T00:00:00Z', updatedAt: '', title: 'Custom', status: null, manuallyStopped: false },
-    ]
-    const label = sessionTitles(sessions)
-    assert.equal(label(sessions[1]), '新任务 1')
-    assert.equal(label(sessions[0]), '新任务 2')
-    assert.equal(label(sessions[2]), 'Custom')
+    const sB: ThreadSummary = { threadId: 'b', cwd: 'C:/repo', createdAt: '2026-01-02T00:00:00Z', updatedAt: '', title: null, status: null, manuallyStopped: false }
+    const sA: ThreadSummary = { threadId: 'a', cwd: 'C:/repo', createdAt: '2026-01-01T00:00:00Z', updatedAt: '', title: '   ', status: null, manuallyStopped: false }
+    const sC: ThreadSummary = { threadId: 'c', cwd: 'C:/repo', createdAt: '2026-01-03T00:00:00Z', updatedAt: '', title: 'Custom', status: null, manuallyStopped: false }
+    const label = sessionTitles([sB, sA, sC])
+    assert.equal(label(sA), '新任务 1')
+    assert.equal(label(sB), '新任务 2')
+    assert.equal(label(sC), 'Custom')
   })
 })
 
@@ -212,35 +210,40 @@ void describe('sync state machine property invariants', () => {
 
         state = acceptSessionRead(state, makeRead(sid, 5, ''))
         for (let i = 0; i < preCount; i += 1) {
-          const step = coalesceTextDelta(state, pending, frames[i])
+          const frame = frames[i]
+          if (!frame) continue
+          const step = coalesceTextDelta(state, pending, frame)
           if (step.action === 'merge') pending = step.next
           else if (step.action === 'replace') { commitPending(); pending = step.next }
-          else if (step.action === 'passthrough') { commitPending(); state = reduceStream(state, frames[i]) }
+          else if (step.action === 'passthrough') { commitPending(); state = reduceStream(state, frame) }
         }
         pending = null
         state = acceptSessionRead(state, makeRead(sid, snapshotRev, snapshotText))
-        let prevLiveRev = state.liveSessions[sid].revision
+        let prevLiveRev = state.liveSessions[sid]?.revision ?? 0
 
         const stale: TextDeltaFrame[] = []
         for (let i = 0; i < readAt; i += 1) {
-          if (staleKeep[i]) stale.push(frames[i])
-          if (dupFlags[i]) stale.push(frames[i])
+          const frame = frames[i]
+          if (!frame) continue
+          if (staleKeep[i]) stale.push(frame)
+          if (dupFlags[i]) stale.push(frame)
         }
         const post: TextDeltaFrame[] = []
         for (let i = readAt; i < frames.length; i += 1) {
-          post.push(frames[i])
-          if (dupFlags[i]) post.push(frames[i])
+          const frame = frames[i]
+          if (!frame) continue
+          post.push(frame)
+          if (dupFlags[i]) post.push(frame)
         }
         const stream: TextDeltaFrame[] = []
         let pi = 0
         let si = 0
         let bit = 0
         while (pi < post.length || si < stale.length) {
-          if (si < stale.length && (pi >= post.length || scheduleBits[bit++ % scheduleBits.length])) {
-            stream.push(stale[si++])
-          } else {
-            stream.push(post[pi++])
-          }
+          const nextFrame = si < stale.length && (pi >= post.length || scheduleBits[bit++ % scheduleBits.length])
+            ? stale[si++]
+            : post[pi++]
+          if (nextFrame) stream.push(nextFrame)
         }
 
         for (const frame of stream) {
@@ -249,8 +252,9 @@ void describe('sync state machine property invariants', () => {
           else if (step.action === 'replace') { commitPending(); pending = step.next }
           else if (step.action === 'passthrough') { commitPending(); state = reduceStream(state, frame) }
           if (scheduleBits[bit++ % scheduleBits.length]) commitPending()
-          assert.ok(state.liveSessions[sid].revision >= prevLiveRev, 'liveSession revision must be monotonic')
-          prevLiveRev = state.liveSessions[sid].revision
+          const liveRev = state.liveSessions[sid]?.revision ?? -1
+          assert.ok(liveRev >= prevLiveRev, 'liveSession revision must be monotonic')
+          prevLiveRev = liveRev
         }
         commitPending()
 
@@ -283,7 +287,7 @@ void describe('sync state machine property invariants', () => {
           payload: makeBootstrap(staleBootstrapRev, [makeSummary('s0', 'old')], 'v-stale'),
         })
 
-        assert.equal(afterBootstrap.bootstrap?.modelCatalog.providers[0].providerId, 'v-saved')
+        assert.equal(afterBootstrap.bootstrap?.modelCatalog.providers[0]?.providerId, 'v-saved')
         const pruned = pruneStaleSelection(afterBootstrap.bootstrap, {
           liveSessions: afterBootstrap.liveSessions,
           session: afterBootstrap.session,
@@ -306,7 +310,7 @@ void describe('sync state machine property invariants', () => {
           revision: settledRev + 1,
           payload: makeBootstrap(settledRev, [makeSummary('s0', 'old')], 'v-newer'),
         })
-        assert.equal(afterDelete.bootstrap?.modelCatalog.providers[0].providerId, 'v-newer')
+        assert.equal(afterDelete.bootstrap?.modelCatalog.providers[0]?.providerId, 'v-newer')
         const prunedAfterDelete = pruneStaleSelection(afterDelete.bootstrap, {
           liveSessions: afterDelete.liveSessions,
           session: afterDelete.session,
@@ -470,9 +474,9 @@ void describe('highlightEngine tokenizeIncremental property invariants', () => {
       fc.array(fc.constantFrom('\n', '\r\n'), { minLength: 8, maxLength: 8 }),
       fc.array(fc.integer({ min: 0, max: 256 }), { minLength: 1, maxLength: 16 }),
       (lines, seps, rawCuts) => {
-        let full = lines[0]
+        let full = lines[0] ?? ''
         for (let i = 1; i < lines.length; i += 1) {
-          full += seps[(i - 1) % seps.length] + lines[i]
+          full += (seps[(i - 1) % seps.length] ?? '\n') + (lines[i] ?? '')
         }
         if (full.length === 0) return
 

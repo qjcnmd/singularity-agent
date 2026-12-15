@@ -91,8 +91,8 @@ export const ContextCapsules = memo(function ContextCapsules() {
           )}
           {groups.length > 0 && <span className="context-bar-sep" aria-hidden="true" />}
           {groups.map(({ group, title, members }) => {
-            if (group === 'skills' && members.length === 1 && !members[0].locked) {
-              const skillModule = members[0]
+            const skillModule = members.length === 1 ? members[0] : undefined
+            if (group === 'skills' && skillModule !== undefined && !skillModule.locked) {
               const on = !disabled.has(skillModule.id)
               return (
                 <button

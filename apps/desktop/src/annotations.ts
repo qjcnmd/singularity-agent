@@ -176,6 +176,7 @@ function sameRanges(a: Range[], b: Range[]): boolean {
     const x = a[i]
     const y = b[i]
     if (x === y) continue
+    if (!x || !y) return false
     if (x.startContainer !== y.startContainer || x.startOffset !== y.startOffset
       || x.endContainer !== y.endContainer || x.endOffset !== y.endOffset) return false
   }
@@ -189,10 +190,11 @@ export function syncAnnotationHighlights(groups: { base?: Range[]; active?: Rang
   lastHighlights = next
   for (const key of HIGHLIGHT_KEYS) CSS.highlights.delete(key)
   next.forEach((ranges, priority) => {
-    if (!ranges.length) return
+    const key = HIGHLIGHT_KEYS[priority]
+    if (!ranges.length || key === undefined) return
     const highlight = new Highlight(...ranges)
     highlight.priority = priority
-    CSS.highlights.set(HIGHLIGHT_KEYS[priority], highlight)
+    CSS.highlights.set(key, highlight)
   })
 }
 

@@ -34,7 +34,10 @@ const findBody = (doc: HTMLElement, messageId: string) =>
   doc.querySelector<HTMLElement>(`[data-annotatable-message-id="${CSS.escape(messageId)}"]`)
 
 const badgesEqual = (a: BadgePos[], b: BadgePos[]) =>
-  a.length === b.length && a.every((x, i) => x.id === b[i].id && x.index === b[i].index && Math.abs(x.top - b[i].top) <= 0.5 && Math.abs(x.left - b[i].left) <= 0.5)
+  a.length === b.length && a.every((x, i) => {
+    const y = b[i]
+    return y !== undefined && x.id === y.id && x.index === y.index && Math.abs(x.top - y.top) <= 0.5 && Math.abs(x.left - y.left) <= 0.5
+  })
 
 const coordsEqual = (a: PopoverCoords | null, b: PopoverCoords | null) =>
   a === b || (

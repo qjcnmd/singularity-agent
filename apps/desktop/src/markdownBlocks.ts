@@ -49,7 +49,7 @@ export function splitMarkdownBlocks(text: string): string[] {
 
     if (mathFenceLen > 0) {
       const closeMath = CLOSE_MATH_FENCE_RE.exec(rawLine)
-      if (closeMath && closeMath[1].length >= mathFenceLen) mathFenceLen = 0
+      if (closeMath?.[1] !== undefined && closeMath[1].length >= mathFenceLen) mathFenceLen = 0
       lastNonBlankEnd = lineEnd
       pos = nextPos
       continue
@@ -82,7 +82,7 @@ export function splitMarkdownBlocks(text: string): string[] {
     if (fenceMatch) {
       const marker = fenceMatch[1]
       const info = fenceMatch[2]
-      if (marker[0] === '~' || !info.includes('`')) {
+      if (marker !== undefined && info !== undefined && (marker[0] === '~' || !info.includes('`'))) {
         fenceChar = marker[0] as '`' | '~'
         fenceLen = marker.length
         inList = false
@@ -96,10 +96,10 @@ export function splitMarkdownBlocks(text: string): string[] {
 
     const mathMatch = OPEN_MATH_FENCE_RE.exec(rawLine)
     if (mathMatch) {
-      const markerLen = mathMatch[1].length
+      const marker = mathMatch[1]
       const rest = mathMatch[2]
-      if (!rest.includes('$')) {
-        mathFenceLen = markerLen
+      if (marker !== undefined && rest !== undefined && !rest.includes('$')) {
+        mathFenceLen = marker.length
         inList = false
         inBlockquote = false
         inIndentedCode = false

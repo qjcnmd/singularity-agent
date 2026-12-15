@@ -86,6 +86,7 @@ function ModelPickerControls({ state, selection }: ModelPickerProps & {
         : nextVariants.find(variant => variant === 'high')
           ?? nextVariants.find(variant => variant === 'medium')
           ?? nextVariants[0]
+          ?? null
     await appStore.updateSettings({ provider: choice.provider.providerId, model: choice.model.modelId, reasoning: effort })
   }
 

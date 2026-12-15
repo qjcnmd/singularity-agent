@@ -20,7 +20,7 @@ function springCurve({ damping, response }: { damping: number; response: number 
   }
   samples[samples.length - 1] = 1
   const count = Math.min(samples.length, 64)
-  const points = Array.from({ length: count }, (_, i) => samples[Math.round(i * (samples.length - 1) / (count - 1))].toFixed(4))
+  const points = Array.from({ length: count }, (_, i) => (samples[Math.round(i * (samples.length - 1) / (count - 1))] ?? 1).toFixed(4))
   return { easing: `linear(${points.join(', ')})`, duration: Math.round(time * 1000) }
 }
 

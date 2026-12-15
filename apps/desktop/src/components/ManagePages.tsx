@@ -97,8 +97,10 @@ export function InstructionsPage() {
           else if (event.key === 'Home') next = 0
           else if (event.key === 'End') next = targets.length - 1
           if (next < 0) return
+          const nextTarget = targets[next]
+          if (nextTarget === undefined) return
           event.preventDefault()
-          setTarget(targets[next])
+          setTarget(nextTarget)
           tabListRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus({ preventScroll: true })
         }}
       >

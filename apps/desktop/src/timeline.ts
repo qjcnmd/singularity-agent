@@ -99,6 +99,7 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
   const grouped: TimelineRow[] = []
   for (let start = 0; start < rows.length;) {
     const first = rows[start]
+    if (first === undefined) break
     if (!isActivityItem(first.item)) {
       grouped.push(first as TimelineRow)
       start++
@@ -106,7 +107,11 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
     }
 
     let end = start + 1
-    while (end < rows.length && isActivityItem(rows[end].item)) end++
+    while (end < rows.length) {
+      const candidate = rows[end]
+      if (candidate === undefined || !isActivityItem(candidate.item)) break
+      end++
+    }
     const cached = groupedRowCache.get(first)
     if (cached?.sources.length === end - start && cached.sources.every((row, index) => row === rows[start + index])) {
       grouped.push(cached.row)

@@ -134,12 +134,14 @@ function scanSegmentWithSkills(
       break
     }
   }
-  const skipFirst = attachedLeft && firstNonEmpty >= 0 && !/^\s/u.test(parts[firstNonEmpty])
-  const skipLast = attachedRight && lastNonEmpty >= 0 && !/^\s/u.test(parts[lastNonEmpty])
+  const firstPart = firstNonEmpty >= 0 ? parts[firstNonEmpty] : undefined
+  const lastPart = lastNonEmpty >= 0 ? parts[lastNonEmpty] : undefined
+  const skipFirst = attachedLeft && firstPart !== undefined && !/^\s/u.test(firstPart)
+  const skipLast = attachedRight && lastPart !== undefined && !/^\s/u.test(lastPart)
   let offset = segmentOffset
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]
-    if (part === '') continue
+    if (part === undefined || part === '') continue
     const start = offset
     const end = start + part.length
     offset = end

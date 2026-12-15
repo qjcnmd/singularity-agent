@@ -17,8 +17,8 @@ const TAIL_WINDOW = 40
 function buildOffsets(items: readonly TimelineRow[], heights: ReadonlyMap<string, number>): number[] {
   const offsets: number[] = [0]
   let total = 0
-  for (let i = 0; i < items.length; i += 1) {
-    total += heights.get(items[i].key) ?? DEFAULT_ROW_HEIGHT
+  for (const item of items) {
+    total += heights.get(item.key) ?? DEFAULT_ROW_HEIGHT
     offsets.push(total)
   }
   return offsets
@@ -138,11 +138,12 @@ export function Conversation({ state, items }: Props) {
     cancelAnchorScan()
     clearSmoothScroll()
     let previous = idx
-    while (previous >= 0 && !list[previous].stable) previous -= 1
+    while (previous >= 0 && !list[previous]?.stable) previous -= 1
     let forward = idx + 1
-    if (previous < 0) while (forward < list.length && !list[forward].stable) forward += 1
+    if (previous < 0) while (forward < list.length && !list[forward]?.stable) forward += 1
     const stableIdx = previous >= 0 ? previous : forward < list.length ? forward : idx
     const stable = list[stableIdx]
+    if (!stable) return false
     const node = viewport.current
     const offset = node ? node.clientHeight * 0.34 : 0
     appStore.setViewportAnchor({ mode: 'anchored', anchorItemId: stable.key, offset })
@@ -153,7 +154,7 @@ export function Conversation({ state, items }: Props) {
     }
     setWindowRange(next)
     if (node) {
-      node.scrollTop = Math.max(0, nextOffsets[idx] - offset)
+      node.scrollTop = Math.max(0, (nextOffsets[idx] ?? 0) - offset)
       observedTop.current = node.scrollTop
     }
     return true
@@ -271,7 +272,7 @@ export function Conversation({ state, items }: Props) {
           const nextOffsets = buildOffsets(list, heightsRef.current)
           const next: VirtualRange = { start: Math.max(0, anchorIndex - 15), end: Math.min(list.length, anchorIndex + 25) }
           setWindowRange(prev => (prev.start === next.start && prev.end === next.end ? prev : next))
-          node.scrollTop = Math.max(0, nextOffsets[anchorIndex] - latest.offset)
+          node.scrollTop = Math.max(0, (nextOffsets[anchorIndex] ?? 0) - latest.offset)
         } else {
           appStore.setViewportAnchor(defaultAnchor())
           node.scrollTop = node.scrollHeight
@@ -322,9 +323,9 @@ export function Conversation({ state, items }: Props) {
     const { items, itemIndices } = currentRows.current
     const index = itemIndices.get(anchorElement.dataset.itemId ?? '') ?? -1
     let previous = index
-    while (previous >= 0 && !items[previous].stable) previous--
+    while (previous >= 0 && !items[previous]?.stable) previous--
     let next = index + 1
-    if (previous < 0) while (next < items.length && !items[next].stable) next++
+    if (previous < 0) while (next < items.length && !items[next]?.stable) next++
     const stable = items[previous < 0 ? next : previous]
     const target = stable?.key === anchorElement.dataset.itemId ? anchorElement
       : stable && node.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(stable.key)}"]`)
@@ -368,8 +369,8 @@ export function Conversation({ state, items }: Props) {
       const viewportTop = node.getBoundingClientRect().top
       let lower = 0
       let upper = children.length
-      while (lower < upper && !children[lower].hasAttribute('data-item-id')) lower++
-      while (upper > lower && !children[upper - 1].hasAttribute('data-item-id')) upper--
+      while (lower < upper && !children[lower]?.hasAttribute('data-item-id')) lower++
+      while (upper > lower && !children[upper - 1]?.hasAttribute('data-item-id')) upper--
       const count = upper
       while (lower < upper) {
         const middle = (lower + upper) >> 1

@@ -6,7 +6,7 @@ import { errorMessage } from './rpcClient'
 export function inputTrigger(text: string, caret: number): { start: number; end: number; query: string } | null {
   for (let start = caret - 1; start >= 0; start--) {
     const marker = text[start]
-    if (/\s/u.test(marker)) break
+    if (marker === undefined || /\s/u.test(marker)) break
     if (marker !== '/') continue
     const previous = text[start - 1]
     if (previous && !/\s/u.test(previous) || /[/\\]/u.test(text.slice(start + 1, caret))) continue
