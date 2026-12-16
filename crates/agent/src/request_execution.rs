@@ -27,6 +27,7 @@ pub(crate) async fn execute_request(
     provider: &ModelClient,
     session: &SessionWriter,
     request: &ModelTurnRequest,
+    definition_tokens: u64,
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
     cancellation: &CancellationToken,
     purpose: RequestPurpose,
@@ -80,6 +81,7 @@ pub(crate) async fn execute_request(
             ttft_ms: first_token.map(|first| duration_millis(first.duration_since(started))),
             decode_ms: first_token.map(|first| duration_millis(finished.duration_since(first))),
             usage,
+            definition_tokens: Some(definition_tokens),
         };
         let item_status = status.turn_status();
         let (message, mut items, turn_result) = match outcome {

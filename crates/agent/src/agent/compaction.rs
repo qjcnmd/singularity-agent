@@ -176,6 +176,7 @@ impl RequestContext {
             }
         };
         let instruction_tokens = context::message_token_estimate(&Message::user(COMPACTION_INSTRUCTION));
+        let definition_tokens = loaded.definitions.estimated_tokens;
         let definitions = loaded.definitions.clone();
         let model = self.provider.model_configuration();
         let identity = self.model_identity();
@@ -264,6 +265,7 @@ impl RequestContext {
                 &self.provider,
                 &self.handles.session,
                 &request,
+                definition_tokens,
                 on_event,
                 cancellation,
                 crate::session::RequestPurpose::Compaction,

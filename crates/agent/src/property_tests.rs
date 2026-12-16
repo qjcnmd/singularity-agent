@@ -343,6 +343,7 @@ proptest! {
                 total_tokens: reported_total,
                 cached_input_tokens: None,
             }),
+            definition_tokens: None,
         };
         let redacted = serde_json::from_value(json!({ "type": "redacted_thinking", "data": "x" })).ok();
         let meta = provider_meta("pa", "ma");
@@ -491,6 +492,94 @@ proptest! {
         prop_assert!(mgr.switch_branch(&root).expect("select newest leaf under shared root"));
         prop_assert!(mgr.data().entries().iter().any(|e| e.id() == edited_id));
     }
+}
+
+#[test]
+fn calibrated_usage_tracks_prefix_definition_changes() {
+    let (_tmp, _store, _sid, mut mgr) = new_test_session("prefix-delta", "pa", "ma");
+    let reported_total = 101_000u64;
+    let initial_definitions = 12_000u64;
+    let obs = RequestObservation {
+        purpose: RequestPurpose::Generation,
+        provider: "pa".into(),
+        model: "ma".into(),
+        status: ProviderAttemptStatus::Ok,
+        ttft_ms: None,
+        decode_ms: None,
+        usage: Some(ModelUsage {
+            input_tokens: reported_total - 1_000,
+            output_tokens: 1_000,
+            total_tokens: reported_total,
+            cached_input_tokens: None,
+        }),
+        definition_tokens: Some(initial_definitions),
+    };
+    mgr.append_message_with_id(
+        "a1",
+        Message::Assistant {
+            content: vec![ContentBlock::text("reply")],
+            provider_metadata: Some(provider_meta("pa", "ma")),
+        },
+        Some(obs),
+        None,
+    )
+    .expect("append assistant reply");
+    let cleared = HashSet::new();
+    let active = ActiveTranscript::from_session(mgr.data());
+    assert_eq!(
+        input_tokens(mgr.data(), &active, ("pa", "ma"), initial_definitions, &cleared),
+        reported_total
+    );
+    assert_eq!(
+        input_tokens(mgr.data(), &active, ("pa", "ma"), initial_definitions + 50_000, &cleared),
+        reported_total + 50_000,
+        "prefix growth after reload must increase the calibrated input estimate"
+    );
+    assert_eq!(
+        input_tokens(mgr.data(), &active, ("pa", "ma"), initial_definitions - 10_000, &cleared),
+        reported_total - 10_000,
+        "prefix shrink must reduce the calibrated input estimate"
+    );
+
+    let (_tmp2, _store2, _sid2, mut shrink_mgr) = new_test_session("prefix-shrink-tail", "pa", "ma");
+    let shrink_obs = RequestObservation {
+        purpose: RequestPurpose::Generation,
+        provider: "pa".into(),
+        model: "ma".into(),
+        status: ProviderAttemptStatus::Ok,
+        ttft_ms: None,
+        decode_ms: None,
+        usage: Some(ModelUsage {
+            input_tokens: 4_500,
+            output_tokens: 500,
+            total_tokens: 5_000,
+            cached_input_tokens: None,
+        }),
+        definition_tokens: Some(20_000),
+    };
+    shrink_mgr
+        .append_message_with_id(
+            "a1",
+            Message::Assistant {
+                content: vec![ContentBlock::text("short reply")],
+                provider_metadata: Some(provider_meta("pa", "ma")),
+            },
+            Some(shrink_obs),
+            None,
+        )
+        .expect("append shrink reply");
+    shrink_mgr
+        .append_message_with_id("u_tail", Message::user("a later user message"), None, None)
+        .expect("append tail user message");
+    let shrink_active = ActiveTranscript::from_session(shrink_mgr.data());
+    let tail_tokens =
+        input_tokens(shrink_mgr.data(), &shrink_active, ("pa", "ma"), 20_000, &cleared).saturating_sub(5_000);
+    assert!(tail_tokens > 0, "later user message must contribute tail tokens");
+    assert_eq!(
+        input_tokens(shrink_mgr.data(), &shrink_active, ("pa", "ma"), 1_000, &cleared),
+        tail_tokens,
+        "prefix shrink saturation must not eat tail message tokens"
+    );
 }
 
 proptest! {

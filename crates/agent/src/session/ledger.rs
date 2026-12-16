@@ -38,6 +38,9 @@ pub struct RequestObservation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_ms: Option<u64>,
     pub usage: Option<ModelUsage>,
+    /// Estimated definition prefix tokens included in this request; absent on legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

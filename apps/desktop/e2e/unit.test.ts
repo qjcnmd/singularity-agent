@@ -663,16 +663,28 @@ void describe('SessionStore resync & load-state transitions', () => {
     assert.equal(store.getSnapshot().bootstrapLoad.status, 'idle')
     assert.deepEqual(calls.slice(0, 3), ['connect', 'connect', 'rpc:app.bootstrap'])
 
+    const bootstrapCount = () => calls.filter(call => call === 'rpc:app.bootstrap').length
+
     // Stale ready frame (revision <= baseline) must not trigger a second resync.
     const countBefore = calls.length
+    const bootstrapsBefore = bootstrapCount()
     stream.emit?.({ type: 'ready', revision: 10 })
     await Promise.resolve()
     assert.equal(calls.length, countBefore)
+    assert.equal(bootstrapCount(), bootstrapsBefore)
 
-    // Newer ready frame (revision > baseline) triggers a single resync.
+    // Newer ready frame (revision > baseline) triggers exactly one automatic resync.
     stream.emit?.({ type: 'ready', revision: 11 })
-    await store.resync()
-    assert.ok(calls.slice(countBefore).includes('rpc:app.bootstrap'))
+    const deadline = Date.now() + 1000
+    while ((bootstrapCount() === bootstrapsBefore || store.getSnapshot().bootstrapLoad.status !== 'idle')
+      && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(bootstrapCount(), bootstrapsBefore + 1)
+    assert.equal(calls.slice(countBefore).filter(call => call === 'rpc:app.bootstrap').length, 1)
+    assert.equal(calls.slice(countBefore).includes('connect'), false)
+    assert.equal(store.getSnapshot().bootstrapLoad.status, 'idle')
   })
 })
 

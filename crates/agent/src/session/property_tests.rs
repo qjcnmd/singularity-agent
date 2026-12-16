@@ -460,6 +460,15 @@ proptest! {
         let clearable_ids = clearing::select_clearable_entry_ids(&active, &empty);
         let protected_start = all_clearable_ids.len().saturating_sub(5);
         let protected: HashSet<&str> = all_clearable_ids[protected_start..].iter().map(String::as_str).collect();
+        let expected_clearable: HashSet<&str> =
+            all_clearable_ids[..protected_start].iter().map(String::as_str).collect();
+        let clearable_set: HashSet<&str> = clearable_ids.iter().map(String::as_str).collect();
+        prop_assert_eq!(clearable_set.len(), clearable_ids.len(), "clearable ids must be unique");
+        prop_assert_eq!(
+            &clearable_set,
+            &expected_clearable,
+            "all eligible old clearable results must be selected"
+        );
         for id in &clearable_ids {
             prop_assert!(!protected.contains(id.as_str()), "micro-clearing breached recent-5 protection: {id}");
         }
@@ -469,6 +478,55 @@ proptest! {
         let target_limit = (current_tokens * target_ratio_pct / 100).max(1);
         let overflow_ids =
             clearing::select_overflow_tail_clearable_entry_ids(mgr.data(), ("p", "m"), 0, target_limit);
+        let mut cleared_overflow = empty.clone();
+        cleared_overflow.extend(overflow_ids.iter().map(String::as_str));
+        let tokens_after_overflow = context::context_token_estimate_for(
+            active.entries(),
+            mgr.data(),
+            Some(("p", "m")),
+            &cleared_overflow,
+        );
+        let mut cleared_all_tail = empty.clone();
+        cleared_all_tail.extend(tail_id_to_size.keys().map(String::as_str));
+        let tokens_after_all_tail = context::context_token_estimate_for(
+            active.entries(),
+            mgr.data(),
+            Some(("p", "m")),
+            &cleared_all_tail,
+        );
+        let overflow_reachable = tokens_after_all_tail <= target_limit;
+        if prior_large == 0 {
+            prop_assert!(
+                !overflow_ids.is_empty(),
+                "single-unit overflow must clear at least one tail result"
+            );
+            if overflow_reachable {
+                prop_assert!(
+                    tokens_after_overflow <= target_limit,
+                    "reachable single-unit overflow must satisfy the target ({tokens_after_overflow} > {target_limit})"
+                );
+            } else {
+                prop_assert_eq!(
+                    overflow_ids.len(),
+                    tail_sizes.len(),
+                    "unreachable single-unit overflow must clear every tail result"
+                );
+            }
+        } else if overflow_reachable {
+            prop_assert!(
+                !overflow_ids.is_empty(),
+                "reachable multi-unit overflow must clear tail results"
+            );
+            prop_assert!(
+                tokens_after_overflow <= target_limit,
+                "multi-unit overflow clearing must reach the target budget ({tokens_after_overflow} > {target_limit})"
+            );
+        } else {
+            prop_assert!(
+                overflow_ids.is_empty(),
+                "unreachable multi-unit overflow must leave the prefix for fallback compaction"
+            );
+        }
         // Every overflow-cleared ID must come strictly from the final balanced unit and be ordered by descending size.
         let mut prev_size = usize::MAX;
         for id in &overflow_ids {

@@ -154,10 +154,8 @@ impl SessionActor {
     }
 
     fn refresh_evictable(&self) {
-        self.evictable.store(
-            self.lifecycle.is_active() && self.view.failure.is_none() && !self.has_work(),
-            Ordering::Release,
-        );
+        // Failure is transient status, not work: it must not pin a session past the LRU cap.
+        self.evictable.store(self.lifecycle.is_active() && !self.has_work(), Ordering::Release);
     }
 
     fn drain_deferred(&mut self) {
