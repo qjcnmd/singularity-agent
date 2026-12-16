@@ -112,7 +112,6 @@ pub(crate) fn execute(
             if args.offset.is_none()
                 && args.limit.is_none()
                 && let Some(ref current_text) = full_text
-                && file_reads.has_stale_snapshot(&key, metadata)
                 && let Some(diff) = file_reads.try_reread_diff(&key, metadata, current_text)
             {
                 file_reads.record_reread_diff_snapshot(key, metadata, full_text);

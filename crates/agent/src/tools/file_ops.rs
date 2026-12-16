@@ -229,16 +229,6 @@ impl FileReadTracker {
         format_compact_reread_diff(&previous, current_text)
     }
 
-    pub(crate) fn has_stale_snapshot(&self, key: &str, metadata: &std::fs::Metadata) -> bool {
-        let stamp = FileStamp::from_metadata(metadata);
-        self.state
-            .lock()
-            .expect("file read tracker lock poisoned")
-            .files
-            .get(key)
-            .is_some_and(|tracked| tracked.last_read_text.is_some() && tracked.read_stamp != Some(stamp))
-    }
-
     pub(crate) fn check_status(&self, key: &str, metadata: &std::fs::Metadata) -> FileTrackStatus {
         let recorded = self
             .state
@@ -258,7 +248,7 @@ impl FileReadTracker {
 
     /// Clear cached read spans & snapshots (dedup/diff cache) while preserving disk stamps so
     /// unchanged files do not trigger false "read first" errors after pruning/compaction.
-    pub fn clear(&self) {
+    pub(crate) fn clear(&self) {
         for tracked in self.state.lock().expect("file read tracker lock poisoned").files.values_mut() {
             tracked.spans.clear();
             tracked.read_stamp = None;
@@ -266,17 +256,9 @@ impl FileReadTracker {
         }
     }
 
-    /// Build a tracker pre-hydrated with disk stamps from active-branch `read`/`write`/`edit`
-    /// tool calls whose files on disk have not been modified since the recorded tool result.
-    pub fn hydrated(data: &SessionData) -> Self {
-        let tracker = Self::default();
-        tracker.rehydrate_from_session(data);
-        tracker
-    }
-
     /// Reset and re-hydrate disk stamps from active-branch `read`/`write`/`edit` tool calls
     /// whose current disk `mtime` is at or before the last recorded tool result (+2s FS grace).
-    pub fn rehydrate_from_session(&self, data: &SessionData) {
+    pub(crate) fn rehydrate_from_session(&self, data: &SessionData) {
         const MTIME_GRACE: Duration = Duration::from_secs(2);
         let cwd = data.cwd();
         let mut call_map: HashMap<&str, &serde_json::Value> = HashMap::new();

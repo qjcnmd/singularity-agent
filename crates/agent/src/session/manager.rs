@@ -17,9 +17,9 @@ use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug, Clone)]
 pub struct RewindMessage {
-    pub message: Message,
-    pub display: Option<MessageDisplay>,
-    pub images: Vec<crate::image::InputImage>,
+    pub(crate) message: Message,
+    pub(crate) display: Option<MessageDisplay>,
+    pub(crate) images: Vec<crate::image::InputImage>,
 }
 
 #[derive(Debug)]

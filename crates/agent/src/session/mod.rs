@@ -17,10 +17,8 @@ pub use format::{
     is_streaming_item_of,
 };
 pub(crate) use format::{text_item_id, thinking_item_id, tool_item_id, user_visible_text};
-pub use ledger::{
-    BackgroundTask, CommandOutputSnapshot, ModelUsage, ProviderAttemptStatus, RequestObservation,
-    RequestPurpose,
-};
+pub(crate) use ledger::CommandOutputSnapshot;
+pub use ledger::{BackgroundTask, ProviderAttemptStatus, RequestObservation, RequestPurpose};
 pub use manager::{RewindMessage, SessionData, SessionManager};
 pub use store::SessionStore;
 

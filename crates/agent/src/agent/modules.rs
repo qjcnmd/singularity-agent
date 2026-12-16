@@ -407,6 +407,7 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
 pub(crate) async fn load(
     cwd: &Path,
     config: &AgentConfig,
+    preloaded_instructions: Option<Vec<InstructionFile>>,
     models: Arc<model::ModelConfigManager>,
     mcp: &mcp::McpManager,
     context_window: Option<u64>,
@@ -417,16 +418,20 @@ pub(crate) async fn load(
     }
     let discover_cwd = cwd.to_path_buf();
     let home = config.instruction_home.clone();
-    let (skills, web) = tokio::task::spawn_blocking(move || {
+    let (instructions, skills, web) = tokio::task::spawn_blocking(move || {
+        let instructions = match preloaded_instructions {
+            Some(files) => files,
+            None => app_core::load_agent_instructions(&discover_cwd, &home).map_err(std::io::Error::other)?,
+        };
         let skills = SkillCatalog::discover(&discover_cwd, &home);
         for diagnostic in &skills.diagnostics {
             tracing::warn!(%diagnostic, "skill discovery diagnostic");
         }
         let web = models.web_search_access().map(Arc::new);
-        (skills, web)
+        Ok::<_, std::io::Error>((instructions, skills, web))
     })
     .await
-    .expect("skill discovery completes while the runtime is running");
+    .expect("skill discovery completes while the runtime is running")?;
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
@@ -442,7 +447,7 @@ pub(crate) async fn load(
     }
     Ok(assemble(ModuleInputs {
         cwd: &app_core::display_path(cwd),
-        instructions: config.initial_instructions.clone(),
+        instructions,
         skills,
         mcp: discovered,
         web,
@@ -460,7 +465,7 @@ pub async fn inspect(
     context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<Vec<ContextModule>, AgentError> {
-    Ok(load(cwd, config, models, mcp, context_window, cancellation).await?.modules)
+    Ok(load(cwd, config, None, models, mcp, context_window, cancellation).await?.modules)
 }
 
 pub fn preview(

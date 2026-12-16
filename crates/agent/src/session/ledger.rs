@@ -1,4 +1,4 @@
-pub use model::ModelUsage;
+use model::ModelUsage;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,15 +42,15 @@ pub struct RequestObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CommandOutputSnapshot {
-    pub text: String,
-    pub total_bytes: u64,
+pub(crate) struct CommandOutputSnapshot {
+    pub(crate) text: String,
+    pub(crate) total_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub full_output: Option<String>,
+    pub(crate) full_output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_error: Option<String>,
+    pub(crate) file_error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub incomplete: bool,
+    pub(crate) incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ pub struct BackgroundTask {
     pub command: String,
     pub description: String,
     pub output: String,
-    pub model_output: CommandOutputSnapshot,
+    pub(crate) model_output: CommandOutputSnapshot,
     pub state: protocol::BackgroundTaskState,
 }
 

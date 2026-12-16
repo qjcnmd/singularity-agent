@@ -38,9 +38,27 @@ struct BackgroundEntryGuard {
 }
 
 impl BackgroundEntryGuard {
-    fn finish(mut self, completion: Result<(), CompletionError>) {
-        self.manager.lock_table().entries.remove(&self.task_id);
-        if let Some(done_tx) = self.done_tx.take() {
+    fn finish_with_task(
+        mut self,
+        entry: &Entry,
+        task: BackgroundTask,
+        notify_completed: bool,
+        update: BashTaskUpdate,
+        completion: Result<(), CompletionError>,
+    ) {
+        let done_tx = self.done_tx.take();
+        let completed_task_id = notify_completed.then(|| task.task_id.clone());
+        {
+            let mut table = self.manager.lock_table();
+            *entry.task.lock().expect("bash task lock") = task.clone();
+            table.recorded.insert(self.task_id.clone(), task);
+            table.entries.remove(&self.task_id);
+        }
+        if let Some(task_id) = completed_task_id {
+            (self.manager.on_completed)(task_id);
+        }
+        (self.manager.on_update)(update);
+        if let Some(done_tx) = done_tx {
             done_tx.send_replace(Some(completion));
         }
     }
@@ -53,10 +71,15 @@ impl Drop for BackgroundEntryGuard {
         };
         let message = "后台任务监控异常中断".to_owned();
         let failed_task = self.manager.table.lock().ok().and_then(|mut table| {
-            table.entries.remove(&self.task_id);
+            let entry = table.entries.remove(&self.task_id);
             let task = table.recorded.get_mut(&self.task_id)?;
             if task.state.is_running() {
                 task.state = BackgroundTaskState::Failed { message: message.clone(), duration_ms: 0 };
+            }
+            if let Some(entry) = entry
+                && let Ok(mut entry_task) = entry.task.lock()
+            {
+                *entry_task = task.clone();
             }
             Some(task.clone())
         });
@@ -121,7 +144,7 @@ impl BashTasks {
         self.table.lock().expect("bash task table lock poisoned")
     }
 
-    pub fn reload_recorded(&self, data: &SessionData) {
+    pub(crate) fn reload_recorded(&self, data: &SessionData) {
         let snapshot = load_recorded_tasks(data.entries());
         self.lock_table().recorded = snapshot;
     }
@@ -407,7 +430,6 @@ impl BashTasks {
         guard: BackgroundEntryGuard,
         mut process: Process,
     ) {
-        let task_id = guard.task_id.clone();
         let outcome = loop {
             match process.next(&entry.cancel).await {
                 ProcessEvent::Progress(display) => {
@@ -443,16 +465,12 @@ impl BashTasks {
         };
         match saved {
             Ok(_) => {
-                self.lock_table().recorded.insert(task_id, task.clone());
-                if matches!(
+                let notify_completed = matches!(
                     task.state,
                     BackgroundTaskState::Exited { .. } | BackgroundTaskState::Failed { .. }
-                ) {
-                    (self.on_completed)(task.task_id.clone());
-                }
-                *entry.task.lock().expect("bash task lock") = task.clone();
-                (self.on_update)(BashTaskUpdate::Updated(task));
-                guard.finish(completion);
+                );
+                let update = BashTaskUpdate::Updated(task.clone());
+                guard.finish_with_task(&entry, task, notify_completed, update, completion);
             }
             Err(error) => {
                 let error = error.to_string();
@@ -460,12 +478,32 @@ impl BashTasks {
                     message: format!("保存后台命令结果失败：{error}"),
                     duration_ms,
                 };
-                self.lock_table().recorded.insert(task_id, task.clone());
-                *entry.task.lock().expect("bash task lock") = task.clone();
-                (self.on_update)(BashTaskUpdate::Failed { task, error });
-                guard.finish(completion);
+                let update = BashTaskUpdate::Failed { task: task.clone(), error };
+                guard.finish_with_task(&entry, task, false, update, completion);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_guard_drop(self: &Arc<Self>, task: BackgroundTask) {
+        let task_id = task.task_id.clone();
+        let (done_tx, done) = watch::channel(None);
+        let entry = Arc::new(Entry {
+            task: Mutex::new(task.clone()),
+            cancel: CancellationToken::new(),
+            done,
+        });
+        {
+            let mut table = self.lock_table();
+            table.recorded.insert(task_id.clone(), task);
+            table.entries.insert(task_id.clone(), entry);
+        }
+        let guard = BackgroundEntryGuard {
+            manager: Arc::clone(self),
+            task_id,
+            done_tx: Some(done_tx),
+        };
+        drop(guard);
     }
 }
 

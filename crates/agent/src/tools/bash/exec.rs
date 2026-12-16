@@ -74,14 +74,24 @@ pub(super) struct Process {
     timeout: Option<(Instant, u64)>,
 }
 
+fn run_blocking_inline<R>(operation: impl FnOnce() -> R) -> R {
+    let is_multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if is_multi_thread {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
+    }
+}
+
 impl Process {
     pub(super) fn persist_output(&mut self) {
-        tokio::task::block_in_place(|| self.capture.persist());
+        run_blocking_inline(|| self.capture.persist());
     }
 
     fn ingest(&mut self, chunk: &str) {
         if self.capture.will_write_disk(chunk) {
-            tokio::task::block_in_place(|| self.capture.ingest(chunk));
+            run_blocking_inline(|| self.capture.ingest(chunk));
         } else {
             self.capture.ingest(chunk);
         }
@@ -173,7 +183,7 @@ impl Process {
             }
             if self.capture.progress_due() {
                 let display = if self.capture.has_buffered_spill() {
-                    tokio::task::block_in_place(|| self.capture.take_progress())
+                    run_blocking_inline(|| self.capture.take_progress())
                 } else {
                     self.capture.take_progress()
                 };
@@ -231,11 +241,10 @@ impl Process {
             };
             outcome = Outcome::CleanupFailed(format!("{primary}{}", failures.join("; ")));
         }
-        let finished = if self.capture.has_buffered_spill() || self.capture.may_spill_on_finish() {
-            tokio::task::block_in_place(|| self.capture.finish_with_model(truncated))
-        } else {
-            self.capture.finish_with_model(truncated)
-        };
+        let capture = self.capture;
+        let finished = tokio::task::spawn_blocking(move || capture.finish_with_model(truncated))
+            .await
+            .expect("bash output capture completes while the runtime is running");
         let (execution, model_snapshot) =
             build_finished_execution(finished, &outcome, truncated, self.started);
         (execution, outcome, model_snapshot)

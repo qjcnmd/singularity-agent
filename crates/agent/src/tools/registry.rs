@@ -245,12 +245,12 @@ pub(crate) struct ToolContext {
     pub file_reads: Arc<super::FileReadTracker>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolConcurrency {
     Parallel,
     PathRead(String),
     WorkspaceRead,
-    PathWrite(Vec<String>),
+    PathWrite(String),
     Serial,
     GlobalBarrier,
 }
@@ -343,8 +343,8 @@ impl WorkerTool {
                     ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path))
                 }
             }
-            Self::Edit(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
-            Self::Write(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
+            Self::Edit(args) => ToolConcurrency::PathWrite(normalized_path_key(cwd, &args.path)),
+            Self::Write(args) => ToolConcurrency::PathWrite(normalized_path_key(cwd, &args.path)),
             Self::Grep(_) | Self::Glob(_) => ToolConcurrency::WorkspaceRead,
             Self::Todo(_) => ToolConcurrency::Serial,
             Self::Skill(_, _) | Self::McpSchema(_) | Self::WebSearch(_, _) | Self::WebFetch(_, _) => {

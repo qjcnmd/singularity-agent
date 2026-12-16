@@ -169,35 +169,19 @@ impl ConversationResources {
         Ok(PreparedTurn::Ready(Box::new(ReadyTurn { agent, started_at, context_window })))
     }
 
-    fn load_agent_config(&self) -> Result<AgentConfig, String> {
-        let instruction_home = self.home.clone();
-        let initial_instructions =
-            app_core::load_agent_instructions(Path::new(&self.cwd), &instruction_home)?;
-        Ok(AgentConfig {
-            instruction_home,
-            initial_instructions,
+    fn agent_config(&self) -> AgentConfig {
+        AgentConfig {
+            instruction_home: self.home.clone(),
             disabled_modules: self.disabled_modules.clone(),
             interactive_ui: self.interactive_ui,
-        })
+        }
     }
 
     fn prepare_request_context(&self, selection: &ModelSelection) -> Result<RequestContext, TurnErrorDetail> {
         let provider = ModelClient::new(&self.handles.models, selection).map_err(preparation_error)?;
-        let (config, preloaded_generation) = if self.handles.prefix_cache.is_locked() {
-            (
-                AgentConfig {
-                    instruction_home: self.home.clone(),
-                    initial_instructions: Vec::new(),
-                    disabled_modules: self.disabled_modules.clone(),
-                    interactive_ui: self.interactive_ui,
-                },
-                None,
-            )
-        } else {
-            let generation = self.handles.prefix_cache.generation();
-            (self.load_agent_config().map_err(preparation_error)?, Some(generation))
-        };
-        Ok(RequestContext::new(provider, config, self.handles.clone(), preloaded_generation))
+        let mut requests = RequestContext::new(provider, self.agent_config(), self.handles.clone());
+        requests.preload_instructions().map_err(preparation_error)?;
+        Ok(requests)
     }
 }
 
@@ -213,27 +197,19 @@ impl Conversation {
             return Ok(());
         };
 
-        let resources = Arc::clone(&self.resources);
+        let config = self.resources.agent_config();
         let result = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Ok(()),
             () = cancel.cancelled() => Err(ConversationError::Busy),
-            result = async {
-                let config = tokio::task::spawn_blocking(move || resources.load_agent_config())
-                    .await
-                    .expect("context preparation completes while the runtime is running")
-                    .map_err(ConversationError::Message)?;
-                Ok::<_, ConversationError>(
-                    agent::agent::modules::inspect(
-                        Path::new(&self.resources.cwd),
-                        &config,
-                        Arc::clone(&self.resources.handles.models),
-                        &self.resources.handles.mcp,
-                        context_window,
-                        &cancel,
-                    ).await?,
-                )
-            } => result,
+            result = agent::agent::modules::inspect(
+                Path::new(&self.resources.cwd),
+                &config,
+                Arc::clone(&self.resources.handles.models),
+                &self.resources.handles.mcp,
+                context_window,
+                &cancel,
+            ) => result.map_err(ConversationError::from),
         };
         self.request(|reply| SessionCommand::FinishInspect {
             shutdown: shutdown.clone(),

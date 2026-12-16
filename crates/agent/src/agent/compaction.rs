@@ -1,3 +1,4 @@
+use super::request::LoadedPrefix;
 use super::{AgentError, AgentEvent, RequestContext, Result, TurnEvent};
 use crate::request_execution::execute_request;
 use crate::session::{CompactionEntry, compaction, context};
@@ -45,7 +46,10 @@ Rules:
 - If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop resolved or stale ones, and merge newer information into a single consolidated checkpoint under the same structure."#;
 
 pub(super) enum PreRequestOutcome {
-    Ready(context::PreparedContext),
+    Ready {
+        loaded: std::sync::Arc<LoadedPrefix>,
+        context: context::PreparedContext,
+    },
     AutoAttempted,
 }
 
@@ -79,7 +83,8 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        let overhead_tokens = self.ensure_prefix(on_event, cancellation).await?.definitions.estimated_tokens;
+        let loaded = self.ensure_prefix(on_event, cancellation).await?;
+        let overhead_tokens = loaded.definitions.estimated_tokens;
         let target = self.model_identity();
         let trigger = self.trigger_tokens();
         let prepared = self
@@ -104,8 +109,8 @@ impl RequestContext {
             .await;
 
         match prepared {
-            Some(context) => Ok(PreRequestOutcome::Ready(context)),
-            None => match self.compact_now(on_event, cancellation, CompactionMode::Auto).await {
+            Some(context) => Ok(PreRequestOutcome::Ready { loaded, context }),
+            None => match self.compact_now(&loaded, on_event, cancellation, CompactionMode::Auto).await {
                 Ok(_) => Ok(PreRequestOutcome::AutoAttempted),
                 Err(AgentError::Aborted) => Err(AgentError::Aborted),
                 Err(error) if error.is_session_failure() => Err(error),
@@ -132,9 +137,7 @@ impl RequestContext {
             })
             .await?;
         if idle_cleared {
-            self.handles.file_reads.clear();
-            self.handles.prefix_cache.invalidate();
-            self.loaded = None;
+            self.invalidate_context(true);
         }
         if !has_prefix {
             compaction_unneeded(on_event, cancellation);
@@ -143,8 +146,8 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        self.ensure_prefix(on_event, cancellation).await?;
-        let compacted = self.compact_now(on_event, cancellation, CompactionMode::Manual).await?;
+        let loaded = self.ensure_prefix(on_event, cancellation).await?;
+        let compacted = self.compact_now(&loaded, on_event, cancellation, CompactionMode::Manual).await?;
         if !compacted {
             compaction_unneeded(on_event, cancellation);
         }
@@ -153,6 +156,7 @@ impl RequestContext {
 
     pub(super) async fn compact_now(
         &mut self,
+        loaded: &LoadedPrefix,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
         mode: CompactionMode,
@@ -167,7 +171,7 @@ impl RequestContext {
             }
         };
         let instruction_tokens = context::message_token_estimate(&Message::user(COMPACTION_INSTRUCTION));
-        let definitions = self.loaded_prefix().definitions.clone();
+        let definitions = loaded.definitions.clone();
         let model = self.provider.model_configuration();
         let identity = self.model_identity();
         let session = self.handles.session.clone();
@@ -278,9 +282,7 @@ impl RequestContext {
 
         match step_result {
             Ok(summary) => {
-                self.handles.file_reads.clear();
-                self.handles.prefix_cache.invalidate();
-                self.loaded = None;
+                self.invalidate_context(true);
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: HistoryItem::Compaction { id: item_id, summary },
                 }));

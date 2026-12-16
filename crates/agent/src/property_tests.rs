@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use model::{ContentBlock, Message, ModelConfigurationSnapshot, ModelToolCall, ProviderMessageMetadata};
+use model::{
+    ContentBlock, Message, ModelConfigurationSnapshot, ModelToolCall, ModelUsage, ProviderMessageMetadata,
+};
 use proptest::prelude::*;
 use protocol::ModelSelection;
 use serde_json::json;
@@ -14,7 +16,7 @@ use crate::session::context::{
     project_messages,
 };
 use crate::session::{
-    BackgroundTask, CommandOutputSnapshot, CompactionEntry, LedgerRecord, ModelUsage, ProviderAttemptStatus,
+    BackgroundTask, CommandOutputSnapshot, CompactionEntry, LedgerRecord, ProviderAttemptStatus,
     RequestObservation, RequestPurpose, SessionEntry, SessionManager, SessionMetadata, SessionStore,
 };
 use crate::shared::{min_compaction_output_tokens, output_budget_tokens};

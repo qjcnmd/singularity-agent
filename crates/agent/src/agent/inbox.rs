@@ -13,10 +13,10 @@ struct LoadedSkill {
 
 #[derive(Debug, Clone)]
 pub struct UserInput {
-    pub text: String,
-    pub images: Vec<crate::image::InputImage>,
-    pub files: Vec<String>,
-    pub annotations: Vec<protocol::MessageAnnotation>,
+    text: String,
+    pub(super) images: Vec<crate::image::InputImage>,
+    files: Vec<String>,
+    annotations: Vec<protocol::MessageAnnotation>,
     skills: Vec<LoadedSkill>,
 }
 
@@ -96,7 +96,7 @@ impl UserInput {
         })
     }
 
-    pub fn skill_references(&self) -> Vec<protocol::SkillReference> {
+    fn skill_references(&self) -> Vec<protocol::SkillReference> {
         self.skills
             .iter()
             .map(|skill| protocol::SkillReference {
@@ -351,14 +351,14 @@ impl QueuedInput {
         }
     }
 
-    pub fn user_input(&self) -> Option<&UserInput> {
+    fn user_input(&self) -> Option<&UserInput> {
         match &self.input {
             QueuedInputKind::User(input) => Some(input),
             QueuedInputKind::Background { .. } => None,
         }
     }
 
-    pub fn item_id(&self) -> String {
+    fn item_id(&self) -> String {
         crate::session::text_item_id(&self.message_id, 0)
     }
 }
@@ -380,7 +380,7 @@ impl SteeringInboxHandle {
         self.lock().entries.retain(|entry| entry.user_input().is_none());
     }
 
-    pub fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.lock().entries.clear();
     }
 

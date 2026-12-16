@@ -17,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 pub use self::inbox::{QueuedInput, SteeringInboxHandle, UserInput};
 pub use self::questions::UserQuestions;
 pub use self::request::PrefixCache;
-pub use crate::image::InputImage;
 use protocol::TurnEvent;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +40,6 @@ use model::Message;
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub instruction_home: std::path::PathBuf,
-    pub initial_instructions: Vec<app_core::InstructionFile>,
     pub disabled_modules: Vec<String>,
     pub interactive_ui: bool,
 }
@@ -106,11 +104,11 @@ impl SessionHandles {
 
 pub struct RequestContext {
     handles: SessionHandles,
-    loaded: Option<request::LoadedPrefix>,
     image_cache: HashMap<String, Arc<str>>,
     provider: ModelClient,
     config: AgentConfig,
-    preloaded_generation: Option<u64>,
+    preloaded_instructions: Option<(u64, Vec<app_core::InstructionFile>)>,
+    last_reported_generation: Option<u64>,
 }
 
 impl std::fmt::Debug for RequestContext {
@@ -118,24 +116,18 @@ impl std::fmt::Debug for RequestContext {
         f.debug_struct("RequestContext")
             .field("provider", &self.provider)
             .field("config", &self.config)
-            .field("prefix_loaded", &self.loaded.is_some())
             .finish_non_exhaustive()
     }
 }
 impl RequestContext {
-    pub fn new(
-        provider: ModelClient,
-        config: AgentConfig,
-        handles: SessionHandles,
-        preloaded_generation: Option<u64>,
-    ) -> Self {
+    pub fn new(provider: ModelClient, config: AgentConfig, handles: SessionHandles) -> Self {
         Self {
             handles,
-            loaded: None,
             image_cache: HashMap::new(),
             provider,
             config,
-            preloaded_generation,
+            preloaded_instructions: None,
+            last_reported_generation: None,
         }
     }
 
@@ -167,11 +159,11 @@ impl Agent {
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
-        self.requests.ensure_prefix(on_event, cancellation).await?;
+        let _ = self.requests.ensure_prefix(on_event, cancellation).await?;
 
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let (turn, assistant_result_entry_id, saved_at) =
+            let (turn, assistant_result_entry_id, saved_at, loaded) =
                 self.generate_response(on_event, cancellation).await?;
             let length_truncated = turn.stop == model::ModelStopKind::Length;
             let assistant = turn.assistant_message;
@@ -191,9 +183,8 @@ impl Agent {
             }));
             let has_tool_calls = !tool_calls.is_empty();
             if has_tool_calls {
-                let loaded = self.requests.loaded_prefix();
                 self.dispatch_tools(
-                    loaded,
+                    &loaded,
                     tool_calls,
                     &assistant_result_entry_id,
                     length_truncated,

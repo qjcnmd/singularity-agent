@@ -36,7 +36,7 @@ pub(super) struct LoadedPrefix {
 
 #[derive(Clone)]
 struct LockedPrefix {
-    prefix: LoadedPrefix,
+    prefix: std::sync::Arc<LoadedPrefix>,
     context: Vec<protocol::ContextModule>,
 }
 
@@ -47,23 +47,26 @@ pub struct PrefixCache {
 
 impl std::fmt::Debug for PrefixCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PrefixCache").field("locked", &self.is_locked()).finish()
+        let locked = self.locked.lock().ok().is_some_and(|guard| guard.1.is_some());
+        f.debug_struct("PrefixCache").field("locked", &locked).finish()
     }
 }
 
 impl PrefixCache {
-    pub fn generation(&self) -> u64 {
-        self.locked.lock().expect("prefix cache lock poisoned").0
-    }
-
     pub fn invalidate(&self) {
         let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
         guard.0 = guard.0.wrapping_add(1);
         guard.1 = None;
     }
 
-    pub fn is_locked(&self) -> bool {
-        self.locked.lock().expect("prefix cache lock poisoned").1.is_some()
+    fn clear_if_locked(&self) -> bool {
+        let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
+        if guard.1.take().is_some() {
+            guard.0 = guard.0.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     fn get(&self) -> (u64, Option<LockedPrefix>) {
@@ -80,6 +83,26 @@ impl PrefixCache {
 }
 
 impl RequestContext {
+    pub fn preload_instructions(&mut self) -> std::result::Result<(), String> {
+        let (generation, cached) = self.handles.prefix_cache.get();
+        if cached.is_some() {
+            return Ok(());
+        }
+        let cwd = self.handles.session.with_sync(|writer| writer.data().cwd().to_path_buf());
+        let files = app_core::load_agent_instructions(&cwd, &self.config.instruction_home)?;
+        self.preloaded_instructions = Some((generation, files));
+        Ok(())
+    }
+
+    pub(super) fn invalidate_context(&mut self, clear_file_reads: bool) {
+        if clear_file_reads {
+            self.handles.file_reads.clear();
+        }
+        self.handles.prefix_cache.invalidate();
+        self.preloaded_instructions = None;
+        self.last_reported_generation = None;
+    }
+
     async fn check_idle_cold(&mut self) -> Result<()> {
         let (idle_cold, idle_cleared) = self
             .handles
@@ -97,9 +120,9 @@ impl RequestContext {
         if idle_cleared {
             self.handles.file_reads.clear();
         }
-        if idle_cold {
-            self.handles.prefix_cache.invalidate();
-            self.loaded = None;
+        if idle_cold && self.handles.prefix_cache.clear_if_locked() {
+            self.preloaded_instructions = None;
+            self.last_reported_generation = None;
         }
         Ok(())
     }
@@ -145,49 +168,44 @@ impl RequestContext {
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<&LoadedPrefix> {
+    ) -> Result<std::sync::Arc<LoadedPrefix>> {
         self.check_idle_cold().await?;
-        if self.loaded.is_none() {
-            let (generation, cached) = self.handles.prefix_cache.get();
-            if let Some(locked) = cached {
+        let (generation, cached) = self.handles.prefix_cache.get();
+        if let Some(locked) = cached {
+            if self.last_reported_generation != Some(generation) {
                 on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
-                self.loaded = Some(locked.prefix);
-            } else {
-                let use_preloaded = self.preloaded_generation.take().is_some_and(|pre| pre == generation);
-                let (prefix, context) = self.load_prefix(use_preloaded, cancellation).await?;
-                self.handles.prefix_cache.set(
-                    generation,
-                    LockedPrefix {
-                        prefix: prefix.clone(),
-                        context: context.clone(),
-                    },
-                );
-                on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context }));
-                self.loaded = Some(prefix);
+                self.last_reported_generation = Some(generation);
             }
+            return Ok(locked.prefix);
         }
-        Ok(self.loaded_prefix())
+        let preloaded = self
+            .preloaded_instructions
+            .take()
+            .and_then(|(pre_gen, files)| (pre_gen == generation).then_some(files));
+        let (prefix, context) = self.load_prefix(preloaded, cancellation).await?;
+        let prefix = std::sync::Arc::new(prefix);
+        self.handles.prefix_cache.set(
+            generation,
+            LockedPrefix {
+                prefix: std::sync::Arc::clone(&prefix),
+                context: context.clone(),
+            },
+        );
+        on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context }));
+        self.last_reported_generation = Some(generation);
+        Ok(prefix)
     }
 
     async fn load_prefix(
-        &mut self,
-        use_preloaded: bool,
+        &self,
+        preloaded_instructions: Option<Vec<app_core::InstructionFile>>,
         cancellation: &CancellationToken,
     ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
         let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
-        if !use_preloaded {
-            let instruction_cwd = cwd.clone();
-            let instruction_home = self.config.instruction_home.clone();
-            self.config.initial_instructions = tokio::task::spawn_blocking(move || {
-                app_core::load_agent_instructions(&instruction_cwd, &instruction_home)
-            })
-            .await
-            .expect("instruction loader completes while the runtime is running")
-            .map_err(std::io::Error::other)?;
-        }
         let assembly = modules::load(
             &cwd,
             &self.config,
+            preloaded_instructions,
             std::sync::Arc::clone(&self.handles.models),
             &self.handles.mcp,
             Some(self.context_window()),
@@ -200,17 +218,13 @@ impl RequestContext {
         Ok((prefix, assembly.modules))
     }
 
-    pub(super) fn loaded_prefix(&self) -> &LoadedPrefix {
-        self.loaded.as_ref().expect("prefix is loaded before model requests")
-    }
-
     async fn request_response(
         &mut self,
+        loaded: &LoadedPrefix,
         prepared: PreparedContext,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> std::result::Result<(CompletedTurn, String, String), (AgentError, u64)> {
-        let loaded = self.loaded.as_ref().expect("prefix is loaded before model requests");
         let (request, input_tokens) =
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
                 .await
@@ -271,19 +285,19 @@ impl Agent {
         auto_attempted: &mut bool,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<PreparedContext> {
+    ) -> Result<(std::sync::Arc<LoadedPrefix>, PreparedContext)> {
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let prepared =
+            let (loaded, prepared) =
                 match self.requests.prepare_before_request(!*auto_attempted, on_event, cancellation).await? {
-                    PreRequestOutcome::Ready(context) => context,
+                    PreRequestOutcome::Ready { loaded, context } => (loaded, context),
                     PreRequestOutcome::AutoAttempted => {
                         *auto_attempted = true;
                         continue;
                     }
                 };
             if !self.has_pending_inputs() {
-                return Ok(prepared);
+                return Ok((loaded, prepared));
             }
         }
     }
@@ -292,22 +306,22 @@ impl Agent {
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<(CompletedTurn, String, String)> {
+    ) -> Result<(CompletedTurn, String, String, std::sync::Arc<LoadedPrefix>)> {
         let mut auto_attempted = false;
-        let prepared = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
+        let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
         let (overflow, overflow_input_tokens) =
-            match self.requests.request_response(prepared, on_event, cancellation).await {
+            match self.requests.request_response(&loaded, prepared, on_event, cancellation).await {
                 Err((AgentError::Provider(error), input_tokens)) if error.is_context_overflow() => {
                     (error, input_tokens)
                 }
-                Ok(response) => return Ok(response),
+                Ok((turn, entry_id, saved_at)) => return Ok((turn, entry_id, saved_at, loaded)),
                 Err((error, _)) => return Err(error),
             };
         tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
-        let definition_tokens = self.requests.loaded_prefix().definitions.estimated_tokens;
+        let definition_tokens = loaded.definitions.estimated_tokens;
         let compacted = match self
             .requests
-            .compact_now(on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
+            .compact_now(&loaded, on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
             .await
         {
             Ok(compacted) => compacted,
@@ -324,10 +338,12 @@ impl Agent {
             return Err(AgentError::Provider(overflow));
         }
         auto_attempted = true;
-        let prepared = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
-        self.requests
-            .request_response(prepared, on_event, cancellation)
+        let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
+        let (turn, entry_id, saved_at) = self
+            .requests
+            .request_response(&loaded, prepared, on_event, cancellation)
             .await
-            .map_err(|(error, _)| error)
+            .map_err(|(error, _)| error)?;
+        Ok((turn, entry_id, saved_at, loaded))
     }
 }

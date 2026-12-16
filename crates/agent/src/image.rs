@@ -25,7 +25,7 @@ pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputImage {
-    pub attachment: ImageAttachment,
+    pub(crate) attachment: ImageAttachment,
     bytes: Arc<[u8]>,
 }
 

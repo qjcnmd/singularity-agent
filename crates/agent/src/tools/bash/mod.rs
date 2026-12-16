@@ -1,4 +1,6 @@
 mod exec;
+#[cfg(test)]
+mod property_tests;
 mod pump;
 mod result;
 mod shell;

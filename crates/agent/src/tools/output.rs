@@ -156,7 +156,9 @@ impl CaptureState {
     pub(super) fn will_write_disk(&self, text: &str) -> bool {
         match &self.spill {
             Some(Ok(spill)) => {
-                return !spill.truncated && spill.file.buffer().len() + text.len() >= spill.file.capacity();
+                return !spill.truncated
+                    && (spill.file.buffer().len() + text.len() >= spill.file.capacity()
+                        || spill.written.saturating_add(text.len()) > MAX_SPILL_BYTES);
             }
             Some(Err(_)) => return false,
             None => {}
@@ -174,11 +176,6 @@ impl CaptureState {
 
     pub(super) fn has_buffered_spill(&self) -> bool {
         matches!(&self.spill, Some(Ok(spill)) if !spill.file.buffer().is_empty())
-    }
-
-    pub(super) fn may_spill_on_finish(&self) -> bool {
-        self.spill.is_none()
-            && (self.total_bytes > COMMAND_MODEL_MAX_BYTES || self.total_lines() > COMMAND_MODEL_MAX_LINES)
     }
 
     pub(super) fn progress_due(&self) -> bool {
