@@ -61,6 +61,54 @@ impl BashStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolDisplayRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_source: Option<protocol::ReadSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<protocol::DiffStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bash_status: Option<BashStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_header: Option<String>,
+}
+
+impl ToolDisplayRecord {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            output,
+            background_task_id,
+            duration_ms,
+            read_source,
+            file_created,
+            diff_stats,
+            spill_path,
+            bash_status,
+            task_header,
+        } = self;
+        output.is_none()
+            && background_task_id.is_none()
+            && duration_ms.is_none()
+            && read_source.is_none()
+            && file_created.is_none()
+            && diff_stats.is_none()
+            && spill_path.is_none()
+            && bash_status.is_none()
+            && task_header.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MessageDisplay {
@@ -75,27 +123,7 @@ pub enum MessageDisplay {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<protocol::SkillReference>,
     },
-    #[serde(rename_all = "camelCase")]
-    Tool {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        background_task_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        read_source: Option<protocol::ReadSource>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_created: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diff_stats: Option<protocol::DiffStats>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        spill_path: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bash_status: Option<BashStatus>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task_header: Option<String>,
-    },
+    Tool(ToolDisplayRecord),
     #[serde(rename_all = "camelCase")]
     Notification {
         header: String,

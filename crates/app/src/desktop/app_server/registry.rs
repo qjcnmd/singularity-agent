@@ -20,9 +20,15 @@ use super::{
 };
 use crate::runtime::{Conversation, ConversationError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceCheck {
+    Verified,
+    NeedsCheck,
+}
+
 const MAX_CACHED_SESSIONS: usize = 16;
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
-type OpenReply = Reply<(Arc<Conversation>, bool)>;
+type OpenReply = Reply<(Arc<Conversation>, WorkspaceCheck)>;
 type Action = Box<dyn FnOnce(&mut RegistryActor) + Send>;
 type Publication = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) type StartedSession = (
@@ -338,7 +344,7 @@ impl RegistryActor {
                     let _ = reply.send(Err(session_busy()));
                 } else {
                     entry.last_access = access;
-                    let _ = reply.send(Ok((Arc::clone(&entry.session), false)));
+                    let _ = reply.send(Ok((Arc::clone(&entry.session), WorkspaceCheck::NeedsCheck)));
                 }
                 return;
             }
@@ -448,7 +454,12 @@ impl RegistryActor {
                             if waiter_access == WorkspaceAccess::RequireRegistered && !registered {
                                 let _ = waiter.send(Err(unregistered_workspace()));
                             } else {
-                                let _ = waiter.send(Ok((Arc::clone(&session), registered)));
+                                let check = if registered {
+                                    WorkspaceCheck::Verified
+                                } else {
+                                    WorkspaceCheck::NeedsCheck
+                                };
+                                let _ = waiter.send(Ok((Arc::clone(&session), check)));
                             }
                         }
                     }

@@ -347,11 +347,14 @@ pub(crate) fn plan_compaction_step(
 fn strip_compaction_images(messages: &mut [Message]) {
     for message in messages {
         for block in message_content_mut(message) {
-            if let ContentBlock::Image(img) = block {
-                *block = ContentBlock::text(format!(
-                    "[Image omitted for compaction: {}; {} × {}]",
-                    img.name, img.width, img.height
-                ));
+            match block {
+                ContentBlock::Image(img) => {
+                    *block = ContentBlock::text(format!(
+                        "[Image omitted for compaction: {}; {} × {}]",
+                        img.name, img.width, img.height
+                    ));
+                }
+                ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
             }
         }
     }

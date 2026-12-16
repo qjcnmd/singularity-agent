@@ -103,31 +103,18 @@ pub(crate) fn tool_result_message(
 ) -> (Message, Option<MessageDisplay>) {
     let mut content = vec![ContentBlock::text(execution.content().to_owned())];
     content.extend(execution.images().iter().map(|image| ContentBlock::Image(image.attachment.clone())));
-    let output = execution.display().map(|display| display.output.clone());
-    let background_task_id = execution.display().and_then(|display| display.background_task_id.clone());
-    let spill_path = execution.spill_path().map(str::to_owned);
-    let bash_status = execution.bash_status();
-    let task_header = execution.task_header().map(str::to_owned);
-    let display = (output.is_some()
-        || background_task_id.is_some()
-        || execution.duration_ms().is_some()
-        || execution.read_source().is_some()
-        || execution.file_created().is_some()
-        || execution.diff_stats().is_some()
-        || spill_path.is_some()
-        || bash_status.is_some()
-        || task_header.is_some())
-    .then_some(MessageDisplay::Tool {
-        output,
-        background_task_id,
+    let record = crate::session::ToolDisplayRecord {
+        output: execution.display().map(|display| display.output.clone()),
+        background_task_id: execution.display().and_then(|display| display.background_task_id.clone()),
         duration_ms: execution.duration_ms(),
         read_source: execution.read_source(),
         file_created: execution.file_created(),
         diff_stats: execution.diff_stats(),
-        spill_path,
-        bash_status,
-        task_header,
-    });
+        spill_path: execution.spill_path().map(str::to_owned),
+        bash_status: execution.bash_status(),
+        task_header: execution.task_header().map(str::to_owned),
+    };
+    let display = (!record.is_empty()).then_some(MessageDisplay::Tool(record));
     let message = Message::ToolResult {
         content,
         tool_call_id: tool_call_id.to_string(),
@@ -144,21 +131,13 @@ pub fn public_tool_result(
         return None;
     };
     let (output, background_task_id, duration_ms, read_source, file_created, diff_stats) = match display {
-        Some(MessageDisplay::Tool {
-            output,
-            background_task_id,
-            duration_ms,
-            read_source,
-            file_created,
-            diff_stats,
-            ..
-        }) => (
-            output.clone().unwrap_or_else(|| message.content_text()),
-            background_task_id.clone(),
-            *duration_ms,
-            *read_source,
-            *file_created,
-            *diff_stats,
+        Some(MessageDisplay::Tool(record)) => (
+            record.output.clone().unwrap_or_else(|| message.content_text()),
+            record.background_task_id.clone(),
+            record.duration_ms,
+            record.read_source,
+            record.file_created,
+            record.diff_stats,
         ),
         _ => (message.content_text(), None, None, None, None, None),
     };

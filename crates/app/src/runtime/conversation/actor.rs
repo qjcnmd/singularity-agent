@@ -64,6 +64,7 @@ enum BackgroundShutdown {
 pub(super) enum WorkerKind {
     Write,
     Operation(protocol::SessionOperation),
+    BackgroundStop,
     BackgroundShutdown,
 }
 
@@ -74,7 +75,7 @@ pub(super) struct SessionActor {
     pub(super) resources: Arc<ConversationResources>,
     pub(super) hub: Arc<StreamHub>,
     pub(super) mailbox: Mailbox,
-    pub(super) workers: JoinSet<()>,
+    workers: JoinSet<()>,
     worker_kinds: HashMap<tokio::task::Id, WorkerKind>,
     writing: bool,
     deferred: VecDeque<SessionCommand>,
@@ -217,10 +218,11 @@ impl SessionActor {
                 if let Some(catalog) = catalog {
                     let next_window = catalog_context_window(&catalog, &self.state.model);
                     if self.state.last_context_window != next_window {
+                        let old_usage =
+                            self.view.context_usage(&self.state.model, self.state.last_context_window);
                         self.state.last_context_window = next_window;
-                        let next_usage = self.view.compute_context_usage(&self.state.model, next_window);
-                        if self.view.context_usage != next_usage {
-                            self.view.context_usage = next_usage;
+                        let next_usage = self.view.context_usage(&self.state.model, next_window);
+                        if old_usage != next_usage {
                             self.publish_changed();
                         }
                     }
@@ -348,7 +350,7 @@ impl SessionActor {
                         BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
                 }
             }
-            None => {}
+            Some(WorkerKind::BackgroundStop) | None => {}
         }
     }
 

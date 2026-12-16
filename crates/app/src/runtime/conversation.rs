@@ -154,8 +154,7 @@ impl Conversation {
         let cwd = data.cwd_string();
         let disabled_modules = data.disabled_modules();
         let context_window = context.models.context_window(&model);
-        let initial_view =
-            view::ConversationView::from_session(data, &model, context_window, initial_revision);
+        let initial_view = view::ConversationView::from_session(data, initial_revision);
         let writer = SessionWriter::new(session);
         let steering_inbox = SteeringInboxHandle::default();
         let (mailbox, receiver) = mpsc::unbounded_channel();

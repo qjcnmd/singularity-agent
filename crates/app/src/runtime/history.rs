@@ -14,6 +14,7 @@ use protocol::{
 pub(crate) struct HistoryProjector {
     usage: SessionModelUsage,
     latest_context: Option<LatestContextUsage>,
+    last_observed_entry_id: Option<String>,
     turns: Vec<ThreadTurn>,
     last_turn_tools: HashMap<String, usize>,
 }
@@ -28,13 +29,14 @@ impl HistoryProjector {
     }
 
     pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
-        if entry.resets_context_usage() {
-            self.latest_context = None;
-        }
-        self.apply_entry_body(entry, None)
+        self.apply_entry(entry, None)
     }
 
-    pub(crate) fn apply_observation(&mut self, observation: &RequestObservation) {
+    pub(crate) fn apply_observation(&mut self, entry_id: &str, observation: &RequestObservation) {
+        if self.last_observed_entry_id.as_deref() == Some(entry_id) {
+            return;
+        }
+        self.last_observed_entry_id = Some(entry_id.to_owned());
         accumulate_request_usage(&mut self.usage, observation);
         if let Some(turn) = self.turns.last_mut() {
             turn.stats = Some(self.usage.clone());
@@ -80,7 +82,7 @@ impl HistoryProjector {
             self.latest_context = None;
         }
         if let Some(observation) = entry.request_observation() {
-            self.apply_observation(observation);
+            self.apply_observation(entry.id(), observation);
         }
         self.apply_entry_body(entry, branch)
     }

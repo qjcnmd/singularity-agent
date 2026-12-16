@@ -39,8 +39,17 @@ pub(crate) fn read_text_file(resolved: &Path) -> Result<TextDocument, RpcError> 
     Ok(TextDocument { path: shown, content })
 }
 
-pub(crate) fn resolve_path(cwd: &str, path: &str) -> PathBuf {
-    let path = path.trim();
+pub(crate) fn resolve_safe_path(cwd: &str, path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    #[cfg(windows)]
+    reject_unsafe_windows_path(Path::new(trimmed))?;
+    let resolved = resolve_path(cwd, trimmed);
+    #[cfg(windows)]
+    reject_unsafe_windows_path(&resolved)?;
+    Ok(resolved)
+}
+
+fn resolve_path(cwd: &str, path: &str) -> PathBuf {
     #[expect(
         clippy::disallowed_methods,
         reason = "tilde expansion resolves against the OS user home directory"

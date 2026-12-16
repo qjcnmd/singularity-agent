@@ -113,7 +113,14 @@ impl SessionStore {
              FROM sessions WHERE id = ?1"
         );
         let (summary, model, disabled, leaf): (_, String, String, Option<String>) = txn
-            .query_row(&sql, [id], |row| Ok((read_summary(row)?, row.get(6)?, row.get(7)?, row.get(8)?)))
+            .query_row(&sql, [id], |row| {
+                Ok((
+                    read_summary(row)?,
+                    row.get("model_json")?,
+                    row.get("disabled_modules_json")?,
+                    row.get("active_leaf_id")?,
+                ))
+            })
             .optional()?
             .ok_or_else(|| SessionError::NotFound(id.into()))?;
         let entries = load_entries(&txn, id, leaf.as_deref())?;
@@ -336,7 +343,7 @@ fn validate_id(id: &str) -> Result<()> {
 }
 
 fn read_summary(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
-    let status: Option<String> = row.get(5)?;
+    let status: Option<String> = row.get("status")?;
     let status =
         status
             .map(|status| serde_json::from_value(Value::String(status)))
@@ -345,11 +352,11 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
                 rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
             })?;
     Ok(ThreadSummary {
-        thread_id: row.get(0)?,
-        cwd: row.get(1)?,
-        created_at: row.get(2)?,
-        updated_at: row.get(3)?,
-        title: row.get(4)?,
+        thread_id: row.get("id")?,
+        cwd: row.get("cwd")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        title: row.get("title")?,
         status,
     })
 }

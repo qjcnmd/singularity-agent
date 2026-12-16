@@ -14,23 +14,16 @@ pub(super) struct ConversationView {
     projector: HistoryProjector,
     projector_error: Option<String>,
     pub(super) failure: Option<SessionFailure>,
-    pub(super) context_usage: Option<ContextUsage>,
     pub(super) context: Option<Vec<protocol::ContextModule>>,
 }
 
 impl ConversationView {
-    pub(super) fn from_session(
-        data: &SessionData,
-        model: &ModelSelection,
-        context_window: Option<u64>,
-        initial_revision: u64,
-    ) -> Self {
+    pub(super) fn from_session(data: &SessionData, initial_revision: u64) -> Self {
         let (summary_version, summary) = data.summary_snapshot();
         let (projector, projector_error) = match HistoryProjector::from_session(data) {
             Ok(projector) => (projector, None),
             Err(error) => (HistoryProjector::default(), Some(error.to_string())),
         };
-        let context_usage = projector.context_usage(model, context_window);
         Self {
             last_event_revision: initial_revision,
             summary,
@@ -38,22 +31,15 @@ impl ConversationView {
             projector,
             projector_error,
             failure: None,
-            context_usage,
             context: None,
         }
     }
 
-    pub(super) fn reset(
-        &mut self,
-        projector: HistoryProjector,
-        model: &ModelSelection,
-        context_window: Option<u64>,
-    ) {
+    pub(super) fn reset(&mut self, projector: HistoryProjector) {
         self.projector = projector;
         self.projector_error = None;
         self.failure = None;
         self.context = None;
-        self.context_usage = self.projector.context_usage(model, context_window);
     }
 
     pub(super) fn set_projector_error(&mut self, error: String) {
@@ -67,31 +53,26 @@ impl ConversationView {
         }
     }
 
-    pub(super) fn record_observation(
+    pub(super) fn record_observation(&mut self, entry_id: &str, observation: &RequestObservation) {
+        self.projector.apply_observation(entry_id, observation);
+    }
+
+    pub(super) fn reset_context_usage(
         &mut self,
-        observation: &RequestObservation,
         model: &ModelSelection,
         context_window: Option<u64>,
-    ) {
-        self.projector.apply_observation(observation);
-        self.context_usage = self.projector.context_usage(model, context_window);
-    }
-
-    pub(super) fn reset_context_usage(&mut self) -> bool {
+    ) -> bool {
+        let had_usage = self.projector.context_usage(model, context_window).is_some();
         self.projector.reset_context_usage();
-        self.context_usage.take().is_some()
+        had_usage
     }
 
-    pub(super) fn compute_context_usage(
+    pub(super) fn context_usage(
         &self,
         model: &ModelSelection,
         context_window: Option<u64>,
     ) -> Option<ContextUsage> {
         self.projector.context_usage(model, context_window)
-    }
-
-    pub(super) fn refresh_context_usage(&mut self, model: &ModelSelection, context_window: Option<u64>) {
-        self.context_usage = self.projector.context_usage(model, context_window);
     }
 
     pub(super) fn snapshot_history(&self) -> Result<ThreadHistory, SessionError> {
@@ -101,18 +82,11 @@ impl ConversationView {
         Ok(self.projector.snapshot(&self.summary))
     }
 
-    pub(super) fn apply_committed_entry(
-        &mut self,
-        entry: &SessionEntry,
-        model: &ModelSelection,
-        context_window: Option<u64>,
-    ) -> Result<(), SessionError> {
+    pub(super) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
         if self.projector_error.is_some() {
             return Ok(());
         }
-        let result = self.projector.apply_committed_entry(entry);
-        self.context_usage = self.projector.context_usage(model, context_window);
-        result
+        self.projector.apply_committed_entry(entry)
     }
 }
 
@@ -137,7 +111,7 @@ impl SessionActor {
         SessionRuntime {
             phase: self.state.phase(),
             selection: self.state.model.clone(),
-            context_usage: self.view.context_usage.clone(),
+            context_usage: self.view.context_usage(&self.state.model, self.state.last_context_window),
             model_usage: usage.has_metrics().then(|| usage.clone()),
             pending_question: self.state.turn.pending_question(),
             pending_messages: self.resources.steering_inbox.pending_messages(),
@@ -145,18 +119,14 @@ impl SessionActor {
         }
     }
 
-    pub(super) fn read(
-        &mut self,
-        reply: tokio::sync::oneshot::Sender<Result<SessionReadResult, SessionError>>,
-    ) {
+    pub(super) fn read(&self, reply: tokio::sync::oneshot::Sender<Result<SessionReadResult, SessionError>>) {
         if reply.is_closed() {
             return;
         }
         let _ = reply.send(self.snapshot_read());
     }
 
-    pub(super) fn snapshot_read(&mut self) -> Result<SessionReadResult, SessionError> {
-        self.view.refresh_context_usage(&self.state.model, self.state.last_context_window);
+    pub(super) fn snapshot_read(&self) -> Result<SessionReadResult, SessionError> {
         let history = self.view.snapshot_history()?;
         Ok(self.finish_read(history))
     }
@@ -193,9 +163,7 @@ impl SessionActor {
         if let Some(summary) = summary {
             self.view.sync_summary(summary);
         }
-        if let Err(error) =
-            self.view.apply_committed_entry(entry, &self.state.model, self.state.last_context_window)
-        {
+        if let Err(error) = self.view.apply_committed_entry(entry) {
             tracing::error!(
                 thread_id = %self.thread_id,
                 %error,
@@ -210,7 +178,6 @@ impl SessionActor {
     }
 
     pub(super) fn publish_changed(&mut self) {
-        self.view.refresh_context_usage(&self.state.model, self.state.last_context_window);
         let payload = self.runtime();
         self.publish(StreamEvent::SessionChanged {
             session_id: self.thread_id.clone(),
@@ -239,15 +206,14 @@ impl SessionActor {
             AgentEvent::SessionSummaryChanged { version, summary } => {
                 self.publish_summary(version, summary);
             }
-            AgentEvent::ProviderAttempt { observation, summary } => {
+            AgentEvent::ProviderAttempt { entry_id, observation, summary } => {
                 self.view.sync_summary(summary);
-                self.view
-                    .record_observation(&observation, &self.state.model, self.state.last_context_window);
+                self.view.record_observation(&entry_id, &observation);
                 self.publish_changed();
             }
             AgentEvent::ContextUsageReset { summary } => {
                 self.view.sync_summary(summary);
-                if self.view.reset_context_usage() {
+                if self.view.reset_context_usage(&self.state.model, self.state.last_context_window) {
                     self.publish_changed();
                 }
             }

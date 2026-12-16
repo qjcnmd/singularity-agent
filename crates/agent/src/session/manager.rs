@@ -118,7 +118,7 @@ impl SessionManager {
         &mut self,
         id: &str,
         compaction: CompactionEntry,
-    ) -> Result<String> {
+    ) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Compaction {
             id: id.to_string(),
             timestamp: now_iso(),
@@ -126,7 +126,7 @@ impl SessionManager {
         })
     }
 
-    pub fn append_metadata(&mut self, metadata: SessionMetadata) -> Result<String> {
+    pub fn append_metadata(&mut self, metadata: SessionMetadata) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Metadata {
             id: new_entry_id(),
             timestamp: now_iso(),
@@ -134,15 +134,19 @@ impl SessionManager {
         })
     }
 
-    pub fn append_record(&mut self, record: LedgerRecord) -> Result<String> {
+    pub fn append_record(&mut self, record: LedgerRecord) -> Result<&SessionEntry> {
         self.append_record_with_id(new_entry_id(), record)
     }
 
-    pub(crate) fn append_record_with_id(&mut self, id: String, record: LedgerRecord) -> Result<String> {
+    pub(crate) fn append_record_with_id(
+        &mut self,
+        id: String,
+        record: LedgerRecord,
+    ) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Record { id, timestamp: now_iso(), record })
     }
 
-    pub fn append_operation_started(&mut self, turn_id: String) -> Result<String> {
+    pub fn append_operation_started(&mut self, turn_id: String) -> Result<&SessionEntry> {
         self.append_record_with_id(turn_id, LedgerRecord::OperationStarted)
     }
 
@@ -152,7 +156,7 @@ impl SessionManager {
         message: Message,
         observation: Option<super::ledger::RequestObservation>,
         display: Option<MessageDisplay>,
-    ) -> Result<String> {
+    ) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Message {
             id: id.to_string(),
             timestamp: now_iso(),
@@ -162,7 +166,7 @@ impl SessionManager {
         })
     }
 
-    fn append_entry(&mut self, entry: SessionEntry) -> Result<String> {
+    fn append_entry(&mut self, entry: SessionEntry) -> Result<&SessionEntry> {
         let mut summary = self.data.summary.clone();
         observe_summary(&mut summary, &entry);
         let selection = entry_selection(&entry).unwrap_or(&self.data.model);
@@ -174,11 +178,10 @@ impl SessionManager {
         if let Some(selection) = entry_selection(&entry) {
             self.data.model = selection.clone();
         }
-        let timestamp = entry.timestamp().to_owned();
         self.data.summary = summary;
         self.data.summary_version += 1;
         self.data.entries.push(entry);
-        Ok(timestamp)
+        Ok(self.data.entries.last().expect("entry was just pushed"))
     }
 
     /// Saves the edited input and its turn boundary before selecting the new branch.

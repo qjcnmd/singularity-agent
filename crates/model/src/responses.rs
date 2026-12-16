@@ -309,7 +309,7 @@ pub(crate) fn openai_responses_input(
                             ],
                             call.metadata.as_ref(),
                         ),
-                        _ => continue,
+                        ContentBlock::Thinking { .. } | ContentBlock::Image(_) => continue,
                     };
                     let mut map = if same_provider {
                         metadata.map(|meta| meta.0.clone()).unwrap_or_default()
@@ -361,7 +361,23 @@ fn responses_content(
     images: &std::collections::HashMap<String, std::sync::Arc<str>>,
     is_tool_error: bool,
 ) -> Result<Value, ProviderError> {
-    let text = message.content_text();
+    let mut text = String::new();
+    let mut image_parts = Vec::new();
+    for block in message.content() {
+        match block {
+            ContentBlock::Text { text: part, .. } if !part.is_empty() => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+            ContentBlock::Image(image) => {
+                let url = image_data_url(images, &image.id)?;
+                image_parts.push(json!({"type": "input_image", "image_url": url}));
+            }
+            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
+        }
+    }
     let text = if is_tool_error {
         if text.is_empty() {
             "[Tool error]".to_string()
@@ -371,14 +387,12 @@ fn responses_content(
     } else {
         text
     };
-    if message.images().next().is_none() {
+    if image_parts.is_empty() {
         return Ok(json!(text));
     }
-    let mut parts = vec![json!({"type": "input_text", "text": text})];
-    for image in message.images() {
-        let url = image_data_url(images, &image.id)?;
-        parts.push(json!({"type": "input_image", "image_url": url}));
-    }
+    let mut parts = Vec::with_capacity(1 + image_parts.len());
+    parts.push(json!({"type": "input_text", "text": text}));
+    parts.extend(image_parts);
     Ok(json!(parts))
 }
 

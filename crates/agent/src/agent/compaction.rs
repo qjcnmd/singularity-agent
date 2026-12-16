@@ -260,7 +260,7 @@ impl RequestContext {
         on_event(AgentEvent::CompactionStateChanged(true));
         emit_status(on_event, item_id.clone(), TurnStatus::Running, None);
         let step_result = async {
-            let (response, _, _, _) = execute_request(
+            let executed = execute_request(
                 &self.provider,
                 &self.handles.session,
                 &request,
@@ -269,7 +269,7 @@ impl RequestContext {
                 crate::session::RequestPurpose::Compaction,
             )
             .await?;
-            let summary = validate_summary(&response, raw_prefix_tokens, snapshots.as_deref())?;
+            let summary = validate_summary(&executed.turn, raw_prefix_tokens, snapshots.as_deref())?;
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
@@ -282,10 +282,8 @@ impl RequestContext {
                 .handles
                 .session
                 .write_async(move |writer| {
-                    writer.append_compaction_with_id(&id, entry)?;
-                    let data = writer.data();
-                    let committed = data.entries().last().expect("entry was just appended").clone();
-                    Ok((committed, data.summary_snapshot()))
+                    let committed = writer.append_compaction_with_id(&id, entry)?.clone();
+                    Ok((committed, writer.data().summary_snapshot()))
                 })
                 .await?;
             Ok((summary, committed_entry, summary_snapshot))

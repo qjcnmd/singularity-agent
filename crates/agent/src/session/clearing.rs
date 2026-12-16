@@ -118,17 +118,11 @@ fn cleared_tool_placeholder(
     is_error: bool,
 ) -> String {
     let (read_source, spill_path, bash_status, task_header) = match display {
-        Some(MessageDisplay::Tool {
-            read_source,
-            spill_path,
-            bash_status,
-            task_header,
-            ..
-        }) => (
-            *read_source,
-            spill_path.as_deref().filter(|path| !path.is_empty()),
-            *bash_status,
-            task_header.as_deref().filter(|header| !header.is_empty()),
+        Some(MessageDisplay::Tool(record)) => (
+            record.read_source,
+            record.spill_path.as_deref().filter(|path| !path.is_empty()),
+            record.bash_status,
+            record.task_header.as_deref().filter(|header| !header.is_empty()),
         ),
         _ => (None, None, None, None),
     };

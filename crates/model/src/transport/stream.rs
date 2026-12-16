@@ -229,30 +229,3 @@ pub(crate) fn drive_sse_decoder_chunks<D: SseStreamDecoder>(
     }
     frames.finish(decoder)
 }
-
-#[cfg(test)]
-pub(crate) fn decode_sse_chunks(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, bool) {
-    let mut frames = SseFrameDecoder::default();
-    let mut complete = Vec::new();
-    let mut events = Vec::new();
-    for chunk in chunks {
-        if frames.push_into(chunk, &mut complete).is_err() {
-            return (events, true);
-        }
-        for line in complete.split_inclusive(|byte| *byte == b'\n') {
-            match frames.process_line(line) {
-                Ok(true) => {
-                    events.push(frames.event_data().to_vec());
-                    frames.clear_event();
-                }
-                Ok(false) => {}
-                Err(_) => return (events, true),
-            }
-        }
-    }
-    if frames.has_trailing_event() {
-        events.push(frames.event_data().to_vec());
-        frames.clear_event();
-    }
-    (events, frames.has_unterminated())
-}

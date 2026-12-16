@@ -16,6 +16,13 @@ const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
 const TEXT_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 const TEXT_DELTA_COALESCE_MAX_BYTES: usize = 4096;
 
+pub(crate) struct ExecutedRequest {
+    pub(crate) turn: CompletedTurn,
+    pub(crate) entry_id: String,
+    pub(crate) saved_at: String,
+    pub(crate) entry: SessionEntry,
+}
+
 pub(crate) async fn execute_request(
     provider: &ModelClient,
     session: &SessionWriter,
@@ -23,7 +30,7 @@ pub(crate) async fn execute_request(
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
     cancellation: &CancellationToken,
     purpose: RequestPurpose,
-) -> Result<(CompletedTurn, String, String, SessionEntry), AgentError> {
+) -> Result<ExecutedRequest, AgentError> {
     if request.max_output_tokens == 0 {
         return Err(AgentError::Provider(model::ProviderError::new(
             ModelErrorKind::ContextLengthExceeded,
@@ -103,7 +110,7 @@ pub(crate) async fn execute_request(
         let has_message = message.is_some();
         let saved = session
             .write_async(move |writer| {
-                let timestamp = match message {
+                let entry = match message {
                     Some(message) => {
                         writer.append_message_with_id(&entry_id, message, Some(persisted), None)?
                     }
@@ -111,10 +118,10 @@ pub(crate) async fn execute_request(
                         entry_id,
                         LedgerRecord::ModelRequest { observation: persisted },
                     )?,
-                };
-                let data = writer.data();
-                let entry = data.entries().last().expect("entry was just appended").clone();
-                Ok((timestamp, entry, data.summary_snapshot()))
+                }
+                .clone();
+                let timestamp = entry.timestamp().to_owned();
+                Ok((timestamp, entry, writer.data().summary_snapshot()))
             })
             .await;
         let (saved_at, entry, summary) = match saved {
@@ -129,9 +136,13 @@ pub(crate) async fn execute_request(
                 }));
             }
         };
-        on_event(AgentEvent::ProviderAttempt { observation, summary });
+        on_event(AgentEvent::ProviderAttempt {
+            entry_id: id.clone(),
+            observation,
+            summary,
+        });
         let error = match turn_result {
-            Ok(turn) => return Ok((turn, id, saved_at, entry)),
+            Ok(turn) => return Ok(ExecutedRequest { turn, entry_id: id, saved_at, entry }),
             Err(error) => error,
         };
         if retry {

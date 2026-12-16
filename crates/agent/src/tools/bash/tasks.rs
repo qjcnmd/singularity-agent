@@ -455,7 +455,8 @@ impl BashTasks {
         let saved = self
             .writer
             .write_async(move |writer| {
-                writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: saved_task })
+                writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: saved_task })?;
+                Ok(())
             })
             .await;
         let completion = match (&outcome, &saved) {

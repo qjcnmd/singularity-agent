@@ -70,7 +70,6 @@ impl SessionActor {
             self.view.failure = failure;
         }
         self.state.turn = TurnLifecycle::Idle;
-        self.view.refresh_context_usage(&self.state.model, self.state.last_context_window);
         self.view.sync_summary(summary_snapshot);
         let summary = self.view.summary.clone();
         let payload = self.runtime();
@@ -291,7 +290,7 @@ impl SessionActor {
     }
 
     fn reset_branch_runtime(&mut self, projector: HistoryProjector) {
-        self.view.reset(projector, &self.state.model, self.state.last_context_window);
+        self.view.reset(projector);
         self.state.cancel_inspect();
     }
 

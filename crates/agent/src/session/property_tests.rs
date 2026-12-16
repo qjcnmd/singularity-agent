@@ -649,17 +649,10 @@ proptest! {
             arguments: json!({ "path": "src/lib.rs", "offset": 900, "limit": 10 }),
             metadata: None,
         };
-        let read_display = MessageDisplay::Tool {
-            output: None,
-            background_task_id: None,
-            duration_ms: None,
+        let read_display = MessageDisplay::Tool(super::ToolDisplayRecord {
             read_source: Some(protocol::ReadSource { start_line, line_count }),
-            file_created: None,
-            diff_stats: None,
-            spill_path: None,
-            bash_status: None,
-            task_header: None,
-        };
+            ..Default::default()
+        });
         let read_cleared = clearing::cleared_entry_message(
             &Message::ToolResult {
                 content: vec![ContentBlock::text(adversarial.clone())],
@@ -693,17 +686,13 @@ proptest! {
             BashStatus::Exited { code: exit_code }
         };
         let task_header = "Task real-id: running".to_string();
-        let bash_display = MessageDisplay::Tool {
-            output: None,
-            background_task_id: None,
+        let bash_display = MessageDisplay::Tool(super::ToolDisplayRecord {
             duration_ms: Some(12),
-            read_source: None,
-            file_created: None,
-            diff_stats: None,
             spill_path: real_spill.clone(),
             bash_status: Some(bash_status),
             task_header: Some(task_header.clone()),
-        };
+            ..Default::default()
+        });
         let bash_cleared = clearing::cleared_entry_message(
             &Message::ToolResult {
                 content: vec![ContentBlock::text(adversarial.clone())],

@@ -17,11 +17,11 @@ use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEn
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use self::registry::{Command, RegistryActor};
+use self::registry::{Command, RegistryActor, WorkspaceCheck};
 use super::stream_hub::StreamHub;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkspaceAccess {
+enum WorkspaceAccess {
     RequireRegistered,
     AllowDetached,
 }
@@ -151,7 +151,7 @@ impl AppServer {
         .await
     }
 
-    pub(crate) async fn invalidate_session_prefixes(
+    async fn invalidate_session_prefixes(
         &self,
         catalog: Option<Arc<protocol::RedactedModelCatalog>>,
     ) -> Result<(), RpcError> {
@@ -277,21 +277,27 @@ impl AppServer {
     pub(crate) async fn read_session(
         self: &Arc<Self>,
         session_id: &str,
+        focus_seq: Option<u64>,
     ) -> Result<SessionReadResult, RpcError> {
+        if let Some(focus_seq) = focus_seq {
+            self.set_focused_session(Some(session_id.to_owned()), Some(focus_seq));
+        }
         let conversation = self.open_conversation(session_id, WorkspaceAccess::AllowDetached).await?;
         conversation.read().await.map_err(storage_error)
     }
 
-    pub(super) async fn open_conversation(
+    async fn open_conversation(
         self: &Arc<Self>,
         session_id: &str,
         workspace_access: WorkspaceAccess,
     ) -> Result<Arc<Conversation>, RpcError> {
         let app = Arc::clone(self);
         let id = session_id.to_owned();
-        let (session, workspace_verified) =
+        let (session, workspace_check) =
             self.request(move |actor, reply| actor.open(app, id, workspace_access, reply)).await?;
-        if workspace_access == WorkspaceAccess::RequireRegistered && !workspace_verified {
+        if workspace_access == WorkspaceAccess::RequireRegistered
+            && workspace_check == WorkspaceCheck::NeedsCheck
+        {
             let app = Arc::clone(self);
             let cwd = session.cwd.clone();
             blocking(move || app.workspace(&cwd)).await?;
@@ -330,7 +336,7 @@ pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     tokio::task::spawn_blocking(work).await.expect("desktop worker completes")
 }
 
-pub(super) fn conversation_error(error: ConversationError) -> RpcError {
+fn conversation_error(error: ConversationError) -> RpcError {
     match error {
         ConversationError::Busy => session_busy(),
         other => RpcError::new(other),

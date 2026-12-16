@@ -115,10 +115,9 @@ impl ConversationResources {
             .handles
             .session
             .write_async(move |writer| {
-                let finished_at = writer.append_record(record)?;
-                let data = writer.data();
-                let entry = data.entries().last().expect("entry was just appended").clone();
-                Ok((finished_at, entry, data.summary_snapshot()))
+                let entry = writer.append_record(record)?.clone();
+                let finished_at = entry.timestamp().to_owned();
+                Ok((finished_at, entry, writer.data().summary_snapshot()))
             })
             .await;
         let (finished_at, entry, summary_snapshot) = match saved {
@@ -198,12 +197,11 @@ impl ConversationResources {
                 .handles
                 .session
                 .with_sync(|writer| {
-                    let started_at = writer.append_operation_started(turn_id)?;
-                    let data = writer.data();
-                    let entry = data.entries().last().expect("entry was just appended").clone();
+                    let entry = writer.append_operation_started(turn_id)?.clone();
+                    let started_at = entry.timestamp().to_owned();
                     Ok::<_, agent::session::SessionError>((
                         started_at,
-                        Some((entry, data.summary_snapshot())),
+                        Some((entry, writer.data().summary_snapshot())),
                     ))
                 })
                 .map_err(preparation_error)?,

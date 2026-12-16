@@ -30,8 +30,11 @@ pub(crate) fn validate_reasoning_variants(
         if variants[..index].contains(variant) {
             return Err(configuration_error(format!("推理档位不能重复：{variant}")));
         }
-        if protocol == ProviderApiProtocol::Responses && variant == "on" {
-            return Err(configuration_error("Responses 须选择具体思考档位，不支持 on 开关"));
+        match protocol {
+            ProviderApiProtocol::Responses if variant == "on" => {
+                return Err(configuration_error("Responses 须选择具体思考档位，不支持 on 开关"));
+            }
+            ProviderApiProtocol::Messages | ProviderApiProtocol::Responses => {}
         }
     }
     Ok(())

@@ -5,13 +5,44 @@ use protocol::ProviderApiProtocol;
 use serde_json::{Map, Value, json};
 
 use crate::config::selection::SelectedModel;
+use crate::error::{ModelErrorKind, ProviderError};
 use crate::messages::messages_stream_request_payload;
 use crate::responses::openai_responses_stream_request_payload;
-use crate::transport::stream::decode_sse_chunks;
+use crate::transport::stream::{SseStreamDecoder, drive_sse_decoder_chunks};
 use crate::types::{
     ContentBlock, Message, ModelToolCall, ModelTurnOutcome, ModelTurnRequest, ProviderBlockMetadata,
     ProviderMessageMetadata,
 };
+
+#[derive(Default)]
+struct RecordingSseDecoder {
+    events: Vec<Vec<u8>>,
+}
+
+impl SseStreamDecoder for RecordingSseDecoder {
+    fn frame_malformed(reason: &'static str) -> ProviderError {
+        ProviderError::new(ModelErrorKind::Other, reason)
+    }
+
+    fn frame_unterminated(&self) -> ProviderError {
+        ProviderError::new(ModelErrorKind::Other, "unterminated")
+    }
+
+    fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
+        self.events.push(data.to_vec());
+        Ok(())
+    }
+
+    fn protocol_complete(&self) -> bool {
+        false
+    }
+}
+
+fn collect_sse_chunks(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, bool) {
+    let mut decoder = RecordingSseDecoder::default();
+    let errored = drive_sse_decoder_chunks(chunks, &mut decoder).is_err();
+    (decoder.events, errored)
+}
 
 const OTHER_MSG_SIG: &str = "PRIVATE_OTHER_MESSAGES_SIG_DO_NOT_LEAK";
 const OTHER_RESP_ENC: &str = "PRIVATE_OTHER_RESPONSES_ENC_DO_NOT_LEAK";
@@ -271,9 +302,9 @@ proptest! {
         }
 
         let chunks = split_by_sizes(&wire, &chunk_sizes);
-        let (decoded, has_unterminated) = decode_sse_chunks(&chunks);
+        let (decoded, errored) = collect_sse_chunks(&chunks);
         prop_assert_eq!(decoded, expected);
-        prop_assert!(!has_unterminated);
+        prop_assert_eq!(errored, !terminate_last_event);
     }
 
     #[test]
@@ -282,7 +313,7 @@ proptest! {
         chunk_sizes in prop::collection::vec(1usize..=17, 1..=32),
     ) {
         let chunks = split_by_sizes(&bytes, &chunk_sizes);
-        let _ = decode_sse_chunks(&chunks);
+        let _ = collect_sse_chunks(&chunks);
     }
 
     #[test]
@@ -627,8 +658,8 @@ proptest! {
             offset = end;
             idx += 1;
         }
-        let (streamed, streamed_unterm) = crate::transport::stream::decode_sse_chunks(&chunks);
-        let (whole, whole_unterm) = crate::transport::stream::decode_sse_chunks(&[&raw]);
+        let (streamed, streamed_unterm) = collect_sse_chunks(&chunks);
+        let (whole, whole_unterm) = collect_sse_chunks(&[&raw]);
         prop_assert_eq!(&streamed, &whole);
         prop_assert_eq!(streamed_unterm, whole_unterm);
         prop_assert_eq!(streamed, expected_events);

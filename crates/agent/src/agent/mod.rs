@@ -32,6 +32,7 @@ pub enum AgentEvent {
         summary: protocol::ThreadSummary,
     },
     ProviderAttempt {
+        entry_id: String,
         observation: crate::session::RequestObservation,
         summary: (u64, protocol::ThreadSummary),
     },
@@ -169,12 +170,18 @@ impl Agent {
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
-        let _ = self.requests.ensure_prefix(on_event, cancellation).await?;
-
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let (turn, assistant_result_entry_id, saved_at, assistant_entry, loaded) =
-                self.generate_response(on_event, cancellation).await?;
+            let request::GeneratedResponse {
+                executed:
+                    crate::request_execution::ExecutedRequest {
+                        turn,
+                        entry_id: assistant_result_entry_id,
+                        saved_at,
+                        entry: assistant_entry,
+                    },
+                loaded,
+            } = self.generate_response(on_event, cancellation).await?;
             let length_truncated = turn.stop == model::ModelStopKind::Length;
             let assistant = turn.assistant_message;
 
@@ -305,13 +312,12 @@ impl Agent {
                 }
             }
             session.with_sync(|writer| {
-                let saved_at = writer.append_message_with_id(&id, message, None, display)?;
+                let entry = writer.append_message_with_id(&id, message, None, display)?.clone();
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
                 }
-                let data = writer.data();
-                let entry = data.entries().last().expect("entry was just appended").clone();
-                let (version, summary) = data.summary_snapshot();
+                let saved_at = entry.timestamp().to_owned();
+                let (version, summary) = writer.data().summary_snapshot();
                 Ok::<_, SessionError>((saved_at, version, summary, entry))
             })
         })

@@ -306,10 +306,7 @@ fn activate(app: &tauri::AppHandle) {
 }
 
 fn resolve_existing_windows_path(cwd: &str, path: &str) -> Result<String, String> {
-    let trimmed = path.trim();
-    crate::desktop::file_view::reject_unsafe_windows_path(Path::new(trimmed))?;
-    let resolved = crate::desktop::file_view::resolve_path(cwd, trimmed);
-    crate::desktop::file_view::reject_unsafe_windows_path(&resolved)?;
+    let resolved = crate::desktop::file_view::resolve_safe_path(cwd, path)?;
     let canonical = std::fs::canonicalize(&resolved).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!("文件不存在：{}", app_core::display_path(&resolved)),
         _ => format!("{}: {error}", app_core::display_path(&resolved)),

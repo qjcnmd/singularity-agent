@@ -1,13 +1,18 @@
 use super::compaction::{CompactionMode, PreRequestOutcome};
 use super::{Agent, AgentError, AgentEvent, RequestContext, Result, modules};
-use crate::request_execution::execute_request;
-use crate::session::{SessionEntry, context, context::PreparedContext};
+use crate::request_execution::{ExecutedRequest, execute_request};
+use crate::session::{context, context::PreparedContext};
 use crate::shared::{input_safety_margin, min_compaction_output_tokens, output_budget_tokens};
 use crate::tools::ToolRegistrySnapshot;
-use model::{CompletedTurn, Message, ModelTurnRequest};
+use model::{Message, ModelTurnRequest};
 use protocol::TurnEvent;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+pub(super) struct GeneratedResponse {
+    pub(super) executed: ExecutedRequest,
+    pub(super) loaded: std::sync::Arc<LoadedPrefix>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RequestDefinitions {
@@ -94,13 +99,17 @@ impl RequestContext {
         Ok(())
     }
 
+    fn clear_local_prefix_state(&mut self) {
+        self.preloaded_instructions = None;
+        self.last_reported_generation = None;
+    }
+
     pub(super) fn invalidate_context(&mut self, clear_file_reads: bool) {
         if clear_file_reads {
             self.handles.file_reads.clear();
         }
         self.handles.prefix_cache.invalidate();
-        self.preloaded_instructions = None;
-        self.last_reported_generation = None;
+        self.clear_local_prefix_state();
     }
 
     async fn check_idle_cold(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<()> {
@@ -122,8 +131,7 @@ impl RequestContext {
             on_event(AgentEvent::ContextUsageReset { summary });
         }
         if idle_cold && self.handles.prefix_cache.clear_if_locked() {
-            self.preloaded_instructions = None;
-            self.last_reported_generation = None;
+            self.clear_local_prefix_state();
         }
         Ok(())
     }
@@ -228,7 +236,7 @@ impl RequestContext {
         prepared: PreparedContext,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> std::result::Result<(CompletedTurn, String, String, SessionEntry), (AgentError, u64)> {
+    ) -> std::result::Result<ExecutedRequest, (AgentError, u64)> {
         let (request, input_tokens) =
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
                 .await
@@ -310,7 +318,7 @@ impl Agent {
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<(CompletedTurn, String, String, SessionEntry, std::sync::Arc<LoadedPrefix>)> {
+    ) -> Result<GeneratedResponse> {
         let mut auto_attempted = false;
         let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
         let (overflow, overflow_input_tokens) =
@@ -318,8 +326,8 @@ impl Agent {
                 Err((AgentError::Provider(error), input_tokens)) if error.is_context_overflow() => {
                     (error, input_tokens)
                 }
-                Ok((turn, entry_id, saved_at, entry)) => {
-                    return Ok((turn, entry_id, saved_at, entry, loaded));
+                Ok(executed) => {
+                    return Ok(GeneratedResponse { executed, loaded });
                 }
                 Err((error, _)) => return Err(error),
             };
@@ -347,11 +355,11 @@ impl Agent {
         }
         auto_attempted = true;
         let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
-        let (turn, entry_id, saved_at, entry) = self
+        let executed = self
             .requests
             .request_response(&loaded, prepared, on_event, cancellation)
             .await
             .map_err(|(error, _)| error)?;
-        Ok((turn, entry_id, saved_at, entry, loaded))
+        Ok(GeneratedResponse { executed, loaded })
     }
 }

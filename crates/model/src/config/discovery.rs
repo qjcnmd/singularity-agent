@@ -33,8 +33,11 @@ pub(crate) async fn discover(
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, ProviderError> {
     let client = discovery_client()?;
+    let path = match protocol {
+        protocol::ProviderApiProtocol::Messages | protocol::ProviderApiProtocol::Responses => "/models",
+    };
     let request =
-        apply_provider_auth(client.get(crate::provider::endpoint(base_url, "/models")), protocol, api_key)?;
+        apply_provider_auth(client.get(crate::provider::endpoint(base_url, path)), protocol, api_key)?;
     let response = provider_future_with(cancellation, request.send(), discovery_transport_error).await?;
     if !response.status().is_success() {
         return Err(discovery_http_error(response, api_key, cancellation).await);
@@ -51,7 +54,7 @@ pub(crate) async fn discover(
         let detail = bounded_provider_error_diagnostic(&error.to_string());
         ProviderError::new(ModelErrorKind::Other, format!("提供方未返回有效的模型目录（{detail}）。"))
     })?;
-    read_listing(&body)
+    read_listing(protocol, &body)
 }
 
 fn discovery_transport_error(error: reqwest::Error) -> ProviderError {
@@ -61,10 +64,13 @@ fn discovery_transport_error(error: reqwest::Error) -> ProviderError {
     )
 }
 
-fn read_listing(body: &Value) -> Result<Vec<String>, ProviderError> {
-    let Some(data) = body.get("data").and_then(Value::as_array) else {
-        return Err(ProviderError::new(ModelErrorKind::Other, "提供方未返回 data 模型列表。"));
-    };
+fn read_listing(protocol: protocol::ProviderApiProtocol, body: &Value) -> Result<Vec<String>, ProviderError> {
+    let data = match protocol {
+        protocol::ProviderApiProtocol::Messages | protocol::ProviderApiProtocol::Responses => {
+            body.get("data").and_then(Value::as_array)
+        }
+    }
+    .ok_or_else(|| ProviderError::new(ModelErrorKind::Other, "提供方未返回 data 模型列表。"))?;
     let mut models = BTreeSet::new();
     for entry in data {
         if let Some(id) = entry.get("id").and_then(Value::as_str)

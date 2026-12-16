@@ -69,10 +69,13 @@ pub(super) fn resolve_model_definition(
     if max_context_tokens == 0 || max_output_tokens == 0 {
         return Err(configuration_error(format!("模型 {model_name} 的上下文窗口和最大输出 Token 须大于 0")));
     }
-    if protocol == ProviderApiProtocol::Responses && max_output_tokens < 16 {
-        return Err(configuration_error(format!(
-            "Responses 模型 {model_name} 的最大输出 Token（{max_output_tokens}）须至少为 16"
-        )));
+    match protocol {
+        ProviderApiProtocol::Responses if max_output_tokens < 16 => {
+            return Err(configuration_error(format!(
+                "Responses 模型 {model_name} 的最大输出 Token（{max_output_tokens}）须至少为 16"
+            )));
+        }
+        ProviderApiProtocol::Messages | ProviderApiProtocol::Responses => {}
     }
     if max_output_tokens >= max_context_tokens {
         return Err(configuration_error(format!(
