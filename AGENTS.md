@@ -2,6 +2,14 @@
 
 Windows 本地单用户桌面端 + Windows/Linux 无头服务 AI 编程工作台（Rust `crates/` + Tauri v2 / React `apps/desktop/`；所有 `crates/` 改动须通过 Linux CI 编译与测试）。
 
+## 面向 AI 代理的长期维护
+
+让没有会话历史的代理通过阅读相关代码就能定位需求、理解约束、完成修改并验证结果。
+
+* **让修改入口容易找到。** 按职责组织代码，让命名、类型和模块边界直接说明谁拥有状态、谁能修改、数据如何流动。每条业务规则有一个可信来源，其他入口复用或从中推导。
+* **让正确做法最省力。** 先消除多余状态、隐式调用顺序和手工同步，再用类型、编译器和行为测试暴露遗漏。代码难以表达的关键取舍写明原因。
+* **用下一次改动检验设计。** 重构或引入新机制时，选一个相邻的真实需求，比较改前改后要读哪些代码、记住哪些约定、同步几处，以及哪项检查能发现遗漏。把抽象、测试、脚本和规则本身的维护成本也算进去，只保留收益明确的部分，清理失效路径。
+
 ## 按需阅读
 
 | 文档 | 什么时候读 |
@@ -11,14 +19,14 @@ Windows 本地单用户桌面端 + Windows/Linux 无头服务 AI 编程工作台
 | [开发指南](docs/development.md) | 门禁口径、测试保留与清理标准、打包交付 |
 | [安装与配置](docs/INSTALL.md) | 改配置文件、数据目录、指令或技能加载规则 |
 | [研发执行流程](.agents/skills/wf-dev/SKILL.md) | 改代码、UI/UX 迭代、独立审查与交付时 |
+| [实机验收](.agents/skills/wf-qa/SKILL.md) | 独立验证用户操作、恢复与界面表现 |
+| [架构体检](.agents/skills/wf-audit/SKILL.md) | 评估代码健康与未来修改成本 |
+| [研发复盘](.agents/skills/wf-retro/SKILL.md) | 从实际返工与漏检改进流程 |
 | `AGENTS.local.md`（若存在） | 本机检索索引、默认真实模型、运行包路径与构建缓存 |
 
 ## 决策边界
 
 * **先问再做**：不越出[架构说明#运行边界](docs/architecture.md#运行边界)；未明确要求的界面/文案变化、常驻测试套件新增独立场景或依赖、大块删改既有机制、`architecture.html` 结构改版前先确认。
 * **存储与锁**：不写 SQLite 旧格式迁移（改存储格式直接退出应用并清空 `~/.singularity/singularity.db*` 与 `sessions/`）；仅更新运行包或改存储格式时先退出占锁实例。
-
-## 红线与检查
-
-* **红线**：生产代码与功能验收只用真实模型，进程内不做 Mock；测试保留与隔离细则见[测试保留与清理标准](docs/development.md#测试保留与清理标准)。
-* **门禁与同步**：按影响面跑 `pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all>`（`crates/protocol/src/` 改动须跑 `-Scope protocol` 同步前端类型）；`architecture.html` 仅在架构/主流程结构性变更或用户明确要求时更新。仅触及真实厂商协议编解码、新增或修改主交互链路、持久化/运行时状态机或发版前，门禁全绿后按 [wf-dev §2](.agents/skills/wf-dev/SKILL.md) 触发独立 `wf-qa` 实机验收。
+* **模型与验证**：生产代码与功能验收只用真实模型，进程内不做 Mock。按[开发指南](docs/development.md#选择检查范围)选择检查，按[研发执行流程](.agents/skills/wf-dev/SKILL.md)判断审查、实机验收和交付路径。
+* **架构图**：仅在架构或主流程结构变化、用户明确要求时更新 `architecture.html`。
