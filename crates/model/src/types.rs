@@ -1,11 +1,20 @@
 use std::fmt;
 
-pub use protocol::ModelUsage;
 use protocol::ProviderApiProtocol;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ProviderError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    /// None 为未上报；Some(0) 为明确上报零缓存用量。
+    pub cached_input_tokens: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

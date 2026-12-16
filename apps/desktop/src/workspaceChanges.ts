@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { appStore, useAppStore, type AppState } from './appStore'
 import type { ChangedFile, SessionFileDiffResult } from './protocol'
+import { MUTATING_TOOLS } from './toolCatalog'
 import { normalizePath, workspaceKey } from './workspace'
 
 const diffCache = new Map<string, SessionFileDiffResult>()
@@ -78,8 +79,6 @@ export function loadFileDiff(workspaceRoot: string, path: string, version: strin
   diffInflight.set(key, request)
   return request
 }
-
-const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'mcp_call'])
 
 export function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
   if (!cwd) return ''

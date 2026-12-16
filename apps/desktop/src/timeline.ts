@@ -1,6 +1,7 @@
 import { compactionText, formatTokenCount } from './copy'
 import { hasErrorItem } from './execution'
 import type { HistoryItem, PendingQuestion, SessionModelUsage, SessionRuntime, ThreadTurn, ToolStatus, VisibleBackgroundTask } from './protocol'
+import { getToolSpec, toolTracksLiveTasks, type ToolActivityCategory } from './toolCatalog'
 
 type ToolItem = Extract<HistoryItem, { type: 'tool' }>
 type TerminalItem = { type: 'terminal'; status: 'failed' | 'interrupted'; text: string; at?: string }
@@ -157,7 +158,7 @@ export function parseDiffSummary(line: string): { added: number; deleted: number
 function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {
   const edits: TurnFileEdit[] = []
   for (const item of items) {
-    if (item.type !== 'tool' || (item.name !== 'edit' && item.name !== 'write')) continue
+    if (item.type !== 'tool' || getToolSpec(item.name)?.diffOutput !== true) continue
     if (item.status !== 'completed' || item.result?.isError) continue
     const args = item.args
     const rawPath = typeof args === 'object' && args !== null && !Array.isArray(args) && typeof args.path === 'string'
@@ -285,11 +286,12 @@ export function formatClock(value: string, includeDate = false): string {
 }
 
 export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = []) {
-  const hasTaskAction = item.name === 'bash'
+  const tracksLiveTasks = toolTracksLiveTasks(item.name)
+  const hasTaskAction = tracksLiveTasks
     && typeof item.args === 'object'
     && item.args !== null
     && Boolean((item.args as Record<string, unknown>).task_action)
-  const id = item.name === 'bash' && !hasTaskAction ? item.result?.backgroundTaskId ?? null : null
+  const id = tracksLiveTasks && !hasTaskAction ? item.result?.backgroundTaskId ?? null : null
   const task = id ? tasks.find(task => task.taskId === id) : undefined
   const status: ToolStatus = task ? task.state.status === 'running' ? 'running'
     : task.state.status === 'stopped' || task.state.status === 'interrupted' ? 'interrupted'
@@ -305,39 +307,42 @@ export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = [])
 export type ActivityIconKind = 'terminal' | 'file' | 'edit' | 'search' | 'question' | 'thinking' | 'steps'
 
 function summarizeCompletedActions(rows: ActivityGroup['rows'], stepCount: number): { label: string; icon: ActivityIconKind } {
-  const counts = new Map<string, number>()
+  const counts: Record<ToolActivityCategory, number> = {
+    ask: 0,
+    edit: 0,
+    read: 0,
+    bash: 0,
+    web: 0,
+    other: 0,
+  }
   let thinkingCount = 0
   for (const { item } of rows) {
     if (item.type === 'thinking') {
       thinkingCount += 1
     } else if (item.type === 'tool') {
-      counts.set(item.name, (counts.get(item.name) ?? 0) + 1)
+      const category = getToolSpec(item.name)?.activityCategory ?? 'other'
+      counts[category] += 1
     }
   }
-  const readCount = (counts.get('read') ?? 0) + (counts.get('glob') ?? 0) + (counts.get('grep') ?? 0)
-  const editCount = (counts.get('edit') ?? 0) + (counts.get('write') ?? 0)
-  const bashCount = counts.get('bash') ?? 0
-  const webCount = (counts.get('web_search') ?? 0) + (counts.get('web_fetch') ?? 0)
-  const askCount = counts.get('ask_user_question') ?? 0
   const parts: string[] = []
   let icon: ActivityIconKind = 'steps'
-  if (askCount > 0) {
+  if (counts.ask > 0) {
     parts.push('已询问问题')
     icon = 'question'
   }
-  if (editCount > 0) {
+  if (counts.edit > 0) {
     parts.push(parts.length === 0 ? '已编辑文件' : '编辑了文件')
     if (icon === 'steps') icon = 'edit'
   }
-  if (readCount > 0) {
+  if (counts.read > 0) {
     parts.push(parts.length === 0 ? '已读取文件' : '读取了文件')
     if (icon === 'steps') icon = 'file'
   }
-  if (bashCount > 0) {
+  if (counts.bash > 0) {
     parts.push(parts.length === 0 ? '已运行命令' : '运行了命令')
     if (icon === 'steps') icon = 'terminal'
   }
-  if (webCount > 0) {
+  if (counts.web > 0) {
     parts.push(parts.length === 0 ? '已检索网页' : '检索了网页')
     if (icon === 'steps') icon = 'search'
   }

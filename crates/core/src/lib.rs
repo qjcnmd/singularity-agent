@@ -70,12 +70,6 @@ pub fn today_utc() -> String {
     time::OffsetDateTime::now_utc().format(DATE_FORMAT).expect("utc date always formats")
 }
 
-pub fn iso_minus_millis(timestamp: &str, millis: u64) -> Option<String> {
-    let parsed = time::PrimitiveDateTime::parse(timestamp, ISO_FORMAT).ok()?;
-    let shifted = parsed.checked_sub(time::Duration::milliseconds(i64::try_from(millis).ok()?))?;
-    shifted.format(ISO_FORMAT).ok()
-}
-
 pub fn iso_elapsed_secs(earlier: &str, later: &str) -> Option<i64> {
     let start = time::PrimitiveDateTime::parse(earlier, ISO_FORMAT).ok()?.assume_utc();
     let end = time::PrimitiveDateTime::parse(later, ISO_FORMAT).ok()?.assume_utc();

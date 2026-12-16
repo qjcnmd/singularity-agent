@@ -10,8 +10,10 @@ use super::context::{
     project_messages, resolve_context_entries,
 };
 use super::format::SessionEntry;
+use super::ledger::BackgroundTask;
 use super::manager::SessionData;
-use crate::tools::{SKILL_TOOL_NAME, TODO_TOOL_NAME, TodoArgs, TodoStatus};
+use crate::tools::{TodoArgs, TodoStatus};
+use protocol::BuiltinToolName;
 
 pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 {
     let message_budget = model.context_window().saturating_sub(u64::from(model.max_output_tokens));
@@ -110,8 +112,10 @@ fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry
         let Some(ContextEntry::Message(message @ Message::Assistant { .. })) = context_entry(entry) else {
             continue;
         };
-        let todo_calls: Vec<_> =
-            message.tool_calls().filter(|call| call.tool_name == TODO_TOOL_NAME).collect();
+        let todo_calls: Vec<_> = message
+            .tool_calls()
+            .filter(|call| BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo))
+            .collect();
         if todo_calls.is_empty() {
             continue;
         }
@@ -238,8 +242,12 @@ fn collect_activated_skills<'a>(
                 }
             }
             Some(ContextEntry::Message(message @ Message::Assistant { .. })) => {
-                let skill_calls: Vec<_> =
-                    message.tool_calls().filter(|call| call.tool_name == SKILL_TOOL_NAME).collect();
+                let skill_calls: Vec<_> = message
+                    .tool_calls()
+                    .filter(|call| {
+                        BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Skill)
+                    })
+                    .collect();
                 if skill_calls.is_empty() {
                     continue;
                 }
@@ -277,7 +285,7 @@ fn collect_activated_skills<'a>(
     skills
 }
 
-pub(crate) fn active_background_tasks_snapshot(tasks: &[protocol::BackgroundTask]) -> Option<String> {
+pub(crate) fn active_background_tasks_snapshot(tasks: &[BackgroundTask]) -> Option<String> {
     let running: Vec<_> = tasks.iter().filter(|task| task.state.is_running()).collect();
     if running.is_empty() {
         return None;

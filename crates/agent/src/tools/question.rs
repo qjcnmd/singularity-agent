@@ -2,7 +2,8 @@ use protocol::UserQuestion;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::registry::{QUESTION_TOOL_NAME, ToolExecution, error_result};
+use super::registry::{ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +39,7 @@ impl QuestionArgs {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: QUESTION_TOOL_NAME.to_string(),
+        name: BuiltinToolName::AskUserQuestion.as_str().to_string(),
         description: "Ask the user for missing information or a decision that genuinely requires their input. Execution pauses until the user submits answers or stops the task. Ask concise, self-contained questions; options are optional and users can always enter custom text (do not add a manual \"Other\" option). Put a recommended option first and label it when useful. Use multiSelect for choices that can coexist. Do not use this tool for facts you can inspect yourself or routine implementation decisions. An answer with skipped: true means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission or agreement.".to_string(),
         parameters_schema: json!({
             "type": "object", "additionalProperties": false, "required": ["questions"],

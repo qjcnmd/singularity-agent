@@ -66,13 +66,8 @@ impl AppServer {
         response.await.map_err(|_| stopping())?
     }
 
-    pub(crate) fn set_focused_session(
-        &self,
-        session_id: Option<String>,
-        focus_seq: Option<u64>,
-        explicit: bool,
-    ) {
-        self.hub.set_focused_session(session_id, focus_seq, explicit);
+    pub(crate) fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
+        self.hub.set_focused_session(session_id, focus_seq);
     }
 
     pub(crate) fn reset_focus(&self) {

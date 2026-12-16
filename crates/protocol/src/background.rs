@@ -11,18 +11,6 @@ pub struct VisibleBackgroundTask {
     pub state: BackgroundTaskState,
 }
 
-impl From<crate::BackgroundTask> for VisibleBackgroundTask {
-    fn from(task: crate::BackgroundTask) -> Self {
-        Self {
-            task_id: task.task_id,
-            command: task.command,
-            description: task.description,
-            output: task.output,
-            state: task.state,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(tag = "status", rename_all = "snake_case", rename_all_fields = "camelCase")]

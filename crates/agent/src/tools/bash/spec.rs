@@ -3,7 +3,8 @@ use std::num::NonZeroU64;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::tools::registry::{BASH_TOOL_NAME, ToolExecution, error_result};
+use crate::tools::registry::{ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 pub(super) const DEFAULT_WAIT_MS: u64 = 30_000;
 pub(super) const MAX_WAIT_MS: u64 = 120_000;
@@ -116,7 +117,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     let shell_guidance =
         "Run a Bash command in workspace cwd (no leading `cd` needed; POSIX bash; non-interactive).";
     model::ToolDefinition {
-        name: BASH_TOOL_NAME.to_string(),
+        name: BuiltinToolName::Bash.as_str().to_string(),
         description: format!(
             "{shell_guidance} Chain independent inspection, build/test, or cleanup commands with `&&` in one call instead of multiple turns. Output over {} keeps head/tail and saves full output to disk. Verify paths and guard vars (`${{VAR:?}}`) before deleting/moving. If running past `yield_time_ms` (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns a `task_id` and notifies via `<background-task>` on completion (do not poll; manage tasks with `task_action`).",
             crate::tools::registry::command_cap_summary()

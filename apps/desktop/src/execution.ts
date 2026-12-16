@@ -20,7 +20,18 @@ export function readExecution(source: SessionReadResult): SessionView {
   return { summary: source.history.summary, runtime: source.runtime, facts: source.history.turns, context: source.context }
 }
 export function finishTurn(turn: ThreadTurn, status: TurnStatus, manuallyStopped = false): ThreadTurn {
-  return { ...turn, status, manuallyStopped, items: turn.items.map(item => 'status' in item && (item.status === 'running' || item.status === 'pending') ? { ...item, status } : item) }
+  return {
+    ...turn,
+    status,
+    manuallyStopped,
+    items: turn.items.map(item => {
+      if (!('status' in item) || (item.status !== 'running' && item.status !== 'pending')) return item
+      if (item.type === 'tool') {
+        return { ...item, status: status === 'failed' ? 'interrupted' : status }
+      }
+      return { ...item, status }
+    }),
+  }
 }
 function replaceMessage(turn: ThreadTurn, messageId: string, completed: HistoryItem[] = []): ThreadTurn {
   const belongsToMessage = (item: HistoryItem) => item.id === messageId || item.id.startsWith(`${messageId}:`)
@@ -45,7 +56,6 @@ export function acceptExecutionEvent(facts: ThreadTurn[], event: TurnEventEnvelo
     case 'item/updated': turn = upsert(turn, event.params.item); break
     case 'item/textDelta': {
       const { itemId: id, thinking, delta } = event.params
-      if (turn.firstTokenAt === undefined && delta !== '') turn = { ...turn, firstTokenAt: new Date().toISOString() }
       const previous = turn.items.find(item => item.id === id)
       const text = (previous && 'text' in previous ? previous.text : '') + delta
       turn = upsert(turn, thinking ? { type: 'thinking', id, status: 'running', text }

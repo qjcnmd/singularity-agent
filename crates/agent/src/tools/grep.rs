@@ -19,7 +19,8 @@ use super::glob::{
     CompiledGlob, SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target,
     walk_files,
 };
-use super::registry::{ABORTED_MESSAGE, GREP_TOOL_NAME, ToolExecution, error_result};
+use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 const DEFAULT_GREP_LIMIT: usize = 100;
 const MAX_GREP_LIMIT: usize = 500;
@@ -80,7 +81,7 @@ impl GrepArgs {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: GREP_TOOL_NAME.to_string(),
+        name: BuiltinToolName::Grep.as_str().to_string(),
         description: format!(
             "Search file contents (regex or literal), respecting .gitignore and skipping binary/hidden files (e.g. .github/) unless targeted. Capped at {DEFAULT_GREP_LIMIT} results (max {MAX_GREP_LIMIT}) and {}KB.",
             GREP_MAX_BYTES / 1024

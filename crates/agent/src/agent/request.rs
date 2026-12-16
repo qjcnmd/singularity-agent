@@ -220,7 +220,7 @@ impl RequestContext {
             &request,
             on_event,
             cancellation,
-            protocol::RequestPurpose::Generation,
+            crate::session::RequestPurpose::Generation,
         )
         .await
         .map_err(|error| (error, input_tokens))

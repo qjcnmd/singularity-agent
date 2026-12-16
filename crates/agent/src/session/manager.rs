@@ -144,7 +144,7 @@ impl SessionManager {
         &mut self,
         id: &str,
         message: Message,
-        observation: Option<protocol::RequestObservation>,
+        observation: Option<super::ledger::RequestObservation>,
         display: Option<MessageDisplay>,
     ) -> Result<String> {
         self.append_entry(SessionEntry::Message {

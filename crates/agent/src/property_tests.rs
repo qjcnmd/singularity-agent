@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use model::{ContentBlock, Message, ModelConfigurationSnapshot, ModelToolCall, ProviderMessageMetadata};
 use proptest::prelude::*;
-use protocol::{ModelSelection, ModelUsage, ProviderAttemptStatus, RequestObservation, RequestPurpose};
+use protocol::ModelSelection;
 use serde_json::json;
 
 use crate::request_execution::{min_compaction_output_tokens, output_budget_tokens};
@@ -15,7 +15,8 @@ use crate::session::context::{
     resolve_context_entries,
 };
 use crate::session::{
-    CompactionEntry, LedgerRecord, SessionEntry, SessionManager, SessionMetadata, SessionStore,
+    BackgroundTask, CommandOutputSnapshot, CompactionEntry, LedgerRecord, ModelUsage, ProviderAttemptStatus,
+    RequestObservation, RequestPurpose, SessionEntry, SessionManager, SessionMetadata, SessionStore,
 };
 
 struct TempDir(PathBuf);
@@ -654,12 +655,12 @@ proptest! {
             for (idx, kind) in kinds.iter().enumerate() {
                 match kind {
                     0 => {
-                        let task = protocol::BackgroundTask {
+                        let task = BackgroundTask {
                             task_id: format!("{tag}_{idx}"),
                             command: "echo hi".into(),
                             description: "echo hi".into(),
                             output: String::new(),
-                            model_output: protocol::CommandOutputSnapshot {
+                            model_output: CommandOutputSnapshot {
                                 text: String::new(),
                                 total_bytes: 0,
                                 full_output: None,

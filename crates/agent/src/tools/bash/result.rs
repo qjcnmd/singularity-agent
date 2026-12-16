@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-use protocol::{BackgroundTask, BackgroundTaskState, CommandOutputSnapshot};
+use crate::session::{BackgroundTask, CommandOutputSnapshot};
+use protocol::BackgroundTaskState;
 
 use crate::tools::output::format_spill_note;
 use crate::tools::registry::{ToolDisplay, ToolExecution};

@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 use super::file_ops::{
     FileReadTracker, FileTrackStatus, format_diff_result, read_opened_text_file, resolve_tool_path,
 };
-use super::registry::{ABORTED_MESSAGE, EDIT_TOOL_NAME, ToolExecution, error_result};
+use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 const SNIPPET_RADIUS: usize = 3;
 const SNIPPET_MAX_LINE_CHARS: usize = 200;
@@ -82,7 +83,7 @@ pub(crate) struct Replacement {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: EDIT_TOOL_NAME.into(),
+        name: BuiltinToolName::Edit.as_str().into(),
         description: "Apply targeted atomic replacements to an existing UTF-8 text file (preserves CRLF/LF and BOM). Read the file first unless old_text uniquely matches >=2 non-empty lines or >=40 chars; omit `1| ` line-number prefixes. Each old_text must match uniquely (or set replace_all=true); combine all non-overlapping edits to the same file in one call; issue edits to disjoint files in parallel.".into(),
         parameters_schema: json!({
             "type": "object",

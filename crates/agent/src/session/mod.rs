@@ -2,6 +2,7 @@ mod clearing;
 pub(crate) mod compaction;
 pub(crate) mod context;
 mod format;
+mod ledger;
 mod manager;
 #[cfg(test)]
 mod property_tests;
@@ -16,6 +17,10 @@ pub use format::{
     is_streaming_item_of,
 };
 pub(crate) use format::{text_item_id, thinking_item_id, tool_item_id};
+pub use ledger::{
+    BackgroundTask, CommandOutputSnapshot, ModelUsage, ProviderAttemptStatus, RequestObservation,
+    RequestPurpose,
+};
 pub use manager::{SessionData, SessionManager};
 pub use store::SessionStore;
 

@@ -140,7 +140,6 @@ export class SessionStore {
     this.selectionRequest += 1
     if (sessionId === this.state.selectedSessionId) {
       if (this.state.session === null) {
-        this.syncFocus(sessionId)
         await this.readSession(sessionId)
       }
       return
@@ -154,7 +153,6 @@ export class SessionStore {
       ...(workspaceChanged ? { filePanelHidden: true } : {}),
     })
     this.saveSelection()
-    this.syncFocus(sessionId)
     await this.readSession(sessionId)
   }
 
@@ -176,14 +174,14 @@ export class SessionStore {
         : {}),
     })
     this.saveSelection()
-    this.syncFocus(null)
+    this.clearFocus()
     if (this.resyncing === null && this.bufferingSessionFrames === 0) this.flushFrames()
   }
 
-  private syncFocus(sessionId: string | null): void {
+  private clearFocus(): void {
     if (this.state.bootstrap === null) return
     const focusSeq = ++this.focusSeq
-    void this.transport.rpc('session.focus', { sessionId, focusSeq }).catch(() => {})
+    void this.transport.rpc('session.focus', { sessionId: null, focusSeq }).catch(() => {})
   }
 
   draftKey(): string | null {
@@ -204,9 +202,10 @@ export class SessionStore {
   private async readSession(sessionId: string): Promise<void> {
     const request = Symbol()
     this.latestRead = request
+    const focusSeq = ++this.focusSeq
     this.patch({ sessionLoad: { status: 'loading', error: null } })
     try {
-      const session = await this.transport.rpc('session.read', { sessionId })
+      const session = await this.transport.rpc('session.read', { sessionId, focusSeq })
       if (!this.readIsCurrent(request, sessionId)) return
       this.discardPendingDelta(sessionId)
       const accepted = acceptSessionRead(this.state, session)
@@ -336,7 +335,6 @@ export class SessionStore {
         this.applySync(resetBaseline(baseline))
         const { selectedSessionId } = this.state
         if (selectedSessionId !== null) {
-          this.syncFocus(selectedSessionId)
           await this.readSession(selectedSessionId)
           this.patch({ bootstrapLoad: { status: 'idle', error: null } })
         } else {
@@ -345,7 +343,7 @@ export class SessionStore {
             sessionLoad: { status: 'idle', error: null },
             bootstrapLoad: { status: 'idle', error: null },
           })
-          this.syncFocus(null)
+          this.clearFocus()
         }
       } catch (error) {
         this.patch({ bootstrapLoad: { status: 'error', error: this.toActionError(error) } })
@@ -454,7 +452,7 @@ export class SessionStore {
     this.patch(patch, progress)
     if (selectionDropped) {
       this.saveSelection()
-      this.syncFocus(null)
+      this.clearFocus()
       if (this.resyncing === null && this.bufferingSessionFrames === 0) this.flushFrames()
     }
   }
