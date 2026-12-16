@@ -22,6 +22,8 @@
     "typescript/no-non-null-assertion": "error",
     "typescript/ban-ts-comment": "error",
     "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/switch-exhaustiveness-check": "error",
     "react/react-in-jsx-scope": "off",
     "react/rules-of-hooks": "error",
     "react/jsx-key": "error",
@@ -46,11 +48,17 @@
     },
     {
       "files": ["src/**/*.ts", "src/**/*.tsx"],
-      "excludeFiles": ["src/protocol.ts"],
+      "excludeFiles": ["src/protocol.ts", "src/desktopBridge.ts"],
       "rules": {
         "no-restricted-imports": [
           "error",
           {
+            "paths": [
+              {
+                "name": "@tauri-apps/api/core",
+                "message": "Use src/desktopBridge.ts instead of importing @tauri-apps/api/core directly."
+              }
+            ],
             "patterns": [
               {
                 "group": [
@@ -74,6 +82,12 @@
         "no-restricted-imports": [
           "error",
           {
+            "paths": [
+              {
+                "name": "@tauri-apps/api/core",
+                "message": "Use src/desktopBridge.ts instead of importing @tauri-apps/api/core directly."
+              }
+            ],
             "patterns": [
               {
                 "group": ["./components", "./components/**"],
@@ -85,12 +99,45 @@
       }
     },
     {
-      "files": ["src/**/*.ts", "src/**/*.tsx"],
-      "excludeFiles": ["src/components/**", "src/main.tsx", "src/app.tsx", "src/protocol.ts"],
+      "files": ["src/desktopBridge.ts"],
       "rules": {
         "no-restricted-imports": [
           "error",
           {
+            "patterns": [
+              {
+                "group": [
+                  "./protocol.generated",
+                  "./protocol.generated.*",
+                  "../protocol.generated",
+                  "../protocol.generated.*",
+                  "**/protocol.generated",
+                  "**/protocol.generated.*"
+                ],
+                "message": "Import wire types through src/protocol.ts instead of protocol.generated directly."
+              },
+              {
+                "group": ["./components", "./components/**", "../components", "../components/**", "**/components/**"],
+                "message": "Core src/ modules must not import UI components from ./components/."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/**/*.ts", "src/**/*.tsx"],
+      "excludeFiles": ["src/components/**", "src/main.tsx", "src/app.tsx", "src/protocol.ts", "src/desktopBridge.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "@tauri-apps/api/core",
+                "message": "Use src/desktopBridge.ts instead of importing @tauri-apps/api/core directly."
+              }
+            ],
             "patterns": [
               {
                 "group": [
@@ -119,6 +166,12 @@
         "no-restricted-imports": [
           "error",
           {
+            "paths": [
+              {
+                "name": "@tauri-apps/api/core",
+                "message": "Use src/desktopBridge.ts instead of importing @tauri-apps/api/core directly."
+              }
+            ],
             "patterns": [
               {
                 "group": [

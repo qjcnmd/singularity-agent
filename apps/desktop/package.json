@@ -21,15 +21,21 @@
     "@shikijs/langs": "4.4.3",
     "@shikijs/themes": "4.4.3",
     "@tauri-apps/api": "2.13.0",
+    "hast-util-to-jsx-runtime": "2.3.6",
+    "html-url-attributes": "3.0.1",
     "katex": "0.18.7",
     "lucide-react": "1.42.0",
     "mermaid": "12.1.0",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "react-markdown": "10.1.0",
     "rehype-katex": "7.0.1",
     "remark-gfm": "4.0.1",
-    "remark-math": "6.0.0"
+    "remark-math": "6.0.0",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
+    "unified": "11.0.5",
+    "unist-util-visit": "5.1.0",
+    "vfile": "6.0.3"
   },
   "devDependencies": {
     "@types/node": "24.13.6",
@@ -40,9 +46,7 @@
     "oxlint": "^1.94.0",
     "oxlint-tsgolint": "^7.0.2009",
     "playwright-core": "^1.65.1",
-    "remark-parse": "^11.0.0",
     "typescript": "7.0.2",
-    "unified": "^11.0.5",
     "vite": "8.2.4"
   },
   "overrides": {

@@ -2,9 +2,8 @@ import { createContext, createElement, useContext, Children, isValidElement, mem
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 import { desktopBridge } from '../desktopBridge'
 import { useReducedMotion } from '../motion'
-import { toJsxRuntime } from 'hast-util-to-jsx-runtime'
+import { toJsxRuntime, type Components } from 'hast-util-to-jsx-runtime'
 import { urlAttributes } from 'html-url-attributes'
-import { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import remarkParse from 'remark-parse'
@@ -141,6 +140,25 @@ function getMarkdownProcessor(katex: KatexRenderer | undefined) {
   return katexMarkdownProcessor
 }
 
+const safeUrlProtocol = /^(https?|ircs?|mailto|xmpp)$/i
+
+function sanitizeUrl(value: string): string {
+  const colon = value.indexOf(':')
+  const questionMark = value.indexOf('?')
+  const numberSign = value.indexOf('#')
+  const slash = value.indexOf('/')
+  if (
+    colon === -1
+    || (slash !== -1 && colon > slash)
+    || (questionMark !== -1 && colon > questionMark)
+    || (numberSign !== -1 && colon > numberSign)
+    || safeUrlProtocol.test(value.slice(0, colon))
+  ) {
+    return value
+  }
+  return ''
+}
+
 function renderMarkdown(text: string, katex: KatexRenderer | undefined) {
   const processor = getMarkdownProcessor(katex)
   const file = new VFile(text || ' ')
@@ -159,7 +177,7 @@ function renderMarkdown(text: string, katex: KatexRenderer | undefined) {
             const raw = String(value || '')
             node.properties[key] = node.tagName === 'a' && key === 'href'
               ? (classifyMarkdownHref(raw).kind === 'none' ? '' : raw)
-              : defaultUrlTransform(raw)
+              : sanitizeUrl(raw)
           }
         }
       }
@@ -338,7 +356,7 @@ function StreamText({ children }: { children?: ReactNode }) {
 }
 
 const streamTagNames = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'td', 'th', 'del', 'strong', 'em'] as const
-const markdownComponents: Components = {
+const markdownComponents: Partial<Components> = {
   pre: CodeBlock,
   table: MarkdownTable,
   a: MarkdownLink,

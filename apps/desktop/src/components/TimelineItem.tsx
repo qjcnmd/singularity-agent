@@ -345,7 +345,7 @@ function ActivityGroupIcon({ kind }: { kind: ActivityIconKind }) {
     case 'search': return <Globe {...props} />
     case 'question': return <HelpCircle {...props} />
     case 'thinking': return <Brain {...props} />
-    default: return <Layers {...props} />
+    case 'steps': return <Layers {...props} />
   }
 }
 
