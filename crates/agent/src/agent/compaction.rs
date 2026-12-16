@@ -2,7 +2,7 @@ use super::{AgentError, AgentEvent, RequestContext, Result, TurnEvent};
 use crate::request_execution::execute_request;
 use crate::session::{CompactionEntry, compaction, context};
 use crate::shared::{min_compaction_output_tokens, output_budget_tokens};
-use model::{Message, ModelTurnRequest, ModelTurnResponse};
+use model::{CompletedTurn, Message, ModelStopKind, ModelTurnRequest};
 use protocol::{HistoryItem, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
@@ -349,17 +349,20 @@ fn compaction_unneeded(on_event: &mut (dyn FnMut(AgentEvent) + Send), cancellati
 }
 
 fn validate_summary(
-    response: &ModelTurnResponse,
+    turn: &CompletedTurn,
     prefix_estimated_tokens: u64,
     todo_snapshot: Option<&str>,
 ) -> Result<String> {
-    if response.is_length_truncated() {
-        return Err(AgentError::InvalidCompaction("上下文压缩达到输出上限，摘要不完整。".into()));
+    match turn.stop {
+        ModelStopKind::Stop => {}
+        ModelStopKind::Length => {
+            return Err(AgentError::InvalidCompaction("上下文压缩达到输出上限，摘要不完整。".into()));
+        }
+        ModelStopKind::Refusal => {
+            return Err(AgentError::InvalidCompaction("上下文压缩请求被模型拒绝。".into()));
+        }
     }
-    if response.is_refusal() {
-        return Err(AgentError::InvalidCompaction("上下文压缩请求被模型拒绝。".into()));
-    }
-    let mut text = response.assistant_message.content_text();
+    let mut text = turn.assistant_message.content_text();
     if text.trim().is_empty() {
         return Err(AgentError::InvalidCompaction("上下文压缩没有返回摘要正文。".into()));
     }

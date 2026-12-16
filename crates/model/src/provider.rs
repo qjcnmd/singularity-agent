@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::config::selection::SelectedModel;
 use crate::error::{ModelErrorKind, ProviderError};
-use crate::types::{Message, ModelTurnResponse, ProviderMessageMetadata};
+use crate::types::{CompletedTurn, Message, ModelStopKind, ModelTurnOutcome, ProviderMessageMetadata};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStreamEvent {
@@ -93,22 +93,21 @@ pub(crate) fn provider_response_validation_error(message: &str, errors: &[impl A
     ProviderError::diagnostic(ModelErrorKind::Other, message, errors)
 }
 
-pub(crate) fn finalize_provider_response(mut response: ModelTurnResponse) -> ModelTurnResponse {
+pub(crate) fn finalize_provider_response(mut turn: CompletedTurn) -> ModelTurnOutcome {
     let mut errors: Vec<&'static str> = Vec::new();
-    if !response.is_length_truncated()
-        && !response.is_refusal()
-        && !response
+    if turn.stop == ModelStopKind::Stop
+        && !turn
             .assistant_message
             .content()
             .iter()
             .any(|block| matches!(block, crate::ContentBlock::Text { text, .. } if !text.trim().is_empty()))
-        && response.assistant_message.tool_calls().next().is_none()
+        && turn.assistant_message.tool_calls().next().is_none()
     {
         errors.push("empty_response");
     }
 
     let mut seen = HashSet::new();
-    for call in response.assistant_message.tool_calls() {
+    for call in turn.assistant_message.tool_calls() {
         if call.tool_call_id.trim().is_empty() {
             errors.push("missing_tool_call_id");
         } else if !seen.insert(call.tool_call_id.as_str()) {
@@ -122,12 +121,7 @@ pub(crate) fn finalize_provider_response(mut response: ModelTurnResponse) -> Mod
     errors.sort_unstable();
     errors.dedup();
     if !errors.is_empty() {
-        response.stop_reason = crate::ModelStopReason::Failed(provider_response_validation_error(
-            "provider response structure was invalid",
-            &errors,
-        ));
-        response.usage = None;
-        if let crate::Message::Assistant { content, provider_metadata } = &mut response.assistant_message {
+        if let crate::Message::Assistant { content, provider_metadata } = &mut turn.assistant_message {
             content.retain_mut(|block| match block {
                 crate::ContentBlock::Text { text, metadata, .. } => {
                     *metadata = None;
@@ -141,6 +135,10 @@ pub(crate) fn finalize_provider_response(mut response: ModelTurnResponse) -> Mod
             });
             *provider_metadata = None;
         }
+        return ModelTurnOutcome::failed(
+            provider_response_validation_error("provider response structure was invalid", &errors),
+            turn.assistant_message,
+        );
     }
-    response
+    ModelTurnOutcome::Completed(turn)
 }

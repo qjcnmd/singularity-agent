@@ -51,7 +51,6 @@ fn provider_meta(provider: &str, model: &str) -> ProviderMessageMetadata {
         provider_name: provider.into(),
         model_name: model.into(),
         endpoint: "https://example.invalid/v1/messages".into(),
-        reasoning: None,
     }
 }
 

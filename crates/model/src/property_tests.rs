@@ -9,7 +9,8 @@ use crate::messages::messages_stream_request_payload;
 use crate::responses::openai_responses_stream_request_payload;
 use crate::transport::stream::decode_sse_chunks;
 use crate::types::{
-    ContentBlock, Message, ModelToolCall, ModelTurnRequest, ProviderBlockMetadata, ProviderMessageMetadata,
+    ContentBlock, Message, ModelToolCall, ModelTurnOutcome, ModelTurnRequest, ProviderBlockMetadata,
+    ProviderMessageMetadata,
 };
 
 const OTHER_MSG_SIG: &str = "PRIVATE_OTHER_MESSAGES_SIG_DO_NOT_LEAK";
@@ -170,7 +171,6 @@ fn build_conversation(
                         provider_name: provider_name.into(),
                         model_name: model_name.into(),
                         endpoint: endpoint.into(),
-                        reasoning: None,
                     }
                 } else {
                     let suffix = match protocol {
@@ -182,7 +182,6 @@ fn build_conversation(
                         provider_name: "other-provider".into(),
                         model_name: "other-model".into(),
                         endpoint: format!("https://other.example{suffix}"),
-                        reasoning: None,
                     }
                 });
                 messages.push(Message::Assistant { content, provider_metadata });
@@ -495,7 +494,6 @@ proptest! {
                         provider_name: "p".into(),
                         model_name: model_name.into(),
                         endpoint: endpoint.into(),
-                        reasoning: Some("high".into()),
                     }),
                 },
                 Message::user("follow-up"),
@@ -546,7 +544,6 @@ proptest! {
                         provider_name: "p".into(),
                         model_name: "demo".into(),
                         endpoint: "https://p.example/v1/responses".into(),
-                        reasoning: Some("high".into()),
                     }),
                 },
                 Message::ToolResult {
@@ -673,9 +670,10 @@ proptest! {
             &msg_sel,
             "https://api.anthropic.com/v1/messages",
         );
-        let msg_err = msg_res.error().expect("failed Messages stream must return error");
-        prop_assert!(msg_res.usage.is_none(), "failed Messages stream must not record partial usage");
-        prop_assert!(!msg_err.to_string().contains(&api_key), "Messages stream error leaked api_key");
+        let ModelTurnOutcome::Failed(msg_failed) = msg_res else {
+            return Err(TestCaseError::fail("failed Messages stream must return Failed outcome"));
+        };
+        prop_assert!(!msg_failed.error.to_string().contains(&api_key), "Messages stream error leaked api_key");
 
         let resp_sel = SelectedModel {
             protocol: ProviderApiProtocol::Responses,
@@ -695,9 +693,10 @@ proptest! {
             &resp_sel,
             "https://api.example/v1/responses",
         );
-        let resp_err = resp_res.error().expect("failed Responses stream must return error");
-        prop_assert!(resp_res.usage.is_none(), "failed Responses stream must not record partial usage");
-        prop_assert!(!resp_err.to_string().contains(&api_key), "Responses stream error leaked api_key");
+        let ModelTurnOutcome::Failed(resp_failed) = resp_res else {
+            return Err(TestCaseError::fail("failed Responses stream must return Failed outcome"));
+        };
+        prop_assert!(!resp_failed.error.to_string().contains(&api_key), "Responses stream error leaked api_key");
     }
 }
 

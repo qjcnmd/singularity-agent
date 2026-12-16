@@ -17,8 +17,8 @@ use crate::provider::{
     split_leading_instructions,
 };
 use crate::types::{
-    ContentBlock, Message, ModelStopReason, ModelToolCall, ModelTurnRequest, ModelTurnResponse, ModelUsage,
-    ProviderBlockMetadata, ProviderMessageMetadata,
+    CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest,
+    ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata,
 };
 
 pub(crate) fn openai_responses_stream_request_payload(
@@ -81,8 +81,7 @@ pub(crate) fn parse_openai_responses_response(
     mut payload: Value,
     model_name: &str,
     endpoint: &str,
-    reasoning: Option<String>,
-) -> Result<ModelTurnResponse, ProviderError> {
+) -> Result<ModelTurnOutcome, ProviderError> {
     if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
         return Err(provider_embedded_error(
             &provider_error_fields(error),
@@ -194,17 +193,18 @@ pub(crate) fn parse_openai_responses_response(
         provider_name: config.provider_name.clone(),
         model_name: model_name.into(),
         endpoint: endpoint.into(),
-        reasoning,
     });
-    Ok(finalize_provider_response(ModelTurnResponse {
+    let stop = if length_truncated {
+        ModelStopKind::Length
+    } else if has_refusal {
+        ModelStopKind::Refusal
+    } else {
+        ModelStopKind::Stop
+    };
+    Ok(finalize_provider_response(CompletedTurn {
         assistant_message: Message::Assistant { content, provider_metadata },
         usage: parse_responses_usage(payload.get("usage")),
-        stop_reason: if length_truncated {
-            ModelStopReason::Length
-        } else {
-            ModelStopReason::Stop
-        },
-        refusal: has_refusal,
+        stop,
     }))
 }
 

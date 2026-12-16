@@ -270,7 +270,6 @@ proptest! {
                     provider_name: "p".into(),
                     model_name: "m".into(),
                     endpoint: "https://example.test".into(),
-                    reasoning: Some("high".into()),
                 }),
             });
             messages.extend(turn_results);

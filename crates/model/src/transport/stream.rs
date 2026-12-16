@@ -98,6 +98,40 @@ impl SseFrameDecoder {
     fn has_unterminated(&self) -> bool {
         !self.pending.is_empty() || !self.event_data.is_empty()
     }
+
+    fn feed_chunk<D: SseStreamDecoder>(
+        &mut self,
+        chunk: &[u8],
+        complete: &mut Vec<u8>,
+        decoder: &mut D,
+    ) -> Result<bool, ProviderError> {
+        self.push_into(chunk, complete).map_err(D::frame_malformed)?;
+        for line in complete.split_inclusive(|byte| *byte == b'\n') {
+            if self.process_line(line).map_err(D::frame_malformed)? {
+                decoder.dispatch_event(self.event_data())?;
+                self.clear_event();
+                if decoder.protocol_complete() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish<D: SseStreamDecoder>(&mut self, decoder: &mut D) -> Result<(), ProviderError> {
+        if self.has_trailing_event() {
+            decoder.dispatch_event(self.event_data())?;
+            self.clear_event();
+            if decoder.protocol_complete() {
+                return Ok(());
+            }
+            return Err(decoder.frame_unterminated());
+        }
+        if self.has_unterminated() {
+            return Err(decoder.frame_unterminated());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) trait SseStreamDecoder: Sized {
@@ -124,28 +158,10 @@ pub(crate) async fn read_sse_stream<D: SseStreamDecoder>(
             return Err(provider_cancelled_error());
         }
         let Some(chunk) = chunk else {
-            if frames.has_trailing_event() {
-                decoder.dispatch_event(frames.event_data())?;
-                frames.clear_event();
-                if decoder.protocol_complete() {
-                    return Ok(());
-                }
-                return Err(decoder.frame_unterminated());
-            }
-            if frames.has_unterminated() {
-                return Err(decoder.frame_unterminated());
-            }
-            return Ok(());
+            return frames.finish(decoder);
         };
-        frames.push_into(&chunk, &mut complete).map_err(D::frame_malformed)?;
-        for line in complete.split_inclusive(|byte| *byte == b'\n') {
-            if frames.process_line(line).map_err(D::frame_malformed)? {
-                decoder.dispatch_event(frames.event_data())?;
-                frames.clear_event();
-                if decoder.protocol_complete() {
-                    return Ok(());
-                }
-            }
+        if frames.feed_chunk(&chunk, &mut complete, decoder)? {
+            return Ok(());
         }
     }
 }
@@ -207,29 +223,11 @@ pub(crate) fn drive_sse_decoder_chunks<D: SseStreamDecoder>(
     let mut frames = SseFrameDecoder::default();
     let mut complete = Vec::new();
     for chunk in chunks {
-        frames.push_into(chunk, &mut complete).map_err(D::frame_malformed)?;
-        for line in complete.split_inclusive(|byte| *byte == b'\n') {
-            if frames.process_line(line).map_err(D::frame_malformed)? {
-                decoder.dispatch_event(frames.event_data())?;
-                frames.clear_event();
-                if decoder.protocol_complete() {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    if frames.has_trailing_event() {
-        decoder.dispatch_event(frames.event_data())?;
-        frames.clear_event();
-        if decoder.protocol_complete() {
+        if frames.feed_chunk(chunk, &mut complete, decoder)? {
             return Ok(());
         }
-        return Err(decoder.frame_unterminated());
     }
-    if frames.has_unterminated() {
-        return Err(decoder.frame_unterminated());
-    }
-    Ok(())
+    frames.finish(decoder)
 }
 
 #[cfg(test)]

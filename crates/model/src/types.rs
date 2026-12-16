@@ -38,8 +38,6 @@ pub struct ProviderMessageMetadata {
     pub provider_name: String,
     pub model_name: String,
     pub endpoint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<String>,
 }
 
 impl fmt::Debug for ProviderMessageMetadata {
@@ -238,44 +236,35 @@ pub struct ModelTurnRequest {
     pub prompt_cache_key: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ModelStopReason {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelStopKind {
     Stop,
     Length,
-    Failed(ProviderError),
+    Refusal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedTurn {
+    pub assistant_message: Message,
+    pub usage: Option<ModelUsage>,
+    pub stop: ModelStopKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailedTurn {
+    pub error: ProviderError,
+    pub partial_message: Message,
 }
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModelTurnResponse {
-    pub assistant_message: Message,
-    pub usage: Option<ModelUsage>,
-    pub(crate) stop_reason: ModelStopReason,
-    pub(crate) refusal: bool,
+pub enum ModelTurnOutcome {
+    Completed(CompletedTurn),
+    Failed(FailedTurn),
 }
 
-impl ModelTurnResponse {
-    pub(crate) fn failed(error: ProviderError, assistant_message: Message) -> Self {
-        Self {
-            assistant_message,
-            usage: None,
-            stop_reason: ModelStopReason::Failed(error),
-            refusal: false,
-        }
-    }
-
-    pub fn error(&self) -> Option<&ProviderError> {
-        match &self.stop_reason {
-            ModelStopReason::Failed(error) => Some(error),
-            ModelStopReason::Stop | ModelStopReason::Length => None,
-        }
-    }
-
-    pub fn is_length_truncated(&self) -> bool {
-        self.stop_reason == ModelStopReason::Length
-    }
-
-    pub fn is_refusal(&self) -> bool {
-        self.refusal
+impl ModelTurnOutcome {
+    pub(crate) fn failed(error: ProviderError, partial_message: Message) -> Self {
+        Self::Failed(FailedTurn { error, partial_message })
     }
 }

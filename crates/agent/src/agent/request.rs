@@ -4,8 +4,7 @@ use crate::request_execution::execute_request;
 use crate::session::{context, context::PreparedContext};
 use crate::shared::{input_safety_margin, min_compaction_output_tokens, output_budget_tokens};
 use crate::tools::ToolRegistrySnapshot;
-use model::Message;
-use model::{ModelTurnRequest, ModelTurnResponse};
+use model::{CompletedTurn, Message, ModelTurnRequest};
 use protocol::TurnEvent;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -210,7 +209,7 @@ impl RequestContext {
         prepared: PreparedContext,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> std::result::Result<(ModelTurnResponse, String, String), (AgentError, u64)> {
+    ) -> std::result::Result<(CompletedTurn, String, String), (AgentError, u64)> {
         let loaded = self.loaded.as_ref().expect("prefix is loaded before model requests");
         let (request, input_tokens) =
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
@@ -293,7 +292,7 @@ impl Agent {
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<(ModelTurnResponse, String, String)> {
+    ) -> Result<(CompletedTurn, String, String)> {
         let mut auto_attempted = false;
         let prepared = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
         let (overflow, overflow_input_tokens) =

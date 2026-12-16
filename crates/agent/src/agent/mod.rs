@@ -171,10 +171,10 @@ impl Agent {
 
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let (response, assistant_result_entry_id, saved_at) =
+            let (turn, assistant_result_entry_id, saved_at) =
                 self.generate_response(on_event, cancellation).await?;
-            let length_truncated = response.is_length_truncated();
-            let assistant = response.assistant_message;
+            let length_truncated = turn.stop == model::ModelStopKind::Length;
+            let assistant = turn.assistant_message;
 
             let tool_calls = assistant.tool_calls().cloned().collect::<Vec<_>>();
             let public_items = public_items(

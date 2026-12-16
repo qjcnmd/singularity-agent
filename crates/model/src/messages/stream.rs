@@ -13,7 +13,7 @@ use crate::transport::stream::{
     provider_stream_unterminated_error, read_sse_stream, stream_premature_eof_error,
 };
 use crate::types::{
-    ContentBlock, Message, ModelStopReason, ModelToolCall, ModelTurnResponse, ModelUsage,
+    CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelUsage,
     ProviderBlockMetadata, ProviderMessageMetadata,
 };
 
@@ -26,7 +26,7 @@ pub(crate) async fn read_messages_sse_stream(
     config: &ProviderConfig,
     selection: &SelectedModel,
     endpoint: &str,
-) -> ModelTurnResponse {
+) -> ModelTurnOutcome {
     let mut decoder = MessagesSseDecoder::new(on_event, &config.api_key);
     let result = read_sse_stream(cancellation, response, &mut decoder).await;
     decoder.finish(result, config, selection, endpoint)
@@ -300,9 +300,8 @@ impl<'a> MessagesSseDecoder<'a> {
         config: &ProviderConfig,
         selection: &SelectedModel,
         endpoint: &str,
-    ) -> ModelTurnResponse {
-        let mut refusal = false;
-        let stop_reason = result.and_then(|()| {
+    ) -> ModelTurnOutcome {
+        let stop = result.and_then(|()| {
             if !self.completed {
                 return Err(stream_premature_eof_error(
                     "provider Messages stream did not contain message_stop",
@@ -310,12 +309,9 @@ impl<'a> MessagesSseDecoder<'a> {
                 ));
             }
             match self.stop_reason.as_deref() {
-                Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn") => Ok(ModelStopReason::Stop),
-                Some("refusal") => {
-                    refusal = true;
-                    Ok(ModelStopReason::Stop)
-                }
-                Some("max_tokens") => Ok(ModelStopReason::Length),
+                Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn") => Ok(ModelStopKind::Stop),
+                Some("refusal") => Ok(ModelStopKind::Refusal),
+                Some("max_tokens") => Ok(ModelStopKind::Length),
                 Some("model_context_window_exceeded") => Err(ProviderError::new(
                     ModelErrorKind::ContextLengthExceeded,
                     "provider Messages response exceeded the model context window",
@@ -333,8 +329,8 @@ impl<'a> MessagesSseDecoder<'a> {
                 )),
             }
         });
-        let stop_reason = match stop_reason {
-            Ok(stop_reason) => stop_reason,
+        let stop = match stop {
+            Ok(stop) => stop,
             Err(error) => {
                 let mut partial_text = String::new();
                 let mut partial_thinking = String::new();
@@ -345,7 +341,7 @@ impl<'a> MessagesSseDecoder<'a> {
                         MessagesBlock::RedactedThinking { .. } | MessagesBlock::ToolUse { .. } => {}
                     }
                 }
-                return ModelTurnResponse::failed(
+                return ModelTurnOutcome::failed(
                     error,
                     Message::assistant(partial_text, partial_thinking, Vec::new(), None),
                 );
@@ -394,13 +390,11 @@ impl<'a> MessagesSseDecoder<'a> {
             provider_name: config.provider_name.clone(),
             model_name: selection.model_name.clone(),
             endpoint: endpoint.into(),
-            reasoning: selection.reasoning_variant.clone(),
         });
-        finalize_provider_response(ModelTurnResponse {
+        finalize_provider_response(CompletedTurn {
             assistant_message: Message::Assistant { content, provider_metadata },
             usage: self.usage.into_model_usage(),
-            stop_reason,
-            refusal,
+            stop,
         })
     }
 }
@@ -422,7 +416,7 @@ pub(crate) fn decode_messages_stream_chunks(
     config: &ProviderConfig,
     selection: &SelectedModel,
     endpoint: &str,
-) -> ModelTurnResponse {
+) -> ModelTurnOutcome {
     let mut noop = |_| {};
     let mut decoder = MessagesSseDecoder::new(&mut noop, &config.api_key);
     let result = crate::transport::stream::drive_sse_decoder_chunks(chunks, &mut decoder);
