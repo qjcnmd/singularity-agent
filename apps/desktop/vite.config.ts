@@ -124,9 +124,10 @@ export async function invoke(cmd, args) {
     });
   }
   if (cmd === 'desktop_reload') { window.location.reload(); return; }
+  if (cmd === 'desktop_set_theme' || cmd === 'desktop_show' || cmd === 'desktop_flushed') return;
   if (cmd === 'desktop_pick_files') return [];
   if (cmd === 'desktop_read_attachment') return null;
-  return undefined;
+  throw new Error(\`Unsupported Tauri command in dev:bridge: \${cmd}\`);
 }
 `
   return {

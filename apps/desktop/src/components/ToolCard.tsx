@@ -279,7 +279,7 @@ function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
   if (filePath !== null && (output !== '' || (readSource !== undefined && readSource.lineCount > 0)) && fact.status !== 'failed') return <div>
     <div className="tool-output-header">
       {fact.name === 'read'
-        ? <button type="button" className="tool-file-button" title={`在文件栏打开 ${filePath}`} onClick={() => appStore.openFile(filePath, cwd)}>{filePath}</button>
+        ? <button type="button" className="tool-file-button" data-keep-file-panel title={`在文件栏打开 ${filePath}`} onClick={() => appStore.openFile(filePath, cwd)}>{filePath}</button>
         : filePath}
     </div>
     {readSource

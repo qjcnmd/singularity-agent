@@ -11,7 +11,11 @@ const latestChangedFiles = new Map<string, ChangedFile[]>()
 const changedFilesListeners = new Set<() => void>()
 
 export function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
-  return `${workspaceRoot}\0${path}\0${version}`
+  return `${workspaceKey(workspaceRoot)}\0${normalizePath(path)}\0${version}`
+}
+
+function changedFilesCacheKey(workspaceRoot: string, version: string): string {
+  return `${workspaceKey(workspaceRoot)}\0${version}`
 }
 
 function setBounded<V>(cache: Map<string, V>, key: string, value: V, limit = 80): void {
@@ -23,7 +27,7 @@ function setBounded<V>(cache: Map<string, V>, key: string, value: V, limit = 80)
 }
 
 export function getCachedChangedFiles(workspaceRoot: string, version: string): ChangedFile[] | undefined {
-  return changedFilesCache.get(`${workspaceRoot}\0${version}`)
+  return changedFilesCache.get(changedFilesCacheKey(workspaceRoot, version))
 }
 
 export function getLatestChangedFiles(workspaceRoot: string): ChangedFile[] | undefined {
@@ -35,7 +39,8 @@ export function getCachedFileDiff(workspaceRoot: string, path: string, version: 
 }
 
 export function loadChangedFiles(workspaceRoot: string, force = false, version = ''): Promise<ChangedFile[]> {
-  const key = `${workspaceRoot}\0${version}`
+  const wsKey = workspaceKey(workspaceRoot)
+  const key = changedFilesCacheKey(workspaceRoot, version)
   if (!force) {
     const pending = changedFilesInflight.get(key)
     if (pending) return pending
@@ -43,7 +48,7 @@ export function loadChangedFiles(workspaceRoot: string, force = false, version =
   const request = appStore.transport.rpc('session.changedFiles', { workspaceRoot }).then(
     files => {
       setBounded(changedFilesCache, key, files, 20)
-      setBounded(latestChangedFiles, workspaceKey(workspaceRoot), files, 20)
+      setBounded(latestChangedFiles, wsKey, files, 20)
       for (const listener of changedFilesListeners) listener()
       return files
     },
@@ -114,7 +119,7 @@ export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | un
       setFiles(undefined)
       return
     }
-    const cached = changedFilesCache.get(`${cwd}\0${refreshKey}`)
+    const cached = getCachedChangedFiles(cwd, refreshKey)
     if (cached) {
       setFiles(cached)
       return
@@ -133,6 +138,8 @@ export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | un
   return files
 }
 
+let routeRequestSeq = 0
+
 export function routeWorkspaceFileOrDiff(
   cwd: string,
   relPath: string | null,
@@ -140,10 +147,12 @@ export function routeWorkspaceFileOrDiff(
   onOpenChanges: ((focusPath: string) => void) | undefined,
   onOpenFile: (path: string) => void,
 ): void {
+  const requestSeq = ++routeRequestSeq
   if (relPath === null || !onOpenChanges) {
     onOpenFile(rawPath)
     return
   }
+  const originWsKey = workspaceKey(cwd)
   const targetLower = normalizePath(relPath).toLowerCase()
   const route = (list: readonly ChangedFile[]) => {
     if (list.some(item => normalizePath(item.path).toLowerCase() === targetLower)) {
@@ -154,6 +163,19 @@ export function routeWorkspaceFileOrDiff(
   }
   const version = workspaceChangedRefreshKey(appStore.getSnapshot(), cwd)
   const cached = getCachedChangedFiles(cwd, version)
-  if (cached !== undefined) route(cached)
-  else void loadChangedFiles(cwd, false, version).then(route, () => onOpenFile(rawPath))
+  if (cached !== undefined) {
+    route(cached)
+    return
+  }
+  const canApplyAsync = () => {
+    if (requestSeq !== routeRequestSeq) return false
+    const current = appStore.getSnapshot()
+    if (current.settingsOpen) return false
+    const selectedWsKey = current.selectedWorkspaceRoot !== null ? workspaceKey(current.selectedWorkspaceRoot) : null
+    return selectedWsKey === originWsKey
+  }
+  void loadChangedFiles(cwd, false, version).then(
+    list => { if (canApplyAsync()) route(list) },
+    () => { if (canApplyAsync()) onOpenFile(rawPath) },
+  )
 }

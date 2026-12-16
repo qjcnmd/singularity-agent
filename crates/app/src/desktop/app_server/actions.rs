@@ -47,22 +47,33 @@ impl AppServer {
         self.request(move |actor, reply| actor.delete(app, id, reply)).await
     }
 
-    pub(crate) fn changed_files(
-        &self,
+    pub(crate) async fn changed_files(
+        self: &Arc<Self>,
         params: &protocol::SessionChangedFilesParams,
+        shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<Vec<ChangedFile>, RpcError> {
-        let workspace = self.workspace(&params.workspace_root)?;
-        git_diff::changed_files(Path::new(&workspace.root)).map_err(RpcError::new)
+        let app = Arc::clone(self);
+        let workspace_root = params.workspace_root.clone();
+        let workspace = blocking(move || app.workspace(&workspace_root)).await?;
+        git_diff::changed_files(Path::new(&workspace.root), shutdown).await.map_err(RpcError::new)
     }
 
-    pub(crate) fn file_diff(
-        &self,
+    pub(crate) async fn file_diff(
+        self: &Arc<Self>,
         params: &protocol::SessionFileDiffParams,
+        shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<SessionFileDiffResult, RpcError> {
-        let workspace = self.workspace(&params.workspace_root)?;
-        let cwd = Path::new(&workspace.root);
-        let rel_path = workspace_relative_path(cwd, &params.path)?;
-        let output = git_diff::file_diff(cwd, &rel_path).map_err(RpcError::new)?;
+        let app = Arc::clone(self);
+        let workspace_root = params.workspace_root.clone();
+        let requested_path = params.path.clone();
+        let (cwd, rel_path) = blocking(move || {
+            let workspace = app.workspace(&workspace_root)?;
+            let cwd = PathBuf::from(workspace.root);
+            let rel_path = workspace_relative_path(&cwd, &requested_path)?;
+            Ok::<_, RpcError>((cwd, rel_path))
+        })
+        .await?;
+        let output = git_diff::file_diff(&cwd, &rel_path, shutdown).await.map_err(RpcError::new)?;
         Ok(SessionFileDiffResult { path: rel_path, output })
     }
 

@@ -3,6 +3,7 @@ mod bridge;
 mod instance;
 
 use std::os::windows::process::CommandExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use app_core::identity::APP_NAME;
@@ -24,6 +25,10 @@ use crate::{logging, startup};
 const MAIN: &str = "main";
 const TRAY: &str = "tray";
 const CDP_ENV: &str = "SINGULARITY_CDP_PORT";
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "msi", "msp", "lnk",
+    "scr", "hta", "reg", "pif", "cpl",
+];
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -254,18 +259,51 @@ fn activate(app: &tauri::AppHandle) {
 }
 
 fn resolve_existing_windows_path(cwd: &str, path: &str) -> Result<String, String> {
-    let resolved = crate::desktop::file_view::resolve_path(cwd, path);
+    let trimmed = path.trim();
+    crate::desktop::file_view::reject_unsafe_windows_path(Path::new(trimmed))?;
+    let resolved = crate::desktop::file_view::resolve_path(cwd, trimmed);
+    crate::desktop::file_view::reject_unsafe_windows_path(&resolved)?;
     let canonical = std::fs::canonicalize(&resolved).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!("文件不存在：{}", app_core::display_path(&resolved)),
         _ => format!("{}: {error}", app_core::display_path(&resolved)),
     })?;
+    crate::desktop::file_view::reject_unsafe_windows_path(&canonical)?;
     Ok(app_core::display_path(&canonical).replace('/', "\\"))
+}
+
+fn is_blocked_open_extension(ext: &str) -> bool {
+    let ext = ext.split(':').next().unwrap_or(ext);
+    if BLOCKED_OPEN_EXTENSIONS.iter().any(|blocked| ext.eq_ignore_ascii_case(blocked)) {
+        return true;
+    }
+    std::env::var_os("PATHEXT").is_some_and(|pathext| {
+        pathext.to_string_lossy().split(';').any(|entry| {
+            let normalized = entry.trim().trim_start_matches('.');
+            !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)
+        })
+    })
+}
+
+fn windows_explorer_path() -> PathBuf {
+    std::env::var_os("SystemRoot").filter(|root| !root.is_empty()).map_or_else(
+        || PathBuf::from(r"C:\Windows\explorer.exe"),
+        |root| PathBuf::from(root).join("explorer.exe"),
+    )
 }
 
 #[tauri::command]
 async fn desktop_open_path(cwd: String, path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let target = resolve_existing_windows_path(&cwd, &path)?;
+        let target_path = Path::new(&target);
+        if !target_path.is_dir()
+            && let Some(ext) = target_path.extension().and_then(std::ffi::OsStr::to_str)
+            && is_blocked_open_extension(ext)
+        {
+            return Err(format!(
+                "出于安全原因，禁止直接执行 .{ext} 文件；请改用内置文件预览或在资源管理器中定位：{target}"
+            ));
+        }
         open::that_detached(&target).map_err(|error| format!("无法打开 {target}：{error}"))
     })
     .await
@@ -279,7 +317,7 @@ async fn desktop_reveal_path(cwd: String, path: String) -> Result<(), String> {
         if target.contains('"') {
             return Err(format!("路径包含不支持的引号：{target}"));
         }
-        std::process::Command::new("explorer.exe")
+        std::process::Command::new(windows_explorer_path())
             .raw_arg(format!("/select,\"{target}\""))
             .spawn()
             .map(|_| ())

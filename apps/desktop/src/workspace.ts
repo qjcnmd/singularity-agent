@@ -3,7 +3,7 @@ export function normalizePath(path: string): string {
 }
 
 export function workspaceKey(root: string): string {
-  return root.toLowerCase()
+  return normalizePath(root).toLowerCase()
 }
 
 export function workspaceRelativePath(path: string, cwd: string): string | null {
@@ -101,44 +101,51 @@ function extractLocalFilePath(value: string): string {
   return normalizePath(decodePathPart(withoutHashOrQuery)).replace(/(?::\d+){1,2}$/, '')
 }
 
-function fileUrlToPath(url: URL): string {
-  let pathname = normalizePath(decodePathPart(url.pathname))
+function fileUrlToPath(url: URL): string | null {
   if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
-    pathname = `//${url.hostname}${pathname}`
-  } else if (/^\/[A-Za-z]:\//.test(pathname)) {
+    return null
+  }
+  let pathname = normalizePath(decodePathPart(url.pathname))
+  if (pathname.startsWith('//')) return null
+  if (/^\/[A-Za-z]:\//.test(pathname)) {
     pathname = pathname.slice(1)
   }
   return pathname
 }
 
+function localFileTarget(path: string | null): MarkdownLinkTarget {
+  return path && !path.startsWith('//') ? { kind: 'file', path } : { kind: 'none' }
+}
+
 export function resolvedFilePath(path: string, cwd: string, userHome?: string | null): string {
   const url = resolveFileUrl(path, cwd, userHome)
-  return url ? fileUrlToPath(url) : path
+  return (url ? fileUrlToPath(url) : null) ?? path
 }
 
 export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
   const trimmed = rawHref.trim()
-  if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith('//') || hasControlChar(trimmed)) {
+  if (trimmed === '' || trimmed.startsWith('#') || hasControlChar(trimmed)) {
     return { kind: 'none' }
   }
-  const slashNormalized = trimmed.replace(/%5c/gi, '/')
-  if (/^[A-Za-z]:[\\/]/.test(slashNormalized)) {
-    const path = extractLocalFilePath(slashNormalized)
-    return path ? { kind: 'file', path } : { kind: 'none' }
+  const slashNormalized = normalizePath(trimmed).replace(/%5c/gi, '/')
+  if (slashNormalized.startsWith('//')) {
+    return { kind: 'none' }
+  }
+  if (/^[A-Za-z]:\//.test(slashNormalized)) {
+    return localFileTarget(extractLocalFilePath(slashNormalized))
   }
   const withoutHashOrQuery = slashNormalized.split(/[?#]/, 1)[0] ?? ''
   if (bareFileWithLine.test(withoutHashOrQuery)) {
-    const path = extractLocalFilePath(trimmed)
-    return path ? { kind: 'file', path } : { kind: 'none' }
+    return localFileTarget(extractLocalFilePath(trimmed))
   }
   const colon = slashNormalized.indexOf(':')
-  const firstBoundary = slashNormalized.search(/[\\/?#]/)
+  const firstBoundary = slashNormalized.search(/[/?#]/)
   if (colon !== -1 && (firstBoundary === -1 || colon < firstBoundary)) {
     const scheme = slashNormalized.slice(0, colon)
     if (/^file$/i.test(scheme)) {
       try {
-        const path = fileUrlToPath(new URL(slashNormalized)).replace(/(?::\d+){1,2}$/, '')
-        return path ? { kind: 'file', path } : { kind: 'none' }
+        const rawPath = fileUrlToPath(new URL(slashNormalized))
+        return localFileTarget(rawPath ? rawPath.replace(/(?::\d+){1,2}$/, '') : null)
       } catch {
         return { kind: 'none' }
       }
@@ -157,6 +164,5 @@ export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
     }
     return { kind: 'none' }
   }
-  const path = extractLocalFilePath(trimmed)
-  return path ? { kind: 'file', path } : { kind: 'none' }
+  return localFileTarget(extractLocalFilePath(slashNormalized))
 }

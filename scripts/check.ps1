@@ -87,10 +87,11 @@ function Test-HighRiskPath([string]$RelPath) {
     $p = $RelPath.Replace('\', '/')
     (Test-DepOrCiPath $p) -or
         ($p -match '^crates/protocol/') -or
-        ($p -match '^crates/app/src/(gui|desktop|runtime)/') -or
+        ($p -match '^crates/app/src/((gui|desktop|runtime)(/|\.rs$)|startup\.rs$)') -or
         ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
         ($p -match '^crates/agent/src/tools/bash/') -or
         ($p -match '^crates/mcp/src/') -or
+        ($p -match '^apps/desktop/(src/(sessionStore|appStore|sync|rpcClient)|vite\.config)\.ts$') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 

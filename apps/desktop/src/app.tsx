@@ -127,7 +127,7 @@ export function App() {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null
       if (!target) return
-      if (target.closest('.file-panel-shell, .composer-region, .header-actions, .inspector-panel, .turn-changes-card, .file-link, .skill-link, :modal, :popover-open')) return
+      if (target.closest('[data-keep-file-panel], .file-panel-shell, .composer-region, .header-actions, .inspector-panel, :modal, :popover-open')) return
       appStore.setFilePanelHidden(true)
     }
     const onKeyDown = (event: KeyboardEvent) => {
