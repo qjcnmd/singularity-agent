@@ -1,10 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use super::activity::Activity;
 use super::actor::{SessionActor, WorkerKind};
 use super::state::TurnLifecycle;
+use super::turn::OperationSettlement;
 use super::{Command, ConversationError, Operation};
+use crate::runtime::history::HistoryProjector;
 use agent::agent::{QueuedInput, UserInput, UserQuestions};
 use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnStatus};
 use tokio::sync::oneshot;
@@ -27,14 +29,22 @@ impl Operation {
 impl SessionActor {
     fn begin_operation(&mut self, operation: &Operation) {
         self.state.cancel_inspect();
-        self.state.turn = TurnLifecycle::Running {
-            compacting: operation.source == SessionOperation::Compaction,
-            token: operation.token.clone(),
-            user_stopped: Arc::clone(&operation.user_stopped),
+        self.state.turn = match operation.source {
+            SessionOperation::Turn => TurnLifecycle::Turn {
+                turn_id: operation.turn_id.clone(),
+                compacting: false,
+                token: operation.token.clone(),
+                user_stopped: Arc::clone(&operation.user_stopped),
+                questions: Arc::clone(&operation.questions),
+                activity: Activity::default(),
+            },
+            SessionOperation::Compaction => TurnLifecycle::ManualCompaction {
+                token: operation.token.clone(),
+                user_stopped: Arc::clone(&operation.user_stopped),
+                activity: Activity::default(),
+            },
         };
-        self.state.questions = Arc::clone(&operation.questions);
-        self.view
-            .begin((operation.source == SessionOperation::Turn).then(|| operation.turn_id.clone()));
+        self.view.failure = None;
         self.publish_changed();
         if self.lifecycle.is_shutting_down() {
             let _ = self.abort();
@@ -44,30 +54,25 @@ impl SessionActor {
     pub(super) fn settle(
         &mut self,
         source: SessionOperation,
-        result: Result<TurnStatus, protocol::TurnErrorDetail>,
-        latest_context: Option<crate::runtime::history::LatestContextUsage>,
+        settlement: OperationSettlement,
         summary_snapshot: (u64, protocol::ThreadSummary),
     ) {
-        let failed = matches!(&result, Err(_) | Ok(TurnStatus::Failed));
-        let failure = result.err().map(|error| SessionFailure { source, error });
+        if let Some(terminal) = settlement.terminal {
+            self.apply_committed_entry(&terminal.entry, Some(terminal.summary_snapshot));
+            self.publish_event(terminal.event);
+        }
+        let failed = matches!(&settlement.result, Err(_) | Ok(TurnStatus::Failed));
+        let failure = settlement.result.err().map(|error| SessionFailure { source, error });
         if failed {
             self.state.pause_background_resume(&self.resources.steering_inbox);
         }
         if failure.is_some() {
             self.view.failure = failure;
         }
-        self.view.activity = Activity::default();
         self.state.turn = TurnLifecycle::Idle;
-        let context_usage = latest_context
-            .and_then(|latest| latest.resolve(&self.state.model, self.state.last_context_window));
-        self.view.context_usage = context_usage.clone();
-        let (summary_version, summary) = summary_snapshot;
-        if summary_version >= self.view.summary_version {
-            self.view.summary_version = summary_version;
-            self.view.summary = summary;
-        }
+        self.view.sync_summary(summary_snapshot);
         let summary = self.view.summary.clone();
-        let payload = self.runtime_with_context_usage(context_usage);
+        let payload = self.runtime();
         self.publish(StreamEvent::SessionSettled {
             session_id: self.thread_id.clone(),
             payload,
@@ -101,12 +106,9 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
-        let TurnLifecycle::Running { token, user_stopped, .. } = &self.state.turn else {
+        if !self.state.turn.abort() {
             return Err(ConversationError::Busy);
-        };
-        // Publish user_stopped before cancelling so workers waking on token observe it.
-        user_stopped.store(true, Ordering::Release);
-        token.cancel();
+        }
         self.resources.steering_inbox.cancel();
         self.state.auto_resume = false;
         self.publish_changed();
@@ -125,21 +127,20 @@ impl SessionActor {
         let source = operation.source;
         self.spawn_worker(WorkerKind::Operation(source), async move {
             let mut emit = |event| {
-                let _ = mailbox.send(Command::Internal(Box::new(move |actor| actor.on_event(source, event))));
+                let _ = mailbox.send(Command::Internal(Box::new(move |actor| actor.on_event(event))));
             };
-            let result = match source {
+            let settlement = match source {
                 SessionOperation::Turn => resources.run_single_turn(&operation, &mailbox, &mut emit).await,
                 SessionOperation::Compaction => resources.compact_thread(&operation, &mut emit).await,
             };
-            let (latest_context, summary_snapshot) = resources
-                .handles
-                .session
-                .read_async(|data| {
-                    (crate::runtime::history::latest_context_usage(data.entries()), data.summary_snapshot())
-                })
-                .await;
+            let summary_snapshot = match &settlement.terminal {
+                Some(terminal) => terminal.summary_snapshot.clone(),
+                None => {
+                    resources.handles.session.read_async(agent::session::SessionData::summary_snapshot).await
+                }
+            };
             let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
-                actor.settle(source, result, latest_context, summary_snapshot);
+                actor.settle(source, settlement, summary_snapshot);
             })));
         });
     }
@@ -166,7 +167,6 @@ impl SessionActor {
             return;
         }
         let mut operation = Operation::new(SessionOperation::Turn, self.state.model.clone());
-        let context_window = self.state.last_context_window;
         self.write(
             move |resources| -> Result<_, ConversationError> {
                 resources
@@ -202,7 +202,7 @@ impl SessionActor {
                 .map_err(ConversationError::Message)?;
                 app_core::load_agent_instructions(std::path::Path::new(&resources.cwd), &resources.home)
                     .map_err(ConversationError::Message)?;
-                let (usage, context_usage, summary_snapshot, history) =
+                let (summary_snapshot, projector) =
                     resources.handles.session.with_sync(|writer| -> Result<_, ConversationError> {
                         operation.started_at = Some(writer.rewind_before_message(
                             &message_id,
@@ -211,34 +211,31 @@ impl SessionActor {
                         )?);
                         let data = writer.data();
                         let summary_snapshot = data.summary_snapshot();
-                        let usage = crate::runtime::history::session_usage(data.entries());
-                        let context_usage = crate::runtime::history::context_usage(
-                            data.entries(),
-                            &operation.selection,
-                            context_window,
-                        );
-                        let mut projector =
-                            resources.history_cache.lock().expect("history cache lock poisoned");
-                        projector.reset();
-                        let history = projector.sync(data);
-                        drop(projector);
+                        let projector = HistoryProjector::from_session(data);
                         resources.handles.sync_after_branch_change(data);
-                        Ok((usage, context_usage, summary_snapshot, history))
+                        Ok((summary_snapshot, projector))
                     })?;
-                Ok((operation, usage, context_usage, summary_snapshot, history))
+                Ok((operation, summary_snapshot, projector))
             },
             |actor, outcome| {
-                let result =
-                    outcome.and_then(|(operation, usage, context_usage, (version, summary), history)| {
-                        actor.reset_branch_runtime(usage);
-                        actor.publish_summary(version, summary);
-                        let history = history.inspect_err(|_| actor.publish_changed())?;
-                        actor.state.auto_resume = true;
-                        actor.begin_operation(&operation);
-                        let result = actor.finish_read(context_usage, history);
-                        actor.spawn_operation(operation);
-                        Ok(Box::new(result))
-                    });
+                let result = outcome.and_then(|(operation, (version, summary), projector)| {
+                    let (projector, projector_error) = match projector {
+                        Ok(projector) => (projector, None),
+                        Err(error) => (HistoryProjector::default(), Some(error)),
+                    };
+                    actor.reset_branch_runtime(projector);
+                    actor.publish_summary(version, summary);
+                    if let Some(error) = projector_error {
+                        actor.view.set_projector_error(error.to_string());
+                        actor.publish_changed();
+                        return Err(error.into());
+                    }
+                    actor.state.auto_resume = true;
+                    actor.begin_operation(&operation);
+                    let result = actor.snapshot_read()?;
+                    actor.spawn_operation(operation);
+                    Ok(Box::new(result))
+                });
                 let _ = reply.send(result);
             },
         );
@@ -253,62 +250,47 @@ impl SessionActor {
             let _ = reply.send(Err(error));
             return;
         }
-        let old_context_window = self.state.last_context_window;
         self.write(
             move |resources| {
                 resources.handles.session.with_sync(|writer| {
                     let switched = writer.switch_branch(&entry_id)?;
+                    if !switched {
+                        return Ok::<_, agent::session::SessionError>(None);
+                    }
                     let data = writer.data();
                     let selection = data.latest_selection().clone();
                     let summary_snapshot = data.summary_snapshot();
-                    let context_window = if switched {
-                        resources.handles.models.context_window(&selection)
-                    } else {
-                        old_context_window
-                    };
-                    let usage = switched.then(|| crate::runtime::history::session_usage(data.entries()));
-                    let context_usage =
-                        crate::runtime::history::context_usage(data.entries(), &selection, context_window);
-                    let mut projector = resources.history_cache.lock().expect("history cache lock poisoned");
-                    if switched {
-                        projector.reset();
-                    }
-                    let history = projector.sync(data);
-                    drop(projector);
-                    if switched {
-                        resources.handles.sync_after_branch_change(data);
-                    }
-                    Ok::<_, agent::session::SessionError>((
-                        selection,
-                        summary_snapshot,
-                        usage,
-                        context_usage,
-                        context_window,
-                        history,
-                    ))
+                    let context_window = resources.handles.models.context_window(&selection);
+                    let projector = HistoryProjector::from_session(data);
+                    resources.handles.sync_after_branch_change(data);
+                    Ok(Some((selection, summary_snapshot, context_window, projector)))
                 })
             },
             |actor, outcome| {
-                let result = outcome.and_then(
-                    |(selection, (version, summary), usage, context_usage, context_window, history)| {
-                        if let Some(usage) = usage {
-                            actor.state.model = selection;
-                            actor.state.last_context_window = context_window;
-                            actor.state.auto_resume = true;
-                            actor.reset_branch_runtime(usage);
-                            actor.publish_summary(version, summary);
-                            actor.publish_changed();
+                let result = outcome.and_then(|switched| {
+                    if let Some((selection, (version, summary), context_window, projector)) = switched {
+                        actor.state.model = selection;
+                        actor.state.last_context_window = context_window;
+                        actor.state.auto_resume = true;
+                        match projector {
+                            Ok(projector) => actor.reset_branch_runtime(projector),
+                            Err(error) => {
+                                actor.reset_branch_runtime(HistoryProjector::default());
+                                actor.view.set_projector_error(error.to_string());
+                            }
                         }
-                        Ok(actor.finish_read(context_usage, history?))
-                    },
-                );
+                        actor.publish_summary(version, summary);
+                        actor.publish_changed();
+                    }
+                    actor.snapshot_read()
+                });
                 let _ = reply.send(result.map_err(Into::into));
             },
         );
     }
 
-    fn reset_branch_runtime(&mut self, usage: protocol::SessionModelUsage) {
-        self.view.reset(usage);
+    fn reset_branch_runtime(&mut self, projector: HistoryProjector) {
+        self.view.reset(projector);
         self.state.cancel_inspect();
     }
 

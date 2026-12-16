@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::ConversationError;
-use super::actor::SessionActor;
+use super::actor::{SessionActor, WorkerKind};
 use protocol::{SessionFailure, SessionOperation, StreamEvent};
 use tokio::sync::oneshot;
 
@@ -12,7 +12,7 @@ impl SessionActor {
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
         let tasks = Arc::clone(&self.resources.handles.bash_tasks);
-        self.workers.spawn(async move {
+        self.spawn_worker(WorkerKind::BackgroundStop, async move {
             let result = tasks.stop(&task_id).await.map_err(ConversationError::Message);
             let _ = reply.send(result);
         });

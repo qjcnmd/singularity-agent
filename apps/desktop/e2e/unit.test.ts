@@ -24,7 +24,7 @@ import type {
 import { sessionTitles } from '../src/sessionTitle.ts'
 import { tokenizeSkillMessage } from '../src/skillTokens.ts'
 import { latestTodos, parseTodos, todoSummary } from '../src/todos.ts'
-import { displayPath, resolveFileUrl, workspaceRelativePath } from '../src/workspace.ts'
+import { classifyMarkdownHref, displayPath, resolveFileUrl, workspaceRelativePath } from '../src/workspace.ts'
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -48,15 +48,21 @@ const {
   reduceUnread,
   resetBaseline,
 } = await import('../src/sync.ts')
+const { SessionStore } = await import('../src/sessionStore.ts')
+const { buildHistoryRows } = await import('../src/timeline.ts')
+const { parseQuestionAnswers, parseQuestionArgs } = await import('../src/toolCatalog.ts')
+const { loadPersisted } = await import('../src/viewPersistence.ts')
+const { clearWorkspaceCache, getLatestChangedFiles, loadChangedFiles, subscribeChangedFiles } = await import('../src/workspaceChanges.ts')
+const { resolveSvgLinkHref } = await import('../src/interactions.ts')
 
 type TextDeltaFrame = Parameters<typeof coalesceTextDelta>[2]
 type NonReadyEnvelope = Exclude<StreamEnvelope, { type: 'ready' }>
 
 void describe('sessionTitles', () => {
   void it('numbers multiple untitled sessions chronologically and preserves explicit titles', () => {
-    const sB: ThreadSummary = { threadId: 'b', cwd: 'C:/repo', createdAt: '2026-01-02T00:00:00Z', updatedAt: '', title: null, status: null, manuallyStopped: false }
-    const sA: ThreadSummary = { threadId: 'a', cwd: 'C:/repo', createdAt: '2026-01-01T00:00:00Z', updatedAt: '', title: '   ', status: null, manuallyStopped: false }
-    const sC: ThreadSummary = { threadId: 'c', cwd: 'C:/repo', createdAt: '2026-01-03T00:00:00Z', updatedAt: '', title: 'Custom', status: null, manuallyStopped: false }
+    const sB: ThreadSummary = { threadId: 'b', cwd: 'C:/repo', createdAt: '2026-01-02T00:00:00Z', updatedAt: '', title: null, status: null }
+    const sA: ThreadSummary = { threadId: 'a', cwd: 'C:/repo', createdAt: '2026-01-01T00:00:00Z', updatedAt: '', title: '   ', status: null }
+    const sC: ThreadSummary = { threadId: 'c', cwd: 'C:/repo', createdAt: '2026-01-03T00:00:00Z', updatedAt: '', title: 'Custom', status: null }
     const label = sessionTitles([sB, sA, sC])
     assert.equal(label(sA), '新任务 1')
     assert.equal(label(sB), '新任务 2')
@@ -72,7 +78,6 @@ void describe('todos', () => {
         turnId: 't1',
         startedAt: '',
         status: 'completed',
-        manuallyStopped: false,
         items: [
           {
             type: 'tool',
@@ -123,7 +128,6 @@ void describe('sync state machine property invariants', () => {
     updatedAt,
     title,
     status: 'running',
-    manuallyStopped: false,
   })
   const makeCatalog = (tag: string): RedactedModelCatalog => ({
     defaultSelection: null,
@@ -166,7 +170,6 @@ void describe('sync state machine property invariants', () => {
         turnId: 't1',
         startedAt: '2026-01-01T00:00:00Z',
         status: 'running',
-        manuallyStopped: false,
         items: [{ type: 'message', id: 'm1', role: 'assistant', text, status: 'running' }],
       }],
     },
@@ -320,6 +323,34 @@ void describe('sync state machine property invariants', () => {
         assert.equal(prunedAfterDelete.selectionDropped, true)
       },
     ), { numRuns: 100 })
+  })
+
+  void it('clears loaded session context on context/invalidated without altering turn facts', () => {
+    let state = resetBaseline(makeBootstrap(5, [makeSummary('s1', 'one')]))
+    state = acceptSessionRead(state, makeRead('s1', 6, 'hello'))
+    state = reduceStream(state, {
+      type: 'turn_event',
+      revision: 7,
+      sessionId: 's1',
+      payload: {
+        turnId: null,
+        phase: 'idle',
+        method: 'context/loaded',
+        params: {
+          context: [{ id: 'tools', group: 'tools', label: 'Tools', detail: 'built-in', tokens: 100, enabled: true, locked: false }],
+        },
+      },
+    })
+    assert.equal(state.session?.context?.length, 1)
+    const factsBefore = state.session?.facts
+    state = reduceStream(state, {
+      type: 'turn_event',
+      revision: 8,
+      sessionId: 's1',
+      payload: { turnId: null, phase: 'idle', method: 'context/invalidated' },
+    })
+    assert.equal(state.session?.context, null)
+    assert.equal(state.session?.facts, factsBefore)
   })
 
   void it('converges monotonically under arbitrary out-of-order stream revisions and keeps unread set consistent', () => {
@@ -590,5 +621,177 @@ void describe('skillTokens property invariants', () => {
         ['qa-check', mixed.lastIndexOf('/qa-check'), mixed.length],
       ],
     )
+  })
+})
+
+void describe('SessionStore resync & load-state transitions', () => {
+  const emptyBootstrap = (revision: number): AppBootstrap => ({
+    revision,
+    userHome: null,
+    workspaces: [{ root: 'C:/repo' }],
+    sessionsByWorkspace: { 'c:/repo': [] },
+    sessionStates: {},
+    modelCatalog: { providers: [], defaultSelection: null, error: null, webSearch: { baseUrl: '', credentialConfigured: false } },
+    drafts: {},
+    uiPrefs: {},
+  })
+
+  void it('keeps bootstrapLoad error when connect fails and avoids duplicate resync on stale ready', async () => {
+    const calls: string[] = []
+    let failConnect = true
+    const stream: { emit: ((frame: StreamEnvelope) => void) | null } = { emit: null }
+    const store = new SessionStore({
+      connect: async onFrame => {
+        calls.push('connect')
+        stream.emit = onFrame
+        if (failConnect) throw new Error('bridge offline')
+        return { type: 'ready', revision: 10 }
+      },
+      rpc: (async (method: string) => {
+        calls.push(`rpc:${method}`)
+        if (method === 'app.bootstrap') return { type: 'success', result: emptyBootstrap(10) }
+        return { type: 'success', result: null }
+      }) as never,
+    })
+
+    await store.resync({ reconnect: true })
+    assert.equal(store.getSnapshot().bootstrapLoad.status, 'error')
+    assert.deepEqual(calls, ['connect'])
+
+    failConnect = false
+    await store.resync()
+    assert.equal(store.getSnapshot().bootstrapLoad.status, 'idle')
+    assert.deepEqual(calls.slice(0, 3), ['connect', 'connect', 'rpc:app.bootstrap'])
+
+    // Stale ready frame (revision <= baseline) must not trigger a second resync.
+    const countBefore = calls.length
+    stream.emit?.({ type: 'ready', revision: 10 })
+    await Promise.resolve()
+    assert.equal(calls.length, countBefore)
+
+    // Newer ready frame (revision > baseline) triggers a single resync.
+    stream.emit?.({ type: 'ready', revision: 11 })
+    await store.resync()
+    assert.ok(calls.slice(countBefore).includes('rpc:app.bootstrap'))
+  })
+})
+
+void describe('tool payloads & structured DiffStats', () => {
+  void it('validates ask_user_question args/output and rejects malformed entries without throwing', () => {
+    assert.deepEqual(parseQuestionArgs(null), [])
+    assert.deepEqual(parseQuestionArgs({ questions: [{ id: 1, question: 'bad' }, { id: 'q1', question: 'Pick one?' }] }), [
+      { id: 'q1', question: 'Pick one?' },
+    ])
+    assert.equal(parseQuestionAnswers('not-json'), null)
+    assert.equal(parseQuestionAnswers(JSON.stringify({ answers: [{ id: 'q1', selected: [123], text: '', skipped: false }] })), null)
+    assert.equal(parseQuestionAnswers(JSON.stringify({ answers: [{ id: 'q1', selected: [], text: null, skipped: false }] })), null)
+    assert.deepEqual(
+      parseQuestionAnswers(JSON.stringify({ answers: [{ id: 'q1', selected: ['A'], text: 'note', skipped: false }] })),
+      [{ id: 'q1', selected: ['A'], text: 'note', skipped: false }],
+    )
+  })
+
+  void it('derives turn edits solely from structured diffStats rather than output regex scraping', () => {
+    const spoofedTurn: ThreadTurn = {
+      turnId: 't1',
+      startedAt: '',
+      status: 'completed',
+      items: [{
+        type: 'tool',
+        id: 'tool-1',
+        name: 'edit',
+        status: 'completed',
+        args: { path: 'src/a.ts' },
+        result: { output: '+99 -88\n@@ -1 +1 @@\n', isError: false },
+      }],
+    }
+    assert.equal(buildHistoryRows([spoofedTurn], false).some(row => row.item.type === 'turn_changes'), false)
+
+    const structuredTurn: ThreadTurn = {
+      turnId: 't2',
+      startedAt: '',
+      status: 'completed',
+      items: [{
+        type: 'tool',
+        id: 'tool-2',
+        name: 'edit',
+        status: 'completed',
+        args: { path: 'src/a.ts' },
+        result: { output: 'ignored header', diffStats: { added: 3, deleted: 1, truncated: false }, isError: false },
+      }],
+    }
+    const changes = buildHistoryRows([structuredTurn], false).find(row => row.item.type === 'turn_changes')
+    assert.deepEqual(changes?.item, {
+      type: 'turn_changes',
+      edits: [{ path: 'src/a.ts', added: 3, deleted: 1, created: false }],
+    })
+  })
+})
+
+void describe('loadPersisted viewportAnchors validation', () => {
+  void it('keeps valid anchors and strips malformed or non-finite entries', () => {
+    const view = loadPersisted({
+      viewportAnchors: {
+        okAnchored: { mode: 'anchored', anchorItemId: 'item-1', offset: 12.5 },
+        okFollowing: { mode: 'following', anchorItemId: null, offset: 0 },
+        badNull: null,
+        badEmptyId: { mode: 'anchored', anchorItemId: '', offset: 4 },
+        badIdType: { mode: 'anchored', anchorItemId: 42, offset: 4 },
+        badOffset: { mode: 'anchored', anchorItemId: 'item-2', offset: Number.NaN },
+        badMode: { mode: 'unknown', anchorItemId: 'item-3', offset: 0 },
+      },
+    })
+    assert.deepEqual(view.viewportAnchors, {
+      okAnchored: { mode: 'anchored', anchorItemId: 'item-1', offset: 12.5 },
+      okFollowing: { mode: 'following', anchorItemId: null, offset: 0 },
+    })
+  })
+})
+
+void describe('workspaceChanges out-of-order & cache invalidation', () => {
+  void it('prevents stale responses from overwriting newer completions or cleared workspaces', async () => {
+    clearWorkspaceCache()
+    let notifications = 0
+    const unsub = subscribeChangedFiles(() => { notifications += 1 })
+    try {
+      let resolveSlow!: (files: Array<{ path: string; added: number; deleted: number; status: 'modified' }>) => void
+      const slow = loadChangedFiles('C:/repo-race', false, 'v1', () => new Promise(resolve => { resolveSlow = resolve }))
+      const fast = loadChangedFiles('C:/repo-race', false, 'v2', () => Promise.resolve([
+        { path: 'new.ts', added: 2, deleted: 0, status: 'modified' },
+      ]))
+      await fast
+      const countAfterFast = notifications
+      assert.deepEqual(getLatestChangedFiles('C:/repo-race')?.map(f => f.path), ['new.ts'])
+
+      resolveSlow([{ path: 'stale.ts', added: 1, deleted: 0, status: 'modified' }])
+      await slow
+      assert.deepEqual(getLatestChangedFiles('C:/repo-race')?.map(f => f.path), ['new.ts'])
+      assert.equal(notifications, countAfterFast)
+
+      let resolveAfterClear!: (files: Array<{ path: string; added: number; deleted: number; status: 'modified' }>) => void
+      const inflight = loadChangedFiles('C:/repo-race', true, 'v3', () => new Promise(resolve => { resolveAfterClear = resolve }))
+      clearWorkspaceCache('C:/repo-race')
+      assert.equal(getLatestChangedFiles('C:/repo-race'), undefined)
+      resolveAfterClear([{ path: 'zombie.ts', added: 1, deleted: 0, status: 'modified' }])
+      await inflight
+      assert.equal(getLatestChangedFiles('C:/repo-race'), undefined)
+    } finally {
+      unsub()
+      clearWorkspaceCache()
+    }
+  })
+})
+
+void describe('SVG link security parity with classifyMarkdownHref', () => {
+  void it('blocks tauri.localhost, control chars, and non-http schemes while allowing case-insensitive http(s)', () => {
+    assert.equal(resolveSvgLinkHref('https://tauri.localhost/secret'), null)
+    assert.equal(resolveSvgLinkHref('HTTP://TAURI.LOCALHOST/x'), null)
+    assert.equal(resolveSvgLinkHref('https://example.com/\nfoo'), null)
+    assert.equal(resolveSvgLinkHref('javascript:alert(1)'), null)
+    assert.equal(resolveSvgLinkHref('file:///C:/Windows/win.ini'), null)
+    assert.equal(resolveSvgLinkHref('mailto:test@example.com'), null)
+    assert.equal(resolveSvgLinkHref('HTTPS://EXAMPLE.COM/docs'), 'HTTPS://EXAMPLE.COM/docs')
+    assert.deepEqual(classifyMarkdownHref('HTTPS://EXAMPLE.COM/docs'), { kind: 'external', href: 'HTTPS://EXAMPLE.COM/docs' })
+    assert.deepEqual(classifyMarkdownHref('https://tauri.localhost/secret'), { kind: 'none' })
   })
 })

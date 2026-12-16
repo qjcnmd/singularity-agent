@@ -354,9 +354,11 @@ function SidebarDialog({ state, onClose }: { state: Exclude<PendingDialog, { kin
   const [name, setName] = useState('')
   const { actionErrors, pendingActions } = useAppStore(['actionErrors', 'pendingActions'])
   const method = state.kind === 'rename' ? 'session.rename' : state.kind === 'delete' ? 'session.delete' : 'workspace.remove'
-  const origin = state.kind === 'remove'
-    ? actionOrigin.inline(method, workspaceKey(state.workspace.root))
-    : actionOrigin.inline(method, state.session.threadId)
+  const origin = state.kind === 'rename'
+    ? actionOrigin.renameSession(state.session.threadId)
+    : state.kind === 'delete'
+      ? actionOrigin.deleteSession(state.session.threadId)
+      : actionOrigin.removeWorkspace(workspaceKey(state.workspace.root))
   const busy = pendingActions.has(pendingKey(method, origin))
   const close = () => { if (!busy) onClose() }
   const initialName = state.kind === 'rename' ? state.session.title ?? '' : ''

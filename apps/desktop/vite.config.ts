@@ -124,7 +124,11 @@ export async function invoke(cmd, args) {
     });
   }
   if (cmd === 'desktop_reload') { window.location.reload(); return; }
-  if (cmd === 'desktop_set_theme' || cmd === 'desktop_show' || cmd === 'desktop_flushed') return;
+  if (cmd === 'desktop_set_theme' || cmd === 'desktop_show' || cmd === 'desktop_flushed' || cmd === 'desktop_quit') return;
+  if (cmd === 'desktop_open_path' || cmd === 'desktop_reveal_path') {
+    throw new Error(\`dev:bridge 模式暂不支持调用系统命令: \${cmd}\`);
+  }
+  if (cmd === 'desktop_pick_directory') return null;
   if (cmd === 'desktop_pick_files') return [];
   if (cmd === 'desktop_read_attachment') return null;
   throw new Error(\`Unsupported Tauri command in dev:bridge: \${cmd}\`);

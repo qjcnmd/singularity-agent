@@ -11,7 +11,7 @@ use crate::transport::http::{
     apply_provider_auth, provider_client, provider_future, provider_transport_error, read_http_error,
     retry_after_delay,
 };
-use crate::types::{ModelTurnRequest, ModelTurnResponse};
+use crate::types::{ModelTurnOutcome, ModelTurnRequest};
 
 pub struct ModelClient {
     config: ProviderConfig,
@@ -62,7 +62,7 @@ impl ModelClient {
         request: &ModelTurnRequest,
         cancellation: &CancellationToken,
         on_event: &mut (dyn FnMut(ProviderStreamEvent) + Send),
-    ) -> ModelTurnResponse {
+    ) -> ModelTurnOutcome {
         let selection = &self.selected_model;
         let provider_name = &self.config.provider_name;
         let encoded = match selection.protocol {
@@ -80,7 +80,7 @@ impl ModelClient {
         let (endpoint, payload) = match encoded {
             Ok(encoded) => encoded,
             Err(error) => {
-                return ModelTurnResponse::failed(
+                return ModelTurnOutcome::failed(
                     error,
                     crate::Message::assistant(String::new(), String::new(), Vec::new(), None),
                 );
@@ -89,7 +89,7 @@ impl ModelClient {
         let response = match self.send_request(&endpoint, &payload, cancellation).await {
             Ok(response) => response,
             Err(error) => {
-                return ModelTurnResponse::failed(
+                return ModelTurnOutcome::failed(
                     error,
                     crate::Message::assistant(String::new(), String::new(), Vec::new(), None),
                 );

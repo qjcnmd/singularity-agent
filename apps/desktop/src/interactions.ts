@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type RefObject } from 'react'
+import { classifyMarkdownHref } from './workspace'
 
 export function useTimedFlag(durationMs: number): [boolean, (active: boolean) => void] {
   const [active, setActive] = useState(false)
@@ -10,14 +11,19 @@ export function useTimedFlag(durationMs: number): [boolean, (active: boolean) =>
   return [active, setActive]
 }
 
+export function resolveSvgLinkHref(rawHref: string): string | null {
+  const target = classifyMarkdownHref(rawHref)
+  return target.kind === 'external' && /^https?:\/\//i.test(target.href) ? target.href : null
+}
+
 export function interceptSvgLinkClick(event: MouseEvent<HTMLElement>, suppressOpen = false): void {
   const link = event.target instanceof Element ? event.target.closest('a[href], a[xlink\\:href]') : null
   if (!link) return
   event.preventDefault()
   event.stopPropagation()
   if (suppressOpen) return
-  const href = link.getAttribute('href') ?? link.getAttribute('xlink:href') ?? ''
-  if (/^https?:\/\//.test(href)) window.open(href, '_blank', 'noopener')
+  const href = resolveSvgLinkHref(link.getAttribute('href') ?? link.getAttribute('xlink:href') ?? '')
+  if (href !== null) window.open(href, '_blank', 'noopener')
 }
 
 export function isPlainEnter(event: ReactKeyboardEvent): boolean {

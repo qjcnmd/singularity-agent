@@ -466,7 +466,7 @@ export function Conversation({ state, items }: Props) {
   })
 
   if (state.session === null) {
-    if (state.sessionLoad.status === 'error' && state.sessionLoad.error !== null) {
+    if (state.sessionLoad.status === 'error') {
       return (
         <section className="empty-state" aria-live="polite">
           <h2>任务读取失败</h2>

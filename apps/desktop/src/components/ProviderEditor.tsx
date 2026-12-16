@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { formatTokenCount } from '../copy'
 import { actionOrigin, appStore, pendingKey, type AppState } from '../appStore'
 import type { ProviderConfigurationInput, RedactedProvider } from '../protocol'
-import { blankModel, sortReasoningVariants } from '../models'
+import { PROVIDER_PROTOCOLS, blankModel, sortReasoningVariants } from '../models'
 import { errorMessage } from '../rpcClient'
 import { ModelEditor } from './ModelEditor'
 import { Dialog } from './Dialog'
@@ -23,9 +23,9 @@ export function ProviderEditor({ state, provider, active, onDone }: ProviderEdit
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '')
   const [apiKey, setApiKey] = useState('')
   const [protocol, setProtocol] = useState<ProviderConfigurationInput['apiProtocol']>(provider?.apiProtocol ?? 'messages')
-  const [models, setModels] = useState<ModelInput[]>(() => provider?.models ?? [])
+  const [models, setModels] = useState<ModelInput[]>(() => provider?.models.map(model => ({ ...model })) ?? [])
   const [modelEditor, setModelEditor] = useState<{ index: number | null; draft: ModelInput } | null>(null)
-  const origin = actionOrigin.inline('model.saveProvider', providerId.trim())
+  const origin = actionOrigin.saveProvider(providerId.trim())
   const busy = state.pendingActions.has(pendingKey('model.saveProvider', origin))
   const [fetching, setFetching] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
@@ -143,8 +143,8 @@ export function ProviderEditor({ state, provider, active, onDone }: ProviderEdit
                       <button type="button" className="quiet-button" onClick={() => setModelEditor({ index, draft: model })}>编辑</button>
                       <button type="button" className="icon-button small danger" aria-label={`删除模型 ${model.modelId}`} onClick={() => setModels(rows => rows.filter((_, at) => at !== index))}><X size={14} /></button>
                     </div>
-                    {protocol === 'responses' && model.reasoningVariants?.includes('on') && (
-                      <p className="form-error" role="alert">Responses 须选择具体思考档位，不支持 on 开关。</p>
+                    {!PROVIDER_PROTOCOLS[protocol].supportsThinkingToggle && model.reasoningVariants?.includes('on') && (
+                      <p className="form-error" role="alert">{PROVIDER_PROTOCOLS[protocol].label} 须选择具体思考档位，不支持 on 开关。</p>
                     )}
                   </div>
                 ))}

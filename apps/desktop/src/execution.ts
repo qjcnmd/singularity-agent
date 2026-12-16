@@ -19,15 +19,14 @@ function upsert(turn: ThreadTurn, item: HistoryItem): ThreadTurn {
 export function readExecution(source: SessionReadResult): SessionView {
   return { summary: source.history.summary, runtime: source.runtime, facts: source.history.turns, context: source.context }
 }
-export function finishTurn(turn: ThreadTurn, status: TurnStatus, manuallyStopped = false): ThreadTurn {
+export function finishTurn(turn: ThreadTurn, status: TurnStatus): ThreadTurn {
   return {
     ...turn,
     status,
-    manuallyStopped,
     items: turn.items.map(item => {
       if (!('status' in item) || (item.status !== 'running' && item.status !== 'pending')) return item
       if (item.type === 'tool') {
-        return { ...item, status: status === 'failed' ? 'interrupted' : status }
+        return { ...item, status: status === 'failed' || status === 'stopped' ? 'interrupted' : status }
       }
       return { ...item, status }
     }),
@@ -41,12 +40,12 @@ function replaceMessage(turn: ThreadTurn, messageId: string, completed: HistoryI
   return { ...turn, items }
 }
 export function acceptExecutionEvent(facts: ThreadTurn[], event: TurnEventEnvelope): ThreadTurn[] {
-  if (event.method === 'context/loaded') return facts
+  if (event.method === 'context/loaded' || event.method === 'context/invalidated') return facts
   const id = event.turnId ?? facts.at(-1)?.turnId
   if (id === undefined) return facts
   const index = facts.findIndex(turn => turn.turnId === id)
   if (event.method === 'turn/started' && index < 0) {
-    return [...facts, { turnId: id, status: 'running', startedAt: event.params.startedAt, manuallyStopped: false, items: [] }]
+    return [...facts, { turnId: id, status: 'running', startedAt: event.params.startedAt, items: [] }]
   }
   if (index < 0) return facts
   let turn = facts[index]
@@ -75,7 +74,7 @@ export function acceptExecutionEvent(facts: ThreadTurn[], event: TurnEventEnvelo
       break
     }
     case 'turn/error': turn = { ...finishTurn(turn, 'failed'), error: event.params.error, finishedAt: event.params.finishedAt, stats: event.params.stats }; break
-    case 'turn/completed': turn = { ...finishTurn(turn, event.params.status, event.params.manuallyStopped), finishedAt: event.params.finishedAt, stats: event.params.stats }; break
+    case 'turn/completed': turn = { ...finishTurn(turn, event.params.status), finishedAt: event.params.finishedAt, stats: event.params.stats }; break
     default: event satisfies never
   }
   const next = [...facts]

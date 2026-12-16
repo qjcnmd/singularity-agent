@@ -1,7 +1,7 @@
 import { X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { appStore } from '../appStore'
-import type { McpConnectionStatus, McpServerInput, McpServerState } from '../protocol'
+import type { McpConnectionState, McpServerInput, McpServerState } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { ConfirmDialog, Dialog } from './Dialog'
 import { Disclosure } from './Disclosure'
@@ -13,7 +13,7 @@ type ModalState =
   | { kind: 'edit'; server: McpServerInput }
   | { kind: 'remove'; server: McpServerInput }
 
-const connectionLabels: Record<McpConnectionStatus, string> = {
+const connectionLabels: Record<McpConnectionState['status'], string> = {
   not_connected: '尚未连接', connecting: '连接中…', connected: '已连接', failed: '连接失败',
 }
 
@@ -62,7 +62,7 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
     }
   }, [load])
 
-  const hasConnecting = servers.some(server => server.status === 'connecting')
+  const hasConnecting = servers.some(server => server.connection.status === 'connecting')
   useEffect(() => {
     if (busy || loading || loadError || reconnecting > 0 || !hasConnecting) return
     const timer = window.setTimeout(() => {
@@ -77,7 +77,7 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
     reconnectIds.current.set(serverId, id)
     setReconnecting(count => count + 1)
     setServers(current => current.map(state => state.server.serverId === serverId
-      ? { ...state, status: 'connecting', error: null, tools: [] } : state))
+      ? { ...state, connection: { status: 'connecting' } } : state))
     try {
       const result = await appStore.transport.rpc('mcp.reconnect', { serverId, workspaceRoot })
       if (epoch === workspaceEpoch.current && reconnectIds.current.get(serverId) === id) {
@@ -86,7 +86,7 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
     } catch (error) {
       if (epoch === workspaceEpoch.current && reconnectIds.current.get(serverId) === id) {
         setServers(current => current.map(state => state.server.serverId === serverId
-          ? { ...state, status: 'failed', error: errorMessage(error, '连接 MCP 失败。'), tools: [] } : state))
+          ? { ...state, connection: { status: 'failed', error: errorMessage(error, '连接 MCP 失败。') } } : state))
       }
     } finally {
       setReconnecting(count => Math.max(0, count - 1))
@@ -129,10 +129,11 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
     {loadError && <p role="alert" className="form-error">{loadError} <button type="button" className="quiet-button" disabled={busy || loading} onClick={() => void retryLoad()}>重新读取</button></p>}
     <div className="settings-group">
       {servers.map(result => {
-        const server = result.server
+        const { server, connection } = result
         const open = expanded === server.serverId
         const transportLabel = server.transport.type === 'stdio' ? 'stdio' : 'HTTP'
         const endpoint = server.transport.type === 'stdio' ? `${server.transport.command} ${server.transport.args.join(' ')}`.trim() : server.transport.url
+        const hasDetails = connection.status === 'failed' || (connection.status === 'connected' && connection.tools.length > 0)
         return <div key={server.serverId}>
           <div className="sg-row-head mcp-row-head">
             <button type="button" className="sg-provider-toggle" aria-expanded={open} aria-controls={`mcp-tools-${server.serverId}`} onClick={() => setExpanded(open ? null : server.serverId)}>
@@ -140,8 +141,8 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
                 <strong>{server.serverId}</strong>
                 <small className="mcp-endpoint-inline">{transportLabel} · {endpoint}</small>
               </span>
-              <span className={`mcp-status status-${result.status}`}>
-                {result.status === 'connected' ? `${result.tools.length} 个工具` : connectionLabels[result.status]}
+              <span className={`mcp-status status-${connection.status}`}>
+                {connection.status === 'connected' ? `${connection.tools.length} 个工具` : connectionLabels[connection.status]}
               </span>
               <ExpandChevron expanded={open} size={15} />
             </button>
@@ -150,12 +151,14 @@ export function McpSettings({ workspaceRoot }: { workspaceRoot: string | null })
               <button type="button" className="quiet-button danger" disabled={busy || loading} aria-label={`删除 MCP ${server.serverId}`} onClick={() => { setMutationError(null); setModal({ kind: 'remove', server }) }}>删除</button>
             </span>}
           </div>
-          {(result.error || result.status === 'failed' || result.tools.length > 0) && (
+          {hasDetails && (
             <Disclosure open={open}><div id={`mcp-tools-${server.serverId}`} className="mcp-tools">
-              {result.error && <p role="alert" className="form-error">{result.error}</p>}
-              {result.status === 'failed' && <button type="button" className="secondary-button small" disabled={busy || loading} onClick={() => void reconnect(server.serverId)}>重试连接</button>}
-              {result.tools.length > 0 && <div className="mcp-tool-list">
-                {result.tools.map(tool => <div key={tool.name} className="mcp-tool"><strong>{tool.name}</strong>{tool.description && <p>{tool.description}</p>}</div>)}
+              {connection.status === 'failed' && <>
+                {connection.error && <p role="alert" className="form-error">{connection.error}</p>}
+                <button type="button" className="secondary-button small" disabled={busy || loading} onClick={() => void reconnect(server.serverId)}>重试连接</button>
+              </>}
+              {connection.status === 'connected' && connection.tools.length > 0 && <div className="mcp-tool-list">
+                {connection.tools.map(tool => <div key={tool.name} className="mcp-tool"><strong>{tool.name}</strong>{tool.description && <p>{tool.description}</p>}</div>)}
               </div>}
             </div></Disclosure>
           )}

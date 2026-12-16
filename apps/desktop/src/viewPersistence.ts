@@ -35,9 +35,33 @@ function parseModelSelection(value: unknown): ModelSelection | null {
   return { provider, model, reasoning: typeof reasoning === 'string' ? reasoning : null }
 }
 
+function parseViewportAnchors(value: unknown): Record<string, ViewportAnchor> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const result: Record<string, ViewportAnchor> = {}
+  for (const [sessionId, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const { mode, anchorItemId, offset } = entry as Record<string, unknown>
+    if (mode === 'following' && anchorItemId === null && offset === 0) {
+      result[sessionId] = { mode: 'following', anchorItemId: null, offset: 0 }
+    } else if (
+      mode === 'anchored'
+      && typeof anchorItemId === 'string'
+      && anchorItemId !== ''
+      && typeof offset === 'number'
+      && Number.isFinite(offset)
+    ) {
+      result[sessionId] = { mode: 'anchored', anchorItemId, offset }
+    }
+  }
+  return result
+}
+
 export function loadPersisted(raw?: unknown): PersistedView {
+  const prefersDark = typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-color-scheme: dark)').matches
   const fallback: PersistedView = {
-    theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+    theme: prefersDark ? 'dark' : 'light',
     messageFontSize: messageFontSize.default,
     accentColor: defaultAccentColor,
     selectedWorkspaceRoot: null,
@@ -82,9 +106,7 @@ export function loadPersisted(raw?: unknown): PersistedView {
       : fallback.sidebarView,
     backgroundOpen: typeof stored.backgroundOpen === 'boolean' ? stored.backgroundOpen : fallback.backgroundOpen,
     stepsDefaultExpanded: typeof stored.stepsDefaultExpanded === 'boolean' ? stored.stepsDefaultExpanded : fallback.stepsDefaultExpanded,
-    viewportAnchors: stored.viewportAnchors && typeof stored.viewportAnchors === 'object' && !Array.isArray(stored.viewportAnchors)
-      ? stored.viewportAnchors
-      : fallback.viewportAnchors,
+    viewportAnchors: parseViewportAnchors(stored.viewportAnchors),
   }
 }
 
@@ -94,7 +116,8 @@ export function persistedView(value: PersistedView) {
 }
 
 export function clampFilePanelWidth(value: number): number {
-  return Math.min(Math.max(320, innerWidth - 640), Math.max(320, value))
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280
+  return Math.min(Math.max(320, viewportWidth - 640), Math.max(320, value))
 }
 
 export function clampSidebarWidth(value: number): number {

@@ -12,6 +12,27 @@ const QUESTION_SKIP_MESSAGE: &str =
     "Skipped because ask_user_question was just answered; inspect the user's answer before continuing.";
 const BASH_YIELD_SKIP_MESSAGE: &str = "Skipped because an earlier bash command yielded to the background; wait for it to finish or inspect its status before continuing.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchBarrier {
+    None,
+    BashYielded,
+    QuestionAnswered,
+}
+
+enum DispatchPlan {
+    Run(ToolConcurrency),
+    Skip(ToolExecution),
+}
+
+impl DispatchPlan {
+    fn concurrency(&self) -> &ToolConcurrency {
+        match self {
+            Self::Run(concurrency) => concurrency,
+            Self::Skip(_) => &ToolConcurrency::Parallel,
+        }
+    }
+}
+
 pub(super) fn can_start_tool(
     next: &ToolConcurrency,
     in_flight: &HashMap<tokio::task::Id, (String, String, ToolConcurrency)>,
@@ -22,64 +43,50 @@ pub(super) fn can_start_tool(
     match next {
         ToolConcurrency::GlobalBarrier => in_flight.is_empty(),
         ToolConcurrency::Parallel => true,
-        ToolConcurrency::PathRead(path) => !in_flight.values().any(|(_, _, active)| {
-            matches!(active, ToolConcurrency::PathWrite(paths) if paths.iter().any(|p| p == path))
-        }),
+        ToolConcurrency::PathRead(path) => !in_flight.values().any(
+            |(_, _, active)| matches!(active, ToolConcurrency::PathWrite(write_path) if write_path == path),
+        ),
         ToolConcurrency::WorkspaceRead => {
             !in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::PathWrite(_)))
         }
         ToolConcurrency::Serial => {
             !in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::Serial))
         }
-        ToolConcurrency::PathWrite(paths) => !in_flight.values().any(|(_, _, active)| match active {
-            ToolConcurrency::PathRead(read_path) => paths.iter().any(|p| p == read_path),
+        ToolConcurrency::PathWrite(path) => !in_flight.values().any(|(_, _, active)| match active {
+            ToolConcurrency::PathRead(read_path) => read_path == path,
             ToolConcurrency::WorkspaceRead => true,
-            ToolConcurrency::PathWrite(write_paths) => {
-                paths.iter().any(|p| write_paths.iter().any(|w| w == p))
-            }
+            ToolConcurrency::PathWrite(write_path) => write_path == path,
             ToolConcurrency::Parallel | ToolConcurrency::Serial | ToolConcurrency::GlobalBarrier => false,
         }),
     }
 }
 
-fn planned_concurrency(
+fn plan_next_tool(
     tool: &std::result::Result<DispatchedTool, ToolExecution>,
     cwd: &std::path::Path,
-    signal: &CancellationToken,
-    question_answered: bool,
-    bash_yielded: bool,
-) -> (ToolConcurrency, bool) {
-    if question_answered || signal.is_cancelled() {
-        return (ToolConcurrency::Parallel, false);
+    cancelled: bool,
+    barrier: BatchBarrier,
+) -> DispatchPlan {
+    if cancelled {
+        return DispatchPlan::Skip(error_result(crate::tools::ABORTED_MESSAGE));
     }
-    match tool {
-        Ok(tool) => {
-            let concurrency = tool.concurrency(cwd);
-            let read_only = concurrency.is_read_only();
-            if bash_yielded && !read_only {
-                (ToolConcurrency::Parallel, false)
-            } else {
-                (concurrency, read_only)
+    match barrier {
+        BatchBarrier::QuestionAnswered => DispatchPlan::Skip(error_result(QUESTION_SKIP_MESSAGE)),
+        BatchBarrier::BashYielded => match tool {
+            Ok(dispatched) => {
+                let concurrency = dispatched.concurrency(cwd);
+                if concurrency.is_read_only() {
+                    DispatchPlan::Run(concurrency)
+                } else {
+                    DispatchPlan::Skip(error_result(BASH_YIELD_SKIP_MESSAGE))
+                }
             }
-        }
-        Err(_) => (ToolConcurrency::Parallel, false),
-    }
-}
-
-fn apply_dispatch_barriers(
-    tool: std::result::Result<DispatchedTool, ToolExecution>,
-    signal: &CancellationToken,
-    question_answered: bool,
-    bash_yield_blocks: bool,
-) -> std::result::Result<DispatchedTool, ToolExecution> {
-    if signal.is_cancelled() {
-        Err(error_result(crate::tools::ABORTED_MESSAGE))
-    } else if question_answered {
-        Err(error_result(QUESTION_SKIP_MESSAGE))
-    } else if bash_yield_blocks && tool.is_ok() {
-        Err(error_result(BASH_YIELD_SKIP_MESSAGE))
-    } else {
-        tool
+            Err(_) => DispatchPlan::Run(ToolConcurrency::Parallel),
+        },
+        BatchBarrier::None => match tool {
+            Ok(dispatched) => DispatchPlan::Run(dispatched.concurrency(cwd)),
+            Err(_) => DispatchPlan::Run(ToolConcurrency::Parallel),
+        },
     }
 }
 
@@ -143,14 +150,12 @@ impl Agent {
         let (progress, mut updates) = mpsc::channel::<(String, String)>(32);
         let signal = cancellation.child_token();
         let mut save_error = None;
-        let mut question_answered = false;
-        let mut bash_yielded = false;
+        let mut barrier = BatchBarrier::None;
         loop {
             while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
                 let Some((_, _, next)) = pending.peek() else { break };
-                let (next_concurrency, is_read_only) =
-                    planned_concurrency(next, &cwd, &signal, question_answered, bash_yielded);
-                if !can_start_tool(&next_concurrency, &in_flight) {
+                let plan = plan_next_tool(next, &cwd, signal.is_cancelled(), barrier);
+                if !can_start_tool(plan.concurrency(), &in_flight) {
                     break;
                 }
                 let (item_id, call, tool) = pending.next().expect("pending tool exists");
@@ -163,8 +168,10 @@ impl Agent {
                         status: protocol::ToolStatus::Running,
                     },
                 }));
-                let tool =
-                    apply_dispatch_barriers(tool, &signal, question_answered, bash_yielded && !is_read_only);
+                let (next_concurrency, tool) = match plan {
+                    DispatchPlan::Run(concurrency) => (concurrency, tool),
+                    DispatchPlan::Skip(execution) => (ToolConcurrency::Parallel, Err(execution)),
+                };
                 let worker = match tool {
                     Err(execution) if workers.is_empty() => {
                         if let Err(error) =
@@ -195,7 +202,7 @@ impl Agent {
                             save_error = Some(error);
                             signal.cancel();
                         } else {
-                            question_answered = true;
+                            barrier = BatchBarrier::QuestionAnswered;
                         }
                         continue;
                     }
@@ -238,25 +245,26 @@ impl Agent {
             if workers.is_empty() {
                 break;
             }
-            tokio::select! {
-                Some((item_id, partial_result)) = updates.recv() => {
-                    on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
-                }
-                completed = workers.join_next_with_id() => {
-                    let (item_id, call_id, execution) = resolve_completed_worker(completed, &mut in_flight);
-                    while let Ok((item_id, partial_result)) = updates.try_recv() {
+            let completed = loop {
+                tokio::select! {
+                    Some((item_id, partial_result)) = updates.recv() => {
                         on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
                     }
-                    if execution.yielded_to_background() {
-                        bash_yielded = true;
-                    }
-                    if save_error.is_none()
-                        && let Err(error) = self.finish_tool(item_id, call_id, execution, on_event).await
-                    {
-                        save_error = Some(error);
-                        signal.cancel();
-                    }
+                    completed = workers.join_next_with_id() => break completed,
                 }
+            };
+            let (item_id, call_id, execution) = resolve_completed_worker(completed, &mut in_flight);
+            while let Ok((item_id, partial_result)) = updates.try_recv() {
+                on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
+            }
+            if execution.yielded_to_background() {
+                barrier = BatchBarrier::BashYielded;
+            }
+            if save_error.is_none()
+                && let Err(error) = self.finish_tool(item_id, call_id, execution, on_event).await
+            {
+                save_error = Some(error);
+                signal.cancel();
             }
         }
         save_error.map_or(Ok(()), Err)
@@ -272,8 +280,13 @@ impl Agent {
         let (message, display) = tool_result_message(&call_id, &execution);
         let result = crate::message::public_tool_result(&message, display.as_ref())
             .expect("tool execution produces a tool result");
-        self.append_message(&item_id, message, display, execution.images(), false).await?;
-        on_event(AgentEvent::Turn(TurnEvent::ToolFinished { item_id, result }));
+        let (_, version, summary, entry) =
+            self.append_message(&item_id, message, display, execution.images(), false).await?;
+        on_event(AgentEvent::TurnCommitted {
+            entry: Box::new(entry),
+            summary: Some((version, summary)),
+            event: TurnEvent::ToolFinished { item_id, result },
+        });
         Ok(())
     }
 }

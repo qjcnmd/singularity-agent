@@ -1,7 +1,55 @@
-import type { BuiltinToolName } from './protocol'
+import type { BuiltinToolName, UserQuestionAnswer } from './protocol'
 import { parseTodos, todoSummary } from './todos'
 
 export type ToolArgRecord = Record<string, unknown>
+
+export interface QuestionPromptItem {
+  id: string
+  question: string
+}
+
+export function parseQuestionArgs(args: unknown): QuestionPromptItem[] {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return []
+  const raw = (args as Record<string, unknown>).questions
+  if (!Array.isArray(raw)) return []
+  const items: QuestionPromptItem[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const { id, question } = entry as Record<string, unknown>
+    if (typeof id === 'string' && typeof question === 'string') {
+      items.push({ id, question })
+    }
+  }
+  return items
+}
+
+export function parseQuestionAnswers(output: string): UserQuestionAnswer[] | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(output)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const raw = (parsed as Record<string, unknown>).answers
+  if (!Array.isArray(raw)) return null
+  const answers: UserQuestionAnswer[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null
+    const { id, selected, text, skipped } = entry as Record<string, unknown>
+    if (
+      typeof id !== 'string'
+      || !Array.isArray(selected)
+      || !selected.every((item): item is string => typeof item === 'string')
+      || typeof text !== 'string'
+      || typeof skipped !== 'boolean'
+    ) {
+      return null
+    }
+    answers.push({ id, selected, text, skipped })
+  }
+  return answers
+}
 
 export type ToolIconKind =
   | 'terminal'
@@ -34,15 +82,15 @@ export interface ToolSpec {
 const textField = (field: string) => (input: ToolArgRecord): string | null =>
   typeof input[field] === 'string' ? input[field] : null
 
-function firstLine(text: string): string {
+export function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
 }
 
-function asRecord(value: unknown): ToolArgRecord {
+export function asRecord(value: unknown): ToolArgRecord {
   return typeof value === 'object' && value !== null ? value as ToolArgRecord : {}
 }
 
-export const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
+const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
   bash: {
     title: '运行命令',
     icon: 'terminal',
@@ -183,7 +231,7 @@ export const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
   },
 }
 
-export function isBuiltinToolName(name: string): name is BuiltinToolName {
+function isBuiltinToolName(name: string): name is BuiltinToolName {
   return Object.prototype.hasOwnProperty.call(TOOL_CATALOG, name)
 }
 

@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::harness::{
-    BackendClient, MockModelServer, ScriptedResponse, TINY_PNG_DATA_URL, TestEnv, messages_text_sse,
-    messages_tools_sse, provider_config_json, responses_sse,
+    BackendClient, DEFAULT_TIMEOUT, MockModelServer, ScriptedResponse, TINY_PNG_DATA_URL, TestEnv,
+    messages_text_sse, messages_tools_sse, provider_config_json, responses_sse,
 };
 
 #[tokio::test]
@@ -354,10 +354,12 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
             after_restart.pointer("/runtime/modelUsage"),
             "{protocol}: runtime modelUsage must match across restart"
         );
-        assert_eq!(
-            after_restart.pointer("/runtime/modelUsage/usagePresent").and_then(Value::as_bool),
-            Some(true),
-            "{protocol}: settled session must report runtime modelUsage"
+        assert!(
+            after_restart
+                .pointer("/runtime/modelUsage/tokens/totalTokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|total| total > 0),
+            "{protocol}: settled session must report runtime modelUsage tokens"
         );
         let turns = after_restart.pointer("/history/turns").and_then(Value::as_array).expect("turns array");
         assert_eq!(turns.len(), 2, "{protocol}: should persist 2 turns");
@@ -469,4 +471,259 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
 
     server.assert_no_protocol_violations();
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_session_read_rapid_multi_tool_snapshot_invariants() {
+    let env = TestEnv::new("concurrent-read-tools");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+
+    for idx in 0..8 {
+        std::fs::write(env.workspace.join(format!("f{idx}.txt")), format!("CONTENT_{idx}\n"))
+            .expect("write fixture file");
+    }
+    let read_calls: Vec<(String, &str, Value)> = (0..8)
+        .map(|idx| (format!("r_{idx}"), "read", json!({ "path": format!("f{idx}.txt") })))
+        .collect();
+    let write_calls: Vec<(String, &str, Value)> = (0..4)
+        .map(|idx| {
+            (
+                format!("w_{idx}"),
+                "write",
+                json!({ "path": format!("out_{idx}.txt"), "content": format!("OUT_{idx}\n") }),
+            )
+        })
+        .collect();
+
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        Some("reading 8 files in parallel"),
+        read_calls.iter().map(|(id, name, args)| (id.as_str(), *name, args.clone())).collect(),
+        100,
+        40,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        Some("writing 4 files in parallel"),
+        write_calls.iter().map(|(id, name, args)| (id.as_str(), *name, args.clone())).collect(),
+        180,
+        40,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(
+        None,
+        "RAPID_MULTI_TOOL_FINAL_OK",
+        240,
+        0,
+        20,
+        "end_turn",
+    )));
+
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .await;
+    let _ = client.drain_events();
+    let sid = client
+        .start_session(&ws, "local", "demo", None, "run 12 rapid parallel tools", vec![], vec![])
+        .await;
+
+    let mut pending_reads = Vec::new();
+    for _ in 0..36 {
+        pending_reads.push(client.rpc_send("session.read", json!({ "sessionId": sid })).await);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let mut snapshots = Vec::with_capacity(pending_reads.len());
+    for rx in pending_reads {
+        let resp = tokio::time::timeout(DEFAULT_TIMEOUT, rx)
+            .await
+            .expect("concurrent session.read timeout")
+            .expect("concurrent session.read closed");
+        assert_eq!(resp.get("type").and_then(Value::as_str), Some("success"), "read failed: {resp}");
+        snapshots.push(resp.get("result").cloned().expect("read result"));
+    }
+
+    let settled = client.wait_settled(&sid).await;
+    assert_eq!(settled.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
+    let all_events = client.drain_events();
+    let final_read = client.read_session(&sid).await;
+    snapshots.push(final_read.clone());
+
+    let final_tools: Vec<&str> = final_read
+        .pointer("/history/turns/0/items")
+        .and_then(Value::as_array)
+        .expect("final turn items")
+        .iter()
+        .filter(|i| i.get("type").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|i| i.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(final_tools.len(), 12, "final snapshot must contain all 12 tools");
+
+    let mut prev_completed_tools = std::collections::BTreeSet::<String>::new();
+    snapshots.sort_by_key(|snap| snap.get("revision").and_then(Value::as_u64).unwrap_or(0));
+    for snap in &snapshots {
+        let rev = snap.get("revision").and_then(Value::as_u64).expect("snapshot revision");
+        let phase = snap.pointer("/runtime/phase").and_then(Value::as_str).expect("phase");
+        let turns = snap.pointer("/history/turns").and_then(Value::as_array).expect("turns");
+        if let Some(turn) = turns.last() {
+            if turn.get("finishedAt").and_then(Value::as_str).is_some() {
+                assert_eq!(
+                    phase, "idle",
+                    "snapshot at rev {rev} must never combine finishedAt with non-idle phase: {snap}"
+                );
+            }
+            let items = turn.get("items").and_then(Value::as_array).expect("turn items");
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut completed_tools = std::collections::BTreeSet::new();
+            for item in items {
+                let id = item.get("id").and_then(Value::as_str).expect("item id");
+                assert!(seen_ids.insert(id), "duplicate item id {id} in snapshot at rev {rev}");
+                if item.get("type").and_then(Value::as_str) == Some("tool")
+                    && item.get("result").is_some_and(|r| !r.is_null())
+                    && item.get("status").and_then(Value::as_str) == Some("completed")
+                {
+                    completed_tools.insert(id.to_owned());
+                }
+            }
+            for prior_id in &prev_completed_tools {
+                assert!(
+                    completed_tools.contains(prior_id),
+                    "completed tool {prior_id} vanished in later snapshot at rev {rev}"
+                );
+            }
+            prev_completed_tools = completed_tools;
+
+            let later_finished_tools: std::collections::HashSet<&str> = all_events
+                .iter()
+                .filter(|e| {
+                    e.get("revision").and_then(Value::as_u64).unwrap_or(0) > rev
+                        && e.get("sessionId").and_then(Value::as_str) == Some(sid.as_str())
+                        && e.pointer("/payload/method").and_then(Value::as_str) == Some("tool/finished")
+                })
+                .filter_map(|e| e.pointer("/payload/params/itemId").and_then(Value::as_str))
+                .collect();
+            for tool_id in &final_tools {
+                assert!(
+                    prev_completed_tools.contains(*tool_id) || later_finished_tools.contains(*tool_id),
+                    "tool {tool_id} missing from both snapshot rev {rev} and subsequent events"
+                );
+            }
+        }
+    }
+
+    assert!(final_read.to_string().contains("RAPID_MULTI_TOOL_FINAL_OK"));
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}
+
+fn provider_ids(catalog: &Value) -> Vec<&str> {
+    catalog
+        .pointer("/catalog/providers")
+        .and_then(Value::as_array)
+        .expect("providers array")
+        .iter()
+        .filter_map(|p| p.get("providerId").and_then(Value::as_str))
+        .collect()
+}
+
+#[tokio::test]
+async fn model_remove_provider_invariants() {
+    let env = TestEnv::new("model-remove-provider");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+    server.enqueue(ScriptedResponse::sse(responses_sse(
+        None,
+        Some("SECONDARY_OK"),
+        vec![],
+        80,
+        0,
+        15,
+        false,
+    )));
+
+    let mut client = BackendClient::spawn(&env.home).await;
+    client.rpc_ok("workspace.add", json!({ "root": ws })).await;
+    for (id, proto, model, key) in [
+        ("primary", "messages", "m-primary", "sk-primary-secret"),
+        ("secondary", "responses", "m-secondary", "sk-secondary-secret"),
+    ] {
+        let provider = provider_config_json(id, proto, id, &server.base_url, model, 64000, 4096);
+        client.rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": key })).await;
+    }
+    let web_cfg = json!({ "baseUrl": "https://search.example.com/v1", "apiKey": "sk-web-secret" });
+    client.rpc_ok("model.saveWebSearch", web_cfg).await;
+
+    let before = client.rpc_ok("model.read", json!({})).await;
+    assert_eq!(provider_ids(&before), vec!["primary", "secondary"]);
+    assert_eq!(
+        before.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let missing = client.rpc_err("model.removeProvider", json!({ "providerId": "missing" })).await;
+    assert!(!missing.is_empty(), "removing nonexistent provider must fail explicitly");
+
+    let after = client.rpc_ok("model.removeProvider", json!({ "providerId": "primary" })).await;
+    let after_text = after.to_string();
+    assert!(
+        !after_text.contains("sk-primary-secret")
+            && !after_text.contains("sk-secondary-secret")
+            && !after_text.contains("sk-web-secret"),
+        "model.removeProvider response must never leak credentials"
+    );
+    assert_eq!(provider_ids(&after), vec!["secondary"]);
+    assert_eq!(
+        after.pointer("/catalog/providers/0/credentialConfigured").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        after.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.home.join("config.json")).expect("read config.json"),
+    )
+    .expect("parse config.json");
+    assert!(disk.pointer("/providers/primary").is_none());
+    assert!(disk.pointer("/providers/secondary").is_some());
+    assert_eq!(disk.pointer("/web_search/api_key").and_then(Value::as_str), Some("sk-web-secret"));
+
+    let sid = client
+        .start_session(&ws, "secondary", "m-secondary", None, "use remaining", vec![], vec![])
+        .await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    let sel_err = client
+        .rpc_err(
+            "session.updateSettings",
+            json!({ "sessionId": sid, "selection": { "provider": "primary", "model": "m-primary", "reasoning": null } }),
+        )
+        .await;
+    assert!(!sel_err.is_empty(), "selecting removed provider must be rejected");
+
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+
+    let mut restarted = BackendClient::spawn(&env.home).await;
+    let boot = restarted.bootstrap().await;
+    assert_eq!(boot.pointer("/modelCatalog/error"), Some(&Value::Null));
+    let reread = restarted.rpc_ok("model.read", json!({})).await;
+    assert_eq!(provider_ids(&reread), vec!["secondary"]);
+    assert_eq!(
+        reread.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let emptied = restarted.rpc_ok("model.removeProvider", json!({ "providerId": "secondary" })).await;
+    assert!(provider_ids(&emptied).is_empty());
+    assert_eq!(
+        emptied.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(restarted.bootstrap().await.pointer("/modelCatalog/error"), Some(&Value::Null));
+    restarted.shutdown().await;
 }

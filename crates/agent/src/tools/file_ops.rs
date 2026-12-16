@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use model::Message;
+use protocol::BuiltinToolName;
 use similar::{ChangeTag, TextDiff};
 
 use super::registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution};
@@ -228,16 +229,6 @@ impl FileReadTracker {
         format_compact_reread_diff(&previous, current_text)
     }
 
-    pub(crate) fn has_stale_snapshot(&self, key: &str, metadata: &std::fs::Metadata) -> bool {
-        let stamp = FileStamp::from_metadata(metadata);
-        self.state
-            .lock()
-            .expect("file read tracker lock poisoned")
-            .files
-            .get(key)
-            .is_some_and(|tracked| tracked.last_read_text.is_some() && tracked.read_stamp != Some(stamp))
-    }
-
     pub(crate) fn check_status(&self, key: &str, metadata: &std::fs::Metadata) -> FileTrackStatus {
         let recorded = self
             .state
@@ -257,7 +248,7 @@ impl FileReadTracker {
 
     /// Clear cached read spans & snapshots (dedup/diff cache) while preserving disk stamps so
     /// unchanged files do not trigger false "read first" errors after pruning/compaction.
-    pub fn clear(&self) {
+    pub(crate) fn clear(&self) {
         for tracked in self.state.lock().expect("file read tracker lock poisoned").files.values_mut() {
             tracked.spans.clear();
             tracked.read_stamp = None;
@@ -265,20 +256,12 @@ impl FileReadTracker {
         }
     }
 
-    /// Build a tracker pre-hydrated with disk stamps from active-branch `read`/`write`/`edit`
-    /// tool calls whose files on disk have not been modified since the recorded tool result.
-    pub fn hydrated(data: &SessionData) -> Self {
-        let tracker = Self::default();
-        tracker.rehydrate_from_session(data);
-        tracker
-    }
-
     /// Reset and re-hydrate disk stamps from active-branch `read`/`write`/`edit` tool calls
     /// whose current disk `mtime` is at or before the last recorded tool result (+2s FS grace).
-    pub fn rehydrate_from_session(&self, data: &SessionData) {
+    pub(crate) fn rehydrate_from_session(&self, data: &SessionData) {
         const MTIME_GRACE: Duration = Duration::from_secs(2);
         let cwd = data.cwd();
-        let mut call_map: HashMap<&str, (&str, &serde_json::Value)> = HashMap::new();
+        let mut call_map: HashMap<&str, &serde_json::Value> = HashMap::new();
         let mut latest_seen: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
         for entry in data.entries() {
             let SessionEntry::Message { message, timestamp, .. } = entry else {
@@ -287,16 +270,31 @@ impl FileReadTracker {
             match message {
                 Message::Assistant { .. } => {
                     for call in message.tool_calls() {
-                        if matches!(call.tool_name.as_str(), "read" | "write" | "edit") {
-                            call_map.insert(
-                                call.tool_call_id.as_str(),
-                                (call.tool_name.as_str(), &call.arguments),
-                            );
+                        let tracks_file = match BuiltinToolName::from_name(&call.tool_name) {
+                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit) => {
+                                true
+                            }
+                            Some(
+                                BuiltinToolName::Bash
+                                | BuiltinToolName::Grep
+                                | BuiltinToolName::Glob
+                                | BuiltinToolName::Todo
+                                | BuiltinToolName::AskUserQuestion
+                                | BuiltinToolName::Skill
+                                | BuiltinToolName::WebSearch
+                                | BuiltinToolName::WebFetch
+                                | BuiltinToolName::McpSchema
+                                | BuiltinToolName::McpCall,
+                            )
+                            | None => false,
+                        };
+                        if tracks_file {
+                            call_map.insert(call.tool_call_id.as_str(), &call.arguments);
                         }
                     }
                 }
                 Message::ToolResult { tool_call_id, is_error: false, .. } => {
-                    let Some(&(_, args)) = call_map.get(tool_call_id.as_str()) else {
+                    let Some(&args) = call_map.get(tool_call_id.as_str()) else {
                         continue;
                     };
                     let Some(raw_path) = args
@@ -486,9 +484,20 @@ pub(super) fn read_opened_text_file(file: File, display_path: &str) -> Result<St
 struct DiffReport {
     added: usize,
     deleted: usize,
+    truncated: bool,
     changed_range: Option<(usize, usize)>,
     patch: String,
     display_output: String,
+}
+
+impl DiffReport {
+    fn diff_stats(&self) -> protocol::DiffStats {
+        protocol::DiffStats {
+            added: u32::try_from(self.added).unwrap_or(u32::MAX),
+            deleted: u32::try_from(self.deleted).unwrap_or(u32::MAX),
+            truncated: self.truncated,
+        }
+    }
 }
 
 fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
@@ -536,9 +545,11 @@ fn compute_diff(before: &str, after: &str) -> DiffReport {
     let patch = diff.unified_diff().context_radius(2).to_string();
     let summary = format!("+{added} -{deleted}\n");
     let mut display_output = summary;
+    let mut truncated = false;
     for (index, line) in patch.lines().enumerate() {
         if index >= COMMAND_MAX_LINES || display_output.len() + line.len() + 1 > COMMAND_MAX_BYTES {
             display_output.push_str("[Diff truncated]\n");
+            truncated = true;
             break;
         }
         display_output.push_str(line);
@@ -547,6 +558,7 @@ fn compute_diff(before: &str, after: &str) -> DiffReport {
     DiffReport {
         added,
         deleted,
+        truncated,
         changed_range,
         patch,
         display_output,
@@ -605,10 +617,12 @@ pub(super) fn format_diff_result(
             message.push_str("\n... (diff preview truncated)");
         }
     }
-    ToolExecution::text(message).with_display(ToolDisplay {
-        output: report.display_output,
-        background_task_id: None,
-    })
+    ToolExecution::text(message)
+        .with_diff_stats(report.diff_stats())
+        .with_display(ToolDisplay {
+            output: report.display_output,
+            background_task_id: None,
+        })
 }
 
 pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
@@ -618,8 +632,10 @@ pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after
     } else {
         format!("Created {path} ({} lines, {} bytes).", report.added, after.len())
     };
-    ToolExecution::text(message).with_file_created(!existed).with_display(ToolDisplay {
-        output: report.display_output,
-        background_task_id: None,
-    })
+    ToolExecution::text(message)
+        .with_write_outcome(!existed, report.diff_stats())
+        .with_display(ToolDisplay {
+            output: report.display_output,
+            background_task_id: None,
+        })
 }

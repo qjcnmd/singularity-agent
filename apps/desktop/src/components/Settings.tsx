@@ -6,6 +6,7 @@ import '../styles/mcp.css'
 import { actionOrigin, appStore, hasPendingMethod, pendingKey, useAppStore } from '../appStore'
 import { palette } from '../bubbleColors'
 import { useTimedFlag } from '../interactions'
+import { PROVIDER_PROTOCOLS } from '../models'
 import type { RedactedProvider } from '../protocol'
 import { messageFontSize } from '../viewPersistence'
 import { ProviderEditor } from './ProviderEditor'
@@ -229,7 +230,7 @@ function ModelsSection() {
   }
 
   function requestRemoval(provider: RedactedProvider) {
-    appStore.clearError(actionOrigin.inline('model.removeProvider', provider.providerId))
+    appStore.clearError(actionOrigin.removeProvider(provider.providerId))
     setRemoving(provider)
   }
 
@@ -252,13 +253,13 @@ function ModelsSection() {
             <div key={provider.providerId}>
               <div className="sg-row-head">
                 <button type="button" className="sg-provider-toggle" disabled={busy} aria-expanded={expanded} aria-controls={`provider-editor-${provider.providerId}`} onClick={() => {
-                  appStore.clearError(actionOrigin.inline('model.saveProvider', provider.providerId))
+                  appStore.clearError(actionOrigin.saveProvider(provider.providerId))
                   if (expanded) setEditor(null)
                   else openEditor(provider)
                 }}>
                   <span className="row-card-title">
                     <strong>{provider.displayName || provider.providerId}</strong>
-                    <small>{provider.apiProtocol === 'responses' ? 'Responses' : 'Messages'} · {provider.models.length} 个模型 · {provider.baseUrl}</small>
+                    <small>{PROVIDER_PROTOCOLS[provider.apiProtocol].label} · {provider.models.length} 个模型 · {provider.baseUrl}</small>
                   </span>
                   {!provider.credentialConfigured && <span className="credential-missing">未设密钥</span>}
                   <ExpandChevron expanded={expanded} size={16} />
@@ -287,7 +288,7 @@ function ModelsSection() {
         confirmLabel="删除"
         danger
         pending={busy}
-        error={removing ? state.actionErrors[actionOrigin.inline('model.removeProvider', removing.providerId)]?.message : null}
+        error={removing ? state.actionErrors[actionOrigin.removeProvider(removing.providerId)]?.message : null}
       />
     </PageFrame>
   )
@@ -304,7 +305,7 @@ function WebSearchSection() {
   const [apiKey, setApiKey] = useState('')
   const [clearKey, setClearKey] = useState(false)
   const [savedNotice, setSavedNotice] = useTimedFlag(2400)
-  const origin = actionOrigin.inline('model.saveWebSearch', 'web')
+  const origin = actionOrigin.webSearch
   const busy = state.pendingActions.has(pendingKey('model.saveWebSearch', origin))
   const saveError = state.actionErrors[origin]
 

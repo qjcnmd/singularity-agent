@@ -1,4 +1,7 @@
+#[cfg(not(test))]
 mod actions;
+#[cfg(test)]
+pub(super) mod actions;
 mod registry;
 mod workspace;
 
@@ -17,11 +20,11 @@ use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEn
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use self::registry::{Command, RegistryActor};
+use self::registry::{Command, RegistryActor, WorkspaceCheck};
 use super::stream_hub::StreamHub;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkspaceAccess {
+enum WorkspaceAccess {
     RequireRegistered,
     AllowDetached,
 }
@@ -108,7 +111,7 @@ impl AppServer {
         let cwd = self.mcp_directory(workspace_root).await?;
         let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new);
         if result.is_ok() || invalidate_on_error {
-            self.invalidate_session_prefixes().await?;
+            self.invalidate_session_prefixes(None).await?;
         }
         result
     }
@@ -151,10 +154,13 @@ impl AppServer {
         .await
     }
 
-    pub(crate) async fn invalidate_session_prefixes(&self) -> Result<(), RpcError> {
-        self.request(|actor, reply| {
+    async fn invalidate_session_prefixes(
+        &self,
+        catalog: Option<Arc<protocol::RedactedModelCatalog>>,
+    ) -> Result<(), RpcError> {
+        self.request(move |actor, reply| {
             for conversation in actor.sessions() {
-                conversation.invalidate_prefix();
+                conversation.invalidate_prefix(catalog.clone());
             }
             let _ = reply.send(Ok(()));
         })
@@ -169,12 +175,20 @@ impl AppServer {
         let result = self
             .update_models(move |models| models.save_provider(provider, api_key.as_deref()))
             .await?;
-        self.invalidate_session_prefixes().await?;
+        self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
         Ok(result)
     }
 
     pub(crate) async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
-        self.update_models(|models| Ok(models.redacted_catalog())).await
+        let models = Arc::clone(&self.models);
+        let hub = Arc::clone(&self.hub);
+        self.request(move |actor, reply| {
+            actor.publish(async move {
+                let catalog = blocking(move || models.redacted_catalog()).await;
+                let _ = reply.send(Ok(protocol::ModelCatalogResult { catalog, revision: hub.revision() }));
+            });
+        })
+        .await
     }
 
     pub(crate) async fn remove_provider(
@@ -182,7 +196,7 @@ impl AppServer {
         provider_id: String,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
         let result = self.update_models(move |models| models.remove_provider(&provider_id)).await?;
-        self.invalidate_session_prefixes().await?;
+        self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
         Ok(result)
     }
 
@@ -194,7 +208,7 @@ impl AppServer {
         let result = self
             .update_models(move |models| models.save_web_search(&base_url, api_key.as_deref()))
             .await?;
-        self.invalidate_session_prefixes().await?;
+        self.invalidate_session_prefixes(None).await?;
         Ok(result)
     }
 
@@ -266,20 +280,27 @@ impl AppServer {
     pub(crate) async fn read_session(
         self: &Arc<Self>,
         session_id: &str,
+        focus_seq: Option<u64>,
     ) -> Result<SessionReadResult, RpcError> {
+        if let Some(focus_seq) = focus_seq {
+            self.set_focused_session(Some(session_id.to_owned()), Some(focus_seq));
+        }
         let conversation = self.open_conversation(session_id, WorkspaceAccess::AllowDetached).await?;
         conversation.read().await.map_err(storage_error)
     }
 
-    pub(super) async fn open_conversation(
+    async fn open_conversation(
         self: &Arc<Self>,
         session_id: &str,
         workspace_access: WorkspaceAccess,
     ) -> Result<Arc<Conversation>, RpcError> {
         let app = Arc::clone(self);
         let id = session_id.to_owned();
-        let session = self.request(move |actor, reply| actor.open(app, id, reply)).await?;
-        if workspace_access == WorkspaceAccess::RequireRegistered {
+        let (session, workspace_check) =
+            self.request(move |actor, reply| actor.open(app, id, workspace_access, reply)).await?;
+        if workspace_access == WorkspaceAccess::RequireRegistered
+            && workspace_check == WorkspaceCheck::NeedsCheck
+        {
             let app = Arc::clone(self);
             let cwd = session.cwd.clone();
             blocking(move || app.workspace(&cwd)).await?;
@@ -318,7 +339,7 @@ pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     tokio::task::spawn_blocking(work).await.expect("desktop worker completes")
 }
 
-pub(super) fn conversation_error(error: ConversationError) -> RpcError {
+fn conversation_error(error: ConversationError) -> RpcError {
     match error {
         ConversationError::Busy => session_busy(),
         other => RpcError::new(other),

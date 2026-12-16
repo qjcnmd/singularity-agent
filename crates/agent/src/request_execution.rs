@@ -1,10 +1,13 @@
 use crate::agent::{AgentError, AgentEvent};
 use crate::message::public_items;
 use crate::session::{
-    LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionError, SessionWriter,
+    LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionEntry, SessionError,
+    SessionWriter,
 };
 use app_core::duration_millis;
-use model::{ModelClient, ModelErrorKind, ModelTurnRequest, ModelTurnResponse, ProviderStreamEvent};
+use model::{
+    CompletedTurn, ModelClient, ModelErrorKind, ModelTurnOutcome, ModelTurnRequest, ProviderStreamEvent,
+};
 use protocol::TurnEvent;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +16,13 @@ const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
 const TEXT_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 const TEXT_DELTA_COALESCE_MAX_BYTES: usize = 4096;
 
+pub(crate) struct ExecutedRequest {
+    pub(crate) turn: CompletedTurn,
+    pub(crate) entry_id: String,
+    pub(crate) saved_at: String,
+    pub(crate) entry: SessionEntry,
+}
+
 pub(crate) async fn execute_request(
     provider: &ModelClient,
     session: &SessionWriter,
@@ -20,7 +30,7 @@ pub(crate) async fn execute_request(
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
     cancellation: &CancellationToken,
     purpose: RequestPurpose,
-) -> Result<(ModelTurnResponse, String, String), AgentError> {
+) -> Result<ExecutedRequest, AgentError> {
     if request.max_output_tokens == 0 {
         return Err(AgentError::Provider(model::ProviderError::new(
             ModelErrorKind::ContextLengthExceeded,
@@ -37,7 +47,7 @@ pub(crate) async fn execute_request(
         let mut emit = move |event| {
             let _ = tx.send((Instant::now(), event));
         };
-        let (response, first_token) = drive_coalesced_stream(
+        let (outcome, first_token) = drive_coalesced_stream(
             provider.complete_stream(request, cancellation, &mut emit),
             &mut rx,
             &id,
@@ -46,15 +56,19 @@ pub(crate) async fn execute_request(
         )
         .await;
         let finished = Instant::now();
-        let error = response.error().cloned();
-        let retry = attempt < 3
-            && error
-                .as_ref()
-                .is_some_and(|e| e.is_retryable() && e.retry_after.is_none_or(|d| d <= MAX_RETRY_AFTER));
-        let status = match &error {
-            None => ProviderAttemptStatus::Ok,
-            Some(error) if error.is_cancelled() => ProviderAttemptStatus::Cancelled,
-            Some(_) => ProviderAttemptStatus::Error,
+        let (status, usage, retry) = match &outcome {
+            ModelTurnOutcome::Completed(turn) => (ProviderAttemptStatus::Ok, turn.usage.clone(), false),
+            ModelTurnOutcome::Failed(failed) => {
+                let status = if failed.error.is_cancelled() {
+                    ProviderAttemptStatus::Cancelled
+                } else {
+                    ProviderAttemptStatus::Error
+                };
+                let retry = attempt < 3
+                    && failed.error.is_retryable()
+                    && failed.error.retry_after.is_none_or(|d| d <= MAX_RETRY_AFTER);
+                (status, None, retry)
+            }
         };
         let provider_name = provider.provider_name();
         let model_name = provider.model_name();
@@ -65,48 +79,71 @@ pub(crate) async fn execute_request(
             status,
             ttft_ms: first_token.map(|first| duration_millis(first.duration_since(started))),
             decode_ms: first_token.map(|first| duration_millis(finished.duration_since(first))),
-            usage: response.usage.clone(),
+            usage,
         };
         let item_status = status.turn_status();
-        let mut items = if purpose == RequestPurpose::Generation && error.is_some() && !retry {
-            public_items(
-                &response.assistant_message,
-                None,
-                &id,
-                item_status,
-                protocol::ToolStatus::Interrupted,
-                "",
-            )
-        } else {
-            Vec::new()
+        let (message, mut items, turn_result) = match outcome {
+            ModelTurnOutcome::Completed(turn) => {
+                let message = (purpose == RequestPurpose::Generation).then(|| turn.assistant_message.clone());
+                (message, Vec::new(), Ok(turn))
+            }
+            ModelTurnOutcome::Failed(failed) => {
+                let items = if purpose == RequestPurpose::Generation && !retry {
+                    public_items(
+                        &failed.partial_message,
+                        None,
+                        &id,
+                        item_status,
+                        protocol::ToolStatus::Interrupted,
+                        "",
+                    )
+                } else {
+                    Vec::new()
+                };
+                let message = (purpose == RequestPurpose::Generation && !retry && !items.is_empty())
+                    .then_some(failed.partial_message);
+                (message, items, Err(failed.error))
+            }
         };
-        let message =
-            (purpose == RequestPurpose::Generation && !retry && (error.is_none() || !items.is_empty()))
-                .then(|| response.assistant_message.clone());
         let persisted = observation.clone();
         let entry_id = id.clone();
+        let has_message = message.is_some();
         let saved = session
-            .write_async(move |writer| match message {
-                Some(message) => writer.append_message_with_id(&entry_id, message, Some(persisted), None),
-                None => writer
-                    .append_record_with_id(entry_id, LedgerRecord::ModelRequest { observation: persisted }),
+            .write_async(move |writer| {
+                let entry = match message {
+                    Some(message) => {
+                        writer.append_message_with_id(&entry_id, message, Some(persisted), None)?
+                    }
+                    None => writer.append_record_with_id(
+                        entry_id,
+                        LedgerRecord::ModelRequest { observation: persisted },
+                    )?,
+                }
+                .clone();
+                let timestamp = entry.timestamp().to_owned();
+                Ok((timestamp, entry, writer.data().summary_snapshot()))
             })
             .await;
-        let saved_at = match saved {
-            Ok(timestamp) => timestamp,
+        let (saved_at, entry, summary) = match saved {
+            Ok(saved) => saved,
             Err(storage) => {
-                return Err(AgentError::Session(match error {
-                    Some(error) => SessionError::Context {
+                return Err(AgentError::Session(match turn_result {
+                    Err(error) => SessionError::Context {
                         message: format!("{error}; 保存失败"),
                         source: Box::new(storage),
                     },
-                    None => storage,
+                    Ok(_) => storage,
                 }));
             }
         };
-        on_event(AgentEvent::ProviderAttempt { observation });
-        let Some(error) = error else {
-            return Ok((response, id, saved_at));
+        on_event(AgentEvent::ProviderAttempt {
+            entry_id: id.clone(),
+            observation,
+            summary,
+        });
+        let error = match turn_result {
+            Ok(turn) => return Ok(ExecutedRequest { turn, entry_id: id, saved_at, entry }),
+            Err(error) => error,
         };
         if retry {
             let delay = error.retry_after.unwrap_or_else(|| retry_backoff_delay(attempt));
@@ -142,7 +179,16 @@ pub(crate) async fn execute_request(
                     *at = Some(saved_at.clone());
                 }
             }
-            on_event(AgentEvent::Turn(TurnEvent::MessageFinished { message_id: id, items }));
+            let event = TurnEvent::MessageFinished { message_id: id, items };
+            if has_message {
+                on_event(AgentEvent::TurnCommitted {
+                    entry: Box::new(entry),
+                    summary: None,
+                    event,
+                });
+            } else {
+                on_event(AgentEvent::Turn(event));
+            }
         }
         return Err(if error.is_cancelled() {
             AgentError::Aborted

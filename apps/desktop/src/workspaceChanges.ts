@@ -9,9 +9,48 @@ const diffInflight = new Map<string, Promise<SessionFileDiffResult>>()
 const changedFilesCache = new Map<string, ChangedFile[]>()
 const changedFilesInflight = new Map<string, Promise<ChangedFile[]>>()
 const latestChangedFiles = new Map<string, ChangedFile[]>()
+const latestChangedFilesSeq = new Map<string, number>()
 const changedFilesListeners = new Set<() => void>()
+let nextChangedFilesSeq = 0
+let clearedAllSeq = 0
 
-export function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
+function deleteByPrefix<V>(map: Map<string, V>, prefix: string): void {
+  for (const key of map.keys()) {
+    if (key.startsWith(prefix)) map.delete(key)
+  }
+}
+
+export function clearWorkspaceCache(workspaceRoot?: string): void {
+  const clearSeq = ++nextChangedFilesSeq
+  if (workspaceRoot === undefined) {
+    clearedAllSeq = clearSeq
+    diffCache.clear()
+    diffInflight.clear()
+    changedFilesCache.clear()
+    changedFilesInflight.clear()
+    latestChangedFiles.clear()
+    latestChangedFilesSeq.clear()
+  } else {
+    const wsKey = workspaceKey(workspaceRoot)
+    const prefix = `${wsKey}\0`
+    deleteByPrefix(diffCache, prefix)
+    deleteByPrefix(diffInflight, prefix)
+    deleteByPrefix(changedFilesCache, prefix)
+    deleteByPrefix(changedFilesInflight, prefix)
+    latestChangedFiles.delete(wsKey)
+    latestChangedFilesSeq.set(wsKey, clearSeq)
+  }
+  for (const listener of changedFilesListeners) listener()
+}
+
+export function subscribeChangedFiles(listener: () => void): () => void {
+  changedFilesListeners.add(listener)
+  return () => changedFilesListeners.delete(listener)
+}
+
+appStore.onCacheInvalidate(clearWorkspaceCache)
+
+function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
   return `${workspaceKey(workspaceRoot)}\0${normalizePath(path)}\0${version}`
 }
 
@@ -39,15 +78,27 @@ export function getCachedFileDiff(workspaceRoot: string, path: string, version: 
   return diffCache.get(diffCacheKey(workspaceRoot, path, version))
 }
 
-export function loadChangedFiles(workspaceRoot: string, force = false, version = ''): Promise<ChangedFile[]> {
+export function loadChangedFiles(
+  workspaceRoot: string,
+  force = false,
+  version = '',
+  fetcher?: (workspaceRoot: string) => Promise<ChangedFile[]>,
+): Promise<ChangedFile[]> {
   const wsKey = workspaceKey(workspaceRoot)
   const key = changedFilesCacheKey(workspaceRoot, version)
   if (!force) {
     const pending = changedFilesInflight.get(key)
     if (pending) return pending
   }
-  const request = appStore.transport.rpc('session.changedFiles', { workspaceRoot }).then(
+  const seq = ++nextChangedFilesSeq
+  const load = fetcher ?? ((root: string) => appStore.transport.rpc('session.changedFiles', { workspaceRoot: root }))
+  const request = load(workspaceRoot).then(
     files => {
+      const floor = Math.max(clearedAllSeq, latestChangedFilesSeq.get(wsKey) ?? 0)
+      if (seq <= floor) {
+        return latestChangedFiles.get(wsKey) ?? files
+      }
+      latestChangedFilesSeq.set(wsKey, seq)
       setBounded(changedFilesCache, key, files, 20)
       setBounded(latestChangedFiles, wsKey, files, 20)
       for (const listener of changedFilesListeners) listener()
@@ -61,6 +112,7 @@ export function loadChangedFiles(workspaceRoot: string, force = false, version =
 }
 
 export function loadFileDiff(workspaceRoot: string, path: string, version: string, force = false): Promise<SessionFileDiffResult> {
+  const wsKey = workspaceKey(workspaceRoot)
   const key = diffCacheKey(workspaceRoot, path, version)
   if (!force) {
     const cached = diffCache.get(key)
@@ -68,9 +120,11 @@ export function loadFileDiff(workspaceRoot: string, path: string, version: strin
     const pending = diffInflight.get(key)
     if (pending) return pending
   }
+  const seq = ++nextChangedFilesSeq
   const request = appStore.transport.rpc('session.fileDiff', { workspaceRoot, path }).then(
     diff => {
-      setBounded(diffCache, key, diff)
+      const floor = Math.max(clearedAllSeq, latestChangedFilesSeq.get(wsKey) ?? 0)
+      if (seq > floor) setBounded(diffCache, key, diff)
       return diff
     },
   ).finally(() => {
@@ -108,9 +162,7 @@ export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | un
 
   useEffect(() => {
     if (!wsKey) return
-    const sync = () => setFiles(latestChangedFiles.get(wsKey))
-    changedFilesListeners.add(sync)
-    return () => { changedFilesListeners.delete(sync) }
+    return subscribeChangedFiles(() => setFiles(latestChangedFiles.get(wsKey)))
   }, [wsKey])
 
   useEffect(() => {

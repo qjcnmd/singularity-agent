@@ -32,13 +32,14 @@ impl AppServer {
     ) -> Result<(), RpcError> {
         let conversation =
             self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
+        let message = params.message;
         let app = Arc::clone(self);
         let (conversation, input) = blocking(move || {
             let input = UserInput::from_uploads(
-                params.message.text,
-                params.message.images,
-                params.message.files,
-                params.message.annotations,
+                message.text,
+                message.images,
+                message.files,
+                message.annotations,
                 Path::new(&conversation.cwd),
                 &app.home,
             )
@@ -85,6 +86,98 @@ impl AppServer {
         Ok(SessionFileDiffResult { path: rel_path, output })
     }
 
+    pub(crate) async fn stop_background_task(
+        self: &Arc<Self>,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .stop_background_task(task_id)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn inspect_session_context(
+        self: &Arc<Self>,
+        session_id: &str,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), RpcError> {
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        self.open_conversation(session_id, WorkspaceAccess::RequireRegistered)
+            .await?
+            .inspect_context(shutdown)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn rename_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        name: &str,
+    ) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::RequireRegistered)
+            .await?
+            .rename(name)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn answer_question(
+        self: &Arc<Self>,
+        session_id: &str,
+        item_id: &str,
+        answers: Vec<protocol::UserQuestionAnswer>,
+    ) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .answer_question(item_id, answers)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn abort_session(self: &Arc<Self>, session_id: &str) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .abort()
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn compact_session(self: &Arc<Self>, session_id: &str) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::RequireRegistered)
+            .await?
+            .compact()
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn update_session_settings(
+        self: &Arc<Self>,
+        session_id: &str,
+        selection: &protocol::ModelSelection,
+    ) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::RequireRegistered)
+            .await?
+            .update_settings(selection)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub(crate) async fn switch_branch(
+        self: &Arc<Self>,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<SessionReadResult, RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::RequireRegistered)
+            .await?
+            .switch_branch(entry_id)
+            .await
+            .map_err(conversation_error)
+    }
+
     pub(crate) async fn rewind_session(
         self: &Arc<Self>,
         params: protocol::SessionRewindParams,
@@ -124,7 +217,7 @@ impl AppServer {
     }
 }
 
-fn workspace_relative_path(cwd: &Path, requested: &str) -> Result<String, RpcError> {
+pub(crate) fn workspace_relative_path(cwd: &Path, requested: &str) -> Result<String, RpcError> {
     let trimmed = requested.trim();
     let target_path = Path::new(trimmed);
     let relative = if target_path.is_absolute() {

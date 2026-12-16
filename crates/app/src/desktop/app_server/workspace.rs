@@ -89,7 +89,19 @@ impl AppServer {
             .ok_or_else(|| RpcError::new("项目不存在或已移除。"))
     }
 
-    pub(crate) fn skills(&self, workspace_root: &str) -> Result<protocol::SkillCatalog, RpcError> {
+    pub(crate) async fn list_skills(
+        self: &Arc<Self>,
+        workspace_root: String,
+        refresh: bool,
+    ) -> Result<protocol::SkillCatalog, RpcError> {
+        if refresh {
+            self.invalidate_session_prefixes(None).await?;
+        }
+        let app = Arc::clone(self);
+        blocking(move || app.skills(&workspace_root)).await
+    }
+
+    fn skills(&self, workspace_root: &str) -> Result<protocol::SkillCatalog, RpcError> {
         let root = self.workspace(workspace_root)?.root;
         let cwd = Path::new(&root);
         let catalog = app_core::skills::SkillCatalog::discover(cwd, &self.home);
@@ -151,26 +163,29 @@ impl AppServer {
         })
     }
 
-    pub(crate) fn save_instructions(
-        &self,
-        workspace_root: Option<&str>,
-        content: &str,
+    pub(crate) async fn save_instructions(
+        self: &Arc<Self>,
+        workspace_root: Option<String>,
+        content: String,
     ) -> Result<protocol::TextDocument, RpcError> {
-        let dir = self.scope_directory(workspace_root)?;
-        let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
-        app_core::write_bytes_atomic(&path, content.as_bytes())
-            .map_err(|error| RpcError::new(format!("{}: {error}", path.display())))?;
-        Ok(protocol::TextDocument {
-            path: app_core::display_path(&path),
-            content: content.to_owned(),
+        let app = Arc::clone(self);
+        let doc = blocking(move || {
+            let dir = app.scope_directory(workspace_root.as_deref())?;
+            let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
+            app_core::write_bytes_atomic(&path, content.as_bytes())
+                .map_err(|error| RpcError::new(format!("{}: {error}", path.display())))?;
+            Ok::<_, RpcError>(protocol::TextDocument {
+                path: app_core::display_path(&path),
+                content,
+            })
         })
+        .await?;
+        self.invalidate_session_prefixes(None).await?;
+        Ok(doc)
     }
 
     pub(crate) fn read_text_file(&self, cwd: &str, path: &str) -> Result<protocol::TextDocument, RpcError> {
-        #[cfg(windows)]
-        crate::desktop::file_view::reject_unsafe_windows_path(Path::new(path.trim()))
-            .map_err(RpcError::new)?;
-        let resolved = crate::desktop::file_view::resolve_path(cwd, path);
+        let resolved = crate::desktop::file_view::resolve_safe_path(cwd, path).map_err(RpcError::new)?;
         crate::desktop::file_view::read_text_file(&resolved)
     }
 }

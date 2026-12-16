@@ -16,10 +16,10 @@ Singularity 是本地单用户 AI 编程工作台：桌面 GUI（`singularity-de
 ## 状态所有权与停机顺序
 
 * **`RegistryActor`**：串行管理会话打开、创建、删除（占位挡新请求 → 排空 → 删存储）与项目移除（确认空闲 → 停会话 → 断目录 MCP）；会话缓存目标容量 16，忙碌会话可临时超限。
-* **`SessionActor`**：串行维护单会话回合、后台任务与视图，长耗时 I/O（模型请求、压缩、存储）在独立任务执行。
+* **`SessionActor`**：串行维护单会话回合（`TurnLifecycle`）、后台任务、内存历史投影（`HistoryProjector`）与视图，长耗时 I/O（模型请求、压缩、存储）在独立任务执行。
 * **`McpActor` & 停机**：独占连接槽位表；停机顺序严格为「排空应用请求 → 并发停止会话 → 取消并等待 MCP 当前及已撤销连接」。
-* **`StreamHub`**：单一临界区内校验焦点过滤、分配全局 `revision` 并 `try_reserve` 投递；满载处理遵循[已确认的取舍](decisions.md)。
-* **前端单一来源**（`apps/desktop/src/`）：`AppStore` / `SessionStore` 对齐后端 `revision`；`bootstrapLoad.status === 'error'` 时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
+* **`StreamHub`**：单一临界区内校验焦点过滤、分配全局 `revision` 并 `try_reserve` 投递（高吞吐流式事件为生命周期控制帧预留缓冲余量）；满载处理遵循[已确认的取舍](decisions.md)。
+* **前端单一来源**（`apps/desktop/src/`）：`desktopBridge.ts` 统一收口全部 Tauri `invoke` 命令；`AppStore` / `SessionStore` 对齐后端 `revision`；`bootstrapLoad.status === 'error'` 时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
 
 ## 核心状态机视图
 

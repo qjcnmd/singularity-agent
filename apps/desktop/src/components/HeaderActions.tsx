@@ -21,11 +21,11 @@ function sameHeaderState(a: HeaderState, b: HeaderState): boolean {
 export const HeaderActions = memo(function HeaderActions({
   compactDrawerOpen,
   filePanelVisible,
-  onToggleFilePanel,
+  onHideFilePanel,
 }: {
   compactDrawerOpen: boolean
   filePanelVisible: boolean
-  onToggleFilePanel: () => void
+  onHideFilePanel: () => void
 }) {
   const state = useAppStore(headerFields, sameHeaderState)
   const running = runningTaskCount(state.liveSessions, state.selectedSessionId)
@@ -35,12 +35,12 @@ export const HeaderActions = memo(function HeaderActions({
 
   const toggleInspector = useCallback(() => {
     if (filePanelVisible) {
-      onToggleFilePanel()
+      onHideFilePanel()
       if (!appStore.getSnapshot().backgroundOpen) appStore.setBackgroundOpen(true)
       return
     }
     appStore.setBackgroundOpen(!appStore.getSnapshot().backgroundOpen)
-  }, [filePanelVisible, onToggleFilePanel])
+  }, [filePanelVisible, onHideFilePanel])
 
   return (
     <div className="header-actions">

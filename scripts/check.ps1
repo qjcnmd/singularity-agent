@@ -22,6 +22,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'rust-source.ps1')
 
 function Invoke-Step {
     param(
@@ -40,7 +41,7 @@ function Test-ProdSourcePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
     if ($p -match '(^|/)(tests|e2e|node_modules|dist)(/|$)') { return $false }
-    ($p -match '^crates/[^/]+/src/.+\.rs$' -and $p -notmatch '(^|/)property_tests\.rs$') -or
+    ($p -match '^crates/[^/]+/src/.+\.rs$' -and -not (Test-RustModuleTestFile $p)) -or
         ($p -eq 'crates/app/build.rs') -or
         ($p -eq 'crates/protocol/examples/export_types.rs') -or
         ($p -match '^apps/desktop/src/.+\.(ts|tsx)$' -and $p -ne 'apps/desktop/src/protocol.generated.ts') -or
@@ -54,7 +55,7 @@ function Test-TestSourcePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
     if ($p -match '(^|/)(node_modules|dist)(/|$)') { return $false }
-    ($p -match '^crates/[^/]+/src/(?:.+/)?property_tests\.rs$') -or
+    ($p -match '^crates/[^/]+/src/' -and (Test-RustModuleTestFile $p)) -or
         ($p -match '^crates/[^/]+/tests/.+\.rs$') -or
         ($p -match '^apps/desktop/e2e/.+\.(mjs|js|ts)$')
 }
@@ -91,7 +92,7 @@ function Test-HighRiskPath([string]$RelPath) {
         ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
         ($p -match '^crates/agent/src/tools/bash/') -or
         ($p -match '^crates/mcp/src/') -or
-        ($p -match '^apps/desktop/(src/(sessionStore|appStore|sync|rpcClient)|vite\.config)\.ts$') -or
+        ($p -match '^apps/desktop/(src/(desktopBridge|sessionStore|appStore|sync|rpcClient)|vite\.config)\.ts$') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 
@@ -521,66 +522,7 @@ function Get-LineNumberAt([string]$Text, [int]$Index) {
     return ([regex]::Matches($Text.Substring(0, $Index), "`n").Count + 1)
 }
 
-function Invoke-RustInlineTestGuardCheck {
-    $issues = [System.Collections.Generic.List[string]]::new()
-    $rsFiles = @(Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Filter '*.rs' -Recurse -File | ForEach-Object {
-        $rel = Get-RepoRelativePath $repoRoot $_.FullName
-        if ($rel -match '^crates/[^/]+/src/.+\.rs$' -and $rel -notmatch '(^|/)property_tests\.rs$') {
-            [pscustomobject]@{ Rel = $rel; FullName = $_.FullName }
-        }
-    } | Sort-Object Rel)
-    $pattern = '(?:#\s*\[\s*(?:tokio::)?test\b|\bmod\s+tests\b)'
-    foreach ($rf in $rsFiles) {
-        $lines = [System.IO.File]::ReadAllLines($rf.FullName)
-        for ($i = 0; $i -lt $lines.Length; $i++) {
-            $code = ($lines[$i] -split '//', 2)[0]
-            if ($code -match $pattern) {
-                $issues.Add("$($rf.Rel):$($i + 1) contains inline test marker ('$($lines[$i].Trim())')")
-            }
-        }
-    }
-    if ($issues.Count -gt 0) {
-        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
-        Write-Host "  FIX FOR AGENT: Production crates/*/src/**/*.rs files forbid inline #[test], #[tokio::test], and 'mod tests'; move tests into property_tests.rs (declared via 'mod property_tests;') or crates/<crate>/tests/." -ForegroundColor Yellow
-        throw "Rust inline-test guard check failed ($($issues.Count) issue(s))."
-    }
-    Write-Host "  Rust inline-test guard verified ($($rsFiles.Count) production .rs files)"
-}
-
-function Invoke-CssMotionGuardCheck {
-    $issues = [System.Collections.Generic.List[string]]::new()
-    $cssDir = Join-Path $repoRoot 'apps/desktop/src/styles'
-    $cssFiles = @(Get-ChildItem -Path $cssDir -Filter '*.css' -File | Sort-Object Name)
-    $transitionAllPattern = '(?i)(?<![A-Za-z0-9_-])transition(?:-property)?\s*:[^;{}]*?(?<![A-Za-z0-9_-])all(?![A-Za-z0-9_-])'
-    $scaleFuncZeroPattern = '(?i)(?<![A-Za-z0-9_-])scale(?:[xyz]|3d)?\(\s*(?:[^)]*,\s*)?(?:0+(?:\.0+)?|\.0+)%?(?:\s*,|\s*\))'
-    $scalePropZeroPattern = '(?i)(?<![A-Za-z0-9_-])scale\s*:\s*(?:[^;{}]*\s+)?(?:0+(?:\.0+)?|\.0+)%?(?=\s|[;}]|$)'
-    foreach ($cf in $cssFiles) {
-        $rel = Get-RepoRelativePath $repoRoot $cf.FullName
-        $raw = [System.IO.File]::ReadAllText($cf.FullName).Replace("`r`n", "`n")
-        $stripped = [regex]::Replace($raw, '/\*[\s\S]*?\*/', {
-            param($m)
-            "`n" * ([regex]::Matches($m.Value, "`n").Count)
-        })
-        foreach ($m in [regex]::Matches($stripped, $transitionAllPattern)) {
-            $lineNo = Get-LineNumberAt $stripped $m.Index
-            $issues.Add("${rel}:${lineNo} forbids 'transition: all'; transition explicit properties instead.")
-        }
-        foreach ($m in [regex]::Matches($stripped, $scaleFuncZeroPattern)) {
-            $lineNo = Get-LineNumberAt $stripped $m.Index
-            $issues.Add("${rel}:${lineNo} forbids zero scale ('$($m.Value.Trim())'); animate from a non-zero scale (e.g. 0.95) with opacity instead.")
-        }
-        foreach ($m in [regex]::Matches($stripped, $scalePropZeroPattern)) {
-            $lineNo = Get-LineNumberAt $stripped $m.Index
-            $issues.Add("${rel}:${lineNo} forbids zero 'scale' property ('$($m.Value.Trim())'); animate from a non-zero scale (e.g. 0.95) with opacity instead.")
-        }
-    }
-    if ($issues.Count -gt 0) {
-        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
-        Write-Host "  FIX FOR AGENT: Replace 'transition: all' with explicit CSS properties (e.g. opacity, transform, background-color) and animate scale from a non-zero value (e.g. 0.95) with opacity instead of 0." -ForegroundColor Yellow
-        throw "CSS motion guard check failed ($($issues.Count) issue(s))."
-    }
-    Write-Host "  CSS motion guard verified ($($cssFiles.Count) stylesheets)"
-}
+. (Join-Path $PSScriptRoot 'check-arch.ps1')
 
 function Test-CargoManifestOrLockChanged {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
@@ -620,6 +562,9 @@ try {
         Invoke-Step 'Verify Rust/TypeScript identity constant parity' {
             Invoke-IdentityParityCheck
         }
+        Invoke-Step 'Verify Tauri command parity (gui.rs / desktopBridge.ts / vite.config.ts)' {
+            Invoke-TauriCommandParityCheck
+        }
     }
 
     if ($Scope -in @('arch', 'rust', 'desktop', 'all')) {
@@ -632,8 +577,8 @@ try {
     }
 
     if ($Scope -in @('arch', 'desktop', 'all')) {
-        Invoke-Step 'Verify CSS motion guards (no transition: all or scale(0))' {
-            Invoke-CssMotionGuardCheck
+        Invoke-Step 'Verify frontend bare imports are direct dependencies' {
+            Invoke-DesktopDirectDepsCheck
         }
     }
 
@@ -702,12 +647,10 @@ try {
             cargo test --workspace --locked
         }
         $cargoDepsChanged = Test-CargoManifestOrLockChanged
-        if ($cargoDepsChanged -or $Scope -eq 'rust') {
+        if ($cargoDepsChanged) {
             if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
-                if ($cargoDepsChanged) {
-                    Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
-                        cargo deny --workspace --all-features --locked check advisories bans licenses sources
-                    }
+                Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
+                    cargo deny --workspace --all-features --locked check advisories bans licenses sources
                 }
             } else {
                 Write-Host "  Warning: 'cargo-deny' is not installed; skipping local supply-chain check (CI enforces it). Install with: cargo install cargo-deny --locked" -ForegroundColor Yellow

@@ -1,8 +1,9 @@
+use super::request::LoadedPrefix;
 use super::{AgentError, AgentEvent, RequestContext, Result, TurnEvent};
 use crate::request_execution::execute_request;
 use crate::session::{CompactionEntry, compaction, context};
 use crate::shared::{min_compaction_output_tokens, output_budget_tokens};
-use model::{Message, ModelTurnRequest, ModelTurnResponse};
+use model::{CompletedTurn, Message, ModelStopKind, ModelTurnRequest};
 use protocol::{HistoryItem, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
@@ -45,7 +46,10 @@ Rules:
 - If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop resolved or stale ones, and merge newer information into a single consolidated checkpoint under the same structure."#;
 
 pub(super) enum PreRequestOutcome {
-    Ready(context::PreparedContext),
+    Ready {
+        loaded: std::sync::Arc<LoadedPrefix>,
+        context: context::PreparedContext,
+    },
     AutoAttempted,
 }
 
@@ -60,9 +64,13 @@ fn precheck_manual_compaction(
     writer: &mut crate::session::SessionManager,
     retain_tokens: u64,
     identity: (&str, &str),
-) -> std::result::Result<(bool, bool), crate::session::SessionError> {
+) -> std::result::Result<(Option<(u64, protocol::ThreadSummary)>, bool), crate::session::SessionError> {
     let cleared = context::clear_idle_tool_results(writer)?;
-    Ok((cleared, compaction::has_compactable_prefix(writer.data(), retain_tokens, identity)))
+    let cleared_summary = cleared.then(|| writer.data().summary_snapshot());
+    Ok((
+        cleared_summary,
+        compaction::has_compactable_prefix(writer.data(), retain_tokens, identity),
+    ))
 }
 
 impl RequestContext {
@@ -79,7 +87,8 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        let overhead_tokens = self.ensure_prefix(on_event, cancellation).await?.definitions.estimated_tokens;
+        let loaded = self.ensure_prefix(on_event, cancellation).await?;
+        let overhead_tokens = loaded.definitions.estimated_tokens;
         let target = self.model_identity();
         let trigger = self.trigger_tokens();
         let prepared = self
@@ -104,8 +113,8 @@ impl RequestContext {
             .await;
 
         match prepared {
-            Some(context) => Ok(PreRequestOutcome::Ready(context)),
-            None => match self.compact_now(on_event, cancellation, CompactionMode::Auto).await {
+            Some(context) => Ok(PreRequestOutcome::Ready { loaded, context }),
+            None => match self.compact_now(&loaded, on_event, cancellation, CompactionMode::Auto).await {
                 Ok(_) => Ok(PreRequestOutcome::AutoAttempted),
                 Err(AgentError::Aborted) => Err(AgentError::Aborted),
                 Err(error) if error.is_session_failure() => Err(error),
@@ -131,10 +140,9 @@ impl RequestContext {
                 precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
             })
             .await?;
-        if idle_cleared {
-            self.handles.file_reads.clear();
-            self.handles.prefix_cache.invalidate();
-            self.loaded = None;
+        if let Some(summary) = idle_cleared {
+            self.invalidate_context(true);
+            on_event(AgentEvent::ContextUsageReset { summary });
         }
         if !has_prefix {
             compaction_unneeded(on_event, cancellation);
@@ -143,8 +151,8 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        self.ensure_prefix(on_event, cancellation).await?;
-        let compacted = self.compact_now(on_event, cancellation, CompactionMode::Manual).await?;
+        let loaded = self.ensure_prefix(on_event, cancellation).await?;
+        let compacted = self.compact_now(&loaded, on_event, cancellation, CompactionMode::Manual).await?;
         if !compacted {
             compaction_unneeded(on_event, cancellation);
         }
@@ -153,6 +161,7 @@ impl RequestContext {
 
     pub(super) async fn compact_now(
         &mut self,
+        loaded: &LoadedPrefix,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
         mode: CompactionMode,
@@ -167,7 +176,7 @@ impl RequestContext {
             }
         };
         let instruction_tokens = context::message_token_estimate(&Message::user(COMPACTION_INSTRUCTION));
-        let definitions = self.loaded_prefix().definitions.clone();
+        let definitions = loaded.definitions.clone();
         let model = self.provider.model_configuration();
         let identity = self.model_identity();
         let session = self.handles.session.clone();
@@ -248,9 +257,10 @@ impl RequestContext {
         };
 
         let item_id = crate::session::new_entry_id();
+        on_event(AgentEvent::CompactionStateChanged(true));
         emit_status(on_event, item_id.clone(), TurnStatus::Running, None);
         let step_result = async {
-            let (response, _, _) = execute_request(
+            let executed = execute_request(
                 &self.provider,
                 &self.handles.session,
                 &request,
@@ -259,31 +269,37 @@ impl RequestContext {
                 crate::session::RequestPurpose::Compaction,
             )
             .await?;
-            let summary = validate_summary(&response, raw_prefix_tokens, snapshots.as_deref())?;
+            let summary = validate_summary(&executed.turn, raw_prefix_tokens, snapshots.as_deref())?;
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
             let entry = CompactionEntry {
                 summary: summary.clone(),
-                first_kept_entry_id: Some(first_kept_entry_id),
+                first_kept_entry_id,
             };
             let id = item_id.clone();
-            self.handles
+            let (committed_entry, summary_snapshot) = self
+                .handles
                 .session
-                .write_async(move |writer| writer.append_compaction_with_id(&id, entry))
+                .write_async(move |writer| {
+                    let committed = writer.append_compaction_with_id(&id, entry)?.clone();
+                    Ok((committed, writer.data().summary_snapshot()))
+                })
                 .await?;
-            Ok(summary)
+            Ok((summary, committed_entry, summary_snapshot))
         }
         .await;
 
-        match step_result {
-            Ok(summary) => {
-                self.handles.file_reads.clear();
-                self.handles.prefix_cache.invalidate();
-                self.loaded = None;
-                on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
-                    item: HistoryItem::Compaction { id: item_id, summary },
-                }));
+        let outcome = match step_result {
+            Ok((summary, committed_entry, summary_snapshot)) => {
+                self.invalidate_context(true);
+                on_event(AgentEvent::TurnCommitted {
+                    entry: Box::new(committed_entry),
+                    summary: Some(summary_snapshot),
+                    event: TurnEvent::ItemUpdated {
+                        item: HistoryItem::Compaction { id: item_id, summary },
+                    },
+                });
                 Ok(true)
             }
             Err(error) if error.is_session_failure() => {
@@ -299,7 +315,9 @@ impl RequestContext {
                 tracing::warn!(error = %error, "context compaction failed");
                 Err(emit_failure(mode, Some(item_id), error, on_event))
             }
-        }
+        };
+        on_event(AgentEvent::CompactionStateChanged(false));
+        outcome
     }
 }
 
@@ -349,17 +367,20 @@ fn compaction_unneeded(on_event: &mut (dyn FnMut(AgentEvent) + Send), cancellati
 }
 
 fn validate_summary(
-    response: &ModelTurnResponse,
+    turn: &CompletedTurn,
     prefix_estimated_tokens: u64,
     todo_snapshot: Option<&str>,
 ) -> Result<String> {
-    if response.is_length_truncated() {
-        return Err(AgentError::InvalidCompaction("上下文压缩达到输出上限，摘要不完整。".into()));
+    match turn.stop {
+        ModelStopKind::Stop => {}
+        ModelStopKind::Length => {
+            return Err(AgentError::InvalidCompaction("上下文压缩达到输出上限，摘要不完整。".into()));
+        }
+        ModelStopKind::Refusal => {
+            return Err(AgentError::InvalidCompaction("上下文压缩请求被模型拒绝。".into()));
+        }
     }
-    if response.is_refusal() {
-        return Err(AgentError::InvalidCompaction("上下文压缩请求被模型拒绝。".into()));
-    }
-    let mut text = response.assistant_message.content_text();
+    let mut text = turn.assistant_message.content_text();
     if text.trim().is_empty() {
         return Err(AgentError::InvalidCompaction("上下文压缩没有返回摘要正文。".into()));
     }

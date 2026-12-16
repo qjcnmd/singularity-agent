@@ -12,7 +12,7 @@ pub(crate) struct Configuration {
     pub(crate) servers: BTreeMap<String, ServerConfig>,
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerConfig {
     pub(crate) startup_timeout_sec: u64,
@@ -23,66 +23,29 @@ pub(crate) struct ServerConfig {
 
 impl<'de> Deserialize<'de> for ServerConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-        enum Wire {
-            #[serde(rename_all = "camelCase")]
-            Stdio {
-                #[serde(default = "startup_timeout")]
-                startup_timeout_sec: u64,
-                #[serde(default = "tool_timeout")]
-                tool_timeout_sec: u64,
-                command: String,
-                #[serde(default)]
-                args: Vec<String>,
-                #[serde(default)]
-                cwd: Option<String>,
-                #[serde(default)]
-                env: BTreeMap<String, String>,
-            },
-            #[serde(rename_all = "camelCase")]
-            Http {
-                #[serde(default = "startup_timeout")]
-                startup_timeout_sec: u64,
-                #[serde(default = "tool_timeout")]
-                tool_timeout_sec: u64,
-                url: String,
-                #[serde(default)]
-                headers: BTreeMap<String, String>,
-            },
-        }
-        Ok(match Wire::deserialize(deserializer)? {
-            Wire::Stdio {
-                startup_timeout_sec,
-                tool_timeout_sec,
-                command,
-                args,
-                cwd,
-                env,
-            } => Self {
-                startup_timeout_sec,
-                tool_timeout_sec,
-                transport: McpTransportConfig::Stdio { command, args, cwd, env },
-            },
-            Wire::Http {
-                startup_timeout_sec,
-                tool_timeout_sec,
-                url,
-                headers,
-            } => Self {
-                startup_timeout_sec,
-                tool_timeout_sec,
-                transport: McpTransportConfig::Http { url, headers },
-            },
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let startup_timeout_sec = take_timeout(&mut map, "startupTimeoutSec", 30)?;
+        let tool_timeout_sec = take_timeout(&mut map, "toolTimeoutSec", 120)?;
+        let transport = McpTransportConfig::deserialize(serde_json::Value::Object(map))
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            startup_timeout_sec,
+            tool_timeout_sec,
+            transport,
         })
     }
 }
 
-fn startup_timeout() -> u64 {
-    30
-}
-fn tool_timeout() -> u64 {
-    120
+fn take_timeout<E: serde::de::Error>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: u64,
+) -> Result<u64, E> {
+    map.remove(key)
+        .map(u64::deserialize)
+        .transpose()
+        .map_err(E::custom)
+        .map(|v| v.unwrap_or(default))
 }
 
 impl ServerConfig {
@@ -157,7 +120,14 @@ impl ServerConfig {
 
     pub(crate) fn redact(&self, mut error: String) -> String {
         const SECRET_KEYS: &[&str] = &["token", "secret", "key", "pass", "auth", "cookie", "credential"];
+        const MIN_REDACT_NEEDLE_LEN: usize = 4;
+
+        let is_secret_name = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            SECRET_KEYS.iter().any(|key| lower.contains(key))
+        };
         let mut needles: Vec<String> = Vec::new();
+
         match &self.transport {
             McpTransportConfig::Http { url, headers } => {
                 if let Ok(parsed) = reqwest::Url::parse(url) {
@@ -169,28 +139,39 @@ impl ServerConfig {
                     }
                     if let Some(query) = parsed.query().filter(|v| !v.is_empty()) {
                         needles.push(query.to_owned());
+                        for pair in query.split('&') {
+                            if let Some((_, raw_value)) = pair.split_once('=') {
+                                let trimmed = raw_value.trim();
+                                if !trimmed.is_empty() {
+                                    needles.push(trimmed.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    for (_, value) in parsed.query_pairs() {
+                        let trimmed = value.trim();
+                        if !trimmed.is_empty() {
+                            needles.push(trimmed.to_owned());
+                        }
                     }
                 } else if !url.is_empty() {
                     needles.push(url.clone());
                 }
-                for value in headers.values() {
-                    let trimmed = value.trim();
-                    if !trimmed.is_empty() {
-                        needles.push(trimmed.to_owned());
+                for (name, value) in headers {
+                    if is_secret_name(name) {
+                        push_secret_value(&mut needles, value);
                     }
                 }
             }
             McpTransportConfig::Stdio { env, .. } => {
                 for (name, value) in env {
-                    let lower = name.to_ascii_lowercase();
-                    let trimmed = value.trim();
-                    if !trimmed.is_empty() && SECRET_KEYS.iter().any(|s| lower.contains(s)) {
-                        needles.push(trimmed.to_owned());
+                    if is_secret_name(name) {
+                        push_secret_value(&mut needles, value);
                     }
                 }
             }
         }
-        needles.retain(|needle| needle.len() >= 2);
+        needles.retain(|needle| needle.len() >= MIN_REDACT_NEEDLE_LEN);
         needles.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         needles.dedup();
         for needle in &needles {
@@ -198,6 +179,30 @@ impl ServerConfig {
         }
         error
     }
+}
+
+fn push_secret_value(needles: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() {
+        needles.push(trimmed.to_owned());
+        if let Some(credential) = strip_auth_scheme(trimmed) {
+            needles.push(credential.to_owned());
+        }
+    }
+}
+
+fn strip_auth_scheme(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.split_once(char::is_whitespace)?;
+    if scheme.eq_ignore_ascii_case("bearer")
+        || scheme.eq_ignore_ascii_case("basic")
+        || scheme.eq_ignore_ascii_case("token")
+    {
+        let credential = rest.trim();
+        if !credential.is_empty() {
+            return Some(credential);
+        }
+    }
+    None
 }
 
 pub(crate) fn read(home: &Path) -> Result<Configuration, McpError> {

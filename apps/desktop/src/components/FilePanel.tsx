@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { invoke } from '@tauri-apps/api/core'
 import { ExternalLink, FolderOpen, RotateCw, X } from 'lucide-react'
 import { appStore, useAppStore, type FileTab } from '../appStore'
+import { desktopBridge } from '../desktopBridge'
 import type { ChangedFile, SessionFileDiffResult, TextDocument } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { normalizePath, pathExtension, resolvedFilePath, splitPathNameDir, workspaceKey } from '../workspace'
@@ -154,11 +154,14 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
     })
     setAttempt(value => value + 1)
   }
-  const runFileAction = (command: 'desktop_reveal_path' | 'desktop_open_path') => {
+  const runFileAction = (action: 'reveal' | 'open') => {
     if (active.mode !== 'file') return
     const tabId = active.id
     setActionError(null)
-    void invoke(command, { cwd: active.cwd, path: active.path }).catch(error => {
+    const request = action === 'reveal'
+      ? desktopBridge.revealPath(active.cwd, active.path)
+      : desktopBridge.openPath(active.cwd, active.path)
+    void request.catch(error => {
       setActionError({ tabId, message: errorMessage(error) })
     })
   }
@@ -223,7 +226,7 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
                 className="icon-button small"
                 aria-label="在文件资源管理器中显示"
                 title="在文件资源管理器中显示"
-                onClick={() => runFileAction('desktop_reveal_path')}
+                onClick={() => runFileAction('reveal')}
               >
                 <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
               </button>
@@ -232,7 +235,7 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
                 className={isHtml(active.path) ? 'quiet-button file-open-external' : 'icon-button small'}
                 aria-label={isHtml(active.path) ? undefined : '用默认程序打开'}
                 title={isHtml(active.path) ? '在默认浏览器中打开' : '用默认程序打开'}
-                onClick={() => runFileAction('desktop_open_path')}
+                onClick={() => runFileAction('open')}
               >
                 <ExternalLink size={isHtml(active.path) ? 12 : 14} strokeWidth={isHtml(active.path) ? 1.9 : 1.8} aria-hidden="true" />
                 {isHtml(active.path) && '浏览器打开'}

@@ -1,8 +1,8 @@
 use crate::{
-    AppBootstrap, ChangedFile, ContextModule, DirectoryPickResult, ImageUpload, McpListParams, McpSaveParams,
-    McpServerParams, McpServerState, ModelCatalogResult, ModelSelection, ProviderApiProtocol,
-    ProviderConfigurationInput, QuestionAnswerParams, SessionFileDiffResult, SessionReadResult,
-    SessionSearchHit, SessionStartResult, SkillCatalog, TextDocument, Workspace,
+    AppBootstrap, ChangedFile, ContextModule, ImageUpload, McpListParams, McpSaveParams, McpServerParams,
+    McpServerState, ModelCatalogResult, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput,
+    QuestionAnswerParams, SessionFileDiffResult, SessionReadResult, SessionSearchHit, SessionStartResult,
+    SkillCatalog, TextDocument, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, marker::PhantomData};
@@ -174,7 +174,7 @@ pub struct SessionStartParams {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MessageInput {
     pub text: String,
     #[serde(default)]
@@ -193,7 +193,7 @@ pub struct MessageInput {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionTextParams {
     pub session_id: String,
     #[serde(flatten)]
@@ -241,7 +241,7 @@ pub struct SessionFileDiffParams {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRewindParams {
     pub session_id: String,
     pub message_id: String,
@@ -323,6 +323,9 @@ macro_rules! rpc_methods {
         }
 
         impl RpcRequest {
+            #[cfg(test)]
+            pub(crate) const ALL_METHODS: &[&str] = &[$($wire,)*];
+
             pub fn into_typed(self) -> TypedRpcRequest {
                 match self {
                     $(Self::$variant(params) => TypedRpcRequest::$variant(params, RpcEncoder(PhantomData)),)*
@@ -347,7 +350,6 @@ rpc_methods! {
     AppSaveDraft => "app.saveDraft" (SaveDraftParams) -> (),
     AppRemoveDrafts => "app.removeDrafts" (RemoveDraftsParams) -> (),
     AppSavePrefs => "app.savePrefs" (SavePrefsParams) -> (),
-    DirectoryPick => "directory.pick" (EmptyParams) -> DirectoryPickResult,
     FileRead => "file.read" (FileReadParams) -> TextDocument,
     SkillsList => "skills.list" (SkillsListParams) -> SkillCatalog,
     InstructionsRead => "instructions.read" (InstructionsReadParams) -> TextDocument,

@@ -380,4 +380,29 @@ async fn git_diff_and_rewind_invariants() {
         .expect("check physical FTS rows");
     assert_eq!(removed, 0);
     restarted.shutdown().await;
+
+    // Verify git_diff classifies non-git and unborn-HEAD stderr cleanly even under non-English LC_ALL/LANGUAGE.
+    let mut localized =
+        BackendClient::spawn_with_env(&env.home, &[("LC_ALL", "zh_CN.UTF-8"), ("LANGUAGE", "zh_CN:zh")])
+            .await;
+    let loc_plain = localized.rpc_ok("session.changedFiles", json!({ "workspaceRoot": plain_ws })).await;
+    assert_eq!(loc_plain.as_array().map(Vec::len), Some(0));
+    let loc_plain_diff = localized.file_diff(&plain_ws, "any.txt").await;
+    assert!(
+        loc_plain_diff.contains("不是 Git 仓库"),
+        "non-git fileDiff under LC_ALL/LANGUAGE must classify cleanly: {loc_plain_diff}"
+    );
+    let loc_unborn = localized.rpc_ok("session.changedFiles", json!({ "workspaceRoot": unborn_ws })).await;
+    assert!(
+        loc_unborn
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|f| f.get("path").and_then(Value::as_str) == Some("am.txt"))),
+        "unborn HEAD changedFiles under LC_ALL/LANGUAGE must succeed: {loc_unborn}"
+    );
+    let loc_am_diff = localized.file_diff(&unborn_ws, "am.txt").await;
+    assert!(
+        loc_am_diff.contains("+staged") && loc_am_diff.contains("+worktree"),
+        "unborn HEAD fileDiff under LC_ALL/LANGUAGE must succeed: {loc_am_diff}"
+    );
+    localized.shutdown().await;
 }

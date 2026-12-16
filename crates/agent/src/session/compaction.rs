@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use app_core::estimate_tokens_of;
+use app_core::{estimate_tokens_of, take_prefix_for_tokens, take_suffix_for_tokens};
 use model::{ContentBlock, Message, ModelConfigurationSnapshot};
 
 use super::context::{
@@ -25,7 +25,7 @@ pub(super) fn balanced_units(transcript: &ActiveTranscript<'_>) -> Vec<std::ops:
     let msg_start = usize::from(matches!(active.first(), Some(SessionEntry::Compaction { .. })));
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, entry) in active.iter().enumerate().skip(msg_start) {
-        if matches!(context_entry(entry), Some(ContextEntry::Message(Message::ToolResult { .. })))
+        if matches!(context_entry(entry), Some(ContextEntry::Message(Message::ToolResult { .. }, _)))
             && let Some(previous) = units.last_mut()
         {
             previous.end = index + 1;
@@ -217,7 +217,7 @@ fn collect_activated_skills<'a>(
     for item in iter_paired_entries(entries) {
         match item {
             PairedEntry::Single(entry) => {
-                if let Some(ContextEntry::Message(Message::User { content })) = context_entry(entry) {
+                if let Some(ContextEntry::Message(Message::User { content }, _)) = context_entry(entry) {
                     for block in content.iter().skip(1) {
                         if let ContentBlock::Text { text, .. } = block
                             && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
@@ -347,11 +347,14 @@ pub(crate) fn plan_compaction_step(
 fn strip_compaction_images(messages: &mut [Message]) {
     for message in messages {
         for block in message_content_mut(message) {
-            if let ContentBlock::Image(img) = block {
-                *block = ContentBlock::text(format!(
-                    "[Image omitted for compaction: {}; {} × {}]",
-                    img.name, img.width, img.height
-                ));
+            match block {
+                ContentBlock::Image(img) => {
+                    *block = ContentBlock::text(format!(
+                        "[Image omitted for compaction: {}; {} × {}]",
+                        img.name, img.width, img.height
+                    ));
+                }
+                ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
             }
         }
     }
@@ -469,32 +472,4 @@ fn trim_text_to_tokens(text: &mut String, max_tokens: u64) {
         return;
     }
     *text = format!("{head}{MARKER}{tail}");
-}
-
-fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(6);
-    let (mut sixths, mut end) = (0u64, 0usize);
-    for (idx, ch) in text.char_indices() {
-        let cost = if ch.is_ascii() { 2 } else { 9 };
-        if sixths + cost > limit {
-            break;
-        }
-        sixths += cost;
-        end = idx + ch.len_utf8();
-    }
-    &text[..end]
-}
-
-fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(6);
-    let (mut sixths, mut start) = (0u64, text.len());
-    for (idx, ch) in text.char_indices().rev() {
-        let cost = if ch.is_ascii() { 2 } else { 9 };
-        if sixths + cost > limit {
-            break;
-        }
-        sixths += cost;
-        start = idx;
-    }
-    &text[start..]
 }

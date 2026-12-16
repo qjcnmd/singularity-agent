@@ -17,8 +17,8 @@ use crate::provider::{
     split_leading_instructions,
 };
 use crate::types::{
-    ContentBlock, Message, ModelStopReason, ModelToolCall, ModelTurnRequest, ModelTurnResponse, ModelUsage,
-    ProviderBlockMetadata, ProviderMessageMetadata,
+    CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest,
+    ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata, push_non_empty_text,
 };
 
 pub(crate) fn openai_responses_stream_request_payload(
@@ -81,8 +81,7 @@ pub(crate) fn parse_openai_responses_response(
     mut payload: Value,
     model_name: &str,
     endpoint: &str,
-    reasoning: Option<String>,
-) -> Result<ModelTurnResponse, ProviderError> {
+) -> Result<ModelTurnOutcome, ProviderError> {
     if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
         return Err(provider_embedded_error(
             &provider_error_fields(error),
@@ -194,17 +193,18 @@ pub(crate) fn parse_openai_responses_response(
         provider_name: config.provider_name.clone(),
         model_name: model_name.into(),
         endpoint: endpoint.into(),
-        reasoning,
     });
-    Ok(finalize_provider_response(ModelTurnResponse {
+    let stop = if length_truncated {
+        ModelStopKind::Length
+    } else if has_refusal {
+        ModelStopKind::Refusal
+    } else {
+        ModelStopKind::Stop
+    };
+    Ok(finalize_provider_response(CompletedTurn {
         assistant_message: Message::Assistant { content, provider_metadata },
         usage: parse_responses_usage(payload.get("usage")),
-        stop_reason: if length_truncated {
-            ModelStopReason::Length
-        } else {
-            ModelStopReason::Stop
-        },
-        refusal: has_refusal,
+        stop,
     }))
 }
 
@@ -309,7 +309,7 @@ pub(crate) fn openai_responses_input(
                             ],
                             call.metadata.as_ref(),
                         ),
-                        _ => continue,
+                        ContentBlock::Thinking { .. } | ContentBlock::Image(_) => continue,
                     };
                     let mut map = if same_provider {
                         metadata.map(|meta| meta.0.clone()).unwrap_or_default()
@@ -361,7 +361,18 @@ fn responses_content(
     images: &std::collections::HashMap<String, std::sync::Arc<str>>,
     is_tool_error: bool,
 ) -> Result<Value, ProviderError> {
-    let text = message.content_text();
+    let mut text = String::new();
+    let mut image_parts = Vec::new();
+    for block in message.content() {
+        match block {
+            ContentBlock::Text { text: part, .. } => push_non_empty_text(&mut text, part),
+            ContentBlock::Image(image) => {
+                let url = image_data_url(images, &image.id)?;
+                image_parts.push(json!({"type": "input_image", "image_url": url}));
+            }
+            ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
+        }
+    }
     let text = if is_tool_error {
         if text.is_empty() {
             "[Tool error]".to_string()
@@ -371,14 +382,12 @@ fn responses_content(
     } else {
         text
     };
-    if message.images().next().is_none() {
+    if image_parts.is_empty() {
         return Ok(json!(text));
     }
-    let mut parts = vec![json!({"type": "input_text", "text": text})];
-    for image in message.images() {
-        let url = image_data_url(images, &image.id)?;
-        parts.push(json!({"type": "input_image", "image_url": url}));
-    }
+    let mut parts = Vec::with_capacity(1 + image_parts.len());
+    parts.push(json!({"type": "input_text", "text": text}));
+    parts.extend(image_parts);
     Ok(json!(parts))
 }
 

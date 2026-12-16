@@ -211,7 +211,7 @@ function InlineMessageEditor({ sessionId, message, attachments, onCancel }: {
 }) {
   const [draft, setDraft] = useState(message.text)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const origin = actionOrigin.inline('session.rewind', sessionId)
+  const origin = actionOrigin.rewind(sessionId)
   const { actionErrors, pendingActions } = useAppStore(['actionErrors', 'pendingActions'])
   const busy = pendingActions.has(pendingKey('session.rewind', origin))
   const failure = actionErrors[origin]
@@ -345,7 +345,7 @@ function ActivityGroupIcon({ kind }: { kind: ActivityIconKind }) {
     case 'search': return <Globe {...props} />
     case 'question': return <HelpCircle {...props} />
     case 'thinking': return <Brain {...props} />
-    default: return <Layers {...props} />
+    case 'steps': return <Layers {...props} />
   }
 }
 

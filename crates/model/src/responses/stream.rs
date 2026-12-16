@@ -9,7 +9,7 @@ use crate::transport::stream::{
     SseStreamDecoder, embedded_stream_error, parse_sse_json_event, provider_stream_malformed_error,
     provider_stream_unterminated_error, read_sse_stream, stream_premature_eof_error,
 };
-use crate::types::{Message, ModelTurnResponse};
+use crate::types::{Message, ModelTurnOutcome};
 
 const MALFORMED_STREAM_MESSAGE: &str = "provider Responses stream was malformed";
 
@@ -20,7 +20,7 @@ pub(crate) async fn read_responses_sse_stream(
     config: &ProviderConfig,
     selection: &SelectedModel,
     endpoint: &str,
-) -> ModelTurnResponse {
+) -> ModelTurnOutcome {
     let mut decoder = ResponsesSseDecoder::new(on_event, &config.api_key);
     let result = read_sse_stream(cancellation, response, &mut decoder).await;
     decoder.finish(result, config, selection, endpoint)
@@ -170,7 +170,7 @@ impl<'a> ResponsesSseDecoder<'a> {
         config: &ProviderConfig,
         selection: &SelectedModel,
         endpoint: &str,
-    ) -> ModelTurnResponse {
+    ) -> ModelTurnOutcome {
         let result = result.and_then(|()| {
             let payload = self.terminal_response.take().ok_or_else(|| {
                 stream_premature_eof_error(
@@ -178,17 +178,11 @@ impl<'a> ResponsesSseDecoder<'a> {
                     self.received_event,
                 )
             })?;
-            parse_openai_responses_response(
-                config,
-                payload,
-                &selection.model_name,
-                endpoint,
-                selection.reasoning_variant.clone(),
-            )
+            parse_openai_responses_response(config, payload, &selection.model_name, endpoint)
         });
         match result {
-            Ok(response) => response,
-            Err(error) => ModelTurnResponse::failed(
+            Ok(outcome) => outcome,
+            Err(error) => ModelTurnOutcome::failed(
                 error,
                 Message::assistant(self.text, self.thinking, Vec::new(), None),
             ),
@@ -206,7 +200,7 @@ pub(crate) fn decode_responses_stream_chunks(
     config: &ProviderConfig,
     selection: &SelectedModel,
     endpoint: &str,
-) -> ModelTurnResponse {
+) -> ModelTurnOutcome {
     let mut noop = |_| {};
     let mut decoder = ResponsesSseDecoder::new(&mut noop, &config.api_key);
     let result = crate::transport::stream::drive_sse_decoder_chunks(chunks, &mut decoder);

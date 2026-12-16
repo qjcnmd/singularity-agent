@@ -1,9 +1,8 @@
-import { invoke } from '@tauri-apps/api/core'
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { useEffect, useEffectEvent, useId, useRef, useState, type ClipboardEvent, type Ref } from 'react'
 import { FileText, X } from 'lucide-react'
-import type { ImageAttachment, ImageUpload } from '../protocol'
+import type { ImageAttachment } from '../protocol'
 import { actionOrigin, appStore } from '../appStore'
+import { desktopBridge } from '../desktopBridge'
 import { restoreImage } from '../drafts'
 import { errorMessage } from '../rpcClient'
 import { pathBaseName } from '../workspace'
@@ -23,7 +22,7 @@ export function useAttachmentInput(
   ) => {
     if (startedKey === null) return
     const results = await Promise.allSettled(paths.map(async path => {
-      const image = await invoke<ImageUpload | null>('desktop_read_attachment', { path })
+      const image = await desktopBridge.readAttachment(path)
       return image === null ? path : restoreImage(image)
     }))
     if (appStore.draftKey() !== startedKey || appStore.getSnapshot().selectedWorkspaceRoot !== startedWorkspace) return
@@ -41,7 +40,7 @@ export function useAttachmentInput(
   useEffect(() => {
     let active = true
     let cleaned = false
-    const registration = getCurrentWebviewWindow().onDragDropEvent(({ payload }) => {
+    const registration = desktopBridge.onDragDrop(payload => {
       if (!active || payload.type !== 'drop') return
       const { x, y } = payload.position
       const scale = window.devicePixelRatio
@@ -77,7 +76,7 @@ export function useAttachmentInput(
       const startedKey = appStore.draftKey()
       const startedWorkspace = appStore.getSnapshot().selectedWorkspaceRoot
       if (startedKey === null) return
-      void invoke<string[]>('desktop_pick_files')
+      void desktopBridge.pickFiles()
         .then(paths => receivePaths(paths, startedKey, startedWorkspace))
         .catch(report)
     },

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    ModelConfigurationInput, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput,
+    ModelConfigurationInput, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput, RedactedModel,
     RedactedModelCatalog, RedactedProvider, RedactedWebSearchConfig,
 };
 
@@ -331,10 +331,10 @@ fn catalog_from_data(data: &UserConfigFile) -> RedactedModelCatalog {
             models: provider
                 .models
                 .iter()
-                .map(|(model_id, model)| ModelConfigurationInput {
+                .map(|(model_id, model)| RedactedModel {
                     model_id: model_id.clone(),
-                    max_context_tokens: Some(model.max_context_tokens),
-                    max_output_tokens: Some(model.max_output_tokens),
+                    max_context_tokens: model.max_context_tokens,
+                    max_output_tokens: model.max_output_tokens,
                     reasoning_variants: model.reasoning_variants.clone(),
                 })
                 .collect(),

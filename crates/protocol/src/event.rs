@@ -16,6 +16,8 @@ pub struct TurnErrorDetail {
 pub enum TurnEvent {
     #[serde(rename = "context/loaded")]
     ContextLoaded { context: Vec<crate::ContextModule> },
+    #[serde(rename = "context/invalidated")]
+    ContextInvalidated,
     #[serde(rename = "turn/started")]
     TurnStarted { started_at: String },
     #[serde(rename = "item/updated")]
@@ -42,8 +44,7 @@ pub enum TurnEvent {
     },
     #[serde(rename = "turn/completed")]
     TurnCompleted {
-        status: crate::TurnStatus,
-        manually_stopped: bool,
+        status: crate::TurnCompletionStatus,
         finished_at: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "typescript", ts(optional))]

@@ -25,19 +25,88 @@ pub enum SessionError {
 }
 
 pub(super) type Result<T> = std::result::Result<T, SessionError>;
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactionEntry {
     pub summary: String,
-    #[serde(rename = "firstKeptEntryId", default, skip_serializing_if = "Option::is_none")]
-    pub first_kept_entry_id: Option<String>,
+    #[serde(rename = "firstKeptEntryId")]
+    pub first_kept_entry_id: String,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "metadataType", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionMetadata {
     ThreadSettings { selection: protocol::ModelSelection },
-    DisabledModules { ids: Vec<String> },
     ThreadName { name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BashStatus {
+    Exited { code: i32 },
+    Running,
+    Stopped,
+    Failed,
+    Interrupted,
+}
+
+impl BashStatus {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Exited { code } => format!("exit {code}"),
+            Self::Running => "running".to_string(),
+            Self::Stopped => "stopped".to_string(),
+            Self::Failed => "failed".to_string(),
+            Self::Interrupted => "interrupted".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolDisplayRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_source: Option<protocol::ReadSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<protocol::DiffStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bash_status: Option<BashStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_header: Option<String>,
+}
+
+impl ToolDisplayRecord {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            output,
+            background_task_id,
+            duration_ms,
+            read_source,
+            file_created,
+            diff_stats,
+            spill_path,
+            bash_status,
+            task_header,
+        } = self;
+        output.is_none()
+            && background_task_id.is_none()
+            && duration_ms.is_none()
+            && read_source.is_none()
+            && file_created.is_none()
+            && diff_stats.is_none()
+            && spill_path.is_none()
+            && bash_status.is_none()
+            && task_header.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,22 +123,16 @@ pub enum MessageDisplay {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<protocol::SkillReference>,
     },
+    Tool(ToolDisplayRecord),
     #[serde(rename_all = "camelCase")]
-    Tool {
+    Notification {
+        header: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        background_task_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        read_source: Option<protocol::ReadSource>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_created: Option<bool>,
+        spill_path: Option<String>,
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "recordType", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LedgerRecord {
     BackgroundTaskUpdated {
@@ -85,8 +148,6 @@ pub enum LedgerRecord {
         outcome: TurnStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<protocol::TurnErrorDetail>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        user_stopped: bool,
     },
     #[serde(rename_all = "camelCase")]
     ToolResultsCleared {
@@ -94,7 +155,7 @@ pub enum LedgerRecord {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionEntry {
     Message {
@@ -165,11 +226,18 @@ impl SessionEntry {
     }
 }
 
+const PRIMARY_TEXT_SUFFIX: &str = ":text:0";
+const PRIMARY_THINKING_SUFFIX: &str = ":thinking:0";
+
 pub fn is_streaming_item_of(item_id: &str, message_id: &str) -> bool {
     item_id == message_id
         || item_id
             .strip_prefix(message_id)
-            .is_some_and(|suffix| suffix == ":text:0" || suffix == ":thinking:0")
+            .is_some_and(|suffix| suffix == PRIMARY_TEXT_SUFFIX || suffix == PRIMARY_THINKING_SUFFIX)
+}
+
+pub(super) fn entry_id_from_text_item(item_id: &str) -> &str {
+    item_id.strip_suffix(PRIMARY_TEXT_SUFFIX).unwrap_or(item_id)
 }
 
 pub(crate) fn user_visible_text<'a>(

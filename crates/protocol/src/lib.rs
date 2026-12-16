@@ -9,6 +9,8 @@ mod inspection;
 mod mcp;
 mod question;
 mod rpc;
+#[cfg(test)]
+mod tests;
 mod tool;
 #[cfg(feature = "typescript")]
 pub mod typescript;

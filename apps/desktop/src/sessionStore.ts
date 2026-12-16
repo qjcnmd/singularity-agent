@@ -1,9 +1,8 @@
-import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { desktopBridge } from './desktopBridge'
 import { coalesceTextDelta, reduceUnread, initialSyncState, acceptSessionStart, acceptSessionRead, resetBaseline, reduceStream, pruneStaleSelection, type SyncState, type TextDeltaFrame } from './sync'
 import { loadPersisted, persistedView, type PersistedView } from './viewPersistence'
-import { errorMessage, RpcClient } from './rpcClient'
-import type { SessionReadResult, StreamEnvelope, ThreadSummary, UserQuestionAnswer, SessionStartParams } from './protocol'
+import { errorMessage, RpcClient, type RpcClientHooks } from './rpcClient'
+import type { RpcMethod, SessionReadResult, StreamEnvelope, UserQuestionAnswer, SessionStartParams } from './protocol'
 import { DraftStore, type DraftSnapshot } from './drafts'
 import { retainFileTabs, type FileTab } from './fileTabs'
 import { workspaceKey } from './workspace'
@@ -13,20 +12,26 @@ export type { FileTab } from './fileTabs'
 export const actionOrigin = {
   session: (id: string | null) => `session:${id}`,
   control: (sessionId: string | null, controlId: string) => `control:${sessionId}:${controlId}`,
-  inline: (method: string, id: string | null) => `inline:${method}:${id}`,
+  renameSession: (sessionId: string) => `inline:session.rename:${sessionId}`,
+  deleteSession: (sessionId: string) => `inline:session.delete:${sessionId}`,
+  rewind: (sessionId: string) => `inline:session.rewind:${sessionId}`,
+  removeWorkspace: (workspaceRoot: string) => `inline:workspace.remove:${workspaceRoot}`,
+  saveProvider: (providerId: string) => `inline:model.saveProvider:${providerId}`,
+  removeProvider: (providerId: string) => `inline:model.removeProvider:${providerId}`,
+  webSearch: 'inline:model.saveWebSearch:web',
   directoryPicker: 'directory:picker',
   attachments: 'attachments',
-}
+} as const
 
 export function hasInlineActionError(origin: string): boolean {
   return origin.startsWith('control:') || origin.startsWith('inline:')
 }
 
-export function pendingKey(method: string, origin: string): string {
+export function pendingKey(method: RpcMethod, origin: string): string {
   return `${method}:${origin}`
 }
 
-export function hasPendingMethod(pendingActions: ReadonlySet<string>, methods: readonly string[]): boolean {
+export function hasPendingMethod(pendingActions: ReadonlySet<string>, methods: readonly RpcMethod[]): boolean {
   for (const key of pendingActions) {
     if (methods.some(method => key.startsWith(`${method}:`))) return true
   }
@@ -38,10 +43,10 @@ export interface ActionError {
   message: string
 }
 
-interface SessionLoadState {
-  status: 'idle' | 'loading' | 'error'
-  error: ActionError | null
-}
+export type SessionLoadState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'error'; error: ActionError }
 
 export interface QuestionDraft { itemId: string; index: number; answers: UserQuestionAnswer[] }
 
@@ -67,8 +72,8 @@ export class SessionStore {
     ...initialSyncState(),
     drafts: null,
     questionDrafts: {},
-    bootstrapLoad: { status: 'loading', error: null },
-    sessionLoad: { status: 'idle', error: null },
+    bootstrapLoad: { status: 'loading' },
+    sessionLoad: { status: 'idle' },
     unreadSessions: new Set(),
     pendingActions: new Set(),
     actionErrors: {},
@@ -79,14 +84,12 @@ export class SessionStore {
     filePanelHidden: false,
   }
   private readonly listeners = new Set<() => void>()
+  private readonly cacheInvalidators = new Set<(workspaceRoot?: string) => void>()
   private notification: number | null = null
   private viewSave: ReturnType<typeof setTimeout> | null = null
   private viewWrites = Promise.resolve()
-  readonly transport = new RpcClient(
-    frame => this.onFrame(frame),
-    error => this.onConnectError(error),
-  )
-  protected readonly drafts = new DraftStore(this.transport, drafts => this.patch({ drafts }))
+  readonly transport: RpcClient
+  protected readonly drafts: DraftStore
   private queuedFrames: StreamEnvelope[] = []
   private pendingDelta: TextDeltaFrame | null = null
 
@@ -97,16 +100,30 @@ export class SessionStore {
   protected selectionRequest = 0
   private latestRead: symbol | null = null
 
+  constructor(transportHooks?: RpcClientHooks) {
+    this.transport = new RpcClient(frame => this.onFrame(frame), transportHooks)
+    this.drafts = new DraftStore(this.transport, drafts => this.patch({ drafts }))
+  }
+
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
 
+  onCacheInvalidate(listener: (workspaceRoot?: string) => void): () => void {
+    this.cacheInvalidators.add(listener)
+    return () => this.cacheInvalidators.delete(listener)
+  }
+
+  protected invalidateWorkspaceCaches(workspaceRoot?: string): void {
+    for (const listener of this.cacheInvalidators) listener(workspaceRoot)
+  }
+
   readonly getSnapshot = (): AppState => this.state
 
   start(): void {
-    const flushListener = listen<number>('desktop-flush-persistence', ({ payload: id }) => {
-      void this.flushPersistence().then(() => invoke('desktop_flushed', { id })).catch(() => {})
+    const flushListener = desktopBridge.onFlushPersistence(id => {
+      void this.flushPersistence().then(() => desktopBridge.flushed(id)).catch(() => {})
     }).catch(error => {
       console.error('无法监听工作台持久化请求', error)
       return undefined
@@ -115,7 +132,7 @@ export class SessionStore {
       void flushListener.then(unlisten => unlisten?.())
       void this.flushPersistence()
     })
-    this.transport.start()
+    void this.resync({ reconnect: true })
   }
 
   async flushPersistence(): Promise<void> {
@@ -123,7 +140,7 @@ export class SessionStore {
     await Promise.all([this.drafts.flushAll(), this.viewWrites])
   }
 
-  protected isPending(method: string, origin: string): boolean {
+  protected isPending(method: RpcMethod, origin: string): boolean {
     return this.state.pendingActions.has(pendingKey(method, origin))
   }
 
@@ -149,7 +166,7 @@ export class SessionStore {
       selectedWorkspaceRoot: workspaceRoot,
       selectedSessionId: sessionId,
       session: null,
-      sessionLoad: { status: 'loading', error: null },
+      sessionLoad: { status: 'loading' },
       ...(workspaceChanged ? { filePanelHidden: true } : {}),
     })
     this.saveSelection()
@@ -167,7 +184,7 @@ export class SessionStore {
       selectedWorkspaceRoot: workspaceRoot,
       selectedSessionId: null,
       session: null,
-      sessionLoad: { status: 'idle', error: null },
+      sessionLoad: { status: 'idle' },
       ...(workspaceChanged ? { filePanelHidden: true } : {}),
       ...(collapsed.includes(workspaceRoot)
         ? { sidebarView: { ...this.state.sidebarView, collapsed: collapsed.filter(id => id !== workspaceRoot) } }
@@ -194,23 +211,18 @@ export class SessionStore {
     if (selection === this.selectionRequest) void this.selectSession(started.summary.threadId)
   }
 
-  sessions(): ThreadSummary[] {
-    const workspaceRoot = this.state.selectedWorkspaceRoot
-    return workspaceRoot === null ? [] : this.state.bootstrap?.sessionsByWorkspace[workspaceRoot] ?? []
-  }
-
   private async readSession(sessionId: string): Promise<void> {
     const request = Symbol()
     this.latestRead = request
     const focusSeq = ++this.focusSeq
-    this.patch({ sessionLoad: { status: 'loading', error: null } })
+    this.patch({ sessionLoad: { status: 'loading' } })
     try {
       const session = await this.transport.rpc('session.read', { sessionId, focusSeq })
       if (!this.readIsCurrent(request, sessionId)) return
       this.discardPendingDelta(sessionId)
       const accepted = acceptSessionRead(this.state, session)
       this.applySync(accepted)
-      this.patch({ sessionLoad: { status: 'idle', error: null } })
+      this.patch({ sessionLoad: { status: 'idle' } })
     } catch (error) {
       if (!this.readIsCurrent(request, sessionId)) return
       this.patch({
@@ -243,22 +255,11 @@ export class SessionStore {
     }
   }
 
-  private onConnectError(error: unknown): void {
-    this.connectFailed = true
-    this.patch({
-      bootstrapLoad: {
-        status: 'error',
-        error: { message: errorMessage(error, '无法连接到工作台后端。') },
-      },
-    })
-  }
-
   private readIsCurrent(request: symbol, sessionId: string): boolean {
     return request === this.latestRead && this.state.selectedSessionId === sessionId
   }
 
   private onFrame(frame: StreamEnvelope): void {
-    this.connectFailed = false
     if (this.state.bootstrapLoad.status === 'error') return
     if (this.resyncing !== null || this.latestRead != null || this.bufferingSessionFrames > 0
       || (frame.type !== 'ready' && this.state.bootstrap === null)) {
@@ -298,7 +299,9 @@ export class SessionStore {
     }
     this.commitPendingDelta()
     if (frame.type === 'ready') {
-      void this.resync()
+      if (this.state.bootstrap === null || frame.revision > this.state.revision) {
+        void this.resync()
+      }
       return
     }
     if (frame.type === 'app_read_failed' && frame.revision > this.state.revision) {
@@ -316,16 +319,29 @@ export class SessionStore {
     }
   }
 
-  resync(): Promise<void> {
-    this.commitPendingDelta()
+  resync(options?: { reconnect?: boolean }): Promise<void> {
     if (this.resyncing !== null) return this.resyncing
-    if (this.connectFailed) {
-      this.connectFailed = false
-      this.transport.start()
-    }
-    this.patch({ bootstrapLoad: { status: 'loading', error: null } })
+    const shouldReconnect = options?.reconnect === true || this.connectFailed
+    this.queuedFrames = []
+    this.discardPendingDelta()
+    this.patch({ bootstrapLoad: { status: 'loading' } })
     this.resyncing = (async () => {
       try {
+        if (shouldReconnect) {
+          try {
+            await this.transport.start()
+            this.connectFailed = false
+          } catch (error) {
+            this.connectFailed = true
+            this.patch({
+              bootstrapLoad: {
+                status: 'error',
+                error: { message: errorMessage(error, '无法连接到工作台后端。') },
+              },
+            })
+            return
+          }
+        }
         const bootstrap = await this.transport.rpc('app.bootstrap', {})
         const { drafts, uiPrefs, ...baseline } = bootstrap
         if (this.state.drafts === null) {
@@ -333,15 +349,16 @@ export class SessionStore {
           this.drafts.hydrate(drafts ?? {})
         }
         this.applySync(resetBaseline(baseline))
+        this.invalidateWorkspaceCaches()
         const { selectedSessionId } = this.state
         if (selectedSessionId !== null) {
           await this.readSession(selectedSessionId)
-          this.patch({ bootstrapLoad: { status: 'idle', error: null } })
+          this.patch({ bootstrapLoad: { status: 'idle' } })
         } else {
           this.patch({
             session: null,
-            sessionLoad: { status: 'idle', error: null },
-            bootstrapLoad: { status: 'idle', error: null },
+            sessionLoad: { status: 'idle' },
+            bootstrapLoad: { status: 'idle' },
           })
           this.clearFocus()
         }
@@ -362,7 +379,7 @@ export class SessionStore {
   }
 
   protected async action(
-    method: string,
+    method: RpcMethod,
     origin: string,
     operation: () => Promise<unknown>,
   ): Promise<boolean> {
@@ -440,7 +457,7 @@ export class SessionStore {
         this.selectionRequest += 1
         patch.selectedWorkspaceRoot = pruned.selectedWorkspaceRoot
         patch.selectedSessionId = pruned.selectedSessionId
-        patch.sessionLoad = { status: 'idle', error: null }
+        patch.sessionLoad = { status: 'idle' }
         if (pruned.selectedWorkspaceRoot !== this.state.selectedWorkspaceRoot) {
           patch.filePanelHidden = true
         }

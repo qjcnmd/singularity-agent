@@ -5,12 +5,12 @@ const EffortSlider = lazy(() => import('./EffortSlider').then(module => ({ defau
 import { usePopoverFocus, focusableElements, navigateList } from '../interactions'
 import { sortReasoningVariants, selectedModel } from '../models'
 import { selectedSessionPhase } from '../sessionState'
-import type { ModelSelection, ModelConfigurationInput, RedactedProvider } from '../protocol'
+import type { ModelSelection, RedactedModel, RedactedProvider } from '../protocol'
 import { actionOrigin, appStore, pendingKey, type AppState } from '../appStore'
 
 interface ModelChoice {
   provider: RedactedProvider
-  model: ModelConfigurationInput
+  model: RedactedModel
 }
 
 interface ModelPickerProps {

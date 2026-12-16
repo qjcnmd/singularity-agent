@@ -4,7 +4,7 @@ use model::{ContentBlock, Message, ModelToolCall};
 use protocol::BuiltinToolName;
 
 use super::context::{ActiveTranscript, PairedEntry, context_token_estimate_for, iter_paired_entries};
-use super::format::{LedgerRecord, Result as SessionResult, SessionEntry};
+use super::format::{LedgerRecord, MessageDisplay, Result as SessionResult, SessionEntry};
 use super::ledger::{ProviderAttemptStatus, RequestPurpose};
 use super::manager::{SessionData, SessionManager};
 use crate::shared::{FULL_OUTPUT_PREFIX, is_clearable_tool};
@@ -31,72 +31,21 @@ pub(crate) fn cleared_tool_result_ids(session: &SessionData) -> HashSet<&str> {
     cleared
 }
 
-fn is_background_task_notification(message: &Message) -> bool {
-    matches!(message, Message::Notification { .. })
-        && message.content_text().trim_start().starts_with("<background-task>")
+fn is_background_task_notification(message: &Message, display: Option<&MessageDisplay>) -> bool {
+    matches!(
+        (message, display),
+        (Message::Notification { .. }, Some(MessageDisplay::Notification { .. }))
+    )
 }
 
-fn is_background_task_state(state: &str) -> bool {
-    matches!(state, "running" | "stopped" | "interrupted")
-        || state.starts_with("exited (code ")
-        || state.starts_with("failed: ")
-}
-
-fn is_task_status_line(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("Task ") else {
-        return false;
-    };
-    let Some((id, state)) = rest.split_once(": ") else {
-        return false;
-    };
-    uuid::Uuid::parse_str(id).is_ok() && is_background_task_state(state)
-}
-
-fn tool_task_header(text: &str) -> Option<&str> {
-    let first = text.trim_start().lines().next()?.trim_end_matches('\r');
-    is_task_status_line(first).then_some(first)
-}
-
-fn background_task_header(text: &str) -> Option<&str> {
-    let trimmed = text.trim_start();
-    if !trimmed.starts_with("<background-task>") {
-        return None;
-    }
-    let mut offset = 0usize;
-    for line in trimmed.split_inclusive('\n') {
-        offset += line.len();
-        let content = line.trim_end_matches(['\r', '\n']);
-        if is_task_status_line(content) {
-            return Some(trimmed[..offset].trim_end_matches(['\r', '\n']));
-        }
-    }
-    None
-}
-
-fn cleared_entry_placeholder(text: &str, is_background: bool) -> String {
-    let body = match text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(FULL_OUTPUT_PREFIX))
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) if is_background => format!(
+fn cleared_notification_placeholder(header: &str, spill_path: Option<&str>) -> String {
+    let body = match spill_path.filter(|path| !path.is_empty()) {
+        Some(path) => format!(
             "[Old background task output cleared to free context; use read on the file if needed. {FULL_OUTPUT_PREFIX}{path}]",
         ),
-        Some(path) => format!(
-            "[Old tool result cleared to free context; use read on the file if needed. {FULL_OUTPUT_PREFIX}{path}]",
-        ),
-        None if is_background => CLEARED_BACKGROUND_PLACEHOLDER.to_string(),
-        None => CLEARED_RESULT_PLACEHOLDER.to_string(),
+        None => CLEARED_BACKGROUND_PLACEHOLDER.to_string(),
     };
-    if is_background && let Some(header) = background_task_header(text) {
-        return format!("{header}\n{body}\n</background-task>");
-    }
-    if !is_background && let Some(header) = tool_task_header(text) {
-        return format!("{header}\n{body}");
-    }
-    body
+    format!("{header}\n{body}\n</background-task>")
 }
 
 fn cleared_skill_placeholder(name: &str, path: Option<&str>) -> String {
@@ -149,78 +98,61 @@ fn compact_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn parse_read_line_range(text: &str, args: &serde_json::Value) -> String {
-    let parse_line_no = |line: &str| -> Option<u64> {
-        let (num, _) = line.split_once("| ")?;
-        num.parse::<u64>().ok()
+fn format_read_range(read_source: Option<protocol::ReadSource>) -> String {
+    let Some(source) = read_source.filter(|source| source.line_count > 0) else {
+        return String::new();
     };
-    let first = text.lines().find_map(parse_line_no);
-    let last = text.lines().rev().find_map(parse_line_no);
-    if let (Some(start), Some(end)) = (first, last) {
-        return if start == end {
-            format!(" L{start}")
-        } else {
-            format!(" L{start}-{end}")
-        };
-    }
-    match (
-        args.get("offset").and_then(serde_json::Value::as_u64),
-        args.get("limit").and_then(serde_json::Value::as_u64),
-    ) {
-        (Some(offset), Some(limit)) => {
-            format!(" L{offset}-{}", offset.saturating_add(limit).saturating_sub(1))
-        }
-        (Some(offset), None) => format!(" L{offset}+"),
-        _ => String::new(),
+    let start = source.start_line;
+    let end = start.saturating_add(source.line_count).saturating_sub(1);
+    if start == end {
+        format!(" L{start}")
+    } else {
+        format!(" L{start}-{end}")
     }
 }
 
-fn infer_bash_status(text: &str, is_error: bool) -> String {
-    if let Some(header) = tool_task_header(text)
-        && let Some((_, state)) = header.split_once(": ")
-    {
-        if let Some(code) = state.strip_prefix("exited (code ").and_then(|s| s.strip_suffix(')')) {
-            return format!("exit {code}");
-        }
-        if state.starts_with("failed: ") {
-            return "failed".to_string();
-        }
-        return state.to_string();
-    }
-    if !is_error {
-        return "exit 0".to_string();
-    }
-    for line in text.lines().rev().take(6) {
-        if let Some(rest) = line.trim().strip_prefix("Command exited with code ")
-            && let Some(code) = rest.split_whitespace().next()
-        {
-            return format!("exit {code}");
-        }
-    }
-    "error".to_string()
-}
-
-fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: bool) -> String {
-    let spill_path = text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(FULL_OUTPUT_PREFIX))
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
+fn cleared_tool_placeholder(
+    call: Option<&ModelToolCall>,
+    display: Option<&MessageDisplay>,
+    text_bytes: usize,
+    is_error: bool,
+) -> String {
+    let (read_source, spill_path, bash_status, task_header) = match display {
+        Some(MessageDisplay::Tool(record)) => (
+            record.read_source,
+            record.spill_path.as_deref().filter(|path| !path.is_empty()),
+            record.bash_status,
+            record.task_header.as_deref().filter(|header| !header.is_empty()),
+        ),
+        _ => (None, None, None, None),
+    };
     let Some(call) = call else {
-        return cleared_entry_placeholder(text, false);
+        let body = match spill_path {
+            Some(path) => format!(
+                "[Old tool result cleared to free context; use read on the file if needed. {FULL_OUTPUT_PREFIX}{path}]",
+            ),
+            None => CLEARED_RESULT_PLACEHOLDER.to_string(),
+        };
+        return match task_header {
+            Some(header) => format!("{header}\n{body}"),
+            None => body,
+        };
     };
-    let size = format_cleared_size(text.len());
+    let size = format_cleared_size(text_bytes);
     let arg_str = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
     let mut body = match BuiltinToolName::from_name(&call.tool_name) {
         Some(BuiltinToolName::Read) => {
             let path = arg_str("path").unwrap_or("file");
-            let range = parse_read_line_range(text, &call.arguments);
+            let range = format_read_range(read_source);
             format!("[Cleared read({path}{range}, {size}); re-read if needed]")
         }
         Some(BuiltinToolName::Bash) => {
             let cmd = arg_str("command").map_or_else(|| "command".to_string(), |c| compact_preview(c, 48));
-            let status = infer_bash_status(text, is_error);
+            let status = match bash_status {
+                Some(status) => status.label(),
+                None if is_error => "error".to_string(),
+                None => "exit 0".to_string(),
+            };
             if let Some(path) = spill_path {
                 format!(
                     "[Cleared bash({cmd}, {status}, {size}); re-run or read file if needed. {FULL_OUTPUT_PREFIX}{path}]",
@@ -280,20 +212,24 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
             }
         }
     };
-    if let Some(header) = tool_task_header(text) {
+    if let Some(header) = task_header {
         body = format!("{header}\n{body}");
     }
     body
 }
 
-pub(super) fn cleared_entry_message(message: &Message, call: Option<&ModelToolCall>) -> Option<Message> {
+pub(super) fn cleared_entry_message(
+    message: &Message,
+    display: Option<&MessageDisplay>,
+    call: Option<&ModelToolCall>,
+) -> Option<Message> {
     match message {
         Message::ToolResult { tool_call_id, is_error, .. } => {
             let text = message.content_text();
             let placeholder = if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(&text) {
                 cleared_skill_placeholder(name, path)
             } else {
-                cleared_tool_placeholder(call, &text, *is_error)
+                cleared_tool_placeholder(call, display, text.len(), *is_error)
             };
             Some(Message::ToolResult {
                 content: vec![ContentBlock::text(placeholder)],
@@ -301,11 +237,14 @@ pub(super) fn cleared_entry_message(message: &Message, call: Option<&ModelToolCa
                 is_error: *is_error,
             })
         }
-        Message::Notification { .. } if is_background_task_notification(message) => {
+        Message::Notification { .. } => {
+            let Some(MessageDisplay::Notification { header, spill_path }) = display else {
+                return None;
+            };
             Some(Message::Notification {
-                content: vec![ContentBlock::text(cleared_entry_placeholder(
-                    &message.content_text(),
-                    true,
+                content: vec![ContentBlock::text(cleared_notification_placeholder(
+                    header,
+                    spill_path.as_deref(),
                 ))],
             })
         }
@@ -347,8 +286,9 @@ fn collect_clearable_candidates<'a>(entries: &[&'a SessionEntry]) -> Vec<(&'a st
     let mut candidates: Vec<(&str, &Message)> = Vec::new();
     for item in iter_paired_entries(entries.iter().copied()) {
         match item {
-            PairedEntry::Single(SessionEntry::Message { id, message, .. })
-                if is_background_task_notification(message) || user_injected_skill_bytes(message) > 0 =>
+            PairedEntry::Single(SessionEntry::Message { id, message, display, .. })
+                if is_background_task_notification(message, display.as_ref())
+                    || user_injected_skill_bytes(message) > 0 =>
             {
                 candidates.push((id.as_str(), message));
             }

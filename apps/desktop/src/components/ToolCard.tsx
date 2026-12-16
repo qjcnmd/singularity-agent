@@ -4,12 +4,21 @@ import { appStore } from '../appStore'
 import { factStatusText } from '../copy'
 import { useSelectionGuard } from '../interactions'
 import { sessionBackgroundTasks } from '../sessionState'
-import { formatTurnDuration, parseDiffSummary, toolDisplay } from '../timeline'
+import { formatTurnDuration, toolDisplay } from '../timeline'
 import { parseTodos } from '../todos'
-import { getToolSpec, type ToolArgRecord, type ToolIconKind, type ToolSpec } from '../toolCatalog'
+import {
+  asRecord,
+  firstLine,
+  getToolSpec,
+  parseQuestionAnswers,
+  parseQuestionArgs,
+  type QuestionPromptItem,
+  type ToolIconKind,
+  type ToolSpec,
+} from '../toolCatalog'
 import { displayPath, workspaceRelativePath } from '../workspace'
 import { routeWorkspaceFileOrDiff } from '../workspaceChanges'
-import type { HistoryItem, ReadSource, ToolStatus, UserQuestion, UserQuestionAnswer, VisibleBackgroundTask } from '../protocol'
+import type { HistoryItem, ReadSource, ToolStatus, TurnStatus, VisibleBackgroundTask } from '../protocol'
 import { CommandOutput } from './CommandOutput'
 import { Disclosure } from './Disclosure'
 import { EditDiff } from './EditDiff'
@@ -84,7 +93,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
     : undefined
   const isBashCommand = spec?.specialOutput === 'command' && !isTaskAction && argument !== null
   const diffCounts = spec?.diffOutput && shown.status === 'completed' && !shown.result?.isError
-    ? parseDiffSummary(firstLine(shown.result?.output ?? ''))
+    ? shown.result?.diffStats ?? null
     : null
 
   return (
@@ -115,18 +124,12 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   )
 }
 
-function QuestionAnswers({ questions, output }: { questions?: UserQuestion[]; output: string }) {
-  let parsed: { answers?: unknown }
-  try {
-    parsed = JSON.parse(output) as { answers?: unknown }
-  } catch {
-    return <pre><code>{output}</code></pre>
-  }
-  const answers = Array.isArray(parsed?.answers) ? parsed.answers as UserQuestionAnswer[] : null
+function QuestionAnswers({ questions, output }: { questions: QuestionPromptItem[]; output: string }) {
+  const answers = parseQuestionAnswers(output)
   if (!answers) return <pre><code>{output}</code></pre>
   return <div>
     {answers.map((answer, index) => {
-      const question = questions?.find(value => value.id === answer.id)
+      const question = questions.find(value => value.id === answer.id)
       const text = answer.text.trim()
       const reply = answer.skipped ? '跳过' : [...answer.selected, ...(text ? [text] : [])].join('、')
       return <div key={index} className="question-answer-result">
@@ -145,7 +148,7 @@ function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
   const displayJson = (key: string, value: unknown) => background && (key === 'taskId' || key === 'task_id') ? undefined : value
   const parameters = JSON.stringify(input, displayJson, 2)
   if (spec?.specialOutput === 'question' && fact.status === 'completed' && fact.result) {
-    return <QuestionAnswers questions={(input as { questions?: UserQuestion[] })?.questions} output={fact.result.output} />
+    return <QuestionAnswers questions={parseQuestionArgs(input)} output={fact.result.output} />
   }
   if (spec?.specialOutput === 'todo' && fact.status !== 'failed') {
     const todos = parseTodos(input)
@@ -163,7 +166,7 @@ function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
   }
   if (spec?.diffOutput && filePath !== null && fact.status === 'completed') {
     const relPath = workspaceRelativePath(filePath, cwd)
-    return <EditDiff path={filePath} output={output} onOpenFile={() => {
+    return <EditDiff path={filePath} output={output} diffStats={fact.result?.diffStats} onOpenFile={() => {
       routeWorkspaceFileOrDiff(
         cwd,
         relPath,
@@ -205,7 +208,7 @@ function ToolSection({ label, children }: { label: string; children: ReactNode }
   </section>
 }
 
-export function stepToneClass(status: ToolStatus): string {
+export function stepToneClass(status: ToolStatus | TurnStatus): string {
   if (status === 'running') return 'is-running'
   if (status === 'completed') return 'is-completed'
   return 'is-faint'
@@ -214,7 +217,7 @@ export function stepToneClass(status: ToolStatus): string {
 export function StepText({ title, summary, status, role }: {
   title: string
   summary?: string
-  status: ToolStatus
+  status: ToolStatus | TurnStatus
   role?: 'status'
 }) {
   return (
@@ -223,14 +226,6 @@ export function StepText({ title, summary, status, role }: {
       {summary ? <span className="step-summary">{summary}</span> : null}
     </span>
   )
-}
-
-function firstLine(text: string): string {
-  return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
-}
-
-function asRecord(value: unknown): ToolArgRecord {
-  return typeof value === 'object' && value !== null ? value as ToolArgRecord : {}
 }
 
 function readOutputLines(text: string, source: ReadSource): Array<{ text: string; number?: number }> {

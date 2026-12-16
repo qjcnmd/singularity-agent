@@ -22,7 +22,7 @@ export type ContextModule = { id: string, group: ContextGroup, label: string, de
 
 export type ContextUsage = { used: number, capacity: number, };
 
-export type DirectoryPickResult = { path: string | null, };
+export type DiffStats = { added: number, deleted: number, truncated: boolean, };
 
 export type DiscoverModelsParams = { providerId: string, apiProtocol: ProviderApiProtocol, baseUrl: string, apiKey?: string | null, };
 
@@ -44,7 +44,7 @@ export type InstructionsSaveParams = { workspaceRoot: string | null, content: st
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
-export type McpConnectionStatus = "not_connected" | "connecting" | "connected" | "failed";
+export type McpConnectionState = { "status": "not_connected" } | { "status": "connecting" } | { "status": "connected", tools: Array<McpToolInfo>, } | { "status": "failed", error: string, };
 
 export type McpListParams = { workspaceRoot: string | null, };
 
@@ -54,7 +54,7 @@ export type McpServerInput = { serverId: string, startupTimeoutSec: number, tool
 
 export type McpServerParams = { serverId: string, workspaceRoot: string | null, };
 
-export type McpServerState = { server: McpServerInput, status: McpConnectionStatus, error: string | null, tools: Array<McpToolInfo>, };
+export type McpServerState = { server: McpServerInput, connection: McpConnectionState, };
 
 export type McpToolInfo = { name: string, description: string, };
 
@@ -84,9 +84,11 @@ export type QuestionAnswerParams = { sessionId: string, itemId: string, answers:
 
 export type ReadSource = { startLine: number, lineCount: number, };
 
+export type RedactedModel = { modelId: string, maxContextTokens: number, maxOutputTokens: number, reasoningVariants: Array<string> | null, };
+
 export type RedactedModelCatalog = { error: string | null, defaultSelection: ModelSelection | null, providers: Array<RedactedProvider>, webSearch: RedactedWebSearchConfig, };
 
-export type RedactedProvider = { apiProtocol: ProviderApiProtocol, providerId: string, displayName: string | null, baseUrl: string, credentialConfigured: boolean, models: Array<ModelConfigurationInput>, };
+export type RedactedProvider = { apiProtocol: ProviderApiProtocol, providerId: string, displayName: string | null, baseUrl: string, credentialConfigured: boolean, models: Array<RedactedModel>, };
 
 export type RedactedWebSearchConfig = { baseUrl: string, credentialConfigured: boolean, };
 
@@ -112,11 +114,7 @@ export type SessionFocusParams = { sessionId: string | null, focusSeq?: number, 
 
 export type SessionImageParams = { sessionId: string, imageId: string, };
 
-export type SessionModelUsage = { ttftMs: number, ttftRequests: number, inputTokens: number, cachedInputTokens: number, totalTokens: number, decodeTokens: number, decodeMs: number, cacheUsageComplete: boolean,
-/**
- * 是否有请求上报了用量；为 false 时 Token 数都是 0，不代表没有消耗。
- */
-usagePresent: boolean, };
+export type SessionModelUsage = { ttftMs: number, ttftRequests: number, decodeTokens: number, decodeMs: number, tokens: TokenUsageSummary | null, };
 
 export type SessionOperation = "turn" | "compaction";
 
@@ -162,19 +160,27 @@ export type TextDocument = { path: string, content: string, };
 
 export type ThreadHistory = { summary: ThreadSummary, turns: Array<ThreadTurn>, };
 
-export type ThreadSummary = { threadId: string, cwd: string, createdAt: string, updatedAt: string, title: string | null, status: TurnStatus | null, manuallyStopped: boolean, };
+export type ThreadSummary = { threadId: string, cwd: string, createdAt: string, updatedAt: string, title: string | null, status: TurnStatus | null, };
 
-export type ThreadTurn = { startedAt: string, finishedAt?: string, turnId: string, status: TurnStatus, manuallyStopped: boolean, error?: TurnErrorDetail, items: Array<HistoryItem>, stats?: SessionModelUsage, };
+export type ThreadTurn = { startedAt: string, finishedAt?: string, turnId: string, status: TurnStatus, error?: TurnErrorDetail, items: Array<HistoryItem>, stats?: SessionModelUsage, };
 
-export type ToolResult = { output: string, backgroundTaskId?: string, images?: Array<ImageAttachment>, readSource?: ReadSource, fileCreated?: boolean, isError: boolean, durationMs?: number, };
+export type TokenUsageSummary = { inputTokens: number,
+/**
+ * `Some(n)` 仅当所有上报用量的请求都报告了缓存命中数；任一请求未上报时为 `None`。
+ */
+cachedInputTokens: number | null, totalTokens: number, };
+
+export type ToolResult = { output: string, backgroundTaskId?: string, images?: Array<ImageAttachment>, readSource?: ReadSource, fileCreated?: boolean, diffStats?: DiffStats, isError: boolean, durationMs?: number, };
 
 export type ToolStatus = "pending" | "running" | "completed" | "failed" | "interrupted";
 
+export type TurnCompletionStatus = "completed" | "stopped" | "interrupted";
+
 export type TurnErrorDetail = { message: string, itemId?: string, };
 
-export type TurnEventEnvelope = { turnId: string | null, phase: SessionPhase, } & ({ "method": "context/loaded", "params": { context: Array<ContextModule>, } } | { "method": "turn/started", "params": { startedAt: string, } } | { "method": "item/updated", "params": { item: HistoryItem, } } | { "method": "item/textDelta", "params": { itemId: string, thinking: boolean, delta: string, } } | { "method": "message/finished", "params": { messageId: string, items: Array<HistoryItem>, } } | { "method": "message/discarded", "params": { messageId: string, } } | { "method": "tool/output", "params": { itemId: string, output: string, } } | { "method": "tool/finished", "params": { itemId: string, result: ToolResult, } } | { "method": "turn/completed", "params": { status: TurnStatus, manuallyStopped: boolean, finishedAt: string, stats?: SessionModelUsage, } } | { "method": "turn/error", "params": { error: TurnErrorDetail, finishedAt: string, stats?: SessionModelUsage, } });
+export type TurnEventEnvelope = { turnId: string | null, phase: SessionPhase, } & ({ "method": "context/loaded", "params": { context: Array<ContextModule>, } } | { "method": "context/invalidated" } | { "method": "turn/started", "params": { startedAt: string, } } | { "method": "item/updated", "params": { item: HistoryItem, } } | { "method": "item/textDelta", "params": { itemId: string, thinking: boolean, delta: string, } } | { "method": "message/finished", "params": { messageId: string, items: Array<HistoryItem>, } } | { "method": "message/discarded", "params": { messageId: string, } } | { "method": "tool/output", "params": { itemId: string, output: string, } } | { "method": "tool/finished", "params": { itemId: string, result: ToolResult, } } | { "method": "turn/completed", "params": { status: TurnCompletionStatus, finishedAt: string, stats?: SessionModelUsage, } } | { "method": "turn/error", "params": { error: TurnErrorDetail, finishedAt: string, stats?: SessionModelUsage, } });
 
-export type TurnStatus = "running" | "completed" | "failed" | "interrupted";
+export type TurnStatus = "running" | "completed" | "failed" | "stopped" | "interrupted";
 
 export type UpdateSettingsParams = { sessionId: string, selection: ModelSelection, };
 
@@ -199,7 +205,6 @@ export interface RpcContract {
   "app.saveDraft": { params: SaveDraftParams; result: null }
   "app.removeDrafts": { params: RemoveDraftsParams; result: null }
   "app.savePrefs": { params: SavePrefsParams; result: null }
-  "directory.pick": { params: EmptyParams; result: DirectoryPickResult }
   "file.read": { params: FileReadParams; result: TextDocument }
   "skills.list": { params: SkillsListParams; result: SkillCatalog }
   "instructions.read": { params: InstructionsReadParams; result: TextDocument }

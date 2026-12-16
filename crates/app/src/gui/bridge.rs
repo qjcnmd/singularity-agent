@@ -2,10 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use protocol::{
-    DirectoryPickResult, RpcError, RpcRequest, RpcResponse, StreamEnvelope, StreamEvent, TurnEvent,
-    TypedRpcRequest,
-};
+use protocol::{RpcError, RpcRequest, RpcResponse, StreamEnvelope, StreamEvent, TurnEvent};
 use serde_json::value::RawValue;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc, oneshot};
@@ -134,7 +131,6 @@ impl<'de> serde::Deserialize<'de> for ParsedRpcRequest {
 #[tauri::command]
 pub(super) async fn desktop_rpc(
     state: State<'_, Bridge>,
-    window: WebviewWindow,
     request: ParsedRpcRequest,
 ) -> Result<RpcResponse<Box<RawValue>>, String> {
     let request = match request {
@@ -146,27 +142,13 @@ pub(super) async fn desktop_rpc(
             error: RpcError::new("工作台正在退出。")
         });
     }
-    let response = match request.into_typed() {
-        TypedRpcRequest::DirectoryPick(_, reply) => {
-            let path = rfd::AsyncFileDialog::new()
-                .set_parent(&window)
-                .set_title("选择工作区文件夹")
-                .pick_folder()
-                .await
-                .map(|file| file.path().to_string_lossy().into_owned());
-            Ok(rpc::encode(&reply.encode(DirectoryPickResult { path })))
-        }
-        other => {
-            let _accepted = state.requests.read().await;
-            if state.shutdown.is_cancelled() {
-                return Ok(RpcResponse::Error {
-                    error: RpcError::new("工作台正在退出。")
-                });
-            }
-            rpc::handle_typed(&state.server, other, &state.shutdown).await
-        }
-    };
-    Ok(match response {
+    let _accepted = state.requests.read().await;
+    if state.shutdown.is_cancelled() {
+        return Ok(RpcResponse::Error {
+            error: RpcError::new("工作台正在退出。")
+        });
+    }
+    Ok(match rpc::handle(&state.server, request, &state.shutdown).await {
         Ok(result) => RpcResponse::Success { result },
         Err(error) => RpcResponse::Error { error },
     })
@@ -299,7 +281,10 @@ fn text_delta_len(frame: &StreamEnvelope) -> Option<usize> {
     }
 }
 
-fn try_coalesce_text_delta(base: &mut StreamEnvelope, next: StreamEnvelope) -> Option<StreamEnvelope> {
+pub(super) fn try_coalesce_text_delta(
+    base: &mut StreamEnvelope,
+    next: StreamEnvelope,
+) -> Option<StreamEnvelope> {
     let can_merge = match (&base.event, &next.event) {
         (
             StreamEvent::TurnEvent {

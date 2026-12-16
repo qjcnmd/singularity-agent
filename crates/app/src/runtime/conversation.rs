@@ -3,14 +3,16 @@ mod actor;
 mod background;
 mod lifecycle;
 mod state;
+#[cfg(test)]
+mod tests;
 mod turn;
 mod view;
 
 use self::actor::{ConversationResources, SessionActor};
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use agent::agent::{SessionHandles, SteeringInboxHandle, UserInput};
 use agent::session::{SessionError, SessionWriter};
@@ -61,7 +63,9 @@ enum SessionCommand {
         context_window: u64,
         reply: oneshot::Sender<Result<(), ConversationError>>,
     },
-    InvalidatePrefix,
+    InvalidatePrefix {
+        catalog: Option<Arc<protocol::RedactedModelCatalog>>,
+    },
     Rewind {
         message_id: String,
         message: protocol::MessageInput,
@@ -101,7 +105,6 @@ enum SessionCommand {
 enum Command {
     Domain(SessionCommand),
     Internal(Action),
-    InternalOrdered(Action),
 }
 
 type Mailbox = mpsc::UnboundedSender<Command>;
@@ -149,13 +152,11 @@ impl Conversation {
         let initial_revision = context.hub.revision();
         let data = session.data();
         let model = data.latest_selection().clone();
-        let summary = data.summary().clone();
         let thread_id = data.session_id().to_owned();
         let cwd = data.cwd_string();
         let disabled_modules = data.disabled_modules();
-        let usage = crate::runtime::history::session_usage(data.entries());
         let context_window = context.models.context_window(&model);
-        let context_usage = crate::runtime::history::context_usage(data.entries(), &model, context_window);
+        let initial_view = view::ConversationView::from_session(data, initial_revision);
         let writer = SessionWriter::new(session);
         let steering_inbox = SteeringInboxHandle::default();
         let (mailbox, receiver) = mpsc::unbounded_channel();
@@ -189,7 +190,6 @@ impl Conversation {
             disabled_modules,
             home: context.home,
             handles,
-            history_cache: Mutex::new(crate::runtime::history::HistoryProjector::default()),
             steering_inbox,
             interactive_ui: context.interactive_ui,
         });
@@ -201,7 +201,7 @@ impl Conversation {
             mailbox.clone(),
             Arc::clone(&evictable),
             state::ConversationState::new(model, context_window),
-            view::ConversationView::new(summary, usage, context_usage, initial_revision),
+            initial_view,
         );
         tokio::spawn(actor.run(receiver));
         Arc::new(Self {
@@ -292,8 +292,8 @@ impl Conversation {
             .await?
     }
 
-    pub(crate) fn invalidate_prefix(&self) {
-        let _ = self.mailbox.send(Command::Domain(SessionCommand::InvalidatePrefix));
+    pub(crate) fn invalidate_prefix(&self, catalog: Option<Arc<protocol::RedactedModelCatalog>>) {
+        let _ = self.mailbox.send(Command::Domain(SessionCommand::InvalidatePrefix { catalog }));
     }
 
     pub(crate) async fn rewind(

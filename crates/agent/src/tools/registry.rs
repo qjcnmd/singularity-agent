@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -48,8 +48,10 @@ pub(crate) enum ToolOutcomeMeta {
     #[default]
     Plain,
     Read(protocol::ReadSource),
+    Edited(protocol::DiffStats),
     Written {
         file_created: bool,
+        diff_stats: protocol::DiffStats,
     },
     Background,
 }
@@ -60,10 +62,18 @@ enum ToolOutcome {
     Error,
 }
 
+#[derive(Debug, Default)]
+struct ToolClearingMeta {
+    spill_path: Option<String>,
+    bash_status: Option<crate::session::BashStatus>,
+    task_header: Option<String>,
+}
+
 #[derive(Debug)]
 pub(crate) struct ToolExecution {
     content: String,
     display: Option<Box<ToolDisplay>>,
+    clearing: Option<Box<ToolClearingMeta>>,
     images: Vec<crate::image::InputImage>,
     outcome: ToolOutcome,
     duration_ms: Option<u64>,
@@ -80,6 +90,7 @@ impl ToolExecution {
         Self {
             content: content.into(),
             display: None,
+            clearing: None,
             images: Vec::new(),
             outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
             duration_ms: None,
@@ -90,6 +101,7 @@ impl ToolExecution {
         Self {
             content: content.into(),
             display: None,
+            clearing: None,
             images: Vec::new(),
             outcome: ToolOutcome::Error,
             duration_ms: None,
@@ -106,6 +118,27 @@ impl ToolExecution {
         self
     }
 
+    pub(crate) fn with_spill_path(mut self, spill_path: Option<String>) -> Self {
+        self.set_spill_path(spill_path);
+        self
+    }
+
+    pub(crate) fn set_spill_path(&mut self, spill_path: Option<String>) {
+        if let Some(path) = spill_path {
+            self.clearing.get_or_insert_with(Default::default).spill_path = Some(path);
+        }
+    }
+
+    pub(crate) fn with_bash_status(mut self, status: crate::session::BashStatus) -> Self {
+        self.clearing.get_or_insert_with(Default::default).bash_status = Some(status);
+        self
+    }
+
+    pub(crate) fn with_task_header(mut self, header: String) -> Self {
+        self.clearing.get_or_insert_with(Default::default).task_header = Some(header);
+        self
+    }
+
     pub(crate) fn with_read_source(mut self, source: protocol::ReadSource) -> Self {
         if !self.is_error() {
             self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Read(source));
@@ -113,9 +146,16 @@ impl ToolExecution {
         self
     }
 
-    pub(crate) fn with_file_created(mut self, file_created: bool) -> Self {
+    pub(crate) fn with_diff_stats(mut self, diff_stats: protocol::DiffStats) -> Self {
         if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created });
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Edited(diff_stats));
+        }
+        self
+    }
+
+    pub(crate) fn with_write_outcome(mut self, file_created: bool, diff_stats: protocol::DiffStats) -> Self {
+        if !self.is_error() {
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, diff_stats });
         }
         self
     }
@@ -175,6 +215,18 @@ impl ToolExecution {
         self.duration_ms
     }
 
+    pub(crate) fn spill_path(&self) -> Option<&str> {
+        self.clearing.as_deref().and_then(|meta| meta.spill_path.as_deref())
+    }
+
+    pub(crate) fn bash_status(&self) -> Option<crate::session::BashStatus> {
+        self.clearing.as_deref().and_then(|meta| meta.bash_status)
+    }
+
+    pub(crate) fn task_header(&self) -> Option<&str> {
+        self.clearing.as_deref().and_then(|meta| meta.task_header.as_deref())
+    }
+
     pub(crate) fn read_source(&self) -> Option<protocol::ReadSource> {
         match self.outcome {
             ToolOutcome::Ok(ToolOutcomeMeta::Read(source)) => Some(source),
@@ -184,7 +236,16 @@ impl ToolExecution {
 
     pub(crate) fn file_created(&self) -> Option<bool> {
         match self.outcome {
-            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created }) => Some(file_created),
+            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, .. }) => Some(file_created),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn diff_stats(&self) -> Option<protocol::DiffStats> {
+        match self.outcome {
+            ToolOutcome::Ok(
+                ToolOutcomeMeta::Edited(diff_stats) | ToolOutcomeMeta::Written { diff_stats, .. },
+            ) => Some(diff_stats),
             _ => None,
         }
     }
@@ -202,12 +263,12 @@ pub(crate) struct ToolContext {
     pub file_reads: Arc<super::FileReadTracker>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolConcurrency {
     Parallel,
     PathRead(String),
     WorkspaceRead,
-    PathWrite(Vec<String>),
+    PathWrite(String),
     Serial,
     GlobalBarrier,
 }
@@ -300,8 +361,8 @@ impl WorkerTool {
                     ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path))
                 }
             }
-            Self::Edit(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
-            Self::Write(args) => ToolConcurrency::PathWrite(vec![normalized_path_key(cwd, &args.path)]),
+            Self::Edit(args) => ToolConcurrency::PathWrite(normalized_path_key(cwd, &args.path)),
+            Self::Write(args) => ToolConcurrency::PathWrite(normalized_path_key(cwd, &args.path)),
             Self::Grep(_) | Self::Glob(_) => ToolConcurrency::WorkspaceRead,
             Self::Todo(_) => ToolConcurrency::Serial,
             Self::Skill(_, _) | Self::McpSchema(_) | Self::WebSearch(_, _) | Self::WebFetch(_, _) => {
@@ -360,56 +421,64 @@ impl WorkerTool {
 
 pub(crate) const ABORTED_MESSAGE: &str = "Operation aborted";
 
-type ToolParser = fn(&Value) -> Result<DispatchedTool, ToolExecution>;
-
-pub(crate) type BuiltinTool = (ToolDefinition, ToolParser);
-
-macro_rules! builtin_tool {
-    ($fn_name:ident, $spec:path, worker $variant:ident) => {
-        pub(crate) fn $fn_name() -> BuiltinTool {
-            ($spec(), |args| {
-                deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::$variant(args)))
-            })
-        }
-    };
-    ($fn_name:ident, $spec:path, validated $args:ty => worker $variant:ident) => {
-        pub(crate) fn $fn_name() -> BuiltinTool {
-            ($spec(), |args| {
-                deserialize_args_or_error::<$args>(args)?
-                    .validate()
-                    .map(|args| DispatchedTool::Worker(WorkerTool::$variant(args)))
-            })
-        }
-    };
-    ($fn_name:ident, $spec:path, validated $args:ty => control) => {
-        pub(crate) fn $fn_name() -> BuiltinTool {
-            ($spec(), |args| {
-                deserialize_args_or_error::<$args>(args)?.validate().map(DispatchedTool::Control)
-            })
-        }
-    };
+pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
+    match tool {
+        BuiltinToolName::Bash => bash::spec(),
+        BuiltinToolName::Read => read::spec(),
+        BuiltinToolName::Grep => grep::spec(),
+        BuiltinToolName::Glob => glob::spec(),
+        BuiltinToolName::Edit => edit::spec(),
+        BuiltinToolName::Write => write::spec(),
+        BuiltinToolName::Todo => todo::spec(),
+        BuiltinToolName::AskUserQuestion => super::question::spec(),
+        BuiltinToolName::Skill => skill::spec(),
+        BuiltinToolName::WebSearch => web::search_spec(),
+        BuiltinToolName::WebFetch => web::fetch_spec(),
+        BuiltinToolName::McpSchema => mcp::schema_spec(),
+        BuiltinToolName::McpCall => mcp::call_spec(),
+    }
 }
 
-builtin_tool!(bash_tool, bash::spec, validated bash::BashArgs => worker Bash);
-builtin_tool!(read_tool, read::spec, worker Read);
-builtin_tool!(grep_tool, grep::spec, validated grep::GrepArgs => worker Grep);
-builtin_tool!(glob_tool, glob::spec, validated glob::GlobArgs => worker Glob);
-builtin_tool!(edit_tool, edit::spec, worker Edit);
-builtin_tool!(write_tool, write::spec, worker Write);
-builtin_tool!(question_tool, super::question::spec, validated super::question::QuestionArgs => control);
-builtin_tool!(todo_tool, todo::spec, validated todo::TodoArgs => worker Todo);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinToolGroup {
+    Static { interactive_only: bool },
+    Web,
+    Skills,
+    Mcp,
+}
+
+pub(crate) const fn tool_group(tool: BuiltinToolName) -> BuiltinToolGroup {
+    match tool {
+        BuiltinToolName::Bash
+        | BuiltinToolName::Read
+        | BuiltinToolName::Grep
+        | BuiltinToolName::Glob
+        | BuiltinToolName::Edit
+        | BuiltinToolName::Write => BuiltinToolGroup::Static { interactive_only: false },
+        BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion => {
+            BuiltinToolGroup::Static { interactive_only: true }
+        }
+        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolGroup::Web,
+        BuiltinToolName::Skill => BuiltinToolGroup::Skills,
+        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolGroup::Mcp,
+    }
+}
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolRegistrySnapshot {
-    tools: Vec<BuiltinTool>,
+    enabled_static: BTreeSet<BuiltinToolName>,
     mcp_servers: BTreeMap<String, Vec<McpTool>>,
     skills: Option<Arc<SkillCatalog>>,
     web: Option<Arc<model::WebSearchAccess>>,
 }
 
 impl ToolRegistrySnapshot {
-    pub(crate) fn add_builtin(&mut self, tools: impl IntoIterator<Item = BuiltinTool>) {
-        self.tools.extend(tools);
+    pub(crate) fn enable_static(&mut self, tool: BuiltinToolName) {
+        let is_static = matches!(tool_group(tool), BuiltinToolGroup::Static { .. });
+        debug_assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
+        if is_static {
+            self.enabled_static.insert(tool);
+        }
     }
 
     pub(crate) fn set_skills(&mut self, catalog: Arc<SkillCatalog>) {
@@ -426,41 +495,61 @@ impl ToolRegistrySnapshot {
         }
     }
 
+    pub(crate) fn is_enabled(&self, tool: BuiltinToolName) -> bool {
+        match tool_group(tool) {
+            BuiltinToolGroup::Static { .. } => self.enabled_static.contains(&tool),
+            BuiltinToolGroup::Skills => self.skills.is_some(),
+            BuiltinToolGroup::Web => self.web.is_some(),
+            BuiltinToolGroup::Mcp => !self.mcp_servers.is_empty(),
+        }
+    }
+
     pub(crate) fn provider_schemas(&self) -> Vec<ToolDefinition> {
-        let web_tools =
-            self.web.as_ref().map(|_| [web::search_spec(), web::fetch_spec()]).into_iter().flatten();
-        let mcp_proxies = (!self.mcp_servers.is_empty())
-            .then(|| [mcp::schema_spec(), mcp::call_spec()])
-            .into_iter()
-            .flatten();
-        self.tools
+        BuiltinToolName::ALL
             .iter()
-            .map(|(schema, _)| schema.clone())
-            .chain(web_tools)
-            .chain(self.skills.iter().map(|_| skill::spec()))
-            .chain(mcp_proxies)
+            .copied()
+            .filter(|&tool| self.is_enabled(tool))
+            .map(tool_schema)
             .collect()
     }
 
     pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<DispatchedTool, ToolExecution> {
         let unknown = || error_result(format!("tool execution failed: unknown tool: {name}"));
         let tool_name = BuiltinToolName::from_name(name).ok_or_else(unknown)?;
+        if !self.is_enabled(tool_name) {
+            return Err(unknown());
+        }
         match tool_name {
-            BuiltinToolName::McpSchema => {
-                if self.mcp_servers.is_empty() {
-                    return Err(unknown());
-                }
-                let args: mcp::McpSchemaArgs = deserialize_args_or_error(args)?;
-                let tools = mcp::lookup_tools(&self.mcp_servers, &args.server, &args.tools)?;
-                Ok(DispatchedTool::Worker(WorkerTool::McpSchema(tools)))
+            BuiltinToolName::Bash => deserialize_args_or_error::<bash::BashArgs>(args)?
+                .validate()
+                .map(|args| DispatchedTool::Worker(WorkerTool::Bash(args))),
+            BuiltinToolName::Read => {
+                deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::Read(args)))
             }
-            BuiltinToolName::McpCall => {
-                if self.mcp_servers.is_empty() {
-                    return Err(unknown());
-                }
-                let args: mcp::McpCallArgs = deserialize_args_or_error(args)?;
-                let tool = mcp::lookup_tool(&self.mcp_servers, &args.server, &args.tool)?;
-                Ok(DispatchedTool::Worker(WorkerTool::Mcp(tool.clone(), args.arguments)))
+            BuiltinToolName::Grep => deserialize_args_or_error::<grep::GrepArgs>(args)?
+                .validate()
+                .map(|args| DispatchedTool::Worker(WorkerTool::Grep(args))),
+            BuiltinToolName::Glob => deserialize_args_or_error::<glob::GlobArgs>(args)?
+                .validate()
+                .map(|args| DispatchedTool::Worker(WorkerTool::Glob(args))),
+            BuiltinToolName::Edit => {
+                deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::Edit(args)))
+            }
+            BuiltinToolName::Write => {
+                deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::Write(args)))
+            }
+            BuiltinToolName::Todo => deserialize_args_or_error::<todo::TodoArgs>(args)?
+                .validate()
+                .map(|args| DispatchedTool::Worker(WorkerTool::Todo(args))),
+            BuiltinToolName::AskUserQuestion => {
+                deserialize_args_or_error::<super::question::QuestionArgs>(args)?
+                    .validate()
+                    .map(DispatchedTool::Control)
+            }
+            BuiltinToolName::Skill => {
+                let catalog = self.skills.as_ref().ok_or_else(unknown)?;
+                deserialize_args_or_error(args)
+                    .map(|args| DispatchedTool::Worker(WorkerTool::Skill(args, Arc::clone(catalog))))
             }
             BuiltinToolName::WebSearch => {
                 let access = self.web.as_ref().ok_or_else(unknown)?;
@@ -474,25 +563,15 @@ impl ToolRegistrySnapshot {
                     .validate()
                     .map(|args| DispatchedTool::Worker(WorkerTool::WebFetch(args, Arc::clone(access))))
             }
-            BuiltinToolName::Skill => {
-                let catalog = self.skills.as_ref().ok_or_else(unknown)?;
-                deserialize_args_or_error(args)
-                    .map(|args| DispatchedTool::Worker(WorkerTool::Skill(args, Arc::clone(catalog))))
+            BuiltinToolName::McpSchema => {
+                let args: mcp::McpSchemaArgs = deserialize_args_or_error(args)?;
+                let tools = mcp::lookup_tools(&self.mcp_servers, &args.server, &args.tools)?;
+                Ok(DispatchedTool::Worker(WorkerTool::McpSchema(tools)))
             }
-            BuiltinToolName::Bash
-            | BuiltinToolName::Read
-            | BuiltinToolName::Grep
-            | BuiltinToolName::Glob
-            | BuiltinToolName::Edit
-            | BuiltinToolName::Write
-            | BuiltinToolName::Todo
-            | BuiltinToolName::AskUserQuestion => {
-                let (_, parse) = self
-                    .tools
-                    .iter()
-                    .find(|(spec, _)| spec.name == tool_name.as_str())
-                    .ok_or_else(unknown)?;
-                parse(args)
+            BuiltinToolName::McpCall => {
+                let args: mcp::McpCallArgs = deserialize_args_or_error(args)?;
+                let tool = mcp::lookup_tool(&self.mcp_servers, &args.server, &args.tool)?;
+                Ok(DispatchedTool::Worker(WorkerTool::Mcp(tool.clone(), args.arguments)))
             }
         }
     }

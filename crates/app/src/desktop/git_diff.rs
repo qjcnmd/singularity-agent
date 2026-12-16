@@ -1,4 +1,4 @@
-mod parse;
+pub(super) mod parse;
 
 use std::collections::BTreeMap;
 #[cfg(windows)]
@@ -15,8 +15,11 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use self::parse::{
-    MAX_DIFF_BYTES, count_lines_in_bytes, format_git_diff, format_untracked_bytes, parse_raw_numstat,
+    MAX_DIFF_BYTES, NO_CHANGES_MESSAGE, count_lines_in_bytes, format_git_diff, format_untracked_bytes,
+    parse_raw_numstat,
 };
+
+const NOT_GIT_REPO_MESSAGE: &str = "当前目录不是 Git 仓库。";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -148,10 +151,10 @@ pub(crate) async fn file_diff(
         return Err(cancelled_error());
     }
     let Some(git) = git_binary().await else {
-        return Ok("当前目录不是 Git 仓库。".to_owned());
+        return Ok(NOT_GIT_REPO_MESSAGE.to_owned());
     };
     match single_file_diff(git, cwd, rel_path, shutdown).await? {
-        SingleDiff::NotGitRepo => return Ok("当前目录不是 Git 仓库。".to_owned()),
+        SingleDiff::NotGitRepo => return Ok(NOT_GIT_REPO_MESSAGE.to_owned()),
         SingleDiff::Output(text) => return Ok(text),
         SingleDiff::Empty => {}
     }
@@ -180,7 +183,7 @@ pub(crate) async fn file_diff(
             return Ok(text);
         }
     }
-    Ok("该文件当前无改动。".to_owned())
+    Ok(NO_CHANGES_MESSAGE.to_owned())
 }
 
 enum SingleDiff {
@@ -195,24 +198,27 @@ async fn single_file_diff(
     rel: &str,
     shutdown: &CancellationToken,
 ) -> io::Result<SingleDiff> {
-    let Some((out, truncated)) = run_git_diff_with_empty_tree_fallback(
-        git,
-        cwd,
-        DIFF_PATCH_ARGS,
-        &["--", rel],
-        Some(MAX_PATCH_STDOUT_BYTES),
-        shutdown,
-    )
-    .await?
-    else {
+    let tail_args = ["--", rel];
+    let (untracked_res, diff_res) = tokio::join!(
+        ls_untracked(git, cwd, rel, shutdown),
+        run_git_diff_with_empty_tree_fallback(
+            git,
+            cwd,
+            DIFF_PATCH_ARGS,
+            &tail_args,
+            Some(MAX_PATCH_STDOUT_BYTES),
+            shutdown,
+        ),
+    );
+    let Some(untracked) = untracked_res? else {
+        return Ok(SingleDiff::NotGitRepo);
+    };
+    let Some((out, truncated)) = diff_res? else {
         return Ok(SingleDiff::NotGitRepo);
     };
     if !out.is_empty() || truncated {
         return Ok(SingleDiff::Output(format_git_diff(&String::from_utf8_lossy(&out), truncated)));
     }
-    let Some(untracked) = ls_untracked(git, cwd, rel, shutdown).await? else {
-        return Ok(SingleDiff::NotGitRepo);
-    };
     if !untracked.is_empty() {
         let path = cwd.join(rel);
         let read = tokio::task::spawn_blocking(move || read_regular_bounded(&path, MAX_UNTRACKED_BYTES))
@@ -358,7 +364,9 @@ async fn run_git(
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .env("LC_MESSAGES", "C")
+        .env_remove("LANGUAGE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

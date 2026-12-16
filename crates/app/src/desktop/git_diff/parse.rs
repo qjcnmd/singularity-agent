@@ -6,7 +6,7 @@ pub(super) const MAX_DIFF_BYTES: usize = 200 * 1024;
 const MAX_DIFF_LINES: usize = 2_000;
 const BINARY_DIFF_MESSAGE: &str = "二进制文件已变更，暂不支持文本差异对比。";
 const EMPTY_TEXT_DIFF_MESSAGE: &str = "无文本内容差异（空文件或文件模式变更）。";
-const NO_CHANGES_MESSAGE: &str = "该文件当前无改动。";
+pub(super) const NO_CHANGES_MESSAGE: &str = "该文件当前无改动。";
 const TRUNCATED_MARKER: &str = "[Diff truncated]\n";
 
 pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, ChangedFile>) {
@@ -105,7 +105,7 @@ pub(super) fn format_untracked_bytes(bytes: &[u8], truncated_file: bool) -> Stri
     output
 }
 
-pub(super) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
+pub(crate) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
     if raw.trim().is_empty() && !truncated_stream {
         return NO_CHANGES_MESSAGE.to_owned();
     }
@@ -114,13 +114,19 @@ pub(super) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
     } else {
         raw
     };
-    let (mut in_hunks, mut is_binary, mut buf_full, mut truncated) = (false, false, false, truncated_stream);
+    let (mut in_hunks, mut saw_hunk, mut is_binary, mut buf_full, mut truncated) =
+        (false, false, false, false, truncated_stream);
     let (mut added, mut deleted, mut hunk_lines) = (0u32, 0u32, 0usize);
     let mut hunk_buf = String::new();
     for line in body.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunks = false;
+            continue;
+        }
         if !in_hunks {
             if line.starts_with("@@ ") {
                 in_hunks = true;
+                saw_hunk = true;
             } else {
                 if (line.starts_with("Binary files ") && line.ends_with(" differ"))
                     || line == "GIT binary patch"
@@ -148,7 +154,7 @@ pub(super) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
     }
     if is_binary {
         BINARY_DIFF_MESSAGE.to_owned()
-    } else if !in_hunks {
+    } else if !saw_hunk {
         EMPTY_TEXT_DIFF_MESSAGE.to_owned()
     } else {
         let mut out = format!("+{added} -{deleted}\n{hunk_buf}");

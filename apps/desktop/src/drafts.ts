@@ -77,8 +77,13 @@ export class DraftStore {
   private snapshot: DraftSnapshot = {}
   private pendingSaves = new Map<string, ReturnType<typeof setTimeout>>()
   private writes = Promise.resolve()
+  private readonly transport: RpcClient
+  private readonly onChange: (drafts: DraftSnapshot) => void
 
-  constructor(private readonly transport: RpcClient, private readonly onChange: (drafts: DraftSnapshot) => void) {}
+  constructor(transport: RpcClient, onChange: (drafts: DraftSnapshot) => void) {
+    this.transport = transport
+    this.onChange = onChange
+  }
 
   hydrate(saved: Record<string, JsonValue>): void {
     const drafts: Array<[string, Draft]> = []

@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_core::now_iso;
 use model::{ContentBlock, Message};
@@ -10,23 +8,22 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
-    user_visible_text,
+    entry_id_from_text_item, user_visible_text,
 };
 use super::store::{SessionStore, branch_info, insert_entry, load_entries};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug, Clone)]
 pub struct RewindMessage {
-    pub message: Message,
-    pub display: Option<MessageDisplay>,
-    pub images: Vec<crate::image::InputImage>,
+    pub(crate) message: Message,
+    pub(crate) display: Option<MessageDisplay>,
+    pub(crate) images: Vec<crate::image::InputImage>,
 }
 
 #[derive(Debug)]
 pub struct SessionManager {
     store: SessionStore,
     data: SessionData,
-    ledger_version: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -110,30 +107,18 @@ impl SessionData {
 
 impl SessionManager {
     pub(super) fn new(store: SessionStore, data: SessionData) -> Self {
-        Self {
-            store,
-            data,
-            ledger_version: Arc::new(AtomicU64::new(0)),
-        }
+        Self { store, data }
     }
 
     pub fn data(&self) -> &SessionData {
         &self.data
     }
 
-    pub fn ledger_version(&self) -> u64 {
-        self.ledger_version.load(Ordering::Acquire)
-    }
-
-    pub(super) fn ledger_version_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.ledger_version)
-    }
-
     pub(crate) fn append_compaction_with_id(
         &mut self,
         id: &str,
         compaction: CompactionEntry,
-    ) -> Result<String> {
+    ) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Compaction {
             id: id.to_string(),
             timestamp: now_iso(),
@@ -141,7 +126,7 @@ impl SessionManager {
         })
     }
 
-    pub fn append_metadata(&mut self, metadata: SessionMetadata) -> Result<String> {
+    pub fn append_metadata(&mut self, metadata: SessionMetadata) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Metadata {
             id: new_entry_id(),
             timestamp: now_iso(),
@@ -149,15 +134,19 @@ impl SessionManager {
         })
     }
 
-    pub fn append_record(&mut self, record: LedgerRecord) -> Result<String> {
+    pub fn append_record(&mut self, record: LedgerRecord) -> Result<&SessionEntry> {
         self.append_record_with_id(new_entry_id(), record)
     }
 
-    pub(crate) fn append_record_with_id(&mut self, id: String, record: LedgerRecord) -> Result<String> {
+    pub(crate) fn append_record_with_id(
+        &mut self,
+        id: String,
+        record: LedgerRecord,
+    ) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Record { id, timestamp: now_iso(), record })
     }
 
-    pub fn append_operation_started(&mut self, turn_id: String) -> Result<String> {
+    pub fn append_operation_started(&mut self, turn_id: String) -> Result<&SessionEntry> {
         self.append_record_with_id(turn_id, LedgerRecord::OperationStarted)
     }
 
@@ -167,7 +156,7 @@ impl SessionManager {
         message: Message,
         observation: Option<super::ledger::RequestObservation>,
         display: Option<MessageDisplay>,
-    ) -> Result<String> {
+    ) -> Result<&SessionEntry> {
         self.append_entry(SessionEntry::Message {
             id: id.to_string(),
             timestamp: now_iso(),
@@ -177,7 +166,7 @@ impl SessionManager {
         })
     }
 
-    fn append_entry(&mut self, entry: SessionEntry) -> Result<String> {
+    fn append_entry(&mut self, entry: SessionEntry) -> Result<&SessionEntry> {
         let mut summary = self.data.summary.clone();
         observe_summary(&mut summary, &entry);
         let selection = entry_selection(&entry).unwrap_or(&self.data.model);
@@ -189,12 +178,10 @@ impl SessionManager {
         if let Some(selection) = entry_selection(&entry) {
             self.data.model = selection.clone();
         }
-        let timestamp = entry.timestamp().to_owned();
         self.data.summary = summary;
         self.data.summary_version += 1;
         self.data.entries.push(entry);
-        self.ledger_version.fetch_add(1, Ordering::Release);
-        Ok(timestamp)
+        Ok(self.data.entries.last().expect("entry was just pushed"))
     }
 
     /// Saves the edited input and its turn boundary before selecting the new branch.
@@ -204,7 +191,7 @@ impl SessionManager {
         turn_id: String,
         replacement: RewindMessage,
     ) -> Result<String> {
-        let target_id = message_id.strip_suffix(":text:0").unwrap_or(message_id);
+        let target_id = entry_id_from_text_item(message_id);
         let msg_idx = self.data.entries.iter().position(|entry| {
             matches!(entry, SessionEntry::Message { id, message: Message::User { .. }, .. } if id == target_id)
         }).ok_or_else(|| SessionError::InvalidSession(format!("未找到目标消息：{message_id}")))?;
@@ -265,7 +252,6 @@ impl SessionManager {
         self.data.entries.extend(new_entries);
         self.data.entries.push(replacement);
         self.data.branches = branches;
-        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(started_at)
     }
 
@@ -301,7 +287,6 @@ impl SessionManager {
         self.data.model = selection;
         self.data.entries = entries;
         self.data.branches = branches;
-        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(true)
     }
 
@@ -313,7 +298,6 @@ impl SessionManager {
             updated_at: self.data.summary.created_at.clone(),
             title: None,
             status: None,
-            manually_stopped: false,
             ..self.data.summary.clone()
         };
         let mut selection = &self.data.model;
@@ -374,7 +358,6 @@ fn rewind_prefix(entries: &[SessionEntry], msg_idx: usize) -> (usize, Vec<Sessio
                     turn_id: entries[start].id().to_owned(),
                     outcome: TurnStatus::Completed,
                     error: None,
-                    user_stopped: false,
                 },
             });
         } else {
@@ -425,60 +408,74 @@ fn entry_title(entry: &SessionEntry) -> Option<&str> {
 
 fn observe_summary(summary: &mut ThreadSummary, entry: &SessionEntry) {
     const MAX_SESSION_TITLE_CHARS: usize = 8;
-    if let SessionEntry::Metadata { .. } = entry {
-        if let Some(name) = entry_title(entry) {
-            summary.title = Some(name.to_owned());
-        }
-        return;
-    }
-    entry.timestamp().clone_into(&mut summary.updated_at);
     match entry {
-        SessionEntry::Record {
-            record: LedgerRecord::OperationStarted, ..
-        } => {
-            summary.status = Some(TurnStatus::Interrupted);
-            summary.manually_stopped = false;
-        }
-        SessionEntry::Record {
-            record: LedgerRecord::OperationFinished { outcome, user_stopped, .. },
-            ..
-        } => {
-            summary.status = Some(*outcome);
-            summary.manually_stopped = *outcome == TurnStatus::Interrupted && *user_stopped;
-        }
-        SessionEntry::Message {
-            message: message @ Message::User { .. },
-            display,
-            ..
-        } if summary.title.is_none() => {
-            let mut title = String::new();
-            let mut remaining = MAX_SESSION_TITLE_CHARS;
-            let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
-                ContentBlock::Text { text, .. } => {
-                    user_visible_text(display.as_ref(), index, text).map(str::split_whitespace)
-                }
-                _ => None,
-            });
-            for word in words.flatten() {
-                if remaining == 0 {
-                    break;
-                }
-                if !title.is_empty() {
-                    if remaining == 1 {
-                        break;
-                    }
-                    title.push(' ');
-                    remaining -= 1;
-                }
-                for character in word.chars().take(remaining) {
-                    title.push(character);
-                    remaining -= 1;
-                }
+        SessionEntry::Metadata { metadata, .. } => match metadata {
+            SessionMetadata::ThreadName { name } => {
+                summary.title = Some(name.clone());
             }
-            summary.title = (!title.is_empty()).then_some(title);
+            SessionMetadata::ThreadSettings { .. } => {}
+        },
+        SessionEntry::Record { timestamp, record, .. } => {
+            timestamp.clone_into(&mut summary.updated_at);
+            match record {
+                LedgerRecord::OperationStarted => {
+                    summary.status = Some(TurnStatus::Interrupted);
+                }
+                LedgerRecord::OperationFinished { outcome, .. } => {
+                    summary.status = Some(*outcome);
+                }
+                LedgerRecord::BackgroundTaskUpdated { .. }
+                | LedgerRecord::ModelRequest { .. }
+                | LedgerRecord::ToolResultsCleared { .. } => {}
+            }
         }
-        _ => {}
+        SessionEntry::Message { timestamp, message, display, .. } => {
+            timestamp.clone_into(&mut summary.updated_at);
+            match message {
+                Message::User { .. } if summary.title.is_none() => {
+                    summary.title = derive_user_title(message, display.as_ref(), MAX_SESSION_TITLE_CHARS);
+                }
+                Message::User { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Developer { .. }
+                | Message::Notification { .. } => {}
+            }
+        }
+        SessionEntry::Compaction { timestamp, .. } => {
+            timestamp.clone_into(&mut summary.updated_at);
+        }
     }
+}
+
+fn derive_user_title(
+    message: &Message,
+    display: Option<&MessageDisplay>,
+    max_chars: usize,
+) -> Option<String> {
+    let mut title = String::new();
+    let mut remaining = max_chars;
+    let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
+        ContentBlock::Text { text, .. } => user_visible_text(display, index, text).map(str::split_whitespace),
+        _ => None,
+    });
+    for word in words.flatten() {
+        if remaining == 0 {
+            break;
+        }
+        if !title.is_empty() {
+            if remaining == 1 {
+                break;
+            }
+            title.push(' ');
+            remaining -= 1;
+        }
+        for character in word.chars().take(remaining) {
+            title.push(character);
+            remaining -= 1;
+        }
+    }
+    (!title.is_empty()).then_some(title)
 }
 
 fn update_session(
@@ -492,20 +489,20 @@ fn update_session(
         TurnStatus::Running => "running",
         TurnStatus::Completed => "completed",
         TurnStatus::Failed => "failed",
+        TurnStatus::Stopped => "stopped",
         TurnStatus::Interrupted => "interrupted",
     });
     if txn.execute(
         "UPDATE sessions
          SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
-             manually_stopped = ?6, active_leaf_id = ?7
-         WHERE id = ?1 AND active_leaf_id IS ?8",
+             active_leaf_id = ?6
+         WHERE id = ?1 AND active_leaf_id IS ?7",
         params![
             summary.thread_id,
             summary.updated_at,
             summary.title,
             serde_json::to_string(model)?,
             status,
-            summary.manually_stopped,
             next_leaf,
             previous_leaf,
         ],

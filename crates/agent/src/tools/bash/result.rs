@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::session::{BackgroundTask, CommandOutputSnapshot};
+use crate::session::{BackgroundTask, BashStatus, CommandOutputSnapshot};
 use protocol::BackgroundTaskState;
 
 use crate::tools::output::format_spill_note;
@@ -27,7 +27,8 @@ pub(super) fn task_result(
     include_output: bool,
     track_live_task: bool,
 ) -> ToolExecution {
-    let mut content = format!("Task {}: {}", task.task_id, state_text(&task.state));
+    let header = format!("Task {}: {}", task.task_id, state_text(&task.state));
+    let mut content = header.clone();
     if include_output {
         content.push('\n');
         content.push_str(&output_text(&task.model_output));
@@ -39,15 +40,30 @@ pub(super) fn task_result(
     let is_error = matches!(task.state,
         BackgroundTaskState::Exited { exit_code, .. } if exit_code != 0)
         || matches!(task.state, BackgroundTaskState::Failed { .. } | BackgroundTaskState::Interrupted);
+    let spill_path = include_output.then(|| task.model_output.full_output.clone()).flatten();
     let result = if is_error {
         ToolExecution::error(content)
     } else {
         ToolExecution::text(content)
     };
-    result.with_display(ToolDisplay {
-        output: serde_json::to_string(&summary).expect("task result serializes"),
-        background_task_id: track_live_task.then(|| task.task_id.clone()),
-    })
+    result
+        .with_bash_status(bash_status(&task.state))
+        .with_task_header(header)
+        .with_spill_path(spill_path)
+        .with_display(ToolDisplay {
+            output: serde_json::to_string(&summary).expect("task result serializes"),
+            background_task_id: track_live_task.then(|| task.task_id.clone()),
+        })
+}
+
+fn bash_status(state: &BackgroundTaskState) -> BashStatus {
+    match state {
+        BackgroundTaskState::Running => BashStatus::Running,
+        BackgroundTaskState::Exited { exit_code, .. } => BashStatus::Exited { code: *exit_code },
+        BackgroundTaskState::Stopped { .. } => BashStatus::Stopped,
+        BackgroundTaskState::Failed { .. } => BashStatus::Failed,
+        BackgroundTaskState::Interrupted => BashStatus::Interrupted,
+    }
 }
 
 pub(super) fn state_text(state: &BackgroundTaskState) -> String {

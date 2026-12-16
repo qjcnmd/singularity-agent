@@ -10,7 +10,7 @@ pub(crate) use super::clearing::{
     clear_idle_tool_results, cleared_tool_result_ids, is_session_idle_cold,
     select_overflow_tail_clearable_entry_ids,
 };
-use super::format::SessionEntry;
+use super::format::{MessageDisplay, SessionEntry};
 use super::manager::SessionData;
 
 const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
@@ -43,9 +43,8 @@ impl<'a> ActiveTranscript<'a> {
             Some(compact_idx) => {
                 let mut active = vec![&entries[compact_idx]];
                 if let SessionEntry::Compaction { compaction, .. } = &entries[compact_idx]
-                    && let Some(first_kept_id) = &compaction.first_kept_entry_id
                     && let Some(kept_idx) =
-                        entries[..compact_idx].iter().rposition(|e| e.id() == first_kept_id)
+                        entries[..compact_idx].iter().rposition(|e| e.id() == compaction.first_kept_entry_id)
                 {
                     active.extend(entries[kept_idx..compact_idx].iter().filter(|entry| {
                         matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
@@ -105,7 +104,7 @@ impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, 
                 break candidate;
             }
         };
-        let Some(ContextEntry::Message(message @ Message::Assistant { .. })) = context_entry(entry) else {
+        let Some(ContextEntry::Message(message @ Message::Assistant { .. }, _)) = context_entry(entry) else {
             return Some(PairedEntry::Single(entry));
         };
         let call_map: HashMap<&str, &ModelToolCall> =
@@ -121,6 +120,7 @@ impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, 
                 }
                 Some(ContextEntry::Message(
                     result_msg @ Message::ToolResult { tool_call_id, is_error, .. },
+                    _,
                 )) => {
                     self.remaining.next();
                     results.push(ToolResultEntry {
@@ -222,7 +222,7 @@ pub(super) fn context_token_estimate_for(
 }
 
 pub(super) enum ContextEntry<'a> {
-    Message(&'a Message),
+    Message(&'a Message, Option<&'a MessageDisplay>),
     Summary(&'a str),
 }
 
@@ -233,7 +233,9 @@ pub(super) fn context_entry(entry: &SessionEntry) -> Option<ContextEntry<'_>> {
         {
             None
         }
-        SessionEntry::Message { message, .. } => Some(ContextEntry::Message(message)),
+        SessionEntry::Message { message, display, .. } => {
+            Some(ContextEntry::Message(message, display.as_ref()))
+        }
         SessionEntry::Compaction { compaction, .. } => Some(ContextEntry::Summary(&compaction.summary)),
         SessionEntry::Metadata { .. } | SessionEntry::Record { .. } => None,
     }
@@ -260,14 +262,14 @@ fn entry_token_estimate_for(
     cleared: &HashSet<&str>,
 ) -> u64 {
     match context_entry(entry) {
-        Some(ContextEntry::Message(message)) if cleared.contains(entry.id()) => {
-            if let Some(cleared_msg) = cleared_entry_message(message, call) {
+        Some(ContextEntry::Message(message, display)) if cleared.contains(entry.id()) => {
+            if let Some(cleared_msg) = cleared_entry_message(message, display, call) {
                 message_token_estimate_for(&cleared_msg, target)
             } else {
                 message_with_captions_tokens(message, image_directory, target)
             }
         }
-        Some(ContextEntry::Message(message)) => {
+        Some(ContextEntry::Message(message, _)) => {
             message_with_captions_tokens(message, image_directory, target)
         }
         Some(ContextEntry::Summary(summary)) => message_token_estimate(&frame_compacted_summary(summary)),
@@ -326,12 +328,15 @@ fn latest_reply_usage<'a>(
     cleared: &HashSet<&str>,
 ) -> Option<(&'a str, &'a str, u64)> {
     let entries = transcript.entries();
-    let latest = session
-        .entries()
-        .iter()
-        .rev()
-        .take_while(|entry| !entry.resets_context_usage())
-        .find(|entry| matches!(context_entry(entry), Some(ContextEntry::Message(Message::Assistant { .. }))));
+    let latest =
+        session
+            .entries()
+            .iter()
+            .rev()
+            .take_while(|entry| !entry.resets_context_usage())
+            .find(|entry| {
+                matches!(context_entry(entry), Some(ContextEntry::Message(Message::Assistant { .. }, _)))
+            });
     let Some(SessionEntry::Message { id, observation: Some(obs), .. }) = latest else {
         return None;
     };
@@ -386,10 +391,10 @@ impl PreparedContext {
 
 fn model_message(entry: &SessionEntry, call: Option<&ModelToolCall>, cleared: &HashSet<&str>) -> Message {
     match context_entry(entry).expect("context contains messages and compaction summaries") {
-        ContextEntry::Message(message) if cleared.contains(entry.id()) => {
-            cleared_entry_message(message, call).unwrap_or_else(|| message.clone())
+        ContextEntry::Message(message, display) if cleared.contains(entry.id()) => {
+            cleared_entry_message(message, display, call).unwrap_or_else(|| message.clone())
         }
-        ContextEntry::Message(message) => message.clone(),
+        ContextEntry::Message(message, _) => message.clone(),
         ContextEntry::Summary(summary) => frame_compacted_summary(summary),
     }
 }

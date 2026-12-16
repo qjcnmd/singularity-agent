@@ -22,7 +22,6 @@ pub struct ThreadSummary {
     pub updated_at: String,
     pub title: Option<String>,
     pub status: Option<TurnStatus>,
-    pub manually_stopped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -154,13 +153,23 @@ pub struct ModelConfigurationInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+pub struct RedactedModel {
+    pub model_id: String,
+    pub max_context_tokens: u32,
+    pub max_output_tokens: u32,
+    pub reasoning_variants: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct RedactedProvider {
     pub api_protocol: ProviderApiProtocol,
     pub provider_id: String,
     pub display_name: Option<String>,
     pub base_url: String,
     pub credential_configured: bool,
-    pub models: Vec<ModelConfigurationInput>,
+    pub models: Vec<RedactedModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -47,8 +47,8 @@ pub(crate) async fn run(
             {
                 bytes.extend_from_slice(&more);
             }
-            output.write_all(&bytes).await.map_err(|e| format!("write desktop pipe: {e}"))?;
-            output.flush().await.map_err(|e| format!("flush desktop pipe: {e}"))?;
+            output.write_all(&bytes).await.map_err(|e| format!("write stdio rpc: {e}"))?;
+            output.flush().await.map_err(|e| format!("flush stdio rpc: {e}"))?;
         }
         Ok::<(), String>(())
     });
@@ -60,7 +60,7 @@ pub(crate) async fn run(
             revision: app.revision(),
             event: StreamEvent::Ready,
         })?;
-        writer_tx.send(ready).await.map_err(|_| "desktop pipe writer closed".to_string())?;
+        writer_tx.send(ready).await.map_err(|_| "stdio rpc writer closed".to_string())?;
         let mut pending_write: Option<Vec<u8>> = None;
         let mut stdin_open = true;
         loop {
@@ -70,11 +70,11 @@ pub(crate) async fn run(
             tokio::select! {
                 biased;
                 permit = writer_tx.reserve(), if pending_write.is_some() => {
-                    let permit = permit.map_err(|_| "desktop pipe writer closed".to_string())?;
+                    let permit = permit.map_err(|_| "stdio rpc writer closed".to_string())?;
                     permit.send(pending_write.take().expect("pending_write is guarded by is_some"));
                 }
                 line = input.next_line(), if stdin_open && pending_write.is_none() => {
-                    let Some(line) = line.map_err(|e| format!("read desktop pipe: {e}"))? else {
+                    let Some(line) = line.map_err(|e| format!("read stdio rpc: {e}"))? else {
                         stdin_open = false;
                         continue;
                     };
@@ -84,13 +84,13 @@ pub(crate) async fn run(
                     let call: Request = match serde_json::from_str(&line) {
                         Ok(call) => call,
                         Err(error) => {
-                            tracing::warn!(%error, "invalid desktop pipe envelope");
+                            tracing::warn!(%error, "invalid stdio rpc envelope");
                             if let Ok(envelope) = serde_json::from_str::<RequestEnvelopeId>(&line) {
                                 pending_write = Some(encode_line(&Response {
                                     id: envelope.id,
                                     response: RpcResponse::Error {
                                         error: RpcError::new(format!(
-                                            "invalid desktop pipe envelope: {error}"
+                                            "invalid stdio rpc envelope: {error}"
                                         )),
                                     },
                                 })?);
@@ -176,7 +176,7 @@ pub(crate) async fn run(
     drop(writer_tx);
     let write_result = writer
         .await
-        .map_err(|error| format!("desktop pipe writer task failed: {error}"))
+        .map_err(|error| format!("stdio rpc writer task failed: {error}"))
         .and_then(|res| res);
     write_result.and(result)
 }

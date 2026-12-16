@@ -5,7 +5,7 @@ use app_core::skills::SkillCatalog;
 use app_core::{InstructionFile, estimate_tokens_of};
 use mcp::McpDiscovery;
 use model::{ContentBlock, Message, estimate_tool_tokens};
-use protocol::{ContextGroup, ContextModule};
+use protocol::{BuiltinToolName, ContextGroup, ContextModule};
 use tokio_util::sync::CancellationToken;
 
 use super::{AgentConfig, AgentError};
@@ -14,23 +14,67 @@ use crate::tools::{self, ToolRegistrySnapshot};
 const SYSTEM_PROMPT: &str = "system";
 const GLOBAL_INSTRUCTIONS: &str = "global-instructions";
 const PROJECT_INSTRUCTIONS: &str = "project-instructions";
-const BASH: &str = "bash";
-const READ: &str = "read";
-const GREP: &str = "grep";
-const GLOB: &str = "glob";
-const EDIT: &str = "edit";
-const WRITE: &str = "write";
-const TODO: &str = "todo";
-const QUESTION: &str = "ask-user-question";
-const WEB: &str = "web";
-pub(super) const SKILLS_MODULE_ID: &str = "skills";
+const WEB_MODULE_ID: &str = "web";
+const SKILLS_MODULE_ID: &str = "skills";
 const MCP_PREFIX: &str = "mcp:";
 
 const MCP_SUMMARY_MAX_CHARS: usize = 120;
 
+struct StaticToolMeta {
+    module_id: &'static str,
+    detail: &'static str,
+    locked: bool,
+}
+
+fn static_tool_meta(name: BuiltinToolName) -> StaticToolMeta {
+    match name {
+        BuiltinToolName::Bash => StaticToolMeta {
+            module_id: "bash",
+            detail: "在工作目录执行命令与管理后台任务",
+            locked: true,
+        },
+        BuiltinToolName::Edit => StaticToolMeta {
+            module_id: "edit",
+            detail: "精确替换文本文件内容",
+            locked: false,
+        },
+        BuiltinToolName::Write => StaticToolMeta {
+            module_id: "write",
+            detail: "创建或覆盖写入文本文件",
+            locked: false,
+        },
+        BuiltinToolName::Read => StaticToolMeta {
+            module_id: "read",
+            detail: "读取文本、图片或目录",
+            locked: false,
+        },
+        BuiltinToolName::Grep => StaticToolMeta {
+            module_id: "grep",
+            detail: "在工作区搜索文件内容",
+            locked: false,
+        },
+        BuiltinToolName::Glob => StaticToolMeta {
+            module_id: "glob",
+            detail: "按通配符查找工作区文件",
+            locked: false,
+        },
+        BuiltinToolName::Todo => StaticToolMeta {
+            module_id: "todo",
+            detail: "管理多步骤任务待办清单",
+            locked: false,
+        },
+        BuiltinToolName::AskUserQuestion => StaticToolMeta {
+            module_id: "ask-user-question",
+            detail: "向用户提问",
+            locked: false,
+        },
+        _ => unreachable!("static_tool_meta called for non-static tool `{}`", name.as_str()),
+    }
+}
+
 fn mcp_proxy_tokens() -> u64 {
-    let schema = tools::mcp_schema_schema();
-    let call = tools::mcp_call_schema();
+    let schema = tools::tool_schema(BuiltinToolName::McpSchema);
+    let call = tools::tool_schema(BuiltinToolName::McpCall);
     estimate_tool_tokens([&schema, &call])
 }
 
@@ -73,15 +117,15 @@ fn mcp_module_id(server_id: &str) -> String {
     format!("{MCP_PREFIX}{server_id}")
 }
 
-struct ModuleInputs<'a> {
-    cwd: &'a str,
-    instructions: Vec<InstructionFile>,
-    skills: SkillCatalog,
-    mcp: McpDiscovery,
-    web: Option<Arc<model::WebSearchAccess>>,
-    context_window: Option<u64>,
-    interactive_ui: bool,
-    disabled: &'a [String],
+pub(super) struct ModuleInputs<'a> {
+    pub(super) cwd: &'a str,
+    pub(super) instructions: Vec<InstructionFile>,
+    pub(super) skills: SkillCatalog,
+    pub(super) mcp: McpDiscovery,
+    pub(super) web: Option<Arc<model::WebSearchAccess>>,
+    pub(super) context_window: Option<u64>,
+    pub(super) interactive_ui: bool,
+    pub(super) disabled: &'a [String],
 }
 
 pub(crate) struct Assembly {
@@ -120,7 +164,7 @@ impl Collector<'_> {
     }
 }
 
-fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
+pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     let ModuleInputs {
         cwd,
         instructions,
@@ -174,65 +218,49 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
 
-    let bash = tools::bash_tool();
-    collector.push(
-        BASH,
-        ContextGroup::Tools,
-        &bash.0.name,
-        "在工作目录执行命令与管理后台任务".into(),
-        estimate_tool_tokens([&bash.0]),
-        true,
-    );
-    registry.add_builtin([bash]);
-
-    let mut optional_tools: Vec<(&str, &str, tools::BuiltinTool)> = vec![
-        (EDIT, "精确替换文本文件内容", tools::edit_tool()),
-        (WRITE, "创建或覆盖写入文本文件", tools::write_tool()),
-        (READ, "读取文本、图片或目录", tools::read_tool()),
-        (GREP, "在工作区搜索文件内容", tools::grep_tool()),
-        (GLOB, "按通配符查找工作区文件", tools::glob_tool()),
-    ];
-    if interactive_ui {
-        optional_tools.push((TODO, "管理多步骤任务待办清单", tools::todo_tool()));
-        optional_tools.push((QUESTION, "向用户提问", tools::question_tool()));
-    }
-    let mut enabled_tools = std::collections::HashSet::with_capacity(optional_tools.len());
-    for (id, detail, tool) in optional_tools {
-        let tokens = estimate_tool_tokens([&tool.0]);
-        if collector.push(id, ContextGroup::Tools, &tool.0.name, detail.into(), tokens, false) {
-            enabled_tools.insert(id);
-            registry.add_builtin([tool]);
+    for &name in BuiltinToolName::ALL {
+        let tools::BuiltinToolGroup::Static { interactive_only } = tools::tool_group(name) else {
+            continue;
+        };
+        if interactive_only && !interactive_ui {
+            continue;
+        }
+        let StaticToolMeta { module_id, detail, locked } = static_tool_meta(name);
+        let schema = tools::tool_schema(name);
+        let tokens = estimate_tool_tokens([&schema]);
+        if collector.push(module_id, ContextGroup::Tools, &schema.name, detail.into(), tokens, locked) {
+            registry.enable_static(name);
         }
     }
-    let has = |id: &str| enabled_tools.contains(id);
-    if has(READ) && has(EDIT) && has(WRITE) {
+    let has = |name: BuiltinToolName| registry.is_enabled(name);
+    if has(BuiltinToolName::Read) && has(BuiltinToolName::Edit) && has(BuiltinToolName::Write) {
         tool_guidelines.push(
             "Prefer read/edit/write over bash cat/sed/python heredocs for routine file inspection and edits (use edit for targeted changes, write for new files or full rewrites).",
         );
     } else {
-        if has(READ) {
+        if has(BuiltinToolName::Read) {
             tool_guidelines.push("Use read instead of bash cat/head/tail/sed for files/images.");
         }
-        if let Some(line) = file_edit_guideline(has(EDIT), has(WRITE)) {
+        if let Some(line) = file_edit_guideline(has(BuiltinToolName::Edit), has(BuiltinToolName::Write)) {
             tool_guidelines.push(line);
         }
     }
-    tool_guidelines.push(search_guideline(has(GREP), has(GLOB)));
-    if has(TODO) {
+    tool_guidelines.push(search_guideline(has(BuiltinToolName::Grep), has(BuiltinToolName::Glob)));
+    if has(BuiltinToolName::Todo) {
         tool_guidelines.push("Use todo to track multi-step tasks; skip it for simple work.");
     }
-    if has(QUESTION) {
+    if has(BuiltinToolName::AskUserQuestion) {
         tool_guidelines.push(
             "Use ask_user_question only when blocked on missing information or a decision genuinely requiring the user.",
         );
     }
 
     if let Some(access) = web {
-        let search_schema = tools::web_search_schema();
-        let fetch_schema = tools::web_fetch_schema();
+        let search_schema = tools::tool_schema(BuiltinToolName::WebSearch);
+        let fetch_schema = tools::tool_schema(BuiltinToolName::WebFetch);
         let web_tokens = estimate_tool_tokens([&search_schema, &fetch_schema]);
         if collector.push(
-            WEB,
+            WEB_MODULE_ID,
             ContextGroup::Tools,
             "web_*",
             format!("{}、{}：联网搜索网页与抓取网页正文", search_schema.name, fetch_schema.name),
@@ -248,7 +276,8 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
 
     let skill_budget = app_core::skills::skill_catalog_budget_tokens(context_window);
     let skill_prompt = skills.prompt_with_budget(skill_budget);
-    let skill_tokens = estimate_tokens_of(&skill_prompt) + estimate_tool_tokens([&tools::skill_schema()]);
+    let skill_tokens = estimate_tokens_of(&skill_prompt)
+        + estimate_tool_tokens([&tools::tool_schema(BuiltinToolName::Skill)]);
     let skill_detail = if skill_prompt.is_empty() {
         "没有可公布给模型的技能".to_string()
     } else {
@@ -287,19 +316,17 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         };
         let base_tokens = prompt.as_deref().map_or(0, estimate_tokens_of);
         let module_id = mcp_module_id(&server.id);
-        let will_enable = !collector.disabled.iter().any(|disabled| disabled == &module_id);
-        let proxy = if has_tools && will_enable && !proxy_accounted {
-            proxy_accounted = true;
-            mcp_proxy_tokens()
-        } else {
-            0
-        };
-        let tokens = base_tokens + proxy;
         let detail =
             mcp_server_detail(server.error.as_deref(), server.tools.iter().map(|tool| tool.name.as_str()));
-        if collector.push(&module_id, ContextGroup::Mcp, &server.id, detail, tokens, false) {
+        if collector.push(&module_id, ContextGroup::Mcp, &server.id, detail, base_tokens, false) {
             collector.developer.extend(prompt);
             if has_tools {
+                if !proxy_accounted {
+                    proxy_accounted = true;
+                    if let Some(module) = collector.modules.last_mut() {
+                        module.tokens += mcp_proxy_tokens();
+                    }
+                }
                 registry.add_mcp_server(server.id, server.tools);
             }
         }
@@ -337,6 +364,7 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
 pub(crate) async fn load(
     cwd: &Path,
     config: &AgentConfig,
+    preloaded_instructions: Option<Vec<InstructionFile>>,
     models: Arc<model::ModelConfigManager>,
     mcp: &mcp::McpManager,
     context_window: Option<u64>,
@@ -347,16 +375,20 @@ pub(crate) async fn load(
     }
     let discover_cwd = cwd.to_path_buf();
     let home = config.instruction_home.clone();
-    let (skills, web) = tokio::task::spawn_blocking(move || {
+    let (instructions, skills, web) = tokio::task::spawn_blocking(move || {
+        let instructions = match preloaded_instructions {
+            Some(files) => files,
+            None => app_core::load_agent_instructions(&discover_cwd, &home).map_err(std::io::Error::other)?,
+        };
         let skills = SkillCatalog::discover(&discover_cwd, &home);
         for diagnostic in &skills.diagnostics {
             tracing::warn!(%diagnostic, "skill discovery diagnostic");
         }
         let web = models.web_search_access().map(Arc::new);
-        (skills, web)
+        Ok::<_, std::io::Error>((instructions, skills, web))
     })
     .await
-    .expect("skill discovery completes while the runtime is running");
+    .expect("skill discovery completes while the runtime is running")?;
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
@@ -372,7 +404,7 @@ pub(crate) async fn load(
     }
     Ok(assemble(ModuleInputs {
         cwd: &app_core::display_path(cwd),
-        instructions: config.initial_instructions.clone(),
+        instructions,
         skills,
         mcp: discovered,
         web,
@@ -390,7 +422,7 @@ pub async fn inspect(
     context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<Vec<ContextModule>, AgentError> {
-    Ok(load(cwd, config, models, mcp, context_window, cancellation).await?.modules)
+    Ok(load(cwd, config, None, models, mcp, context_window, cancellation).await?.modules)
 }
 
 pub fn preview(
@@ -415,10 +447,15 @@ pub fn preview(
     .modules;
     modules.extend(servers.into_iter().map(|server| {
         let id = server.server.server_id;
-        let detail = if server.status == protocol::McpConnectionStatus::NotConnected {
-            "尚未连接，创建任务时才会连接".to_string()
-        } else {
-            mcp_server_detail(server.error.as_deref(), server.tools.iter().map(|tool| tool.name.as_str()))
+        let detail = match server.connection {
+            protocol::McpConnectionState::NotConnected => "尚未连接，创建任务时才会连接".to_string(),
+            protocol::McpConnectionState::Connecting => "连接中…".to_string(),
+            protocol::McpConnectionState::Failed { error } => {
+                mcp_server_detail(Some(&error), std::iter::empty::<&str>())
+            }
+            protocol::McpConnectionState::Connected { tools } => {
+                mcp_server_detail(None, tools.iter().map(|tool| tool.name.as_str()))
+            }
         };
         ContextModule {
             id: mcp_module_id(&id),

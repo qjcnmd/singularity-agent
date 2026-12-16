@@ -2,10 +2,10 @@ mod compaction;
 mod dispatch;
 mod inbox;
 pub mod modules;
-#[cfg(test)]
-mod property_tests;
 mod questions;
 pub(crate) mod request;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,19 +17,33 @@ use tokio_util::sync::CancellationToken;
 pub use self::inbox::{QueuedInput, SteeringInboxHandle, UserInput};
 pub use self::questions::UserQuestions;
 pub use self::request::PrefixCache;
-pub use crate::image::InputImage;
 use protocol::TurnEvent;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum AgentEvent {
     Turn(TurnEvent),
+    ContextLoaded {
+        generation: u64,
+        context: Vec<protocol::ContextModule>,
+    },
+    TurnCommitted {
+        entry: Box<crate::session::SessionEntry>,
+        summary: Option<(u64, protocol::ThreadSummary)>,
+        event: TurnEvent,
+    },
     SessionSummaryChanged {
         version: u64,
         summary: protocol::ThreadSummary,
     },
     ProviderAttempt {
+        entry_id: String,
         observation: crate::session::RequestObservation,
+        summary: (u64, protocol::ThreadSummary),
     },
+    ContextUsageReset {
+        summary: (u64, protocol::ThreadSummary),
+    },
+    CompactionStateChanged(bool),
     SessionStateChanged,
 }
 
@@ -41,7 +55,6 @@ use model::Message;
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub instruction_home: std::path::PathBuf,
-    pub initial_instructions: Vec<app_core::InstructionFile>,
     pub disabled_modules: Vec<String>,
     pub interactive_ui: bool,
 }
@@ -106,11 +119,11 @@ impl SessionHandles {
 
 pub struct RequestContext {
     handles: SessionHandles,
-    loaded: Option<request::LoadedPrefix>,
     image_cache: HashMap<String, Arc<str>>,
     provider: ModelClient,
     config: AgentConfig,
-    preloaded_generation: Option<u64>,
+    preloaded_instructions: Option<(u64, Vec<app_core::InstructionFile>)>,
+    last_reported_generation: Option<u64>,
 }
 
 impl std::fmt::Debug for RequestContext {
@@ -118,24 +131,18 @@ impl std::fmt::Debug for RequestContext {
         f.debug_struct("RequestContext")
             .field("provider", &self.provider)
             .field("config", &self.config)
-            .field("prefix_loaded", &self.loaded.is_some())
             .finish_non_exhaustive()
     }
 }
 impl RequestContext {
-    pub fn new(
-        provider: ModelClient,
-        config: AgentConfig,
-        handles: SessionHandles,
-        preloaded_generation: Option<u64>,
-    ) -> Self {
+    pub fn new(provider: ModelClient, config: AgentConfig, handles: SessionHandles) -> Self {
         Self {
             handles,
-            loaded: None,
             image_cache: HashMap::new(),
             provider,
             config,
-            preloaded_generation,
+            preloaded_instructions: None,
+            last_reported_generation: None,
         }
     }
 
@@ -167,14 +174,20 @@ impl Agent {
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
-        self.requests.ensure_prefix(on_event, cancellation).await?;
-
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let (response, assistant_result_entry_id, saved_at) =
-                self.generate_response(on_event, cancellation).await?;
-            let length_truncated = response.is_length_truncated();
-            let assistant = response.assistant_message;
+            let request::GeneratedResponse {
+                executed:
+                    crate::request_execution::ExecutedRequest {
+                        turn,
+                        entry_id: assistant_result_entry_id,
+                        saved_at,
+                        entry: assistant_entry,
+                    },
+                loaded,
+            } = self.generate_response(on_event, cancellation).await?;
+            let length_truncated = turn.stop == model::ModelStopKind::Length;
+            let assistant = turn.assistant_message;
 
             let tool_calls = assistant.tool_calls().cloned().collect::<Vec<_>>();
             let public_items = public_items(
@@ -185,15 +198,18 @@ impl Agent {
                 protocol::ToolStatus::Pending,
                 &saved_at,
             );
-            on_event(AgentEvent::Turn(TurnEvent::MessageFinished {
-                message_id: assistant_result_entry_id.clone(),
-                items: public_items,
-            }));
+            on_event(AgentEvent::TurnCommitted {
+                entry: Box::new(assistant_entry),
+                summary: None,
+                event: TurnEvent::MessageFinished {
+                    message_id: assistant_result_entry_id.clone(),
+                    items: public_items,
+                },
+            });
             let has_tool_calls = !tool_calls.is_empty();
             if has_tool_calls {
-                let loaded = self.requests.loaded_prefix();
                 self.dispatch_tools(
-                    loaded,
+                    &loaded,
                     tool_calls,
                     &assistant_result_entry_id,
                     length_truncated,
@@ -243,14 +259,14 @@ impl Agent {
             QueuedInputKind::Background { task_id } => {
                 let tasks = Arc::clone(&self.requests.handles.bash_tasks);
                 let id = task_id.clone();
-                let text = tokio::task::spawn_blocking(move || tasks.completion_message(&id))
+                let (text, display) = tokio::task::spawn_blocking(move || tasks.completion_notification(&id))
                     .await
                     .expect("bash completion lookup completes while the runtime is running")
                     .map_err(std::io::Error::other)?;
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text)],
                 };
-                self.append_message(&request.message_id, message, None, &[], true).await?;
+                self.append_message(&request.message_id, message, Some(display), &[], true).await?;
                 return Ok(());
             }
         };
@@ -266,13 +282,17 @@ impl Agent {
         .into_iter()
         .next()
         .expect("user input produces a history item");
-        let (saved_at, version, summary) =
+        let (saved_at, version, summary, entry) =
             self.append_message(&request.message_id, message, display, &input.images, true).await?;
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
         on_event(AgentEvent::SessionSummaryChanged { version, summary });
-        on_event(AgentEvent::Turn(TurnEvent::ItemUpdated { item }));
+        on_event(AgentEvent::TurnCommitted {
+            entry: Box::new(entry),
+            summary: None,
+            event: TurnEvent::ItemUpdated { item },
+        });
         Ok(())
     }
 
@@ -283,7 +303,7 @@ impl Agent {
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
         confirm_inbox: bool,
-    ) -> Result<(String, u64, protocol::ThreadSummary)> {
+    ) -> Result<(String, u64, protocol::ThreadSummary, crate::session::SessionEntry)> {
         let session = self.requests.handles.session.clone();
         let inbox = confirm_inbox.then(|| self.inbox.clone());
         let id = id.to_string();
@@ -296,12 +316,13 @@ impl Agent {
                 }
             }
             session.with_sync(|writer| {
-                let saved_at = writer.append_message_with_id(&id, message, None, display)?;
+                let entry = writer.append_message_with_id(&id, message, None, display)?.clone();
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
                 }
+                let saved_at = entry.timestamp().to_owned();
                 let (version, summary) = writer.data().summary_snapshot();
-                Ok::<_, SessionError>((saved_at, version, summary))
+                Ok::<_, SessionError>((saved_at, version, summary, entry))
             })
         })
         .await

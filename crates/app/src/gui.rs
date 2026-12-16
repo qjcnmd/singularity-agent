@@ -1,6 +1,8 @@
 mod attachments;
 mod bridge;
 mod instance;
+#[cfg(test)]
+mod tests;
 
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -27,8 +29,45 @@ const TRAY: &str = "tray";
 const CDP_ENV: &str = "SINGULARITY_CDP_PORT";
 const E2E_BACKGROUND_ENV: &str = "SINGULARITY_E2E_BACKGROUND";
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
-    "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "msi", "msp", "lnk",
-    "scr", "hta", "reg", "pif", "cpl",
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "ps2",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "wsc",
+    "sct",
+    "msc",
+    "msi",
+    "msp",
+    "msu",
+    "appx",
+    "msix",
+    "lnk",
+    "url",
+    "scf",
+    "chm",
+    "jar",
+    "iso",
+    "vhd",
+    "vhdx",
+    "appref-ms",
+    "settingcontent-ms",
+    "library-ms",
+    "search-ms",
+    "scr",
+    "hta",
+    "reg",
+    "pif",
+    "cpl",
 ];
 
 #[derive(Clone, Copy, Deserialize)]
@@ -118,6 +157,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
             bridge::desktop_quit,
             desktop_open_path,
             desktop_reveal_path,
+            attachments::desktop_pick_directory,
             attachments::desktop_pick_files,
             attachments::desktop_read_attachment,
         ])
@@ -267,10 +307,7 @@ fn activate(app: &tauri::AppHandle) {
 }
 
 fn resolve_existing_windows_path(cwd: &str, path: &str) -> Result<String, String> {
-    let trimmed = path.trim();
-    crate::desktop::file_view::reject_unsafe_windows_path(Path::new(trimmed))?;
-    let resolved = crate::desktop::file_view::resolve_path(cwd, trimmed);
-    crate::desktop::file_view::reject_unsafe_windows_path(&resolved)?;
+    let resolved = crate::desktop::file_view::resolve_safe_path(cwd, path)?;
     let canonical = std::fs::canonicalize(&resolved).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!("文件不存在：{}", app_core::display_path(&resolved)),
         _ => format!("{}: {error}", app_core::display_path(&resolved)),
@@ -280,11 +317,15 @@ fn resolve_existing_windows_path(cwd: &str, path: &str) -> Result<String, String
 }
 
 fn is_blocked_open_extension(ext: &str) -> bool {
+    is_blocked_open_extension_with_pathext(ext, std::env::var_os("PATHEXT").as_deref())
+}
+
+fn is_blocked_open_extension_with_pathext(ext: &str, pathext: Option<&std::ffi::OsStr>) -> bool {
     let ext = ext.split(':').next().unwrap_or(ext);
     if BLOCKED_OPEN_EXTENSIONS.iter().any(|blocked| ext.eq_ignore_ascii_case(blocked)) {
         return true;
     }
-    std::env::var_os("PATHEXT").is_some_and(|pathext| {
+    pathext.is_some_and(|pathext| {
         pathext.to_string_lossy().split(';').any(|entry| {
             let normalized = entry.trim().trim_start_matches('.');
             !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)

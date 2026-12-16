@@ -5,12 +5,44 @@ use protocol::ProviderApiProtocol;
 use serde_json::{Map, Value, json};
 
 use crate::config::selection::SelectedModel;
+use crate::error::{ModelErrorKind, ProviderError};
 use crate::messages::messages_stream_request_payload;
 use crate::responses::openai_responses_stream_request_payload;
-use crate::transport::stream::decode_sse_chunks;
+use crate::transport::stream::{SseStreamDecoder, drive_sse_decoder_chunks};
 use crate::types::{
-    ContentBlock, Message, ModelToolCall, ModelTurnRequest, ProviderBlockMetadata, ProviderMessageMetadata,
+    ContentBlock, Message, ModelToolCall, ModelTurnOutcome, ModelTurnRequest, ProviderBlockMetadata,
+    ProviderMessageMetadata,
 };
+
+#[derive(Default)]
+struct RecordingSseDecoder {
+    events: Vec<Vec<u8>>,
+}
+
+impl SseStreamDecoder for RecordingSseDecoder {
+    fn frame_malformed(reason: &'static str) -> ProviderError {
+        ProviderError::new(ModelErrorKind::Other, reason)
+    }
+
+    fn frame_unterminated(&self) -> ProviderError {
+        ProviderError::new(ModelErrorKind::Other, "unterminated")
+    }
+
+    fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
+        self.events.push(data.to_vec());
+        Ok(())
+    }
+
+    fn protocol_complete(&self) -> bool {
+        false
+    }
+}
+
+fn collect_sse_chunks(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, bool) {
+    let mut decoder = RecordingSseDecoder::default();
+    let errored = drive_sse_decoder_chunks(chunks, &mut decoder).is_err();
+    (decoder.events, errored)
+}
 
 const OTHER_MSG_SIG: &str = "PRIVATE_OTHER_MESSAGES_SIG_DO_NOT_LEAK";
 const OTHER_RESP_ENC: &str = "PRIVATE_OTHER_RESPONSES_ENC_DO_NOT_LEAK";
@@ -170,7 +202,6 @@ fn build_conversation(
                         provider_name: provider_name.into(),
                         model_name: model_name.into(),
                         endpoint: endpoint.into(),
-                        reasoning: None,
                     }
                 } else {
                     let suffix = match protocol {
@@ -182,7 +213,6 @@ fn build_conversation(
                         provider_name: "other-provider".into(),
                         model_name: "other-model".into(),
                         endpoint: format!("https://other.example{suffix}"),
-                        reasoning: None,
                     }
                 });
                 messages.push(Message::Assistant { content, provider_metadata });
@@ -211,70 +241,65 @@ fn count_cache_control(value: &Value) -> usize {
     }
 }
 
-fn sse_line_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop_oneof![
-            Just('a'),
-            Just('Z'),
-            Just('0'),
-            Just('{'),
-            Just('}'),
-            Just('"'),
-            Just(':'),
-            Just(','),
-            Just(' '),
-            Just('中'),
-            Just('🚀'),
-        ],
-        1..20,
-    )
-    .prop_map(|chars| chars.into_iter().collect())
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn sse_frame_decoder_chunk_split_invariance(
+    fn sse_frame_decoder_rfc_space_stripping_chunking_and_unclosed_tail(
+        events in prop::collection::vec(
+            prop::collection::vec(
+                (
+                    prop_oneof![Just(""), Just(" "), Just("  ")],
+                    "[a-zA-Z0-9_:{}\" 中🚀-]{0,20}",
+                ),
+                1..=3,
+            ),
+            1..=6,
+        ),
+        eol in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
         with_bom in any::<bool>(),
         terminate_last_event in any::<bool>(),
-        eol_kind in 0u8..3,
-        events in prop::collection::vec(
-            prop::collection::vec(sse_line_strategy(), 1..=3),
-            1..=8
-        ),
-        chunk_sizes in prop::collection::vec(1usize..=11, 1..=64),
+        unclosed_tail in any::<bool>(),
+        chunk_sizes in prop::collection::vec(1usize..=13, 1..=32),
     ) {
-        let eol: &[u8] = match eol_kind {
-            0 => b"\n",
-            1 => b"\r\n",
-            _ => b"\r",
-        };
-        let mut wire = Vec::new();
+        let mut raw = Vec::new();
         if with_bom {
-            wire.extend_from_slice(b"\xef\xbb\xbf");
+            raw.extend_from_slice(b"\xEF\xBB\xBF");
         }
-        let mut expected = Vec::new();
+        let mut expected_events: Vec<Vec<u8>> = Vec::new();
+        let mut last_has_data = false;
         for (idx, lines) in events.iter().enumerate() {
-            wire.extend_from_slice(b": keepalive");
-            wire.extend_from_slice(eol);
-            wire.extend_from_slice(b"event: message");
-            wire.extend_from_slice(eol);
-            for line in lines {
-                wire.extend_from_slice(b"data: ");
-                wire.extend_from_slice(line.as_bytes());
-                wire.extend_from_slice(eol);
+            raw.extend_from_slice(format!(":keepalive{eol}event: message{eol}").as_bytes());
+            let mut joined = String::new();
+            for (prefix, body) in lines {
+                let raw_val = format!("{prefix}{body}");
+                raw.extend_from_slice(format!("data:{raw_val}{eol}").as_bytes());
+                // RFC 8895: strip at most one leading space after `:`.
+                let stripped = raw_val.strip_prefix(' ').unwrap_or(&raw_val);
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(stripped);
             }
-            if idx + 1 < events.len() || terminate_last_event {
-                wire.extend_from_slice(eol);
+            if idx + 1 < events.len() || terminate_last_event || unclosed_tail {
+                raw.extend_from_slice(eol.as_bytes());
             }
-            expected.push(lines.join("\n").into_bytes());
+            last_has_data = !joined.is_empty();
+            if last_has_data {
+                expected_events.push(joined.into_bytes());
+            }
+        }
+        if unclosed_tail {
+            raw.extend_from_slice(b"data:unterminated");
         }
 
-        let chunks = split_by_sizes(&wire, &chunk_sizes);
-        let (decoded, has_unterminated) = decode_sse_chunks(&chunks);
-        prop_assert_eq!(decoded, expected);
-        prop_assert!(!has_unterminated);
+        let chunks = split_by_sizes(&raw, &chunk_sizes);
+        let (streamed, streamed_err) = collect_sse_chunks(&chunks);
+        let (whole, whole_err) = collect_sse_chunks(&[&raw]);
+        prop_assert_eq!(&streamed, &whole);
+        prop_assert_eq!(streamed_err, whole_err);
+        prop_assert_eq!(streamed, expected_events);
+        prop_assert_eq!(streamed_err, unclosed_tail || (!terminate_last_event && last_has_data));
     }
 
     #[test]
@@ -283,7 +308,7 @@ proptest! {
         chunk_sizes in prop::collection::vec(1usize..=17, 1..=32),
     ) {
         let chunks = split_by_sizes(&bytes, &chunk_sizes);
-        let _ = decode_sse_chunks(&chunks);
+        let _ = collect_sse_chunks(&chunks);
     }
 
     #[test]
@@ -495,7 +520,6 @@ proptest! {
                         provider_name: "p".into(),
                         model_name: model_name.into(),
                         endpoint: endpoint.into(),
-                        reasoning: Some("high".into()),
                     }),
                 },
                 Message::user("follow-up"),
@@ -546,7 +570,6 @@ proptest! {
                         provider_name: "p".into(),
                         model_name: "demo".into(),
                         endpoint: "https://p.example/v1/responses".into(),
-                        reasoning: Some("high".into()),
                     }),
                 },
                 Message::ToolResult {
@@ -574,68 +597,6 @@ proptest! {
             tool_body
         };
         prop_assert_eq!(output, expected_output);
-    }
-
-    #[test]
-    fn sse_frame_decoder_rfc_space_stripping_chunking_and_unclosed_tail(
-        events in prop::collection::vec(
-            prop::collection::vec(
-                (
-                    prop_oneof![Just(""), Just(" "), Just("  ")],
-                    "[a-zA-Z0-9_:{}\" -]{0,24}",
-                ),
-                1..=3,
-            ),
-            1..=5,
-        ),
-        eol in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
-        with_bom in any::<bool>(),
-        unclosed_tail in any::<bool>(),
-        chunk_sizes in prop::collection::vec(1usize..=13, 1..=24),
-    ) {
-        let mut raw = Vec::new();
-        if with_bom {
-            raw.extend_from_slice(b"\xEF\xBB\xBF");
-        }
-        let mut expected_events: Vec<Vec<u8>> = Vec::new();
-        for lines in &events {
-            raw.extend_from_slice(format!(":keepalive{eol}").as_bytes());
-            let mut joined = String::new();
-            for (prefix, body) in lines {
-                let raw_val = format!("{prefix}{body}");
-                raw.extend_from_slice(format!("data:{raw_val}{eol}").as_bytes());
-                // RFC 8895: strip at most one leading space after `:`.
-                let stripped = raw_val.strip_prefix(' ').unwrap_or(&raw_val);
-                if !joined.is_empty() {
-                    joined.push('\n');
-                }
-                joined.push_str(stripped);
-            }
-            raw.extend_from_slice(eol.as_bytes());
-            if !joined.is_empty() {
-                expected_events.push(joined.into_bytes());
-            }
-        }
-        if unclosed_tail {
-            raw.extend_from_slice(b"data:unterminated");
-        }
-
-        let mut chunks: Vec<&[u8]> = Vec::new();
-        let mut offset = 0usize;
-        let mut idx = 0usize;
-        while offset < raw.len() {
-            let size = chunk_sizes[idx % chunk_sizes.len()];
-            let end = (offset + size).min(raw.len());
-            chunks.push(&raw[offset..end]);
-            offset = end;
-            idx += 1;
-        }
-        let (streamed, streamed_unterm) = crate::transport::stream::decode_sse_chunks(&chunks);
-        let (whole, whole_unterm) = crate::transport::stream::decode_sse_chunks(&[&raw]);
-        prop_assert_eq!(&streamed, &whole);
-        prop_assert_eq!(streamed_unterm, whole_unterm);
-        prop_assert_eq!(streamed, expected_events);
-        prop_assert_eq!(streamed_unterm, unclosed_tail);
     }
 
     #[test]
@@ -673,9 +634,10 @@ proptest! {
             &msg_sel,
             "https://api.anthropic.com/v1/messages",
         );
-        let msg_err = msg_res.error().expect("failed Messages stream must return error");
-        prop_assert!(msg_res.usage.is_none(), "failed Messages stream must not record partial usage");
-        prop_assert!(!msg_err.to_string().contains(&api_key), "Messages stream error leaked api_key");
+        let ModelTurnOutcome::Failed(msg_failed) = msg_res else {
+            return Err(TestCaseError::fail("failed Messages stream must return Failed outcome"));
+        };
+        prop_assert!(!msg_failed.error.to_string().contains(&api_key), "Messages stream error leaked api_key");
 
         let resp_sel = SelectedModel {
             protocol: ProviderApiProtocol::Responses,
@@ -695,9 +657,10 @@ proptest! {
             &resp_sel,
             "https://api.example/v1/responses",
         );
-        let resp_err = resp_res.error().expect("failed Responses stream must return error");
-        prop_assert!(resp_res.usage.is_none(), "failed Responses stream must not record partial usage");
-        prop_assert!(!resp_err.to_string().contains(&api_key), "Responses stream error leaked api_key");
+        let ModelTurnOutcome::Failed(resp_failed) = resp_res else {
+            return Err(TestCaseError::fail("failed Responses stream must return Failed outcome"));
+        };
+        prop_assert!(!resp_failed.error.to_string().contains(&api_key), "Responses stream error leaked api_key");
     }
 }
 

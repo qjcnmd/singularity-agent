@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use protocol::{StreamEnvelope, StreamEvent};
+use protocol::{StreamEnvelope, StreamEvent, TurnEvent};
 use tokio::sync::mpsc;
+
+pub(crate) const LIFECYCLE_RESERVE: usize = 1024;
 
 pub(crate) struct StreamHub {
     state: Mutex<StreamState>,
@@ -55,10 +57,21 @@ impl StreamHub {
         if self.stream.is_closed() {
             return state.revision;
         }
-        if let Some(target_session) = high_frequency_session(&event)
-            && state.focused_session.as_deref() != Some(target_session)
-        {
-            return state.revision;
+        if let Some(target_session) = high_frequency_session(&event) {
+            if state.focused_session.as_deref() != Some(target_session) {
+                return state.revision;
+            }
+            if self.stream.capacity() <= LIFECYCLE_RESERVE {
+                let current = state.revision;
+                let remaining = self.stream.capacity();
+                drop(state);
+                tracing::warn!(
+                    revision = current,
+                    remaining,
+                    "stream channel within lifecycle headroom; dropping telemetry event"
+                );
+                return current;
+            }
         }
         match self.stream.try_reserve() {
             Ok(permit) => {
@@ -80,17 +93,26 @@ impl StreamHub {
 
 fn high_frequency_session(event: &StreamEvent) -> Option<&str> {
     match event {
-        StreamEvent::TurnEvent { session_id, payload }
-            if matches!(
-                payload.event,
-                protocol::TurnEvent::TextDelta { .. } | protocol::TurnEvent::ToolOutput { .. }
-            ) =>
-        {
-            Some(session_id.as_str())
+        StreamEvent::TurnEvent { session_id, payload } => match payload.event {
+            TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } => Some(session_id.as_str()),
+            TurnEvent::ContextLoaded { .. }
+            | TurnEvent::ContextInvalidated
+            | TurnEvent::TurnStarted { .. }
+            | TurnEvent::ItemUpdated { .. }
+            | TurnEvent::MessageFinished { .. }
+            | TurnEvent::MessageDiscarded { .. }
+            | TurnEvent::ToolFinished { .. }
+            | TurnEvent::TurnCompleted { .. }
+            | TurnEvent::TurnFailed { .. } => None,
+        },
+        StreamEvent::BackgroundTaskUpdated { session_id, payload } => {
+            payload.task.state.is_running().then_some(session_id.as_str())
         }
-        StreamEvent::BackgroundTaskUpdated { session_id, payload } if payload.task.state.is_running() => {
-            Some(session_id.as_str())
-        }
-        _ => None,
+        StreamEvent::Ready
+        | StreamEvent::AppChanged { .. }
+        | StreamEvent::SessionChanged { .. }
+        | StreamEvent::SessionSettled { .. }
+        | StreamEvent::SessionSummaryChanged { .. }
+        | StreamEvent::AppReadFailed { .. } => None,
     }
 }
