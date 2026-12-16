@@ -16,6 +16,8 @@ pub struct TurnErrorDetail {
 pub enum TurnEvent {
     #[serde(rename = "context/loaded")]
     ContextLoaded { context: Vec<crate::ContextModule> },
+    #[serde(rename = "context/invalidated")]
+    ContextInvalidated,
     #[serde(rename = "turn/started")]
     TurnStarted { started_at: String },
     #[serde(rename = "item/updated")]

@@ -37,36 +37,18 @@ pub(crate) fn new_entry_id() -> String {
 #[derive(Clone, Debug)]
 pub struct SessionWriter {
     manager: std::sync::Arc<std::sync::Mutex<SessionManager>>,
-    ledger_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SessionWriter {
     pub fn new(manager: SessionManager) -> Self {
-        let ledger_version = manager.ledger_version_handle();
         Self {
             manager: std::sync::Arc::new(std::sync::Mutex::new(manager)),
-            ledger_version,
         }
-    }
-
-    pub fn ledger_version(&self) -> u64 {
-        self.ledger_version.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn with_sync<R>(&self, operation: impl FnOnce(&mut SessionManager) -> R) -> R {
         let mut guard = self.manager.lock().expect("session writer lock poisoned");
         operation(&mut guard)
-    }
-
-    pub fn try_with_data<R>(&self, operation: impl FnOnce(&SessionData) -> R) -> Option<R> {
-        let guard = match self.manager.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                Some(self.manager.lock().expect("session writer lock poisoned"))
-            }
-        };
-        guard.map(|guard| operation(guard.data()))
     }
 
     pub async fn write_async<T: Send + 'static>(

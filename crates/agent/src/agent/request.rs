@@ -1,7 +1,7 @@
 use super::compaction::{CompactionMode, PreRequestOutcome};
 use super::{Agent, AgentError, AgentEvent, RequestContext, Result, modules};
 use crate::request_execution::execute_request;
-use crate::session::{context, context::PreparedContext};
+use crate::session::{SessionEntry, context, context::PreparedContext};
 use crate::shared::{input_safety_margin, min_compaction_output_tokens, output_budget_tokens};
 use crate::tools::ToolRegistrySnapshot;
 use model::{CompletedTurn, Message, ModelTurnRequest};
@@ -103,22 +103,23 @@ impl RequestContext {
         self.last_reported_generation = None;
     }
 
-    async fn check_idle_cold(&mut self) -> Result<()> {
+    async fn check_idle_cold(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<()> {
         let (idle_cold, idle_cleared) = self
             .handles
             .session
             .write_async(|writer| {
                 let cold = context::is_session_idle_cold(writer.data(), &app_core::now_iso());
-                let cleared = if cold {
-                    context::clear_idle_tool_results(writer)?
+                let cleared = if cold && context::clear_idle_tool_results(writer)? {
+                    Some(writer.data().summary_snapshot())
                 } else {
-                    false
+                    None
                 };
                 Ok((cold, cleared))
             })
             .await?;
-        if idle_cleared {
+        if let Some(summary) = idle_cleared {
             self.handles.file_reads.clear();
+            on_event(AgentEvent::ContextUsageReset { summary });
         }
         if idle_cold && self.handles.prefix_cache.clear_if_locked() {
             self.preloaded_instructions = None;
@@ -131,6 +132,7 @@ impl RequestContext {
         &mut self,
         overflow_input_tokens: u64,
         definition_tokens: u64,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<bool> {
         let model = self.provider.model_configuration();
         let window = model.context_window();
@@ -141,7 +143,7 @@ impl RequestContext {
         let shrink = min_out.max(overflow_input_tokens / 5).max(1);
         let target_limit = window_limit.min(overflow_input_tokens.saturating_sub(shrink));
         let identity = self.model_identity();
-        let cleared = self
+        let cleared_summary = self
             .handles
             .session
             .write_async(move |writer| {
@@ -152,16 +154,18 @@ impl RequestContext {
                     target_limit,
                 );
                 if entry_ids.is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 writer.append_record(crate::session::LedgerRecord::ToolResultsCleared { entry_ids })?;
-                Ok(true)
+                Ok(Some(writer.data().summary_snapshot()))
             })
             .await?;
-        if cleared {
+        if let Some(summary) = cleared_summary {
             self.handles.file_reads.clear();
+            on_event(AgentEvent::ContextUsageReset { summary });
+            return Ok(true);
         }
-        Ok(cleared)
+        Ok(false)
     }
 
     pub(super) async fn ensure_prefix(
@@ -169,7 +173,7 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<std::sync::Arc<LoadedPrefix>> {
-        self.check_idle_cold().await?;
+        self.check_idle_cold(on_event).await?;
         let (generation, cached) = self.handles.prefix_cache.get();
         if let Some(locked) = cached {
             if self.last_reported_generation != Some(generation) {
@@ -224,7 +228,7 @@ impl RequestContext {
         prepared: PreparedContext,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> std::result::Result<(CompletedTurn, String, String), (AgentError, u64)> {
+    ) -> std::result::Result<(CompletedTurn, String, String, SessionEntry), (AgentError, u64)> {
         let (request, input_tokens) =
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
                 .await
@@ -306,7 +310,7 @@ impl Agent {
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<(CompletedTurn, String, String, std::sync::Arc<LoadedPrefix>)> {
+    ) -> Result<(CompletedTurn, String, String, SessionEntry, std::sync::Arc<LoadedPrefix>)> {
         let mut auto_attempted = false;
         let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
         let (overflow, overflow_input_tokens) =
@@ -314,7 +318,9 @@ impl Agent {
                 Err((AgentError::Provider(error), input_tokens)) if error.is_context_overflow() => {
                     (error, input_tokens)
                 }
-                Ok((turn, entry_id, saved_at)) => return Ok((turn, entry_id, saved_at, loaded)),
+                Ok((turn, entry_id, saved_at, entry)) => {
+                    return Ok((turn, entry_id, saved_at, entry, loaded));
+                }
                 Err((error, _)) => return Err(error),
             };
         tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
@@ -332,18 +338,20 @@ impl Agent {
                 false
             }
         };
-        let tail_cleared =
-            self.requests.clear_overflow_tail(overflow_input_tokens, definition_tokens).await?;
+        let tail_cleared = self
+            .requests
+            .clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event)
+            .await?;
         if !compacted && !tail_cleared {
             return Err(AgentError::Provider(overflow));
         }
         auto_attempted = true;
         let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
-        let (turn, entry_id, saved_at) = self
+        let (turn, entry_id, saved_at, entry) = self
             .requests
             .request_response(&loaded, prepared, on_event, cancellation)
             .await
             .map_err(|(error, _)| error)?;
-        Ok((turn, entry_id, saved_at, loaded))
+        Ok((turn, entry_id, saved_at, entry, loaded))
     }
 }

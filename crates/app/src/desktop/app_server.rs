@@ -108,7 +108,7 @@ impl AppServer {
         let cwd = self.mcp_directory(workspace_root).await?;
         let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new);
         if result.is_ok() || invalidate_on_error {
-            self.invalidate_session_prefixes().await?;
+            self.invalidate_session_prefixes(None).await?;
         }
         result
     }
@@ -151,10 +151,13 @@ impl AppServer {
         .await
     }
 
-    pub(crate) async fn invalidate_session_prefixes(&self) -> Result<(), RpcError> {
-        self.request(|actor, reply| {
+    pub(crate) async fn invalidate_session_prefixes(
+        &self,
+        catalog: Option<Arc<protocol::RedactedModelCatalog>>,
+    ) -> Result<(), RpcError> {
+        self.request(move |actor, reply| {
             for conversation in actor.sessions() {
-                conversation.invalidate_prefix();
+                conversation.invalidate_prefix(catalog.clone());
             }
             let _ = reply.send(Ok(()));
         })
@@ -169,12 +172,20 @@ impl AppServer {
         let result = self
             .update_models(move |models| models.save_provider(provider, api_key.as_deref()))
             .await?;
-        self.invalidate_session_prefixes().await?;
+        self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
         Ok(result)
     }
 
     pub(crate) async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
-        self.update_models(|models| Ok(models.redacted_catalog())).await
+        let models = Arc::clone(&self.models);
+        let hub = Arc::clone(&self.hub);
+        self.request(move |actor, reply| {
+            actor.publish(async move {
+                let catalog = blocking(move || models.redacted_catalog()).await;
+                let _ = reply.send(Ok(protocol::ModelCatalogResult { catalog, revision: hub.revision() }));
+            });
+        })
+        .await
     }
 
     pub(crate) async fn remove_provider(
@@ -182,7 +193,7 @@ impl AppServer {
         provider_id: String,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
         let result = self.update_models(move |models| models.remove_provider(&provider_id)).await?;
-        self.invalidate_session_prefixes().await?;
+        self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
         Ok(result)
     }
 
@@ -194,7 +205,7 @@ impl AppServer {
         let result = self
             .update_models(move |models| models.save_web_search(&base_url, api_key.as_deref()))
             .await?;
-        self.invalidate_session_prefixes().await?;
+        self.invalidate_session_prefixes(None).await?;
         Ok(result)
     }
 

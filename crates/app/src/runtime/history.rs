@@ -6,51 +6,90 @@ use agent::session::{
 };
 use model::Message;
 use protocol::{
-    HistoryItem, SessionModelUsage, ThreadHistory, ThreadTurn, TokenUsageSummary, ToolStatus, TurnStatus,
+    BranchInfo, ContextUsage, HistoryItem, ModelSelection, SessionModelUsage, ThreadHistory, ThreadSummary,
+    ThreadTurn, TokenUsageSummary, ToolStatus, TurnStatus,
 };
 
 #[derive(Default)]
 pub(crate) struct HistoryProjector {
-    projected_entries: usize,
-    last_entry_id: Option<String>,
     usage: SessionModelUsage,
+    latest_context: Option<LatestContextUsage>,
     turns: Vec<ThreadTurn>,
     last_turn_tools: HashMap<String, usize>,
 }
 
 impl HistoryProjector {
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+    pub(crate) fn from_session(session: &SessionData) -> Result<Self, SessionError> {
+        let mut projector = Self::default();
+        for entry in session.entries() {
+            projector.apply_entry(entry, session.branch_info(entry.id()))?;
+        }
+        Ok(projector)
     }
 
-    pub(crate) fn sync(&mut self, session: &SessionData) -> Result<ThreadHistory, SessionError> {
-        let entries = session.entries();
-        let valid_prefix = self.projected_entries <= entries.len()
-            && match self.projected_entries {
-                0 => self.last_entry_id.is_none(),
-                count => self.last_entry_id.as_deref() == Some(entries[count - 1].id()),
-            };
-        if !valid_prefix {
-            self.reset();
+    pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
+        if entry.resets_context_usage() {
+            self.latest_context = None;
         }
-        for entry in &entries[self.projected_entries..] {
-            if let Err(error) = self.apply_entry(session, entry) {
-                self.reset();
-                return Err(error);
-            }
+        self.apply_entry_body(entry, None)
+    }
+
+    pub(crate) fn apply_observation(&mut self, observation: &RequestObservation) {
+        accumulate_request_usage(&mut self.usage, observation);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.stats = Some(self.usage.clone());
         }
-        self.projected_entries = entries.len();
-        self.last_entry_id = entries.last().map(|entry| entry.id().to_owned());
-        Ok(ThreadHistory {
-            summary: session.summary().clone(),
+        if observation.purpose != RequestPurpose::Compaction
+            && observation.status == ProviderAttemptStatus::Ok
+            && let Some(usage) = &observation.usage
+            && usage.input_tokens > 0
+        {
+            self.latest_context = Some(LatestContextUsage {
+                provider: observation.provider.clone(),
+                model: observation.model.clone(),
+                used: usage.input_tokens,
+            });
+        }
+    }
+
+    pub(crate) fn reset_context_usage(&mut self) {
+        self.latest_context = None;
+    }
+
+    pub(crate) fn usage(&self) -> &SessionModelUsage {
+        &self.usage
+    }
+
+    pub(crate) fn context_usage(
+        &self,
+        selected: &ModelSelection,
+        capacity: Option<u64>,
+    ) -> Option<ContextUsage> {
+        self.latest_context.as_ref().and_then(|latest| latest.resolve(selected, capacity))
+    }
+
+    pub(crate) fn snapshot(&self, summary: &ThreadSummary) -> ThreadHistory {
+        ThreadHistory {
+            summary: summary.clone(),
             turns: self.turns.clone(),
-        })
+        }
     }
 
-    fn apply_entry(&mut self, session: &SessionData, entry: &SessionEntry) -> Result<(), SessionError> {
-        if let Some(observation) = entry.request_observation() {
-            accumulate_request_usage(&mut self.usage, observation);
+    fn apply_entry(&mut self, entry: &SessionEntry, branch: Option<&BranchInfo>) -> Result<(), SessionError> {
+        if entry.resets_context_usage() {
+            self.latest_context = None;
         }
+        if let Some(observation) = entry.request_observation() {
+            self.apply_observation(observation);
+        }
+        self.apply_entry_body(entry, branch)
+    }
+
+    fn apply_entry_body(
+        &mut self,
+        entry: &SessionEntry,
+        branch: Option<&BranchInfo>,
+    ) -> Result<(), SessionError> {
         if let SessionEntry::Record {
             id: turn_id,
             timestamp,
@@ -73,9 +112,6 @@ impl HistoryProjector {
         let Some(turn) = self.turns.last_mut() else {
             return Ok(());
         };
-        if entry.request_observation().is_some() {
-            turn.stats = Some(self.usage.clone());
-        }
         match entry {
             SessionEntry::Message {
                 message,
@@ -103,8 +139,8 @@ impl HistoryProjector {
                         agent::message::attach_usage(&mut public, &self.usage);
                     }
                     for mut item in public {
-                        if let HistoryItem::Message { branch, .. } = &mut item {
-                            *branch = session.branch_info(id).cloned();
+                        if let HistoryItem::Message { branch: item_branch, .. } = &mut item {
+                            *item_branch = branch.cloned();
                         }
                         if matches!(item, HistoryItem::Tool { .. }) {
                             let call = calls.next().expect("public tools follow message order");
@@ -155,67 +191,21 @@ impl HistoryProjector {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct LatestContextUsage {
+struct LatestContextUsage {
     provider: String,
     model: String,
     used: u64,
 }
 
 impl LatestContextUsage {
-    pub(crate) fn resolve(
-        &self,
-        selected: &protocol::ModelSelection,
-        capacity: Option<u64>,
-    ) -> Option<protocol::ContextUsage> {
+    fn resolve(&self, selected: &ModelSelection, capacity: Option<u64>) -> Option<ContextUsage> {
         let capacity = capacity.filter(|capacity| *capacity > 0)?;
         (self.provider == selected.provider && self.model == selected.model)
-            .then_some(protocol::ContextUsage { used: self.used, capacity })
+            .then_some(ContextUsage { used: self.used, capacity })
     }
 }
 
-pub(crate) fn latest_context_usage(entries: &[SessionEntry]) -> Option<LatestContextUsage> {
-    for entry in entries.iter().rev() {
-        if entry.resets_context_usage() {
-            return None;
-        }
-        let Some(request) = entry.request_observation() else {
-            continue;
-        };
-        if request.purpose == RequestPurpose::Compaction || request.status != ProviderAttemptStatus::Ok {
-            continue;
-        }
-        let Some(usage) = &request.usage else { continue };
-        if usage.input_tokens == 0 {
-            continue;
-        }
-        return Some(LatestContextUsage {
-            provider: request.provider.clone(),
-            model: request.model.clone(),
-            used: usage.input_tokens,
-        });
-    }
-    None
-}
-
-pub(crate) fn context_usage(
-    entries: &[SessionEntry],
-    selected: &protocol::ModelSelection,
-    capacity: Option<u64>,
-) -> Option<protocol::ContextUsage> {
-    latest_context_usage(entries).and_then(|latest| latest.resolve(selected, capacity))
-}
-
-pub(crate) fn session_usage(entries: &[SessionEntry]) -> SessionModelUsage {
-    let mut usage = SessionModelUsage::default();
-    for entry in entries {
-        if let Some(observation) = entry.request_observation() {
-            accumulate_request_usage(&mut usage, observation);
-        }
-    }
-    usage
-}
-
-pub(crate) fn accumulate_request_usage(usage: &mut SessionModelUsage, observation: &RequestObservation) {
+fn accumulate_request_usage(usage: &mut SessionModelUsage, observation: &RequestObservation) {
     if let Some(ttft_ms) = observation.ttft_ms {
         usage.ttft_ms = usage.ttft_ms.saturating_add(ttft_ms);
         usage.ttft_requests = usage.ttft_requests.saturating_add(1);

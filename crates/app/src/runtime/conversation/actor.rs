@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use agent::agent::{SessionHandles, SteeringInboxHandle};
 use agent::session::SessionMetadata;
@@ -10,9 +10,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::state::{ConversationState, TurnLifecycle};
+use super::state::ConversationState;
+use super::turn::OperationSettlement;
 use super::view::ConversationView;
-use super::{Action, Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
+use super::{Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
 use crate::desktop::stream_hub::StreamHub;
 
 pub(super) struct ConversationResources {
@@ -20,7 +21,6 @@ pub(super) struct ConversationResources {
     pub(super) disabled_modules: Vec<String>,
     pub(super) home: PathBuf,
     pub(super) handles: SessionHandles,
-    pub(super) history_cache: Mutex<crate::runtime::history::HistoryProjector>,
     pub(super) steering_inbox: SteeringInboxHandle,
     pub(super) interactive_ui: bool,
 }
@@ -60,11 +60,6 @@ enum BackgroundShutdown {
     Finished(Result<(), String>),
 }
 
-enum Deferred {
-    Command(SessionCommand),
-    Internal(Action),
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum WorkerKind {
     Write,
@@ -82,7 +77,7 @@ pub(super) struct SessionActor {
     pub(super) workers: JoinSet<()>,
     worker_kinds: HashMap<tokio::task::Id, WorkerKind>,
     writing: bool,
-    deferred: VecDeque<Deferred>,
+    deferred: VecDeque<SessionCommand>,
     evictable: Arc<AtomicBool>,
     pub(super) lifecycle: LifecyclePhase,
 }
@@ -142,7 +137,6 @@ impl SessionActor {
             match command {
                 Command::Domain(command) => self.handle_command(command),
                 Command::Internal(action) => action(&mut self),
-                Command::InternalOrdered(action) => self.order_internal(action),
             }
             self.drain_deferred();
             self.begin_pending_operation();
@@ -167,12 +161,9 @@ impl SessionActor {
 
     fn drain_deferred(&mut self) {
         while !self.writing
-            && let Some(item) = self.deferred.pop_front()
+            && let Some(command) = self.deferred.pop_front()
         {
-            match item {
-                Deferred::Command(command) => self.dispatch_command(command),
-                Deferred::Internal(action) => action(self),
-            }
+            self.dispatch_command(command);
         }
     }
 
@@ -183,6 +174,7 @@ impl SessionActor {
                 | SessionCommand::Compact { .. }
                 | SessionCommand::Rename { .. }
                 | SessionCommand::UpdateSettings { .. }
+                | SessionCommand::InvalidatePrefix { .. }
                 | SessionCommand::Rewind { .. }
                 | SessionCommand::SwitchBranch { .. }
                 | SessionCommand::FinishInspect { .. } => true,
@@ -191,7 +183,6 @@ impl SessionActor {
                 | SessionCommand::StartInitial { .. }
                 | SessionCommand::AnswerQuestion { .. }
                 | SessionCommand::Abort { .. }
-                | SessionCommand::InvalidatePrefix
                 | SessionCommand::StopBackgroundTask { .. }
                 | SessionCommand::BeginInspect { .. }
                 | SessionCommand::TryMarkClosingIfIdle { .. }
@@ -199,7 +190,7 @@ impl SessionActor {
                 | SessionCommand::Shutdown { .. } => false,
             };
         if defer {
-            self.deferred.push_back(Deferred::Command(command));
+            self.deferred.push_back(command);
         } else {
             self.dispatch_command(command);
         }
@@ -212,21 +203,28 @@ impl SessionActor {
             }
             SessionCommand::Read { reply } => self.read(reply),
             SessionCommand::AnswerQuestion { item_id, answers, reply } => {
-                let result = match &self.state.turn {
-                    TurnLifecycle::Running { token, .. } if !token.is_cancelled() => {
-                        self.state.questions.answer(&item_id, answers).map_err(ConversationError::Message)
-                    }
-                    _ => Err(ConversationError::Message("该任务已停止等待回答。".into())),
-                };
+                let result =
+                    self.state.turn.answer_question(&item_id, answers).map_err(ConversationError::Message);
                 let _ = reply.send(result);
             }
             SessionCommand::Abort { reply } => {
                 let _ = reply.send(self.abort());
             }
-            SessionCommand::InvalidatePrefix => {
+            SessionCommand::InvalidatePrefix { catalog } => {
                 self.resources.handles.prefix_cache.invalidate();
-                self.view.context = None;
                 self.state.cancel_inspect();
+                self.invalidate_context_view();
+                if let Some(catalog) = catalog {
+                    let next_window = catalog_context_window(&catalog, &self.state.model);
+                    if self.state.last_context_window != next_window {
+                        self.state.last_context_window = next_window;
+                        let next_usage = self.view.compute_context_usage(&self.state.model, next_window);
+                        if self.view.context_usage != next_usage {
+                            self.view.context_usage = next_usage;
+                            self.publish_changed();
+                        }
+                    }
+                }
             }
             SessionCommand::BeginInspect { shutdown, reply } => {
                 let result =
@@ -332,18 +330,15 @@ impl SessionActor {
                 self.begin_pending_operation();
             }
             Some(WorkerKind::Operation(source)) => {
-                if let TurnLifecycle::Running { token, .. } = &self.state.turn {
-                    token.cancel();
-                }
+                self.state.turn.cancel();
                 let summary = self.view.summary.clone();
                 let summary_version = self.view.summary_version;
                 self.settle(
                     source,
-                    Err(protocol::TurnErrorDetail {
+                    OperationSettlement::without_terminal(Err(protocol::TurnErrorDetail {
                         message: "内部工作任务异常中断，请重试。".into(),
                         item_id: None,
-                    }),
-                    None,
+                    })),
                     (summary_version, summary),
                 );
             }
@@ -354,14 +349,6 @@ impl SessionActor {
                 }
             }
             None => {}
-        }
-    }
-
-    fn order_internal(&mut self, action: Action) {
-        if self.writing {
-            self.deferred.push_back(Deferred::Internal(action));
-        } else {
-            action(self);
         }
     }
 
@@ -422,19 +409,25 @@ impl SessionActor {
         self.write(
             move |resources| {
                 resources.handles.session.with_sync(|writer| {
-                    writer.append_metadata(SessionMetadata::ThreadSettings { selection: saved })
+                    writer.append_metadata(SessionMetadata::ThreadSettings { selection: saved })?;
+                    Ok::<_, agent::session::SessionError>(writer.data().summary_snapshot())
                 })
             },
             move |actor, result| {
-                if result.is_ok() {
-                    actor.state.model = selection;
-                    actor.state.last_context_window = Some(context_window);
-                    actor.view.context = None;
-                    actor.state.cancel_inspect();
-                    actor.resources.handles.prefix_cache.invalidate();
-                    actor.publish_changed();
-                }
-                let _ = reply.send(result.map(|_| ()).map_err(Into::into));
+                let outcome = match result {
+                    Ok(summary_snapshot) => {
+                        actor.view.sync_summary(summary_snapshot);
+                        actor.state.model = selection;
+                        actor.state.last_context_window = Some(context_window);
+                        actor.state.cancel_inspect();
+                        actor.resources.handles.prefix_cache.invalidate();
+                        actor.invalidate_context_view();
+                        actor.publish_changed();
+                        Ok(())
+                    }
+                    Err(error) => Err(error.into()),
+                };
+                let _ = reply.send(outcome);
             },
         );
     }
@@ -545,4 +538,18 @@ impl SessionActor {
             }
         }
     }
+}
+
+fn catalog_context_window(
+    catalog: &protocol::RedactedModelCatalog,
+    selection: &protocol::ModelSelection,
+) -> Option<u64> {
+    catalog
+        .providers
+        .iter()
+        .find(|provider| provider.provider_id == selection.provider)?
+        .models
+        .iter()
+        .find(|model| model.model_id == selection.model)
+        .and_then(|model| (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens)))
 }

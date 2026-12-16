@@ -318,6 +318,10 @@ fn turn_completion_status_and_turn_status_wire_invariants() {
     assert_eq!(completed_event.pointer("/params/status"), Some(&json!("stopped")));
     assert!(completed_event.pointer("/params/manuallyStopped").is_none());
 
+    let invalidated_event =
+        serde_json::to_value(TurnEvent::ContextInvalidated).expect("serialize ContextInvalidated");
+    assert_eq!(invalidated_event, json!({ "method": "context/invalidated" }));
+
     let turn_json = serde_json::to_value(ThreadTurn {
         started_at: "2026-01-01T00:00:00Z".into(),
         finished_at: Some("2026-01-01T00:00:01Z".into()),

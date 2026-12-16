@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_core::now_iso;
 use model::{ContentBlock, Message};
@@ -26,7 +24,6 @@ pub struct RewindMessage {
 pub struct SessionManager {
     store: SessionStore,
     data: SessionData,
-    ledger_version: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -110,23 +107,11 @@ impl SessionData {
 
 impl SessionManager {
     pub(super) fn new(store: SessionStore, data: SessionData) -> Self {
-        Self {
-            store,
-            data,
-            ledger_version: Arc::new(AtomicU64::new(0)),
-        }
+        Self { store, data }
     }
 
     pub fn data(&self) -> &SessionData {
         &self.data
-    }
-
-    pub fn ledger_version(&self) -> u64 {
-        self.ledger_version.load(Ordering::Acquire)
-    }
-
-    pub(super) fn ledger_version_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.ledger_version)
     }
 
     pub(crate) fn append_compaction_with_id(
@@ -193,7 +178,6 @@ impl SessionManager {
         self.data.summary = summary;
         self.data.summary_version += 1;
         self.data.entries.push(entry);
-        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(timestamp)
     }
 
@@ -265,7 +249,6 @@ impl SessionManager {
         self.data.entries.extend(new_entries);
         self.data.entries.push(replacement);
         self.data.branches = branches;
-        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(started_at)
     }
 
@@ -301,7 +284,6 @@ impl SessionManager {
         self.data.model = selection;
         self.data.entries = entries;
         self.data.branches = branches;
-        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(true)
     }
 

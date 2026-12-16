@@ -75,7 +75,7 @@ async fn dispatch(
         TypedRpcRequest::AppSavePrefs(p, reply) => blocking(reply, move || app.save_prefs(&p)).await,
         TypedRpcRequest::SkillsList(p, reply) => {
             if p.refresh {
-                app.invalidate_session_prefixes().await?;
+                app.invalidate_session_prefixes(None).await?;
             }
             blocking(reply, move || app.skills(&p.workspace_root)).await
         }
@@ -86,7 +86,7 @@ async fn dispatch(
             let saver = Arc::clone(&app);
             let doc = run_blocking(move || saver.save_instructions(p.workspace_root.as_deref(), &p.content))
                 .await?;
-            app.invalidate_session_prefixes().await?;
+            app.invalidate_session_prefixes(None).await?;
             ok(reply, doc)
         }
         TypedRpcRequest::FileRead(p, reply) => {

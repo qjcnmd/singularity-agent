@@ -19,16 +19,26 @@ pub use self::questions::UserQuestions;
 pub use self::request::PrefixCache;
 use protocol::TurnEvent;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum AgentEvent {
     Turn(TurnEvent),
+    TurnCommitted {
+        entry: Box<crate::session::SessionEntry>,
+        summary: Option<(u64, protocol::ThreadSummary)>,
+        event: TurnEvent,
+    },
     SessionSummaryChanged {
         version: u64,
         summary: protocol::ThreadSummary,
     },
     ProviderAttempt {
         observation: crate::session::RequestObservation,
+        summary: (u64, protocol::ThreadSummary),
     },
+    ContextUsageReset {
+        summary: (u64, protocol::ThreadSummary),
+    },
+    CompactionStateChanged(bool),
     SessionStateChanged,
 }
 
@@ -163,7 +173,7 @@ impl Agent {
 
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let (turn, assistant_result_entry_id, saved_at, loaded) =
+            let (turn, assistant_result_entry_id, saved_at, assistant_entry, loaded) =
                 self.generate_response(on_event, cancellation).await?;
             let length_truncated = turn.stop == model::ModelStopKind::Length;
             let assistant = turn.assistant_message;
@@ -177,10 +187,14 @@ impl Agent {
                 protocol::ToolStatus::Pending,
                 &saved_at,
             );
-            on_event(AgentEvent::Turn(TurnEvent::MessageFinished {
-                message_id: assistant_result_entry_id.clone(),
-                items: public_items,
-            }));
+            on_event(AgentEvent::TurnCommitted {
+                entry: Box::new(assistant_entry),
+                summary: None,
+                event: TurnEvent::MessageFinished {
+                    message_id: assistant_result_entry_id.clone(),
+                    items: public_items,
+                },
+            });
             let has_tool_calls = !tool_calls.is_empty();
             if has_tool_calls {
                 self.dispatch_tools(
@@ -257,13 +271,17 @@ impl Agent {
         .into_iter()
         .next()
         .expect("user input produces a history item");
-        let (saved_at, version, summary) =
+        let (saved_at, version, summary, entry) =
             self.append_message(&request.message_id, message, display, &input.images, true).await?;
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
         on_event(AgentEvent::SessionSummaryChanged { version, summary });
-        on_event(AgentEvent::Turn(TurnEvent::ItemUpdated { item }));
+        on_event(AgentEvent::TurnCommitted {
+            entry: Box::new(entry),
+            summary: None,
+            event: TurnEvent::ItemUpdated { item },
+        });
         Ok(())
     }
 
@@ -274,7 +292,7 @@ impl Agent {
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
         confirm_inbox: bool,
-    ) -> Result<(String, u64, protocol::ThreadSummary)> {
+    ) -> Result<(String, u64, protocol::ThreadSummary, crate::session::SessionEntry)> {
         let session = self.requests.handles.session.clone();
         let inbox = confirm_inbox.then(|| self.inbox.clone());
         let id = id.to_string();
@@ -291,8 +309,10 @@ impl Agent {
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
                 }
-                let (version, summary) = writer.data().summary_snapshot();
-                Ok::<_, SessionError>((saved_at, version, summary))
+                let data = writer.data();
+                let entry = data.entries().last().expect("entry was just appended").clone();
+                let (version, summary) = data.summary_snapshot();
+                Ok::<_, SessionError>((saved_at, version, summary, entry))
             })
         })
         .await

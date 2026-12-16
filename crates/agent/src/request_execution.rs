@@ -1,7 +1,8 @@
 use crate::agent::{AgentError, AgentEvent};
 use crate::message::public_items;
 use crate::session::{
-    LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionError, SessionWriter,
+    LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionEntry, SessionError,
+    SessionWriter,
 };
 use app_core::duration_millis;
 use model::{
@@ -22,7 +23,7 @@ pub(crate) async fn execute_request(
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
     cancellation: &CancellationToken,
     purpose: RequestPurpose,
-) -> Result<(CompletedTurn, String, String), AgentError> {
+) -> Result<(CompletedTurn, String, String, SessionEntry), AgentError> {
     if request.max_output_tokens == 0 {
         return Err(AgentError::Provider(model::ProviderError::new(
             ModelErrorKind::ContextLengthExceeded,
@@ -99,15 +100,25 @@ pub(crate) async fn execute_request(
         };
         let persisted = observation.clone();
         let entry_id = id.clone();
+        let has_message = message.is_some();
         let saved = session
-            .write_async(move |writer| match message {
-                Some(message) => writer.append_message_with_id(&entry_id, message, Some(persisted), None),
-                None => writer
-                    .append_record_with_id(entry_id, LedgerRecord::ModelRequest { observation: persisted }),
+            .write_async(move |writer| {
+                let timestamp = match message {
+                    Some(message) => {
+                        writer.append_message_with_id(&entry_id, message, Some(persisted), None)?
+                    }
+                    None => writer.append_record_with_id(
+                        entry_id,
+                        LedgerRecord::ModelRequest { observation: persisted },
+                    )?,
+                };
+                let data = writer.data();
+                let entry = data.entries().last().expect("entry was just appended").clone();
+                Ok((timestamp, entry, data.summary_snapshot()))
             })
             .await;
-        let saved_at = match saved {
-            Ok(timestamp) => timestamp,
+        let (saved_at, entry, summary) = match saved {
+            Ok(saved) => saved,
             Err(storage) => {
                 return Err(AgentError::Session(match turn_result {
                     Err(error) => SessionError::Context {
@@ -118,9 +129,9 @@ pub(crate) async fn execute_request(
                 }));
             }
         };
-        on_event(AgentEvent::ProviderAttempt { observation });
+        on_event(AgentEvent::ProviderAttempt { observation, summary });
         let error = match turn_result {
-            Ok(turn) => return Ok((turn, id, saved_at)),
+            Ok(turn) => return Ok((turn, id, saved_at, entry)),
             Err(error) => error,
         };
         if retry {
@@ -157,7 +168,16 @@ pub(crate) async fn execute_request(
                     *at = Some(saved_at.clone());
                 }
             }
-            on_event(AgentEvent::Turn(TurnEvent::MessageFinished { message_id: id, items }));
+            let event = TurnEvent::MessageFinished { message_id: id, items };
+            if has_message {
+                on_event(AgentEvent::TurnCommitted {
+                    entry: Box::new(entry),
+                    summary: None,
+                    event,
+                });
+            } else {
+                on_event(AgentEvent::Turn(event));
+            }
         }
         return Err(if error.is_cancelled() {
             AgentError::Aborted

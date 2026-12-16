@@ -2,17 +2,10 @@ use protocol::{HistoryItem, HistoryMessageRole, ThreadHistory, ToolStatus, TurnE
 
 #[derive(Default)]
 pub(super) struct Activity {
-    turn_id: Option<String>,
     items: Vec<HistoryItem>,
 }
-impl Activity {
-    pub(super) fn with_turn_id(turn_id: Option<String>) -> Self {
-        Self { turn_id, items: Vec::new() }
-    }
 
-    pub(super) fn turn_id(&self) -> Option<String> {
-        self.turn_id.clone()
-    }
+impl Activity {
     pub(super) fn apply(&mut self, event: &TurnEvent) {
         match event {
             TurnEvent::TextDelta { item_id, thinking, delta } => {
@@ -44,13 +37,18 @@ impl Activity {
                     });
                 }
             }
-            TurnEvent::ItemUpdated {
-                item: item @ (HistoryItem::Tool { .. } | HistoryItem::CompactionResult { .. }),
-            } => {
-                upsert(&mut self.items, item.clone());
+            TurnEvent::ItemUpdated { item } => match item {
+                HistoryItem::Tool { .. } | HistoryItem::CompactionResult { .. } => {
+                    upsert(&mut self.items, item.clone());
+                }
+                HistoryItem::Compaction { id, .. } => {
+                    self.items.retain(|existing| existing.id() != id);
+                }
+                HistoryItem::Message { .. } | HistoryItem::Thinking { .. } => {}
+            },
+            TurnEvent::ToolFinished { item_id, .. } => {
+                self.items.retain(|item| item.id() != item_id);
             }
-            TurnEvent::ItemUpdated { item: HistoryItem::Compaction { id, .. } }
-            | TurnEvent::ToolFinished { item_id: id, .. } => self.items.retain(|item| item.id() != id),
             TurnEvent::MessageFinished { message_id, .. } | TurnEvent::MessageDiscarded { message_id } => {
                 self.items.retain(|item| !agent::session::is_streaming_item_of(item.id(), message_id));
             }
@@ -69,30 +67,51 @@ impl Activity {
                     });
                 }
             }
-            _ => {}
+            TurnEvent::ContextLoaded { .. }
+            | TurnEvent::ContextInvalidated
+            | TurnEvent::TurnStarted { .. }
+            | TurnEvent::TurnCompleted { .. }
+            | TurnEvent::TurnFailed { .. } => {}
         }
     }
-    pub(super) fn merge(&self, page: &mut ThreadHistory) {
-        if let Some(turn) = page.turns.last_mut() {
-            if self.turn_id.as_ref() == Some(&turn.turn_id) && turn.finished_at.is_none() {
-                turn.status = TurnStatus::Running;
-                turn.stats = None;
-                for item in &mut turn.items {
-                    if let HistoryItem::Tool { status, result: None, .. } = item {
-                        *status = ToolStatus::Pending;
-                    }
-                }
+
+    pub(super) fn merge_turn(&self, page: &mut ThreadHistory, turn_id: &str) {
+        let Some(turn) = page.turns.last_mut() else {
+            return;
+        };
+        if turn.turn_id != turn_id || turn.finished_at.is_some() {
+            return;
+        }
+        turn.status = TurnStatus::Running;
+        turn.stats = None;
+        for item in &mut turn.items {
+            if let HistoryItem::Tool { status, result: None, .. } = item {
+                *status = ToolStatus::Pending;
             }
-            for item in &self.items {
-                match turn.items.iter_mut().find(|saved| saved.id() == item.id()) {
-                    Some(saved @ HistoryItem::Tool { result: None, .. }) => *saved = item.clone(),
-                    Some(_) => {}
-                    None => turn.items.push(item.clone()),
-                }
+        }
+        for item in &self.items {
+            match turn.items.iter_mut().find(|saved| saved.id() == item.id()) {
+                Some(saved @ HistoryItem::Tool { result: None, .. }) => *saved = item.clone(),
+                Some(_) => {}
+                None => turn.items.push(item.clone()),
+            }
+        }
+    }
+
+    pub(super) fn merge_manual_compaction(&self, page: &mut ThreadHistory) {
+        let Some(turn) = page.turns.last_mut() else {
+            return;
+        };
+        for item in &self.items {
+            if matches!(item, HistoryItem::CompactionResult { .. })
+                && !turn.items.iter().any(|saved| saved.id() == item.id())
+            {
+                turn.items.push(item.clone());
             }
         }
     }
 }
+
 fn upsert(items: &mut Vec<HistoryItem>, item: HistoryItem) {
     if let Some(previous) = items.iter_mut().find(|previous| previous.id() == item.id()) {
         *previous = item;

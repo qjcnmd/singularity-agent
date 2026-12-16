@@ -1,56 +1,118 @@
-use std::sync::Arc;
-
-use super::Command;
-use super::activity::Activity;
 use super::actor::SessionActor;
-use super::state::TurnLifecycle;
+use crate::runtime::history::HistoryProjector;
 use agent::agent::AgentEvent;
-use agent::session::SessionError;
+use agent::session::{RequestObservation, SessionData, SessionEntry, SessionError};
 use protocol::{
-    SessionFailure, SessionOperation, SessionPhase, SessionReadResult, SessionRuntime, StreamEvent,
-    ThreadSummary, TurnEvent, TurnEventEnvelope, TurnStatus,
+    ContextUsage, ModelSelection, SessionFailure, SessionReadResult, SessionRuntime, StreamEvent,
+    ThreadHistory, ThreadSummary, TurnEvent, TurnEventEnvelope, TurnStatus,
 };
 
 pub(super) struct ConversationView {
     pub(super) last_event_revision: u64,
     pub(super) summary: ThreadSummary,
     pub(super) summary_version: u64,
-    pub(super) activity: Activity,
+    projector: HistoryProjector,
+    projector_error: Option<String>,
     pub(super) failure: Option<SessionFailure>,
-    usage: protocol::SessionModelUsage,
-    pub(super) context_usage: Option<protocol::ContextUsage>,
+    pub(super) context_usage: Option<ContextUsage>,
     pub(super) context: Option<Vec<protocol::ContextModule>>,
 }
 
 impl ConversationView {
-    pub(super) fn new(
-        summary: ThreadSummary,
-        usage: protocol::SessionModelUsage,
-        context_usage: Option<protocol::ContextUsage>,
+    pub(super) fn from_session(
+        data: &SessionData,
+        model: &ModelSelection,
+        context_window: Option<u64>,
         initial_revision: u64,
     ) -> Self {
+        let (summary_version, summary) = data.summary_snapshot();
+        let (projector, projector_error) = match HistoryProjector::from_session(data) {
+            Ok(projector) => (projector, None),
+            Err(error) => (HistoryProjector::default(), Some(error.to_string())),
+        };
+        let context_usage = projector.context_usage(model, context_window);
         Self {
             last_event_revision: initial_revision,
             summary,
-            summary_version: 0,
-            activity: Activity::default(),
+            summary_version,
+            projector,
+            projector_error,
             failure: None,
-            usage,
             context_usage,
             context: None,
         }
     }
 
-    pub(super) fn begin(&mut self, turn_id: Option<String>) {
-        self.activity = Activity::with_turn_id(turn_id);
+    pub(super) fn reset(
+        &mut self,
+        projector: HistoryProjector,
+        model: &ModelSelection,
+        context_window: Option<u64>,
+    ) {
+        self.projector = projector;
+        self.projector_error = None;
         self.failure = None;
+        self.context = None;
+        self.context_usage = self.projector.context_usage(model, context_window);
     }
 
-    pub(super) fn reset(&mut self, usage: protocol::SessionModelUsage) {
-        self.activity = Activity::default();
-        self.failure = None;
-        self.usage = usage;
-        self.context = None;
+    pub(super) fn set_projector_error(&mut self, error: String) {
+        self.projector_error = Some(error);
+    }
+
+    pub(super) fn sync_summary(&mut self, (version, summary): (u64, ThreadSummary)) {
+        if version >= self.summary_version {
+            self.summary_version = version;
+            self.summary = summary;
+        }
+    }
+
+    pub(super) fn record_observation(
+        &mut self,
+        observation: &RequestObservation,
+        model: &ModelSelection,
+        context_window: Option<u64>,
+    ) {
+        self.projector.apply_observation(observation);
+        self.context_usage = self.projector.context_usage(model, context_window);
+    }
+
+    pub(super) fn reset_context_usage(&mut self) -> bool {
+        self.projector.reset_context_usage();
+        self.context_usage.take().is_some()
+    }
+
+    pub(super) fn compute_context_usage(
+        &self,
+        model: &ModelSelection,
+        context_window: Option<u64>,
+    ) -> Option<ContextUsage> {
+        self.projector.context_usage(model, context_window)
+    }
+
+    pub(super) fn refresh_context_usage(&mut self, model: &ModelSelection, context_window: Option<u64>) {
+        self.context_usage = self.projector.context_usage(model, context_window);
+    }
+
+    pub(super) fn snapshot_history(&self) -> Result<ThreadHistory, SessionError> {
+        if let Some(error) = &self.projector_error {
+            return Err(SessionError::InvalidSession(error.clone()));
+        }
+        Ok(self.projector.snapshot(&self.summary))
+    }
+
+    pub(super) fn apply_committed_entry(
+        &mut self,
+        entry: &SessionEntry,
+        model: &ModelSelection,
+        context_window: Option<u64>,
+    ) -> Result<(), SessionError> {
+        if self.projector_error.is_some() {
+            return Ok(());
+        }
+        let result = self.projector.apply_committed_entry(entry);
+        self.context_usage = self.projector.context_usage(model, context_window);
+        result
     }
 }
 
@@ -70,19 +132,14 @@ impl SessionActor {
         }
     }
 
-    pub(super) fn runtime_with_context_usage(
-        &self,
-        context_usage: Option<protocol::ContextUsage>,
-    ) -> SessionRuntime {
+    pub(super) fn runtime(&self) -> SessionRuntime {
+        let usage = self.view.projector.usage();
         SessionRuntime {
             phase: self.state.phase(),
             selection: self.state.model.clone(),
-            context_usage,
-            model_usage: self.view.usage.has_metrics().then(|| self.view.usage.clone()),
-            pending_question: match &self.state.turn {
-                TurnLifecycle::Running { .. } => self.state.questions.pending(),
-                TurnLifecycle::Idle => None,
-            },
+            context_usage: self.view.context_usage.clone(),
+            model_usage: usage.has_metrics().then(|| usage.clone()),
+            pending_question: self.state.turn.pending_question(),
             pending_messages: self.resources.steering_inbox.pending_messages(),
             failure: self.view.failure.clone(),
         }
@@ -92,54 +149,22 @@ impl SessionActor {
         &mut self,
         reply: tokio::sync::oneshot::Sender<Result<SessionReadResult, SessionError>>,
     ) {
-        self.read_attempt(reply, 0);
-    }
-
-    fn read_attempt(
-        &mut self,
-        reply: tokio::sync::oneshot::Sender<Result<SessionReadResult, SessionError>>,
-        attempt: u8,
-    ) {
-        const MAX_READ_RETRIES: u8 = 2;
-
         if reply.is_closed() {
             return;
         }
-        let resources = Arc::clone(&self.resources);
-        let mailbox = self.mailbox.clone();
-        self.workers.spawn_blocking(move || {
-            let (version, latest_context, history) = resources.handles.session.with_sync(|writer| {
-                let version = writer.ledger_version();
-                let data = writer.data();
-                let latest_context = crate::runtime::history::latest_context_usage(data.entries());
-                let history = resources.history_cache.lock().expect("history cache lock poisoned").sync(data);
-                (version, latest_context, history)
-            });
-            let _ = mailbox.send(Command::InternalOrdered(Box::new(move |actor| {
-                if reply.is_closed() {
-                    return;
-                }
-                let is_fresh = actor.resources.handles.session.ledger_version() == version;
-                if !is_fresh && attempt < MAX_READ_RETRIES {
-                    actor.read_attempt(reply, attempt + 1);
-                    return;
-                }
-                let context_usage = latest_context
-                    .and_then(|latest| latest.resolve(&actor.state.model, actor.state.last_context_window));
-                actor.view.context_usage = context_usage.clone();
-                let _ = reply.send(history.map(|history| actor.finish_read(context_usage, history)));
-            })));
-        });
+        let _ = reply.send(self.snapshot_read());
     }
 
-    pub(super) fn finish_read(
-        &self,
-        context_usage: Option<protocol::ContextUsage>,
-        mut history: protocol::ThreadHistory,
-    ) -> SessionReadResult {
+    pub(super) fn snapshot_read(&mut self) -> Result<SessionReadResult, SessionError> {
+        self.view.refresh_context_usage(&self.state.model, self.state.last_context_window);
+        let history = self.view.snapshot_history()?;
+        Ok(self.finish_read(history))
+    }
+
+    fn finish_read(&self, mut history: ThreadHistory) -> SessionReadResult {
         let background_tasks = self.resources.handles.bash_tasks.list().into_iter().map(Into::into).collect();
-        let runtime = self.runtime_with_context_usage(context_usage);
-        self.view.activity.merge(&mut history);
+        let runtime = self.runtime();
+        self.state.turn.merge_activity(&mut history);
         if let Some(failure) = &self.view.failure
             && let Some(item_id) = &failure.error.item_id
             && let Some(turn) = history.turns.last_mut()
@@ -160,21 +185,33 @@ impl SessionActor {
         }
     }
 
+    pub(super) fn apply_committed_entry(
+        &mut self,
+        entry: &SessionEntry,
+        summary: Option<(u64, ThreadSummary)>,
+    ) {
+        if let Some(summary) = summary {
+            self.view.sync_summary(summary);
+        }
+        if let Err(error) =
+            self.view.apply_committed_entry(entry, &self.state.model, self.state.last_context_window)
+        {
+            tracing::error!(
+                thread_id = %self.thread_id,
+                %error,
+                "failed to project committed ledger entry"
+            );
+            self.view.set_projector_error(error.to_string());
+        }
+    }
+
     pub(super) fn publish(&mut self, event: StreamEvent) {
         self.view.last_event_revision = self.hub.emit(event);
     }
 
     pub(super) fn publish_changed(&mut self) {
-        if let Some(usage) = self.resources.handles.session.try_with_data(|data| {
-            crate::runtime::history::context_usage(
-                data.entries(),
-                &self.state.model,
-                self.state.last_context_window,
-            )
-        }) {
-            self.view.context_usage = usage;
-        }
-        let payload = self.runtime_with_context_usage(self.view.context_usage.clone());
+        self.view.refresh_context_usage(&self.state.model, self.state.last_context_window);
+        let payload = self.runtime();
         self.publish(StreamEvent::SessionChanged {
             session_id: self.thread_id.clone(),
             payload,
@@ -190,75 +227,71 @@ impl SessionActor {
         self.publish(StreamEvent::SessionSummaryChanged { summary });
     }
 
-    pub(super) fn on_event(&mut self, source: SessionOperation, event: AgentEvent) {
+    pub(super) fn invalidate_context_view(&mut self) {
+        if self.view.context.take().is_some() {
+            self.publish_event(TurnEvent::ContextInvalidated);
+        }
+    }
+
+    pub(super) fn on_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::SessionStateChanged => self.publish_changed(),
             AgentEvent::SessionSummaryChanged { version, summary } => {
                 self.publish_summary(version, summary);
             }
-            AgentEvent::ProviderAttempt { observation } => {
-                crate::runtime::history::accumulate_request_usage(&mut self.view.usage, &observation);
+            AgentEvent::ProviderAttempt { observation, summary } => {
+                self.view.sync_summary(summary);
+                self.view
+                    .record_observation(&observation, &self.state.model, self.state.last_context_window);
                 self.publish_changed();
             }
-            AgentEvent::Turn(event) => {
-                let compacting_changed = if source == SessionOperation::Turn {
-                    match &event {
-                        TurnEvent::ItemUpdated {
-                            item:
-                                protocol::HistoryItem::Compaction { .. }
-                                | protocol::HistoryItem::CompactionResult { .. },
-                        } => {
-                            if let TurnLifecycle::Running { compacting, .. } = &mut self.state.turn {
-                                *compacting = matches!(
-                                    event,
-                                    TurnEvent::ItemUpdated {
-                                        item: protocol::HistoryItem::CompactionResult {
-                                            status: TurnStatus::Running,
-                                            ..
-                                        }
-                                    }
-                                );
-                            }
-                            true
-                        }
-                        TurnEvent::MessageDiscarded { .. } => self.state.set_compacting(false),
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                self.publish_event(event);
-                if compacting_changed {
+            AgentEvent::ContextUsageReset { summary } => {
+                self.view.sync_summary(summary);
+                if self.view.reset_context_usage() {
                     self.publish_changed();
                 }
             }
+            AgentEvent::CompactionStateChanged(compacting) => {
+                if self.state.turn.set_compacting(compacting) {
+                    self.publish_changed();
+                }
+            }
+            AgentEvent::TurnCommitted { entry, summary, event } => {
+                self.apply_committed_entry(&entry, summary);
+                self.publish_event(event);
+            }
+            AgentEvent::Turn(event) => self.publish_event(event),
         }
     }
 
     pub(super) fn publish_event(&mut self, mut event: TurnEvent) {
+        let usage = self.view.projector.usage();
         match &mut event {
             TurnEvent::MessageFinished { items, .. } => {
-                agent::message::attach_usage(items, &self.view.usage);
+                agent::message::attach_usage(items, usage);
             }
             TurnEvent::TurnCompleted { stats, .. } | TurnEvent::TurnFailed { stats, .. } => {
-                *stats = Some(self.view.usage.clone());
+                *stats = Some(usage.clone());
             }
             TurnEvent::ContextLoaded { context } => {
                 self.view.context = Some(context.clone());
             }
-            _ => {}
+            TurnEvent::ContextInvalidated => {
+                self.view.context = None;
+            }
+            TurnEvent::TurnStarted { .. }
+            | TurnEvent::ItemUpdated { .. }
+            | TurnEvent::TextDelta { .. }
+            | TurnEvent::MessageDiscarded { .. }
+            | TurnEvent::ToolOutput { .. }
+            | TurnEvent::ToolFinished { .. } => {}
         }
         let phase = self.state.phase();
-        if phase != SessionPhase::Idle {
-            self.view.activity.apply(&event);
-        }
+        self.state.turn.apply_event(&event);
+        let turn_id = self.state.turn.turn_id().map(str::to_owned);
         self.publish(StreamEvent::TurnEvent {
             session_id: self.thread_id.clone(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: self.view.activity.turn_id(),
-                event,
-                phase,
-            }),
+            payload: Box::new(TurnEventEnvelope { turn_id, event, phase }),
         });
     }
 }

@@ -70,10 +70,15 @@ function acceptLiveSession(state: SyncState, sessionId: string, incoming: LiveSe
     return { ...state, liveSessions }
   }
   const runtime: SessionRuntime = { ...selected.runtime, ...update }
+  const context = event?.method === 'context/loaded'
+    ? event.params.context
+    : event?.method === 'context/invalidated'
+      ? null
+      : selected.context
   const session = {
     ...selected,
     runtime,
-    context: event?.method === 'context/loaded' ? event.params.context : selected.context,
+    context,
   }
   return {
     ...state,

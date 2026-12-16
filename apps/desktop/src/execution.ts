@@ -40,7 +40,7 @@ function replaceMessage(turn: ThreadTurn, messageId: string, completed: HistoryI
   return { ...turn, items }
 }
 export function acceptExecutionEvent(facts: ThreadTurn[], event: TurnEventEnvelope): ThreadTurn[] {
-  if (event.method === 'context/loaded') return facts
+  if (event.method === 'context/loaded' || event.method === 'context/invalidated') return facts
   const id = event.turnId ?? facts.at(-1)?.turnId
   if (id === undefined) return facts
   const index = facts.findIndex(turn => turn.turnId === id)

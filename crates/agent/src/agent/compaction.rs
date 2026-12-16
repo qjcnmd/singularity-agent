@@ -64,9 +64,13 @@ fn precheck_manual_compaction(
     writer: &mut crate::session::SessionManager,
     retain_tokens: u64,
     identity: (&str, &str),
-) -> std::result::Result<(bool, bool), crate::session::SessionError> {
+) -> std::result::Result<(Option<(u64, protocol::ThreadSummary)>, bool), crate::session::SessionError> {
     let cleared = context::clear_idle_tool_results(writer)?;
-    Ok((cleared, compaction::has_compactable_prefix(writer.data(), retain_tokens, identity)))
+    let cleared_summary = cleared.then(|| writer.data().summary_snapshot());
+    Ok((
+        cleared_summary,
+        compaction::has_compactable_prefix(writer.data(), retain_tokens, identity),
+    ))
 }
 
 impl RequestContext {
@@ -136,8 +140,9 @@ impl RequestContext {
                 precheck_manual_compaction(writer, retain_tokens, (&identity.0, &identity.1))
             })
             .await?;
-        if idle_cleared {
+        if let Some(summary) = idle_cleared {
             self.invalidate_context(true);
+            on_event(AgentEvent::ContextUsageReset { summary });
         }
         if !has_prefix {
             compaction_unneeded(on_event, cancellation);
@@ -252,9 +257,10 @@ impl RequestContext {
         };
 
         let item_id = crate::session::new_entry_id();
+        on_event(AgentEvent::CompactionStateChanged(true));
         emit_status(on_event, item_id.clone(), TurnStatus::Running, None);
         let step_result = async {
-            let (response, _, _) = execute_request(
+            let (response, _, _, _) = execute_request(
                 &self.provider,
                 &self.handles.session,
                 &request,
@@ -272,20 +278,30 @@ impl RequestContext {
                 first_kept_entry_id,
             };
             let id = item_id.clone();
-            self.handles
+            let (committed_entry, summary_snapshot) = self
+                .handles
                 .session
-                .write_async(move |writer| writer.append_compaction_with_id(&id, entry))
+                .write_async(move |writer| {
+                    writer.append_compaction_with_id(&id, entry)?;
+                    let data = writer.data();
+                    let committed = data.entries().last().expect("entry was just appended").clone();
+                    Ok((committed, data.summary_snapshot()))
+                })
                 .await?;
-            Ok(summary)
+            Ok((summary, committed_entry, summary_snapshot))
         }
         .await;
 
-        match step_result {
-            Ok(summary) => {
+        let outcome = match step_result {
+            Ok((summary, committed_entry, summary_snapshot)) => {
                 self.invalidate_context(true);
-                on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
-                    item: HistoryItem::Compaction { id: item_id, summary },
-                }));
+                on_event(AgentEvent::TurnCommitted {
+                    entry: Box::new(committed_entry),
+                    summary: Some(summary_snapshot),
+                    event: TurnEvent::ItemUpdated {
+                        item: HistoryItem::Compaction { id: item_id, summary },
+                    },
+                });
                 Ok(true)
             }
             Err(error) if error.is_session_failure() => {
@@ -301,7 +317,9 @@ impl RequestContext {
                 tracing::warn!(error = %error, "context compaction failed");
                 Err(emit_failure(mode, Some(item_id), error, on_event))
             }
-        }
+        };
+        on_event(AgentEvent::CompactionStateChanged(false));
+        outcome
     }
 }
 

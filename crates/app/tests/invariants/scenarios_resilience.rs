@@ -5,7 +5,7 @@ use tokio::sync::Notify;
 
 use crate::harness::{
     BackendClient, DEFAULT_TIMEOUT, MockModelServer, ScriptedResponse, TINY_PNG_DATA_URL, TestEnv,
-    messages_text_sse, messages_tools_sse, write_test_mcp_script,
+    messages_text_sse, messages_tools_sse, provider_config_json, write_test_mcp_script,
 };
 
 #[tokio::test]
@@ -203,7 +203,19 @@ async fn abort_delete_persistence_and_focus_invariants() {
                 && frame.pointer("/payload/pendingQuestion/itemId").and_then(Value::as_str).is_some()
         })
         .await;
+    let _ = client.drain_events();
     client.rpc_ok("session.abort", json!({ "sessionId": s_abort })).await;
+    let stopping_frame = client
+        .wait_event(DEFAULT_TIMEOUT, |frame| {
+            frame.get("type").and_then(Value::as_str) == Some("session_changed")
+                && frame.get("sessionId").and_then(Value::as_str) == Some(s_abort.as_str())
+                && frame.pointer("/payload/phase").and_then(Value::as_str) == Some("stopping")
+        })
+        .await;
+    assert!(
+        stopping_frame.pointer("/payload/pendingQuestion").is_some_and(Value::is_null),
+        "stopping phase must immediately clear pendingQuestion: {stopping_frame}"
+    );
     let ask_aborted = client.wait_settled(&s_abort).await;
     assert_eq!(ask_aborted.pointer("/summary/status").and_then(Value::as_str), Some("stopped"));
 
@@ -558,13 +570,26 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
         .and_then(|m| m.get("tokens").and_then(Value::as_u64))
         .unwrap_or(0);
 
+    let _ = client.drain_events();
     client
         .rpc_ok(
             "instructions.save",
             json!({ "workspaceRoot": ws, "content": "HOT_UPDATED_RULE_XYZ ".repeat(40) }),
         )
         .await;
+    client
+        .wait_event(DEFAULT_TIMEOUT, |frame| {
+            frame.get("sessionId").and_then(Value::as_str) == Some(sid.as_str())
+                && frame.pointer("/payload/method").and_then(Value::as_str) == Some("context/invalidated")
+        })
+        .await;
     client.rpc_ok("session.context", json!({ "sessionId": sid })).await;
+    client
+        .wait_event(DEFAULT_TIMEOUT, |frame| {
+            frame.get("sessionId").and_then(Value::as_str) == Some(sid.as_str())
+                && frame.pointer("/payload/method").and_then(Value::as_str) == Some("context/loaded")
+        })
+        .await;
     let ctx_after = client.read_session(&sid).await;
     let inst_after = ctx_after
         .get("context")
@@ -578,6 +603,54 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
         inst_after > inst_before,
         "instructions.save must invalidate cached session.context immediately ({inst_after} <= {inst_before})"
     );
+
+    // Updating maxContextTokens via model.saveProvider must push live context/invalidated + updated contextUsage
+    // without calling session.read first, and model.read must not bump global revision.
+    let read_rev_1 = client
+        .rpc_ok("model.read", json!({}))
+        .await
+        .get("revision")
+        .and_then(Value::as_u64)
+        .expect("model.read rev 1");
+    let read_rev_2 = client
+        .rpc_ok("model.read", json!({}))
+        .await
+        .get("revision")
+        .and_then(Value::as_u64)
+        .expect("model.read rev 2");
+    assert_eq!(read_rev_1, read_rev_2, "read-only model.read must not bump global stream revision");
+
+    let _ = client.drain_events();
+    client
+        .rpc_ok(
+            "model.saveProvider",
+            json!({
+                "provider": provider_config_json("local", "messages", "local", &server.base_url, "demo", 128_000, 4096),
+                "apiKey": null
+            }),
+        )
+        .await;
+    let mut saw_invalidated = false;
+    let mut saw_updated_usage = false;
+    while !saw_invalidated || !saw_updated_usage {
+        let frame = client
+            .wait_event(DEFAULT_TIMEOUT, |frame| {
+                frame.get("sessionId").and_then(Value::as_str) == Some(sid.as_str())
+                    && (frame.pointer("/payload/method").and_then(Value::as_str)
+                        == Some("context/invalidated")
+                        || frame.get("type").and_then(Value::as_str) == Some("session_changed"))
+            })
+            .await;
+        if frame.pointer("/payload/method").and_then(Value::as_str) == Some("context/invalidated") {
+            saw_invalidated = true;
+        }
+        if frame.get("type").and_then(Value::as_str) == Some("session_changed")
+            && frame.pointer("/payload/contextUsage/capacity").and_then(Value::as_u64) == Some(128_000)
+            && frame.pointer("/payload/contextUsage/used").and_then(Value::as_u64) == Some(60)
+        {
+            saw_updated_usage = true;
+        }
+    }
 
     client.submit(&sid, "turn 2").await;
     assert_eq!(

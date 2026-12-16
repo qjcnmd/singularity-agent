@@ -319,6 +319,34 @@ void describe('sync state machine property invariants', () => {
     ), { numRuns: 100 })
   })
 
+  void it('clears loaded session context on context/invalidated without altering turn facts', () => {
+    let state = resetBaseline(makeBootstrap(5, [makeSummary('s1', 'one')]))
+    state = acceptSessionRead(state, makeRead('s1', 6, 'hello'))
+    state = reduceStream(state, {
+      type: 'turn_event',
+      revision: 7,
+      sessionId: 's1',
+      payload: {
+        turnId: null,
+        phase: 'idle',
+        method: 'context/loaded',
+        params: {
+          context: [{ id: 'tools', group: 'tools', label: 'Tools', detail: 'built-in', tokens: 100, enabled: true, locked: false }],
+        },
+      },
+    })
+    assert.equal(state.session?.context?.length, 1)
+    const factsBefore = state.session?.facts
+    state = reduceStream(state, {
+      type: 'turn_event',
+      revision: 8,
+      sessionId: 's1',
+      payload: { turnId: null, phase: 'idle', method: 'context/invalidated' },
+    })
+    assert.equal(state.session?.context, null)
+    assert.equal(state.session?.facts, factsBefore)
+  })
+
   void it('converges monotonically under arbitrary out-of-order stream revisions and keeps unread set consistent', () => {
     const phaseArb = fc.constantFrom<SessionPhase>('idle', 'running', 'compacting', 'stopping')
     const eventArb = fc.record({

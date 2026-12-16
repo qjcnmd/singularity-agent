@@ -280,8 +280,13 @@ impl Agent {
         let (message, display) = tool_result_message(&call_id, &execution);
         let result = crate::message::public_tool_result(&message, display.as_ref())
             .expect("tool execution produces a tool result");
-        self.append_message(&item_id, message, display, execution.images(), false).await?;
-        on_event(AgentEvent::Turn(TurnEvent::ToolFinished { item_id, result }));
+        let (_, version, summary, entry) =
+            self.append_message(&item_id, message, display, execution.images(), false).await?;
+        on_event(AgentEvent::TurnCommitted {
+            entry: Box::new(entry),
+            summary: Some((version, summary)),
+            event: TurnEvent::ToolFinished { item_id, result },
+        });
         Ok(())
     }
 }
