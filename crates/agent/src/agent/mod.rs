@@ -2,10 +2,10 @@ mod compaction;
 mod dispatch;
 mod inbox;
 pub mod modules;
-#[cfg(test)]
-mod property_tests;
 mod questions;
 pub(crate) mod request;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;

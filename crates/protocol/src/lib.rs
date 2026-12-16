@@ -7,10 +7,10 @@ mod history;
 mod image;
 mod inspection;
 mod mcp;
-#[cfg(test)]
-mod property_tests;
 mod question;
 mod rpc;
+#[cfg(test)]
+mod tests;
 mod tool;
 #[cfg(feature = "typescript")]
 pub mod typescript;

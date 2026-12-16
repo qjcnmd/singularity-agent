@@ -22,6 +22,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'rust-source.ps1')
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 function Get-WorktreeHash([string]$RootPath) {
@@ -114,7 +115,7 @@ function Invoke-Prepare {
     $newestCrate = Get-NewestFileUtc (Join-Path $repoRoot 'crates') {
         param($f)
         $rel = $f.FullName.Replace('\', '/')
-        if ($rel -match '/(tests|gen|examples)/' -or $f.Name -eq 'property_tests.rs' -or $rel -match '/crates/app/src/main\.rs$') { return $false }
+        if ($rel -match '/(tests|gen|examples)/' -or (Test-RustModuleTestFile $f.Name) -or $rel -match '/crates/app/src/main\.rs$') { return $false }
         $f.Extension -eq '.rs' -or $f.Name -in @('Cargo.toml', 'tauri.conf.json')
     }
     if ($null -ne $newestCrate -and $newestCrate.LastWriteTimeUtc -gt $exeTimeUtc) {

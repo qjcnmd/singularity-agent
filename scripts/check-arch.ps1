@@ -106,24 +106,23 @@ function Invoke-RustInlineTestGuardCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
     $rsFiles = @(Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Filter '*.rs' -Recurse -File | ForEach-Object {
         $rel = Get-RepoRelativePath $repoRoot $_.FullName
-        if ($rel -match '^crates/[^/]+/src/.+\.rs$' -and $rel -notmatch '(^|/)property_tests\.rs$') {
+        if ($rel -match '^crates/[^/]+/src/.+\.rs$' -and -not (Test-RustModuleTestFile $rel)) {
             [pscustomobject]@{ Rel = $rel; FullName = $_.FullName }
         }
     } | Sort-Object Rel)
-    $pattern = '(?:#\s*\[\s*(?:tokio::)?test\b|\bmod\s+tests\b)'
+    $pattern = '(?:#\s*\[\s*(?:tokio::)?test\b|\bmod\s+(?:property_)?tests\s*\{)'
     foreach ($rf in $rsFiles) {
         $raw = [System.IO.File]::ReadAllText($rf.FullName).Replace("`r`n", "`n")
         $origLines = $raw -split "`n"
-        $strippedLines = (Remove-RustCommentsAndStrings $raw) -split "`n"
-        for ($i = 0; $i -lt $strippedLines.Length; $i++) {
-            if ($strippedLines[$i] -match $pattern) {
-                $issues.Add("$($rf.Rel):$($i + 1) contains inline test marker ('$($origLines[$i].Trim())')")
-            }
+        $stripped = Remove-RustCommentsAndStrings $raw
+        foreach ($match in [regex]::Matches($stripped, $pattern)) {
+            $lineNo = Get-LineNumberAt $stripped $match.Index
+            $issues.Add("$($rf.Rel):$lineNo contains inline test marker ('$($origLines[$lineNo - 1].Trim())')")
         }
     }
     if ($issues.Count -gt 0) {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
-        Write-Host "  FIX FOR AGENT: Production crates/*/src/**/*.rs files forbid inline #[test], #[tokio::test], and 'mod tests'; move tests into property_tests.rs (declared via 'mod property_tests;') or crates/<crate>/tests/." -ForegroundColor Yellow
+        Write-Host "  FIX FOR AGENT: Production crates/*/src/**/*.rs files forbid inline #[test], #[tokio::test], and inline test modules; move tests into tests.rs, property_tests.rs, or crates/<crate>/tests/." -ForegroundColor Yellow
         throw "Rust inline-test guard check failed ($($issues.Count) issue(s))."
     }
     Write-Host "  Rust inline-test guard verified ($($rsFiles.Count) production .rs files)"
@@ -154,8 +153,9 @@ function Invoke-TauriCommandParityCheck {
     $bridgeRaw = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/src/desktopBridge.ts')).Replace("`r`n", "`n")
     $bridgeText = Remove-JsComments $bridgeRaw -PreserveBackticks
     $bridgeCmds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    foreach ($m in [regex]::Matches($bridgeText, "invoke(?:<[^(\r\n]+>)?\(\s*['`"]([A-Za-z_][A-Za-z0-9_]*)['`"]")) {
-        $null = $bridgeCmds.Add($m.Groups[1].Value)
+    $invokePattern = '\binvoke\s*(?:<[^(\r\n]+>)?\s*\(\s*([''"`])([A-Za-z_][A-Za-z0-9_]*)\1'
+    foreach ($m in [regex]::Matches($bridgeText, $invokePattern)) {
+        $null = $bridgeCmds.Add($m.Groups[2].Value)
     }
 
     $viteText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/vite.config.ts')).Replace("`r`n", "`n")

@@ -22,6 +22,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'rust-source.ps1')
 
 function Invoke-Step {
     param(
@@ -40,7 +41,7 @@ function Test-ProdSourcePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
     if ($p -match '(^|/)(tests|e2e|node_modules|dist)(/|$)') { return $false }
-    ($p -match '^crates/[^/]+/src/.+\.rs$' -and $p -notmatch '(^|/)property_tests\.rs$') -or
+    ($p -match '^crates/[^/]+/src/.+\.rs$' -and -not (Test-RustModuleTestFile $p)) -or
         ($p -eq 'crates/app/build.rs') -or
         ($p -eq 'crates/protocol/examples/export_types.rs') -or
         ($p -match '^apps/desktop/src/.+\.(ts|tsx)$' -and $p -ne 'apps/desktop/src/protocol.generated.ts') -or
@@ -54,7 +55,7 @@ function Test-TestSourcePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
     if ($p -match '(^|/)(node_modules|dist)(/|$)') { return $false }
-    ($p -match '^crates/[^/]+/src/(?:.+/)?property_tests\.rs$') -or
+    ($p -match '^crates/[^/]+/src/' -and (Test-RustModuleTestFile $p)) -or
         ($p -match '^crates/[^/]+/tests/.+\.rs$') -or
         ($p -match '^apps/desktop/e2e/.+\.(mjs|js|ts)$')
 }

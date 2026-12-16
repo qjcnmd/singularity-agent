@@ -41,7 +41,7 @@ pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all> [-Skip
 ### 测试保留与清理标准
 
 * 长期保留能独立发现真实回归的系统行为、跨模块契约和复杂纯逻辑不变量。按风险选择可执行程序黑盒测试、属性测试或最小确定性契约样例。复用现有套件，新增独立场景或依赖按[决策边界](../AGENTS.md#决策边界)处理。
-* Rust 黑盒测试放在 `crates/app/tests/`，模块内测试集中在 `src/property_tests.rs`；桌面单测和 E2E 在 `apps/desktop/e2e/`。按断言内容判断价值。临时复现脚本和只绑定内部拆分、偶然阈值或动画参数的探针验证后清理。合并或删除测试前核对原有行为覆盖。
+* Rust 黑盒测试放在 `crates/app/tests/`，模块内的确定性测试用 `tests.rs`，属性测试用 `property_tests.rs`，通过 `#[cfg(test)]` 声明独立模块；桌面单测和 E2E 在 `apps/desktop/e2e/`。按断言内容判断价值。临时复现脚本和只绑定内部拆分、偶然阈值或动画参数的探针验证后清理。合并或删除测试前核对原有行为覆盖。
 * 仅测试目录可用本地 HTTP SSE 桩与测试 MCP stdio 脚本。涉及应用数据时隔离 `SINGULARITY_HOME` 并在结束后清理。功能验收遵循[模型与验证约束](../AGENTS.md#决策边界)。
 
 ## 3. 打包构建与发布

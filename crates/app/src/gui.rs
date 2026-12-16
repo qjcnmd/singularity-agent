@@ -2,7 +2,7 @@ mod attachments;
 mod bridge;
 mod instance;
 #[cfg(test)]
-mod property_tests;
+mod tests;
 
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
