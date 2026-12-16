@@ -178,11 +178,7 @@ impl ModelConfigManager {
     pub fn web_search_access(&self) -> Option<WebSearchAccess> {
         let _access = self.lock();
         let web = read_user_config_file(&self.directory).ok()??.web_search?;
-        if web.api_key.is_empty() || validate_api_key(&web.api_key).is_err() {
-            return None;
-        }
-        let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url)).to_string();
-        validate_base_url(&base_url).ok()?;
+        let base_url = validate_web_search(&web)?.to_string();
         Some(WebSearchAccess::new(base_url, web.api_key))
     }
 
@@ -284,10 +280,19 @@ fn warn_if_malformed_web_search(web: Option<&UserConfigWebSearch>) {
     }
 }
 
+fn validate_web_search(web: &UserConfigWebSearch) -> Option<&str> {
+    if web.api_key.is_empty() || validate_api_key(&web.api_key).is_err() {
+        return None;
+    }
+    let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
+    validate_base_url(base_url).ok()?;
+    Some(base_url)
+}
+
 fn redacted_web_search(web: Option<&UserConfigWebSearch>) -> RedactedWebSearchConfig {
     RedactedWebSearchConfig {
         base_url: web_search_base_url(web.map_or("", |w| w.base_url.as_str())).to_string(),
-        credential_configured: web.is_some_and(|w| !w.api_key.is_empty()),
+        credential_configured: web.and_then(validate_web_search).is_some(),
     }
 }
 

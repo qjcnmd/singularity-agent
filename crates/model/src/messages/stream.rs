@@ -301,6 +301,7 @@ impl<'a> MessagesSseDecoder<'a> {
         selection: &SelectedModel,
         endpoint: &str,
     ) -> ModelTurnResponse {
+        let mut refusal = false;
         let stop_reason = result.and_then(|()| {
             if !self.completed {
                 return Err(stream_premature_eof_error(
@@ -310,14 +311,14 @@ impl<'a> MessagesSseDecoder<'a> {
             }
             match self.stop_reason.as_deref() {
                 Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn") => Ok(ModelStopReason::Stop),
+                Some("refusal") => {
+                    refusal = true;
+                    Ok(ModelStopReason::Stop)
+                }
                 Some("max_tokens") => Ok(ModelStopReason::Length),
                 Some("model_context_window_exceeded") => Err(ProviderError::new(
                     ModelErrorKind::ContextLengthExceeded,
                     "provider Messages response exceeded the model context window",
-                )),
-                Some("refusal") => Err(ProviderError::new(
-                    ModelErrorKind::Other,
-                    "provider Messages response was stopped by refusal",
                 )),
                 Some(other) => {
                     let other = bounded_provider_error_diagnostic(other);
@@ -354,7 +355,7 @@ impl<'a> MessagesSseDecoder<'a> {
         for block in self.blocks.into_values() {
             match block {
                 MessagesBlock::Text { text } if !text.is_empty() => {
-                    content.push(ContentBlock::Text { text, metadata: None });
+                    content.push(ContentBlock::text(text));
                 }
                 MessagesBlock::Thinking { thinking, signature } => {
                     let metadata = (!signature.is_empty()).then(|| {
@@ -399,7 +400,7 @@ impl<'a> MessagesSseDecoder<'a> {
             assistant_message: Message::Assistant { content, provider_metadata },
             usage: self.usage.into_model_usage(),
             stop_reason,
-            refusal: false,
+            refusal,
         })
     }
 }

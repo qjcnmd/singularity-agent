@@ -148,6 +148,7 @@ pub(crate) fn parse_openai_responses_response(
                 ContentBlock::Text {
                     text,
                     metadata: Some(block_metadata(item, &["content"])),
+                    cache_breakpoint: false,
                 }
             }
             "function_call" => {
@@ -278,7 +279,7 @@ pub(crate) fn openai_responses_input(
                 for block in content {
                     let (fields, metadata): (Vec<(&str, Value)>, Option<&ProviderBlockMetadata>) = match block
                     {
-                        ContentBlock::Text { text, metadata } => (
+                        ContentBlock::Text { text, metadata, .. } => (
                             vec![
                                 ("type", json!("message")),
                                 ("role", json!("assistant")),

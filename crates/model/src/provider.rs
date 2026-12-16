@@ -96,6 +96,7 @@ pub(crate) fn provider_response_validation_error(message: &str, errors: &[impl A
 pub(crate) fn finalize_provider_response(mut response: ModelTurnResponse) -> ModelTurnResponse {
     let mut errors: Vec<&'static str> = Vec::new();
     if !response.is_length_truncated()
+        && !response.is_refusal()
         && !response
             .assistant_message
             .content()
@@ -128,7 +129,7 @@ pub(crate) fn finalize_provider_response(mut response: ModelTurnResponse) -> Mod
         response.usage = None;
         if let crate::Message::Assistant { content, provider_metadata } = &mut response.assistant_message {
             content.retain_mut(|block| match block {
-                crate::ContentBlock::Text { text, metadata } => {
+                crate::ContentBlock::Text { text, metadata, .. } => {
                     *metadata = None;
                     !text.is_empty()
                 }

@@ -482,7 +482,11 @@ proptest! {
         let msg_req = ModelTurnRequest {
             messages: vec![
                 Message::Developer { content: vec![ContentBlock::text("sys")] },
-                Message::user("<file-instructions>\nAGENTS\n</file-instructions>"),
+                Message::User {
+                    content: vec![ContentBlock::text_with_cache_breakpoint(
+                        "<file-instructions>\nAGENTS\n</file-instructions>",
+                    )],
+                },
                 Message::user("hello"),
                 Message::Assistant {
                     content,
