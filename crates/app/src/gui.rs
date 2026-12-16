@@ -25,6 +25,7 @@ use crate::{logging, startup};
 const MAIN: &str = "main";
 const TRAY: &str = "tray";
 const CDP_ENV: &str = "SINGULARITY_CDP_PORT";
+const E2E_BACKGROUND_ENV: &str = "SINGULARITY_E2E_BACKGROUND";
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "msi", "msp", "lnk",
     "scr", "hta", "reg", "pif", "cpl",
@@ -102,9 +103,10 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| format!("{CDP_ENV} must be a valid TCP port"))
         })
         .transpose()?;
+    let background = std::env::var_os(E2E_BACKGROUND_ENV).is_some_and(|value| value == "1");
     let (server, events) = tauri::async_runtime::block_on(async { startup::start(&home, store, true) });
     let app = tauri::Builder::default()
-        .manage(Bridge::new(server, cdp.is_some()))
+        .manage(Bridge::new(server, cdp.is_some(), background))
         .manage(AttachmentPaths::default())
         .invoke_handler(tauri::generate_handler![
             bridge::desktop_connect,
@@ -162,6 +164,9 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     NewWindowResponse::Deny
                 });
+            if background {
+                builder = builder.skip_taskbar(true).focused(false);
+            }
             if let Some(port) = cdp {
                 builder = builder.additional_browser_args(&format!(
                     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-address=127.0.0.1 --remote-debugging-port={port}"
@@ -202,6 +207,9 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn show(window: &WebviewWindow) -> tauri::Result<()> {
+    if window.state::<Bridge>().background {
+        return Ok(());
+    }
     window.unminimize()?;
     window.show()?;
     window.set_focus()

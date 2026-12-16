@@ -20,6 +20,7 @@ pub(super) struct Bridge {
     stream: Mutex<Option<(u64, Channel<StreamEnvelope>)>>,
     pub(super) shown: AtomicBool,
     pub(super) stopped: AtomicBool,
+    pub(super) background: bool,
     debug: bool,
     // Serializes persistence flushes between reload() and quit(); the bool records whether an
     // in-flight reload already completed the final flush after quit() was requested.
@@ -31,12 +32,13 @@ pub(super) struct Bridge {
 }
 
 impl Bridge {
-    pub(super) fn new(server: Arc<AppServer>, debug: bool) -> Self {
+    pub(super) fn new(server: Arc<AppServer>, debug: bool, background: bool) -> Self {
         Self {
             server,
             stream: Mutex::default(),
             shown: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            background,
             debug,
             flush_gate: AsyncMutex::new(false),
             quitting: AtomicBool::new(false),

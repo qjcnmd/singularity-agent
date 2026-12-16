@@ -137,11 +137,18 @@ async function saveFailureArtifacts({ page, consoleEvents, mock, home, error }) 
   console.error(`Saved E2E failure artifacts to: ${artifactDir}`)
 }
 
+function desktopEnv(extra) {
+  const env = { ...process.env, ...extra }
+  if (process.env.SINGULARITY_E2E_SHOW === '1') delete env.SINGULARITY_E2E_BACKGROUND
+  else env.SINGULARITY_E2E_BACKGROUND = '1'
+  return env
+}
+
 async function launchWindow({ executable, home }, newWorkspace, consoleEvents = []) {
   const cdpPort = await reserveCdpPort()
   const child = spawn(executable, {
     cwd: dirname(executable),
-    env: { ...process.env, SINGULARITY_HOME: home, SINGULARITY_CDP_PORT: String(cdpPort), SINGULARITY_LOG: 'info' },
+    env: desktopEnv({ SINGULARITY_HOME: home, SINGULARITY_CDP_PORT: String(cdpPort), SINGULARITY_LOG: 'info' }),
     stdio: 'inherit',
   })
   let exitStatus
@@ -446,7 +453,7 @@ async function runStage2AnnotationAndRewind(page, mock) {
 }
 
 async function assertSingleInstanceGuard(env, page) {
-  const envCopy = { ...process.env, SINGULARITY_HOME: env.home, SINGULARITY_LOG: 'info' }
+  const envCopy = desktopEnv({ SINGULARITY_HOME: env.home, SINGULARITY_LOG: 'info' })
   delete envCopy.SINGULARITY_CDP_PORT
   const second = spawn(env.executable, {
     cwd: dirname(env.executable),
