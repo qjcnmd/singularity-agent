@@ -12,15 +12,70 @@ pub(crate) struct Configuration {
     pub(crate) servers: BTreeMap<String, ServerConfig>,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerConfig {
-    #[serde(default = "startup_timeout")]
     pub(crate) startup_timeout_sec: u64,
-    #[serde(default = "tool_timeout")]
     pub(crate) tool_timeout_sec: u64,
     #[serde(flatten)]
     pub(crate) transport: McpTransportConfig,
+}
+
+impl<'de> Deserialize<'de> for ServerConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum Wire {
+            #[serde(rename_all = "camelCase")]
+            Stdio {
+                #[serde(default = "startup_timeout")]
+                startup_timeout_sec: u64,
+                #[serde(default = "tool_timeout")]
+                tool_timeout_sec: u64,
+                command: String,
+                #[serde(default)]
+                args: Vec<String>,
+                #[serde(default)]
+                cwd: Option<String>,
+                #[serde(default)]
+                env: BTreeMap<String, String>,
+            },
+            #[serde(rename_all = "camelCase")]
+            Http {
+                #[serde(default = "startup_timeout")]
+                startup_timeout_sec: u64,
+                #[serde(default = "tool_timeout")]
+                tool_timeout_sec: u64,
+                url: String,
+                #[serde(default)]
+                headers: BTreeMap<String, String>,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Stdio {
+                startup_timeout_sec,
+                tool_timeout_sec,
+                command,
+                args,
+                cwd,
+                env,
+            } => Self {
+                startup_timeout_sec,
+                tool_timeout_sec,
+                transport: McpTransportConfig::Stdio { command, args, cwd, env },
+            },
+            Wire::Http {
+                startup_timeout_sec,
+                tool_timeout_sec,
+                url,
+                headers,
+            } => Self {
+                startup_timeout_sec,
+                tool_timeout_sec,
+                transport: McpTransportConfig::Http { url, headers },
+            },
+        })
+    }
 }
 
 fn startup_timeout() -> u64 {

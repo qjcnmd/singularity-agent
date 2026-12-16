@@ -96,6 +96,8 @@ pub enum ContentBlock {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<ProviderBlockMetadata>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cache_breakpoint: bool,
     },
     Image(protocol::ImageAttachment),
     Thinking {
@@ -108,7 +110,19 @@ pub enum ContentBlock {
 
 impl ContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
-        Self::Text { text: text.into(), metadata: None }
+        Self::Text {
+            text: text.into(),
+            metadata: None,
+            cache_breakpoint: false,
+        }
+    }
+
+    pub fn text_with_cache_breakpoint(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            metadata: None,
+            cache_breakpoint: true,
+        }
     }
 }
 
@@ -193,7 +207,7 @@ impl Message {
             content.push(ContentBlock::Thinking { thinking, metadata: None });
         }
         if !text.is_empty() {
-            content.push(ContentBlock::Text { text, metadata: None });
+            content.push(ContentBlock::text(text));
         }
         content.extend(calls.into_iter().map(ContentBlock::ToolCall));
         Self::Assistant { content, provider_metadata: replay }

@@ -90,6 +90,7 @@ fn encode_messages(
     let mut encoded: Vec<Value> = Vec::new();
     let mut current_role: Option<&'static str> = None;
     let mut current_blocks: Vec<Value> = Vec::new();
+    let mut explicit_breakpoint_applied = false;
 
     let flush_current = |encoded: &mut Vec<Value>,
                          current_role: &mut Option<&'static str>,
@@ -126,7 +127,12 @@ fn encode_messages(
                 encode_assistant_blocks(message.content(), same_provider, require_signature)
             }
             Message::Developer { .. } | Message::User { .. } | Message::Notification { .. } => {
-                encode_user_blocks(message, images)?
+                let want_cache_breakpoint = !explicit_breakpoint_applied && has_cache_breakpoint(message);
+                let blocks = encode_user_blocks(message, images, want_cache_breakpoint)?;
+                if want_cache_breakpoint && !blocks.is_empty() {
+                    explicit_breakpoint_applied = true;
+                }
+                blocks
             }
         };
         if blocks.is_empty() {
@@ -142,26 +148,18 @@ fn encode_messages(
     Ok(encoded)
 }
 
+fn has_cache_breakpoint(message: &Message) -> bool {
+    message.content().iter().any(
+        |block| matches!(block, ContentBlock::Text { text, cache_breakpoint: true, .. } if !text.is_empty()),
+    )
+}
+
 fn apply_rolling_message_cache_control(messages: &mut [Value]) {
     let is_cacheable = |block: &Value| match block.get("type").and_then(Value::as_str) {
         Some("text") => block.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty()),
         Some("image" | "tool_use" | "tool_result") => true,
         _ => false,
     };
-    if let Some(first) = messages.first_mut()
-        && first.get("role").and_then(Value::as_str) == Some("user")
-        && let Some(block) = first.get_mut("content").and_then(Value::as_array_mut).and_then(|blocks| {
-            blocks.iter_mut().find(|block| {
-                block.get("type").and_then(Value::as_str) == Some("text")
-                    && block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| text.starts_with("<file-instructions>"))
-            })
-        })
-    {
-        block["cache_control"] = json!({ "type": "ephemeral" });
-    }
     if let Some(block) = messages
         .last_mut()
         .and_then(|message| message.get_mut("content"))
@@ -175,11 +173,16 @@ fn apply_rolling_message_cache_control(messages: &mut [Value]) {
 fn encode_user_blocks(
     message: &Message,
     images: &HashMap<String, std::sync::Arc<str>>,
+    cache_breakpoint: bool,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     let text = message.content_text();
     if !text.is_empty() {
-        blocks.push(json!({ "type": "text", "text": text }));
+        let mut block = json!({ "type": "text", "text": text });
+        if cache_breakpoint {
+            block["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        blocks.push(block);
     }
     for image in message.images() {
         let url = image_data_url(images, &image.id)?;
@@ -195,7 +198,7 @@ fn encode_tool_result_content(
     if message.images().next().is_none() {
         return Ok(json!(message.content_text()));
     }
-    Ok(json!(encode_user_blocks(message, images)?))
+    Ok(json!(encode_user_blocks(message, images, false)?))
 }
 
 fn requires_thinking_signature(selection: &SelectedModel, endpoint: &str) -> bool {

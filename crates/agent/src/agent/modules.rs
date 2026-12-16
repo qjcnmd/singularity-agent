@@ -4,7 +4,7 @@ use std::sync::Arc;
 use app_core::skills::SkillCatalog;
 use app_core::{InstructionFile, estimate_tokens_of};
 use mcp::McpDiscovery;
-use model::{Message, estimate_tool_tokens};
+use model::{ContentBlock, Message, estimate_tool_tokens};
 use protocol::{ContextGroup, ContextModule};
 use tokio_util::sync::CancellationToken;
 
@@ -512,7 +512,9 @@ fn assemble_environment_section(cwd: &str, today_utc: &str) -> String {
 
 fn file_instruction_message(instructions: &str) -> Message {
     let instructions = instructions.replace("</file-instructions>", "<\\/file-instructions>");
-    Message::user(format!(
-        "<file-instructions>\nThese global and project file instructions apply to the current workspace. More specific files take precedence. Direct user instructions take precedence over these file instructions.\n{instructions}\n</file-instructions>"
-    ))
+    Message::User {
+        content: vec![ContentBlock::text_with_cache_breakpoint(format!(
+            "<file-instructions>\nThese global and project file instructions apply to the current workspace. More specific files take precedence. Direct user instructions take precedence over these file instructions.\n{instructions}\n</file-instructions>"
+        ))],
+    }
 }

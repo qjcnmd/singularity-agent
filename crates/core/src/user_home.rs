@@ -1,11 +1,11 @@
 use crate::identity::{DATA_DIR_NAME, HOME_ENV_VAR};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 
 pub fn resolve_home() -> Result<PathBuf, String> {
-    if let Some(value) = std::env::var_os(HOME_ENV_VAR).filter(|value| !is_blank(value)) {
+    if let Some(value) = custom_home_env() {
         let base = Path::new(&value);
         let path =
             validated_root(base).map_err(|reason| format!("{HOME_ENV_VAR} {reason}: {}", base.display()))?;
@@ -25,6 +25,10 @@ pub fn resolve_home() -> Result<PathBuf, String> {
         )
     })?;
     Ok(base.join(DATA_DIR_NAME))
+}
+
+pub(crate) fn custom_home_env() -> Option<OsString> {
+    std::env::var_os(HOME_ENV_VAR).filter(|value| !is_blank(value))
 }
 
 fn is_blank(value: &OsStr) -> bool {

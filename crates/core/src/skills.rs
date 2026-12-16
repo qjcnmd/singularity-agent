@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    io::{BufRead, BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -56,15 +56,7 @@ impl Skill {
             .ok_or_else(|| format!("无法加载技能 /{}（{display_path}）：缺少父目录", self.name))?;
         let file = fs::File::open(&self.path)
             .map_err(|error| format!("无法加载技能 /{}（{display_path}）：{error}", self.name))?;
-        let mut raw_bytes = Vec::new();
-        file.take((MAX_SKILL_FILE_READ_BYTES + 1) as u64)
-            .read_to_end(&mut raw_bytes)
-            .map_err(|error| format!("无法加载技能 /{}（{display_path}）：{error}", self.name))?;
-        let read_capped = raw_bytes.len() > MAX_SKILL_FILE_READ_BYTES;
-        if read_capped {
-            raw_bytes.truncate(MAX_SKILL_FILE_READ_BYTES);
-        }
-        let raw = decode_utf8_prefix(&raw_bytes, read_capped)
+        let (raw, read_capped) = read_skill_file_prefix(file)
             .map_err(|error| format!("无法加载技能 /{}（{display_path}）：{error}", self.name))?;
         let body = strip_frontmatter(&raw);
         let (body_slice, body_capped) = truncate_utf8_bytes(body, MAX_SKILL_BODY_BYTES);
@@ -84,6 +76,19 @@ impl Skill {
     }
 }
 
+fn read_skill_file_prefix(file: fs::File) -> Result<(String, bool), String> {
+    let mut raw_bytes = Vec::new();
+    file.take((MAX_SKILL_FILE_READ_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|error| error.to_string())?;
+    let read_capped = raw_bytes.len() > MAX_SKILL_FILE_READ_BYTES;
+    if read_capped {
+        raw_bytes.truncate(MAX_SKILL_FILE_READ_BYTES);
+    }
+    let raw = decode_utf8_prefix(&raw_bytes, read_capped).map_err(|error| error.to_string())?;
+    Ok((raw, read_capped))
+}
+
 fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Result<String, std::str::Utf8Error> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Ok(text.to_owned()),
@@ -95,25 +100,40 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Result<String, std::str:
     }
 }
 
-fn strip_frontmatter(raw: &str) -> &str {
+enum Frontmatter<'a> {
+    Missing,
+    Unclosed,
+    Parsed { yaml: &'a str, body: &'a str },
+}
+
+fn parse_frontmatter(raw: &str) -> Frontmatter<'_> {
     let stripped = crate::strip_utf8_bom(raw);
-    let mut offset = 0usize;
-    let mut first_line = true;
-    for line in stripped.split_inclusive('\n') {
+    let mut lines = stripped.split_inclusive('\n');
+    let Some(first_line) = lines.next() else {
+        return Frontmatter::Missing;
+    };
+    if first_line.trim_end_matches(['\r', '\n']).trim() != "---" {
+        return Frontmatter::Missing;
+    }
+    let yaml_start = first_line.len();
+    let mut offset = yaml_start;
+    for line in lines {
+        let line_start = offset;
         offset += line.len();
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if first_line {
-            first_line = false;
-            if trimmed.trim() != "---" {
-                return stripped;
-            }
-            continue;
-        }
-        if trimmed.trim_end() == "---" {
-            return stripped[offset..].trim_start_matches(['\r', '\n']);
+        if line.trim_end_matches(['\r', '\n']).trim_end() == "---" {
+            let yaml = &stripped[yaml_start..line_start];
+            let body = stripped[offset..].trim_start_matches(['\r', '\n']);
+            return Frontmatter::Parsed { yaml, body };
         }
     }
-    stripped
+    Frontmatter::Unclosed
+}
+
+fn strip_frontmatter(raw: &str) -> &str {
+    match parse_frontmatter(raw) {
+        Frontmatter::Parsed { body, .. } => body,
+        Frontmatter::Missing | Frontmatter::Unclosed => crate::strip_utf8_bom(raw),
+    }
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
@@ -160,31 +180,19 @@ fn enabled() -> bool {
 }
 
 fn discover_skill(path: &Path, file: fs::File) -> Result<Skill, String> {
-    let mut lines = BufReader::new(file).lines();
-    let first = lines
-        .next()
-        .transpose()
-        .map_err(|e| format!("{}: {e}", crate::display_path(path)))?
-        .unwrap_or_default();
-    if crate::strip_utf8_bom(&first).trim() != "---" {
-        return Err(format!("{}: missing YAML frontmatter", crate::display_path(path)));
-    }
-    let mut yaml = String::new();
-    let mut closed = false;
-    for line in lines {
-        let line = line.map_err(|e| format!("{}: {e}", crate::display_path(path)))?;
-        if line.trim_end() == "---" {
-            closed = true;
-            break;
+    let (raw, _) =
+        read_skill_file_prefix(file).map_err(|error| format!("{}: {error}", crate::display_path(path)))?;
+    let yaml = match parse_frontmatter(&raw) {
+        Frontmatter::Parsed { yaml, .. } => yaml,
+        Frontmatter::Missing => {
+            return Err(format!("{}: missing YAML frontmatter", crate::display_path(path)));
         }
-        yaml.push_str(&line);
-        yaml.push('\n');
-    }
-    if !closed {
-        return Err(format!("{}: unclosed YAML frontmatter", crate::display_path(path)));
-    }
+        Frontmatter::Unclosed => {
+            return Err(format!("{}: unclosed YAML frontmatter", crate::display_path(path)));
+        }
+    };
     let meta: Metadata =
-        serde_saphyr::from_str(&yaml).map_err(|e| format!("{}: {e}", crate::display_path(path)))?;
+        serde_saphyr::from_str(yaml).map_err(|e| format!("{}: {e}", crate::display_path(path)))?;
     if meta.name.is_empty()
         || meta.name.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '<' | '>'))
         || meta.description.trim().is_empty()
@@ -230,7 +238,7 @@ impl SkillCatalog {
             clippy::disallowed_methods,
             reason = "user-level ~/.agents/skills discovery intentionally reads the OS home directory"
         )]
-        if std::env::var_os(crate::identity::HOME_ENV_VAR).is_none()
+        if crate::user_home::custom_home_env().is_none()
             && let Some(os_home) = std::env::home_dir()
         {
             roots.push(os_home.join(".agents").join("skills"));

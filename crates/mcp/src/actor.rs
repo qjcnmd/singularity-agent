@@ -317,8 +317,11 @@ async fn connection_worker(
             status.send_replace(settled.clone());
             continue;
         }
-        status.send_replace(Status::Connecting);
-        if connection.as_ref().is_some_and(|current| current.is_closed()) {
+        let dead = connection.as_ref().is_some_and(|current| current.is_closed());
+        if connection.is_none() || dead {
+            status.send_replace(Status::Connecting);
+        }
+        if dead {
             close(connection.take()).await;
         }
         let reused = connection.is_some();
@@ -343,12 +346,17 @@ async fn connection_worker(
                 status.send_replace(settled.clone());
             }
             Some(result) => {
-                if result.is_err() {
+                let keep_live = reused
+                    && result.is_err()
+                    && connection.as_ref().is_some_and(|current| !current.is_closed());
+                if result.is_err() && !keep_live {
                     close(connection.take()).await;
                 }
                 let (server, current) = discovery_result(id.clone(), &connection, result);
-                settled = current;
-                status.send_replace(settled.clone());
+                if !keep_live {
+                    settled = current;
+                    status.send_replace(settled.clone());
+                }
                 let _ = reply.send(server);
             }
         }
