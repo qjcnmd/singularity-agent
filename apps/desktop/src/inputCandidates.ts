@@ -31,7 +31,6 @@ export function invalidateSkillCandidates(workspaceRoot?: string): void {
   if (workspaceRoot === undefined) {
     skillCache.clear()
   } else {
-    skillCache.delete(workspaceRoot)
     skillCache.delete(workspaceKey(workspaceRoot))
   }
 }
@@ -48,7 +47,8 @@ export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
       setSkills({ status: 'idle' })
       return
     }
-    const cached = skillCache.get(selectedWorkspaceRoot)
+    const wsKey = workspaceKey(selectedWorkspaceRoot)
+    const cached = skillCache.get(wsKey)
     if (cached && performance.now() - cached.at < SKILL_CACHE_TTL_MS) {
       setSkills({ status: 'ready', result: cached.result })
       return
@@ -57,7 +57,7 @@ export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
     let active = true
     void appStore.transport.rpc('skills.list', { workspaceRoot: selectedWorkspaceRoot }).then(
       result => {
-        skillCache.set(selectedWorkspaceRoot, { result, at: performance.now() })
+        skillCache.set(wsKey, { result, at: performance.now() })
         if (active) setSkills({ status: 'ready', result })
       },
       error => { if (active) setSkills({ status: 'error', message: errorMessage(error) }) },
@@ -67,7 +67,7 @@ export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
   return {
     ...skills,
     retry: () => {
-      if (selectedWorkspaceRoot !== null) skillCache.delete(selectedWorkspaceRoot)
+      if (selectedWorkspaceRoot !== null) skillCache.delete(workspaceKey(selectedWorkspaceRoot))
       setReload(value => value + 1)
     },
   }

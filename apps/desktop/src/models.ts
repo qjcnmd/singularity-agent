@@ -46,11 +46,21 @@ export function formatCapacityInput(value: number | null): string {
   return String(value)
 }
 
-type ReasoningConfiguration = Pick<ModelConfigurationInput | RedactedModel, 'reasoningVariants'>
-
-function supportsThinkingToggle(protocol: ProviderApiProtocol): boolean {
-  return protocol === 'messages'
+export interface ProviderProtocolMeta {
+  label: string
+  supportsThinkingToggle: boolean
 }
+
+export const PROVIDER_PROTOCOLS: Record<ProviderApiProtocol, ProviderProtocolMeta> = {
+  messages: { label: 'Messages', supportsThinkingToggle: true },
+  responses: { label: 'Responses', supportsThinkingToggle: false },
+}
+
+export const PROVIDER_PROTOCOL_LIST = Object.entries(PROVIDER_PROTOCOLS) as ReadonlyArray<
+  readonly [ProviderApiProtocol, ProviderProtocolMeta]
+>
+
+type ReasoningConfiguration = Pick<ModelConfigurationInput | RedactedModel, 'reasoningVariants'>
 
 export function blankModel(): ModelConfigurationInput {
   return {
@@ -62,7 +72,7 @@ export function blankModel(): ModelConfigurationInput {
 }
 
 export function reasoningOptionsFor(model: ReasoningConfiguration, protocol: ProviderApiProtocol): string[] {
-  const supportsToggle = supportsThinkingToggle(protocol)
+  const supportsToggle = PROVIDER_PROTOCOLS[protocol].supportsThinkingToggle
   const variants = model.reasoningVariants ?? []
   const toggle = supportsToggle && variants.includes('on')
     && variants.every(variant => variant === 'off' || variant === 'on')

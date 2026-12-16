@@ -1,7 +1,7 @@
 #![deny(clippy::indexing_slicing, clippy::string_slice)]
 
 use super::app_server::{AppServer, blocking as run_blocking};
-use protocol::{RpcEncoder, RpcError, RpcRequest, RpcResult, TypedRpcRequest};
+use protocol::{RpcEncoder, RpcError, RpcRequest, TypedRpcRequest};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use std::sync::Arc;
@@ -11,15 +11,7 @@ pub(crate) async fn handle(
     request: RpcRequest,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Box<RawValue>, RpcError> {
-    handle_typed(app, request.into_typed(), shutdown).await
-}
-
-pub(crate) async fn handle_typed(
-    app: &Arc<AppServer>,
-    request: TypedRpcRequest,
-    shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<Box<RawValue>, RpcError> {
-    dispatch(Arc::clone(app), request, shutdown)
+    dispatch(Arc::clone(app), request.into_typed(), shutdown)
         .await
         .inspect_err(|error| tracing::warn!(error = %error.message, "RPC request failed"))
 }
@@ -58,7 +50,6 @@ async fn dispatch(
             app.inspect_session_context(&p.session_id, shutdown).await?;
             ok(reply, ())
         }
-        TypedRpcRequest::DirectoryPick(_, _) => Err(RpcError::new("目录选择仅在桌面窗口中可用。")),
         TypedRpcRequest::AppBootstrap(_, reply) => ok(reply, app.bootstrap().await?),
         TypedRpcRequest::AppSaveDraft(p, reply) => blocking(reply, move || app.save_draft(&p)).await,
         TypedRpcRequest::AppRemoveDrafts(p, reply) => blocking(reply, move || app.remove_drafts(&p)).await,
@@ -141,13 +132,10 @@ async fn blocking<T: Serialize + Send + 'static>(
     reply: RpcEncoder<T>,
     operation: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
 ) -> Result<Box<RawValue>, RpcError> {
-    run_blocking(move || operation().map(|output| encode(&reply.encode(output)))).await
+    run_blocking(move || operation().and_then(|output| ok(reply, output))).await
 }
 
 fn ok<T: Serialize>(reply: RpcEncoder<T>, output: T) -> Result<Box<RawValue>, RpcError> {
-    Ok(encode(&reply.encode(output)))
-}
-
-pub(crate) fn encode<T: Serialize>(output: &RpcResult<T>) -> Box<RawValue> {
-    to_raw_value(output.value()).expect("RPC output contains JSON-compatible protocol values")
+    Ok(to_raw_value(reply.encode(output).value())
+        .expect("RPC output contains JSON-compatible protocol values"))
 }

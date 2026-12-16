@@ -24,8 +24,6 @@ export type ContextUsage = { used: number, capacity: number, };
 
 export type DiffStats = { added: number, deleted: number, truncated: boolean, };
 
-export type DirectoryPickResult = { path: string | null, };
-
 export type DiscoverModelsParams = { providerId: string, apiProtocol: ProviderApiProtocol, baseUrl: string, apiKey?: string | null, };
 
 export type EmptyParams = Record<string, never>;
@@ -207,7 +205,6 @@ export interface RpcContract {
   "app.saveDraft": { params: SaveDraftParams; result: null }
   "app.removeDrafts": { params: RemoveDraftsParams; result: null }
   "app.savePrefs": { params: SavePrefsParams; result: null }
-  "directory.pick": { params: EmptyParams; result: DirectoryPickResult }
   "file.read": { params: FileReadParams; result: TextDocument }
   "skills.list": { params: SkillsListParams; result: SkillCatalog }
   "instructions.read": { params: InstructionsReadParams; result: TextDocument }

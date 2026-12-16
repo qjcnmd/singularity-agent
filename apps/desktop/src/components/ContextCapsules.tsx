@@ -260,7 +260,7 @@ function ProjectMenu({ state }: { state: ProjectState }) {
           aria-controls={popupId}
           aria-haspopup="true"
           aria-expanded={open}
-          disabled={state.pendingActions.has(pendingKey('directory.pick', actionOrigin.directoryPicker))}
+          disabled={state.pendingActions.has(pendingKey('workspace.add', actionOrigin.directoryPicker))}
         >
           <Folder size={12.5} strokeWidth={1.85} className="ctx-pill-icon" aria-hidden="true" />
           <span className="ctx-pill-name">{selected ? workspaceName(selected) : '选择项目'}</span>

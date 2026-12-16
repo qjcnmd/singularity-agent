@@ -3,9 +3,8 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { navigateList } from '../interactions'
 import { ExpandChevron } from './ExpandChevron'
 import { Disclosure } from './Disclosure'
+import { PROVIDER_PROTOCOLS, PROVIDER_PROTOCOL_LIST } from '../models'
 import type { ProviderApiProtocol } from '../protocol'
-
-const protocols = [['messages', 'Messages'], ['responses', 'Responses']] as const
 
 export function ProtocolPicker({ value, onChange }: { value: ProviderApiProtocol; onChange: (value: ProviderApiProtocol) => void }) {
   const [open, setOpen] = useState(false)
@@ -32,10 +31,10 @@ export function ProtocolPicker({ value, onChange }: { value: ProviderApiProtocol
     }
   }}>
     <button ref={anchor} type="button" className="input protocol-trigger" aria-label="API 协议" aria-haspopup="listbox" aria-controls={id} aria-expanded={open} popoverTarget={id}>
-      <span>{protocols.find(([id]) => id === value)?.[1] ?? `无效协议：${value}`}</span><ExpandChevron expanded={open} size={14} />
+      <span>{PROVIDER_PROTOCOLS[value]?.label ?? `无效协议：${value}`}</span><ExpandChevron expanded={open} size={14} />
     </button>
     <div ref={popup} id={id} popover="auto" className="protocol-dropdown" onToggle={event => setOpen(event.newState === 'open')}><Disclosure open={open}><div className="protocol-options" role="listbox" aria-label="API 协议">
-      {protocols.map(([id, label]) => <button key={id} type="button" role="option" aria-selected={value === id} onClick={() => {
+      {PROVIDER_PROTOCOL_LIST.map(([id, { label }]) => <button key={id} type="button" role="option" aria-selected={value === id} onClick={() => {
         onChange(id)
         popup.current?.hidePopover()
         anchor.current?.focus()

@@ -157,6 +157,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
             bridge::desktop_quit,
             desktop_open_path,
             desktop_reveal_path,
+            attachments::desktop_pick_directory,
             attachments::desktop_pick_files,
             attachments::desktop_read_attachment,
         ])

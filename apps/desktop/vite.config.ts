@@ -128,6 +128,7 @@ export async function invoke(cmd, args) {
   if (cmd === 'desktop_open_path' || cmd === 'desktop_reveal_path') {
     throw new Error(\`dev:bridge 模式暂不支持调用系统命令: \${cmd}\`);
   }
+  if (cmd === 'desktop_pick_directory') return null;
   if (cmd === 'desktop_pick_files') return [];
   if (cmd === 'desktop_read_attachment') return null;
   throw new Error(\`Unsupported Tauri command in dev:bridge: \${cmd}\`);

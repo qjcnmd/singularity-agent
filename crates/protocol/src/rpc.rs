@@ -1,8 +1,8 @@
 use crate::{
-    AppBootstrap, ChangedFile, ContextModule, DirectoryPickResult, ImageUpload, McpListParams, McpSaveParams,
-    McpServerParams, McpServerState, ModelCatalogResult, ModelSelection, ProviderApiProtocol,
-    ProviderConfigurationInput, QuestionAnswerParams, SessionFileDiffResult, SessionReadResult,
-    SessionSearchHit, SessionStartResult, SkillCatalog, TextDocument, Workspace,
+    AppBootstrap, ChangedFile, ContextModule, ImageUpload, McpListParams, McpSaveParams, McpServerParams,
+    McpServerState, ModelCatalogResult, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput,
+    QuestionAnswerParams, SessionFileDiffResult, SessionReadResult, SessionSearchHit, SessionStartResult,
+    SkillCatalog, TextDocument, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, marker::PhantomData};
@@ -395,7 +395,6 @@ rpc_methods! {
     AppSaveDraft => "app.saveDraft" (SaveDraftParams) -> (),
     AppRemoveDrafts => "app.removeDrafts" (RemoveDraftsParams) -> (),
     AppSavePrefs => "app.savePrefs" (SavePrefsParams) -> (),
-    DirectoryPick => "directory.pick" (EmptyParams) -> DirectoryPickResult,
     FileRead => "file.read" (FileReadParams) -> TextDocument,
     SkillsList => "skills.list" (SkillsListParams) -> SkillCatalog,
     InstructionsRead => "instructions.read" (InstructionsReadParams) -> TextDocument,

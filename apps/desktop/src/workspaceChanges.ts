@@ -50,7 +50,7 @@ export function subscribeChangedFiles(listener: () => void): () => void {
 
 appStore.onCacheInvalidate(clearWorkspaceCache)
 
-export function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
+function diffCacheKey(workspaceRoot: string, path: string, version: string): string {
   return `${workspaceKey(workspaceRoot)}\0${normalizePath(path)}\0${version}`
 }
 
@@ -162,9 +162,7 @@ export function useWorkspaceChangedFiles(cwd: string | null): ChangedFile[] | un
 
   useEffect(() => {
     if (!wsKey) return
-    const sync = () => setFiles(latestChangedFiles.get(wsKey))
-    changedFilesListeners.add(sync)
-    return () => { changedFilesListeners.delete(sync) }
+    return subscribeChangedFiles(() => setFiles(latestChangedFiles.get(wsKey)))
   }, [wsKey])
 
   useEffect(() => {

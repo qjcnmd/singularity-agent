@@ -1,4 +1,3 @@
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { useEffect, useEffectEvent, useId, useRef, useState, type ClipboardEvent, type Ref } from 'react'
 import { FileText, X } from 'lucide-react'
 import type { ImageAttachment } from '../protocol'
@@ -41,7 +40,7 @@ export function useAttachmentInput(
   useEffect(() => {
     let active = true
     let cleaned = false
-    const registration = getCurrentWebviewWindow().onDragDropEvent(({ payload }) => {
+    const registration = desktopBridge.onDragDrop(payload => {
       if (!active || payload.type !== 'drop') return
       const { x, y } = payload.position
       const scale = window.devicePixelRatio

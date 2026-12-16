@@ -12,7 +12,6 @@ export type { FileTab } from './fileTabs'
 export const actionOrigin = {
   session: (id: string | null) => `session:${id}`,
   control: (sessionId: string | null, controlId: string) => `control:${sessionId}:${controlId}`,
-  inline: (method: RpcMethod, id: string | null) => `inline:${method}:${id}`,
   renameSession: (sessionId: string) => `inline:session.rename:${sessionId}`,
   deleteSession: (sessionId: string) => `inline:session.delete:${sessionId}`,
   rewind: (sessionId: string) => `inline:session.rewind:${sessionId}`,

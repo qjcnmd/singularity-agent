@@ -82,15 +82,15 @@ export interface ToolSpec {
 const textField = (field: string) => (input: ToolArgRecord): string | null =>
   typeof input[field] === 'string' ? input[field] : null
 
-function firstLine(text: string): string {
+export function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
 }
 
-function asRecord(value: unknown): ToolArgRecord {
+export function asRecord(value: unknown): ToolArgRecord {
   return typeof value === 'object' && value !== null ? value as ToolArgRecord : {}
 }
 
-export const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
+const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
   bash: {
     title: '运行命令',
     icon: 'terminal',
@@ -231,7 +231,7 @@ export const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
   },
 }
 
-export function isBuiltinToolName(name: string): name is BuiltinToolName {
+function isBuiltinToolName(name: string): name is BuiltinToolName {
   return Object.prototype.hasOwnProperty.call(TOOL_CATALOG, name)
 }
 

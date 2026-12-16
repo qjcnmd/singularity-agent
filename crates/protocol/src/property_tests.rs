@@ -10,7 +10,6 @@ fn rpc_method_samples() -> Vec<(&'static str, Value)> {
         ("app.saveDraft", json!({ "sessionKey": "s1", "draftJson": { "text": "hi" } })),
         ("app.removeDrafts", json!({ "sessionKeys": ["s1"] })),
         ("app.savePrefs", json!({ "prefsJson": { "theme": "dark" } })),
-        ("directory.pick", json!({})),
         ("file.read", json!({ "cwd": "/repo", "path": "README.md" })),
         ("skills.list", json!({ "workspaceRoot": "/repo", "refresh": true })),
         ("instructions.read", json!({ "workspaceRoot": "/repo" })),

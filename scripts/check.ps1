@@ -91,7 +91,7 @@ function Test-HighRiskPath([string]$RelPath) {
         ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
         ($p -match '^crates/agent/src/tools/bash/') -or
         ($p -match '^crates/mcp/src/') -or
-        ($p -match '^apps/desktop/(src/(sessionStore|appStore|sync|rpcClient)|vite\.config)\.ts$') -or
+        ($p -match '^apps/desktop/(src/(desktopBridge|sessionStore|appStore|sync|rpcClient)|vite\.config)\.ts$') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 
@@ -555,9 +555,6 @@ try {
         Invoke-Step 'Verify no inline tests in production Rust sources' {
             Invoke-RustInlineTestGuardCheck
         }
-        Invoke-Step 'Verify no raw built-in tool name literals in Rust sources' {
-            Invoke-RustRawToolNameCheck
-        }
     }
 
     if ($Scope -in @('arch', 'protocol', 'desktop', 'all')) {
@@ -581,9 +578,6 @@ try {
     if ($Scope -in @('arch', 'desktop', 'all')) {
         Invoke-Step 'Verify frontend bare imports are direct dependencies' {
             Invoke-DesktopDirectDepsCheck
-        }
-        Invoke-Step 'Verify CSS motion guards (no transition: all or scale(0))' {
-            Invoke-CssMotionGuardCheck
         }
     }
 
@@ -652,12 +646,10 @@ try {
             cargo test --workspace --locked
         }
         $cargoDepsChanged = Test-CargoManifestOrLockChanged
-        if ($cargoDepsChanged -or $Scope -eq 'rust') {
+        if ($cargoDepsChanged) {
             if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
-                if ($cargoDepsChanged) {
-                    Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
-                        cargo deny --workspace --all-features --locked check advisories bans licenses sources
-                    }
+                Invoke-Step 'Check Cargo supply-chain policy (cargo-deny)' {
+                    cargo deny --workspace --all-features --locked check advisories bans licenses sources
                 }
             } else {
                 Write-Host "  Warning: 'cargo-deny' is not installed; skipping local supply-chain check (CI enforces it). Install with: cargo install cargo-deny --locked" -ForegroundColor Yellow

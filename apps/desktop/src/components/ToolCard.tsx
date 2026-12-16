@@ -7,11 +7,12 @@ import { sessionBackgroundTasks } from '../sessionState'
 import { formatTurnDuration, toolDisplay } from '../timeline'
 import { parseTodos } from '../todos'
 import {
+  asRecord,
+  firstLine,
   getToolSpec,
   parseQuestionAnswers,
   parseQuestionArgs,
   type QuestionPromptItem,
-  type ToolArgRecord,
   type ToolIconKind,
   type ToolSpec,
 } from '../toolCatalog'
@@ -225,14 +226,6 @@ export function StepText({ title, summary, status, role }: {
       {summary ? <span className="step-summary">{summary}</span> : null}
     </span>
   )
-}
-
-function firstLine(text: string): string {
-  return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
-}
-
-function asRecord(value: unknown): ToolArgRecord {
-  return typeof value === 'object' && value !== null ? value as ToolArgRecord : {}
 }
 
 function readOutputLines(text: string, source: ReadSource): Array<{ text: string; number?: number }> {

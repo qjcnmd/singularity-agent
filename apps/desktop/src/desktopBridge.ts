@@ -1,22 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebviewWindow, type DragDropEvent } from '@tauri-apps/api/webviewWindow'
 import type { ImageUpload, RpcMethod, RpcParams, RpcResponse, StreamEnvelope } from './protocol'
-
-export type DesktopTheme = 'light' | 'dark'
-
-export const DESKTOP_COMMANDS = [
-  'desktop_connect',
-  'desktop_rpc',
-  'desktop_set_theme',
-  'desktop_flushed',
-  'desktop_reload',
-  'desktop_show',
-  'desktop_quit',
-  'desktop_open_path',
-  'desktop_reveal_path',
-  'desktop_pick_files',
-  'desktop_read_attachment',
-] as const
+import type { PersistedView } from './viewPersistence'
 
 export const desktopBridge = {
   connect(onFrame: (frame: StreamEnvelope) => void): Promise<StreamEnvelope> {
@@ -28,7 +14,7 @@ export const desktopBridge = {
     return invoke<RpcResponse<M>>('desktop_rpc', { request: { method, params } })
   },
 
-  setTheme(theme: DesktopTheme): Promise<void> {
+  setTheme(theme: PersistedView['theme']): Promise<void> {
     return invoke<void>('desktop_set_theme', { theme })
   },
 
@@ -56,6 +42,10 @@ export const desktopBridge = {
     return invoke<void>('desktop_reveal_path', { cwd, path })
   },
 
+  pickDirectory(): Promise<string | null> {
+    return invoke<string | null>('desktop_pick_directory')
+  },
+
   pickFiles(): Promise<string[]> {
     return invoke<string[]>('desktop_pick_files')
   },
@@ -66,5 +56,9 @@ export const desktopBridge = {
 
   onFlushPersistence(handler: (id: number) => void): Promise<() => void> {
     return listen<number>('desktop-flush-persistence', ({ payload }) => handler(payload))
+  },
+
+  onDragDrop(handler: (event: DragDropEvent) => void): Promise<() => void> {
+    return getCurrentWebviewWindow().onDragDropEvent(({ payload }) => handler(payload))
   },
 }

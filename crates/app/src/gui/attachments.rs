@@ -40,6 +40,16 @@ impl AttachmentPaths {
 }
 
 #[tauri::command]
+pub(super) async fn desktop_pick_directory(window: WebviewWindow) -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("选择工作区文件夹")
+        .pick_folder()
+        .await
+        .map(|file| file.path().to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub(super) async fn desktop_pick_files(
     window: WebviewWindow,
     paths: State<'_, AttachmentPaths>,

@@ -1,4 +1,5 @@
 import { workspaceKey } from './workspace'
+import { desktopBridge } from './desktopBridge'
 import { SessionStore, actionOrigin, type AppState, type QuestionDraft } from './sessionStore'
 export { actionOrigin, hasInlineActionError, hasPendingMethod, pendingKey } from './sessionStore'
 export type { AppState, ActionError, FileTab } from './sessionStore'
@@ -307,10 +308,10 @@ class AppStore extends SessionStore {
   }
 
   openDirectoryPicker(): void {
-    void this.action('directory.pick', actionOrigin.directoryPicker, async () => {
-      const result = await this.transport.rpc('directory.pick', {})
-      if (result.path === null) return
-      const workspace = await this.transport.rpc('workspace.add', { root: result.path })
+    void this.action('workspace.add', actionOrigin.directoryPicker, async () => {
+      const path = await desktopBridge.pickDirectory()
+      if (path === null) return
+      const workspace = await this.transport.rpc('workspace.add', { root: path })
       this.newTask(workspaceKey(workspace.root))
     })
   }
