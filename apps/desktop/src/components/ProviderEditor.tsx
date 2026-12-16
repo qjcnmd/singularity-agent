@@ -23,7 +23,7 @@ export function ProviderEditor({ state, provider, active, onDone }: ProviderEdit
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '')
   const [apiKey, setApiKey] = useState('')
   const [protocol, setProtocol] = useState<ProviderConfigurationInput['apiProtocol']>(provider?.apiProtocol ?? 'messages')
-  const [models, setModels] = useState<ModelInput[]>(() => provider?.models ?? [])
+  const [models, setModels] = useState<ModelInput[]>(() => provider?.models.map(model => ({ ...model })) ?? [])
   const [modelEditor, setModelEditor] = useState<{ index: number | null; draft: ModelInput } | null>(null)
   const origin = actionOrigin.inline('model.saveProvider', providerId.trim())
   const busy = state.pendingActions.has(pendingKey('model.saveProvider', origin))

@@ -5,29 +5,17 @@ use agent::session::{
     SessionError,
 };
 use model::Message;
-use protocol::{HistoryItem, SessionModelUsage, ThreadHistory, ThreadTurn, ToolStatus, TurnStatus};
+use protocol::{
+    HistoryItem, SessionModelUsage, ThreadHistory, ThreadTurn, TokenUsageSummary, ToolStatus, TurnStatus,
+};
 
+#[derive(Default)]
 pub(crate) struct HistoryProjector {
     projected_entries: usize,
     last_entry_id: Option<String>,
     usage: SessionModelUsage,
     turns: Vec<ThreadTurn>,
     last_turn_tools: HashMap<String, usize>,
-}
-
-impl Default for HistoryProjector {
-    fn default() -> Self {
-        Self {
-            projected_entries: 0,
-            last_entry_id: None,
-            usage: SessionModelUsage {
-                cache_usage_complete: true,
-                ..SessionModelUsage::default()
-            },
-            turns: Vec::new(),
-            last_turn_tools: HashMap::new(),
-        }
-    }
 }
 
 impl HistoryProjector {
@@ -76,7 +64,6 @@ impl HistoryProjector {
                 finished_at: None,
                 turn_id: turn_id.clone(),
                 status: TurnStatus::Interrupted,
-                manually_stopped: false,
                 error: None,
                 items: Vec::new(),
                 stats: Some(self.usage.clone()),
@@ -154,28 +141,17 @@ impl HistoryProjector {
             SessionEntry::Metadata { .. } => {}
             SessionEntry::Record {
                 timestamp,
-                record:
-                    LedgerRecord::OperationFinished {
-                        turn_id: id,
-                        outcome,
-                        error,
-                        user_stopped,
-                    },
+                record: LedgerRecord::OperationFinished { turn_id: id, outcome, error },
                 ..
             } if id == &turn.turn_id => {
                 turn.finished_at = Some(timestamp.clone());
                 turn.status = *outcome;
                 turn.error.clone_from(error);
-                turn.manually_stopped = is_manually_stopped(*outcome, *user_stopped);
             }
             SessionEntry::Record { .. } => {}
         }
         Ok(())
     }
-}
-
-pub(crate) fn is_manually_stopped(outcome: TurnStatus, user_stopped: bool) -> bool {
-    outcome == TurnStatus::Interrupted && user_stopped
 }
 
 #[derive(Debug, Clone)]
@@ -230,10 +206,7 @@ pub(crate) fn context_usage(
 }
 
 pub(crate) fn session_usage(entries: &[SessionEntry]) -> SessionModelUsage {
-    let mut usage = SessionModelUsage {
-        cache_usage_complete: true,
-        ..SessionModelUsage::default()
-    };
+    let mut usage = SessionModelUsage::default();
     for entry in entries {
         if let Some(observation) = entry.request_observation() {
             accumulate_request_usage(&mut usage, observation);
@@ -250,16 +223,28 @@ pub(crate) fn accumulate_request_usage(usage: &mut SessionModelUsage, observatio
     let Some(request_usage) = &observation.usage else {
         return;
     };
-    usage.input_tokens = usage.input_tokens.saturating_add(request_usage.input_tokens);
-    usage.cached_input_tokens =
-        usage.cached_input_tokens.saturating_add(request_usage.cached_input_tokens.unwrap_or(0));
-    usage.total_tokens = usage.total_tokens.saturating_add(request_usage.total_tokens);
-    usage.cache_usage_complete &= request_usage.cached_input_tokens.is_some();
+    match &mut usage.tokens {
+        Some(tokens) => {
+            tokens.input_tokens = tokens.input_tokens.saturating_add(request_usage.input_tokens);
+            tokens.cached_input_tokens = match (tokens.cached_input_tokens, request_usage.cached_input_tokens)
+            {
+                (Some(acc), Some(cached)) => Some(acc.saturating_add(cached)),
+                _ => None,
+            };
+            tokens.total_tokens = tokens.total_tokens.saturating_add(request_usage.total_tokens);
+        }
+        None => {
+            usage.tokens = Some(TokenUsageSummary {
+                input_tokens: request_usage.input_tokens,
+                cached_input_tokens: request_usage.cached_input_tokens,
+                total_tokens: request_usage.total_tokens,
+            });
+        }
+    }
     if let Some(ms) = observation.decode_ms
         && ms > 0
     {
         usage.decode_ms = usage.decode_ms.saturating_add(ms);
         usage.decode_tokens = usage.decode_tokens.saturating_add(request_usage.output_tokens);
     }
-    usage.usage_present = true;
 }

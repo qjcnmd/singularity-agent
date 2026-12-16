@@ -313,7 +313,6 @@ impl SessionManager {
             updated_at: self.data.summary.created_at.clone(),
             title: None,
             status: None,
-            manually_stopped: false,
             ..self.data.summary.clone()
         };
         let mut selection = &self.data.model;
@@ -374,7 +373,6 @@ fn rewind_prefix(entries: &[SessionEntry], msg_idx: usize) -> (usize, Vec<Sessio
                     turn_id: entries[start].id().to_owned(),
                     outcome: TurnStatus::Completed,
                     error: None,
-                    user_stopped: false,
                 },
             });
         } else {
@@ -437,14 +435,12 @@ fn observe_summary(summary: &mut ThreadSummary, entry: &SessionEntry) {
             record: LedgerRecord::OperationStarted, ..
         } => {
             summary.status = Some(TurnStatus::Interrupted);
-            summary.manually_stopped = false;
         }
         SessionEntry::Record {
-            record: LedgerRecord::OperationFinished { outcome, user_stopped, .. },
+            record: LedgerRecord::OperationFinished { outcome, .. },
             ..
         } => {
             summary.status = Some(*outcome);
-            summary.manually_stopped = *outcome == TurnStatus::Interrupted && *user_stopped;
         }
         SessionEntry::Message {
             message: message @ Message::User { .. },
@@ -492,20 +488,20 @@ fn update_session(
         TurnStatus::Running => "running",
         TurnStatus::Completed => "completed",
         TurnStatus::Failed => "failed",
+        TurnStatus::Stopped => "stopped",
         TurnStatus::Interrupted => "interrupted",
     });
     if txn.execute(
         "UPDATE sessions
          SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
-             manually_stopped = ?6, active_leaf_id = ?7
-         WHERE id = ?1 AND active_leaf_id IS ?8",
+             active_leaf_id = ?6
+         WHERE id = ?1 AND active_leaf_id IS ?7",
         params![
             summary.thread_id,
             summary.updated_at,
             summary.title,
             serde_json::to_string(model)?,
             status,
-            summary.manually_stopped,
             next_leaf,
             previous_leaf,
         ],

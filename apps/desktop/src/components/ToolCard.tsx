@@ -9,7 +9,7 @@ import { parseTodos } from '../todos'
 import { getToolSpec, type ToolArgRecord, type ToolIconKind, type ToolSpec } from '../toolCatalog'
 import { displayPath, workspaceRelativePath } from '../workspace'
 import { routeWorkspaceFileOrDiff } from '../workspaceChanges'
-import type { HistoryItem, ReadSource, ToolStatus, UserQuestion, UserQuestionAnswer, VisibleBackgroundTask } from '../protocol'
+import type { HistoryItem, ReadSource, ToolStatus, TurnStatus, UserQuestion, UserQuestionAnswer, VisibleBackgroundTask } from '../protocol'
 import { CommandOutput } from './CommandOutput'
 import { Disclosure } from './Disclosure'
 import { EditDiff } from './EditDiff'
@@ -205,7 +205,7 @@ function ToolSection({ label, children }: { label: string; children: ReactNode }
   </section>
 }
 
-export function stepToneClass(status: ToolStatus): string {
+export function stepToneClass(status: ToolStatus | TurnStatus): string {
   if (status === 'running') return 'is-running'
   if (status === 'completed') return 'is-completed'
   return 'is-faint'
@@ -214,7 +214,7 @@ export function stepToneClass(status: ToolStatus): string {
 export function StepText({ title, summary, status, role }: {
   title: string
   summary?: string
-  status: ToolStatus
+  status: ToolStatus | TurnStatus
   role?: 'status'
 }) {
   return (

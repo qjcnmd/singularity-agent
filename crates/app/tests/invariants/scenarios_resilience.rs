@@ -150,7 +150,7 @@ async fn abort_delete_persistence_and_focus_invariants() {
     assert!(!busy_remove_err.is_empty(), "workspace.remove must reject while a session is running");
     client.rpc_ok("session.abort", json!({ "sessionId": s_abort })).await;
     let aborted = client.wait_settled(&s_abort).await;
-    assert_eq!(aborted.pointer("/summary/manuallyStopped").and_then(Value::as_bool), Some(true));
+    assert_eq!(aborted.pointer("/summary/status").and_then(Value::as_str), Some("stopped"));
     abort_gate.notify_one();
 
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
@@ -172,7 +172,7 @@ async fn abort_delete_persistence_and_focus_invariants() {
     let tool_abort_started = std::time::Instant::now();
     client.rpc_ok("session.abort", json!({ "sessionId": s_abort })).await;
     let tool_aborted = client.wait_settled(&s_abort).await;
-    assert_eq!(tool_aborted.pointer("/summary/manuallyStopped").and_then(Value::as_bool), Some(true));
+    assert_eq!(tool_aborted.pointer("/summary/status").and_then(Value::as_str), Some("stopped"));
     assert!(
         tool_abort_started.elapsed().as_secs() < 10,
         "aborting a running bash tool must terminate promptly"
@@ -205,7 +205,7 @@ async fn abort_delete_persistence_and_focus_invariants() {
         .await;
     client.rpc_ok("session.abort", json!({ "sessionId": s_abort })).await;
     let ask_aborted = client.wait_settled(&s_abort).await;
-    assert_eq!(ask_aborted.pointer("/summary/manuallyStopped").and_then(Value::as_bool), Some(true));
+    assert_eq!(ask_aborted.pointer("/summary/status").and_then(Value::as_str), Some("stopped"));
 
     server.enqueue(ScriptedResponse::sse(messages_text_sse(
         None,
@@ -611,7 +611,7 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
 
     let reconnected =
         client.rpc_ok("mcp.reconnect", json!({ "workspaceRoot": ws, "serverId": "probe" })).await;
-    assert_eq!(reconnected.get("status").and_then(Value::as_str), Some("connected"));
+    assert_eq!(reconnected.pointer("/connection/status").and_then(Value::as_str), Some("connected"));
     assert!(
         exit_file.exists(),
         "mcp.reconnect must deterministically close previous MCP child even while hot session cached it"

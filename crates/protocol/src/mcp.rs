@@ -92,14 +92,14 @@ pub struct McpToolInfo {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum McpConnectionStatus {
+#[serde(tag = "status", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum McpConnectionState {
     NotConnected,
     Connecting,
-    Connected,
-    Failed,
+    Connected { tools: Vec<McpToolInfo> },
+    Failed { error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -107,7 +107,5 @@ pub enum McpConnectionStatus {
 #[serde(rename_all = "camelCase")]
 pub struct McpServerState {
     pub server: McpServerInput,
-    pub status: McpConnectionStatus,
-    pub error: Option<String>,
-    pub tools: Vec<McpToolInfo>,
+    pub connection: McpConnectionState,
 }

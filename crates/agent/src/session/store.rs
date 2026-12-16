@@ -14,7 +14,7 @@ use super::manager::{SessionData, SessionManager};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 const DATABASE_VERSION: u32 = 1;
-const SUMMARY_COLUMNS: &str = "id, cwd, created_at, updated_at, title, status, manually_stopped";
+const SUMMARY_COLUMNS: &str = "id, cwd, created_at, updated_at, title, status";
 
 /// Opens and shares the workbench's SQLite database and session attachment location.
 #[derive(Debug, Clone)]
@@ -69,7 +69,6 @@ impl SessionStore {
             updated_at: timestamp.clone(),
             title: None,
             status: None,
-            manually_stopped: false,
         };
         let mut db = self.lock();
         let txn = db.transaction()?;
@@ -121,7 +120,7 @@ impl SessionStore {
              FROM sessions WHERE id = ?1"
         );
         let (summary, model, disabled, leaf): (_, String, String, Option<String>) = txn
-            .query_row(&sql, [id], |row| Ok((read_summary(row)?, row.get(7)?, row.get(8)?, row.get(9)?)))
+            .query_row(&sql, [id], |row| Ok((read_summary(row)?, row.get(6)?, row.get(7)?, row.get(8)?)))
             .optional()?
             .ok_or_else(|| SessionError::NotFound(id.into()))?;
         let entries = load_entries(&txn, id, leaf.as_deref())?;
@@ -359,7 +358,6 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
         updated_at: row.get(3)?,
         title: row.get(4)?,
         status,
-        manually_stopped: row.get(6)?,
     })
 }
 

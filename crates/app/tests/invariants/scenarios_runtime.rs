@@ -168,7 +168,7 @@ async fn mcp_lazy_loading_and_module_gating() {
             json!({ "serverId": id, "startupTimeoutSec": 5, "toolTimeoutSec": 5, "transport": transport });
         client.rpc_ok("mcp.save", json!({ "workspaceRoot": ws, "server": cfg })).await;
         let state = client.rpc_ok("mcp.reconnect", json!({ "workspaceRoot": ws, "serverId": id })).await;
-        let err = state.get("error").and_then(Value::as_str).expect("redacted mcp error");
+        let err = state.pointer("/connection/error").and_then(Value::as_str).expect("redacted mcp error");
         assert!(err.contains("[redacted]") && err.contains("public_ok"), "{id}: {err}");
         assert!(secrets.iter().all(|secret| !err.contains(secret)), "{id} leaked secret in `{err}`");
     }
@@ -177,7 +177,7 @@ async fn mcp_lazy_loading_and_module_gating() {
         .as_array()
         .expect("mcp.list array")
         .iter()
-        .filter_map(|entry| entry.get("error").and_then(Value::as_str))
+        .filter_map(|entry| entry.pointer("/connection/error").and_then(Value::as_str))
         .collect();
     assert_eq!(listed_errors.len(), 2, "expected 2 failed mcp entries in mcp.list");
     for err in listed_errors {
@@ -278,12 +278,7 @@ async fn tool_scheduling_question_barrier_and_queued_input() {
         .expect("question item id")
         .to_string();
     assert_eq!(
-        question_frame.pointer("/payload/modelUsage/usagePresent").and_then(Value::as_bool),
-        Some(true),
-        "running session runtime must push live modelUsage after tool-only model step: {question_frame}"
-    );
-    assert_eq!(
-        question_frame.pointer("/payload/modelUsage/totalTokens").and_then(Value::as_u64),
+        question_frame.pointer("/payload/modelUsage/tokens/totalTokens").and_then(Value::as_u64),
         Some(150),
         "running session runtime must accumulate tokens from prior model step: {question_frame}"
     );
@@ -763,7 +758,7 @@ async fn mcp_remove_live_connection_invariants() {
             .iter()
             .find(|e| e.pointer("/server/serverId").and_then(Value::as_str) == Some(id))
             .expect("mcp.list entry");
-        assert_eq!(entry.get("status").and_then(Value::as_str), Some("connected"));
+        assert_eq!(entry.pointer("/connection/status").and_then(Value::as_str), Some("connected"));
     }
     assert!(!probe_exit.exists() && !keep_exit.exists());
 
@@ -780,7 +775,7 @@ async fn mcp_remove_live_connection_invariants() {
     assert!(!keep_exit.exists(), "mcp.remove(probe) must keep unrelated keep child alive");
     let after = client.rpc_ok("mcp.list", json!({ "workspaceRoot": ws })).await;
     assert_eq!(mcp_server_ids(&after), vec!["keep"]);
-    assert_eq!(after.pointer("/0/status").and_then(Value::as_str), Some("connected"));
+    assert_eq!(after.pointer("/0/connection/status").and_then(Value::as_str), Some("connected"));
 
     let disk: Value =
         serde_json::from_str(&std::fs::read_to_string(env.home.join("mcp.json")).expect("read mcp.json"))

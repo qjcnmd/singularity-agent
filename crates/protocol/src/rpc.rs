@@ -174,7 +174,7 @@ pub struct SessionStartParams {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MessageInput {
     pub text: String,
     #[serde(default)]
@@ -193,11 +193,33 @@ pub struct MessageInput {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionTextParams {
     pub session_id: String,
-    #[serde(flatten)]
-    pub message: MessageInput,
+    pub text: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<ImageUpload>>", optional))]
+    pub images: Vec<ImageUpload>,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
+    pub files: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "typescript",
+        ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
+    )]
+    pub annotations: Vec<crate::MessageAnnotation>,
+}
+
+impl SessionTextParams {
+    pub fn into_message(self) -> MessageInput {
+        MessageInput {
+            text: self.text,
+            images: self.images,
+            files: self.files,
+            annotations: self.annotations,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,15 +263,37 @@ pub struct SessionFileDiffParams {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRewindParams {
     pub session_id: String,
     pub message_id: String,
-    #[serde(flatten)]
-    pub message: MessageInput,
     #[serde(default)]
     #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
     pub keep_image_ids: Vec<String>,
+    pub text: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<ImageUpload>>", optional))]
+    pub images: Vec<ImageUpload>,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
+    pub files: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "typescript",
+        ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
+    )]
+    pub annotations: Vec<crate::MessageAnnotation>,
+}
+
+impl SessionRewindParams {
+    pub fn into_message(self) -> MessageInput {
+        MessageInput {
+            text: self.text,
+            images: self.images,
+            files: self.files,
+            annotations: self.annotations,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,6 +367,9 @@ macro_rules! rpc_methods {
         }
 
         impl RpcRequest {
+            #[cfg(test)]
+            pub(crate) const ALL_METHODS: &[&str] = &[$($wire,)*];
+
             pub fn into_typed(self) -> TypedRpcRequest {
                 match self {
                     $(Self::$variant(params) => TypedRpcRequest::$variant(params, RpcEncoder(PhantomData)),)*

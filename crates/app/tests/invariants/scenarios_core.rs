@@ -354,10 +354,12 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
             after_restart.pointer("/runtime/modelUsage"),
             "{protocol}: runtime modelUsage must match across restart"
         );
-        assert_eq!(
-            after_restart.pointer("/runtime/modelUsage/usagePresent").and_then(Value::as_bool),
-            Some(true),
-            "{protocol}: settled session must report runtime modelUsage"
+        assert!(
+            after_restart
+                .pointer("/runtime/modelUsage/tokens/totalTokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|total| total > 0),
+            "{protocol}: settled session must report runtime modelUsage tokens"
         );
         let turns = after_restart.pointer("/history/turns").and_then(Value::as_array).expect("turns array");
         assert_eq!(turns.len(), 2, "{protocol}: should persist 2 turns");

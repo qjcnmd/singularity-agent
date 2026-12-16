@@ -54,9 +54,9 @@ type NonReadyEnvelope = Exclude<StreamEnvelope, { type: 'ready' }>
 
 void describe('sessionTitles', () => {
   void it('numbers multiple untitled sessions chronologically and preserves explicit titles', () => {
-    const sB: ThreadSummary = { threadId: 'b', cwd: 'C:/repo', createdAt: '2026-01-02T00:00:00Z', updatedAt: '', title: null, status: null, manuallyStopped: false }
-    const sA: ThreadSummary = { threadId: 'a', cwd: 'C:/repo', createdAt: '2026-01-01T00:00:00Z', updatedAt: '', title: '   ', status: null, manuallyStopped: false }
-    const sC: ThreadSummary = { threadId: 'c', cwd: 'C:/repo', createdAt: '2026-01-03T00:00:00Z', updatedAt: '', title: 'Custom', status: null, manuallyStopped: false }
+    const sB: ThreadSummary = { threadId: 'b', cwd: 'C:/repo', createdAt: '2026-01-02T00:00:00Z', updatedAt: '', title: null, status: null }
+    const sA: ThreadSummary = { threadId: 'a', cwd: 'C:/repo', createdAt: '2026-01-01T00:00:00Z', updatedAt: '', title: '   ', status: null }
+    const sC: ThreadSummary = { threadId: 'c', cwd: 'C:/repo', createdAt: '2026-01-03T00:00:00Z', updatedAt: '', title: 'Custom', status: null }
     const label = sessionTitles([sB, sA, sC])
     assert.equal(label(sA), '新任务 1')
     assert.equal(label(sB), '新任务 2')
@@ -72,7 +72,6 @@ void describe('todos', () => {
         turnId: 't1',
         startedAt: '',
         status: 'completed',
-        manuallyStopped: false,
         items: [
           {
             type: 'tool',
@@ -123,7 +122,6 @@ void describe('sync state machine property invariants', () => {
     updatedAt,
     title,
     status: 'running',
-    manuallyStopped: false,
   })
   const makeCatalog = (tag: string): RedactedModelCatalog => ({
     defaultSelection: null,
@@ -166,7 +164,6 @@ void describe('sync state machine property invariants', () => {
         turnId: 't1',
         startedAt: '2026-01-01T00:00:00Z',
         status: 'running',
-        manuallyStopped: false,
         items: [{ type: 'message', id: 'm1', role: 'assistant', text, status: 'running' }],
       }],
     },

@@ -415,10 +415,15 @@ pub fn preview(
     .modules;
     modules.extend(servers.into_iter().map(|server| {
         let id = server.server.server_id;
-        let detail = if server.status == protocol::McpConnectionStatus::NotConnected {
-            "尚未连接，创建任务时才会连接".to_string()
-        } else {
-            mcp_server_detail(server.error.as_deref(), server.tools.iter().map(|tool| tool.name.as_str()))
+        let detail = match server.connection {
+            protocol::McpConnectionState::NotConnected => "尚未连接，创建任务时才会连接".to_string(),
+            protocol::McpConnectionState::Connecting => "连接中…".to_string(),
+            protocol::McpConnectionState::Failed { error } => {
+                mcp_server_detail(Some(&error), std::iter::empty::<&str>())
+            }
+            protocol::McpConnectionState::Connected { tools } => {
+                mcp_server_detail(None, tools.iter().map(|tool| tool.name.as_str()))
+            }
         };
         ContextModule {
             id: mcp_module_id(&id),

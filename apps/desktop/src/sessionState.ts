@@ -1,6 +1,6 @@
 import type { ContextUsage, ThreadSummary, VisibleBackgroundTask } from './protocol'
 import type { LiveSessionState, SyncState } from './sync'
-import { interruptionText, phaseText, turnStatusText } from './copy'
+import { phaseText, turnStatusText } from './copy'
 
 const emptyTasks: VisibleBackgroundTask[] = []
 
@@ -45,11 +45,8 @@ export function sessionState(session: ThreadSummary, live: LiveSessionState | un
     return { className: live.phase, label: phaseText[live.phase] }
   }
   if (live?.failure?.source === 'turn') return { className: 'failed', label: '执行失败' }
-  const { status, manuallyStopped } = session
+  const { status } = session
   return status === null
     ? { className: 'idle', label: '就绪' }
-    : {
-        className: status === 'interrupted' && manuallyStopped ? 'stopped' : status,
-        label: status === 'interrupted' ? interruptionText(manuallyStopped) : turnStatusText[status],
-      }
+    : { className: status, label: turnStatusText[status] }
 }

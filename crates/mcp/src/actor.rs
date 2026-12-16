@@ -5,7 +5,7 @@ use std::{
 };
 
 use app_core::WorkspaceKey;
-use protocol::{McpConnectionStatus, McpServerState, McpToolInfo};
+use protocol::{McpConnectionState, McpServerState, McpToolInfo};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
@@ -265,33 +265,27 @@ impl McpActor {
 
     fn state(&self, workspace: WorkspaceKey, id: String, config: ServerConfig) -> McpServerState {
         let key = SlotKey { workspace, server_id: id.clone() };
-        let slot = self.slots.get(&key).filter(|slot| slot.config == config);
-        let mut state = McpServerState {
-            server: config.into_input(id),
-            status: McpConnectionStatus::NotConnected,
-            error: None,
-            tools: Vec::new(),
-        };
-        if let Some(slot) = slot {
-            match &*slot.status.borrow() {
-                Status::Idle => {}
-                Status::Connecting => state.status = McpConnectionStatus::Connecting,
+        let connection = match self.slots.get(&key).filter(|slot| slot.config == config) {
+            None => McpConnectionState::NotConnected,
+            Some(slot) => match &*slot.status.borrow() {
+                Status::Idle => McpConnectionState::NotConnected,
+                Status::Connecting => McpConnectionState::Connecting,
                 Status::Connected(connection, tools) => {
                     if connection.upgrade().is_some_and(|connection| !connection.is_closed()) {
-                        state.status = McpConnectionStatus::Connected;
-                        state.tools.clone_from(tools);
+                        McpConnectionState::Connected { tools: tools.clone() }
                     } else {
-                        state.status = McpConnectionStatus::Failed;
-                        state.error = Some("连接已断开，下次执行任务时会重新连接。".into());
+                        McpConnectionState::Failed {
+                            error: "连接已断开，下次执行任务时会重新连接。".into(),
+                        }
                     }
                 }
-                Status::Failed(error) => {
-                    state.status = McpConnectionStatus::Failed;
-                    state.error = Some(error.clone());
-                }
-            }
+                Status::Failed(error) => McpConnectionState::Failed { error: error.clone() },
+            },
+        };
+        McpServerState {
+            server: config.into_input(id),
+            connection,
         }
-        state
     }
 }
 

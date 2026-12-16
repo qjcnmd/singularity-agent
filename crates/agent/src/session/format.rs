@@ -85,8 +85,6 @@ pub enum LedgerRecord {
         outcome: TurnStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<protocol::TurnErrorDetail>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        user_stopped: bool,
     },
     #[serde(rename_all = "camelCase")]
     ToolResultsCleared {

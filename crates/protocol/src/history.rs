@@ -149,7 +149,6 @@ pub struct ThreadTurn {
     pub finished_at: Option<String>,
     pub turn_id: String,
     pub status: TurnStatus,
-    pub manually_stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub error: Option<crate::TurnErrorDetail>,
@@ -159,25 +158,30 @@ pub struct ThreadTurn {
     pub stats: Option<SessionModelUsage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageSummary {
+    pub input_tokens: u64,
+    /// `Some(n)` 仅当所有上报用量的请求都报告了缓存命中数；任一请求未上报时为 `None`。
+    pub cached_input_tokens: Option<u64>,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionModelUsage {
     pub ttft_ms: u64,
     pub ttft_requests: u64,
-    pub input_tokens: u64,
-    pub cached_input_tokens: u64,
-    pub total_tokens: u64,
     pub decode_tokens: u64,
     pub decode_ms: u64,
-    pub cache_usage_complete: bool,
-    /// 是否有请求上报了用量；为 false 时 Token 数都是 0，不代表没有消耗。
-    pub usage_present: bool,
+    pub tokens: Option<TokenUsageSummary>,
 }
 
 impl SessionModelUsage {
     pub fn has_metrics(&self) -> bool {
-        self.ttft_requests > 0 || self.decode_ms > 0 || self.usage_present
+        self.ttft_requests > 0 || self.decode_ms > 0 || self.tokens.is_some()
     }
 }
 
@@ -188,7 +192,27 @@ pub enum TurnStatus {
     Running,
     Completed,
     Failed,
+    Stopped,
     Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCompletionStatus {
+    Completed,
+    Stopped,
+    Interrupted,
+}
+
+impl TurnCompletionStatus {
+    pub const fn into_turn_status(self) -> TurnStatus {
+        match self {
+            Self::Completed => TurnStatus::Completed,
+            Self::Stopped => TurnStatus::Stopped,
+            Self::Interrupted => TurnStatus::Interrupted,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

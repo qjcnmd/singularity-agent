@@ -137,7 +137,7 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
 }
 
 function hasModelStats(stats: SessionModelUsage | null | undefined): stats is SessionModelUsage {
-  return stats != null && (stats.ttftRequests > 0 || stats.decodeMs > 0 || stats.usagePresent)
+  return stats != null && (stats.ttftRequests > 0 || stats.decodeMs > 0 || stats.tokens !== null)
 }
 
 export function formatSessionMetrics(stats: SessionModelUsage | null | undefined): string {
@@ -145,8 +145,12 @@ export function formatSessionMetrics(stats: SessionModelUsage | null | undefined
   const parts: string[] = []
   if (stats.ttftRequests > 0) parts.push(`TTFT ${(stats.ttftMs / stats.ttftRequests / 1000).toFixed(1)}s`)
   if (stats.decodeMs > 0) parts.push(`${Math.round(stats.decodeTokens * 1000 / stats.decodeMs)} tok/s`)
-  if (stats.usagePresent) parts.push(`${formatTokenCount(stats.totalTokens)} tokens`)
-  if (stats.usagePresent && stats.cacheUsageComplete && stats.inputTokens > 0) parts.push(`${Math.floor(stats.cachedInputTokens / stats.inputTokens * 100)}%`)
+  if (stats.tokens !== null) {
+    parts.push(`${formatTokenCount(stats.tokens.totalTokens)} tokens`)
+    if (stats.tokens.cachedInputTokens !== null && stats.tokens.inputTokens > 0) {
+      parts.push(`${Math.floor(stats.tokens.cachedInputTokens / stats.tokens.inputTokens * 100)}%`)
+    }
+  }
   return parts.join(' · ')
 }
 
@@ -231,7 +235,7 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
   const working = items.some(item =>
     'status' in item && (item.status === 'running' || item.status === 'pending'),
   )
-  const pushInterruptedTerminal = turn.status === 'interrupted' && !turn.manuallyStopped
+  const pushInterruptedTerminal = turn.status === 'interrupted'
   const pushFailedTerminal = turn.status === 'failed' && !hasErrorItem(turn, turn.error) && (turn.error || !failureFromRuntime)
   if (turn.status === 'running' && !working) result.push({ key: `content:${turn.turnId}:typing`, stable: false, item: { type: 'typing' } })
   if (pushInterruptedTerminal) result.push({
@@ -276,7 +280,12 @@ export function formatTurnDuration(milliseconds: number): string {
 }
 
 export function compactionResultText(item: Extract<HistoryItem, { type: 'compaction_result' }>): string {
-  return item.message ?? (item.status === 'running' ? compactionText.running : item.status === 'completed' ? compactionText.unchanged : item.status === 'interrupted' ? compactionText.unfinished : compactionText.failed)
+  return item.message ?? (
+    item.status === 'running' ? compactionText.running
+      : item.status === 'completed' ? compactionText.unchanged
+        : item.status === 'interrupted' || item.status === 'stopped' ? compactionText.unfinished
+          : compactionText.failed
+  )
 }
 
 export function formatClock(value: string, includeDate = false): string {
@@ -375,7 +384,9 @@ export function summarizeActivity(rows: ActivityGroup['rows'], tasks: VisibleBac
       ? toolDisplay(item, tasks).status
       : item.type === 'compaction'
         ? 'completed'
-        : item.status
+        : item.status === 'stopped'
+          ? 'interrupted'
+          : item.status
     if (status === 'running') runningKind = item.type
     else if (status === 'failed') {
       if (item.type === 'tool') hasFailedTool = true

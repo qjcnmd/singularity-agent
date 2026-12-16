@@ -518,7 +518,6 @@ proptest! {
                 turn_id: tid,
                 outcome: protocol::TurnStatus::Completed,
                 error: None,
-                user_stopped: false,
             }).expect("finish turn");
         }
 

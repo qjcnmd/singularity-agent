@@ -1,4 +1,4 @@
-import type { ModelConfigurationInput, ModelSelection, ProviderApiProtocol, RedactedModelCatalog } from './protocol'
+import type { ModelConfigurationInput, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog } from './protocol'
 
 const reasoningGrades = [
   'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
@@ -46,7 +46,7 @@ export function formatCapacityInput(value: number | null): string {
   return String(value)
 }
 
-type ReasoningConfiguration = Pick<ModelConfigurationInput, 'reasoningVariants'>
+type ReasoningConfiguration = Pick<ModelConfigurationInput | RedactedModel, 'reasoningVariants'>
 
 function supportsThinkingToggle(protocol: ProviderApiProtocol): boolean {
   return protocol === 'messages'

@@ -14,7 +14,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     model_json TEXT NOT NULL,
     disabled_modules_json TEXT NOT NULL,
     status TEXT,
-    manually_stopped INTEGER NOT NULL DEFAULT 0,
     active_leaf_id TEXT
 );
 

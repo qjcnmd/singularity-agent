@@ -12,6 +12,7 @@ export const factStatusText: Record<ToolStatus | TurnStatus, string> = {
   running: '进行中',
   completed: '已完成',
   failed: '失败',
+  stopped: '已停止',
   interrupted: '已停止',
 }
 
@@ -26,11 +27,8 @@ export const turnStatusText: Record<TurnStatus, string> = {
   running: '正在运行',
   completed: '任务已完成',
   failed: '任务失败',
-  interrupted: '任务已停止',
-}
-
-export function interruptionText(manuallyStopped: boolean): string {
-  return manuallyStopped ? factStatusText.interrupted : '任务异常中断'
+  stopped: '已停止',
+  interrupted: '任务异常中断',
 }
 
 export const compactionText = {
