@@ -222,6 +222,11 @@ impl SessionActor {
                     self.publish_changed();
                 }
             }
+            AgentEvent::ContextLoaded { generation, context } => {
+                if self.resources.handles.prefix_cache.generation() == generation {
+                    self.publish_event(TurnEvent::ContextLoaded { context });
+                }
+            }
             AgentEvent::TurnCommitted { entry, summary, event } => {
                 self.apply_committed_entry(&entry, summary);
                 self.publish_event(event);

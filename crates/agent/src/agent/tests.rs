@@ -3,13 +3,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use app_core::skills::{Skill, SkillCatalog};
-use mcp::McpDiscovery;
-use model::ModelConfigManager;
-use protocol::BuiltinToolName;
+use mcp::{McpDiscovery, McpManager};
+use model::{ModelClient, ModelConfigManager};
+use protocol::{
+    BuiltinToolName, ModelConfigurationInput, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput,
+};
+use tokio_util::sync::CancellationToken;
 
 use super::dispatch::can_start_tool;
 use super::modules::{ModuleInputs, assemble};
-use crate::tools::ToolConcurrency;
+use super::{
+    AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
+};
+use crate::session::{SessionStore, SessionWriter};
+use crate::tools::{BashTasks, FileReadTracker, ToolConcurrency};
 
 fn sample_classes() -> Vec<(&'static str, ToolConcurrency)> {
     vec![
@@ -133,4 +140,134 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
         .map(BuiltinToolName::as_str)
         .collect();
     assert_eq!(headless_names, expected_headless);
+}
+
+fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, PathBuf) {
+    let home = tmp.0.join("home");
+    let cwd = tmp.0.join("workspace");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cwd).expect("create workspace");
+
+    let models = Arc::new(ModelConfigManager::open(home.clone()));
+    models
+        .save_provider(
+            ProviderConfigurationInput {
+                api_protocol: ProviderApiProtocol::Responses,
+                provider_id: "local".into(),
+                display_name: None,
+                base_url: "http://127.0.0.1:9".into(),
+                models: vec![ModelConfigurationInput {
+                    model_id: "demo".into(),
+                    max_context_tokens: Some(32_000),
+                    max_output_tokens: Some(4_000),
+                    reasoning_variants: None,
+                }],
+            },
+            Some("sk-test"),
+        )
+        .expect("save provider");
+    let selection = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let provider = ModelClient::new(&models, &selection).expect("build model client");
+    let store = SessionStore::open(&home).expect("open session store");
+    let session = store.create(&cwd, uuid::Uuid::now_v7(), selection, Vec::new()).expect("create session");
+    let writer = SessionWriter::new(session);
+    let prefix_cache = Arc::new(PrefixCache::default());
+    let handles = SessionHandles {
+        bash_tasks: BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
+        session: writer,
+        models,
+        mcp: Arc::new(McpManager::open(home.clone())),
+        prefix_cache: Arc::clone(&prefix_cache),
+        file_reads: Arc::new(FileReadTracker::default()),
+        steering_inbox: SteeringInboxHandle::default(),
+    };
+    let config = AgentConfig {
+        instruction_home: home,
+        disabled_modules: Vec::new(),
+        interactive_ui: true,
+    };
+    (RequestContext::new(provider, config, handles), prefix_cache, cwd)
+}
+
+#[tokio::test]
+async fn ensure_prefix_reloads_when_invalidated_mid_load_and_only_emits_fresh_context() {
+    let tmp = TempDir::new("prefix-race");
+    let (mut ctx, prefix_cache, cwd) = make_request_context(&tmp);
+    let agents_md = cwd.join("AGENTS.md");
+    std::fs::write(&agents_md, "STALE_RULE_V1").expect("write stale AGENTS.md");
+    ctx.preload_instructions().expect("preload v1 instructions");
+
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let mut load_count = 0usize;
+    let loaded = ctx
+        .ensure_prefix_loop(&mut |event| events.push(event), &cancel, |generation| {
+            load_count += 1;
+            if load_count == 1 {
+                assert_eq!(generation, 0);
+                std::fs::write(&agents_md, "FRESH_RULE_V2").expect("write fresh AGENTS.md");
+                prefix_cache.invalidate();
+            }
+        })
+        .await
+        .expect("ensure_prefix reloads fresh prefix");
+
+    assert_eq!(load_count, 2, "must reload once after mid-load invalidation");
+    let joined_prefix = loaded
+        .definitions
+        .messages
+        .iter()
+        .map(model::Message::content_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined_prefix.contains("FRESH_RULE_V2"), "returned prefix must contain updated AGENTS.md");
+    assert!(
+        !joined_prefix.contains("STALE_RULE_V1"),
+        "returned prefix must not contain stale AGENTS.md"
+    );
+
+    let loaded_generations: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ContextLoaded { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loaded_generations, vec![1], "only the fresh generation ContextLoaded may be emitted");
+
+    // Subsequent call on the same generation reuses the cached prefix without re-emitting ContextLoaded.
+    let cached = ctx
+        .ensure_prefix(&mut |event| events.push(event), &cancel)
+        .await
+        .expect("cached ensure_prefix");
+    assert!(Arc::ptr_eq(&loaded, &cached));
+    assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ContextLoaded { .. })).count(), 1);
+}
+
+#[tokio::test]
+async fn ensure_prefix_returns_aborted_when_cancelled_after_mid_load_invalidation() {
+    let tmp = TempDir::new("prefix-cancel");
+    let (mut ctx, prefix_cache, _cwd) = make_request_context(&tmp);
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let mut load_count = 0usize;
+
+    let result = ctx
+        .ensure_prefix_loop(&mut |event| events.push(event), &cancel, |_| {
+            load_count += 1;
+            prefix_cache.invalidate();
+            cancel.cancel();
+        })
+        .await;
+
+    assert!(matches!(result, Err(AgentError::Aborted)), "cancelled reload loop must abort cleanly");
+    assert_eq!(load_count, 1, "must not retry after cancellation");
+    assert!(
+        events.iter().all(|event| !matches!(event, AgentEvent::ContextLoaded { .. })),
+        "cancelled stale load must not emit ContextLoaded"
+    );
 }

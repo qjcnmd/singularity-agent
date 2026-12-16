@@ -13,7 +13,7 @@ use crate::error::{ModelErrorKind, ProviderError};
 use crate::provider::{
     image_data_url, message_metadata_for, reasoning_wire_decision, split_leading_instructions,
 };
-use crate::types::{ContentBlock, Message, ModelTurnRequest};
+use crate::types::{ContentBlock, Message, ModelTurnRequest, push_non_empty_text};
 
 pub(crate) fn messages_stream_request_payload(
     request: &ModelTurnRequest,
@@ -179,17 +179,12 @@ fn encode_user_blocks(
     let mut image_blocks = Vec::new();
     for block in message.content() {
         match block {
-            ContentBlock::Text { text: part, .. } if !part.is_empty() => {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(part);
-            }
+            ContentBlock::Text { text: part, .. } => push_non_empty_text(&mut text, part),
             ContentBlock::Image(image) => {
                 let url = image_data_url(images, &image.id)?;
                 image_blocks.push(encode_image_block(url, &image.id)?);
             }
-            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
+            ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
         }
     }
     let mut blocks = Vec::with_capacity(usize::from(!text.is_empty()) + image_blocks.len());

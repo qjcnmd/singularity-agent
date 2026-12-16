@@ -160,7 +160,7 @@ fn all_rpc_methods_deserialize_valid_params_and_reject_unknown_fields() {
 }
 
 #[test]
-fn flattened_message_input_custom_deserializers_enforce_contract() {
+fn flattened_message_input_enforces_contract() {
     let minimal_text: SessionTextParams =
         serde_json::from_value(json!({ "sessionId": "s1", "text": "hello" })).expect("minimal submit");
     assert_eq!(minimal_text.session_id, "s1");
@@ -239,6 +239,22 @@ fn flattened_message_input_custom_deserializers_enforce_contract() {
             r#"{"method":"session.rewind","params":{"sessionId":"s1","messageId":"m1","text":"a","text":"b"}}"#,
             "text",
         ),
+        (
+            r#"{"method":"session.submit","params":{"sessionId":"s","text":"hi","images":[{"name":"a","name":"b","dataUrl":"x"}]}}"#,
+            "name",
+        ),
+        (
+            r#"{"method":"session.submit","params":{"sessionId":"s","text":"hi","annotations":[{"messageId":"a","messageId":"b","quote":"q"}]}}"#,
+            "messageId",
+        ),
+        (
+            r#"{"method":"session.rewind","params":{"sessionId":"s","messageId":"m","text":"hi","images":[{"name":"a","name":"b","dataUrl":"x"}]}}"#,
+            "name",
+        ),
+        (
+            r#"{"method":"session.rewind","params":{"sessionId":"s","messageId":"m","text":"hi","annotations":[{"messageId":"a","messageId":"b","quote":"q"}]}}"#,
+            "messageId",
+        ),
     ] {
         let err = serde_json::from_str::<RpcRequest>(raw)
             .expect_err(&format!("duplicate key `{dup_key}` must be rejected: {raw}"))
@@ -285,4 +301,13 @@ fn user_question_deserializer_maps_null_and_missing_to_defaults() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn session_metrics_keep_timing_without_token_usage() {
+    let mut usage = crate::SessionModelUsage::default();
+    assert!(!usage.has_metrics());
+    usage.ttft_requests = 1;
+    usage.ttft_ms = 120;
+    assert!(usage.has_metrics());
 }

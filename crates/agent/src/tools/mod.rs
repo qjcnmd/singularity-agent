@@ -23,8 +23,8 @@ pub use file_ops::FileReadTracker;
 #[cfg(test)]
 pub(crate) use output::{CaptureState, format_head_bounded};
 pub(crate) use registry::{
-    ABORTED_MESSAGE, DispatchedTool, ToolConcurrency, ToolContext, ToolExecution, ToolRegistrySnapshot,
-    error_result, tool_schema,
+    ABORTED_MESSAGE, BuiltinToolGroup, DispatchedTool, ToolConcurrency, ToolContext, ToolExecution,
+    ToolRegistrySnapshot, error_result, tool_group, tool_schema,
 };
 #[cfg(test)]
 pub(crate) use registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool};

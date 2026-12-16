@@ -18,7 +18,7 @@ use crate::provider::{
 };
 use crate::types::{
     CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest,
-    ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata,
+    ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata, push_non_empty_text,
 };
 
 pub(crate) fn openai_responses_stream_request_payload(
@@ -365,17 +365,12 @@ fn responses_content(
     let mut image_parts = Vec::new();
     for block in message.content() {
         match block {
-            ContentBlock::Text { text: part, .. } if !part.is_empty() => {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(part);
-            }
+            ContentBlock::Text { text: part, .. } => push_non_empty_text(&mut text, part),
             ContentBlock::Image(image) => {
                 let url = image_data_url(images, &image.id)?;
                 image_parts.push(json!({"type": "input_image", "image_url": url}));
             }
-            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
+            ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
         }
     }
     let text = if is_tool_error {

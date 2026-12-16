@@ -22,6 +22,10 @@ use protocol::TurnEvent;
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     Turn(TurnEvent),
+    ContextLoaded {
+        generation: u64,
+        context: Vec<protocol::ContextModule>,
+    },
     TurnCommitted {
         entry: Box<crate::session::SessionEntry>,
         summary: Option<(u64, protocol::ThreadSummary)>,

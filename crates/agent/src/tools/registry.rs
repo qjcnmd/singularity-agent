@@ -439,6 +439,31 @@ pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinToolGroup {
+    Static { interactive_only: bool },
+    Web,
+    Skills,
+    Mcp,
+}
+
+pub(crate) const fn tool_group(tool: BuiltinToolName) -> BuiltinToolGroup {
+    match tool {
+        BuiltinToolName::Bash
+        | BuiltinToolName::Read
+        | BuiltinToolName::Grep
+        | BuiltinToolName::Glob
+        | BuiltinToolName::Edit
+        | BuiltinToolName::Write => BuiltinToolGroup::Static { interactive_only: false },
+        BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion => {
+            BuiltinToolGroup::Static { interactive_only: true }
+        }
+        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolGroup::Web,
+        BuiltinToolName::Skill => BuiltinToolGroup::Skills,
+        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolGroup::Mcp,
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct ToolRegistrySnapshot {
     enabled_static: BTreeSet<BuiltinToolName>,
@@ -449,21 +474,7 @@ pub(crate) struct ToolRegistrySnapshot {
 
 impl ToolRegistrySnapshot {
     pub(crate) fn enable_static(&mut self, tool: BuiltinToolName) {
-        let is_static = match tool {
-            BuiltinToolName::Bash
-            | BuiltinToolName::Read
-            | BuiltinToolName::Grep
-            | BuiltinToolName::Glob
-            | BuiltinToolName::Edit
-            | BuiltinToolName::Write
-            | BuiltinToolName::Todo
-            | BuiltinToolName::AskUserQuestion => true,
-            BuiltinToolName::Skill
-            | BuiltinToolName::WebSearch
-            | BuiltinToolName::WebFetch
-            | BuiltinToolName::McpSchema
-            | BuiltinToolName::McpCall => false,
-        };
+        let is_static = matches!(tool_group(tool), BuiltinToolGroup::Static { .. });
         debug_assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
         if is_static {
             self.enabled_static.insert(tool);
@@ -485,18 +496,11 @@ impl ToolRegistrySnapshot {
     }
 
     pub(crate) fn is_enabled(&self, tool: BuiltinToolName) -> bool {
-        match tool {
-            BuiltinToolName::Bash
-            | BuiltinToolName::Read
-            | BuiltinToolName::Grep
-            | BuiltinToolName::Glob
-            | BuiltinToolName::Edit
-            | BuiltinToolName::Write
-            | BuiltinToolName::Todo
-            | BuiltinToolName::AskUserQuestion => self.enabled_static.contains(&tool),
-            BuiltinToolName::Skill => self.skills.is_some(),
-            BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => self.web.is_some(),
-            BuiltinToolName::McpSchema | BuiltinToolName::McpCall => !self.mcp_servers.is_empty(),
+        match tool_group(tool) {
+            BuiltinToolGroup::Static { .. } => self.enabled_static.contains(&tool),
+            BuiltinToolGroup::Skills => self.skills.is_some(),
+            BuiltinToolGroup::Web => self.web.is_some(),
+            BuiltinToolGroup::Mcp => !self.mcp_servers.is_empty(),
         }
     }
 

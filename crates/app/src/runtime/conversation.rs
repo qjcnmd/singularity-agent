@@ -3,6 +3,8 @@ mod actor;
 mod background;
 mod lifecycle;
 mod state;
+#[cfg(test)]
+mod tests;
 mod turn;
 mod view;
 

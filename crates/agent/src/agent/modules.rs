@@ -20,71 +20,55 @@ const MCP_PREFIX: &str = "mcp:";
 
 const MCP_SUMMARY_MAX_CHARS: usize = 120;
 
-enum BuiltinRegistration {
-    Static {
-        module_id: &'static str,
-        detail: &'static str,
-        locked: bool,
-        interactive_only: bool,
-    },
-    DynamicGroup,
+struct StaticToolMeta {
+    module_id: &'static str,
+    detail: &'static str,
+    locked: bool,
 }
 
-fn builtin_registration(name: BuiltinToolName) -> BuiltinRegistration {
+fn static_tool_meta(name: BuiltinToolName) -> StaticToolMeta {
     match name {
-        BuiltinToolName::Bash => BuiltinRegistration::Static {
+        BuiltinToolName::Bash => StaticToolMeta {
             module_id: "bash",
             detail: "在工作目录执行命令与管理后台任务",
             locked: true,
-            interactive_only: false,
         },
-        BuiltinToolName::Edit => BuiltinRegistration::Static {
+        BuiltinToolName::Edit => StaticToolMeta {
             module_id: "edit",
             detail: "精确替换文本文件内容",
             locked: false,
-            interactive_only: false,
         },
-        BuiltinToolName::Write => BuiltinRegistration::Static {
+        BuiltinToolName::Write => StaticToolMeta {
             module_id: "write",
             detail: "创建或覆盖写入文本文件",
             locked: false,
-            interactive_only: false,
         },
-        BuiltinToolName::Read => BuiltinRegistration::Static {
+        BuiltinToolName::Read => StaticToolMeta {
             module_id: "read",
             detail: "读取文本、图片或目录",
             locked: false,
-            interactive_only: false,
         },
-        BuiltinToolName::Grep => BuiltinRegistration::Static {
+        BuiltinToolName::Grep => StaticToolMeta {
             module_id: "grep",
             detail: "在工作区搜索文件内容",
             locked: false,
-            interactive_only: false,
         },
-        BuiltinToolName::Glob => BuiltinRegistration::Static {
+        BuiltinToolName::Glob => StaticToolMeta {
             module_id: "glob",
             detail: "按通配符查找工作区文件",
             locked: false,
-            interactive_only: false,
         },
-        BuiltinToolName::Todo => BuiltinRegistration::Static {
+        BuiltinToolName::Todo => StaticToolMeta {
             module_id: "todo",
             detail: "管理多步骤任务待办清单",
             locked: false,
-            interactive_only: true,
         },
-        BuiltinToolName::AskUserQuestion => BuiltinRegistration::Static {
+        BuiltinToolName::AskUserQuestion => StaticToolMeta {
             module_id: "ask-user-question",
             detail: "向用户提问",
             locked: false,
-            interactive_only: true,
         },
-        BuiltinToolName::WebSearch
-        | BuiltinToolName::WebFetch
-        | BuiltinToolName::Skill
-        | BuiltinToolName::McpSchema
-        | BuiltinToolName::McpCall => BuiltinRegistration::DynamicGroup,
+        _ => unreachable!("static_tool_meta called for non-static tool `{}`", name.as_str()),
     }
 }
 
@@ -235,18 +219,13 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     }
 
     for &name in BuiltinToolName::ALL {
-        let BuiltinRegistration::Static {
-            module_id,
-            detail,
-            locked,
-            interactive_only,
-        } = builtin_registration(name)
-        else {
+        let tools::BuiltinToolGroup::Static { interactive_only } = tools::tool_group(name) else {
             continue;
         };
         if interactive_only && !interactive_ui {
             continue;
         }
+        let StaticToolMeta { module_id, detail, locked } = static_tool_meta(name);
         let schema = tools::tool_schema(name);
         let tokens = estimate_tool_tokens([&schema]);
         if collector.push(module_id, ContextGroup::Tools, &schema.name, detail.into(), tokens, locked) {

@@ -212,16 +212,20 @@ impl Message {
     }
 }
 
+pub(crate) fn push_non_empty_text(buf: &mut String, part: &str) {
+    if !part.is_empty() {
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(part);
+    }
+}
+
 fn content_text(content: &[ContentBlock]) -> String {
     let mut text = String::new();
     for block in content {
-        if let ContentBlock::Text { text: part, .. } = block
-            && !part.is_empty()
-        {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(part);
+        if let ContentBlock::Text { text: part, .. } = block {
+            push_non_empty_text(&mut text, part);
         }
     }
     text

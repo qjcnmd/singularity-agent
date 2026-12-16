@@ -191,67 +191,13 @@ pub struct MessageInput {
     pub annotations: Vec<crate::MessageAnnotation>,
 }
 
-fn deserialize_unique_object<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = serde_json::Map<String, serde_json::Value>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a JSON object with unique keys")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut map = serde_json::Map::new();
-            while let Some((key, value)) = access.next_entry::<String, serde_json::Value>()? {
-                if map.contains_key(&key) {
-                    return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
-                }
-                map.insert(key, value);
-            }
-            Ok(map)
-        }
-    }
-    deserializer.deserialize_map(Visitor)
-}
-
-fn take_required_field<T: serde::de::DeserializeOwned, E: serde::de::Error>(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    key: &'static str,
-) -> Result<T, E> {
-    let value = map.remove(key).ok_or_else(|| E::missing_field(key))?;
-    T::deserialize(value).map_err(E::custom)
-}
-
-fn take_default_field<T: Default + serde::de::DeserializeOwned, E: serde::de::Error>(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    key: &'static str,
-) -> Result<T, E> {
-    map.remove(key)
-        .map(T::deserialize)
-        .transpose()
-        .map_err(E::custom)
-        .map(Option::unwrap_or_default)
-}
-
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[cfg_attr(feature = "typescript", ts(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionTextParams {
     pub session_id: String,
-    #[cfg_attr(feature = "typescript", ts(flatten))]
+    #[serde(flatten)]
     pub message: MessageInput,
-}
-
-impl<'de> Deserialize<'de> for SessionTextParams {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = deserialize_unique_object(deserializer)?;
-        let session_id = take_required_field(&mut map, "sessionId")?;
-        let message =
-            MessageInput::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
-        Ok(Self { session_id, message })
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,33 +239,17 @@ pub struct SessionFileDiffParams {
     pub path: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[cfg_attr(feature = "typescript", ts(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRewindParams {
     pub session_id: String,
     pub message_id: String,
+    #[serde(flatten)]
+    pub message: MessageInput,
+    #[serde(default)]
     #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
     pub keep_image_ids: Vec<String>,
-    #[cfg_attr(feature = "typescript", ts(flatten))]
-    pub message: MessageInput,
-}
-
-impl<'de> Deserialize<'de> for SessionRewindParams {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = deserialize_unique_object(deserializer)?;
-        let session_id = take_required_field(&mut map, "sessionId")?;
-        let message_id = take_required_field(&mut map, "messageId")?;
-        let keep_image_ids = take_default_field(&mut map, "keepImageIds")?;
-        let message =
-            MessageInput::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            session_id,
-            message_id,
-            keep_image_ids,
-            message,
-        })
-    }
 }
 
 #[derive(Debug, Deserialize)]

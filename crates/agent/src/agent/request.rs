@@ -5,7 +5,6 @@ use crate::session::{context, context::PreparedContext};
 use crate::shared::{input_safety_margin, min_compaction_output_tokens, output_budget_tokens};
 use crate::tools::ToolRegistrySnapshot;
 use model::{Message, ModelTurnRequest};
-use protocol::TurnEvent;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +57,10 @@ impl std::fmt::Debug for PrefixCache {
 }
 
 impl PrefixCache {
+    pub fn generation(&self) -> u64 {
+        self.locked.lock().expect("prefix cache lock poisoned").0
+    }
+
     pub fn invalidate(&self) {
         let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
         guard.0 = guard.0.wrapping_add(1);
@@ -79,10 +82,13 @@ impl PrefixCache {
         (guard.0, guard.1.clone())
     }
 
-    fn set(&self, expected_generation: u64, prefix: LockedPrefix) {
+    fn set(&self, expected_generation: u64, prefix: LockedPrefix) -> bool {
         let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
         if guard.0 == expected_generation {
             guard.1 = Some(prefix);
+            true
+        } else {
+            false
         }
     }
 }
@@ -181,31 +187,49 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<std::sync::Arc<LoadedPrefix>> {
+        self.ensure_prefix_loop(on_event, cancellation, |_| {}).await
+    }
+
+    pub(super) async fn ensure_prefix_loop(
+        &mut self,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancellation: &CancellationToken,
+        mut after_load: impl FnMut(u64),
+    ) -> Result<std::sync::Arc<LoadedPrefix>> {
         self.check_idle_cold(on_event).await?;
-        let (generation, cached) = self.handles.prefix_cache.get();
-        if let Some(locked) = cached {
-            if self.last_reported_generation != Some(generation) {
-                on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
-                self.last_reported_generation = Some(generation);
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(AgentError::Aborted);
             }
-            return Ok(locked.prefix);
+            let (generation, cached) = self.handles.prefix_cache.get();
+            if let Some(locked) = cached {
+                if self.last_reported_generation != Some(generation) {
+                    on_event(AgentEvent::ContextLoaded { generation, context: locked.context });
+                    self.last_reported_generation = Some(generation);
+                }
+                return Ok(locked.prefix);
+            }
+            let preloaded = self
+                .preloaded_instructions
+                .take()
+                .and_then(|(pre_gen, files)| (pre_gen == generation).then_some(files));
+            let (prefix, context) = self.load_prefix(preloaded, cancellation).await?;
+            after_load(generation);
+            let prefix = std::sync::Arc::new(prefix);
+            if !self.handles.prefix_cache.set(
+                generation,
+                LockedPrefix {
+                    prefix: std::sync::Arc::clone(&prefix),
+                    context: context.clone(),
+                },
+            ) {
+                self.clear_local_prefix_state();
+                continue;
+            }
+            on_event(AgentEvent::ContextLoaded { generation, context });
+            self.last_reported_generation = Some(generation);
+            return Ok(prefix);
         }
-        let preloaded = self
-            .preloaded_instructions
-            .take()
-            .and_then(|(pre_gen, files)| (pre_gen == generation).then_some(files));
-        let (prefix, context) = self.load_prefix(preloaded, cancellation).await?;
-        let prefix = std::sync::Arc::new(prefix);
-        self.handles.prefix_cache.set(
-            generation,
-            LockedPrefix {
-                prefix: std::sync::Arc::clone(&prefix),
-                context: context.clone(),
-            },
-        );
-        on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context }));
-        self.last_reported_generation = Some(generation);
-        Ok(prefix)
     }
 
     async fn load_prefix(

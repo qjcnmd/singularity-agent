@@ -38,7 +38,31 @@ fn attachment_paths_concurrent_allow_preserves_inflight_and_bounds_capacity() {
 
 #[test]
 fn blocked_open_extensions_handles_case_ads_safe_types_and_pathext() {
-    for ext in ["exe", "lnk", "ps1", "msix", "appref-ms", "chm"] {
+    let vectors = [
+        "exe",
+        "lnk",
+        "url",
+        "scf",
+        "chm",
+        "jar",
+        "iso",
+        "vhd",
+        "vhdx",
+        "appref-ms",
+        "settingcontent-ms",
+        "library-ms",
+        "search-ms",
+        "msu",
+        "appx",
+        "msix",
+        "wsc",
+        "sct",
+        "ps1",
+        "ps2",
+        "psm1",
+        "psd1",
+    ];
+    for ext in vectors {
         assert!(is_blocked_open_extension(ext), "extension .{ext} must be blocked");
         assert!(
             is_blocked_open_extension(&ext.to_ascii_uppercase()),
