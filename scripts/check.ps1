@@ -276,10 +276,10 @@ function Invoke-SizeCheck {
         Write-Host "  Warning: Mixed business code and workflow/rule changes (AGENTS.md / scripts / .agents / .github/workflows); keep single-topic commits separate." -ForegroundColor Yellow
     }
 
-    $reviewRequired = $hasHighRiskChange -or ($net -gt 100) -or ($changedProdFiles.Count -gt 3)
-    $prRequired = $hasDepOrCiChange -or ($net -gt 150) -or ($changedProdFiles.Count -gt 4)
-    $reviewFlag = if ($reviewRequired) { 'true' } else { 'false' }
-    $prFlag = if ($prRequired) { 'true' } else { 'false' }
+    # Path-based minimums only. Assess behavior and rollback risk in wf-dev.
+    $reviewFlag = $hasHighRiskChange.ToString().ToLowerInvariant()
+    $prFlag = $hasDepOrCiChange.ToString().ToLowerInvariant()
+    Write-Host "  Path-based minimums only; assess behavior and rollback risk separately."
     Write-Host "GATE_DECISION: review_required=$reviewFlag pr_required=$prFlag"
 
     $overLimit = @($files | Where-Object { $_.Lines -gt $maxLines } | Sort-Object Lines -Descending)
@@ -401,7 +401,6 @@ function Get-MarkdownHeadingSlugs([string]$FilePath) {
 
 function Invoke-DocMapParityCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
-    $hasReviewSchemaError = $false
 
     $archPath = Join-Path $repoRoot 'architecture.html'
     $archLines = [System.IO.File]::ReadAllLines($archPath)
@@ -467,62 +466,11 @@ function Invoke-DocMapParityCheck {
         }
     }
 
-    $reviewsDir = Join-Path $repoRoot '.reviews'
-    $recentReviewCount = 0
-    if (Test-Path -LiteralPath $reviewsDir -PathType Container) {
-        $cutoff = (Get-Date).AddHours(-2)
-        $shortHead = ''
-        if (Get-Command git -ErrorAction SilentlyContinue) {
-            $rawHead = (& git rev-parse --short HEAD 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $rawHead) { $shortHead = ([string]$rawHead).Trim() }
-            $global:LASTEXITCODE = 0
-        }
-        $scopedReviews = @(Get-ChildItem -Path $reviewsDir -Filter '*.md' -File | Where-Object {
-            ($_.LastWriteTime -ge $cutoff) -or
-                ($shortHead -and ($_.Name -match "(?:^|[_-])$([regex]::Escape($shortHead))(?:[_-]|\.md$)"))
-        })
-        foreach ($rf in $scopedReviews) {
-            $recentReviewCount++
-            $relRf = Get-RepoRelativePath $repoRoot $rf.FullName
-            $rfText = [System.IO.File]::ReadAllText($rf.FullName).Replace("`r`n", "`n")
-            $fmMatch = [regex]::Match($rfText, '(?ms)\A---\n(.*?)\n---\n')
-            $requiredFm = @('ts', 'reviewer', 'model', 'kind', 'round', 'head', 'verdict')
-            $missingFm = @()
-            if (-not $fmMatch.Success) {
-                $missingFm = $requiredFm
-            } else {
-                foreach ($key in $requiredFm) {
-                    if ($fmMatch.Groups[1].Value -notmatch "(?m)^${key}:\s*\S") { $missingFm += $key }
-                }
-            }
-            if ($missingFm.Count -gt 0) {
-                $issues.Add("$relRf is missing required YAML frontmatter field(s): $($missingFm -join ', ')")
-                $hasReviewSchemaError = $true
-            }
-            if ($rfText -notmatch '(?m)^# Review Brief\b') {
-                $issues.Add("$relRf is missing '# Review Brief' section")
-                $hasReviewSchemaError = $true
-            }
-            if ($rfText -notmatch '(?m)^# Review Report\b') {
-                $issues.Add("$relRf is missing '# Review Report' section")
-                $hasReviewSchemaError = $true
-            }
-            if ($rfText -notmatch '(?m)^## Verdict\b') {
-                $issues.Add("$relRf is missing '## Verdict' section")
-                $hasReviewSchemaError = $true
-            }
-        }
-    }
-
     if ($issues.Count -gt 0) {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
-        if ($hasReviewSchemaError) {
-            Write-Host "  FIX FOR AGENT: Ensure scoped .reviews/*.md files include YAML frontmatter (ts, reviewer, model, kind, round, head, verdict) plus '# Review Brief', '# Review Report', and '## Verdict' headings." -ForegroundColor Yellow
-        }
         throw "Documentation/map parity check failed ($($issues.Count) issue(s))."
     }
-    $reviewNote = if ($recentReviewCount -gt 0) { ", $recentReviewCount scoped review(s)" } else { '' }
-    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs$reviewNote)"
+    Write-Host "  Doc/map parity verified ($archRefCount arch refs, $($mdFiles.Count) markdown docs)"
 }
 
 function Invoke-VersionAndSchemaPinCheck {

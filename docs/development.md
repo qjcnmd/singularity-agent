@@ -17,21 +17,32 @@ cargo run -p app --bin singularity --locked           # 无头 stdio JSON-RPC �
 
 ## 2. 质量检查与代码格式化
 
-统一使用与 `.github/workflows/ci.yml` 一致的检查脚本（加 `-Check` 走只读校验，不改写工作区）：
+### 选择检查范围
+
+本地用以下命令，`-Check` 校验格式与生成文件，构建仍会生成产物。
 
 ```powershell
 pwsh -File scripts/check.ps1 -Scope <rust|protocol|desktop|size|arch|all> [-SkipE2E] [-Check]
 ```
 
-* 修改 `crates/protocol/src/` 后运行 `-Scope protocol` 重新生成 `apps/desktop/src/protocol.generated.ts` 并确认无漂移。
-* E2E（`apps/desktop/e2e/smoke.mjs`）通过 `SINGULARITY_CDP_PORT` 连接 WebView2 CDP；支持 `"--exe=<path>"` 与 `"--packaged=<path>"`。从普通 PowerShell 启动以确保桌面程序继承完整 Windows `PATH` 与 `ProgramFiles`。
+| 影响面 | Scope 与验收 |
+| --- | --- |
+| 指令、技能、文档、架构图 | `arch -Check` 校验链接、架构引用与静态约束 |
+| 工作流脚本、CI | `size`、`arch -Check`，隔离验证受影响的命令及失败路径 |
+| Rust | `rust -Check`，Windows 先确保桌面资源已构建 |
+| 协议 | 修改 `crates/protocol/src/` 后执行 `protocol` 同步前端类型，复核差异后跑受影响两端 |
+| 桌面端 | `desktop`，Windows 含 WebView2 E2E；`-SkipE2E` 仅供迭代排错 |
+| 跨端改动或发版 | `all -Check`，核对实际平台与执行项 |
+
+`size`（也包含在 `rust`、`desktop`、`all`）输出规模提示和 `GATE_DECISION`。其中 `review_required`、`pr_required` 只给出路径触发的最低要求。分流前确认差异基线覆盖本次任务；缺少结果时运行 `size`，结合[实际行为风险](../.agents/skills/wf-dev/SKILL.md#按风险验证)决定是否升级。单文件行数上限仍由脚本检查。
+
+桌面 E2E 用 `SINGULARITY_CDP_PORT` 连接 WebView2，支持 `node apps/desktop/e2e/smoke.mjs "--exe=<path>"` 或 `"--packaged=<path>"`。从普通 PowerShell 启动以继承完整 Windows 环境。
 
 ### 测试保留与清理标准
 
-* **允许长期保留的测试**（`crates/app/tests/`、`apps/desktop/e2e/`、`crates/{model,agent}/src/property_tests.rs`）：必须满足其一——① 外部边界黑盒测试（经 `singularity` 或 `singularity-desktop.exe`），只断言**系统级不变量与跨模块契约**；② 高组合复杂度纯逻辑的 **`proptest` 属性测试**。两类均**不绑定内部实现拆分、具体策略阈值或参数常数**。
-* **通过后必须清理的测试**：针对局部函数细节、具体参数/阈值、单次 bug 复现或特定动效的临时测试与脚本，验证通过后立即删除，不留在仓库。
-* **测试桩与隔离边界**：仅测试目录内允许本地 HTTP SSE 桩与测试用 MCP stdio 脚本，生产进程内不做 Mock；常驻测试一律隔离 `SINGULARITY_HOME` 并在结束后清理临时目录。
-* **新增常驻测试前先确认**：在常驻套件新增独立场景或新测试依赖前先向用户说明覆盖的不变量与代价。
+* 长期保留能独立发现真实回归的系统行为、跨模块契约和复杂纯逻辑不变量。按风险选择可执行程序黑盒测试、属性测试或最小确定性契约样例。复用现有套件，新增独立场景或依赖按[决策边界](../AGENTS.md#决策边界)处理。
+* Rust 黑盒测试放在 `crates/app/tests/`，模块内测试集中在 `src/property_tests.rs`；桌面单测和 E2E 在 `apps/desktop/e2e/`。按断言内容判断价值。临时复现脚本和只绑定内部拆分、偶然阈值或动画参数的探针验证后清理。合并或删除测试前核对原有行为覆盖。
+* 仅测试目录可用本地 HTTP SSE 桩与测试 MCP stdio 脚本。涉及应用数据时隔离 `SINGULARITY_HOME` 并在结束后清理。功能验收遵循[模型与验证约束](../AGENTS.md#决策边界)。
 
 ## 3. 打包构建与发布
 
