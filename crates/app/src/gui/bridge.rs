@@ -13,6 +13,8 @@ use tokio_util::sync::CancellationToken;
 use super::{MAIN, TRAY, WindowTheme, show};
 use crate::desktop::{AppServer, rpc};
 
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) struct Bridge {
     server: Arc<AppServer>,
     stream: Mutex<Option<(u64, Channel<StreamEnvelope>)>>,
@@ -252,7 +254,16 @@ pub(super) fn quit(app: &AppHandle) {
             }
         }
         state.shutdown.cancel();
-        let _requests = state.requests.write().await;
+        let _requests = match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, state.requests.write()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                    "timed out waiting for in-flight desktop RPC requests to drain during shutdown"
+                );
+                None
+            }
+        };
         state.server.shutdown().await;
         state.stopped.store(true, Ordering::Release);
         tracing::info!("desktop stopped");

@@ -6,6 +6,8 @@ use protocol::{RpcError, TextDocument};
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(crate) fn read_text_file(resolved: &Path) -> Result<TextDocument, RpcError> {
+    #[cfg(windows)]
+    reject_unsafe_windows_path(resolved).map_err(RpcError::new)?;
     let shown = app_core::display_path(resolved);
     let file = std::fs::File::open(resolved).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => RpcError::new(format!("文件不存在：{shown}")),
@@ -54,4 +56,34 @@ pub(crate) fn resolve_path(cwd: &str, path: &str) -> PathBuf {
     } else {
         Path::new(cwd).join(path)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn reject_unsafe_windows_path(path: &Path) -> Result<(), String> {
+    use std::path::{Component, Prefix};
+
+    let raw = path.to_string_lossy();
+    let has_local_disk_prefix = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..) | Prefix::Verbatim(..) => {
+                return Err(format!("不支持打开网络或设备路径：{raw}"));
+            }
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+        },
+        _ => false,
+    };
+    if !has_local_disk_prefix && is_unsafe_windows_raw_prefix(&raw) {
+        return Err(format!("不支持打开网络或设备路径：{raw}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_unsafe_windows_raw_prefix(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let first = bytes.next();
+    let second = bytes.next();
+    (matches!(first, Some(b'\\' | b'/')) && matches!(second, Some(b'\\' | b'/')))
+        || raw.starts_with(r"\??\")
+        || raw.starts_with("/??/")
 }

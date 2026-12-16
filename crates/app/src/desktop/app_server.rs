@@ -340,6 +340,6 @@ fn session_busy() -> RpcError {
     RpcError::new("当前任务正在处理另一项操作。")
 }
 
-fn stopping() -> RpcError {
+pub(super) fn stopping() -> RpcError {
     RpcError::new("工作台正在退出。")
 }

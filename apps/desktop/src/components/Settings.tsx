@@ -3,7 +3,7 @@ import { CircleCheck, X } from 'lucide-react'
 import '../styles/pages.css'
 import '../styles/settings.css'
 import '../styles/mcp.css'
-import { actionOrigin, appStore, pendingKey, useAppStore } from '../appStore'
+import { actionOrigin, appStore, hasPendingMethod, pendingKey, useAppStore } from '../appStore'
 import { palette } from '../bubbleColors'
 import { useTimedFlag } from '../interactions'
 import type { RedactedProvider } from '../protocol'
@@ -32,8 +32,7 @@ export function Settings() {
   const { settingsOpen, pendingActions, selectedWorkspaceRoot } = useAppStore(['settingsOpen', 'pendingActions', 'selectedWorkspaceRoot'])
   const [tab, setTab] = useState<SettingsTab>('appearance')
   const navRef = useRef<HTMLElement>(null)
-  const busy = [...pendingActions].some(key =>
-    ['model.saveProvider', 'model.removeProvider', 'model.saveWebSearch'].some(method => key.startsWith(pendingKey(method, ''))))
+  const busy = hasPendingMethod(pendingActions, ['model.saveProvider', 'model.removeProvider', 'model.saveWebSearch'])
 
   function close() {
     if (busy) return
@@ -216,8 +215,7 @@ function ModelsSection() {
   const [editor, setEditor] = useState<ProviderEditorState>(null)
   const [editorVersion, setEditorVersion] = useState(0)
   const [removing, setRemoving] = useState<RedactedProvider | null>(null)
-  const busy = [...state.pendingActions].some(key =>
-    ['model.saveProvider', 'model.removeProvider'].some(method => key.startsWith(pendingKey(method, ''))))
+  const busy = hasPendingMethod(state.pendingActions, ['model.saveProvider', 'model.removeProvider'])
   const catalog = state.bootstrap?.modelCatalog
   const providers = catalog?.providers ?? []
   const editingProvider = editor === 'new' ? null : editor

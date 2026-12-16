@@ -154,6 +154,14 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
     })
     setAttempt(value => value + 1)
   }
+  const runFileAction = (command: 'desktop_reveal_path' | 'desktop_open_path') => {
+    if (active.mode !== 'file') return
+    const tabId = active.id
+    setActionError(null)
+    void invoke(command, { cwd: active.cwd, path: active.path }).catch(error => {
+      setActionError({ tabId, message: errorMessage(error) })
+    })
+  }
   const changesCwds = state.fileTabs.filter(tab => tab.mode === 'changes').map(tab => tab.cwd)
   const handleTabListKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
@@ -215,49 +223,20 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
                 className="icon-button small"
                 aria-label="在文件资源管理器中显示"
                 title="在文件资源管理器中显示"
-                onClick={() => {
-                  const tabId = active.id
-                  setActionError(null)
-                  void invoke('desktop_reveal_path', { cwd: active.cwd, path: active.path }).catch(error => {
-                    setActionError({ tabId, message: errorMessage(error) })
-                  })
-                }}
+                onClick={() => runFileAction('desktop_reveal_path')}
               >
                 <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
               </button>
-              {isHtml(active.path) ? (
-                <button
-                  type="button"
-                  className="quiet-button file-open-external"
-                  title="在默认浏览器中打开"
-                  onClick={() => {
-                    const tabId = active.id
-                    setActionError(null)
-                    void invoke('desktop_open_path', { cwd: active.cwd, path: active.path }).catch(error => {
-                      setActionError({ tabId, message: errorMessage(error) })
-                    })
-                  }}
-                >
-                  <ExternalLink size={12} strokeWidth={1.9} aria-hidden="true" />
-                  浏览器打开
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="icon-button small"
-                  aria-label="用默认程序打开"
-                  title="用默认程序打开"
-                  onClick={() => {
-                    const tabId = active.id
-                    setActionError(null)
-                    void invoke('desktop_open_path', { cwd: active.cwd, path: active.path }).catch(error => {
-                      setActionError({ tabId, message: errorMessage(error) })
-                    })
-                  }}
-                >
-                  <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
-                </button>
-              )}
+              <button
+                type="button"
+                className={isHtml(active.path) ? 'quiet-button file-open-external' : 'icon-button small'}
+                aria-label={isHtml(active.path) ? undefined : '用默认程序打开'}
+                title={isHtml(active.path) ? '在默认浏览器中打开' : '用默认程序打开'}
+                onClick={() => runFileAction('desktop_open_path')}
+              >
+                <ExternalLink size={isHtml(active.path) ? 12 : 14} strokeWidth={isHtml(active.path) ? 1.9 : 1.8} aria-hidden="true" />
+                {isHtml(active.path) && '浏览器打开'}
+              </button>
             </div>
           </>
         )}

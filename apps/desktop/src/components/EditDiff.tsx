@@ -81,7 +81,7 @@ export const EditDiff = memo(function EditDiff({ path, output, onOpenFile, bare 
   return <div className={`edit-diff${bare ? ' is-bare' : ''}`}>
       {!bare && <div className="edit-diff-header">
         {onOpenFile
-          ? <button type="button" className="edit-filename edit-filename-button" title={`打开 ${path}`} onClick={onOpenFile}>{filename}</button>
+          ? <button type="button" className="edit-filename edit-filename-button" data-keep-file-panel title={`打开 ${path}`} onClick={onOpenFile}>{filename}</button>
           : <span className="edit-filename" title={path}>{filename}</span>}
         {diff && <DiffCounts added={diff.added} deleted={diff.deleted} showZero labelled />}
         {diff && <CopyButton text={output.split('\n').slice(1).join('\n')} label="复制差异" iconOnly />}
@@ -171,7 +171,7 @@ export function TurnChangesCard({ edits, cwd, itemKey, onOpenChanges, onOpenFile
   const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(files)
   if (files.length === 0) return null
   return (
-    <section className="timeline-item turn-changes-card" data-item-id={itemKey} aria-label={`本轮改动 ${files.length} 个文件`}>
+    <section className="timeline-item turn-changes-card" data-keep-file-panel data-item-id={itemKey} aria-label={`本轮改动 ${files.length} 个文件`}>
       <div className="turn-changes-head">
         <button type="button" className="turn-changes-toggle" aria-expanded={open} {...guard(() => setOpen(value => !value))}>
           <span className="turn-changes-title">本轮改动 {files.length} 个文件</span>

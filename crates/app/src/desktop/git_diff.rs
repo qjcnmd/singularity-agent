@@ -5,10 +5,14 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use protocol::{ChangedFile, ChangedFileStatus};
+use tokio::io::AsyncReadExt as _;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use self::parse::{
     MAX_DIFF_BYTES, count_lines_in_bytes, format_git_diff, format_untracked_bytes, parse_raw_numstat,
@@ -19,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
 const MAX_PATCH_STDOUT_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const DIFF_COMMON_ARGS: &[&str] = &[
@@ -61,17 +66,17 @@ struct GitOutput {
     truncated: bool,
 }
 
-pub(crate) fn changed_files(cwd: &Path) -> io::Result<Vec<ChangedFile>> {
-    let Some(git) = git_binary() else {
+pub(crate) async fn changed_files(cwd: &Path, shutdown: &CancellationToken) -> io::Result<Vec<ChangedFile>> {
+    if shutdown.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(git) = git_binary().await else {
         return Ok(Vec::new());
     };
-    let (untracked_res, diff_res) = std::thread::scope(|scope| {
-        let diff_handle = scope
-            .spawn(|| run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."], None));
-        let untracked = ls_untracked(git, cwd, ".");
-        let diff = diff_handle.join().expect("git diff worker thread completes");
-        (untracked, diff)
-    });
+    let (untracked_res, diff_res) = tokio::join!(
+        ls_untracked(git, cwd, ".", shutdown),
+        run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."], None, shutdown),
+    );
     let Some(untracked_out) = untracked_res? else {
         return Ok(Vec::new());
     };
@@ -81,14 +86,31 @@ pub(crate) fn changed_files(cwd: &Path) -> io::Result<Vec<ChangedFile>> {
         parse_raw_numstat(&raw_numstat, &mut files);
     }
 
+    if !untracked_out.is_empty() {
+        let cwd = cwd.to_path_buf();
+        let shutdown = shutdown.clone();
+        files = tokio::task::spawn_blocking(move || {
+            append_untracked_files(&cwd, &untracked_out, files, &shutdown)
+        })
+        .await
+        .map_err(io::Error::other)??;
+    }
+    Ok(files.into_values().collect())
+}
+
+fn append_untracked_files(
+    cwd: &Path,
+    untracked_out: &[u8],
+    mut files: BTreeMap<String, ChangedFile>,
+    shutdown: &CancellationToken,
+) -> io::Result<BTreeMap<String, ChangedFile>> {
     #[cfg(windows)]
-    let tracked_lower: HashSet<String> = if untracked_out.is_empty() {
-        HashSet::new()
-    } else {
-        files.keys().map(|key| key.to_lowercase()).collect()
-    };
+    let tracked_lower: HashSet<String> = files.keys().map(|key| key.to_lowercase()).collect();
 
     for raw in untracked_out.split(|&b| b == 0) {
+        if shutdown.is_cancelled() {
+            return Err(cancelled_error());
+        }
         if raw.is_empty() {
             continue;
         }
@@ -114,31 +136,46 @@ pub(crate) fn changed_files(cwd: &Path) -> io::Result<Vec<ChangedFile>> {
             },
         );
     }
-    Ok(files.into_values().collect())
+    Ok(files)
 }
 
-pub(crate) fn file_diff(cwd: &Path, rel_path: &str) -> io::Result<String> {
-    let Some(git) = git_binary() else {
+pub(crate) async fn file_diff(
+    cwd: &Path,
+    rel_path: &str,
+    shutdown: &CancellationToken,
+) -> io::Result<String> {
+    if shutdown.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(git) = git_binary().await else {
         return Ok("当前目录不是 Git 仓库。".to_owned());
     };
-    match single_file_diff(git, cwd, rel_path)? {
+    match single_file_diff(git, cwd, rel_path, shutdown).await? {
         SingleDiff::NotGitRepo => return Ok("当前目录不是 Git 仓库。".to_owned()),
         SingleDiff::Output(text) => return Ok(text),
         SingleDiff::Empty => {}
     }
     #[cfg(windows)]
     {
-        let tried_disk = match resolve_disk_relative_case(cwd, rel_path) {
+        let disk_rel = {
+            let cwd = cwd.to_path_buf();
+            let rel = rel_path.to_owned();
+            tokio::task::spawn_blocking(move || resolve_disk_relative_case(&cwd, &rel))
+                .await
+                .map_err(io::Error::other)?
+        };
+        let tried_disk = match disk_rel {
             Some(disk_rel) if disk_rel != rel_path => {
-                if let SingleDiff::Output(text) = single_file_diff(git, cwd, &disk_rel)? {
+                if let SingleDiff::Output(text) = single_file_diff(git, cwd, &disk_rel, shutdown).await? {
                     return Ok(text);
                 }
                 Some(disk_rel)
             }
             _ => None,
         };
-        if let Some(matched) = resolve_tracked_diff_case(git, cwd, rel_path, tried_disk.as_deref())?
-            && let SingleDiff::Output(text) = single_file_diff(git, cwd, &matched)?
+        if let Some(matched) =
+            resolve_tracked_diff_case(git, cwd, rel_path, tried_disk.as_deref(), shutdown).await?
+            && let SingleDiff::Output(text) = single_file_diff(git, cwd, &matched, shutdown).await?
         {
             return Ok(text);
         }
@@ -152,25 +189,36 @@ enum SingleDiff {
     Output(String),
 }
 
-fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff> {
+async fn single_file_diff(
+    git: &Path,
+    cwd: &Path,
+    rel: &str,
+    shutdown: &CancellationToken,
+) -> io::Result<SingleDiff> {
     let Some((out, truncated)) = run_git_diff_with_empty_tree_fallback(
         git,
         cwd,
         DIFF_PATCH_ARGS,
         &["--", rel],
         Some(MAX_PATCH_STDOUT_BYTES),
-    )?
+        shutdown,
+    )
+    .await?
     else {
         return Ok(SingleDiff::NotGitRepo);
     };
     if !out.is_empty() || truncated {
         return Ok(SingleDiff::Output(format_git_diff(&String::from_utf8_lossy(&out), truncated)));
     }
-    let Some(untracked) = ls_untracked(git, cwd, rel)? else {
+    let Some(untracked) = ls_untracked(git, cwd, rel, shutdown).await? else {
         return Ok(SingleDiff::NotGitRepo);
     };
     if !untracked.is_empty() {
-        return match read_regular_bounded(&cwd.join(rel), MAX_UNTRACKED_BYTES)? {
+        let path = cwd.join(rel);
+        let read = tokio::task::spawn_blocking(move || read_regular_bounded(&path, MAX_UNTRACKED_BYTES))
+            .await
+            .map_err(io::Error::other)??;
+        return match read {
             Some((bytes, truncated)) => Ok(SingleDiff::Output(format_untracked_bytes(&bytes, truncated))),
             None => Ok(SingleDiff::Empty),
         };
@@ -179,14 +227,16 @@ fn single_file_diff(git: &Path, cwd: &Path, rel: &str) -> io::Result<SingleDiff>
 }
 
 #[cfg(windows)]
-fn resolve_tracked_diff_case(
+async fn resolve_tracked_diff_case(
     git: &Path,
     cwd: &Path,
     rel_path: &str,
     tried_disk: Option<&str>,
+    shutdown: &CancellationToken,
 ) -> io::Result<Option<String>> {
     let Some((names_out, _)) =
-        run_git_diff_with_empty_tree_fallback(git, cwd, &["--name-only", "-z"], &["--", "."], None)?
+        run_git_diff_with_empty_tree_fallback(git, cwd, &["--name-only", "-z"], &["--", "."], None, shutdown)
+            .await?
     else {
         return Ok(None);
     };
@@ -215,7 +265,14 @@ fn resolve_disk_relative_case(cwd: &Path, rel_path: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-fn git_binary() -> Option<&'static Path> {
+async fn git_binary() -> Option<&'static Path> {
+    if let Some(path) = GIT_BINARY.get() {
+        return Some(path.as_path());
+    }
+    tokio::task::spawn_blocking(resolve_git_binary).await.ok().flatten()
+}
+
+fn resolve_git_binary() -> Option<&'static Path> {
     if let Some(path) = GIT_BINARY.get() {
         return Some(path.as_path());
     }
@@ -282,7 +339,20 @@ fn resolve_direct_git(found: PathBuf) -> PathBuf {
     found
 }
 
-fn run_git(git: &Path, cwd: &Path, args: &[&str], stdout_limit: Option<usize>) -> io::Result<GitOutput> {
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "工作台正在退出。")
+}
+
+async fn run_git(
+    git: &Path,
+    cwd: &Path,
+    args: &[&str],
+    stdout_limit: Option<usize>,
+    shutdown: &CancellationToken,
+) -> io::Result<GitOutput> {
+    if shutdown.is_cancelled() {
+        return Err(cancelled_error());
+    }
     let mut cmd = Command::new(git);
     cmd.current_dir(cwd)
         .args(args)
@@ -291,43 +361,76 @@ fn run_git(git: &Path, cwd: &Path, args: &[&str], stdout_limit: Option<usize>) -
         .env("LC_MESSAGES", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let Some(limit) = stdout_limit else {
-        let out = cmd.output()?;
-        return Ok(GitOutput {
-            stdout: out.stdout,
-            stderr: out.stderr,
-            success: out.status.success(),
-            truncated: false,
-        });
-    };
-    let mut child = cmd.spawn()?;
-    let mut child_stdout = child.stdout.take().expect("git stdout piped");
-    let mut child_stderr = child.stderr.take().expect("git stderr piped");
-    let mut stdout = Vec::new();
-    let (stdout_res, stderr) = std::thread::scope(|scope| {
-        let stderr_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = child_stderr.by_ref().take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
-            buf
-        });
-        let stdout_res = child_stdout.by_ref().take((limit + 1) as u64).read_to_end(&mut stdout);
-        drop(child_stdout);
-        let truncated = stdout.len() > limit;
-        if truncated {
-            stdout.truncate(limit);
-            let _ = child.kill();
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd.spawn()?;
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err(cancelled_error()),
+        result = tokio::time::timeout(GIT_COMMAND_TIMEOUT, collect_git_child(child, stdout_limit)) => {
+            match result {
+                Ok(inner) => inner,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("git 命令超时（超过 {} 秒）。", GIT_COMMAND_TIMEOUT.as_secs()),
+                )),
+            }
         }
-        let stderr = stderr_handle.join().expect("git stderr reader thread completes");
-        (stdout_res.map(|_| truncated), stderr)
-    });
-    let truncated = stdout_res?;
-    let status = child.wait()?;
+    }
+}
+
+async fn collect_git_child(
+    mut child: tokio::process::Child,
+    stdout_limit: Option<usize>,
+) -> io::Result<GitOutput> {
+    let mut child_stdout = child.stdout.take().expect("git stdout piped");
+    let child_stderr = child.stderr.take().expect("git stderr piped");
+    let read_stdout = async {
+        let mut buf = Vec::new();
+        let truncated = match stdout_limit {
+            Some(limit) => {
+                child_stdout.take((limit + 1) as u64).read_to_end(&mut buf).await?;
+                let truncated = buf.len() > limit;
+                if truncated {
+                    buf.truncate(limit);
+                }
+                truncated
+            }
+            None => {
+                child_stdout.read_to_end(&mut buf).await?;
+                drop(child_stdout);
+                false
+            }
+        };
+        Ok::<(Vec<u8>, bool), io::Error>((buf, truncated))
+    };
+    let read_stderr = async {
+        let mut buf = Vec::new();
+        let _ = child_stderr.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf).await;
+        buf
+    };
+    tokio::pin!(read_stdout);
+    tokio::pin!(read_stderr);
+    let mut stderr = None;
+    let (stdout, truncated) = loop {
+        tokio::select! {
+            res = &mut read_stdout => break res?,
+            buf = &mut read_stderr, if stderr.is_none() => {
+                stderr = Some(buf);
+            }
+        }
+    };
+    if truncated {
+        let _ = child.start_kill();
+    }
+    let stderr = match stderr {
+        Some(buf) => buf,
+        None => read_stderr.await,
+    };
+    let status = child.wait().await?;
     Ok(GitOutput {
         stdout,
         stderr,
@@ -336,9 +439,14 @@ fn run_git(git: &Path, cwd: &Path, args: &[&str], stdout_limit: Option<usize>) -
     })
 }
 
-fn ls_untracked(git: &Path, cwd: &Path, target: &str) -> io::Result<Option<Vec<u8>>> {
+async fn ls_untracked(
+    git: &Path,
+    cwd: &Path,
+    target: &str,
+    shutdown: &CancellationToken,
+) -> io::Result<Option<Vec<u8>>> {
     let args: Vec<&str> = LS_UNTRACKED_ARGS.iter().copied().chain(["--", target]).collect();
-    let out = run_git(git, cwd, &args, None)?;
+    let out = run_git(git, cwd, &args, None, shutdown).await?;
     if out.success {
         return Ok(Some(out.stdout));
     }
@@ -360,40 +468,62 @@ fn classify_diff_stderr(stderr: &str) -> Option<DiffAttempt<()>> {
     }
 }
 
-fn run_git_diff_with_empty_tree_fallback(
+async fn run_git_diff_with_base(
+    git: &Path,
+    cwd: &Path,
+    mode_args: &[&str],
+    base: &str,
+    tail_args: &[&str],
+    stdout_limit: Option<usize>,
+    shutdown: &CancellationToken,
+) -> io::Result<DiffAttempt<(Vec<u8>, bool)>> {
+    let args: Vec<&str> = DIFF_COMMON_ARGS
+        .iter()
+        .copied()
+        .chain(mode_args.iter().copied())
+        .chain([base])
+        .chain(tail_args.iter().copied())
+        .collect();
+    let out = run_git(git, cwd, &args, stdout_limit, shutdown).await?;
+    if out.success {
+        return Ok(DiffAttempt::Ok((out.stdout, out.truncated)));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match classify_diff_stderr(&stderr) {
+        Some(DiffAttempt::NotGitRepo) => Ok(DiffAttempt::NotGitRepo),
+        Some(DiffAttempt::UnbornHead) => Ok(DiffAttempt::UnbornHead),
+        _ => Err(io::Error::other(format!("git diff 失败：{}", stderr.trim()))),
+    }
+}
+
+async fn run_git_diff_with_empty_tree_fallback(
     git: &Path,
     cwd: &Path,
     mode_args: &[&str],
     tail_args: &[&str],
     stdout_limit: Option<usize>,
+    shutdown: &CancellationToken,
 ) -> io::Result<Option<(Vec<u8>, bool)>> {
-    let run_with_base = |base: &str| -> io::Result<DiffAttempt<(Vec<u8>, bool)>> {
-        let args: Vec<&str> = DIFF_COMMON_ARGS
-            .iter()
-            .copied()
-            .chain(mode_args.iter().copied())
-            .chain([base])
-            .chain(tail_args.iter().copied())
-            .collect();
-        let out = run_git(git, cwd, &args, stdout_limit)?;
-        if out.success {
-            return Ok(DiffAttempt::Ok((out.stdout, out.truncated)));
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        match classify_diff_stderr(&stderr) {
-            Some(DiffAttempt::NotGitRepo) => Ok(DiffAttempt::NotGitRepo),
-            Some(DiffAttempt::UnbornHead) => Ok(DiffAttempt::UnbornHead),
-            _ => Err(io::Error::other(format!("git diff 失败：{}", stderr.trim()))),
-        }
-    };
-    match run_with_base("HEAD")? {
+    match run_git_diff_with_base(git, cwd, mode_args, "HEAD", tail_args, stdout_limit, shutdown).await? {
         DiffAttempt::Ok(out) => Ok(Some(out)),
         DiffAttempt::NotGitRepo => Ok(None),
-        DiffAttempt::UnbornHead => match run_with_base(EMPTY_TREE_SHA1)? {
-            DiffAttempt::Ok(out) => Ok(Some(out)),
-            DiffAttempt::NotGitRepo => Ok(None),
-            DiffAttempt::UnbornHead => Ok(Some((Vec::new(), false))),
-        },
+        DiffAttempt::UnbornHead => {
+            match run_git_diff_with_base(
+                git,
+                cwd,
+                mode_args,
+                EMPTY_TREE_SHA1,
+                tail_args,
+                stdout_limit,
+                shutdown,
+            )
+            .await?
+            {
+                DiffAttempt::Ok(out) => Ok(Some(out)),
+                DiffAttempt::NotGitRepo => Ok(None),
+                DiffAttempt::UnbornHead => Ok(Some((Vec::new(), false))),
+            }
+        }
     }
 }
 

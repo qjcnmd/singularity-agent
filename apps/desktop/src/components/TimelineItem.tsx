@@ -449,6 +449,7 @@ function UserMessageText({ text, skills, cwd }: { text: string; skills?: SkillRe
           key={segment.start}
           type="button"
           className="skill-link"
+          data-keep-file-panel
           title={`在文件栏打开 ${segment.skill.path}`}
           {...selectionGuard(() => appStore.openFile(segment.skill.path, cwd))}
         >

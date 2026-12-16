@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{AppServer, blocking, conversation_error, session_busy, storage_error};
+use super::{AppServer, blocking, conversation_error, session_busy, stopping, storage_error};
 use crate::runtime::{Conversation, ConversationError};
 
 const MAX_CACHED_SESSIONS: usize = 16;
@@ -62,6 +62,7 @@ pub(super) struct RegistryActor {
     sequence: u64,
     work: JoinSet<Action>,
     publisher: mpsc::UnboundedSender<Publication>,
+    shutting_down: bool,
 }
 
 impl RegistryActor {
@@ -80,13 +81,21 @@ impl RegistryActor {
             sequence: 0,
             work: JoinSet::new(),
             publisher,
+            shutting_down: false,
         };
         let mut receiving = true;
         while receiving || !actor.work.is_empty() {
             tokio::select! {
                 command = inbox.recv(), if receiving => match command {
-                    Some(Command::Apply(action)) => action(&mut actor),
-                    Some(Command::Shutdown) => inbox.close(),
+                    Some(Command::Apply(action)) => {
+                        if !actor.shutting_down {
+                            action(&mut actor);
+                        }
+                    }
+                    Some(Command::Shutdown) => {
+                        actor.shutting_down = true;
+                        inbox.close();
+                    }
                     None => receiving = false,
                 },
                 result = actor.work.join_next(), if !actor.work.is_empty() => {
@@ -187,7 +196,11 @@ impl RegistryActor {
             self.run_job(stop(entry.session), move |actor, ()| {
                 if let Some(SessionSlot::Evicting(evicted)) = actor.slots.remove(&id) {
                     for (app, reply) in evicted.waiters {
-                        actor.open(app, id.clone(), reply);
+                        if actor.shutting_down {
+                            let _ = reply.send(Err(stopping()));
+                        } else {
+                            actor.open(app, id.clone(), reply);
+                        }
                     }
                 }
             });
@@ -216,6 +229,10 @@ impl RegistryActor {
     }
 
     pub(super) fn open(&mut self, app: Arc<AppServer>, id: String, reply: Reply<Arc<Conversation>>) {
+        if self.shutting_down {
+            let _ = reply.send(Err(stopping()));
+            return;
+        }
         let access = self.next_sequence();
         match self.slots.get_mut(&id) {
             Some(SessionSlot::Cached(entry)) => {
@@ -269,6 +286,15 @@ impl RegistryActor {
                 let Some(SessionSlot::Opening(open)) = actor.slots.remove(&id) else {
                     unreachable!("open is current");
                 };
+                if actor.shutting_down {
+                    if let Ok(session) = result {
+                        actor.run_job(stop(session), |_, ()| {});
+                    }
+                    for waiter in open.waiters {
+                        let _ = waiter.send(Err(stopping()));
+                    }
+                    return;
+                }
                 let result = result.and_then(|session| {
                     let ws_key = WorkspaceKey::from_path(Path::new(&session.cwd));
                     let removed = actor.removing_workspaces.contains(&ws_key)
@@ -298,6 +324,10 @@ impl RegistryActor {
         input: UserInput,
         reply: Reply<StartedSession>,
     ) {
+        if self.shutting_down {
+            let _ = reply.send(Err(stopping()));
+            return;
+        }
         let key = WorkspaceKey::from_path(Path::new(&root));
         if self.removing_workspaces.contains(&key) {
             let _ = reply.send(Err(workspace_busy(&root)));
@@ -326,6 +356,13 @@ impl RegistryActor {
             },
             move |actor, result: Result<Arc<Conversation>, RpcError>| {
                 actor.slots.remove(&id);
+                if actor.shutting_down {
+                    if let Ok(session) = result {
+                        actor.run_job(stop(session), |_, ()| {});
+                    }
+                    let _ = reply.send(Err(stopping()));
+                    return;
+                }
                 let result = result.map(|session| {
                     let session = actor.insert(session);
                     let started = session.start_initial(input);
@@ -391,7 +428,11 @@ impl RegistryActor {
                 };
                 match result {
                     Ok(()) => {
-                        actor.publish_snapshot(app, (), reply);
+                        if actor.shutting_down {
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            actor.publish_snapshot(app, (), reply);
+                        }
                     }
                     Err(error) => {
                         if let Some(entry) = prior {
@@ -474,7 +515,11 @@ impl RegistryActor {
                             }
                             _ => true,
                         });
-                        actor.publish_snapshot(app, (), reply);
+                        if actor.shutting_down {
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            actor.publish_snapshot(app, (), reply);
+                        }
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));

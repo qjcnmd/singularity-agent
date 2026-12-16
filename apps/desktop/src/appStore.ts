@@ -1,6 +1,6 @@
 import { workspaceKey } from './workspace'
 import { SessionStore, actionOrigin, type AppState, type QuestionDraft } from './sessionStore'
-export { actionOrigin, hasInlineActionError, pendingKey } from './sessionStore'
+export { actionOrigin, hasInlineActionError, hasPendingMethod, pendingKey } from './sessionStore'
 export type { AppState, ActionError, FileTab } from './sessionStore'
 import { closeFileTab, closeWorkspaceTabs, openChangedFilesTab, openFileTab, selectFileTab } from './fileTabs'
 import { selectedModel } from './models'

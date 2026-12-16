@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use protocol::{RpcError, RpcRequest, RpcResponse, StreamEvent};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,11 @@ struct Request {
     request: Box<RawValue>,
 }
 
+#[derive(Deserialize)]
+struct RequestEnvelopeId {
+    id: u64,
+}
+
 #[derive(Serialize)]
 struct Response {
     id: u64,
@@ -25,6 +31,7 @@ struct Response {
 
 const STDOUT_WRITER_CAPACITY: usize = 512;
 const STDOUT_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) async fn run(
     app: Arc<AppServer>,
@@ -71,8 +78,26 @@ pub(crate) async fn run(
                         stdin_open = false;
                         continue;
                     };
-                    let call: Request = serde_json::from_str(&line)
-                        .map_err(|e| format!("invalid desktop pipe envelope: {e}"))?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let call: Request = match serde_json::from_str(&line) {
+                        Ok(call) => call,
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid desktop pipe envelope");
+                            if let Ok(envelope) = serde_json::from_str::<RequestEnvelopeId>(&line) {
+                                pending_write = Some(encode_line(&Response {
+                                    id: envelope.id,
+                                    response: RpcResponse::Error {
+                                        error: RpcError::new(format!(
+                                            "invalid desktop pipe envelope: {error}"
+                                        )),
+                                    },
+                                })?);
+                            }
+                            continue;
+                        }
+                    };
                     let app = Arc::clone(&app);
                     let shutdown = shutdown.clone();
                     let call_id = call.id;
@@ -117,23 +142,32 @@ pub(crate) async fn run(
                 }
             }
         }
-        if let Some(bytes) = pending_write {
-            let _ = writer_tx.try_send(bytes);
-        }
         Ok(())
     }
     .await;
     shutdown.cancel();
-    while let Some(joined) = requests.join_next().await {
-        if let Err(error) = joined {
-            tracing::error!(%error, "accepted RPC task failed during shutdown");
+    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while let Some(joined) = requests.join_next().await {
+            if let Err(error) = joined {
+                tracing::error!(%error, "accepted RPC task failed during shutdown");
+            }
         }
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            remaining = requests.len(),
+            timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+            "timed out waiting for in-flight RPC tasks to drain during shutdown"
+        );
+        requests.abort_all();
     }
     app.shutdown().await;
     if result.is_ok() {
         while let Ok(frame) = events.try_recv() {
             if let Ok(bytes) = encode_line(&frame)
-                && writer_tx.try_send(bytes).is_err()
+                && writer_tx.send(bytes).await.is_err()
             {
                 break;
             }

@@ -127,8 +127,8 @@ async fn dispatch(
                 .await
                 .map_err(conversation_error)?,
         )),
-        RpcRequest::SessionChangedFiles(p) => blocking(move || app.changed_files(&p)).await,
-        RpcRequest::SessionFileDiff(p) => blocking(move || app.file_diff(&p)).await,
+        RpcRequest::SessionChangedFiles(p) => Ok(value(app.changed_files(&p, shutdown).await?)),
+        RpcRequest::SessionFileDiff(p) => Ok(value(app.file_diff(&p, shutdown).await?)),
         RpcRequest::SessionSearch(p) => blocking(move || app.search_sessions(&p)).await,
         RpcRequest::SessionSwitchBranch(p) => Ok(value(
             app.open_conversation(&p.session_id, false)

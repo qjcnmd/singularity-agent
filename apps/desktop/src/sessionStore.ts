@@ -26,6 +26,13 @@ export function pendingKey(method: string, origin: string): string {
   return `${method}:${origin}`
 }
 
+export function hasPendingMethod(pendingActions: ReadonlySet<string>, methods: readonly string[]): boolean {
+  for (const key of pendingActions) {
+    if (methods.some(method => key.startsWith(`${method}:`))) return true
+  }
+  return false
+}
+
 
 export interface ActionError {
   message: string
@@ -286,7 +293,7 @@ export class SessionStore {
       if (step.action === 'replace') {
         this.commitPendingDelta()
         this.pendingDelta = step.next
-        this.notification ??= requestAnimationFrame(this.notify)
+        this.notification ??= requestAnimationFrame(this.onAnimationFrame)
         return
       }
     }
@@ -465,18 +472,29 @@ export class SessionStore {
       ) }
     }
     this.state = { ...this.state, ...patch }
-    if (progress) this.notification ??= requestAnimationFrame(this.notify)
+    if (progress) this.notification ??= requestAnimationFrame(this.onAnimationFrame)
     else this.notify()
   }
 
-  private readonly notify = (): void => {
-    if (this.notification !== null) cancelAnimationFrame(this.notification)
+  private readonly onAnimationFrame = (): void => {
     this.notification = null
     this.commitPendingDelta()
     if (this.notification !== null) {
       cancelAnimationFrame(this.notification)
       this.notification = null
     }
+    this.notifyListeners()
+  }
+
+  private notify(): void {
+    if (this.pendingDelta === null && this.notification !== null) {
+      cancelAnimationFrame(this.notification)
+      this.notification = null
+    }
+    this.notifyListeners()
+  }
+
+  private notifyListeners(): void {
     for (const listener of this.listeners) listener()
   }
 

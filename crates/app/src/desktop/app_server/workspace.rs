@@ -167,6 +167,9 @@ impl AppServer {
     }
 
     pub(crate) fn read_text_file(&self, cwd: &str, path: &str) -> Result<protocol::TextDocument, RpcError> {
+        #[cfg(windows)]
+        crate::desktop::file_view::reject_unsafe_windows_path(Path::new(path.trim()))
+            .map_err(RpcError::new)?;
         let resolved = crate::desktop::file_view::resolve_path(cwd, path);
         crate::desktop::file_view::read_text_file(&resolved)
     }
