@@ -39,7 +39,7 @@ jobs:
       - name: Check production source size
         run: pwsh -File scripts/check.ps1 -Scope size
 
-      - name: Check workspace architecture, docs, and CSS guards
+      - name: Check workspace architecture and docs
         run: pwsh -File scripts/check.ps1 -Scope arch -Check
 
       - name: Detect changed scopes

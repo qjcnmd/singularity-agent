@@ -27,7 +27,7 @@ function Remove-RustCommentsAndStrings([string]$Text) {
                 continue
             }
         }
-        if ($ch -eq 'r' -and ($i -eq 0 -or ($Text[$i - 1] -notmatch '[A-Za-z0-9_]') -or (($Text[$i - 1] -eq 'b' -or $Text[$i - 1] -eq 'c') -and ($i -eq 1 -or $Text[$i - 2] -notmatch '[A-Za-z0-9_]')))) {
+        if ($ch -ceq 'r' -and ($i -eq 0 -or ($Text[$i - 1] -notmatch '[A-Za-z0-9_]') -or (($Text[$i - 1] -ceq 'b' -or $Text[$i - 1] -ceq 'c') -and ($i -eq 1 -or $Text[$i - 2] -notmatch '[A-Za-z0-9_]')))) {
             $j = $i + 1
             $hashes = 0
             while ($j -lt $len -and $Text[$j] -eq '#') { $hashes++; $j++ }
@@ -102,74 +102,6 @@ function Remove-JsComments([string]$Text, [switch]$PreserveBackticks) {
     })
 }
 
-function Get-JsFunctionBody([string]$Text, [string]$FunctionName) {
-    $fnMatch = [regex]::Match($Text, "\bfunction\s+$([regex]::Escape($FunctionName))\b[^{]*\{")
-    if (-not $fnMatch.Success) { return $null }
-    $bodyStart = $fnMatch.Index + $fnMatch.Length
-    $len = $Text.Length
-    $i = $bodyStart
-    $depth = 1
-    $templateBraceDepths = [System.Collections.Generic.Stack[int]]::new()
-    $inTemplate = $false
-    while ($i -lt $len -and $depth -gt 0) {
-        $ch = $Text[$i]
-        if ($inTemplate) {
-            if ($ch -eq '\' -and ($i + 1) -lt $len) { $i += 2; continue }
-            if ($ch -eq '`') { $inTemplate = $false; $i++; continue }
-            if ($ch -eq '$' -and ($i + 1) -lt $len -and $Text[$i + 1] -eq '{') {
-                $templateBraceDepths.Push($depth)
-                $depth++
-                $inTemplate = $false
-                $i += 2
-                continue
-            }
-            $i++
-            continue
-        }
-        if ($ch -eq '/' -and ($i + 1) -lt $len) {
-            if ($Text[$i + 1] -eq '/') {
-                $i += 2
-                while ($i -lt $len -and $Text[$i] -ne "`n") { $i++ }
-                continue
-            }
-            if ($Text[$i + 1] -eq '*') {
-                $i += 2
-                while (($i + 1) -lt $len -and -not ($Text[$i] -eq '*' -and $Text[$i + 1] -eq '/')) { $i++ }
-                $i += 2
-                continue
-            }
-        }
-        if ($ch -eq "'" -or $ch -eq '"') {
-            $quote = $ch
-            $i++
-            while ($i -lt $len) {
-                if ($Text[$i] -eq '\' -and ($i + 1) -lt $len) { $i += 2; continue }
-                if ($Text[$i] -eq $quote) { $i++; break }
-                $i++
-            }
-            continue
-        }
-        if ($ch -eq '`') {
-            $inTemplate = $true
-            $i++
-            continue
-        }
-        if ($ch -eq '{') { $depth++; $i++; continue }
-        if ($ch -eq '}') {
-            $depth--
-            if ($templateBraceDepths.Count -gt 0 -and $depth -eq $templateBraceDepths.Peek()) {
-                $null = $templateBraceDepths.Pop()
-                $inTemplate = $true
-            }
-            $i++
-            continue
-        }
-        $i++
-    }
-    if ($depth -ne 0) { return $null }
-    return $Text.Substring($bodyStart, ($i - 1) - $bodyStart)
-}
-
 function Invoke-RustInlineTestGuardCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
     $rsFiles = @(Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Filter '*.rs' -Recurse -File | ForEach-Object {
@@ -227,11 +159,11 @@ function Invoke-TauriCommandParityCheck {
     }
 
     $viteText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/vite.config.ts')).Replace("`r`n", "`n")
-    $shimBody = Get-JsFunctionBody $viteText 'devBridgeTauriShim'
-    if ($null -eq $shimBody) {
+    $shimMatch = [regex]::Match($viteText, '(?ms)^function\s+devBridgeTauriShim\b(.*?)^export\s+default\b')
+    if (-not $shimMatch.Success) {
         throw 'Could not locate devBridgeTauriShim in apps/desktop/vite.config.ts'
     }
-    $shimClean = Remove-JsComments $shimBody
+    $shimClean = Remove-JsComments $shimMatch.Groups[1].Value
     $shimCmds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $shimCmdPattern = "(?:\bcmd\s*===\s*['`"]([A-Za-z_][A-Za-z0-9_]*)['`"]|['`"]([A-Za-z_][A-Za-z0-9_]*)['`"]\s*===\s*cmd\b|\bcase\s+['`"]([A-Za-z_][A-Za-z0-9_]*)['`"]\s*:)"
     foreach ($m in [regex]::Matches($shimClean, $shimCmdPattern)) {

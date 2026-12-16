@@ -449,7 +449,25 @@ pub(crate) struct ToolRegistrySnapshot {
 
 impl ToolRegistrySnapshot {
     pub(crate) fn enable_static(&mut self, tool: BuiltinToolName) {
-        self.enabled_static.insert(tool);
+        let is_static = match tool {
+            BuiltinToolName::Bash
+            | BuiltinToolName::Read
+            | BuiltinToolName::Grep
+            | BuiltinToolName::Glob
+            | BuiltinToolName::Edit
+            | BuiltinToolName::Write
+            | BuiltinToolName::Todo
+            | BuiltinToolName::AskUserQuestion => true,
+            BuiltinToolName::Skill
+            | BuiltinToolName::WebSearch
+            | BuiltinToolName::WebFetch
+            | BuiltinToolName::McpSchema
+            | BuiltinToolName::McpCall => false,
+        };
+        debug_assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
+        if is_static {
+            self.enabled_static.insert(tool);
+        }
     }
 
     pub(crate) fn set_skills(&mut self, catalog: Arc<SkillCatalog>) {

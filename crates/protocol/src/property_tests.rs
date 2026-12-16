@@ -220,6 +220,34 @@ fn flattened_message_input_custom_deserializers_enforce_contract() {
     }
 
     assert!(serde_json::from_value::<MessageInput>(json!({ "text": "hi", "unknown": 1 })).is_err());
+
+    for (raw, dup_key) in [
+        (
+            r#"{"method":"session.submit","params":{"sessionId":"s1","sessionId":"s2","text":"hi"}}"#,
+            "sessionId",
+        ),
+        (r#"{"method":"session.submit","params":{"sessionId":"s1","text":"a","text":"b"}}"#, "text"),
+        (
+            r#"{"method":"session.rewind","params":{"sessionId":"s1","sessionId":"s2","messageId":"m1","text":"hi"}}"#,
+            "sessionId",
+        ),
+        (
+            r#"{"method":"session.rewind","params":{"sessionId":"s1","messageId":"m1","keepImageIds":[],"keepImageIds":["i1"],"text":"hi"}}"#,
+            "keepImageIds",
+        ),
+        (
+            r#"{"method":"session.rewind","params":{"sessionId":"s1","messageId":"m1","text":"a","text":"b"}}"#,
+            "text",
+        ),
+    ] {
+        let err = serde_json::from_str::<RpcRequest>(raw)
+            .expect_err(&format!("duplicate key `{dup_key}` must be rejected: {raw}"))
+            .to_string();
+        assert!(
+            err.contains("duplicate field") && err.contains(dup_key),
+            "expected duplicate field error for `{dup_key}`, got: {err}"
+        );
+    }
 }
 
 #[test]

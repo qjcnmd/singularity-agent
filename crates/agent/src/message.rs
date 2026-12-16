@@ -64,7 +64,10 @@ pub fn public_items(
                         skills: std::mem::take(&mut skills),
                     }
                 }
-                ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+                ContentBlock::Thinking { thinking, .. } => {
+                    if thinking.is_empty() {
+                        return None;
+                    }
                     let id = crate::session::thinking_item_id(entry_id, thinking_index);
                     thinking_index += 1;
                     HistoryItem::Thinking { id, text: thinking.clone(), status }
@@ -80,7 +83,7 @@ pub fn public_items(
                         result: None,
                     }
                 }
-                _ => return None,
+                ContentBlock::Image(_) => return None,
             })
         })
         .collect()

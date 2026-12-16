@@ -77,11 +77,8 @@ async fn mcp_lazy_loading_and_module_gating() {
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    assert!(tool_names.contains(&"mcp_schema") && tool_names.contains(&"mcp_call"));
-    assert!(
-        tool_names.contains(&"web_search") && tool_names.contains(&"web_fetch"),
-        "configured web search must expose web_search and web_fetch tools when enabled"
-    );
+    let expected_all: Vec<&str> = protocol::BuiltinToolName::ALL.iter().map(|t| t.as_str()).collect();
+    assert_eq!(tool_names, expected_all, "full assembly must expose all builtin tools in canonical order");
     assert!(
         reqs[1].body.to_string().contains("delay_ms"),
         "mcp_schema must return full parameter schema"

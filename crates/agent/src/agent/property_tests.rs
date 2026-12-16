@@ -1,12 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use app_core::skills::{Skill, SkillCatalog};
-use mcp::{McpDiscovery, McpManager, McpServerDiscovery};
+use mcp::McpDiscovery;
 use model::ModelConfigManager;
-use protocol::{BuiltinToolName, McpServerInput, McpTransportConfig};
-use tokio_util::sync::CancellationToken;
+use protocol::BuiltinToolName;
 
 use super::dispatch::can_start_tool;
 use super::modules::{ModuleInputs, assemble};
@@ -75,38 +74,14 @@ impl Drop for TempDir {
     }
 }
 
-#[tokio::test]
-async fn modules_assemble_exposes_all_builtin_tools_in_canonical_order() {
+#[test]
+fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
     let tmp = TempDir::new("modules-contract");
     let models = ModelConfigManager::open(tmp.0.clone());
     models
         .save_web_search("https://search.example.invalid", Some("sk-test"))
         .expect("save web search");
     let web = Arc::new(models.web_search_access().expect("web search access"));
-
-    let mini_mcp = r#"const rl=require('readline').createInterface({input:process.stdin});rl.on('line',l=>{const m=JSON.parse(l);if(m.method==='initialize')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{protocolVersion:m.params?.protocolVersion??'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'t',version:'1'}}})+'\n');else if(m.method==='tools/list')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{tools:[{name:'ping',description:'ping',inputSchema:{type:'object',properties:{}}}]}})+'\n');});"#;
-    let mcp = McpManager::open(tmp.0.clone());
-    mcp.save(
-        McpServerInput {
-            server_id: "demo".into(),
-            startup_timeout_sec: 15,
-            tool_timeout_sec: 15,
-            transport: McpTransportConfig::Stdio {
-                command: "node".into(),
-                args: vec!["-e".into(), mini_mcp.into()],
-                cwd: None,
-                env: BTreeMap::new(),
-            },
-        },
-        &tmp.0,
-    )
-    .await
-    .expect("save mcp server");
-    let discovery = mcp.discover(&tmp.0, &CancellationToken::new(), &[]).await;
-    mcp.shutdown().await;
-    assert_eq!(discovery.servers.len(), 1);
-    let demo_tools = discovery.servers[0].tools.clone();
-    assert!(!demo_tools.is_empty(), "mcp server should expose a tool");
 
     let make_inputs = |interactive_ui: bool| ModuleInputs {
         cwd: ".",
@@ -121,15 +96,7 @@ async fn modules_assemble_exposes_all_builtin_tools_in_canonical_order() {
             }],
             diagnostics: Vec::new(),
         },
-        mcp: McpDiscovery {
-            servers: vec![McpServerDiscovery {
-                id: "demo".into(),
-                tools: demo_tools.clone(),
-                prompt: None,
-                error: None,
-            }],
-            error: None,
-        },
+        mcp: McpDiscovery::default(),
         web: Some(Arc::clone(&web)),
         context_window: None,
         interactive_ui,
@@ -138,8 +105,15 @@ async fn modules_assemble_exposes_all_builtin_tools_in_canonical_order() {
 
     let full = assemble(make_inputs(true));
     let full_names: Vec<String> = full.registry.provider_schemas().into_iter().map(|s| s.name).collect();
-    let expected_all: Vec<&str> = BuiltinToolName::ALL.iter().map(|t| t.as_str()).collect();
-    assert_eq!(full_names, expected_all);
+    let expected_non_mcp: Vec<&str> = BuiltinToolName::ALL
+        .iter()
+        .copied()
+        .filter(|t| !matches!(t, BuiltinToolName::McpSchema | BuiltinToolName::McpCall))
+        .map(BuiltinToolName::as_str)
+        .collect();
+    assert_eq!(full_names, expected_non_mcp);
+    assert!(!full.registry.is_enabled(BuiltinToolName::McpSchema));
+    assert!(!full.registry.is_enabled(BuiltinToolName::McpCall));
 
     let headless = assemble(make_inputs(false));
     let headless_names: Vec<String> =
@@ -147,7 +121,15 @@ async fn modules_assemble_exposes_all_builtin_tools_in_canonical_order() {
     let expected_headless: Vec<&str> = BuiltinToolName::ALL
         .iter()
         .copied()
-        .filter(|t| !matches!(t, BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion))
+        .filter(|t| {
+            !matches!(
+                t,
+                BuiltinToolName::Todo
+                    | BuiltinToolName::AskUserQuestion
+                    | BuiltinToolName::McpSchema
+                    | BuiltinToolName::McpCall
+            )
+        })
         .map(BuiltinToolName::as_str)
         .collect();
     assert_eq!(headless_names, expected_headless);

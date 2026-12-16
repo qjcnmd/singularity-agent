@@ -250,7 +250,7 @@ proptest! {
             prop::collection::vec(
                 (
                     prop_oneof![Just(""), Just(" "), Just("  ")],
-                    "[a-zA-Z0-9_:{}\" -]{1,20}",
+                    "[a-zA-Z0-9_:{}\" 中🚀-]{0,20}",
                 ),
                 1..=3,
             ),
@@ -267,6 +267,7 @@ proptest! {
             raw.extend_from_slice(b"\xEF\xBB\xBF");
         }
         let mut expected_events: Vec<Vec<u8>> = Vec::new();
+        let mut last_has_data = false;
         for (idx, lines) in events.iter().enumerate() {
             raw.extend_from_slice(format!(":keepalive{eol}event: message{eol}").as_bytes());
             let mut joined = String::new();
@@ -283,7 +284,10 @@ proptest! {
             if idx + 1 < events.len() || terminate_last_event || unclosed_tail {
                 raw.extend_from_slice(eol.as_bytes());
             }
-            expected_events.push(joined.into_bytes());
+            last_has_data = !joined.is_empty();
+            if last_has_data {
+                expected_events.push(joined.into_bytes());
+            }
         }
         if unclosed_tail {
             raw.extend_from_slice(b"data:unterminated");
@@ -295,7 +299,7 @@ proptest! {
         prop_assert_eq!(&streamed, &whole);
         prop_assert_eq!(streamed_err, whole_err);
         prop_assert_eq!(streamed, expected_events);
-        prop_assert_eq!(streamed_err, unclosed_tail || !terminate_last_event);
+        prop_assert_eq!(streamed_err, unclosed_tail || (!terminate_last_event && last_has_data));
     }
 
     #[test]

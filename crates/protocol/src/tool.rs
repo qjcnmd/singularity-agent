@@ -4,9 +4,8 @@ macro_rules! builtin_tools {
     ($($variant:ident => $name:literal),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-        #[serde(rename_all = "snake_case")]
         pub enum BuiltinToolName {
-            $($variant,)*
+            $(#[serde(rename = $name)] $variant,)*
         }
 
         impl BuiltinToolName {

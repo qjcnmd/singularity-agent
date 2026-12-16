@@ -54,7 +54,7 @@ enum DagOp {
     AppendCompaction,
     AppendToolResultsCleared,
     RewindUser { pick: usize, text: String },
-    SwitchBranch(usize),
+    SwitchBranch { pick: usize, via_sibling: bool },
     ReopenStore,
 }
 
@@ -490,7 +490,7 @@ proptest! {
                 1 => Just(DagOp::AppendCompaction),
                 1 => Just(DagOp::AppendToolResultsCleared),
                 2 => (0usize..16, prop_oneof![Just("rewritten"), Just("改写分支")]).prop_map(|(pick, s)| DagOp::RewindUser { pick, text: s.into() }),
-                2 => (0usize..8).prop_map(DagOp::SwitchBranch),
+                2 => (0usize..8, any::<bool>()).prop_map(|(pick, via_sibling)| DagOp::SwitchBranch { pick, via_sibling }),
                 1 => Just(DagOp::ReopenStore),
             ],
             4..=18,
@@ -608,20 +608,41 @@ proptest! {
                         active_branch = branches.len() - 1;
                     }
                 }
-                DagOp::SwitchBranch(pick) => {
+                DagOp::SwitchBranch { pick, via_sibling } => {
                     if branches.len() > 1 {
-                        let target = pick % branches.len();
-                        let expected_ids = &branches[target];
-                        let leaf_id = expected_ids.last().expect("branch has leaf");
-                        let switched = mgr.switch_branch(leaf_id).expect("switch branch");
-                        prop_assert_eq!(switched, target != active_branch);
-                        prop_assert_eq!(
-                            &entry_ids(&mgr),
-                            expected_ids,
-                            "sibling branch mutations must never alter saved branch {}",
-                            leaf_id
-                        );
-                        active_branch = target;
+                        let active_ids = entry_ids(&mgr);
+                        let siblings: Vec<String> = active_ids
+                            .iter()
+                            .filter_map(|id| mgr.data().branch_info(id))
+                            .flat_map(|info| info.sibling_entry_ids.iter().cloned())
+                            .filter(|id| !active_ids.iter().any(|cur| cur == id))
+                            .collect();
+                        if via_sibling && !siblings.is_empty() {
+                            let sib = &siblings[pick % siblings.len()];
+                            prop_assert!(mgr.switch_branch(sib).expect("switch via sibling"));
+                            let target = branches
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, ids)| ids.iter().any(|id| id == sib))
+                                .max_by_key(|(_, ids)| {
+                                    let leaf = ids.last().expect("branch leaf");
+                                    let sql = "SELECT seq FROM entries WHERE session_id = ?1 AND id = ?2";
+                                    conn.query_row(sql, rusqlite::params![&sid, leaf], |r| r.get::<_, i64>(0))
+                                        .expect("leaf seq")
+                                })
+                                .map(|(idx, _)| idx)
+                                .expect("branch containing sibling");
+                            prop_assert_eq!(&entry_ids(&mgr), &branches[target]);
+                            active_branch = target;
+                        } else {
+                            let target = pick % branches.len();
+                            let expected_ids = &branches[target];
+                            let leaf_id = expected_ids.last().expect("branch has leaf");
+                            let switched = mgr.switch_branch(leaf_id).expect("switch branch");
+                            prop_assert_eq!(switched, target != active_branch);
+                            prop_assert_eq!(&entry_ids(&mgr), expected_ids);
+                            active_branch = target;
+                        }
                     }
                 }
                 DagOp::ReopenStore => {

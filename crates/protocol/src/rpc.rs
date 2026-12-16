@@ -191,6 +191,31 @@ pub struct MessageInput {
     pub annotations: Vec<crate::MessageAnnotation>,
 }
 
+fn deserialize_unique_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = serde_json::Map<String, serde_json::Value>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object with unique keys")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut map = serde_json::Map::new();
+            while let Some((key, value)) = access.next_entry::<String, serde_json::Value>()? {
+                if map.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                }
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+    deserializer.deserialize_map(Visitor)
+}
+
 fn take_required_field<T: serde::de::DeserializeOwned, E: serde::de::Error>(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &'static str,
@@ -221,7 +246,7 @@ pub struct SessionTextParams {
 
 impl<'de> Deserialize<'de> for SessionTextParams {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut map = deserialize_unique_object(deserializer)?;
         let session_id = take_required_field(&mut map, "sessionId")?;
         let message =
             MessageInput::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
@@ -282,7 +307,7 @@ pub struct SessionRewindParams {
 
 impl<'de> Deserialize<'de> for SessionRewindParams {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut map = deserialize_unique_object(deserializer)?;
         let session_id = take_required_field(&mut map, "sessionId")?;
         let message_id = take_required_field(&mut map, "messageId")?;
         let keep_image_ids = take_default_field(&mut map, "keepImageIds")?;
