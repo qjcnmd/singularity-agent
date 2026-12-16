@@ -13,7 +13,7 @@ use format::Result;
 
 pub use crate::image::SavedImage;
 pub use format::{
-    CompactionEntry, LedgerRecord, MessageDisplay, SessionEntry, SessionError, SessionMetadata,
+    BashStatus, CompactionEntry, LedgerRecord, MessageDisplay, SessionEntry, SessionError, SessionMetadata,
     is_streaming_item_of,
 };
 pub(crate) use format::{text_item_id, thinking_item_id, tool_item_id, user_visible_text};

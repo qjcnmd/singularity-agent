@@ -126,11 +126,9 @@ pub(super) fn index_entry(
     entry: &SessionEntry,
 ) -> Result<()> {
     if let SessionEntry::Message { message, display, .. } = entry {
-        let role = match message {
-            Message::User { .. } => "user",
-            Message::Assistant { .. } => "assistant",
-            _ => return Ok(()),
-        };
+        if !matches!(message, Message::User { .. } | Message::Assistant { .. }) {
+            return Ok(());
+        }
         let content = message
             .content()
             .iter()
@@ -152,9 +150,9 @@ pub(super) fn index_entry(
             let folded = fold(&content);
             let bigrams = extract_non_ascii_bigrams(&folded);
             txn.execute(
-                "INSERT INTO search_docs(rowid, entry_id, session_id, role, content, content_folded, cjk_bigrams)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![seq, entry.id(), session_id, role, content, folded, bigrams],
+                "INSERT INTO search_docs(rowid, entry_id, session_id, content, content_folded, cjk_bigrams)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![seq, entry.id(), session_id, content, folded, bigrams],
             )?;
         }
     }

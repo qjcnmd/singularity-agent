@@ -34,6 +34,18 @@ pub(super) fn format_spill_note(path: Option<&str>, error: Option<&str>) -> Opti
     }
 }
 
+pub(super) struct SpillOutcome {
+    pub(super) note: String,
+    pub(super) path: Option<String>,
+}
+
+fn spill_outcome(result: Result<&SpillWriter, &io::Error>) -> SpillOutcome {
+    SpillOutcome {
+        note: spill_note_from_result(result),
+        path: result.ok().map(|spill| spill.path.to_string_lossy().into_owned()),
+    }
+}
+
 fn spill_note_from_result(result: Result<&SpillWriter, &io::Error>) -> String {
     match result {
         Ok(spill) if spill.truncated => format!(
@@ -473,14 +485,25 @@ fn format_head_tail_parts(
     format!("{}\n\n{marker}\n\n{}", head.content, tail.content)
 }
 
-pub(super) fn format_head_tail_bounded(content: &str, output_directory: &Path) -> String {
+pub(super) struct BoundedOutput {
+    pub(super) content: String,
+    pub(super) spill_path: Option<String>,
+}
+
+pub(super) fn format_head_tail_bounded(content: &str, output_directory: &Path) -> BoundedOutput {
     let total_lines = count_lines(content);
     if content.len() <= COMMAND_MAX_BYTES && total_lines <= COMMAND_MAX_LINES {
-        return content.to_string();
+        return BoundedOutput {
+            content: content.to_string(),
+            spill_path: None,
+        };
     }
     let body = format_head_tail_truncated(content, total_lines);
-    let spill_note = spill_note_from_result(SpillWriter::create(output_directory, content).as_ref());
-    format!("{body}\n\n{spill_note}")
+    let spill = spill_outcome(SpillWriter::create(output_directory, content).as_ref());
+    BoundedOutput {
+        content: format!("{body}\n\n{}", spill.note),
+        spill_path: spill.path,
+    }
 }
 
 fn format_head_tail_truncated(content: &str, total_lines: usize) -> String {
@@ -676,13 +699,14 @@ fn truncate_folded_lines(
     }
 }
 
-pub(super) fn spill_to_disk(content: &str, output_directory: &Path) -> String {
-    spill_note_from_result(SpillWriter::create(output_directory, content).as_ref())
+pub(super) fn spill_to_disk(content: &str, output_directory: &Path) -> SpillOutcome {
+    spill_outcome(SpillWriter::create(output_directory, content).as_ref())
 }
 
 pub(super) struct HeadBoundedOutput {
     pub(super) display: String,
     pub(super) spill_note: Option<String>,
+    pub(super) spill_path: Option<String>,
 }
 
 pub(super) fn format_head_bounded_with_spill(content: &str, output_directory: &Path) -> HeadBoundedOutput {
@@ -691,13 +715,18 @@ pub(super) fn format_head_bounded_with_spill(content: &str, output_directory: &P
         return HeadBoundedOutput {
             display: content.to_string(),
             spill_note: None,
+            spill_path: None,
         };
     }
     let head = truncate_lines(content, false, WEB_MAX_LINES, WEB_MAX_BYTES);
     if !head.partial_line && head.output_lines >= total_lines {
-        return HeadBoundedOutput { display: head.content, spill_note: None };
+        return HeadBoundedOutput {
+            display: head.content,
+            spill_note: None,
+            spill_path: None,
+        };
     }
-    let spill_note = spill_note_from_result(SpillWriter::create(output_directory, content).as_ref());
+    let spill = spill_outcome(SpillWriter::create(output_directory, content).as_ref());
     let summary = if head.partial_line {
         format!(
             "[Showing the first {} of output (line 1 of {total_lines}). Use read to inspect the full output.]",
@@ -717,10 +746,15 @@ pub(super) fn format_head_bounded_with_spill(content: &str, output_directory: &P
             head.output_lines + 1,
         )
     };
-    let display = format!("{}\n\n{summary}\n\n{spill_note}", head.content);
-    HeadBoundedOutput { display, spill_note: Some(spill_note) }
+    let display = format!("{}\n\n{summary}\n\n{}", head.content, spill.note);
+    HeadBoundedOutput {
+        display,
+        spill_note: Some(spill.note),
+        spill_path: spill.path,
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn format_head_bounded(content: &str, output_directory: &Path) -> String {
     format_head_bounded_with_spill(content, output_directory).display
 }

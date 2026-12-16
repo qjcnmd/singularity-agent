@@ -25,7 +25,7 @@ pub(super) fn balanced_units(transcript: &ActiveTranscript<'_>) -> Vec<std::ops:
     let msg_start = usize::from(matches!(active.first(), Some(SessionEntry::Compaction { .. })));
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, entry) in active.iter().enumerate().skip(msg_start) {
-        if matches!(context_entry(entry), Some(ContextEntry::Message(Message::ToolResult { .. })))
+        if matches!(context_entry(entry), Some(ContextEntry::Message(Message::ToolResult { .. }, _)))
             && let Some(previous) = units.last_mut()
         {
             previous.end = index + 1;
@@ -217,7 +217,7 @@ fn collect_activated_skills<'a>(
     for item in iter_paired_entries(entries) {
         match item {
             PairedEntry::Single(entry) => {
-                if let Some(ContextEntry::Message(Message::User { content })) = context_entry(entry) {
+                if let Some(ContextEntry::Message(Message::User { content }, _)) = context_entry(entry) {
                     for block in content.iter().skip(1) {
                         if let ContentBlock::Text { text, .. } = block
                             && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)

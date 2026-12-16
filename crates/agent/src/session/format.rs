@@ -29,15 +29,36 @@ pub(super) type Result<T> = std::result::Result<T, SessionError>;
 #[serde(deny_unknown_fields)]
 pub struct CompactionEntry {
     pub summary: String,
-    #[serde(rename = "firstKeptEntryId", default, skip_serializing_if = "Option::is_none")]
-    pub first_kept_entry_id: Option<String>,
+    #[serde(rename = "firstKeptEntryId")]
+    pub first_kept_entry_id: String,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "metadataType", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionMetadata {
     ThreadSettings { selection: protocol::ModelSelection },
-    DisabledModules { ids: Vec<String> },
     ThreadName { name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BashStatus {
+    Exited { code: i32 },
+    Running,
+    Stopped,
+    Failed,
+    Interrupted,
+}
+
+impl BashStatus {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Exited { code } => format!("exit {code}"),
+            Self::Running => "running".to_string(),
+            Self::Stopped => "stopped".to_string(),
+            Self::Failed => "failed".to_string(),
+            Self::Interrupted => "interrupted".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +87,18 @@ pub enum MessageDisplay {
         read_source: Option<protocol::ReadSource>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_created: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spill_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bash_status: Option<BashStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_header: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Notification {
+        header: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spill_path: Option<String>,
     },
 }
 
@@ -163,11 +196,18 @@ impl SessionEntry {
     }
 }
 
+const PRIMARY_TEXT_SUFFIX: &str = ":text:0";
+const PRIMARY_THINKING_SUFFIX: &str = ":thinking:0";
+
 pub fn is_streaming_item_of(item_id: &str, message_id: &str) -> bool {
     item_id == message_id
         || item_id
             .strip_prefix(message_id)
-            .is_some_and(|suffix| suffix == ":text:0" || suffix == ":thinking:0")
+            .is_some_and(|suffix| suffix == PRIMARY_TEXT_SUFFIX || suffix == PRIMARY_THINKING_SUFFIX)
+}
+
+pub(super) fn entry_id_from_text_item(item_id: &str) -> &str {
+    item_id.strip_suffix(PRIMARY_TEXT_SUFFIX).unwrap_or(item_id)
 }
 
 pub(crate) fn user_visible_text<'a>(

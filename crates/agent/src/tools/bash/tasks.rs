@@ -9,7 +9,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::session::{BackgroundTask, LedgerRecord, SessionData, SessionEntry, SessionError, new_entry_id};
+use crate::session::{
+    BackgroundTask, LedgerRecord, MessageDisplay, SessionData, SessionEntry, SessionError, new_entry_id,
+};
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution, error_result};
 use model::{ContentBlock, Message};
 
@@ -155,10 +157,9 @@ impl BashTasks {
                 };
                 for task in &orphans {
                     writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: task.clone() })?;
-                    let message = Message::Notification {
-                        content: vec![ContentBlock::text(interrupted_message(task))],
-                    };
-                    writer.append_message_with_id(&new_entry_id(), message, None, None)?;
+                    let (text, display) = interrupted_notification(task);
+                    let message = Message::Notification { content: vec![ContentBlock::text(text)] };
+                    writer.append_message_with_id(&new_entry_id(), message, None, Some(display))?;
                     manager.lock_table().recorded.insert(task.task_id.clone(), task.clone());
                 }
                 Ok(orphans)
@@ -205,15 +206,16 @@ impl BashTasks {
         self.take_output(task_id, false).unwrap_or_else(error_result)
     }
 
-    pub(crate) fn completion_message(&self, task_id: &str) -> Result<String, String> {
+    pub(crate) fn completion_notification(&self, task_id: &str) -> Result<(String, MessageDisplay), String> {
         let task = self.task(task_id)?;
-        let command = task.command.replace("</background-task>", "<\\/background-task>");
+        let header = notification_header(&task);
         let output = output_text(&task.model_output).replace("</background-task>", "<\\/background-task>");
-        Ok(format!(
-            "<background-task>\nCommand: {command}\nTask {}: {}\n{output}\n</background-task>",
-            task.task_id,
-            state_text(&task.state),
-        ))
+        let text = format!("{header}\n{output}\n</background-task>");
+        let display = MessageDisplay::Notification {
+            header,
+            spill_path: task.model_output.full_output,
+        };
+        Ok((text, display))
     }
 
     fn take_output(&self, task_id: &str, track_live_task: bool) -> Result<ToolExecution, String> {
@@ -495,13 +497,21 @@ fn recorded_task(entry: &SessionEntry) -> Option<&BackgroundTask> {
     }
 }
 
-fn interrupted_message(task: &BackgroundTask) -> String {
+fn notification_header(task: &BackgroundTask) -> String {
     let command = task.command.replace("</background-task>", "<\\/background-task>");
     format!(
-        "<background-task>\nCommand: {command}\nTask {}: {}\n[previous background command was interrupted when the application exited; it is no longer running.]\n</background-task>",
+        "<background-task>\nCommand: {command}\nTask {}: {}",
         task.task_id,
-        state_text(&task.state),
+        state_text(&task.state)
     )
+}
+
+fn interrupted_notification(task: &BackgroundTask) -> (String, MessageDisplay) {
+    let header = notification_header(task);
+    let text = format!(
+        "{header}\n[previous background command was interrupted when the application exited; it is no longer running.]\n</background-task>",
+    );
+    (text, MessageDisplay::Notification { header, spill_path: None })
 }
 
 fn clone_task(task: &BackgroundTask, state: &BackgroundTaskState) -> BackgroundTask {

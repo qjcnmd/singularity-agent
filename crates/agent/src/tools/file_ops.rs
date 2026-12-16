@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use model::Message;
+use protocol::BuiltinToolName;
 use similar::{ChangeTag, TextDiff};
 
 use super::registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution};
@@ -278,7 +279,7 @@ impl FileReadTracker {
     pub fn rehydrate_from_session(&self, data: &SessionData) {
         const MTIME_GRACE: Duration = Duration::from_secs(2);
         let cwd = data.cwd();
-        let mut call_map: HashMap<&str, (&str, &serde_json::Value)> = HashMap::new();
+        let mut call_map: HashMap<&str, &serde_json::Value> = HashMap::new();
         let mut latest_seen: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
         for entry in data.entries() {
             let SessionEntry::Message { message, timestamp, .. } = entry else {
@@ -287,16 +288,31 @@ impl FileReadTracker {
             match message {
                 Message::Assistant { .. } => {
                     for call in message.tool_calls() {
-                        if matches!(call.tool_name.as_str(), "read" | "write" | "edit") {
-                            call_map.insert(
-                                call.tool_call_id.as_str(),
-                                (call.tool_name.as_str(), &call.arguments),
-                            );
+                        let tracks_file = match BuiltinToolName::from_name(&call.tool_name) {
+                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit) => {
+                                true
+                            }
+                            Some(
+                                BuiltinToolName::Bash
+                                | BuiltinToolName::Grep
+                                | BuiltinToolName::Glob
+                                | BuiltinToolName::Todo
+                                | BuiltinToolName::AskUserQuestion
+                                | BuiltinToolName::Skill
+                                | BuiltinToolName::WebSearch
+                                | BuiltinToolName::WebFetch
+                                | BuiltinToolName::McpSchema
+                                | BuiltinToolName::McpCall,
+                            )
+                            | None => false,
+                        };
+                        if tracks_file {
+                            call_map.insert(call.tool_call_id.as_str(), &call.arguments);
                         }
                     }
                 }
                 Message::ToolResult { tool_call_id, is_error: false, .. } => {
-                    let Some(&(_, args)) = call_map.get(tool_call_id.as_str()) else {
+                    let Some(&args) = call_map.get(tool_call_id.as_str()) else {
                         continue;
                     };
                     let Some(raw_path) = args

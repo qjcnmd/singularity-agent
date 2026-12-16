@@ -60,10 +60,18 @@ enum ToolOutcome {
     Error,
 }
 
+#[derive(Debug, Default)]
+struct ToolClearingMeta {
+    spill_path: Option<String>,
+    bash_status: Option<crate::session::BashStatus>,
+    task_header: Option<String>,
+}
+
 #[derive(Debug)]
 pub(crate) struct ToolExecution {
     content: String,
     display: Option<Box<ToolDisplay>>,
+    clearing: Option<Box<ToolClearingMeta>>,
     images: Vec<crate::image::InputImage>,
     outcome: ToolOutcome,
     duration_ms: Option<u64>,
@@ -80,6 +88,7 @@ impl ToolExecution {
         Self {
             content: content.into(),
             display: None,
+            clearing: None,
             images: Vec::new(),
             outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
             duration_ms: None,
@@ -90,6 +99,7 @@ impl ToolExecution {
         Self {
             content: content.into(),
             display: None,
+            clearing: None,
             images: Vec::new(),
             outcome: ToolOutcome::Error,
             duration_ms: None,
@@ -103,6 +113,27 @@ impl ToolExecution {
 
     pub(crate) fn with_display_box(mut self, display: Option<Box<ToolDisplay>>) -> Self {
         self.display = display;
+        self
+    }
+
+    pub(crate) fn with_spill_path(mut self, spill_path: Option<String>) -> Self {
+        self.set_spill_path(spill_path);
+        self
+    }
+
+    pub(crate) fn set_spill_path(&mut self, spill_path: Option<String>) {
+        if let Some(path) = spill_path {
+            self.clearing.get_or_insert_with(Default::default).spill_path = Some(path);
+        }
+    }
+
+    pub(crate) fn with_bash_status(mut self, status: crate::session::BashStatus) -> Self {
+        self.clearing.get_or_insert_with(Default::default).bash_status = Some(status);
+        self
+    }
+
+    pub(crate) fn with_task_header(mut self, header: String) -> Self {
+        self.clearing.get_or_insert_with(Default::default).task_header = Some(header);
         self
     }
 
@@ -173,6 +204,18 @@ impl ToolExecution {
 
     pub(crate) fn duration_ms(&self) -> Option<u64> {
         self.duration_ms
+    }
+
+    pub(crate) fn spill_path(&self) -> Option<&str> {
+        self.clearing.as_deref().and_then(|meta| meta.spill_path.as_deref())
+    }
+
+    pub(crate) fn bash_status(&self) -> Option<crate::session::BashStatus> {
+        self.clearing.as_deref().and_then(|meta| meta.bash_status)
+    }
+
+    pub(crate) fn task_header(&self) -> Option<&str> {
+        self.clearing.as_deref().and_then(|meta| meta.task_header.as_deref())
     }
 
     pub(crate) fn read_source(&self) -> Option<protocol::ReadSource> {

@@ -105,17 +105,26 @@ pub(crate) fn tool_result_message(
     content.extend(execution.images().iter().map(|image| ContentBlock::Image(image.attachment.clone())));
     let output = execution.display().map(|display| display.output.clone());
     let background_task_id = execution.display().and_then(|display| display.background_task_id.clone());
+    let spill_path = execution.spill_path().map(str::to_owned);
+    let bash_status = execution.bash_status();
+    let task_header = execution.task_header().map(str::to_owned);
     let display = (output.is_some()
         || background_task_id.is_some()
         || execution.duration_ms().is_some()
         || execution.read_source().is_some()
-        || execution.file_created().is_some())
+        || execution.file_created().is_some()
+        || spill_path.is_some()
+        || bash_status.is_some()
+        || task_header.is_some())
     .then_some(MessageDisplay::Tool {
         output,
         background_task_id,
         duration_ms: execution.duration_ms(),
         read_source: execution.read_source(),
         file_created: execution.file_created(),
+        spill_path,
+        bash_status,
+        task_header,
     });
     let message = Message::ToolResult {
         content,
@@ -139,6 +148,7 @@ pub fn public_tool_result(
             duration_ms,
             read_source,
             file_created,
+            ..
         }) => (
             output.clone().unwrap_or_else(|| message.content_text()),
             background_task_id.clone(),

@@ -265,7 +265,7 @@ impl RequestContext {
             }
             let entry = CompactionEntry {
                 summary: summary.clone(),
-                first_kept_entry_id: Some(first_kept_entry_id),
+                first_kept_entry_id,
             };
             let id = item_id.clone();
             self.handles

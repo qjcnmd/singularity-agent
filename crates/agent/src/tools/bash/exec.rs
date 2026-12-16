@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::session::CommandOutputSnapshot;
+use crate::session::{BashStatus, CommandOutputSnapshot};
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
@@ -236,41 +236,40 @@ impl Process {
         } else {
             self.capture.finish_with_model(truncated)
         };
-        let execution = build_finished_execution(
-            finished.display_content,
-            finished.display_spill_note.as_deref(),
-            finished.model_content,
-            finished.model_spill_note.as_deref(),
-            &outcome,
-            truncated,
-            self.started,
-        );
-        (execution, outcome, finished.model_snapshot)
+        let (execution, model_snapshot) =
+            build_finished_execution(finished, &outcome, truncated, self.started);
+        (execution, outcome, model_snapshot)
     }
 }
 
 fn build_finished_execution(
-    display_content: String,
-    display_spill_note: Option<&str>,
-    model_content: String,
-    model_spill_note: Option<&str>,
+    finished: crate::tools::output::FinishedCapture,
     outcome: &Outcome,
     truncated: bool,
     started: Instant,
-) -> ToolExecution {
-    let ui_display = finished_output(display_content, display_spill_note, outcome, truncated);
-    let model_text = finished_output(model_content, model_spill_note, outcome, truncated);
+) -> (ToolExecution, CommandOutputSnapshot) {
+    let ui_display =
+        finished_output(finished.display_content, finished.display_spill_note.as_deref(), outcome, truncated);
+    let model_text =
+        finished_output(finished.model_content, finished.model_spill_note.as_deref(), outcome, truncated);
+    let bash_status = match outcome {
+        Outcome::Exited(code) => BashStatus::Exited { code: *code },
+        Outcome::Stopped => BashStatus::Stopped,
+        Outcome::Failed(_) | Outcome::CleanupFailed(_) => BashStatus::Failed,
+    };
     let mut execution = if matches!(outcome, Outcome::Exited(0)) {
         ToolExecution::text(model_text)
     } else {
         ToolExecution::error(model_text)
     }
+    .with_bash_status(bash_status)
+    .with_spill_path(finished.model_snapshot.full_output.clone())
     .with_display(ToolDisplay {
         output: ui_display,
         background_task_id: None,
     });
     execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
-    execution
+    (execution, finished.model_snapshot)
 }
 
 fn finished_output(

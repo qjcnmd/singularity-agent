@@ -194,7 +194,8 @@ pub(crate) fn execute_schema(tools: &[McpTool], output_directory: &std::path::Pa
         .map(|tool| format_schema_section(&tool.name, &tool.description, tool.parameters_schema.as_ref()))
         .collect();
     let joined = sections.join("\n\n---\n\n");
-    ToolExecution::text(super::output::format_head_bounded(&joined, output_directory))
+    let bounded = super::output::format_head_bounded_with_spill(&joined, output_directory);
+    ToolExecution::text(bounded.display).with_spill_path(bounded.spill_path)
 }
 
 pub(super) async fn execute(
@@ -229,7 +230,8 @@ pub(super) async fn execute(
             Err(error) => error_result(error.to_string()),
         };
         let bounded = super::output::format_head_tail_bounded(execution.content(), &output_directory);
-        execution.replace_content(bounded);
+        execution.replace_content(bounded.content);
+        execution.set_spill_path(bounded.spill_path);
         execution
     })
     .await

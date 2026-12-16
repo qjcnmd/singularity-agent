@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
-    user_visible_text,
+    entry_id_from_text_item, user_visible_text,
 };
 use super::store::{SessionStore, branch_info, insert_entry, load_entries};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
@@ -204,7 +204,7 @@ impl SessionManager {
         turn_id: String,
         replacement: RewindMessage,
     ) -> Result<String> {
-        let target_id = message_id.strip_suffix(":text:0").unwrap_or(message_id);
+        let target_id = entry_id_from_text_item(message_id);
         let msg_idx = self.data.entries.iter().position(|entry| {
             matches!(entry, SessionEntry::Message { id, message: Message::User { .. }, .. } if id == target_id)
         }).ok_or_else(|| SessionError::InvalidSession(format!("未找到目标消息：{message_id}")))?;
@@ -423,58 +423,74 @@ fn entry_title(entry: &SessionEntry) -> Option<&str> {
 
 fn observe_summary(summary: &mut ThreadSummary, entry: &SessionEntry) {
     const MAX_SESSION_TITLE_CHARS: usize = 8;
-    if let SessionEntry::Metadata { .. } = entry {
-        if let Some(name) = entry_title(entry) {
-            summary.title = Some(name.to_owned());
-        }
-        return;
-    }
-    entry.timestamp().clone_into(&mut summary.updated_at);
     match entry {
-        SessionEntry::Record {
-            record: LedgerRecord::OperationStarted, ..
-        } => {
-            summary.status = Some(TurnStatus::Interrupted);
-        }
-        SessionEntry::Record {
-            record: LedgerRecord::OperationFinished { outcome, .. },
-            ..
-        } => {
-            summary.status = Some(*outcome);
-        }
-        SessionEntry::Message {
-            message: message @ Message::User { .. },
-            display,
-            ..
-        } if summary.title.is_none() => {
-            let mut title = String::new();
-            let mut remaining = MAX_SESSION_TITLE_CHARS;
-            let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
-                ContentBlock::Text { text, .. } => {
-                    user_visible_text(display.as_ref(), index, text).map(str::split_whitespace)
-                }
-                _ => None,
-            });
-            for word in words.flatten() {
-                if remaining == 0 {
-                    break;
-                }
-                if !title.is_empty() {
-                    if remaining == 1 {
-                        break;
-                    }
-                    title.push(' ');
-                    remaining -= 1;
-                }
-                for character in word.chars().take(remaining) {
-                    title.push(character);
-                    remaining -= 1;
-                }
+        SessionEntry::Metadata { metadata, .. } => match metadata {
+            SessionMetadata::ThreadName { name } => {
+                summary.title = Some(name.clone());
             }
-            summary.title = (!title.is_empty()).then_some(title);
+            SessionMetadata::ThreadSettings { .. } => {}
+        },
+        SessionEntry::Record { timestamp, record, .. } => {
+            timestamp.clone_into(&mut summary.updated_at);
+            match record {
+                LedgerRecord::OperationStarted => {
+                    summary.status = Some(TurnStatus::Interrupted);
+                }
+                LedgerRecord::OperationFinished { outcome, .. } => {
+                    summary.status = Some(*outcome);
+                }
+                LedgerRecord::BackgroundTaskUpdated { .. }
+                | LedgerRecord::ModelRequest { .. }
+                | LedgerRecord::ToolResultsCleared { .. } => {}
+            }
         }
-        _ => {}
+        SessionEntry::Message { timestamp, message, display, .. } => {
+            timestamp.clone_into(&mut summary.updated_at);
+            match message {
+                Message::User { .. } if summary.title.is_none() => {
+                    summary.title = derive_user_title(message, display.as_ref(), MAX_SESSION_TITLE_CHARS);
+                }
+                Message::User { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Developer { .. }
+                | Message::Notification { .. } => {}
+            }
+        }
+        SessionEntry::Compaction { timestamp, .. } => {
+            timestamp.clone_into(&mut summary.updated_at);
+        }
     }
+}
+
+fn derive_user_title(
+    message: &Message,
+    display: Option<&MessageDisplay>,
+    max_chars: usize,
+) -> Option<String> {
+    let mut title = String::new();
+    let mut remaining = max_chars;
+    let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
+        ContentBlock::Text { text, .. } => user_visible_text(display, index, text).map(str::split_whitespace),
+        _ => None,
+    });
+    for word in words.flatten() {
+        if remaining == 0 {
+            break;
+        }
+        if !title.is_empty() {
+            if remaining == 1 {
+                break;
+            }
+            title.push(' ');
+            remaining -= 1;
+        }
+        for character in word.chars().take(remaining) {
+            title.push(character);
+            remaining -= 1;
+        }
+    }
+    (!title.is_empty()).then_some(title)
 }
 
 fn update_session(

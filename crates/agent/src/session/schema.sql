@@ -38,7 +38,6 @@ CREATE INDEX IF NOT EXISTS entry_edits ON entries(session_id, edit_origin_id)
 CREATE TABLE IF NOT EXISTS search_docs (
     entry_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
     content TEXT NOT NULL,
     content_folded TEXT NOT NULL,
     cjk_bigrams TEXT NOT NULL

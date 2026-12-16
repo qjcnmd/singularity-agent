@@ -211,14 +211,17 @@ fn cap_web_model_output(
     bounded: &super::output::HeadBoundedOutput,
     output_directory: &Path,
     max_model_bytes: usize,
-) -> String {
+) -> (String, Option<String>) {
     if full_raw.len() <= max_model_bytes && bounded.display.len() <= max_model_bytes {
-        return bounded.display.clone();
+        return (bounded.display.clone(), bounded.spill_path.clone());
     }
-    let spill_line = bounded
-        .spill_note
-        .clone()
-        .unwrap_or_else(|| super::output::spill_to_disk(full_raw, output_directory));
+    let (spill_line, spill_path) = match &bounded.spill_note {
+        Some(note) => (note.clone(), bounded.spill_path.clone()),
+        None => {
+            let spill = super::output::spill_to_disk(full_raw, output_directory);
+            (spill.note, spill.path)
+        }
+    };
     let mut cut = full_raw.floor_char_boundary(max_model_bytes.min(full_raw.len()));
     if let Some(nl) = full_raw[..cut].rfind('\n')
         && nl >= cut / 2
@@ -229,18 +232,19 @@ fn cap_web_model_output(
     let total_kb = full_raw.len() as f64 / 1024.0;
     let cap_kb = max_model_bytes / 1024;
     let _ = write!(out, "\n\n[Web output capped at {cap_kb}KB ({total_kb:.1}KB total).]\n{spill_line}");
-    out
+    (out, spill_path)
 }
 
 async fn bound_output(content: String, output_directory: PathBuf, max_model_bytes: usize) -> ToolExecution {
-    let (model_text, bounded_display) = tokio::task::spawn_blocking(move || {
+    let (model_text, bounded_display, spill_path) = tokio::task::spawn_blocking(move || {
         let bounded = super::output::format_head_bounded_with_spill(&content, &output_directory);
-        let model_text = cap_web_model_output(&content, &bounded, &output_directory, max_model_bytes);
-        (model_text, bounded.display)
+        let (model_text, spill_path) =
+            cap_web_model_output(&content, &bounded, &output_directory, max_model_bytes);
+        (model_text, bounded.display, spill_path)
     })
     .await
     .expect("web output formatting completes while the runtime is running");
-    ToolExecution::text(model_text).with_display(ToolDisplay {
+    ToolExecution::text(model_text).with_spill_path(spill_path).with_display(ToolDisplay {
         output: bounded_display,
         background_task_id: None,
     })

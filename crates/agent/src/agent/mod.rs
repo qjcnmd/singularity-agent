@@ -243,14 +243,14 @@ impl Agent {
             QueuedInputKind::Background { task_id } => {
                 let tasks = Arc::clone(&self.requests.handles.bash_tasks);
                 let id = task_id.clone();
-                let text = tokio::task::spawn_blocking(move || tasks.completion_message(&id))
+                let (text, display) = tokio::task::spawn_blocking(move || tasks.completion_notification(&id))
                     .await
                     .expect("bash completion lookup completes while the runtime is running")
                     .map_err(std::io::Error::other)?;
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text)],
                 };
-                self.append_message(&request.message_id, message, None, &[], true).await?;
+                self.append_message(&request.message_id, message, Some(display), &[], true).await?;
                 return Ok(());
             }
         };

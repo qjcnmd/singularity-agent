@@ -85,18 +85,11 @@ impl SessionStore {
                 serde_json::to_string(&disabled_modules)?,
             ],
         )?;
-        let mut entries = vec![SessionEntry::Metadata {
+        let entries = vec![SessionEntry::Metadata {
             id: new_entry_id(),
-            timestamp: timestamp.clone(),
+            timestamp,
             metadata: SessionMetadata::ThreadSettings { selection: selection.clone() },
         }];
-        if !disabled_modules.is_empty() {
-            entries.push(SessionEntry::Metadata {
-                id: new_entry_id(),
-                timestamp,
-                metadata: SessionMetadata::DisabledModules { ids: disabled_modules.clone() },
-            });
-        }
         let mut leaf = None;
         for entry in &entries {
             insert_entry(&txn, &summary.thread_id, leaf, None, entry)?;

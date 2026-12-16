@@ -381,7 +381,7 @@ proptest! {
                     &compact_id,
                     CompactionEntry {
                         summary: format!("summary_round_{round_idx}_condensed_context_payload"),
-                        first_kept_entry_id: Some(first_kept_id),
+                        first_kept_entry_id: first_kept_id,
                     },
                 )
                 .expect("append compaction entry");
@@ -471,7 +471,7 @@ proptest! {
             "foreign provider/model must not count source thinking blocks"
         );
 
-        let cp = CompactionEntry { summary: "s".into(), first_kept_entry_id: Some("u2".into()) };
+        let cp = CompactionEntry { summary: "s".into(), first_kept_entry_id: "u2".into() };
         mgr.append_compaction_with_id("cp", cp).expect("append compaction");
         let after_cp = input_tokens(
             mgr.data(),
