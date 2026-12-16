@@ -1,6 +1,6 @@
 #![deny(clippy::indexing_slicing, clippy::string_slice)]
 
-use super::app_server::{AppServer, blocking as run_blocking, conversation_error};
+use super::app_server::{AppServer, WorkspaceAccess, blocking as run_blocking, conversation_error};
 use protocol::{RpcEncoder, RpcError, RpcRequest, RpcResult, TypedRpcRequest};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -43,8 +43,11 @@ async fn dispatch(
                 .await?,
         ),
         TypedRpcRequest::BackgroundTaskStop(p, reply) => {
-            let s = app.open_conversation(&p.session_id, false).await?;
-            s.bash_tasks().stop(&p.task_id).await.map_err(RpcError::new)?;
+            app.open_conversation(&p.session_id, WorkspaceAccess::AllowDetached)
+                .await?
+                .stop_background_task(&p.task_id)
+                .await
+                .map_err(conversation_error)?;
             ok(reply, ())
         }
         TypedRpcRequest::WorkspaceRemove(p, reply) => {
@@ -57,7 +60,7 @@ async fn dispatch(
         }
         TypedRpcRequest::SessionContext(p, reply) => {
             if !shutdown.is_cancelled() {
-                app.open_conversation(&p.session_id, true)
+                app.open_conversation(&p.session_id, WorkspaceAccess::RequireRegistered)
                     .await?
                     .inspect_context(shutdown)
                     .await
@@ -121,7 +124,7 @@ async fn dispatch(
             ok(reply, app.image_data(&p.session_id, &p.image_id).await?)
         }
         TypedRpcRequest::SessionRename(p, reply) => {
-            app.open_conversation(&p.session_id, false)
+            app.open_conversation(&p.session_id, WorkspaceAccess::RequireRegistered)
                 .await?
                 .rename(&p.name)
                 .await
@@ -133,7 +136,7 @@ async fn dispatch(
             ok(reply, ())
         }
         TypedRpcRequest::SessionAnswerQuestion(p, reply) => {
-            app.open_conversation(&p.session_id, false)
+            app.open_conversation(&p.session_id, WorkspaceAccess::AllowDetached)
                 .await?
                 .answer_question(&p.item_id, p.answers)
                 .await
@@ -141,7 +144,7 @@ async fn dispatch(
             ok(reply, ())
         }
         TypedRpcRequest::SessionAbort(p, reply) => {
-            app.open_conversation(&p.session_id, false)
+            app.open_conversation(&p.session_id, WorkspaceAccess::AllowDetached)
                 .await?
                 .abort()
                 .await
@@ -149,7 +152,7 @@ async fn dispatch(
             ok(reply, ())
         }
         TypedRpcRequest::SessionCompact(p, reply) => {
-            app.open_conversation(&p.session_id, true)
+            app.open_conversation(&p.session_id, WorkspaceAccess::RequireRegistered)
                 .await?
                 .compact()
                 .await
@@ -157,7 +160,7 @@ async fn dispatch(
             ok(reply, ())
         }
         TypedRpcRequest::SessionUpdateSettings(p, reply) => {
-            app.open_conversation(&p.session_id, false)
+            app.open_conversation(&p.session_id, WorkspaceAccess::RequireRegistered)
                 .await?
                 .update_settings(&p.selection)
                 .await
@@ -169,7 +172,7 @@ async fn dispatch(
         TypedRpcRequest::SessionSearch(p, reply) => blocking(reply, move || app.search_sessions(&p)).await,
         TypedRpcRequest::SessionSwitchBranch(p, reply) => ok(
             reply,
-            app.open_conversation(&p.session_id, false)
+            app.open_conversation(&p.session_id, WorkspaceAccess::RequireRegistered)
                 .await?
                 .switch_branch(&p.entry_id)
                 .await

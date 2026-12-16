@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use crate::shared::FULL_OUTPUT_PREFIX;
 use crate::tools::registry::{
     COMMAND_MAX_BYTES, COMMAND_MAX_LINES, COMMAND_MODEL_MAX_BYTES, COMMAND_MODEL_MAX_LINES, WEB_MAX_BYTES,
     WEB_MAX_LINES,
 };
 
-pub(crate) const FULL_OUTPUT_PREFIX: &str = "Full output: ";
 const FULL_OUTPUT_ERROR_PREFIX: &str = "Full output could not be saved: ";
 
 const COMMAND_HEAD_LINES: usize = COMMAND_MAX_LINES / 2;

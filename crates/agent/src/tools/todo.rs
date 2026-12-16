@@ -1,29 +1,8 @@
-use serde::Deserialize;
 use serde_json::json;
 
 use super::registry::{ToolExecution, error_result};
+pub(super) use crate::shared::{TodoArgs, TodoStatus};
 use protocol::BuiltinToolName;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TodoStatus {
-    Pending,
-    InProgress,
-    Completed,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TodoItem {
-    pub(crate) content: String,
-    pub(crate) status: TodoStatus,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TodoArgs {
-    pub(crate) todos: Vec<TodoItem>,
-}
 
 impl TodoArgs {
     pub(crate) fn validate(self) -> Result<Self, ToolExecution> {

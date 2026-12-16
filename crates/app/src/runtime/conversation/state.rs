@@ -11,7 +11,6 @@ pub(super) struct ConversationState {
     pub(super) questions: Arc<agent::agent::UserQuestions>,
     pub(super) last_context_window: Option<u64>,
     pub(super) auto_resume: bool,
-    pub(super) closing: bool,
     pub(super) inspect_cancel: CancellationToken,
 }
 
@@ -23,7 +22,6 @@ impl ConversationState {
             questions: Arc::new(agent::agent::UserQuestions::default()),
             last_context_window,
             auto_resume: true,
-            closing: false,
             inspect_cancel: CancellationToken::new(),
         }
     }
@@ -52,11 +50,6 @@ impl ConversationState {
         self.inspect_cancel = CancellationToken::new();
     }
 
-    pub(super) fn mark_closing(&mut self) {
-        self.closing = true;
-        self.inspect_cancel.cancel();
-    }
-
     pub(super) fn has_work(
         &self,
         bash_tasks: &agent::tools::BashTasks,
@@ -74,7 +67,7 @@ impl ConversationState {
     }
 
     pub(super) fn has_pending_resume(&self, steering_inbox: &SteeringInboxHandle) -> bool {
-        self.auto_resume && !self.closing && !steering_inbox.is_empty()
+        self.auto_resume && !steering_inbox.is_empty()
     }
 
     pub(super) fn pause_background_resume(&mut self, steering_inbox: &SteeringInboxHandle) {

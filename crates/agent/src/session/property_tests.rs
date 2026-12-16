@@ -6,7 +6,9 @@ use proptest::prelude::*;
 use protocol::{ImageAttachment, ModelSelection, ProviderApiProtocol};
 use serde_json::json;
 
-use super::{CompactionEntry, LedgerRecord, SessionEntry, SessionStore, clearing, compaction, context};
+use super::{
+    CompactionEntry, LedgerRecord, RewindMessage, SessionEntry, SessionStore, clearing, compaction, context,
+};
 
 struct TempDir(PathBuf);
 
@@ -129,16 +131,12 @@ proptest! {
                 mgr.append_message_with_id(&format!("s{s_idx}_m{m_idx}"), msg, None, None).expect("append");
             }
             if rewind_first && s_idx == 0 {
-                let input = crate::agent::UserInput::from_uploads(
-                    "改写后的量子压缩测试".into(),
-                    vec![],
-                    vec![],
-                    vec![],
-                    mgr.data().cwd(),
-                    &home,
-                )
-                .expect("input");
-                mgr.rewind_before_message("s0_m0:text:0", "rw_0".into(), &input).expect("rewind");
+                let replacement = RewindMessage {
+                    message: Message::user("改写后的量子压缩测试"),
+                    display: None,
+                    images: Vec::new(),
+                };
+                mgr.rewind_before_message("s0_m0:text:0", "rw_0".into(), replacement).expect("rewind");
                 all_texts.push("改写后的量子压缩测试".into());
             }
             session_ids.push(sid.to_string());
@@ -400,16 +398,17 @@ proptest! {
             tail_id_to_size.insert(rid, size);
         }
 
-        let active = context::resolve_context_entries(mgr.data());
+        let active = context::ActiveTranscript::from_session(mgr.data());
         let empty = HashSet::new();
-        let pressure_ids = clearing::select_pressure_clearable_entry_ids(&active, &empty);
+        let clearable_ids = clearing::select_clearable_entry_ids(&active, &empty);
         let protected_start = all_clearable_ids.len().saturating_sub(5);
         let protected: HashSet<&str> = all_clearable_ids[protected_start..].iter().map(String::as_str).collect();
-        for id in &pressure_ids {
-            prop_assert!(!protected.contains(id.as_str()), "pressure clear breached recent-5 protection: {id}");
+        for id in &clearable_ids {
+            prop_assert!(!protected.contains(id.as_str()), "micro-clearing breached recent-5 protection: {id}");
         }
 
-        let current_tokens = context::context_token_estimate_for(&active, mgr.data(), Some(("p", "m")), &empty);
+        let current_tokens =
+            context::context_token_estimate_for(active.entries(), mgr.data(), Some(("p", "m")), &empty);
         let target_limit = (current_tokens * target_ratio_pct / 100).max(1);
         let overflow_ids =
             clearing::select_overflow_tail_clearable_entry_ids(mgr.data(), ("p", "m"), 0, target_limit);
@@ -522,8 +521,9 @@ proptest! {
                         mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
                 }
                 DagOp::AppendCompaction => {
-                    let active = context::resolve_context_entries(mgr.data());
+                    let active = context::ActiveTranscript::from_session(mgr.data());
                     if let Some(first_kept) = active
+                        .entries()
                         .iter()
                         .rev()
                         .find(|e| matches!(e, SessionEntry::Message { message: Message::User { .. }, .. }))
@@ -550,17 +550,13 @@ proptest! {
                 DagOp::MidTurnRewind(text) => {
                     if let Some(target_msg_id) = active_user_msg_ids.last().cloned() {
                         seq += 1;
-                        let input = crate::agent::UserInput::from_uploads(
-                            text,
-                            vec![],
-                            vec![],
-                            vec![],
-                            mgr.data().cwd(),
-                            &home,
-                        )
-                        .expect("rewind input");
+                        let replacement = RewindMessage {
+                            message: Message::user(text),
+                            display: None,
+                            images: Vec::new(),
+                        };
                         let item_id = super::text_item_id(&target_msg_id, 0);
-                        if mgr.rewind_before_message(&item_id, format!("turn_{seq}"), &input).is_ok() {
+                        if mgr.rewind_before_message(&item_id, format!("turn_{seq}"), replacement).is_ok() {
                             branches.push(mgr.data().entries().iter().map(|e| e.id().to_owned()).collect());
                             active_branch = branches.len() - 1;
                             active_user_msg_ids = mgr
@@ -628,8 +624,8 @@ proptest! {
                     }
                 }
             }
-            let active = context::resolve_context_entries(mgr.data());
-            verify_active_context_balanced_tool_calls(&active)?;
+            let active = context::ActiveTranscript::from_session(mgr.data());
+            verify_active_context_balanced_tool_calls(active.entries())?;
         }
     }
 }

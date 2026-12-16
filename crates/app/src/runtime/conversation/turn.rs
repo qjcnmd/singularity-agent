@@ -9,7 +9,7 @@ use protocol::{ModelSelection, TurnErrorDetail, TurnEvent, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
 use super::actor::ConversationResources;
-use super::{Command, Conversation, ConversationError, Mailbox, Operation};
+use super::{Command, Conversation, ConversationError, InspectPermit, Mailbox, Operation, SessionCommand};
 
 impl ConversationResources {
     pub(super) async fn run_single_turn(
@@ -46,7 +46,7 @@ impl ConversationResources {
         };
         let ReadyTurn { mut agent, started_at, context_window } = ready;
         let selection = operation.selection.clone();
-        let _ = mailbox.send(Command::Run(Box::new(move |actor| {
+        let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
             if actor.state.model == selection {
                 actor.state.last_context_window = Some(context_window);
             }
@@ -204,17 +204,8 @@ impl Conversation {
         &self,
         shutdown: &CancellationToken,
     ) -> Result<(), ConversationError> {
-        let cancelled = shutdown.clone();
-        let Some((cancel, context_window)) = self
-            .call(move |actor| {
-                if cancelled.is_cancelled() || actor.state.turn.is_busy() || actor.view.context.is_some() {
-                    return Ok(None);
-                }
-                if actor.state.closing {
-                    return Err(ConversationError::Busy);
-                }
-                Ok(Some((actor.state.inspect_cancel.clone(), actor.state.last_context_window)))
-            })
+        let Some(InspectPermit { cancel, context_window }) = self
+            .request(|reply| SessionCommand::BeginInspect { shutdown: shutdown.clone(), reply })
             .await??
         else {
             return Ok(());
@@ -242,17 +233,11 @@ impl Conversation {
                 )
             } => result,
         };
-        let shutdown = shutdown.clone();
-        self.ordered(move |actor, reply| {
-            let outcome =
-                if shutdown.is_cancelled() || actor.state.turn.is_busy() || actor.view.context.is_some() {
-                    Ok(())
-                } else if actor.state.closing || cancel.is_cancelled() {
-                    Err(ConversationError::Busy)
-                } else {
-                    result.map(|context| actor.publish_event(TurnEvent::ContextLoaded { context }))
-                };
-            let _ = reply.send(outcome);
+        self.request(|reply| SessionCommand::FinishInspect {
+            shutdown: shutdown.clone(),
+            cancel,
+            result,
+            reply,
         })
         .await?
     }

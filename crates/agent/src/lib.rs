@@ -6,4 +6,5 @@ pub mod message;
 mod property_tests;
 mod request_execution;
 pub mod session;
+mod shared;
 pub mod tools;

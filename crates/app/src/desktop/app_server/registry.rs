@@ -265,15 +265,12 @@ impl RegistryActor {
         let load_id = id.clone();
         self.run_job(
             async move {
-                let store = app.store.clone();
-                let (session, file_reads) = blocking(move || {
-                    let session = store.open_session(&load_id)?;
-                    let file_reads = agent::tools::FileReadTracker::hydrated(session.data());
-                    Ok((session, file_reads))
+                let prepare = Arc::clone(&app);
+                blocking(move || {
+                    let session = prepare.store.open_session(&load_id).map_err(storage_error)?;
+                    Ok(prepare.new_conversation(session))
                 })
                 .await
-                .map_err(storage_error)?;
-                Ok(app.new_conversation(session, file_reads))
             },
             move |actor, result: Result<Arc<Conversation>, RpcError>| {
                 if !matches!(actor.slots.get(&id), Some(SessionSlot::Opening(open)) if open.sequence == sequence)
@@ -339,9 +336,9 @@ impl RegistryActor {
         self.run_job(
             async move {
                 let prepare = Arc::clone(&app);
-                let manager = blocking(move || {
+                blocking(move || {
                     let workspace = prepare.workspace(&root)?;
-                    prepare
+                    let manager = prepare
                         .store
                         .create(
                             Path::new(&workspace.root),
@@ -349,10 +346,10 @@ impl RegistryActor {
                             params.selection,
                             params.disabled_modules,
                         )
-                        .map_err(storage_error)
+                        .map_err(storage_error)?;
+                    Ok(prepare.new_conversation(manager))
                 })
-                .await?;
-                Ok(app.new_conversation(manager, agent::tools::FileReadTracker::default()))
+                .await
             },
             move |actor, result: Result<Arc<Conversation>, RpcError>| {
                 actor.slots.remove(&id);

@@ -46,7 +46,7 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> Running : send_or_resume
     Idle --> Compacting : manual_compact
-    Running --> Compacting : auto_90pct_or_overflow
+    Running --> Compacting : auto_80pct_or_overflow
     Compacting --> Running : compacted_or_tail_cleared
     Running --> Stopping : cancel_token
     Compacting --> Stopping : cancel_token

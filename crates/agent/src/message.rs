@@ -1,20 +1,6 @@
-use crate::session::MessageDisplay;
+use crate::session::{MessageDisplay, user_visible_text};
 use crate::tools::ToolExecution;
 use model::{ContentBlock, Message};
-
-pub(crate) fn user_visible_text<'a>(
-    display: Option<&'a MessageDisplay>,
-    index: usize,
-    text: &'a str,
-) -> Option<&'a str> {
-    if index > 0 && app_core::skills::parse_injected_skill_name(text).is_some() {
-        return None;
-    }
-    Some(match display {
-        Some(MessageDisplay::User { display_text: Some(display), .. }) if index == 0 => display,
-        _ => text,
-    })
-}
 
 pub fn public_items(
     message: &Message,

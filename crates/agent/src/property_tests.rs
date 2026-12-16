@@ -6,18 +6,18 @@ use proptest::prelude::*;
 use protocol::ModelSelection;
 use serde_json::json;
 
-use crate::request_execution::{min_compaction_output_tokens, output_budget_tokens};
 use crate::session::compaction::{
     activated_skills_snapshot, plan_compaction_step, select_compactable_split, unfinished_todo_snapshot,
 };
 use crate::session::context::{
-    cleared_tool_result_ids, frame_compacted_summary, input_tokens, message_token_estimate, project_messages,
-    resolve_context_entries,
+    ActiveTranscript, cleared_tool_result_ids, frame_compacted_summary, input_tokens, message_token_estimate,
+    project_messages,
 };
 use crate::session::{
     BackgroundTask, CommandOutputSnapshot, CompactionEntry, LedgerRecord, ModelUsage, ProviderAttemptStatus,
     RequestObservation, RequestPurpose, SessionEntry, SessionManager, SessionMetadata, SessionStore,
 };
+use crate::shared::{min_compaction_output_tokens, output_budget_tokens};
 
 struct TempDir(PathBuf);
 
@@ -323,10 +323,11 @@ proptest! {
             }
 
             let data = manager.data();
-            let active_before = resolve_context_entries(data);
+            let transcript_before = ActiveTranscript::from_session(data);
+            let active_before = transcript_before.entries();
             let cleared_before = cleared_tool_result_ids(data);
             let Some((split_idx, first_kept_id)) =
-                select_compactable_split(&active_before, data, round.retain_tokens, ("p", "m"), &cleared_before)
+                select_compactable_split(&transcript_before, data, round.retain_tokens, ("p", "m"), &cleared_before)
             else {
                 prop_assert!(round.retain_tokens > 0, "retain_tokens == 0 with >= 2 units must not skip split");
                 continue;
@@ -355,7 +356,7 @@ proptest! {
             assert_balanced_tool_calls(&project_messages(kept, &cleared_before));
 
             let model = ModelConfigurationSnapshot { max_context_tokens: 4_000, max_output_tokens: 512 };
-            let total_input = input_tokens(data, &active_before, ("p", "m"), 400, &cleared_before);
+            let total_input = input_tokens(data, &transcript_before, ("p", "m"), 400, &cleared_before);
             let overflow = (round.retain_tokens == 0 && total_input >= 2_400).then_some(total_input);
             match plan_compaction_step(data, round.retain_tokens, ("p", "m"), 400, 300, model, overflow) {
                 Ok(Some(step)) => {
@@ -386,7 +387,8 @@ proptest! {
                 )
                 .expect("append compaction entry");
 
-            let active_after = resolve_context_entries(manager.data());
+            let transcript_after = ActiveTranscript::from_session(manager.data());
+            let active_after = transcript_after.entries();
             prop_assert_eq!(active_after[0].id(), compact_id.as_str());
             prop_assert!(
                 active_after[1..].iter().all(|e| matches!(e, SessionEntry::Message { .. })),
@@ -394,7 +396,7 @@ proptest! {
             );
             let actual_kept_ids: Vec<String> = active_after[1..].iter().map(|e| e.id().to_owned()).collect();
             prop_assert_eq!(actual_kept_ids, expected_kept_ids);
-            assert_balanced_tool_calls(&project_messages(&active_after, &cleared_tool_result_ids(manager.data())));
+            assert_balanced_tool_calls(&project_messages(active_after, &cleared_tool_result_ids(manager.data())));
         }
 
         prop_assert!(split_hits > 0, "compaction case must exercise select_compactable_split");
@@ -442,16 +444,21 @@ proptest! {
         plain_mgr.append_message_with_id("a1", without_thinking, None, None).expect("append plain a1");
 
         let empty_cleared = HashSet::new();
-        let before_u2 =
-            input_tokens(mgr.data(), &resolve_context_entries(mgr.data()), ("pa", "ma"), 300, &empty_cleared);
+        let before_u2 = input_tokens(
+            mgr.data(),
+            &ActiveTranscript::from_session(mgr.data()),
+            ("pa", "ma"),
+            300,
+            &empty_cleared,
+        );
         prop_assert!(before_u2 >= reported_total, "calibrated estimate must adopt real usage");
 
         mgr.append_record(LedgerRecord::OperationStarted).expect("append turn boundary");
         mgr.append_message_with_id("u2", Message::user(turn2_user.as_str()), None, None).expect("u2");
         plain_mgr.append_message_with_id("u2", Message::user(turn2_user.as_str()), None, None).expect("u2");
 
-        let active = resolve_context_entries(mgr.data());
-        let plain_active = resolve_context_entries(plain_mgr.data());
+        let active = ActiveTranscript::from_session(mgr.data());
+        let plain_active = ActiveTranscript::from_session(plain_mgr.data());
         let calibrated = input_tokens(mgr.data(), &active, ("pa", "ma"), 300, &empty_cleared);
         prop_assert!(calibrated > before_u2, "new user tail must increase calibrated estimate");
         prop_assert_eq!(
@@ -467,8 +474,13 @@ proptest! {
 
         let cp = CompactionEntry { summary: "s".into(), first_kept_entry_id: Some("u2".into()) };
         mgr.append_compaction_with_id("cp", cp).expect("append compaction");
-        let after_cp =
-            input_tokens(mgr.data(), &resolve_context_entries(mgr.data()), ("pa", "ma"), 300, &empty_cleared);
+        let after_cp = input_tokens(
+            mgr.data(),
+            &ActiveTranscript::from_session(mgr.data()),
+            ("pa", "ma"),
+            300,
+            &empty_cleared,
+        );
         prop_assert!(after_cp < reported_total && after_cp > 300, "checkpoint must truncate stale usage");
     }
 
@@ -515,7 +527,8 @@ proptest! {
             "replacement".into(), vec![], vec![], vec![],
             mgr.data().cwd(), &tmp.0,
         ).expect("build replacement");
-        mgr.rewind_before_message(&target_id, "edit_turn".into(), &input).expect("rewind succeeds");
+        mgr.rewind_before_message(&target_id, "edit_turn".into(), input.into_rewind_message())
+            .expect("rewind succeeds");
         let edited_id = mgr.data().entries().last().expect("replacement is saved").id().to_owned();
         drop(mgr);
         drop(store);
@@ -595,7 +608,7 @@ proptest! {
                         .collect();
                     if let Some(target) = users.get(pick % users.len().max(1)) {
                         let input = crate::agent::UserInput::from_uploads(text, vec![], vec![], vec![], mgr.data().cwd(), &tmp.0).expect("input");
-                        mgr.rewind_before_message(&format!("{target}:text:0"), format!("edit_{step}"), &input).expect("rewind");
+                        mgr.rewind_before_message(&format!("{target}:text:0"), format!("edit_{step}"), input.into_rewind_message()).expect("rewind");
                     }
                 }
                 DagOp::SwitchSibling { branch_pick, sibling_pick } => {
@@ -777,8 +790,8 @@ proptest! {
         }
         mgr.append_message_with_id("u_tail", Message::user("tail"), None, None).expect("u_tail");
 
-        let active = resolve_context_entries(mgr.data());
-        let split_idx = active.len() - 1;
+        let active = ActiveTranscript::from_session(mgr.data());
+        let split_idx = active.entries().len() - 1;
         let todo_snap = unfinished_todo_snapshot(mgr.data(), &active, split_idx);
         prop_assert!(
             todo_snap.as_deref().is_some_and(|s| s.contains("- [in_progress] pending step")),

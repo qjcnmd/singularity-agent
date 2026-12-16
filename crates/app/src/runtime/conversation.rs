@@ -7,14 +7,13 @@ mod turn;
 mod view;
 
 use self::actor::{ConversationResources, SessionActor};
-use self::state::TurnLifecycle;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent::agent::{SessionHandles, SteeringInboxHandle, UserInput};
-use agent::session::{SavedImage, SessionError, SessionWriter};
+use agent::session::{SessionError, SessionWriter};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -22,9 +21,87 @@ use crate::desktop::stream_hub::StreamHub;
 
 type Action = Box<dyn FnOnce(&mut SessionActor) + Send>;
 
+struct InspectPermit {
+    cancel: CancellationToken,
+    context_window: Option<u64>,
+}
+
+enum SessionCommand {
+    Status {
+        reply: oneshot::Sender<protocol::SessionStatus>,
+    },
+    StartInitial {
+        input: UserInput,
+        reply: oneshot::Sender<Result<protocol::SessionStartResult, ConversationError>>,
+    },
+    Read {
+        reply: oneshot::Sender<Result<protocol::SessionReadResult, SessionError>>,
+    },
+    AnswerQuestion {
+        item_id: String,
+        answers: Vec<protocol::UserQuestionAnswer>,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    Abort {
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    Submit {
+        input: UserInput,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    Compact {
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    Rename {
+        name: String,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    UpdateSettings {
+        selection: protocol::ModelSelection,
+        context_window: u64,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    InvalidatePrefix,
+    Rewind {
+        message_id: String,
+        message: protocol::MessageInput,
+        keep_image_ids: Vec<String>,
+        reply: oneshot::Sender<Result<Box<protocol::SessionReadResult>, ConversationError>>,
+    },
+    SwitchBranch {
+        entry_id: String,
+        reply: oneshot::Sender<Result<protocol::SessionReadResult, ConversationError>>,
+    },
+    StopBackgroundTask {
+        task_id: String,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    BeginInspect {
+        shutdown: CancellationToken,
+        reply: oneshot::Sender<Result<Option<InspectPermit>, ConversationError>>,
+    },
+    FinishInspect {
+        shutdown: CancellationToken,
+        cancel: CancellationToken,
+        result: Result<Vec<protocol::ContextModule>, ConversationError>,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
+    TryMarkClosingIfIdle {
+        reply: oneshot::Sender<bool>,
+    },
+    ClearClosing {
+        reply: oneshot::Sender<()>,
+    },
+    Shutdown {
+        exit: bool,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
+    },
+}
+
 enum Command {
-    Run(Action),
-    Ordered(Action),
+    Domain(SessionCommand),
+    Internal(Action),
+    InternalOrdered(Action),
 }
 
 type Mailbox = mpsc::UnboundedSender<Command>;
@@ -68,11 +145,7 @@ pub(crate) struct ConversationContext {
 }
 
 impl Conversation {
-    pub(crate) fn new(
-        session: agent::session::SessionManager,
-        file_reads: agent::tools::FileReadTracker,
-        context: ConversationContext,
-    ) -> Arc<Self> {
+    pub(crate) fn new(session: agent::session::SessionManager, context: ConversationContext) -> Arc<Self> {
         let initial_revision = context.hub.revision();
         let data = session.data();
         let model = data.latest_selection().clone();
@@ -87,13 +160,17 @@ impl Conversation {
         let steering_inbox = SteeringInboxHandle::default();
         let (mailbox, receiver) = mpsc::unbounded_channel();
         let updates = mailbox.downgrade();
+        let completion_inbox = steering_inbox.clone();
         let bash_tasks = agent::tools::BashTasks::new(
             writer.clone(),
-            steering_inbox.clone(),
+            Arc::new(move |task_id| {
+                completion_inbox.enqueue(agent::agent::QueuedInput::background(task_id));
+            }),
             Arc::new(move |update| {
                 if let Some(mailbox) = updates.upgrade() {
-                    let _ =
-                        mailbox.send(Command::Run(Box::new(move |actor| actor.on_background_update(update))));
+                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+                        actor.on_background_update(update);
+                    })));
                 }
             }),
         );
@@ -103,8 +180,10 @@ impl Conversation {
             mcp: context.mcp,
             prefix_cache: Arc::new(agent::agent::PrefixCache::default()),
             bash_tasks,
-            file_reads: Arc::new(file_reads),
+            file_reads: Arc::new(agent::tools::FileReadTracker::default()),
+            steering_inbox: steering_inbox.clone(),
         };
+        handles.session.with_sync(|writer| handles.sync_after_branch_change(writer.data()));
         let resources = Arc::new(ConversationResources {
             cwd: cwd.clone(),
             disabled_modules,
@@ -139,7 +218,7 @@ impl Conversation {
     }
 
     pub(crate) async fn status(&self) -> Result<protocol::SessionStatus, ConversationError> {
-        self.call(|actor| actor.status()).await
+        self.request(|reply| SessionCommand::Status { reply }).await
     }
 
     pub(crate) fn start_initial(
@@ -147,15 +226,12 @@ impl Conversation {
         input: UserInput,
     ) -> oneshot::Receiver<Result<protocol::SessionStartResult, ConversationError>> {
         let (reply, response) = oneshot::channel();
-        let _ = self.mailbox.send(Command::Run(Box::new(move |actor| {
-            let result = actor.start(input).map(|()| actor.start_result());
-            let _ = reply.send(result);
-        })));
+        let _ = self.mailbox.send(Command::Domain(SessionCommand::StartInitial { input, reply }));
         response
     }
 
     pub(crate) async fn read(&self) -> Result<protocol::SessionReadResult, SessionError> {
-        self.ordered(SessionActor::read)
+        self.request(|reply| SessionCommand::Read { reply })
             .await
             .map_err(|error| SessionError::InvalidSession(error.to_string()))?
     }
@@ -169,50 +245,25 @@ impl Conversation {
         )
     }
 
-    pub(crate) async fn saved_images(&self, image_ids: &[String]) -> Result<Vec<SavedImage>, SessionError> {
-        if image_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let image_ids = image_ids.to_vec();
-        self.resources
-            .handles
-            .session
-            .read_async(move |data| image_ids.iter().map(|id| data.image_attachment(id)).collect())
-            .await
-    }
-
     pub(crate) async fn answer_question(
         &self,
         item_id: &str,
         answers: Vec<protocol::UserQuestionAnswer>,
     ) -> Result<(), ConversationError> {
         let item_id = item_id.to_owned();
-        self.call(move |actor| match &actor.state.turn {
-            TurnLifecycle::Running { token, .. } if !token.is_cancelled() => {
-                actor.state.questions.answer(&item_id, answers).map_err(ConversationError::Message)
-            }
-            _ => Err(ConversationError::Message("该任务已停止等待回答。".into())),
-        })
-        .await?
+        self.request(|reply| SessionCommand::AnswerQuestion { item_id, answers, reply }).await?
     }
 
     pub(crate) async fn abort(&self) -> Result<(), ConversationError> {
-        self.call(SessionActor::abort).await?
+        self.request(|reply| SessionCommand::Abort { reply }).await?
     }
 
     pub(crate) async fn start(&self, input: UserInput) -> Result<(), ConversationError> {
-        let (reply, response) = oneshot::channel();
-        self.mailbox
-            .send(Command::Run(Box::new(move |actor| actor.submit(input, reply))))
-            .map_err(|_| ConversationError::Busy)?;
-        response.await.map_err(|_| ConversationError::Busy)?
+        self.request(|reply| SessionCommand::Submit { input, reply }).await?
     }
 
     pub(crate) async fn compact(&self) -> Result<(), ConversationError> {
-        self.ordered(|actor, reply| {
-            let _ = reply.send(actor.compact());
-        })
-        .await?
+        self.request(|reply| SessionCommand::Compact { reply }).await?
     }
 
     pub(crate) async fn rename(&self, name: &str) -> Result<(), ConversationError> {
@@ -220,7 +271,7 @@ impl Conversation {
         if name.is_empty() {
             return Err(ConversationError::Message("任务名称不能为空。".into()));
         }
-        self.ordered(move |actor, reply| actor.rename(name, reply)).await?
+        self.request(|reply| SessionCommand::Rename { name, reply }).await?
     }
 
     pub(crate) async fn update_settings(
@@ -237,26 +288,27 @@ impl Conversation {
         })
         .await
         .expect("model validation completes while the runtime is running")?;
-        self.ordered(move |actor, reply| actor.update_settings(selection, context_window, reply))
+        self.request(|reply| SessionCommand::UpdateSettings { selection, context_window, reply })
             .await?
     }
 
     pub(crate) fn invalidate_prefix(&self) {
-        self.resources.handles.prefix_cache.invalidate();
-        let _ = self.mailbox.send(Command::Run(Box::new(|actor| {
-            actor.view.context = None;
-            actor.state.cancel_inspect();
-        })));
+        let _ = self.mailbox.send(Command::Domain(SessionCommand::InvalidatePrefix));
     }
 
     pub(crate) async fn rewind(
         &self,
-        message_id: &str,
-        input: &UserInput,
+        message_id: String,
+        message: protocol::MessageInput,
+        keep_image_ids: Vec<String>,
     ) -> Result<Box<protocol::SessionReadResult>, ConversationError> {
-        let message_id = message_id.to_owned();
-        let input = input.clone();
-        self.ordered(move |actor, reply| actor.rewind(message_id, input, reply)).await?
+        self.request(|reply| SessionCommand::Rewind {
+            message_id,
+            message,
+            keep_image_ids,
+            reply,
+        })
+        .await?
     }
 
     pub(crate) async fn switch_branch(
@@ -264,20 +316,22 @@ impl Conversation {
         entry_id: &str,
     ) -> Result<protocol::SessionReadResult, ConversationError> {
         let entry_id = entry_id.to_owned();
-        self.ordered(move |actor, reply| actor.switch_branch(entry_id, reply)).await?
+        self.request(|reply| SessionCommand::SwitchBranch { entry_id, reply }).await?
+    }
+
+    pub(crate) async fn stop_background_task(&self, task_id: &str) -> Result<(), ConversationError> {
+        let task_id = task_id.to_owned();
+        self.request(|reply| SessionCommand::StopBackgroundTask { task_id, reply }).await?
     }
 
     pub(crate) async fn try_mark_closing_if_idle(&self) -> bool {
-        self.call(SessionActor::try_mark_closing_if_idle).await.unwrap_or(false)
+        self.request(|reply| SessionCommand::TryMarkClosingIfIdle { reply })
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) async fn clear_closing(&self) {
-        let _ = self
-            .call(|actor| {
-                actor.state.closing = false;
-                actor.state.inspect_cancel = CancellationToken::new();
-            })
-            .await;
+        let _ = self.request(|reply| SessionCommand::ClearClosing { reply }).await;
     }
 
     pub(crate) async fn quiesce(&self) -> Result<(), ConversationError> {
@@ -294,9 +348,7 @@ impl Conversation {
         let (reply, response) = oneshot::channel();
         if self
             .mailbox
-            .send(Command::Run(Box::new(move |actor| {
-                actor.request_shutdown(exit, Some(reply));
-            })))
+            .send(Command::Domain(SessionCommand::Shutdown { exit, reply: Some(reply) }))
             .is_err()
         {
             return Ok(());
@@ -304,37 +356,18 @@ impl Conversation {
         response.await.map_err(|_| ConversationError::Busy)?.map_err(ConversationError::Message)
     }
 
-    pub(crate) fn bash_tasks(&self) -> &Arc<agent::tools::BashTasks> {
-        &self.resources.handles.bash_tasks
-    }
-
-    async fn call<T: Send + 'static>(
+    async fn request<T>(
         &self,
-        apply: impl FnOnce(&mut SessionActor) -> T + Send + 'static,
+        build: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
     ) -> Result<T, ConversationError> {
         let (reply, response) = oneshot::channel();
-        self.mailbox
-            .send(Command::Run(Box::new(move |actor| {
-                let _ = reply.send(apply(actor));
-            })))
-            .map_err(|_| ConversationError::Busy)?;
-        response.await.map_err(|_| ConversationError::Busy)
-    }
-
-    async fn ordered<T: Send + 'static>(
-        &self,
-        apply: impl FnOnce(&mut SessionActor, oneshot::Sender<T>) + Send + 'static,
-    ) -> Result<T, ConversationError> {
-        let (reply, response) = oneshot::channel();
-        self.mailbox
-            .send(Command::Ordered(Box::new(move |actor| apply(actor, reply))))
-            .map_err(|_| ConversationError::Busy)?;
+        self.mailbox.send(Command::Domain(build(reply))).map_err(|_| ConversationError::Busy)?;
         response.await.map_err(|_| ConversationError::Busy)
     }
 }
 
 impl Drop for Conversation {
     fn drop(&mut self) {
-        let _ = self.mailbox.send(Command::Run(Box::new(|actor| actor.request_shutdown(true, None))));
+        let _ = self.mailbox.send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: None }));
     }
 }

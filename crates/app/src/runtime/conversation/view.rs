@@ -92,30 +92,36 @@ impl SessionActor {
         &mut self,
         reply: tokio::sync::oneshot::Sender<Result<SessionReadResult, SessionError>>,
     ) {
+        self.read_attempt(reply, 0);
+    }
+
+    fn read_attempt(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<Result<SessionReadResult, SessionError>>,
+        attempt: u8,
+    ) {
+        const MAX_READ_RETRIES: u8 = 2;
+
         if reply.is_closed() {
             return;
         }
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
         self.workers.spawn_blocking(move || {
-            let (leaf, latest_context, history) = resources.handles.session.with_sync(|writer| {
+            let (version, latest_context, history) = resources.handles.session.with_sync(|writer| {
+                let version = writer.ledger_version();
                 let data = writer.data();
-                let leaf = data.entries().last().map(|entry| entry.id().to_owned());
                 let latest_context = crate::runtime::history::latest_context_usage(data.entries());
                 let history = resources.history_cache.lock().expect("history cache lock poisoned").sync(data);
-                (leaf, latest_context, history)
+                (version, latest_context, history)
             });
-            let _ = mailbox.send(Command::Ordered(Box::new(move |actor| {
-                let is_fresh = actor
-                    .resources
-                    .handles
-                    .session
-                    .try_with_data(|data| {
-                        data.entries().last().map(agent::session::SessionEntry::id) == leaf.as_deref()
-                    })
-                    .unwrap_or(false);
-                if !is_fresh {
-                    actor.read(reply);
+            let _ = mailbox.send(Command::InternalOrdered(Box::new(move |actor| {
+                if reply.is_closed() {
+                    return;
+                }
+                let is_fresh = actor.resources.handles.session.ledger_version() == version;
+                if !is_fresh && attempt < MAX_READ_RETRIES {
+                    actor.read_attempt(reply, attempt + 1);
                     return;
                 }
                 let context_usage = latest_context

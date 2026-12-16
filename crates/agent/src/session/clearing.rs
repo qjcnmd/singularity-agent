@@ -1,12 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use model::{ContentBlock, Message, ModelToolCall};
 use protocol::BuiltinToolName;
 
-use super::context::{context_token_estimate_for, resolve_context_entries};
+use super::context::{ActiveTranscript, PairedEntry, context_token_estimate_for, iter_paired_entries};
 use super::format::{LedgerRecord, Result as SessionResult, SessionEntry};
 use super::ledger::{ProviderAttemptStatus, RequestPurpose};
 use super::manager::{SessionData, SessionManager};
+use crate::shared::{FULL_OUTPUT_PREFIX, is_clearable_tool};
 
 const IDLE_CLEAR_THRESHOLD_SECS: i64 = 600;
 const KEEP_RECENT_CLEARABLE_RESULTS: usize = 5;
@@ -76,17 +77,15 @@ fn cleared_entry_placeholder(text: &str, is_background: bool) -> String {
     let body = match text
         .lines()
         .rev()
-        .find_map(|line| line.strip_prefix(crate::tools::FULL_OUTPUT_PREFIX))
+        .find_map(|line| line.strip_prefix(FULL_OUTPUT_PREFIX))
         .map(str::trim)
         .filter(|path| !path.is_empty())
     {
         Some(path) if is_background => format!(
-            "[Old background task output cleared to free context; use read on the file if needed. {}{path}]",
-            crate::tools::FULL_OUTPUT_PREFIX
+            "[Old background task output cleared to free context; use read on the file if needed. {FULL_OUTPUT_PREFIX}{path}]",
         ),
         Some(path) => format!(
-            "[Old tool result cleared to free context; use read on the file if needed. {}{path}]",
-            crate::tools::FULL_OUTPUT_PREFIX
+            "[Old tool result cleared to free context; use read on the file if needed. {FULL_OUTPUT_PREFIX}{path}]",
         ),
         None if is_background => CLEARED_BACKGROUND_PLACEHOLDER.to_string(),
         None => CLEARED_RESULT_PLACEHOLDER.to_string(),
@@ -205,7 +204,7 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
     let spill_path = text
         .lines()
         .rev()
-        .find_map(|line| line.strip_prefix(crate::tools::FULL_OUTPUT_PREFIX))
+        .find_map(|line| line.strip_prefix(FULL_OUTPUT_PREFIX))
         .map(str::trim)
         .filter(|path| !path.is_empty());
     let Some(call) = call else {
@@ -224,8 +223,7 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
             let status = infer_bash_status(text, is_error);
             if let Some(path) = spill_path {
                 format!(
-                    "[Cleared bash({cmd}, {status}, {size}); re-run or read file if needed. {}{path}]",
-                    crate::tools::FULL_OUTPUT_PREFIX
+                    "[Cleared bash({cmd}, {status}, {size}); re-run or read file if needed. {FULL_OUTPUT_PREFIX}{path}]",
                 )
             } else {
                 format!("[Cleared bash({cmd}, {status}, {size}); re-run if needed]")
@@ -275,8 +273,7 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
                 .unwrap_or_default();
             if let Some(path) = spill_path {
                 format!(
-                    "[Cleared {other}({hint}{size}); use read on file if needed. {}{path}]",
-                    crate::tools::FULL_OUTPUT_PREFIX
+                    "[Cleared {other}({hint}{size}); use read on file if needed. {FULL_OUTPUT_PREFIX}{path}]",
                 )
             } else {
                 format!("[Cleared {other}({hint}{size}); re-run if needed]")
@@ -348,33 +345,20 @@ pub(crate) fn is_session_idle_cold(session: &SessionData, now_iso: &str) -> bool
 
 fn collect_clearable_candidates<'a>(entries: &[&'a SessionEntry]) -> Vec<(&'a str, &'a Message)> {
     let mut candidates: Vec<(&str, &Message)> = Vec::new();
-    let mut remaining = entries.iter().copied().peekable();
-    while let Some(entry) = remaining.next() {
-        let SessionEntry::Message { id, message, .. } = entry else {
-            continue;
-        };
-        if is_background_task_notification(message) || user_injected_skill_bytes(message) > 0 {
-            candidates.push((id.as_str(), message));
-            continue;
-        }
-        let mut calls = message.tool_calls().peekable();
-        if calls.peek().is_none() {
-            continue;
-        }
-        let call_names: HashMap<&str, &str> =
-            calls.map(|call| (call.tool_call_id.as_str(), call.tool_name.as_str())).collect();
-        while let Some(SessionEntry::Message {
-            id,
-            message: result @ Message::ToolResult { tool_call_id, .. },
-            ..
-        }) = remaining.peek().copied()
-        {
-            remaining.next();
-            if call_names
-                .get(tool_call_id.as_str())
-                .is_some_and(|name| crate::tools::is_clearable_tool(name))
+    for item in iter_paired_entries(entries.iter().copied()) {
+        match item {
+            PairedEntry::Single(SessionEntry::Message { id, message, .. })
+                if is_background_task_notification(message) || user_injected_skill_bytes(message) > 0 =>
             {
-                candidates.push((id.as_str(), result));
+                candidates.push((id.as_str(), message));
+            }
+            PairedEntry::Single(_) => {}
+            PairedEntry::ToolBatch { results, .. } => {
+                for res in results {
+                    if res.call.is_some_and(|call| is_clearable_tool(&call.tool_name)) {
+                        candidates.push((res.entry.id(), res.message));
+                    }
+                }
             }
         }
     }
@@ -389,11 +373,11 @@ fn is_large_clearable(message: &Message) -> bool {
     }
 }
 
-pub(crate) fn select_pressure_clearable_entry_ids(
-    active: &[&SessionEntry],
+pub(crate) fn select_clearable_entry_ids(
+    transcript: &ActiveTranscript<'_>,
     already_cleared: &HashSet<&str>,
 ) -> Vec<String> {
-    let candidates = collect_clearable_candidates(active);
+    let candidates = collect_clearable_candidates(transcript.entries());
     let eligible_end = candidates.len().saturating_sub(KEEP_RECENT_CLEARABLE_RESULTS);
     candidates[..eligible_end]
         .iter()
@@ -406,9 +390,9 @@ fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &str) -> Vec<
     if !is_session_idle_cold(session, now_iso) {
         return Vec::new();
     }
-    let active = resolve_context_entries(session);
+    let transcript = ActiveTranscript::from_session(session);
     let already_cleared = cleared_tool_result_ids(session);
-    select_pressure_clearable_entry_ids(&active, &already_cleared)
+    select_clearable_entry_ids(&transcript, &already_cleared)
 }
 
 /// Extreme overflow fallback: when the final balanced unit alone exceeds the budget,
@@ -419,13 +403,14 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
     definition_tokens: u64,
     target_input_limit: u64,
 ) -> Vec<String> {
-    let active = resolve_context_entries(session);
-    let units = super::compaction::balanced_units(&active);
+    let transcript = ActiveTranscript::from_session(session);
+    let active = transcript.entries();
+    let units = super::compaction::balanced_units(&transcript);
     let Some(last_unit) = units.last() else {
         return Vec::new();
     };
     let already_cleared = cleared_tool_result_ids(session);
-    let current_tokens = context_token_estimate_for(&active, session, Some(identity), &already_cleared)
+    let current_tokens = context_token_estimate_for(active, session, Some(identity), &already_cleared)
         .saturating_add(definition_tokens);
     if current_tokens <= target_input_limit {
         return Vec::new();
@@ -451,7 +436,7 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
         selected.push(id.to_owned());
         let estimated = estimate_tokens_after_clearing(
             session,
-            &active,
+            active,
             identity,
             definition_tokens,
             &already_cleared,
@@ -468,7 +453,7 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
     selected
 }
 
-pub(crate) fn estimate_tokens_after_clearing(
+fn estimate_tokens_after_clearing(
     session: &SessionData,
     entries: &[&SessionEntry],
     identity: (&str, &str),
