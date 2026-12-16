@@ -20,24 +20,12 @@ const MCP_PREFIX: &str = "mcp:";
 
 const MCP_SUMMARY_MAX_CHARS: usize = 120;
 
-const STATIC_BUILTIN_TOOLS: [BuiltinToolName; 8] = [
-    BuiltinToolName::Bash,
-    BuiltinToolName::Edit,
-    BuiltinToolName::Write,
-    BuiltinToolName::Read,
-    BuiltinToolName::Grep,
-    BuiltinToolName::Glob,
-    BuiltinToolName::Todo,
-    BuiltinToolName::AskUserQuestion,
-];
-
 enum BuiltinRegistration {
     Static {
         module_id: &'static str,
         detail: &'static str,
         locked: bool,
         interactive_only: bool,
-        build: fn() -> tools::BuiltinTool,
     },
     DynamicGroup,
 }
@@ -49,56 +37,48 @@ fn builtin_registration(name: BuiltinToolName) -> BuiltinRegistration {
             detail: "在工作目录执行命令与管理后台任务",
             locked: true,
             interactive_only: false,
-            build: tools::bash_tool,
         },
         BuiltinToolName::Edit => BuiltinRegistration::Static {
             module_id: "edit",
             detail: "精确替换文本文件内容",
             locked: false,
             interactive_only: false,
-            build: tools::edit_tool,
         },
         BuiltinToolName::Write => BuiltinRegistration::Static {
             module_id: "write",
             detail: "创建或覆盖写入文本文件",
             locked: false,
             interactive_only: false,
-            build: tools::write_tool,
         },
         BuiltinToolName::Read => BuiltinRegistration::Static {
             module_id: "read",
             detail: "读取文本、图片或目录",
             locked: false,
             interactive_only: false,
-            build: tools::read_tool,
         },
         BuiltinToolName::Grep => BuiltinRegistration::Static {
             module_id: "grep",
             detail: "在工作区搜索文件内容",
             locked: false,
             interactive_only: false,
-            build: tools::grep_tool,
         },
         BuiltinToolName::Glob => BuiltinRegistration::Static {
             module_id: "glob",
             detail: "按通配符查找工作区文件",
             locked: false,
             interactive_only: false,
-            build: tools::glob_tool,
         },
         BuiltinToolName::Todo => BuiltinRegistration::Static {
             module_id: "todo",
             detail: "管理多步骤任务待办清单",
             locked: false,
             interactive_only: true,
-            build: tools::todo_tool,
         },
         BuiltinToolName::AskUserQuestion => BuiltinRegistration::Static {
             module_id: "ask-user-question",
             detail: "向用户提问",
             locked: false,
             interactive_only: true,
-            build: tools::question_tool,
         },
         BuiltinToolName::WebSearch
         | BuiltinToolName::WebFetch
@@ -109,8 +89,8 @@ fn builtin_registration(name: BuiltinToolName) -> BuiltinRegistration {
 }
 
 fn mcp_proxy_tokens() -> u64 {
-    let schema = tools::mcp_schema_schema();
-    let call = tools::mcp_call_schema();
+    let schema = tools::tool_schema(BuiltinToolName::McpSchema);
+    let call = tools::tool_schema(BuiltinToolName::McpCall);
     estimate_tool_tokens([&schema, &call])
 }
 
@@ -153,15 +133,15 @@ fn mcp_module_id(server_id: &str) -> String {
     format!("{MCP_PREFIX}{server_id}")
 }
 
-struct ModuleInputs<'a> {
-    cwd: &'a str,
-    instructions: Vec<InstructionFile>,
-    skills: SkillCatalog,
-    mcp: McpDiscovery,
-    web: Option<Arc<model::WebSearchAccess>>,
-    context_window: Option<u64>,
-    interactive_ui: bool,
-    disabled: &'a [String],
+pub(super) struct ModuleInputs<'a> {
+    pub(super) cwd: &'a str,
+    pub(super) instructions: Vec<InstructionFile>,
+    pub(super) skills: SkillCatalog,
+    pub(super) mcp: McpDiscovery,
+    pub(super) web: Option<Arc<model::WebSearchAccess>>,
+    pub(super) context_window: Option<u64>,
+    pub(super) interactive_ui: bool,
+    pub(super) disabled: &'a [String],
 }
 
 pub(crate) struct Assembly {
@@ -200,7 +180,7 @@ impl Collector<'_> {
     }
 }
 
-fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
+pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     let ModuleInputs {
         cwd,
         instructions,
@@ -254,14 +234,12 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
 
-    let mut enabled_tools = std::collections::HashSet::with_capacity(STATIC_BUILTIN_TOOLS.len());
-    for name in STATIC_BUILTIN_TOOLS {
+    for &name in BuiltinToolName::ALL {
         let BuiltinRegistration::Static {
             module_id,
             detail,
             locked,
             interactive_only,
-            build,
         } = builtin_registration(name)
         else {
             continue;
@@ -269,14 +247,13 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         if interactive_only && !interactive_ui {
             continue;
         }
-        let tool = build();
-        let tokens = estimate_tool_tokens([&tool.0]);
-        if collector.push(module_id, ContextGroup::Tools, &tool.0.name, detail.into(), tokens, locked) {
-            enabled_tools.insert(name);
-            registry.add_builtin([tool]);
+        let schema = tools::tool_schema(name);
+        let tokens = estimate_tool_tokens([&schema]);
+        if collector.push(module_id, ContextGroup::Tools, &schema.name, detail.into(), tokens, locked) {
+            registry.enable_static(name);
         }
     }
-    let has = |name: BuiltinToolName| enabled_tools.contains(&name);
+    let has = |name: BuiltinToolName| registry.is_enabled(name);
     if has(BuiltinToolName::Read) && has(BuiltinToolName::Edit) && has(BuiltinToolName::Write) {
         tool_guidelines.push(
             "Prefer read/edit/write over bash cat/sed/python heredocs for routine file inspection and edits (use edit for targeted changes, write for new files or full rewrites).",
@@ -300,8 +277,8 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     }
 
     if let Some(access) = web {
-        let search_schema = tools::web_search_schema();
-        let fetch_schema = tools::web_fetch_schema();
+        let search_schema = tools::tool_schema(BuiltinToolName::WebSearch);
+        let fetch_schema = tools::tool_schema(BuiltinToolName::WebFetch);
         let web_tokens = estimate_tool_tokens([&search_schema, &fetch_schema]);
         if collector.push(
             WEB_MODULE_ID,
@@ -320,7 +297,8 @@ fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
 
     let skill_budget = app_core::skills::skill_catalog_budget_tokens(context_window);
     let skill_prompt = skills.prompt_with_budget(skill_budget);
-    let skill_tokens = estimate_tokens_of(&skill_prompt) + estimate_tool_tokens([&tools::skill_schema()]);
+    let skill_tokens = estimate_tokens_of(&skill_prompt)
+        + estimate_tool_tokens([&tools::tool_schema(BuiltinToolName::Skill)]);
     let skill_detail = if skill_prompt.is_empty() {
         "没有可公布给模型的技能".to_string()
     } else {

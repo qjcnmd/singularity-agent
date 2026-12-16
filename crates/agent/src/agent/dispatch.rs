@@ -7,25 +7,25 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const MAX_PARALLEL_TOOLS: usize = 8;
-pub(super) const QUESTION_SKIP_MESSAGE: &str =
+const MAX_PARALLEL_TOOLS: usize = 8;
+const QUESTION_SKIP_MESSAGE: &str =
     "Skipped because ask_user_question was just answered; inspect the user's answer before continuing.";
-pub(super) const BASH_YIELD_SKIP_MESSAGE: &str = "Skipped because an earlier bash command yielded to the background; wait for it to finish or inspect its status before continuing.";
+const BASH_YIELD_SKIP_MESSAGE: &str = "Skipped because an earlier bash command yielded to the background; wait for it to finish or inspect its status before continuing.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BatchBarrier {
+enum BatchBarrier {
     None,
     BashYielded,
     QuestionAnswered,
 }
 
-pub(super) enum DispatchPlan {
+enum DispatchPlan {
     Run(ToolConcurrency),
     Skip(ToolExecution),
 }
 
 impl DispatchPlan {
-    pub(super) fn concurrency(&self) -> &ToolConcurrency {
+    fn concurrency(&self) -> &ToolConcurrency {
         match self {
             Self::Run(concurrency) => concurrency,
             Self::Skip(_) => &ToolConcurrency::Parallel,
@@ -61,7 +61,7 @@ pub(super) fn can_start_tool(
     }
 }
 
-pub(super) fn plan_next_tool(
+fn plan_next_tool(
     tool: &std::result::Result<DispatchedTool, ToolExecution>,
     cwd: &std::path::Path,
     cancelled: bool,

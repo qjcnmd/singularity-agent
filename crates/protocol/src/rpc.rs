@@ -191,34 +191,41 @@ pub struct MessageInput {
     pub annotations: Vec<crate::MessageAnnotation>,
 }
 
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionTextParams {
-    pub session_id: String,
-    pub text: String,
-    #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<ImageUpload>>", optional))]
-    pub images: Vec<ImageUpload>,
-    #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
-    pub files: Vec<String>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
-    )]
-    pub annotations: Vec<crate::MessageAnnotation>,
+fn take_required_field<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<T, E> {
+    let value = map.remove(key).ok_or_else(|| E::missing_field(key))?;
+    T::deserialize(value).map_err(E::custom)
 }
 
-impl SessionTextParams {
-    pub fn into_message(self) -> MessageInput {
-        MessageInput {
-            text: self.text,
-            images: self.images,
-            files: self.files,
-            annotations: self.annotations,
-        }
+fn take_default_field<T: Default + serde::de::DeserializeOwned, E: serde::de::Error>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<T, E> {
+    map.remove(key)
+        .map(T::deserialize)
+        .transpose()
+        .map_err(E::custom)
+        .map(Option::unwrap_or_default)
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(feature = "typescript", ts(rename_all = "camelCase"))]
+pub struct SessionTextParams {
+    pub session_id: String,
+    #[cfg_attr(feature = "typescript", ts(flatten))]
+    pub message: MessageInput,
+}
+
+impl<'de> Deserialize<'de> for SessionTextParams {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let session_id = take_required_field(&mut map, "sessionId")?;
+        let message =
+            MessageInput::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
+        Ok(Self { session_id, message })
     }
 }
 
@@ -261,38 +268,32 @@ pub struct SessionFileDiffParams {
     pub path: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", ts(rename_all = "camelCase"))]
 pub struct SessionRewindParams {
     pub session_id: String,
     pub message_id: String,
-    #[serde(default)]
     #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
     pub keep_image_ids: Vec<String>,
-    pub text: String,
-    #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<ImageUpload>>", optional))]
-    pub images: Vec<ImageUpload>,
-    #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
-    pub files: Vec<String>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
-    )]
-    pub annotations: Vec<crate::MessageAnnotation>,
+    #[cfg_attr(feature = "typescript", ts(flatten))]
+    pub message: MessageInput,
 }
 
-impl SessionRewindParams {
-    pub fn into_message(self) -> MessageInput {
-        MessageInput {
-            text: self.text,
-            images: self.images,
-            files: self.files,
-            annotations: self.annotations,
-        }
+impl<'de> Deserialize<'de> for SessionRewindParams {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let session_id = take_required_field(&mut map, "sessionId")?;
+        let message_id = take_required_field(&mut map, "messageId")?;
+        let keep_image_ids = take_default_field(&mut map, "keepImageIds")?;
+        let message =
+            MessageInput::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            session_id,
+            message_id,
+            keep_image_ids,
+            message,
+        })
     }
 }
 

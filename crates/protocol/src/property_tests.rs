@@ -176,7 +176,7 @@ fn message_input_and_flattened_rpc_params_enforce_deny_unknown_fields_and_preser
     }))
     .expect("valid SessionTextParams");
     assert_eq!(text_params.session_id, "s1");
-    let msg = text_params.into_message();
+    let msg = text_params.message;
     assert_eq!(msg.text, "submit text");
     assert_eq!(msg.images.len(), 1);
     assert_eq!(msg.files, vec!["src/main.rs"]);
@@ -193,7 +193,7 @@ fn message_input_and_flattened_rpc_params_enforce_deny_unknown_fields_and_preser
     assert_eq!(rewind_params.session_id, "s1");
     assert_eq!(rewind_params.message_id, "m2");
     assert_eq!(rewind_params.keep_image_ids, vec!["keep-1"]);
-    let rewind_msg = rewind_params.into_message();
+    let rewind_msg = rewind_params.message;
     assert_eq!(rewind_msg.text, "rewind text");
     assert!(rewind_msg.images.is_empty());
     assert_eq!(rewind_msg.files, vec!["lib.rs"]);

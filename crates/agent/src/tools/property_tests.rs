@@ -3,15 +3,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use proptest::prelude::*;
+use protocol::BuiltinToolName;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::registry::COMMAND_MODEL_MAX_BYTES;
 use super::{
     COMMAND_MAX_BYTES, COMMAND_MAX_LINES, CaptureState, DispatchedTool, FileReadTracker,
-    ToolRegistrySnapshot, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool, bash, bash_tool, edit, edit_execute,
-    edit_tool, format_head_bounded, glob, grep, grep_tool, mcp, question_tool, read, read_tool, write,
-    write_tool,
+    ToolRegistrySnapshot, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool, bash, edit, edit_execute,
+    format_head_bounded, glob, grep, mcp, read, write,
 };
 
 fn test_runtime() -> &'static tokio::runtime::Runtime {
@@ -46,13 +46,15 @@ impl Drop for TempDir {
 
 fn registry() -> ToolRegistrySnapshot {
     let mut reg = ToolRegistrySnapshot::default();
-    reg.add_builtin([
-        write_tool(),
-        edit_tool(),
-        grep_tool(),
-        question_tool(),
-        bash_tool(),
-    ]);
+    for tool in [
+        BuiltinToolName::Write,
+        BuiltinToolName::Edit,
+        BuiltinToolName::Grep,
+        BuiltinToolName::AskUserQuestion,
+        BuiltinToolName::Bash,
+    ] {
+        reg.enable_static(tool);
+    }
     reg
 }
 
@@ -275,7 +277,7 @@ proptest! {
 
         let tracker = FileReadTracker::default();
         let mut reg = registry();
-        reg.add_builtin([read_tool()]);
+        reg.enable_static(BuiltinToolName::Read);
         let sig = CancellationToken::new();
 
         // Reference model state.
@@ -565,7 +567,7 @@ proptest! {
         std::fs::write(&file_path, &file).expect("write demo.rs");
 
         let mut registry = ToolRegistrySnapshot::default();
-        registry.add_builtin([edit_tool()]);
+        registry.enable_static(BuiltinToolName::Edit);
         let Ok(DispatchedTool::Worker(WorkerTool::Edit(args))) = registry.preflight(
             "edit",
             &json!({ "path": "demo.rs", "edits": [{ "old_text": old_query, "new_text": new_text }] }),

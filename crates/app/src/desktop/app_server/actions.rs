@@ -32,7 +32,7 @@ impl AppServer {
     ) -> Result<(), RpcError> {
         let conversation =
             self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
-        let message = params.into_message();
+        let message = params.message;
         let app = Arc::clone(self);
         let (conversation, input) = blocking(move || {
             let input = UserInput::from_uploads(
@@ -88,14 +88,12 @@ impl AppServer {
 
     pub(crate) async fn rewind_session(
         self: &Arc<Self>,
-        mut params: protocol::SessionRewindParams,
+        params: protocol::SessionRewindParams,
     ) -> Result<SessionReadResult, RpcError> {
         let conversation =
             self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
-        let message_id = std::mem::take(&mut params.message_id);
-        let keep_image_ids = std::mem::take(&mut params.keep_image_ids);
         conversation
-            .rewind(message_id, params.into_message(), keep_image_ids)
+            .rewind(params.message_id, params.message, params.keep_image_ids)
             .await
             .map(|read| *read)
             .map_err(conversation_error)
