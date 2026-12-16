@@ -265,10 +265,12 @@ impl RequestContext {
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
                 .await
                 .map_err(|error| (AgentError::from(error), 0))?;
+        let definition_tokens = loaded.definitions.estimated_tokens;
         execute_request(
             &self.provider,
             &self.handles.session,
             &request,
+            definition_tokens,
             on_event,
             cancellation,
             crate::session::RequestPurpose::Generation,

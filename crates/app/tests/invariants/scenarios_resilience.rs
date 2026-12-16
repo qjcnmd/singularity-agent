@@ -481,6 +481,79 @@ async fn session_cache_lru_eviction_invariants() {
 }
 
 #[tokio::test]
+async fn failed_session_cache_cap_invariants() {
+    let env = TestEnv::new("failed-eviction");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64_000, 4_096)
+        .await;
+    let provider =
+        provider_config_json("local", "messages", "local", &server.base_url, "demo", 64_000, 4_096);
+
+    let mut session_ids = Vec::new();
+    for index in 0..17 {
+        if index > 0 {
+            client
+                .rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": "test-secret-key" }))
+                .await;
+        }
+        server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "ok", 100, 0, 10, "end_turn")));
+        let id = client
+            .rpc_ok(
+                "session.start",
+                json!({
+                    "workspaceRoot": ws,
+                    "selection": { "provider": "local", "model": "demo", "reasoning": null },
+                    "text": format!("failure probe {index}"),
+                    "images": [],
+                    "files": [],
+                    "disabledModules": []
+                }),
+            )
+            .await
+            .pointer("/summary/threadId")
+            .and_then(Value::as_str)
+            .expect("threadId")
+            .to_owned();
+        client.wait_settled(&id).await;
+        client.rpc_ok("model.removeProvider", json!({ "providerId": "local" })).await;
+        client.rpc_ok("session.compact", json!({ "sessionId": id })).await;
+        let settled = client.wait_settled(&id).await;
+        assert!(
+            settled.pointer("/payload/failure").is_some_and(|failure| !failure.is_null()),
+            "manual compaction without its provider must leave a runtime failure: {settled}"
+        );
+        session_ids.push(id);
+    }
+
+    let bootstrap = client.bootstrap().await;
+    let states = bootstrap.get("sessionStates").and_then(Value::as_object).expect("sessionStates object");
+    assert!(
+        states.len() <= 16,
+        "failed idle sessions must not exceed the 16-session cache cap, got {}",
+        states.len()
+    );
+    assert!(states.len() >= 2, "cache must keep more than one session warm, got {}", states.len());
+
+    client
+        .rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": "test-secret-key" }))
+        .await;
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "recovered", 120, 0, 10, "end_turn")));
+    client.submit(&session_ids[0], "continue after failure").await;
+    let reopened = client.wait_settled(&session_ids[0]).await;
+    assert_eq!(
+        reopened.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed"),
+        "evicted failed session must reopen and accept follow-up turns"
+    );
+
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn workspace_remove_reclaims_cached_mcp_child_invariants() {
     let env = TestEnv::new("ws-remove-mcp");
     let server = MockModelServer::start().await;

@@ -326,7 +326,7 @@ fn latest_reply_usage<'a>(
     session: &'a SessionData,
     transcript: &ActiveTranscript<'_>,
     cleared: &HashSet<&str>,
-) -> Option<(&'a str, &'a str, u64)> {
+) -> Option<(&'a str, &'a str, u64, u64, Option<u64>)> {
     let entries = transcript.entries();
     let latest =
         session
@@ -347,7 +347,7 @@ fn latest_reply_usage<'a>(
     let reply_pos = entries.iter().position(|e| e.id() == id).expect("latest assistant in active context");
     let id_pair = (obs.provider.as_str(), obs.model.as_str());
     let tail = context_token_estimate_for(&entries[reply_pos + 1..], session, Some(id_pair), cleared);
-    Some((id_pair.0, id_pair.1, usage.total_tokens.saturating_add(tail)))
+    Some((id_pair.0, id_pair.1, usage.total_tokens, tail, obs.definition_tokens))
 }
 
 pub(crate) fn input_tokens(
@@ -357,10 +357,19 @@ pub(crate) fn input_tokens(
     definition_tokens: u64,
     cleared: &HashSet<&str>,
 ) -> u64 {
-    if let Some((provider, model, total)) = latest_reply_usage(session, transcript, cleared)
+    if let Some((provider, model, usage_total, tail, recorded_definition_tokens)) =
+        latest_reply_usage(session, transcript, cleared)
         && (provider, model) == identity
     {
-        return total;
+        // Provider usage anchors the actual input; rebase only the heuristic definitions delta, then add tail.
+        let calibrated_usage = match recorded_definition_tokens {
+            Some(recorded) if definition_tokens >= recorded => {
+                usage_total.saturating_add(definition_tokens - recorded)
+            }
+            Some(recorded) => usage_total.saturating_sub(recorded - definition_tokens),
+            None => usage_total,
+        };
+        return calibrated_usage.saturating_add(tail);
     }
     context_token_estimate_for(transcript.entries(), session, Some(identity), cleared)
         .saturating_add(definition_tokens)

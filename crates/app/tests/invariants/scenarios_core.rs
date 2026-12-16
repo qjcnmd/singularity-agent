@@ -307,6 +307,20 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
         client.submit(&session_id, "hello round 2").await;
         client.wait_settled(&session_id).await;
 
+        let db = rusqlite::Connection::open(env.home.join("singularity.db")).expect("open session database");
+        let recorded_definition_tokens: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM entries
+                 WHERE session_id = ?1 AND json_extract(payload_json, '$.observation.definitionTokens') > 0",
+                [&session_id],
+                |row| row.get(0),
+            )
+            .expect("query persisted definition tokens");
+        assert!(
+            recorded_definition_tokens > 0,
+            "{protocol}: generation observations must persist the request definition token baseline"
+        );
+
         let reqs = server.model_requests();
         assert_eq!(reqs.len(), 3, "{protocol}: expected 3 requests (tool call + reply + round 2)");
         assert!(
