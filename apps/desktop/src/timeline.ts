@@ -154,11 +154,6 @@ export function formatSessionMetrics(stats: SessionModelUsage | null | undefined
   return parts.join(' · ')
 }
 
-export function parseDiffSummary(line: string): { added: number; deleted: number } | null {
-  const counts = /^\+(\d+) -(\d+)$/.exec(line)
-  return counts ? { added: Number(counts[1]), deleted: Number(counts[2]) } : null
-}
-
 function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {
   const edits: TurnFileEdit[] = []
   for (const item of items) {
@@ -169,12 +164,9 @@ function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {
       ? args.path.trim()
       : ''
     if (!rawPath) continue
-    const output = item.result?.output ?? ''
-    const firstNewline = output.indexOf('\n')
-    const summaryLine = firstNewline >= 0 ? output.slice(0, firstNewline) : output
-    const counts = parseDiffSummary(summaryLine)
-    const added = counts?.added ?? 0
-    const deleted = counts?.deleted ?? 0
+    const stats = item.result?.diffStats
+    const added = stats?.added ?? 0
+    const deleted = stats?.deleted ?? 0
     const created = item.result?.fileCreated === true
     if (!created && added === 0 && deleted === 0) continue
     edits.push({ path: rawPath, added, deleted, created })

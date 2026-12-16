@@ -1,6 +1,6 @@
 import { createContext, createElement, useContext, Children, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
-import { invoke } from '@tauri-apps/api/core'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
+import { desktopBridge } from '../desktopBridge'
 import { useReducedMotion } from '../motion'
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime'
 import { urlAttributes } from 'html-url-attributes'
@@ -202,7 +202,7 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
 
 function activateLocalFile(path: string, cwd: string, event: MouseEvent<HTMLElement>) {
   if (event.ctrlKey || event.metaKey) {
-    void invoke('desktop_open_path', { cwd, path }).catch(() => {
+    void desktopBridge.openPath(cwd, path).catch(() => {
       appStore.openFile(path, cwd)
     })
   } else {

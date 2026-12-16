@@ -113,6 +113,7 @@ pub(crate) fn tool_result_message(
         || execution.duration_ms().is_some()
         || execution.read_source().is_some()
         || execution.file_created().is_some()
+        || execution.diff_stats().is_some()
         || spill_path.is_some()
         || bash_status.is_some()
         || task_header.is_some())
@@ -122,6 +123,7 @@ pub(crate) fn tool_result_message(
         duration_ms: execution.duration_ms(),
         read_source: execution.read_source(),
         file_created: execution.file_created(),
+        diff_stats: execution.diff_stats(),
         spill_path,
         bash_status,
         task_header,
@@ -141,13 +143,14 @@ pub fn public_tool_result(
     let Message::ToolResult { is_error, .. } = message else {
         return None;
     };
-    let (output, background_task_id, duration_ms, read_source, file_created) = match display {
+    let (output, background_task_id, duration_ms, read_source, file_created, diff_stats) = match display {
         Some(MessageDisplay::Tool {
             output,
             background_task_id,
             duration_ms,
             read_source,
             file_created,
+            diff_stats,
             ..
         }) => (
             output.clone().unwrap_or_else(|| message.content_text()),
@@ -155,8 +158,9 @@ pub fn public_tool_result(
             *duration_ms,
             *read_source,
             *file_created,
+            *diff_stats,
         ),
-        _ => (message.content_text(), None, None, None, None),
+        _ => (message.content_text(), None, None, None, None, None),
     };
     Some(protocol::ToolResult {
         output,
@@ -166,5 +170,6 @@ pub fn public_tool_result(
         duration_ms,
         read_source,
         file_created,
+        diff_stats,
     })
 }

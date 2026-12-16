@@ -22,6 +22,8 @@ export type ContextModule = { id: string, group: ContextGroup, label: string, de
 
 export type ContextUsage = { used: number, capacity: number, };
 
+export type DiffStats = { added: number, deleted: number, truncated: boolean, };
+
 export type DirectoryPickResult = { path: string | null, };
 
 export type DiscoverModelsParams = { providerId: string, apiProtocol: ProviderApiProtocol, baseUrl: string, apiKey?: string | null, };
@@ -170,7 +172,7 @@ export type TokenUsageSummary = { inputTokens: number,
  */
 cachedInputTokens: number | null, totalTokens: number, };
 
-export type ToolResult = { output: string, backgroundTaskId?: string, images?: Array<ImageAttachment>, readSource?: ReadSource, fileCreated?: boolean, isError: boolean, durationMs?: number, };
+export type ToolResult = { output: string, backgroundTaskId?: string, images?: Array<ImageAttachment>, readSource?: ReadSource, fileCreated?: boolean, diffStats?: DiffStats, isError: boolean, durationMs?: number, };
 
 export type ToolStatus = "pending" | "running" | "completed" | "failed" | "interrupted";
 

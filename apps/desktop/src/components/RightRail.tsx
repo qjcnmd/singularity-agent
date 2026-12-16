@@ -51,11 +51,11 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
 export const RightInspector = memo(function RightInspector({
   compactDrawerOpen,
   filePanelVisible,
-  onToggleFilePanel,
+  onShowFilePanel,
 }: {
   compactDrawerOpen: boolean
   filePanelVisible: boolean
-  onToggleFilePanel: () => void
+  onShowFilePanel: () => void
 }) {
   const state = useAppStore(inspectorFields, sameInspectorState)
   const cwd = resolveInspectorCwd(state)
@@ -107,9 +107,9 @@ export const RightInspector = memo(function RightInspector({
   const openFiles = useCallback(() => {
     appStore.setBackgroundOpen(false)
     if (cwd && changedCount > 0) appStore.openChangedFiles(cwd)
-    else if (hasFileTabs) onToggleFilePanel()
+    else if (hasFileTabs) onShowFilePanel()
     else if (cwd) appStore.openChangedFiles(cwd)
-  }, [cwd, changedCount, hasFileTabs, onToggleFilePanel])
+  }, [cwd, changedCount, hasFileTabs, onShowFilePanel])
 
   const hasContent = Boolean(state.selectedSessionId) || changedCount > 0 || hasFileTabs
 

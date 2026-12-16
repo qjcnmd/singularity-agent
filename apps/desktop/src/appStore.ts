@@ -184,12 +184,12 @@ class AppStore extends SessionStore {
 
   async renameSession(sessionId: string, name: string): Promise<boolean> {
     if (name.trim() === '') return false
-    return this.action('session.rename', actionOrigin.inline('session.rename', sessionId),
+    return this.action('session.rename', actionOrigin.renameSession(sessionId),
       () => this.transport.rpc('session.rename', { sessionId, name }))
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {
-    return this.action('session.delete', actionOrigin.inline('session.delete', sessionId), async () => {
+    return this.action('session.delete', actionOrigin.deleteSession(sessionId), async () => {
       await this.drafts.flush(sessionId)
       await this.transport.rpc('session.delete', { sessionId })
       this.clearSessionAnchors([sessionId])
@@ -204,7 +204,7 @@ class AppStore extends SessionStore {
     nextText: string,
   ): Promise<boolean> {
     if (nextText.trim() === '' && !hasMessageAttachments(message)) return false
-    return this.action('session.rewind', actionOrigin.inline('session.rewind', sessionId), async () => {
+    return this.action('session.rewind', actionOrigin.rewind(sessionId), async () => {
       if (!this.modelAvailable()) throw new Error('请选择模型')
       const keepImageIds = message.images?.map(image => image.id) ?? []
       const files = [...(message.files ?? [])]
@@ -258,8 +258,9 @@ class AppStore extends SessionStore {
   async removeWorkspace(workspaceRoot: string): Promise<boolean> {
     const sessions = this.state.bootstrap?.sessionsByWorkspace[workspaceRoot] ?? []
     const removedDrafts = sessions.map(session => session.threadId)
-    return this.action('workspace.remove', actionOrigin.inline('workspace.remove', workspaceRoot), async () => {
+    return this.action('workspace.remove', actionOrigin.removeWorkspace(workspaceRoot), async () => {
       await this.transport.rpc('workspace.remove', { workspaceRoot })
+      this.invalidateWorkspaceCaches(workspaceRoot)
       const nextTabs = closeWorkspaceTabs(this.state, workspaceRoot)
       if (nextTabs) this.patch(nextTabs)
       this.clearSessionAnchors(removedDrafts)
@@ -272,7 +273,7 @@ class AppStore extends SessionStore {
   }
 
   async saveProvider(provider: ProviderConfigurationInput, apiKey?: string): Promise<boolean> {
-    return this.action('model.saveProvider', actionOrigin.inline('model.saveProvider', provider.providerId),
+    return this.action('model.saveProvider', actionOrigin.saveProvider(provider.providerId),
       async () => {
         const result = await this.transport.rpc('model.saveProvider', { provider, apiKey: apiKey || undefined })
         this.applySync(acceptModelCatalog(this.state, result))
@@ -289,7 +290,7 @@ class AppStore extends SessionStore {
   }
 
   async removeProvider(providerId: string): Promise<boolean> {
-    return this.action('model.removeProvider', actionOrigin.inline('model.removeProvider', providerId),
+    return this.action('model.removeProvider', actionOrigin.removeProvider(providerId),
       async () => {
         const result = await this.transport.rpc('model.removeProvider', { providerId })
         this.applySync(acceptModelCatalog(this.state, result))
@@ -297,7 +298,7 @@ class AppStore extends SessionStore {
   }
 
   async saveWebSearch(baseUrl: string, apiKey?: string): Promise<boolean> {
-    return this.action('model.saveWebSearch', actionOrigin.inline('model.saveWebSearch', 'web'),
+    return this.action('model.saveWebSearch', actionOrigin.webSearch,
       async () => {
         const params = apiKey === undefined ? { baseUrl } : { baseUrl, apiKey }
         const result = await this.transport.rpc('model.saveWebSearch', params)

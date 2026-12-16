@@ -1,8 +1,8 @@
-import { invoke } from '@tauri-apps/api/core'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './app'
 import { appStore } from './appStore'
+import { desktopBridge } from './desktopBridge'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { applyCssSprings } from './motion'
 import { APP_NAME } from './identity'
@@ -20,7 +20,7 @@ appStore.start()
 window.addEventListener('keydown', event => {
   if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey || event.key.toLowerCase() !== 'r') return
   event.preventDefault()
-  if (!event.repeat) void invoke('desktop_reload')
+  if (!event.repeat) void desktopBridge.reload()
 })
 window.addEventListener('contextmenu', event => {
   const target = event.target instanceof Element ? event.target : null

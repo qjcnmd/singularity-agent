@@ -211,7 +211,7 @@ function InlineMessageEditor({ sessionId, message, attachments, onCancel }: {
 }) {
   const [draft, setDraft] = useState(message.text)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const origin = actionOrigin.inline('session.rewind', sessionId)
+  const origin = actionOrigin.rewind(sessionId)
   const { actionErrors, pendingActions } = useAppStore(['actionErrors', 'pendingActions'])
   const busy = pendingActions.has(pendingKey('session.rewind', origin))
   const failure = actionErrors[origin]

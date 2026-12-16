@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { desktopBridge } from './desktopBridge'
 import { workspaceKey } from './workspace'
 import { workspaceName } from './copy'
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
@@ -46,10 +46,10 @@ export function App() {
   const shown = useRef(false)
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = state.theme
-    if (hydrated) void invoke('desktop_set_theme', { theme: state.theme })
+    if (hydrated) void desktopBridge.setTheme(state.theme)
     if (readyToShow && !shown.current) {
       shown.current = true
-      void invoke('desktop_show')
+      void desktopBridge.show()
     }
   }, [state.theme, hydrated, readyToShow])
   useLayoutEffect(() => { document.documentElement.style.setProperty('--message-font-size', `${state.messageFontSize}px`) }, [state.messageFontSize])
@@ -151,13 +151,9 @@ export function App() {
     '--file-panel-width': `${clampedFilePanelWidth}px`,
   } as CSSProperties), [sidebarCol, state.sidebarWidth, clampedFilePanelWidth])
 
-  const handleToggleFilePanel = useCallback(() => {
-    if (window.innerWidth <= 760) {
-      setCompactDrawerOpen(false)
-      appStore.setFilePanelHidden(false)
-      return
-    }
-    appStore.setFilePanelHidden(!appStore.getSnapshot().filePanelHidden)
+  const handleShowFilePanel = useCallback(() => {
+    if (window.innerWidth <= 760) setCompactDrawerOpen(false)
+    appStore.setFilePanelHidden(false)
   }, [])
   const handleHideFilePanel = useCallback(() => appStore.setFilePanelHidden(true), [])
   const handleCloseDrawer = useCallback(() => setCompactDrawerOpen(false), [])
@@ -179,7 +175,8 @@ export function App() {
         inertBackground={drawerOpen || filePanelOverlay}
         compactDrawerOpen={drawerOpen}
         filePanelVisible={filePanelVisible}
-        onToggleFilePanel={handleToggleFilePanel}
+        onShowFilePanel={handleShowFilePanel}
+        onHideFilePanel={handleHideFilePanel}
       />
       {filePanelOverlay && <div className="file-panel-backdrop" aria-hidden="true" onClick={handleHideFilePanel} />}
       {filePanelMounted ? (
@@ -215,12 +212,14 @@ const MainContent = memo(function MainContent({
   inertBackground,
   compactDrawerOpen,
   filePanelVisible,
-  onToggleFilePanel,
+  onShowFilePanel,
+  onHideFilePanel,
 }: {
   inertBackground: boolean
   compactDrawerOpen: boolean
   filePanelVisible: boolean
-  onToggleFilePanel: () => void
+  onShowFilePanel: () => void
+  onHideFilePanel: () => void
 }) {
   const state = useAppStore(['selectedSessionId', 'selectedWorkspaceRoot', 'session', 'sessionLoad', 'bootstrapLoad', 'bootstrap', 'actionErrors', 'actionErrorOrigin', 'backgroundOpen'])
   const [inspectorMounted, setInspectorMounted] = useState(state.backgroundOpen)
@@ -278,7 +277,7 @@ const MainContent = memo(function MainContent({
         <HeaderActions
           compactDrawerOpen={compactDrawerOpen}
           filePanelVisible={filePanelVisible}
-          onToggleFilePanel={onToggleFilePanel}
+          onHideFilePanel={onHideFilePanel}
         />
       </header>
       {inspectorMounted && (
@@ -286,7 +285,7 @@ const MainContent = memo(function MainContent({
           <RightInspector
             compactDrawerOpen={compactDrawerOpen}
             filePanelVisible={filePanelVisible}
-            onToggleFilePanel={onToggleFilePanel}
+            onShowFilePanel={onShowFilePanel}
           />
         </Suspense>
       )}
@@ -294,7 +293,7 @@ const MainContent = memo(function MainContent({
         {state.bootstrapLoad.status !== 'idle' ? (
           <section className="empty-state" aria-live="polite" aria-busy={state.bootstrapLoad.status === 'loading'}>
             <h2>{state.bootstrapLoad.status === 'loading' ? '正在读取项目列表' : '项目列表无法读取'}</h2>
-            {state.bootstrapLoad.error && <>
+            {state.bootstrapLoad.status === 'error' && <>
               <p>{state.bootstrapLoad.error.message}</p>
               <button type="button" className="secondary-button" onClick={() => void appStore.resync()}>重试</button>
             </>}

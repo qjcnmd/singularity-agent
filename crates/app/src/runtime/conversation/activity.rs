@@ -62,6 +62,7 @@ impl Activity {
                         images: Vec::new(),
                         read_source: None,
                         file_created: None,
+                        diff_stats: None,
                         is_error: false,
                         duration_ms: None,
                     });

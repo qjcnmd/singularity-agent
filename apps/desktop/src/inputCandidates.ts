@@ -2,6 +2,7 @@ import { useLayoutEffect, useState } from 'react'
 import { appStore, type AppState } from './appStore'
 import type { SkillCatalog } from './protocol'
 import { errorMessage } from './rpcClient'
+import { workspaceKey } from './workspace'
 
 export function inputTrigger(text: string, caret: number): { start: number; end: number; query: string } | null {
   for (let start = caret - 1; start >= 0; start--) {
@@ -27,9 +28,15 @@ const SKILL_CACHE_TTL_MS = 30_000
 const skillCache = new Map<string, { result: SkillCatalog; at: number }>()
 
 export function invalidateSkillCandidates(workspaceRoot?: string): void {
-  if (workspaceRoot === undefined) skillCache.clear()
-  else skillCache.delete(workspaceRoot)
+  if (workspaceRoot === undefined) {
+    skillCache.clear()
+  } else {
+    skillCache.delete(workspaceRoot)
+    skillCache.delete(workspaceKey(workspaceRoot))
+  }
 }
+
+appStore.onCacheInvalidate(invalidateSkillCandidates)
 
 export function useSkillCandidates(enabled: boolean, scope: QueryScope) {
   const { selectedWorkspaceRoot, selectedSessionId, bootstrap } = scope

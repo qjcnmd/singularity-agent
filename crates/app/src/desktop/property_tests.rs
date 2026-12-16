@@ -140,6 +140,7 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
                         images: Vec::new(),
                         read_source: None,
                         file_created: None,
+                        diff_stats: None,
                         is_error: false,
                         duration_ms: Some(1),
                     },

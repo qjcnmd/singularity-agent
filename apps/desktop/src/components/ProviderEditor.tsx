@@ -25,7 +25,7 @@ export function ProviderEditor({ state, provider, active, onDone }: ProviderEdit
   const [protocol, setProtocol] = useState<ProviderConfigurationInput['apiProtocol']>(provider?.apiProtocol ?? 'messages')
   const [models, setModels] = useState<ModelInput[]>(() => provider?.models.map(model => ({ ...model })) ?? [])
   const [modelEditor, setModelEditor] = useState<{ index: number | null; draft: ModelInput } | null>(null)
-  const origin = actionOrigin.inline('model.saveProvider', providerId.trim())
+  const origin = actionOrigin.saveProvider(providerId.trim())
   const busy = state.pendingActions.has(pendingKey('model.saveProvider', origin))
   const [fetching, setFetching] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)

@@ -74,10 +74,12 @@ async fn write_and_tool_validation_contracts() {
     };
     let created = run_write("alpha\nbeta\n").await;
     assert!(!created.is_error() && created.file_created() == Some(true));
+    assert_eq!(created.diff_stats(), Some(protocol::DiffStats { added: 2, deleted: 0, truncated: false }));
     assert!(created.display().expect("ui").output.contains("+alpha"));
 
     let updated = run_write("alpha\ngamma\ndelta\n").await;
     assert!(!updated.is_error() && updated.file_created() == Some(false));
+    assert_eq!(updated.diff_stats(), Some(protocol::DiffStats { added: 2, deleted: 1, truncated: false }));
     let ui = &updated.display().expect("ui").output;
     assert!(ui.contains("-beta") && ui.contains("+gamma"));
 

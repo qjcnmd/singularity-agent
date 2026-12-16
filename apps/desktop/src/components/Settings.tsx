@@ -229,7 +229,7 @@ function ModelsSection() {
   }
 
   function requestRemoval(provider: RedactedProvider) {
-    appStore.clearError(actionOrigin.inline('model.removeProvider', provider.providerId))
+    appStore.clearError(actionOrigin.removeProvider(provider.providerId))
     setRemoving(provider)
   }
 
@@ -252,7 +252,7 @@ function ModelsSection() {
             <div key={provider.providerId}>
               <div className="sg-row-head">
                 <button type="button" className="sg-provider-toggle" disabled={busy} aria-expanded={expanded} aria-controls={`provider-editor-${provider.providerId}`} onClick={() => {
-                  appStore.clearError(actionOrigin.inline('model.saveProvider', provider.providerId))
+                  appStore.clearError(actionOrigin.saveProvider(provider.providerId))
                   if (expanded) setEditor(null)
                   else openEditor(provider)
                 }}>
@@ -287,7 +287,7 @@ function ModelsSection() {
         confirmLabel="删除"
         danger
         pending={busy}
-        error={removing ? state.actionErrors[actionOrigin.inline('model.removeProvider', removing.providerId)]?.message : null}
+        error={removing ? state.actionErrors[actionOrigin.removeProvider(removing.providerId)]?.message : null}
       />
     </PageFrame>
   )
@@ -304,7 +304,7 @@ function WebSearchSection() {
   const [apiKey, setApiKey] = useState('')
   const [clearKey, setClearKey] = useState(false)
   const [savedNotice, setSavedNotice] = useTimedFlag(2400)
-  const origin = actionOrigin.inline('model.saveWebSearch', 'web')
+  const origin = actionOrigin.webSearch
   const busy = state.pendingActions.has(pendingKey('model.saveWebSearch', origin))
   const saveError = state.actionErrors[origin]
 

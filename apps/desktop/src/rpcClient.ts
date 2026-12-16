@@ -1,7 +1,9 @@
-import { Channel, invoke } from '@tauri-apps/api/core'
+import { desktopBridge } from './desktopBridge'
 import type {
+  RpcMethod,
+  RpcParams,
   RpcResponse,
-  RpcMethod, RpcParams, RpcResult,
+  RpcResult,
   StreamEnvelope,
 } from './protocol'
 
@@ -16,24 +18,32 @@ export function errorMessage(error: unknown, fallback?: string): string {
   return error instanceof Error ? error.message : fallback ?? String(error)
 }
 
-export class RpcClient {
-  constructor(
-    private readonly onFrame: (frame: StreamEnvelope) => void,
-    private readonly onConnectError?: (error: unknown) => void,
-  ) {}
+export interface RpcClientHooks {
+  connect?: (onFrame: (frame: StreamEnvelope) => void) => Promise<StreamEnvelope>
+  rpc?: <M extends RpcMethod>(method: M, params: RpcParams<M>) => Promise<RpcResponse<M>>
+}
 
-  start(): void {
-    const channel = new Channel<StreamEnvelope>(frame => this.onFrame(frame))
-    void invoke<StreamEnvelope>('desktop_connect', { channel }).then(
-      frame => this.onFrame(frame),
-      error => { this.onConnectError?.(error) },
-    )
+export class RpcClient {
+  private readonly onFrame: (frame: StreamEnvelope) => void
+  private readonly hooks: RpcClientHooks
+
+  constructor(
+    onFrame: (frame: StreamEnvelope) => void,
+    hooks: RpcClientHooks = {},
+  ) {
+    this.onFrame = onFrame
+    this.hooks = hooks
+  }
+
+  start(): Promise<StreamEnvelope> {
+    const onFrame = (frame: StreamEnvelope) => this.onFrame(frame)
+    return this.hooks.connect ? this.hooks.connect(onFrame) : desktopBridge.connect(onFrame)
   }
 
   async rpc<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
     let envelope: RpcResponse<M>
     try {
-      envelope = await invoke<RpcResponse<M>>('desktop_rpc', { request: { method, params } })
+      envelope = await (this.hooks.rpc ? this.hooks.rpc(method, params) : desktopBridge.rpc(method, params))
     } catch {
       throw new RpcFailure('工作台后端不可用。')
     }

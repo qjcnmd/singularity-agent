@@ -48,8 +48,10 @@ pub(crate) enum ToolOutcomeMeta {
     #[default]
     Plain,
     Read(protocol::ReadSource),
+    Edited(protocol::DiffStats),
     Written {
         file_created: bool,
+        diff_stats: protocol::DiffStats,
     },
     Background,
 }
@@ -144,9 +146,16 @@ impl ToolExecution {
         self
     }
 
-    pub(crate) fn with_file_created(mut self, file_created: bool) -> Self {
+    pub(crate) fn with_diff_stats(mut self, diff_stats: protocol::DiffStats) -> Self {
         if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created });
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Edited(diff_stats));
+        }
+        self
+    }
+
+    pub(crate) fn with_write_outcome(mut self, file_created: bool, diff_stats: protocol::DiffStats) -> Self {
+        if !self.is_error() {
+            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, diff_stats });
         }
         self
     }
@@ -227,7 +236,16 @@ impl ToolExecution {
 
     pub(crate) fn file_created(&self) -> Option<bool> {
         match self.outcome {
-            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created }) => Some(file_created),
+            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, .. }) => Some(file_created),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn diff_stats(&self) -> Option<protocol::DiffStats> {
+        match self.outcome {
+            ToolOutcome::Ok(
+                ToolOutcomeMeta::Edited(diff_stats) | ToolOutcomeMeta::Written { diff_stats, .. },
+            ) => Some(diff_stats),
             _ => None,
         }
     }

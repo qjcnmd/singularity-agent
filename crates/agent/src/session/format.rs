@@ -88,6 +88,8 @@ pub enum MessageDisplay {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_created: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<protocol::DiffStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         spill_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bash_status: Option<BashStatus>,
