@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -9,15 +9,33 @@ use protocol::ImageUpload;
 use tauri::{State, WebviewWindow};
 
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub(super) const MAX_ALLOWED_ATTACHMENTS: usize = 128;
 
 #[derive(Default)]
-pub(super) struct AttachmentPaths(Mutex<HashSet<PathBuf>>);
+pub(super) struct AttachmentPaths(Mutex<VecDeque<PathBuf>>);
 
 impl AttachmentPaths {
     pub(super) fn allow(&self, paths: &[PathBuf]) {
         let mut current = self.0.lock().expect("attachment paths lock poisoned");
-        current.clear();
-        current.extend(paths.iter().cloned());
+        for path in paths {
+            if let Some(pos) = current.iter().position(|existing| existing == path) {
+                current.remove(pos);
+            }
+            if current.len() >= MAX_ALLOWED_ATTACHMENTS {
+                current.pop_front();
+            }
+            current.push_back(path.clone());
+        }
+    }
+
+    pub(super) fn take(&self, path: &Path) -> bool {
+        let mut current = self.0.lock().expect("attachment paths lock poisoned");
+        if let Some(pos) = current.iter().position(|existing| existing == path) {
+            current.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -39,7 +57,7 @@ pub(super) async fn desktop_read_attachment(
     paths: State<'_, AttachmentPaths>,
     path: PathBuf,
 ) -> Result<Option<ImageUpload>, String> {
-    if !paths.0.lock().expect("attachment paths lock poisoned").remove(&path) {
+    if !paths.take(&path) {
         return Err("请从系统选择或拖入附件。".into());
     }
     tauri::async_runtime::spawn_blocking(move || read_image(&path))

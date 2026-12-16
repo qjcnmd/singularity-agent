@@ -289,8 +289,9 @@ impl AppServer {
     ) -> Result<Arc<Conversation>, RpcError> {
         let app = Arc::clone(self);
         let id = session_id.to_owned();
-        let session = self.request(move |actor, reply| actor.open(app, id, reply)).await?;
-        if workspace_access == WorkspaceAccess::RequireRegistered {
+        let (session, workspace_verified) =
+            self.request(move |actor, reply| actor.open(app, id, workspace_access, reply)).await?;
+        if workspace_access == WorkspaceAccess::RequireRegistered && !workspace_verified {
             let app = Arc::clone(self);
             let cwd = session.cwd.clone();
             blocking(move || app.workspace(&cwd)).await?;

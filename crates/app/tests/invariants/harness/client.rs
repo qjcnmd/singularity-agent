@@ -83,10 +83,14 @@ pub(crate) struct BackendClient {
 
 impl BackendClient {
     pub(crate) async fn spawn(home: &Path) -> Self {
+        Self::spawn_with_env(home, &[]).await
+    }
+
+    pub(crate) async fn spawn_with_env(home: &Path, extra_env: &[(&str, &str)]) -> Self {
         let isolated_home = home.to_string_lossy();
         let isolated_home = isolated_home.strip_prefix(r"\\?\").unwrap_or(&isolated_home);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_singularity"))
-            .env("SINGULARITY_HOME", home)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_singularity"));
+        cmd.env("SINGULARITY_HOME", home)
             .env("SINGULARITY_INTERACTIVE_UI", "1")
             .env("USERPROFILE", isolated_home)
             .env("HOME", isolated_home)
@@ -96,9 +100,11 @@ impl BackendClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn singularity.exe");
+            .kill_on_drop(true);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("spawn singularity.exe");
 
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = child.stdout.take().expect("child stdout");

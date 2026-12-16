@@ -1,6 +1,8 @@
 mod attachments;
 mod bridge;
 mod instance;
+#[cfg(test)]
+mod property_tests;
 
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -27,8 +29,45 @@ const TRAY: &str = "tray";
 const CDP_ENV: &str = "SINGULARITY_CDP_PORT";
 const E2E_BACKGROUND_ENV: &str = "SINGULARITY_E2E_BACKGROUND";
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
-    "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "msi", "msp", "lnk",
-    "scr", "hta", "reg", "pif", "cpl",
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "ps2",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "wsc",
+    "sct",
+    "msc",
+    "msi",
+    "msp",
+    "msu",
+    "appx",
+    "msix",
+    "lnk",
+    "url",
+    "scf",
+    "chm",
+    "jar",
+    "iso",
+    "vhd",
+    "vhdx",
+    "appref-ms",
+    "settingcontent-ms",
+    "library-ms",
+    "search-ms",
+    "scr",
+    "hta",
+    "reg",
+    "pif",
+    "cpl",
 ];
 
 #[derive(Clone, Copy, Deserialize)]

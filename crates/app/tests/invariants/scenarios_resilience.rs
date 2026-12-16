@@ -289,6 +289,18 @@ async fn abort_delete_persistence_and_focus_invariants() {
         boot_removed.get("workspaces").and_then(Value::as_array).is_some_and(Vec::is_empty),
         "removed workspace must disappear from bootstrap"
     );
+    let detached_err = client
+        .rpc_err("session.rename", json!({ "sessionId": s_abort, "name": "Detached Rename" }))
+        .await;
+    assert!(
+        detached_err.contains("项目不存在或已移除"),
+        "registered-only RPC on detached session must fail: {detached_err}"
+    );
+    let boot_after_rejected = client.bootstrap().await;
+    assert!(
+        boot_after_rejected.pointer(&format!("/sessionStates/{s_abort}")).is_none(),
+        "rejected RequireRegistered open must not insert detached session into LRU cache: {boot_after_rejected}"
+    );
     client.read_session(&s_abort).await;
 
     client.rpc_ok("workspace.add", json!({ "root": ws })).await;
