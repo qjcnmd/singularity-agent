@@ -1,7 +1,8 @@
 use super::compaction::{CompactionMode, PreRequestOutcome};
 use super::{Agent, AgentError, AgentEvent, RequestContext, Result, modules};
-use crate::request_execution::{execute_request, output_budget_tokens};
+use crate::request_execution::execute_request;
 use crate::session::{context, context::PreparedContext};
+use crate::shared::{input_safety_margin, min_compaction_output_tokens, output_budget_tokens};
 use crate::tools::ToolRegistrySnapshot;
 use model::Message;
 use model::{ModelTurnRequest, ModelTurnResponse};
@@ -80,7 +81,7 @@ impl PrefixCache {
 }
 
 impl RequestContext {
-    pub(super) async fn check_idle_cold(&mut self) -> Result<bool> {
+    async fn check_idle_cold(&mut self) -> Result<()> {
         let (idle_cold, idle_cleared) = self
             .handles
             .session
@@ -99,8 +100,9 @@ impl RequestContext {
         }
         if idle_cold {
             self.handles.prefix_cache.invalidate();
+            self.loaded = None;
         }
-        Ok(idle_cold)
+        Ok(())
     }
 
     pub(super) async fn clear_overflow_tail(
@@ -110,9 +112,9 @@ impl RequestContext {
     ) -> Result<bool> {
         let model = self.provider.model_configuration();
         let window = model.context_window();
-        let min_out = crate::request_execution::min_compaction_output_tokens(model);
+        let min_out = min_compaction_output_tokens(model);
         let base_limit = window.saturating_sub(min_out);
-        let margin = crate::request_execution::input_safety_margin(window, base_limit);
+        let margin = input_safety_margin(window, base_limit);
         let window_limit = base_limit.saturating_sub(margin);
         let shrink = min_out.max(overflow_input_tokens / 5).max(1);
         let target_limit = window_limit.min(overflow_input_tokens.saturating_sub(shrink));
@@ -145,8 +147,8 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<&LoadedPrefix> {
+        self.check_idle_cold().await?;
         if self.loaded.is_none() {
-            let _ = self.check_idle_cold().await?;
             let (generation, cached) = self.handles.prefix_cache.get();
             if let Some(locked) = cached {
                 on_event(AgentEvent::Turn(TurnEvent::ContextLoaded { context: locked.context }));
@@ -240,7 +242,10 @@ async fn build_turn_request(
         let input_tokens = prepared.input_tokens;
         messages.extend(prepared.messages);
         let result =
-            context::load_images(&mut messages, &prepared.image_directory, &mut owned_cache).map(|images| {
+            context::load_images(&messages, &prepared.image_directory, &mut owned_cache).map(|images| {
+                if !images.is_empty() {
+                    context::attach_image_captions(&mut messages, &prepared.image_directory);
+                }
                 owned_cache.retain(|id, _| images.contains_key(id));
                 (
                     ModelTurnRequest {

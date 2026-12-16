@@ -106,6 +106,11 @@ impl UserInput {
             .collect()
     }
 
+    pub fn into_rewind_message(self) -> crate::session::RewindMessage {
+        let (message, display) = self.message();
+        crate::session::RewindMessage { message, display, images: self.images }
+    }
+
     pub(crate) fn message(&self) -> (model::Message, Option<crate::session::MessageDisplay>) {
         let model_text = self.model_text();
         let display_text = (model_text != self.text).then(|| self.text.clone());
@@ -339,7 +344,7 @@ impl QueuedInput {
         }
     }
 
-    pub(crate) fn background(task_id: String) -> Self {
+    pub fn background(task_id: String) -> Self {
         Self {
             input: QueuedInputKind::Background { task_id },
             message_id: crate::session::new_entry_id(),

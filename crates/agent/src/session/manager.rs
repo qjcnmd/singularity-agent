@@ -1,23 +1,32 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_core::now_iso;
 use model::{ContentBlock, Message};
 use protocol::{BranchInfo, ModelSelection, ThreadSummary, TurnStatus};
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use crate::agent::UserInput;
-
 use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
+    user_visible_text,
 };
 use super::store::{SessionStore, branch_info, insert_entry, load_entries};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
+
+#[derive(Debug, Clone)]
+pub struct RewindMessage {
+    pub message: Message,
+    pub display: Option<MessageDisplay>,
+    pub images: Vec<crate::image::InputImage>,
+}
 
 #[derive(Debug)]
 pub struct SessionManager {
     store: SessionStore,
     data: SessionData,
+    ledger_version: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -101,11 +110,23 @@ impl SessionData {
 
 impl SessionManager {
     pub(super) fn new(store: SessionStore, data: SessionData) -> Self {
-        Self { store, data }
+        Self {
+            store,
+            data,
+            ledger_version: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub fn data(&self) -> &SessionData {
         &self.data
+    }
+
+    pub fn ledger_version(&self) -> u64 {
+        self.ledger_version.load(Ordering::Acquire)
+    }
+
+    pub(super) fn ledger_version_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.ledger_version)
     }
 
     pub(crate) fn append_compaction_with_id(
@@ -172,6 +193,7 @@ impl SessionManager {
         self.data.summary = summary;
         self.data.summary_version += 1;
         self.data.entries.push(entry);
+        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(timestamp)
     }
 
@@ -180,7 +202,7 @@ impl SessionManager {
         &mut self,
         message_id: &str,
         turn_id: String,
-        input: &UserInput,
+        replacement: RewindMessage,
     ) -> Result<String> {
         let target_id = message_id.strip_suffix(":text:0").unwrap_or(message_id);
         let msg_idx = self.data.entries.iter().position(|entry| {
@@ -189,7 +211,7 @@ impl SessionManager {
         let (cut_idx, mut new_entries) = rewind_prefix(&self.data.entries, msg_idx);
         let kept = &self.data.entries[..cut_idx];
         let started_at = now_iso();
-        let (message, display) = input.message();
+        let RewindMessage { message, display, images } = replacement;
         new_entries.push(SessionEntry::Record {
             id: turn_id,
             timestamp: started_at.clone(),
@@ -204,9 +226,9 @@ impl SessionManager {
         };
         let (summary, selection) = self.project_branch(kept.iter().chain(&new_entries).chain([&replacement]));
         let directory = self.data.image_directory();
-        for (saved_count, image) in input.images.iter().enumerate() {
+        for (saved_count, image) in images.iter().enumerate() {
             if let Err(error) = image.save(&directory) {
-                cleanup_uncommitted_images(&directory, &input.images[..saved_count]);
+                cleanup_uncommitted_images(&directory, &images[..saved_count]);
                 return Err(error.into());
             }
         }
@@ -232,7 +254,7 @@ impl SessionManager {
         let branches = match saved {
             Ok(branches) => branches,
             Err(error) => {
-                cleanup_uncommitted_images(&directory, &input.images);
+                cleanup_uncommitted_images(&directory, &images);
                 return Err(error);
             }
         };
@@ -243,6 +265,7 @@ impl SessionManager {
         self.data.entries.extend(new_entries);
         self.data.entries.push(replacement);
         self.data.branches = branches;
+        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(started_at)
     }
 
@@ -278,6 +301,7 @@ impl SessionManager {
         self.data.model = selection;
         self.data.entries = entries;
         self.data.branches = branches;
+        self.ledger_version.fetch_add(1, Ordering::Release);
         Ok(true)
     }
 
@@ -431,8 +455,7 @@ fn observe_summary(summary: &mut ThreadSummary, entry: &SessionEntry) {
             let mut remaining = MAX_SESSION_TITLE_CHARS;
             let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
                 ContentBlock::Text { text, .. } => {
-                    crate::message::user_visible_text(display.as_ref(), index, text)
-                        .map(str::split_whitespace)
+                    user_visible_text(display.as_ref(), index, text).map(str::split_whitespace)
                 }
                 _ => None,
             });

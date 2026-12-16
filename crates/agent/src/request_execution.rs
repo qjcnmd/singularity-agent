@@ -4,10 +4,7 @@ use crate::session::{
     LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionError, SessionWriter,
 };
 use app_core::duration_millis;
-use model::{
-    ModelClient, ModelConfigurationSnapshot, ModelErrorKind, ModelTurnRequest, ModelTurnResponse,
-    ProviderStreamEvent,
-};
+use model::{ModelClient, ModelErrorKind, ModelTurnRequest, ModelTurnResponse, ProviderStreamEvent};
 use protocol::TurnEvent;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -15,38 +12,6 @@ use tokio_util::sync::CancellationToken;
 const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
 const TEXT_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 const TEXT_DELTA_COALESCE_MAX_BYTES: usize = 4096;
-const MIN_COMPACTION_OUTPUT_FLOOR: u64 = 4096;
-const MIN_COMPACTION_OUTPUT_CEIL: u64 = 8192;
-const OUTPUT_BUDGET_SAFETY_FLOOR: u64 = 512;
-const OUTPUT_BUDGET_SAFETY_CEIL: u64 = 4096;
-const MIN_OUTPUT_BUDGET_TOKENS: u64 = 16;
-
-pub(crate) fn input_safety_margin(context_window: u64, input_tokens: u64) -> u64 {
-    let cap = (context_window / 10).min(OUTPUT_BUDGET_SAFETY_CEIL);
-    (input_tokens / 20).clamp(OUTPUT_BUDGET_SAFETY_FLOOR.min(cap), cap)
-}
-
-pub(crate) fn output_budget_tokens(model: ModelConfigurationSnapshot, input_tokens: u64) -> u32 {
-    let window = model.context_window();
-    let room = window.saturating_sub(input_tokens);
-    if room == 0 {
-        return 0;
-    }
-    let margin = input_safety_margin(window, input_tokens).min(room / 2);
-    let budgeted = room.saturating_sub(margin);
-    let min_budget = MIN_OUTPUT_BUDGET_TOKENS.min(u64::from(model.max_output_tokens));
-    if budgeted < min_budget {
-        return 0;
-    }
-    model.max_output_tokens.min(u32::try_from(budgeted).unwrap_or(u32::MAX))
-}
-
-pub(crate) fn min_compaction_output_tokens(model: ModelConfigurationSnapshot) -> u64 {
-    let window = model.context_window();
-    let proportional = (window / 20).clamp(MIN_COMPACTION_OUTPUT_FLOOR, MIN_COMPACTION_OUTPUT_CEIL);
-    let cap = u64::from(model.max_output_tokens).min(window / 4).max(1);
-    proportional.min(cap).min(u64::from(model.max_output_tokens))
-}
 
 pub(crate) async fn execute_request(
     provider: &ModelClient,

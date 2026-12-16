@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::session::{BackgroundTask, LedgerRecord, SessionEntry, SessionError, new_entry_id};
+use crate::session::{BackgroundTask, LedgerRecord, SessionData, SessionEntry, SessionError, new_entry_id};
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution, error_result};
 use model::{ContentBlock, Message};
 
@@ -87,7 +87,7 @@ pub struct BashTasks {
     table: Mutex<BashTaskTable>,
     on_update: Arc<dyn Fn(BashTaskUpdate) + Send + Sync>,
     writer: crate::session::SessionWriter,
-    inbox: crate::agent::SteeringInboxHandle,
+    on_completed: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl std::fmt::Debug for BashTasks {
@@ -103,7 +103,7 @@ impl std::fmt::Debug for BashTasks {
 impl BashTasks {
     pub fn new(
         writer: crate::session::SessionWriter,
-        inbox: crate::agent::SteeringInboxHandle,
+        on_completed: Arc<dyn Fn(String) + Send + Sync>,
         on_update: Arc<dyn Fn(BashTaskUpdate) + Send + Sync>,
     ) -> Arc<Self> {
         let recorded = writer.with_sync(|writer| load_recorded_tasks(writer.data().entries()));
@@ -111,7 +111,7 @@ impl BashTasks {
             table: Mutex::new(BashTaskTable { entries: BTreeMap::new(), recorded }),
             on_update,
             writer,
-            inbox,
+            on_completed,
         })
     }
 
@@ -119,8 +119,8 @@ impl BashTasks {
         self.table.lock().expect("bash task table lock poisoned")
     }
 
-    pub fn reload_recorded(&self) {
-        let snapshot = self.writer.with_sync(|writer| load_recorded_tasks(writer.data().entries()));
+    pub fn reload_recorded(&self, data: &SessionData) {
+        let snapshot = load_recorded_tasks(data.entries());
         self.lock_table().recorded = snapshot;
     }
 
@@ -446,7 +446,7 @@ impl BashTasks {
                     task.state,
                     BackgroundTaskState::Exited { .. } | BackgroundTaskState::Failed { .. }
                 ) {
-                    self.inbox.enqueue(crate::agent::QueuedInput::background(task.task_id.clone()));
+                    (self.on_completed)(task.task_id.clone());
                 }
                 *entry.task.lock().expect("bash task lock") = task.clone();
                 (self.on_update)(BashTaskUpdate::Updated(task));

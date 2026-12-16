@@ -22,26 +22,6 @@ use super::todo;
 use super::web;
 use super::write;
 
-pub(crate) fn is_clearable_tool(name: &str) -> bool {
-    match BuiltinToolName::from_name(name) {
-        Some(
-            BuiltinToolName::Read
-            | BuiltinToolName::Edit
-            | BuiltinToolName::Bash
-            | BuiltinToolName::Skill
-            | BuiltinToolName::WebSearch
-            | BuiltinToolName::WebFetch
-            | BuiltinToolName::McpSchema
-            | BuiltinToolName::McpCall
-            | BuiltinToolName::Grep
-            | BuiltinToolName::Glob,
-        ) => true,
-        Some(BuiltinToolName::Write | BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion) => false,
-        // Legacy tool names retained for SQLite v1 historical session micro-clearing.
-        None => matches!(name, "view_image" | "task_output"),
-    }
-}
-
 pub(crate) const DEFAULT_MAX_LINES: usize = 2000;
 pub(crate) const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 pub(crate) const COMMAND_MAX_LINES: usize = 400;

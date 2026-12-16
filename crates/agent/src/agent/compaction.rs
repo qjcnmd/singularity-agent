@@ -1,12 +1,12 @@
 use super::{AgentError, AgentEvent, RequestContext, Result, TurnEvent};
-use crate::request_execution::{execute_request, output_budget_tokens};
+use crate::request_execution::execute_request;
 use crate::session::{CompactionEntry, compaction, context};
+use crate::shared::{min_compaction_output_tokens, output_budget_tokens};
 use model::{Message, ModelTurnRequest, ModelTurnResponse};
 use protocol::{HistoryItem, TurnStatus};
 use tokio_util::sync::CancellationToken;
 
-const AUTO_COMPACTION_TRIGGER_PERCENT: u64 = 90;
-const PRESSURE_CLEAR_TARGET_PERCENT: u64 = 75;
+const AUTO_COMPACTION_TRIGGER_PERCENT: u64 = 80;
 
 const COMPACTION_INSTRUCTION: &str = r#"You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
 
@@ -65,35 +65,9 @@ fn precheck_manual_compaction(
     Ok((cleared, compaction::has_compactable_prefix(writer.data(), retain_tokens, identity)))
 }
 
-enum PressureInspection {
-    Ready(context::PreparedContext),
-    PressureCleared,
-    NeedsCompaction,
-}
-
 impl RequestContext {
     fn trigger_tokens(&self) -> u64 {
         self.context_window() * AUTO_COMPACTION_TRIGGER_PERCENT / 100
-    }
-
-    fn pressure_clear_target_tokens(&self) -> u64 {
-        self.context_window() * PRESSURE_CLEAR_TARGET_PERCENT / 100
-    }
-
-    async fn build_prepared_context(&self) -> Result<context::PreparedContext> {
-        let target = self.model_identity();
-        let overhead_tokens = self.loaded_prefix().definitions.estimated_tokens;
-        Ok(self
-            .handles
-            .session
-            .read_async(move |data| {
-                let entries = context::resolve_context_entries(data);
-                let cleared = context::cleared_tool_result_ids(data);
-                let tokens =
-                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
-                context::PreparedContext::new(data, &entries, tokens, &cleared)
-            })
-            .await)
     }
 
     pub(super) async fn prepare_before_request(
@@ -105,65 +79,41 @@ impl RequestContext {
         if cancellation.is_cancelled() {
             return Err(AgentError::Aborted);
         }
-        if self.loaded.is_some() && self.check_idle_cold().await? {
-            self.loaded = None;
-        }
         let overhead_tokens = self.ensure_prefix(on_event, cancellation).await?.definitions.estimated_tokens;
         let target = self.model_identity();
         let trigger = self.trigger_tokens();
-        let pressure_clear_target = self.pressure_clear_target_tokens();
-        let inspection = self
+        let prepared = self
             .handles
             .session
-            .write_async(move |writer| {
-                let data = writer.data();
-                let entries = context::resolve_context_entries(data);
+            .read_async(move |data| {
+                let transcript = context::ActiveTranscript::from_session(data);
                 let cleared = context::cleared_tool_result_ids(data);
-                let tokens =
-                    context::input_tokens(data, &entries, (&target.0, &target.1), overhead_tokens, &cleared);
+                let tokens = context::input_tokens(
+                    data,
+                    &transcript,
+                    (&target.0, &target.1),
+                    overhead_tokens,
+                    &cleared,
+                );
                 if !allow_auto_compact || tokens < trigger {
-                    return Ok(PressureInspection::Ready(context::PreparedContext::new(
-                        data, &entries, tokens, &cleared,
-                    )));
+                    Some(context::PreparedContext::new(data, &transcript, tokens, &cleared))
+                } else {
+                    None
                 }
-                let to_clear = context::select_pressure_clearable_entry_ids(&entries, &cleared);
-                if !to_clear.is_empty() {
-                    let post_clear = context::estimate_tokens_after_clearing(
-                        data,
-                        &entries,
-                        (&target.0, &target.1),
-                        overhead_tokens,
-                        &cleared,
-                        &to_clear,
-                    );
-                    if post_clear <= pressure_clear_target {
-                        writer.append_record(crate::session::LedgerRecord::ToolResultsCleared {
-                            entry_ids: to_clear,
-                        })?;
-                        return Ok(PressureInspection::PressureCleared);
-                    }
-                }
-                Ok(PressureInspection::NeedsCompaction)
             })
-            .await?;
+            .await;
 
-        match inspection {
-            PressureInspection::Ready(context) => Ok(PreRequestOutcome::Ready(context)),
-            PressureInspection::PressureCleared => {
-                self.handles.file_reads.clear();
-                Ok(PreRequestOutcome::Ready(self.build_prepared_context().await?))
-            }
-            PressureInspection::NeedsCompaction => {
-                match self.compact_now(on_event, cancellation, CompactionMode::Auto).await {
-                    Ok(_) => Ok(PreRequestOutcome::AutoAttempted),
-                    Err(AgentError::Aborted) => Err(AgentError::Aborted),
-                    Err(error) if error.is_session_failure() => Err(error),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "automatic context compaction failed; continuing turn");
-                        Ok(PreRequestOutcome::AutoAttempted)
-                    }
+        match prepared {
+            Some(context) => Ok(PreRequestOutcome::Ready(context)),
+            None => match self.compact_now(on_event, cancellation, CompactionMode::Auto).await {
+                Ok(_) => Ok(PreRequestOutcome::AutoAttempted),
+                Err(AgentError::Aborted) => Err(AgentError::Aborted),
+                Err(error) if error.is_session_failure() => Err(error),
+                Err(error) => {
+                    tracing::warn!(error = %error, "automatic context compaction failed; continuing turn");
+                    Ok(PreRequestOutcome::AutoAttempted)
                 }
-            }
+            },
         }
     }
 
@@ -252,14 +202,15 @@ impl RequestContext {
                 let snapshots = (!snapshots.is_empty()).then_some(snapshots);
                 let mut messages = definitions.messages;
                 messages.extend(step.messages);
-                let images = context::load_images(&mut messages, &step.image_directory, &mut image_cache)?;
+                let images = context::load_images(&messages, &step.image_directory, &mut image_cache)?;
+                if !images.is_empty() {
+                    context::attach_image_captions(&mut messages, &step.image_directory);
+                }
                 messages.push(Message::user(COMPACTION_INSTRUCTION));
                 let compaction_output_cap = if overflow_input_tokens.is_some() {
-                    crate::request_execution::min_compaction_output_tokens(model)
+                    min_compaction_output_tokens(model)
                 } else {
-                    crate::request_execution::min_compaction_output_tokens(model)
-                        .saturating_mul(2)
-                        .min(16_384)
+                    min_compaction_output_tokens(model).saturating_mul(2).min(16_384)
                 };
                 let max_output_tokens = output_budget_tokens(model, step.estimated_request_input)
                     .min(u32::try_from(compaction_output_cap).unwrap_or(u32::MAX));

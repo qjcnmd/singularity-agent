@@ -6,7 +6,7 @@ use model::{ContentBlock, Message};
 use protocol::SessionSearchHit;
 use rusqlite::{Connection, Transaction, params};
 
-use super::format::{Result, SessionEntry};
+use super::format::{Result, SessionEntry, user_visible_text};
 use super::store::SessionStore;
 
 impl SessionStore {
@@ -138,7 +138,7 @@ pub(super) fn index_entry(
             .filter_map(|(index, block)| {
                 if let ContentBlock::Text { text, .. } = block {
                     if matches!(message, Message::User { .. }) {
-                        crate::message::user_visible_text(display.as_ref(), index, text)
+                        user_visible_text(display.as_ref(), index, text)
                     } else {
                         Some(text.as_str())
                     }

@@ -7,8 +7,8 @@ use model::{ContentBlock, Message, ModelToolCall};
 
 use super::clearing::cleared_entry_message;
 pub(crate) use super::clearing::{
-    clear_idle_tool_results, cleared_tool_result_ids, estimate_tokens_after_clearing, is_session_idle_cold,
-    select_overflow_tail_clearable_entry_ids, select_pressure_clearable_entry_ids,
+    clear_idle_tool_results, cleared_tool_result_ids, is_session_idle_cold,
+    select_overflow_tail_clearable_entry_ids,
 };
 use super::format::SessionEntry;
 use super::manager::SessionData;
@@ -28,37 +28,141 @@ const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 const CONTENT_BLOCK_OVERHEAD_TOKENS: u64 = 4;
 const TOOL_RESULT_OVERHEAD_TOKENS: u64 = 4;
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveTranscript<'a> {
+    entries: Vec<&'a SessionEntry>,
+}
+
+impl<'a> ActiveTranscript<'a> {
+    pub(crate) fn from_session(session: &'a SessionData) -> Self {
+        let entries = session.entries();
+        let latest_compact =
+            entries.iter().rposition(|entry| matches!(entry, SessionEntry::Compaction { .. }));
+        let active = match latest_compact {
+            None => entries.iter().filter(|entry| context_entry(entry).is_some()).collect(),
+            Some(compact_idx) => {
+                let mut active = vec![&entries[compact_idx]];
+                if let SessionEntry::Compaction { compaction, .. } = &entries[compact_idx]
+                    && let Some(first_kept_id) = &compaction.first_kept_entry_id
+                    && let Some(kept_idx) =
+                        entries[..compact_idx].iter().rposition(|e| e.id() == first_kept_id)
+                {
+                    active.extend(entries[kept_idx..compact_idx].iter().filter(|entry| {
+                        matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
+                    }));
+                }
+                active.extend(entries[compact_idx + 1..].iter().filter(|entry| {
+                    matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
+                }));
+                active
+            }
+        };
+        Self { entries: active }
+    }
+
+    pub(crate) fn entries(&self) -> &[&'a SessionEntry] {
+        &self.entries
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ToolResultEntry<'a> {
+    pub(super) entry: &'a SessionEntry,
+    pub(super) message: &'a Message,
+    pub(super) tool_call_id: &'a str,
+    pub(super) is_error: bool,
+    pub(super) call: Option<&'a ModelToolCall>,
+}
+
+pub(super) enum PairedEntry<'a> {
+    Single(&'a SessionEntry),
+    ToolBatch {
+        assistant: &'a SessionEntry,
+        assistant_message: &'a Message,
+        results: Vec<ToolResultEntry<'a>>,
+    },
+}
+
+pub(super) struct PairedEntryIter<'a, I: Iterator<Item = &'a SessionEntry>> {
+    remaining: std::iter::Peekable<I>,
+}
+
+pub(super) fn iter_paired_entries<'a>(
+    entries: impl IntoIterator<Item = &'a SessionEntry>,
+) -> PairedEntryIter<'a, impl Iterator<Item = &'a SessionEntry>> {
+    PairedEntryIter {
+        remaining: entries.into_iter().peekable(),
+    }
+}
+
+impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, I> {
+    type Item = PairedEntry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = loop {
+            let candidate = self.remaining.next()?;
+            if context_entry(candidate).is_some() {
+                break candidate;
+            }
+        };
+        let Some(ContextEntry::Message(message @ Message::Assistant { .. })) = context_entry(entry) else {
+            return Some(PairedEntry::Single(entry));
+        };
+        let call_map: HashMap<&str, &ModelToolCall> =
+            message.tool_calls().map(|call| (call.tool_call_id.as_str(), call)).collect();
+        if call_map.is_empty() {
+            return Some(PairedEntry::Single(entry));
+        }
+        let mut results = Vec::new();
+        while let Some(&next_entry) = self.remaining.peek() {
+            match context_entry(next_entry) {
+                None => {
+                    self.remaining.next();
+                }
+                Some(ContextEntry::Message(
+                    result_msg @ Message::ToolResult { tool_call_id, is_error, .. },
+                )) => {
+                    self.remaining.next();
+                    results.push(ToolResultEntry {
+                        entry: next_entry,
+                        message: result_msg,
+                        tool_call_id: tool_call_id.as_str(),
+                        is_error: *is_error,
+                        call: call_map.get(tool_call_id.as_str()).copied(),
+                    });
+                }
+                Some(_) => break,
+            }
+        }
+        Some(PairedEntry::ToolBatch {
+            assistant: entry,
+            assistant_message: message,
+            results,
+        })
+    }
+}
+
 pub(crate) fn project_messages(entries: &[&SessionEntry], cleared: &HashSet<&str>) -> Vec<Message> {
     let mut messages = Vec::new();
-    let mut remaining = entries.iter().copied().peekable();
-    while let Some(entry) = remaining.next() {
-        messages.push(model_message(entry, None, cleared));
-        let SessionEntry::Message { message, .. } = entry else {
-            continue;
-        };
-        let mut calls = message.tool_calls().peekable();
-        if calls.peek().is_none() {
-            continue;
-        }
-        let mut results = HashMap::new();
-        while let Some(SessionEntry::Message {
-            message: Message::ToolResult { tool_call_id, .. },
-            ..
-        }) = remaining.peek()
-        {
-            let entry = remaining.next().expect("peeked result exists");
-            results.insert(tool_call_id.as_str(), entry);
-        }
-        for call in calls {
-            messages.push(if let Some(entry) = results.remove(call.tool_call_id.as_str()) {
-                model_message(entry, Some(call), cleared)
-            } else {
-                Message::ToolResult {
-                    content: vec![ContentBlock::text(UNKNOWN_TOOL_OUTCOME)],
-                    tool_call_id: call.tool_call_id.clone(),
-                    is_error: true,
+    for item in iter_paired_entries(entries.iter().copied()) {
+        match item {
+            PairedEntry::Single(entry) => messages.push(model_message(entry, None, cleared)),
+            PairedEntry::ToolBatch { assistant, assistant_message, results } => {
+                messages.push(model_message(assistant, None, cleared));
+                let mut by_call_id: HashMap<&str, &SessionEntry> =
+                    results.into_iter().map(|r| (r.tool_call_id, r.entry)).collect();
+                for call in assistant_message.tool_calls() {
+                    messages.push(if let Some(entry) = by_call_id.remove(call.tool_call_id.as_str()) {
+                        model_message(entry, Some(call), cleared)
+                    } else {
+                        Message::ToolResult {
+                            content: vec![ContentBlock::text(UNKNOWN_TOOL_OUTCOME)],
+                            tool_call_id: call.tool_call_id.clone(),
+                            is_error: true,
+                        }
+                    });
                 }
-            });
+            }
         }
     }
     messages
@@ -71,34 +175,49 @@ pub(super) fn context_token_estimate_for(
     cleared: &HashSet<&str>,
 ) -> u64 {
     let mut tokens = 0u64;
-    let mut calls = 0usize;
-    let mut results = 0usize;
-    let mut call_map: HashMap<&str, &ModelToolCall> = HashMap::new();
+    let mut missing_results = 0u64;
     let image_directory = session.image_directory();
-    for entry in entries {
-        let call = match entry {
-            SessionEntry::Message {
-                message: Message::ToolResult { tool_call_id, .. },
-                ..
-            } => call_map.get(tool_call_id.as_str()).copied(),
-            _ => None,
-        };
-        tokens =
-            tokens.saturating_add(entry_token_estimate_for(entry, call, &image_directory, target, cleared));
-        if let SessionEntry::Message { message, .. } = entry {
-            for tc in message.tool_calls() {
-                call_map.insert(tc.tool_call_id.as_str(), tc);
-                calls = calls.saturating_add(1);
+    for item in iter_paired_entries(entries.iter().copied()) {
+        match item {
+            PairedEntry::Single(entry) => {
+                tokens = tokens.saturating_add(entry_token_estimate_for(
+                    entry,
+                    None,
+                    &image_directory,
+                    target,
+                    cleared,
+                ));
             }
-            if matches!(message, Message::ToolResult { .. }) {
-                results = results.saturating_add(1);
+            PairedEntry::ToolBatch { assistant, assistant_message, results } => {
+                tokens = tokens.saturating_add(entry_token_estimate_for(
+                    assistant,
+                    None,
+                    &image_directory,
+                    target,
+                    cleared,
+                ));
+                let mut matched_ids = HashSet::new();
+                for res in &results {
+                    tokens = tokens.saturating_add(entry_token_estimate_for(
+                        res.entry,
+                        res.call,
+                        &image_directory,
+                        target,
+                        cleared,
+                    ));
+                    if res.call.is_some() {
+                        matched_ids.insert(res.tool_call_id);
+                    }
+                }
+                let calls = assistant_message.tool_calls().count();
+                let missing = u64::try_from(calls.saturating_sub(matched_ids.len())).unwrap_or(u64::MAX);
+                missing_results = missing_results.saturating_add(missing);
             }
         }
     }
     let unknown_result_tokens = MESSAGE_OVERHEAD_TOKENS
         .saturating_add(text_block_token_estimate(UNKNOWN_TOOL_OUTCOME))
         .saturating_add(TOOL_RESULT_OVERHEAD_TOKENS);
-    let missing_results = u64::try_from(calls.saturating_sub(results)).unwrap_or(u64::MAX);
     tokens.saturating_add(missing_results.saturating_mul(unknown_result_tokens))
 }
 
@@ -203,9 +322,10 @@ fn text_block_token_estimate(text: &str) -> u64 {
 
 fn latest_reply_usage<'a>(
     session: &'a SessionData,
-    entries: &[&SessionEntry],
+    transcript: &ActiveTranscript<'_>,
     cleared: &HashSet<&str>,
 ) -> Option<(&'a str, &'a str, u64)> {
+    let entries = transcript.entries();
     let latest = session
         .entries()
         .iter()
@@ -227,17 +347,18 @@ fn latest_reply_usage<'a>(
 
 pub(crate) fn input_tokens(
     session: &SessionData,
-    entries: &[&SessionEntry],
+    transcript: &ActiveTranscript<'_>,
     identity: (&str, &str),
     definition_tokens: u64,
     cleared: &HashSet<&str>,
 ) -> u64 {
-    if let Some((provider, model, total)) = latest_reply_usage(session, entries, cleared)
+    if let Some((provider, model, total)) = latest_reply_usage(session, transcript, cleared)
         && (provider, model) == identity
     {
         return total;
     }
-    context_token_estimate_for(entries, session, Some(identity), cleared).saturating_add(definition_tokens)
+    context_token_estimate_for(transcript.entries(), session, Some(identity), cleared)
+        .saturating_add(definition_tokens)
 }
 
 pub(crate) struct PreparedContext {
@@ -250,13 +371,13 @@ pub(crate) struct PreparedContext {
 impl PreparedContext {
     pub(crate) fn new(
         session: &SessionData,
-        entries: &[&SessionEntry],
+        transcript: &ActiveTranscript<'_>,
         input_tokens: u64,
         cleared: &HashSet<&str>,
     ) -> Self {
         Self {
             session_id: session.session_id().to_owned(),
-            messages: project_messages(entries, cleared),
+            messages: project_messages(transcript.entries(), cleared),
             input_tokens,
             image_directory: session.image_directory(),
         }
@@ -300,12 +421,12 @@ pub(super) fn message_content_mut(message: &mut Message) -> &mut Vec<ContentBloc
 }
 
 pub(crate) fn load_images(
-    messages: &mut [Message],
+    messages: &[Message],
     directory: &std::path::Path,
     cache: &mut HashMap<String, Arc<str>>,
 ) -> std::io::Result<HashMap<String, Arc<str>>> {
     let mut active = HashMap::<String, Arc<str>>::new();
-    for message in messages.iter() {
+    for message in messages {
         for image in message.images() {
             if active.contains_key(&image.id) {
                 continue;
@@ -320,37 +441,14 @@ pub(crate) fn load_images(
             active.insert(image.id.clone(), data_url);
         }
     }
-    if active.is_empty() {
-        return Ok(active);
-    }
-    for message in messages.iter_mut() {
-        let captions = image_captions(message, directory);
-        if !captions.is_empty() {
-            message_content_mut(message).push(ContentBlock::text(captions));
-        }
-    }
     Ok(active)
 }
 
-pub(crate) fn resolve_context_entries(session: &SessionData) -> Vec<&SessionEntry> {
-    let entries = session.entries();
-    let latest_compact = entries.iter().rposition(|entry| matches!(entry, SessionEntry::Compaction { .. }));
-    match latest_compact {
-        None => entries.iter().filter(|entry| context_entry(entry).is_some()).collect(),
-        Some(compact_idx) => {
-            let mut active = vec![&entries[compact_idx]];
-            if let SessionEntry::Compaction { compaction, .. } = &entries[compact_idx]
-                && let Some(first_kept_id) = &compaction.first_kept_entry_id
-                && let Some(kept_idx) = entries[..compact_idx].iter().rposition(|e| e.id() == first_kept_id)
-            {
-                active.extend(entries[kept_idx..compact_idx].iter().filter(|entry| {
-                    matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
-                }));
-            }
-            active.extend(entries[compact_idx + 1..].iter().filter(|entry| {
-                matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
-            }));
-            active
+pub(crate) fn attach_image_captions(messages: &mut [Message], directory: &std::path::Path) {
+    for message in messages {
+        let captions = image_captions(message, directory);
+        if !captions.is_empty() {
+            message_content_mut(message).push(ContentBlock::text(captions));
         }
     }
 }

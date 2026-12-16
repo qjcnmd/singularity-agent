@@ -4,9 +4,8 @@ use std::sync::Arc;
 use agent::agent::UserInput;
 use protocol::{ChangedFile, RpcError, SessionFileDiffResult, SessionReadResult};
 
-use super::{AppServer, blocking, conversation_error, storage_error};
+use super::{AppServer, WorkspaceAccess, blocking, conversation_error, storage_error};
 use crate::desktop::git_diff;
-use crate::runtime::Conversation;
 
 impl AppServer {
     pub(crate) async fn image_data(&self, session_id: &str, image_id: &str) -> Result<String, RpcError> {
@@ -31,10 +30,19 @@ impl AppServer {
         self: &Arc<Self>,
         params: protocol::SessionTextParams,
     ) -> Result<(), RpcError> {
-        let conversation = self.open_conversation(&params.session_id, true).await?;
+        let conversation =
+            self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
         let app = Arc::clone(self);
         let (conversation, input) = blocking(move || {
-            let input = app.parse_conversation_input(&conversation, params.message, Vec::new())?;
+            let input = UserInput::from_uploads(
+                params.message.text,
+                params.message.images,
+                params.message.files,
+                params.message.annotations,
+                Path::new(&conversation.cwd),
+                &app.home,
+            )
+            .map_err(RpcError::new)?;
             Ok::<_, RpcError>((conversation, input))
         })
         .await?;
@@ -81,23 +89,10 @@ impl AppServer {
         self: &Arc<Self>,
         params: protocol::SessionRewindParams,
     ) -> Result<SessionReadResult, RpcError> {
-        let conversation = self.open_conversation(&params.session_id, true).await?;
-        let saved_images = conversation.saved_images(&params.keep_image_ids).await.map_err(storage_error)?;
-        let app = Arc::clone(self);
-        let (conversation, message_id, input) = blocking(move || {
-            let retained_images = saved_images
-                .iter()
-                .map(agent::session::SavedImage::to_input_image)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(RpcError::new)?;
-            let input = app.parse_conversation_input(&conversation, params.message, retained_images)?;
-            app_core::load_agent_instructions(Path::new(&conversation.cwd), &app.home)
-                .map_err(RpcError::new)?;
-            Ok::<_, RpcError>((conversation, params.message_id, input))
-        })
-        .await?;
+        let conversation =
+            self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
         conversation
-            .rewind(&message_id, &input)
+            .rewind(params.message_id, params.message, params.keep_image_ids)
             .await
             .map(|read| *read)
             .map_err(conversation_error)
@@ -126,24 +121,6 @@ impl AppServer {
             return Err(RpcError::new("界面设置必须是 JSON 对象。"));
         }
         self.store.save_prefs(&params.prefs_json).map_err(storage_error)
-    }
-
-    fn parse_conversation_input(
-        &self,
-        conversation: &Conversation,
-        input: protocol::MessageInput,
-        retained_images: Vec<agent::agent::InputImage>,
-    ) -> Result<UserInput, RpcError> {
-        UserInput::from_uploads_with_retained(
-            input.text,
-            retained_images,
-            input.images,
-            input.files,
-            input.annotations,
-            Path::new(&conversation.cwd),
-            &self.home,
-        )
-        .map_err(RpcError::new)
     }
 }
 

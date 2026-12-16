@@ -172,6 +172,20 @@ pub fn is_streaming_item_of(item_id: &str, message_id: &str) -> bool {
             .is_some_and(|suffix| suffix == ":text:0" || suffix == ":thinking:0")
 }
 
+pub(crate) fn user_visible_text<'a>(
+    display: Option<&'a MessageDisplay>,
+    index: usize,
+    text: &'a str,
+) -> Option<&'a str> {
+    if index > 0 && app_core::skills::parse_injected_skill_name(text).is_some() {
+        return None;
+    }
+    Some(match display {
+        Some(MessageDisplay::User { display_text: Some(display), .. }) if index == 0 => display,
+        _ => text,
+    })
+}
+
 pub(crate) fn text_item_id(entry_id: &str, index: usize) -> String {
     format!("{entry_id}:text:{index}")
 }

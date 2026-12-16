@@ -20,6 +20,12 @@ use tokio_util::sync::CancellationToken;
 use self::registry::{Command, RegistryActor};
 use super::stream_hub::StreamHub;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceAccess {
+    RequireRegistered,
+    AllowDetached,
+}
+
 pub(crate) struct AppServer {
     hub: Arc<StreamHub>,
     store: SessionStore,
@@ -261,19 +267,19 @@ impl AppServer {
         self: &Arc<Self>,
         session_id: &str,
     ) -> Result<SessionReadResult, RpcError> {
-        let conversation = self.open_conversation(session_id, false).await?;
+        let conversation = self.open_conversation(session_id, WorkspaceAccess::AllowDetached).await?;
         conversation.read().await.map_err(storage_error)
     }
 
     pub(super) async fn open_conversation(
         self: &Arc<Self>,
         session_id: &str,
-        require_workspace: bool,
+        workspace_access: WorkspaceAccess,
     ) -> Result<Arc<Conversation>, RpcError> {
         let app = Arc::clone(self);
         let id = session_id.to_owned();
         let session = self.request(move |actor, reply| actor.open(app, id, reply)).await?;
-        if require_workspace {
+        if workspace_access == WorkspaceAccess::RequireRegistered {
             let app = Arc::clone(self);
             let cwd = session.cwd.clone();
             blocking(move || app.workspace(&cwd)).await?;
@@ -281,14 +287,9 @@ impl AppServer {
         Ok(session)
     }
 
-    fn new_conversation(
-        &self,
-        session: SessionManager,
-        file_reads: agent::tools::FileReadTracker,
-    ) -> Arc<Conversation> {
+    fn new_conversation(&self, session: SessionManager) -> Arc<Conversation> {
         Conversation::new(
             session,
-            file_reads,
             crate::runtime::ConversationContext {
                 home: self.home.clone(),
                 models: Arc::clone(&self.models),

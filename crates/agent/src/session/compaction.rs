@@ -5,14 +5,14 @@ use app_core::estimate_tokens_of;
 use model::{ContentBlock, Message, ModelConfigurationSnapshot};
 
 use super::context::{
-    ContextEntry, cleared_tool_result_ids, context_entry, context_token_estimate_for,
-    frame_compacted_summary, message_content_mut, message_token_estimate, message_with_captions_tokens,
-    project_messages, resolve_context_entries,
+    ActiveTranscript, ContextEntry, PairedEntry, cleared_tool_result_ids, context_entry,
+    context_token_estimate_for, frame_compacted_summary, iter_paired_entries, message_content_mut,
+    message_token_estimate, message_with_captions_tokens, project_messages,
 };
 use super::format::SessionEntry;
 use super::ledger::BackgroundTask;
 use super::manager::SessionData;
-use crate::tools::{TodoArgs, TodoStatus};
+use crate::shared::{TodoArgs, TodoStatus, input_safety_margin, min_compaction_output_tokens};
 use protocol::BuiltinToolName;
 
 pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 {
@@ -20,7 +20,8 @@ pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 
     (message_budget * 15 / 100).max(1)
 }
 
-pub(super) fn balanced_units(active: &[&SessionEntry]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn balanced_units(transcript: &ActiveTranscript<'_>) -> Vec<std::ops::Range<usize>> {
+    let active = transcript.entries();
     let msg_start = usize::from(matches!(active.first(), Some(SessionEntry::Compaction { .. })));
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, entry) in active.iter().enumerate().skip(msg_start) {
@@ -36,13 +37,14 @@ pub(super) fn balanced_units(active: &[&SessionEntry]) -> Vec<std::ops::Range<us
 }
 
 pub(crate) fn select_compactable_split(
-    active: &[&SessionEntry],
+    transcript: &ActiveTranscript<'_>,
     session: &SessionData,
     retain_tokens: u64,
     target: (&str, &str),
     cleared: &HashSet<&str>,
 ) -> Option<(usize, String)> {
-    let units = balanced_units(active);
+    let active = transcript.entries();
+    let units = balanced_units(transcript);
     if units.is_empty() {
         return None;
     }
@@ -72,15 +74,16 @@ pub(crate) fn select_compactable_split(
 }
 
 fn compactable_prefix_split(
-    active: &[&SessionEntry],
+    transcript: &ActiveTranscript<'_>,
     data: &SessionData,
     retain_tokens: u64,
     identity: (&str, &str),
     cleared: &HashSet<&str>,
 ) -> Option<(usize, String, u64)> {
     let (split_idx, first_kept_entry_id) =
-        select_compactable_split(active, data, retain_tokens, identity, cleared)?;
-    let raw_prefix_tokens = context_token_estimate_for(&active[..split_idx], data, Some(identity), cleared);
+        select_compactable_split(transcript, data, retain_tokens, identity, cleared)?;
+    let raw_prefix_tokens =
+        context_token_estimate_for(&transcript.entries()[..split_idx], data, Some(identity), cleared);
     if raw_prefix_tokens <= message_token_estimate(&frame_compacted_summary("")) {
         return None;
     }
@@ -88,9 +91,9 @@ fn compactable_prefix_split(
 }
 
 pub(crate) fn has_compactable_prefix(data: &SessionData, retain_tokens: u64, identity: (&str, &str)) -> bool {
-    let active = resolve_context_entries(data);
+    let transcript = ActiveTranscript::from_session(data);
     let cleared = cleared_tool_result_ids(data);
-    compactable_prefix_split(&active, data, retain_tokens, identity, &cleared).is_some()
+    compactable_prefix_split(&transcript, data, retain_tokens, identity, &cleared).is_some()
 }
 
 #[derive(Debug)]
@@ -107,35 +110,15 @@ pub(crate) struct PlannedCompactionStep {
 
 fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> Option<TodoArgs> {
     let mut latest = None;
-    let mut remaining = entries.into_iter().peekable();
-    while let Some(entry) = remaining.next() {
-        let Some(ContextEntry::Message(message @ Message::Assistant { .. })) = context_entry(entry) else {
+    for item in iter_paired_entries(entries) {
+        let PairedEntry::ToolBatch { assistant_message, results, .. } = item else {
             continue;
         };
-        let todo_calls: Vec<_> = message
-            .tool_calls()
-            .filter(|call| BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo))
-            .collect();
-        if todo_calls.is_empty() {
-            continue;
-        }
-        let mut succeeded = HashSet::new();
-        while let Some(next_entry) = remaining.peek().copied() {
-            match context_entry(next_entry) {
-                None => {
-                    remaining.next();
-                }
-                Some(ContextEntry::Message(Message::ToolResult { tool_call_id, is_error, .. })) => {
-                    remaining.next();
-                    if !is_error {
-                        succeeded.insert(tool_call_id.as_str());
-                    }
-                }
-                Some(_) => break,
-            }
-        }
-        for call in todo_calls {
-            if succeeded.contains(call.tool_call_id.as_str())
+        let succeeded: HashSet<&str> =
+            results.into_iter().filter(|r| !r.is_error).map(|r| r.tool_call_id).collect();
+        for call in assistant_message.tool_calls() {
+            if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo)
+                && succeeded.contains(call.tool_call_id.as_str())
                 && let Ok(args) = serde_json::from_value::<TodoArgs>(call.arguments.clone())
             {
                 latest = Some(args);
@@ -147,9 +130,10 @@ fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry
 
 pub(crate) fn unfinished_todo_snapshot(
     data: &SessionData,
-    active: &[&SessionEntry],
+    transcript: &ActiveTranscript<'_>,
     split_idx: usize,
 ) -> Option<String> {
+    let active = transcript.entries();
     if latest_successful_todo(active[split_idx..].iter().copied()).is_some() {
         return None;
     }
@@ -175,9 +159,10 @@ pub(crate) fn unfinished_todo_snapshot(
 
 pub(crate) fn activated_skills_snapshot(
     data: &SessionData,
-    active: &[&SessionEntry],
+    transcript: &ActiveTranscript<'_>,
     split_idx: usize,
 ) -> Option<String> {
+    let active = transcript.entries();
     let kept = collect_activated_skills(active[split_idx..].iter().copied());
     let kept_set: HashSet<&str> = kept.iter().map(|(name, _)| name.as_str()).collect();
     let kept_pos = active
@@ -229,57 +214,38 @@ fn collect_activated_skills<'a>(
             skills.push((name.to_owned(), path.map(str::to_owned)));
         }
     };
-    let mut remaining = entries.into_iter().peekable();
-    while let Some(entry) = remaining.next() {
-        match context_entry(entry) {
-            Some(ContextEntry::Message(Message::User { content })) => {
-                for block in content.iter().skip(1) {
-                    if let ContentBlock::Text { text, .. } = block
-                        && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
-                    {
-                        record(name, path);
+    for item in iter_paired_entries(entries) {
+        match item {
+            PairedEntry::Single(entry) => {
+                if let Some(ContextEntry::Message(Message::User { content })) = context_entry(entry) {
+                    for block in content.iter().skip(1) {
+                        if let ContentBlock::Text { text, .. } = block
+                            && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
+                        {
+                            record(name, path);
+                        }
                     }
                 }
             }
-            Some(ContextEntry::Message(message @ Message::Assistant { .. })) => {
-                let skill_calls: Vec<_> = message
-                    .tool_calls()
-                    .filter(|call| {
-                        BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Skill)
+            PairedEntry::ToolBatch { assistant_message, results, .. } => {
+                let succeeded: HashMap<&str, Option<String>> = results
+                    .into_iter()
+                    .filter(|r| !r.is_error)
+                    .map(|r| {
+                        let path = app_core::skills::parse_injected_skill_meta(&r.message.content_text())
+                            .and_then(|(_, path)| path.map(str::to_owned));
+                        (r.tool_call_id, path)
                     })
                     .collect();
-                if skill_calls.is_empty() {
-                    continue;
-                }
-                let mut succeeded: HashMap<&str, Option<String>> = HashMap::new();
-                while let Some(next_entry) = remaining.peek().copied() {
-                    match context_entry(next_entry) {
-                        None => {
-                            remaining.next();
-                        }
-                        Some(ContextEntry::Message(
-                            result @ Message::ToolResult { tool_call_id, is_error, .. },
-                        )) => {
-                            remaining.next();
-                            if !is_error {
-                                let path =
-                                    app_core::skills::parse_injected_skill_meta(&result.content_text())
-                                        .and_then(|(_, path)| path.map(str::to_owned));
-                                succeeded.insert(tool_call_id.as_str(), path);
-                            }
-                        }
-                        Some(_) => break,
-                    }
-                }
-                for call in skill_calls {
-                    if let Some(path) = succeeded.get(call.tool_call_id.as_str())
+                for call in assistant_message.tool_calls() {
+                    if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Skill)
+                        && let Some(path) = succeeded.get(call.tool_call_id.as_str())
                         && let Some(name) = call.arguments.get("name").and_then(serde_json::Value::as_str)
                     {
                         record(name.trim(), path.as_deref());
                     }
                 }
             }
-            _ => {}
         }
     }
     skills
@@ -305,10 +271,10 @@ fn compaction_input_limit(
     overflow_input_tokens: Option<u64>,
 ) -> Option<u64> {
     let window = model.context_window();
-    let min_out = crate::request_execution::min_compaction_output_tokens(model);
+    let min_out = min_compaction_output_tokens(model);
     let min_req = definition_tokens.saturating_add(instruction_tokens);
     let base_limit = window.saturating_sub(min_out);
-    let margin = crate::request_execution::input_safety_margin(window, base_limit);
+    let margin = input_safety_margin(window, base_limit);
     let window_limit = base_limit.saturating_sub(margin);
     let limit = match overflow_input_tokens {
         Some(overflow) if overflow <= min_req.saturating_add(1) => return None,
@@ -332,10 +298,10 @@ pub(crate) fn plan_compaction_step(
     overflow_input_tokens: Option<u64>,
 ) -> Result<Option<PlannedCompactionStep>, &'static str> {
     const NO_HEADROOM: &str = "当前指令与工具定义已占满模型上下文窗口，无法留出压缩摘要空间。";
-    let active = resolve_context_entries(data);
+    let transcript = ActiveTranscript::from_session(data);
     let cleared = cleared_tool_result_ids(data);
     let Some((split_idx, first_kept_entry_id, raw_prefix_tokens)) =
-        compactable_prefix_split(&active, data, retain_tokens, identity, &cleared)
+        compactable_prefix_split(&transcript, data, retain_tokens, identity, &cleared)
     else {
         return Ok(None);
     };
@@ -348,7 +314,7 @@ pub(crate) fn plan_compaction_step(
     }
 
     let image_directory = data.image_directory();
-    let mut messages = project_messages(&active[..split_idx], &cleared);
+    let mut messages = project_messages(&transcript.entries()[..split_idx], &cleared);
     if overflow_input_tokens.is_some() {
         strip_compaction_images(&mut messages);
     }
@@ -362,8 +328,8 @@ pub(crate) fn plan_compaction_step(
             return Err(NO_HEADROOM);
         }
     }
-    let todo_snapshot = unfinished_todo_snapshot(data, &active, split_idx);
-    let skills_snapshot = activated_skills_snapshot(data, &active, split_idx);
+    let todo_snapshot = unfinished_todo_snapshot(data, &transcript, split_idx);
+    let skills_snapshot = activated_skills_snapshot(data, &transcript, split_idx);
     Ok(Some(PlannedCompactionStep {
         session_id: data.session_id().to_owned(),
         messages,

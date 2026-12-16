@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,10 +8,11 @@ use agent::agent::{SessionHandles, SteeringInboxHandle};
 use agent::session::SessionMetadata;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
-use super::state::ConversationState;
+use super::state::{ConversationState, TurnLifecycle};
 use super::view::ConversationView;
-use super::{Action, Command, ConversationError, Mailbox};
+use super::{Action, Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
 use crate::desktop::stream_hub::StreamHub;
 
 pub(super) struct ConversationResources {
@@ -24,8 +25,31 @@ pub(super) struct ConversationResources {
     pub(super) interactive_ui: bool,
 }
 
-struct Shutdown {
-    exit: bool,
+pub(super) enum LifecyclePhase {
+    Active,
+    Quiescing(ShutdownState),
+    Quiesced,
+    Exiting(ShutdownState),
+}
+
+impl LifecyclePhase {
+    pub(super) fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        matches!(self, Self::Quiescing(_) | Self::Exiting(_))
+    }
+
+    fn shutdown_state_mut(&mut self) -> Option<&mut ShutdownState> {
+        match self {
+            Self::Quiescing(state) | Self::Exiting(state) => Some(state),
+            Self::Active | Self::Quiesced => None,
+        }
+    }
+}
+
+pub(super) struct ShutdownState {
     background: BackgroundShutdown,
     replies: Vec<oneshot::Sender<Result<(), String>>>,
 }
@@ -34,6 +58,11 @@ enum BackgroundShutdown {
     Pending,
     Waiting,
     Finished(Result<(), String>),
+}
+
+enum Deferred {
+    Command(SessionCommand),
+    Internal(Action),
 }
 
 #[derive(Clone, Copy)]
@@ -52,11 +81,10 @@ pub(super) struct SessionActor {
     pub(super) mailbox: Mailbox,
     pub(super) workers: JoinSet<()>,
     worker_kinds: HashMap<tokio::task::Id, WorkerKind>,
-    pub(super) background_tasks: HashSet<String>,
     writing: bool,
-    deferred: VecDeque<Action>,
+    deferred: VecDeque<Deferred>,
     evictable: Arc<AtomicBool>,
-    shutdown: Option<Shutdown>,
+    pub(super) lifecycle: LifecyclePhase,
 }
 
 impl SessionActor {
@@ -79,10 +107,9 @@ impl SessionActor {
             workers: JoinSet::new(),
             worker_kinds: HashMap::new(),
             evictable,
-            background_tasks: HashSet::new(),
             writing: false,
             deferred: VecDeque::new(),
-            shutdown: None,
+            lifecycle: LifecyclePhase::Active,
         }
     }
 
@@ -105,10 +132,7 @@ impl SessionActor {
                             if self.advance_shutdown() {
                                 break;
                             }
-                            self.evictable.store(
-                                !self.state.closing && self.view.failure.is_none() && !self.has_work(),
-                                Ordering::Release,
-                            );
+                            self.refresh_evictable();
                         }
                     }
                     continue;
@@ -116,26 +140,176 @@ impl SessionActor {
             };
             self.evictable.store(false, Ordering::Release);
             match command {
-                Command::Run(action) => action(&mut self),
-                Command::Ordered(action) => self.order(action),
+                Command::Domain(command) => self.handle_command(command),
+                Command::Internal(action) => action(&mut self),
+                Command::InternalOrdered(action) => self.order_internal(action),
             }
-            while !self.writing
-                && let Some(action) = self.deferred.pop_front()
-            {
-                action(&mut self);
-            }
+            self.drain_deferred();
             self.begin_pending_operation();
             if self.advance_shutdown() {
                 break;
             }
-            self.evictable.store(
-                !self.state.closing && self.view.failure.is_none() && !self.has_work(),
-                Ordering::Release,
-            );
+            self.refresh_evictable();
         }
         while let Some(worker) = self.workers.join_next().await {
             if let Err(error) = worker {
                 tracing::error!(thread_id = %self.thread_id, %error, "session worker failed during shutdown");
+            }
+        }
+    }
+
+    fn refresh_evictable(&self) {
+        self.evictable.store(
+            self.lifecycle.is_active() && self.view.failure.is_none() && !self.has_work(),
+            Ordering::Release,
+        );
+    }
+
+    fn drain_deferred(&mut self) {
+        while !self.writing
+            && let Some(item) = self.deferred.pop_front()
+        {
+            match item {
+                Deferred::Command(command) => self.dispatch_command(command),
+                Deferred::Internal(action) => action(self),
+            }
+        }
+    }
+
+    fn handle_command(&mut self, command: SessionCommand) {
+        let defer = self.writing
+            && match &command {
+                SessionCommand::Read { .. }
+                | SessionCommand::Compact { .. }
+                | SessionCommand::Rename { .. }
+                | SessionCommand::UpdateSettings { .. }
+                | SessionCommand::Rewind { .. }
+                | SessionCommand::SwitchBranch { .. }
+                | SessionCommand::FinishInspect { .. } => true,
+                SessionCommand::Submit { .. } => !self.state.turn.is_busy() && self.lifecycle.is_active(),
+                SessionCommand::Status { .. }
+                | SessionCommand::StartInitial { .. }
+                | SessionCommand::AnswerQuestion { .. }
+                | SessionCommand::Abort { .. }
+                | SessionCommand::InvalidatePrefix
+                | SessionCommand::StopBackgroundTask { .. }
+                | SessionCommand::BeginInspect { .. }
+                | SessionCommand::TryMarkClosingIfIdle { .. }
+                | SessionCommand::ClearClosing { .. }
+                | SessionCommand::Shutdown { .. } => false,
+            };
+        if defer {
+            self.deferred.push_back(Deferred::Command(command));
+        } else {
+            self.dispatch_command(command);
+        }
+    }
+
+    fn dispatch_command(&mut self, command: SessionCommand) {
+        match command {
+            SessionCommand::Status { reply } => {
+                let _ = reply.send(self.status());
+            }
+            SessionCommand::Read { reply } => self.read(reply),
+            SessionCommand::AnswerQuestion { item_id, answers, reply } => {
+                let result = match &self.state.turn {
+                    TurnLifecycle::Running { token, .. } if !token.is_cancelled() => {
+                        self.state.questions.answer(&item_id, answers).map_err(ConversationError::Message)
+                    }
+                    _ => Err(ConversationError::Message("该任务已停止等待回答。".into())),
+                };
+                let _ = reply.send(result);
+            }
+            SessionCommand::Abort { reply } => {
+                let _ = reply.send(self.abort());
+            }
+            SessionCommand::InvalidatePrefix => {
+                self.resources.handles.prefix_cache.invalidate();
+                self.view.context = None;
+                self.state.cancel_inspect();
+            }
+            SessionCommand::BeginInspect { shutdown, reply } => {
+                let result =
+                    if shutdown.is_cancelled() || self.state.turn.is_busy() || self.view.context.is_some() {
+                        Ok(None)
+                    } else if !self.lifecycle.is_active() {
+                        Err(ConversationError::Busy)
+                    } else {
+                        Ok(Some(InspectPermit {
+                            cancel: self.state.inspect_cancel.clone(),
+                            context_window: self.state.last_context_window,
+                        }))
+                    };
+                let _ = reply.send(result);
+            }
+            SessionCommand::FinishInspect { shutdown, cancel, result, reply } => {
+                let outcome =
+                    if shutdown.is_cancelled() || self.state.turn.is_busy() || self.view.context.is_some() {
+                        Ok(())
+                    } else if !self.lifecycle.is_active() || cancel.is_cancelled() {
+                        Err(ConversationError::Busy)
+                    } else {
+                        result
+                            .map(|context| self.publish_event(protocol::TurnEvent::ContextLoaded { context }))
+                    };
+                let _ = reply.send(outcome);
+            }
+            SessionCommand::TryMarkClosingIfIdle { reply } => {
+                let _ = reply.send(self.try_mark_closing_if_idle());
+            }
+            SessionCommand::ClearClosing { reply } => {
+                self.clear_closing();
+                let _ = reply.send(());
+            }
+            SessionCommand::Shutdown { exit, reply } => {
+                self.request_shutdown(exit, reply);
+            }
+
+            // Active-only domain operations share a single LifecyclePhase gate.
+            SessionCommand::StartInitial { reply, .. } if !self.lifecycle.is_active() => {
+                let _ = reply.send(Err(ConversationError::Busy));
+            }
+            SessionCommand::Submit { reply, .. }
+            | SessionCommand::Compact { reply }
+            | SessionCommand::Rename { reply, .. }
+            | SessionCommand::UpdateSettings { reply, .. }
+            | SessionCommand::StopBackgroundTask { reply, .. }
+                if !self.lifecycle.is_active() =>
+            {
+                let _ = reply.send(Err(ConversationError::Busy));
+            }
+            SessionCommand::Rewind { reply, .. } if !self.lifecycle.is_active() => {
+                let _ = reply.send(Err(ConversationError::Busy));
+            }
+            SessionCommand::SwitchBranch { reply, .. } if !self.lifecycle.is_active() => {
+                let _ = reply.send(Err(ConversationError::Busy));
+            }
+
+            SessionCommand::StartInitial { input, reply } => {
+                let result = self.start(input).map(|()| self.start_result());
+                let _ = reply.send(result);
+            }
+            SessionCommand::Submit { input, reply } => {
+                let _ = reply.send(self.start(input));
+            }
+            SessionCommand::Compact { reply } => {
+                let _ = reply.send(self.compact());
+            }
+            SessionCommand::Rename { name, reply } => self.rename(name, reply),
+            SessionCommand::UpdateSettings { selection, context_window, reply } => {
+                self.update_settings(selection, context_window, reply);
+            }
+            SessionCommand::Rewind {
+                message_id,
+                message,
+                keep_image_ids,
+                reply,
+            } => {
+                self.rewind(message_id, message, keep_image_ids, reply);
+            }
+            SessionCommand::SwitchBranch { entry_id, reply } => self.switch_branch(entry_id, reply),
+            SessionCommand::StopBackgroundTask { task_id, reply } => {
+                self.stop_background_task(task_id, reply);
             }
         }
     }
@@ -154,15 +328,11 @@ impl SessionActor {
         match kind {
             Some(WorkerKind::Write) => {
                 self.writing = false;
-                while !self.writing
-                    && let Some(action) = self.deferred.pop_front()
-                {
-                    action(self);
-                }
+                self.drain_deferred();
                 self.begin_pending_operation();
             }
             Some(WorkerKind::Operation(source)) => {
-                if let super::state::TurnLifecycle::Running { token, .. } = &self.state.turn {
+                if let TurnLifecycle::Running { token, .. } = &self.state.turn {
                     token.cancel();
                 }
                 let summary = self.view.summary.clone();
@@ -178,9 +348,8 @@ impl SessionActor {
                 );
             }
             Some(WorkerKind::BackgroundShutdown) => {
-                self.background_tasks.clear();
-                if let Some(shutdown) = &mut self.shutdown {
-                    shutdown.background =
+                if let Some(state) = self.lifecycle.shutdown_state_mut() {
+                    state.background =
                         BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
                 }
             }
@@ -188,9 +357,9 @@ impl SessionActor {
         }
     }
 
-    pub(super) fn order(&mut self, action: Action) {
+    fn order_internal(&mut self, action: Action) {
         if self.writing {
-            self.deferred.push_back(action);
+            self.deferred.push_back(Deferred::Internal(action));
         } else {
             action(self);
         }
@@ -208,18 +377,14 @@ impl SessionActor {
             let result = tokio::task::spawn_blocking(move || work(&resources))
                 .await
                 .expect("session write completes while the runtime is running");
-            let _ = mailbox.send(Command::Run(Box::new(move |actor| {
+            let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
                 actor.writing = false;
                 complete(actor, result);
             })));
         });
     }
 
-    pub(super) fn rename(&mut self, name: String, reply: oneshot::Sender<Result<(), ConversationError>>) {
-        if self.state.closing {
-            let _ = reply.send(Err(ConversationError::Busy));
-            return;
-        }
+    fn rename(&mut self, name: String, reply: oneshot::Sender<Result<(), ConversationError>>) {
         self.write(
             move |resources| {
                 resources.handles.session.with_sync(|writer| {
@@ -239,13 +404,13 @@ impl SessionActor {
         );
     }
 
-    pub(super) fn update_settings(
+    fn update_settings(
         &mut self,
         selection: protocol::ModelSelection,
         context_window: u64,
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
-        if self.state.closing || self.state.turn.is_busy() {
+        if self.state.turn.is_busy() {
             let _ = reply.send(Err(ConversationError::Busy));
             return;
         }
@@ -274,93 +439,109 @@ impl SessionActor {
         );
     }
 
-    pub(super) fn try_mark_closing_if_idle(&mut self) -> bool {
-        if self.state.closing || self.has_work() {
+    fn try_mark_closing_if_idle(&mut self) -> bool {
+        if !self.lifecycle.is_active() || self.has_work() {
             return false;
         }
-        self.state.mark_closing();
+        self.lifecycle = LifecyclePhase::Quiesced;
+        self.state.inspect_cancel.cancel();
         true
+    }
+
+    fn clear_closing(&mut self) {
+        if matches!(self.lifecycle, LifecyclePhase::Quiesced) {
+            self.lifecycle = LifecyclePhase::Active;
+            self.state.inspect_cancel = CancellationToken::new();
+        }
     }
 
     fn has_work(&self) -> bool {
         self.writing
-            || !self.background_tasks.is_empty()
             || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
-    }
-
-    pub(super) fn is_shutting_down(&self) -> bool {
-        self.shutdown.is_some()
     }
 
     pub(super) fn is_writing(&self) -> bool {
         self.writing
     }
 
-    pub(super) fn request_shutdown(
-        &mut self,
-        exit: bool,
-        reply: Option<oneshot::Sender<Result<(), String>>>,
-    ) {
-        self.state.mark_closing();
+    fn request_shutdown(&mut self, exit: bool, reply: Option<oneshot::Sender<Result<(), String>>>) {
+        self.state.inspect_cancel.cancel();
         if matches!(self.state.phase(), protocol::SessionPhase::Running | protocol::SessionPhase::Compacting)
         {
             let _ = self.abort();
         }
-        let shutdown = self.shutdown.get_or_insert_with(|| Shutdown {
-            exit: false,
-            background: BackgroundShutdown::Pending,
-            replies: Vec::new(),
-        });
-        shutdown.exit |= exit;
-        shutdown.replies.extend(reply);
+        self.lifecycle = match std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced) {
+            LifecyclePhase::Exiting(mut state) => {
+                state.replies.extend(reply);
+                LifecyclePhase::Exiting(state)
+            }
+            LifecyclePhase::Quiescing(mut state) => {
+                state.replies.extend(reply);
+                if exit {
+                    LifecyclePhase::Exiting(state)
+                } else {
+                    LifecyclePhase::Quiescing(state)
+                }
+            }
+            LifecyclePhase::Active | LifecyclePhase::Quiesced => {
+                let state = ShutdownState {
+                    background: BackgroundShutdown::Pending,
+                    replies: reply.into_iter().collect(),
+                };
+                if exit {
+                    LifecyclePhase::Exiting(state)
+                } else {
+                    LifecyclePhase::Quiescing(state)
+                }
+            }
+        };
     }
 
     fn advance_shutdown(&mut self) -> bool {
         if self.state.turn.is_busy() || self.writing {
             return false;
         }
-        let Some(shutdown) = &mut self.shutdown else {
+        let Some(state) = self.lifecycle.shutdown_state_mut() else {
             return false;
         };
-        match &shutdown.background {
+        match &state.background {
             BackgroundShutdown::Pending => {
-                shutdown.background = BackgroundShutdown::Waiting;
+                state.background = BackgroundShutdown::Waiting;
                 let tasks = Arc::clone(&self.resources.handles.bash_tasks);
                 let mailbox = self.mailbox.clone();
                 self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
                     let result = tasks.shutdown().await;
-                    let _ = mailbox.send(Command::Run(Box::new(move |actor| {
-                        actor
-                            .shutdown
-                            .as_mut()
-                            .expect("background cleanup has a shutdown request")
-                            .background = BackgroundShutdown::Finished(result);
+                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+                        if let Some(state) = actor.lifecycle.shutdown_state_mut() {
+                            state.background = BackgroundShutdown::Finished(result);
+                        }
                     })));
                 });
                 false
             }
             BackgroundShutdown::Waiting => false,
-            BackgroundShutdown::Finished(Ok(()))
-                if !self.background_tasks.is_empty() && self.resources.handles.bash_tasks.is_busy() =>
-            {
-                false
-            }
             BackgroundShutdown::Finished(_) => {
-                self.background_tasks.clear();
-                let shutdown = self.shutdown.take().expect("shutdown request awaiting completion");
-                let BackgroundShutdown::Finished(result) = shutdown.background else {
+                let phase = std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced);
+                let (exit, state) = match phase {
+                    LifecyclePhase::Exiting(state) => (true, state),
+                    LifecyclePhase::Quiescing(state) => (false, state),
+                    LifecyclePhase::Active | LifecyclePhase::Quiesced => {
+                        unreachable!("shutdown state already checked")
+                    }
+                };
+                let BackgroundShutdown::Finished(result) = state.background else {
                     unreachable!("background shutdown already finished")
                 };
                 if let Err(message) = &result {
                     self.background_error(message.clone());
                 }
-                if shutdown.exit {
+                if exit {
                     self.resources.handles.prefix_cache.invalidate();
                 }
-                for reply in shutdown.replies {
+                for reply in state.replies {
                     let _ = reply.send(result.clone());
                 }
-                shutdown.exit
+                exit
             }
         }
     }

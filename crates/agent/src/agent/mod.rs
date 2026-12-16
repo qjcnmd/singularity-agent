@@ -92,6 +92,16 @@ pub struct SessionHandles {
     pub prefix_cache: Arc<PrefixCache>,
     pub bash_tasks: Arc<crate::tools::BashTasks>,
     pub file_reads: Arc<crate::tools::FileReadTracker>,
+    pub steering_inbox: SteeringInboxHandle,
+}
+
+impl SessionHandles {
+    pub fn sync_after_branch_change(&self, data: &crate::session::SessionData) {
+        self.file_reads.rehydrate_from_session(data);
+        self.bash_tasks.reload_recorded(data);
+        self.prefix_cache.invalidate();
+        self.steering_inbox.clear();
+    }
 }
 
 pub struct RequestContext {
