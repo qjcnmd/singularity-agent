@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use protocol::{
     AppBootstrap, BackgroundTaskState, BackgroundTaskUpdate, ModelSelection, RedactedModelCatalog,
@@ -7,6 +8,8 @@ use protocol::{
 };
 use tokio::sync::mpsc;
 
+use super::app_server::actions::workspace_relative_path;
+use super::file_view::resolve_safe_path;
 use super::git_diff::parse::format_git_diff;
 use super::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
@@ -253,4 +256,119 @@ fn format_git_diff_handles_multi_section_typechange_and_trailing_empty_section()
         "index 0000000..e69de29\n",
     );
     assert_eq!(format_git_diff(trailing_empty, false), "+0 -1\n@@ -1 +0,0 @@\n-old-target\n");
+}
+
+#[test]
+fn stream_hub_focus_seq_ordering_and_reset_focus() {
+    let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 8);
+    let hub = StreamHub::new(tx);
+    let emit_delta = |sid: &str| {
+        hub.emit(StreamEvent::TurnEvent {
+            session_id: sid.into(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t1".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TextDelta {
+                    item_id: "m1:text:0".into(),
+                    thinking: false,
+                    delta: "x".into(),
+                },
+            }),
+        })
+    };
+
+    // Unfocused: telemetry dropped.
+    assert_eq!(emit_delta("s1"), 0);
+
+    // Focus s1 at seq 5; stale seq 4 must be ignored.
+    hub.set_focused_session(Some("s1".into()), Some(5));
+    assert_eq!(emit_delta("s1"), 1);
+    hub.set_focused_session(Some("s2".into()), Some(4));
+    assert_eq!(emit_delta("s2"), 1);
+    assert_eq!(emit_delta("s1"), 2);
+
+    // Equal or higher seq updates focus.
+    hub.set_focused_session(Some("s2".into()), Some(5));
+    assert_eq!(emit_delta("s2"), 3);
+    assert_eq!(emit_delta("s1"), 3);
+
+    // Reset clears focus and sequence floor so seq 1 is accepted again.
+    hub.reset_focus();
+    assert_eq!(emit_delta("s2"), 3);
+    hub.set_focused_session(Some("s1".into()), Some(1));
+    assert_eq!(emit_delta("s1"), 4);
+
+    let mut count = 0;
+    while rx.try_recv().is_ok() {
+        count += 1;
+    }
+    assert_eq!(count, 4);
+}
+
+#[test]
+fn workspace_relative_path_rejects_escapes_and_normalizes_valid_paths() {
+    let root = if cfg!(windows) {
+        Path::new(r"C:\Work\Repo")
+    } else {
+        Path::new("/work/repo")
+    };
+
+    assert_eq!(workspace_relative_path(root, "src/lib.rs").expect("rel"), "src/lib.rs");
+    assert_eq!(workspace_relative_path(root, "./a/./b.txt").expect("dot"), "a/b.txt");
+    assert!(workspace_relative_path(root, "").is_err());
+    assert!(workspace_relative_path(root, ".").is_err());
+    assert!(workspace_relative_path(root, "../outside.txt").is_err());
+    assert!(workspace_relative_path(root, "src/../../outside.txt").is_err());
+
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            workspace_relative_path(root, r"c:\work\repo\src\main.rs").expect("case-insensitive prefix"),
+            "src/main.rs"
+        );
+        assert!(workspace_relative_path(root, r"C:\Work\Other\file.rs").is_err());
+        assert!(workspace_relative_path(root, r"D:\Work\Repo\file.rs").is_err());
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            workspace_relative_path(root, "/work/repo/src/main.rs").expect("abs inside"),
+            "src/main.rs"
+        );
+        assert!(workspace_relative_path(root, "/work/other/file.rs").is_err());
+    }
+}
+
+#[test]
+fn resolve_safe_path_blocks_unsafe_windows_prefixes_and_resolves_valid_paths() {
+    #[cfg(windows)]
+    {
+        for unsafe_path in [
+            r"\\server\share\file.txt",
+            "//server/share/file.txt",
+            r"\\.\PhysicalDrive0",
+            r"\\?\PIPE\demo",
+            r"\??\C:\Windows\win.ini",
+            "/??/C:/Windows/win.ini",
+        ] {
+            assert!(
+                super::file_view::reject_unsafe_windows_path(Path::new(unsafe_path)).is_err(),
+                "must reject {unsafe_path}"
+            );
+            assert!(
+                resolve_safe_path(r"C:\repo", unsafe_path).is_err(),
+                "resolve_safe_path must reject {unsafe_path}"
+            );
+        }
+        assert!(resolve_safe_path(r"\\server\share", "file.txt").is_err());
+        let resolved = resolve_safe_path(r"C:\repo", "src/lib.rs").expect("valid relative");
+        assert_eq!(resolved, Path::new(r"C:\repo").join("src/lib.rs"));
+        let abs = resolve_safe_path(r"C:\repo", r"C:\other\a.txt").expect("valid absolute disk");
+        assert_eq!(abs, Path::new(r"C:\other\a.txt"));
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(resolve_safe_path("/repo", "src/lib.rs").expect("rel"), Path::new("/repo/src/lib.rs"));
+        assert_eq!(resolve_safe_path("/repo", "/other/a.txt").expect("abs"), Path::new("/other/a.txt"));
+    }
 }

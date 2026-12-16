@@ -217,7 +217,7 @@ impl AppServer {
     }
 }
 
-fn workspace_relative_path(cwd: &Path, requested: &str) -> Result<String, RpcError> {
+pub(crate) fn workspace_relative_path(cwd: &Path, requested: &str) -> Result<String, RpcError> {
     let trimmed = requested.trim();
     let target_path = Path::new(trimmed);
     let relative = if target_path.is_absolute() {

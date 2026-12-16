@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use model::{
@@ -214,89 +214,6 @@ fn new_test_session(
     let store = SessionStore::open(&home).expect("open session store");
     let mgr = store.create(&workspace, sid, sel, vec![]).expect("create session");
     (tmp, store, sid.to_string(), mgr)
-}
-
-#[derive(Debug, Clone)]
-enum DagOp {
-    AppendUser(String),
-    AppendAssistant(String),
-    RewindUser { pick: usize, text: String },
-    SwitchSibling { branch_pick: usize, sibling_pick: usize },
-    ReopenStore,
-}
-
-fn dag_ops_strategy() -> impl Strategy<Value = Vec<DagOp>> {
-    let label = || unicode_seed_strategy(1, 16).prop_map(|s| nonempty_or(s, "m"));
-    let op = prop_oneof![
-        3 => label().prop_map(DagOp::AppendUser),
-        2 => label().prop_map(DagOp::AppendAssistant),
-        3 => (0usize..32, label()).prop_map(|(pick, text)| DagOp::RewindUser { pick, text }),
-        3 => (0usize..32, 0usize..32).prop_map(|(branch_pick, sibling_pick)| DagOp::SwitchSibling {
-            branch_pick,
-            sibling_pick,
-        }),
-        1 => Just(DagOp::ReopenStore),
-    ];
-    prop::collection::vec(op, 6..=24)
-}
-
-fn verify_persisted_dag(conn: &rusqlite::Connection, sid: &str, mgr: &SessionManager) {
-    let active_leaf: Option<String> = conn
-        .query_row("SELECT active_leaf_id FROM sessions WHERE id = ?1", [sid], |row| row.get(0))
-        .expect("read active_leaf_id");
-    let mut stmt = conn
-        .prepare("SELECT seq, id, parent_id, edit_origin_id FROM entries WHERE session_id = ?1")
-        .expect("prepare entries scan");
-    let mut by_id: HashMap<String, (i64, Option<String>, Option<String>)> = HashMap::new();
-    for row in stmt
-        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .expect("query entries")
-    {
-        let (seq, id, parent_id, edit_origin_id) = row.expect("entry row");
-        assert!(by_id.insert(id, (seq, parent_id, edit_origin_id)).is_none(), "duplicate entry id");
-    }
-
-    let (mut walked, mut seen, mut cursor) = (Vec::new(), HashSet::new(), active_leaf);
-    while let Some(id) = cursor {
-        assert!(seen.insert(id.clone()), "cycle in parent_id chain at {id}");
-        let (seq, parent_id, _) = by_id.get(&id).expect("active node belongs to session");
-        walked.push((*seq, id));
-        cursor = parent_id.clone();
-    }
-    walked.reverse();
-    assert!(walked.windows(2).all(|w| w[0].0 < w[1].0), "active chain seq must strictly increase");
-    let actual_ids: Vec<&str> = mgr.data().entries().iter().map(SessionEntry::id).collect();
-    let expected_ids: Vec<&str> = walked.iter().map(|(_, id)| id.as_str()).collect();
-    assert_eq!(actual_ids, expected_ids, "entries must match persisted parent_id chain");
-
-    for entry_id in &actual_ids {
-        let origin = by_id[*entry_id].2.as_deref().unwrap_or(entry_id);
-        let mut family: Vec<(i64, &str)> = by_id
-            .iter()
-            .filter_map(|(id, (seq, _, eo))| {
-                (id == origin || eo.as_deref() == Some(origin)).then_some((*seq, id.as_str()))
-            })
-            .collect();
-        family.sort_unstable_by_key(|(seq, _)| *seq);
-        let siblings: Vec<String> = family.into_iter().map(|(_, id)| id.to_owned()).collect();
-        if siblings.len() > 1 {
-            let info = mgr.data().branch_info(entry_id).expect("edited entry exposes branch_info");
-            assert_eq!(info.sibling_entry_ids, siblings);
-            assert_eq!(usize::try_from(info.total).expect("total fits"), siblings.len());
-            assert!(info.index >= 1 && info.index <= info.total);
-            assert_eq!(info.sibling_entry_ids[(info.index - 1) as usize], *entry_id);
-        } else {
-            assert!(mgr.data().branch_info(entry_id).is_none());
-        }
-    }
-}
-
-fn snapshot_branches(mgr: &SessionManager) -> HashMap<String, protocol::BranchInfo> {
-    mgr.data()
-        .entries()
-        .iter()
-        .filter_map(|e| mgr.data().branch_info(e.id()).map(|b| (e.id().to_owned(), b.clone())))
-        .collect()
 }
 
 proptest! {
@@ -573,83 +490,6 @@ proptest! {
         let root = mgr.data().entries()[0].id().to_owned();
         prop_assert!(mgr.switch_branch(&root).expect("select newest leaf under shared root"));
         prop_assert!(mgr.data().entries().iter().any(|e| e.id() == edited_id));
-    }
-
-    #[test]
-    fn session_store_branch_dag_and_reopen_invariants(ops in dag_ops_strategy()) {
-        let (tmp, mut store, sid, mut mgr) = new_test_session("branch-dag", "p0", "m0");
-        let home = tmp.0.join("home");
-        let mut conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open sqlite");
-        mgr.append_message_with_id("seed_u", Message::user("seed"), None, None).expect("seed user");
-        verify_persisted_dag(&conn, &sid, &mgr);
-
-        for (idx, op) in ops.into_iter().enumerate() {
-            let step = idx + 1;
-            match op {
-                DagOp::AppendUser(text) => {
-                    mgr.append_message_with_id(&format!("u_{step}"), Message::user(text), None, None).expect("user");
-                }
-                DagOp::AppendAssistant(text) => {
-                    mgr.append_message_with_id(
-                        &format!("a_{step}"),
-                        Message::assistant(text, String::new(), Vec::new(), None),
-                        None,
-                        None,
-                    )
-                    .expect("assistant");
-                }
-                DagOp::RewindUser { pick, text } => {
-                    let users: Vec<String> = mgr
-                        .data()
-                        .entries()
-                        .iter()
-                        .filter(|e| matches!(e, SessionEntry::Message { message: Message::User { .. }, .. }))
-                        .map(|e| e.id().to_owned())
-                        .collect();
-                    if let Some(target) = users.get(pick % users.len().max(1)) {
-                        let input = crate::agent::UserInput::from_uploads(text, vec![], vec![], vec![], mgr.data().cwd(), &tmp.0).expect("input");
-                        mgr.rewind_before_message(&format!("{target}:text:0"), format!("edit_{step}"), input.into_rewind_message()).expect("rewind");
-                    }
-                }
-                DagOp::SwitchSibling { branch_pick, sibling_pick } => {
-                    let branched: Vec<(String, Vec<String>)> = mgr
-                        .data()
-                        .entries()
-                        .iter()
-                        .filter_map(|e| mgr.data().branch_info(e.id()).map(|b| (e.id().to_owned(), b.sibling_entry_ids.clone())))
-                        .collect();
-                    if let Some((active_id, siblings)) = branched.get(branch_pick % branched.len().max(1)) {
-                        let target = &siblings[sibling_pick % siblings.len()];
-                        let switched = mgr.switch_branch(target).expect("switch_branch");
-                        if target == active_id {
-                            prop_assert!(mgr.data().entries().iter().any(|e| e.id() == active_id));
-                        } else {
-                            prop_assert!(switched && mgr.data().entries().iter().any(|e| e.id() == target));
-                            prop_assert!(!mgr.data().entries().iter().any(|e| e.id() == active_id));
-                        }
-                    }
-                }
-                DagOp::ReopenStore => {
-                    let (before_bytes, before_branches) = (serde_json::to_vec(mgr.data().entries()).expect("ser"), snapshot_branches(&mgr));
-                    drop((mgr, store, conn));
-                    store = SessionStore::open(&home).expect("reopen store");
-                    mgr = store.open_session(&sid).expect("reopen session");
-                    conn = rusqlite::Connection::open(home.join("singularity.db")).expect("reopen sqlite");
-                    prop_assert_eq!(serde_json::to_vec(mgr.data().entries()).expect("ser"), before_bytes);
-                    prop_assert_eq!(snapshot_branches(&mgr), before_branches);
-                }
-            }
-            if let Some(leaf_id) = mgr.data().entries().last().map(|e| e.id().to_owned()) {
-                prop_assert!(!mgr.switch_branch(&leaf_id).expect("switch_branch on active leaf"));
-            }
-            verify_persisted_dag(&conn, &sid, &mgr);
-        }
-
-        let (final_bytes, final_branches) = (serde_json::to_vec(mgr.data().entries()).expect("ser"), snapshot_branches(&mgr));
-        drop((mgr, store, conn));
-        let reopened = SessionStore::open(&home).expect("final reopen").open_session(&sid).expect("final open");
-        prop_assert_eq!(serde_json::to_vec(reopened.data().entries()).expect("ser"), final_bytes);
-        prop_assert_eq!(snapshot_branches(&reopened), final_branches);
     }
 }
 

@@ -241,70 +241,61 @@ fn count_cache_control(value: &Value) -> usize {
     }
 }
 
-fn sse_line_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop_oneof![
-            Just('a'),
-            Just('Z'),
-            Just('0'),
-            Just('{'),
-            Just('}'),
-            Just('"'),
-            Just(':'),
-            Just(','),
-            Just(' '),
-            Just('中'),
-            Just('🚀'),
-        ],
-        1..20,
-    )
-    .prop_map(|chars| chars.into_iter().collect())
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn sse_frame_decoder_chunk_split_invariance(
+    fn sse_frame_decoder_rfc_space_stripping_chunking_and_unclosed_tail(
+        events in prop::collection::vec(
+            prop::collection::vec(
+                (
+                    prop_oneof![Just(""), Just(" "), Just("  ")],
+                    "[a-zA-Z0-9_:{}\" -]{1,20}",
+                ),
+                1..=3,
+            ),
+            1..=6,
+        ),
+        eol in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
         with_bom in any::<bool>(),
         terminate_last_event in any::<bool>(),
-        eol_kind in 0u8..3,
-        events in prop::collection::vec(
-            prop::collection::vec(sse_line_strategy(), 1..=3),
-            1..=8
-        ),
-        chunk_sizes in prop::collection::vec(1usize..=11, 1..=64),
+        unclosed_tail in any::<bool>(),
+        chunk_sizes in prop::collection::vec(1usize..=13, 1..=32),
     ) {
-        let eol: &[u8] = match eol_kind {
-            0 => b"\n",
-            1 => b"\r\n",
-            _ => b"\r",
-        };
-        let mut wire = Vec::new();
+        let mut raw = Vec::new();
         if with_bom {
-            wire.extend_from_slice(b"\xef\xbb\xbf");
+            raw.extend_from_slice(b"\xEF\xBB\xBF");
         }
-        let mut expected = Vec::new();
+        let mut expected_events: Vec<Vec<u8>> = Vec::new();
         for (idx, lines) in events.iter().enumerate() {
-            wire.extend_from_slice(b": keepalive");
-            wire.extend_from_slice(eol);
-            wire.extend_from_slice(b"event: message");
-            wire.extend_from_slice(eol);
-            for line in lines {
-                wire.extend_from_slice(b"data: ");
-                wire.extend_from_slice(line.as_bytes());
-                wire.extend_from_slice(eol);
+            raw.extend_from_slice(format!(":keepalive{eol}event: message{eol}").as_bytes());
+            let mut joined = String::new();
+            for (prefix, body) in lines {
+                let raw_val = format!("{prefix}{body}");
+                raw.extend_from_slice(format!("data:{raw_val}{eol}").as_bytes());
+                // RFC 8895: strip at most one leading space after `:`.
+                let stripped = raw_val.strip_prefix(' ').unwrap_or(&raw_val);
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(stripped);
             }
-            if idx + 1 < events.len() || terminate_last_event {
-                wire.extend_from_slice(eol);
+            if idx + 1 < events.len() || terminate_last_event || unclosed_tail {
+                raw.extend_from_slice(eol.as_bytes());
             }
-            expected.push(lines.join("\n").into_bytes());
+            expected_events.push(joined.into_bytes());
+        }
+        if unclosed_tail {
+            raw.extend_from_slice(b"data:unterminated");
         }
 
-        let chunks = split_by_sizes(&wire, &chunk_sizes);
-        let (decoded, errored) = collect_sse_chunks(&chunks);
-        prop_assert_eq!(decoded, expected);
-        prop_assert_eq!(errored, !terminate_last_event);
+        let chunks = split_by_sizes(&raw, &chunk_sizes);
+        let (streamed, streamed_err) = collect_sse_chunks(&chunks);
+        let (whole, whole_err) = collect_sse_chunks(&[&raw]);
+        prop_assert_eq!(&streamed, &whole);
+        prop_assert_eq!(streamed_err, whole_err);
+        prop_assert_eq!(streamed, expected_events);
+        prop_assert_eq!(streamed_err, unclosed_tail || !terminate_last_event);
     }
 
     #[test]
@@ -602,68 +593,6 @@ proptest! {
             tool_body
         };
         prop_assert_eq!(output, expected_output);
-    }
-
-    #[test]
-    fn sse_frame_decoder_rfc_space_stripping_chunking_and_unclosed_tail(
-        events in prop::collection::vec(
-            prop::collection::vec(
-                (
-                    prop_oneof![Just(""), Just(" "), Just("  ")],
-                    "[a-zA-Z0-9_:{}\" -]{0,24}",
-                ),
-                1..=3,
-            ),
-            1..=5,
-        ),
-        eol in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
-        with_bom in any::<bool>(),
-        unclosed_tail in any::<bool>(),
-        chunk_sizes in prop::collection::vec(1usize..=13, 1..=24),
-    ) {
-        let mut raw = Vec::new();
-        if with_bom {
-            raw.extend_from_slice(b"\xEF\xBB\xBF");
-        }
-        let mut expected_events: Vec<Vec<u8>> = Vec::new();
-        for lines in &events {
-            raw.extend_from_slice(format!(":keepalive{eol}").as_bytes());
-            let mut joined = String::new();
-            for (prefix, body) in lines {
-                let raw_val = format!("{prefix}{body}");
-                raw.extend_from_slice(format!("data:{raw_val}{eol}").as_bytes());
-                // RFC 8895: strip at most one leading space after `:`.
-                let stripped = raw_val.strip_prefix(' ').unwrap_or(&raw_val);
-                if !joined.is_empty() {
-                    joined.push('\n');
-                }
-                joined.push_str(stripped);
-            }
-            raw.extend_from_slice(eol.as_bytes());
-            if !joined.is_empty() {
-                expected_events.push(joined.into_bytes());
-            }
-        }
-        if unclosed_tail {
-            raw.extend_from_slice(b"data:unterminated");
-        }
-
-        let mut chunks: Vec<&[u8]> = Vec::new();
-        let mut offset = 0usize;
-        let mut idx = 0usize;
-        while offset < raw.len() {
-            let size = chunk_sizes[idx % chunk_sizes.len()];
-            let end = (offset + size).min(raw.len());
-            chunks.push(&raw[offset..end]);
-            offset = end;
-            idx += 1;
-        }
-        let (streamed, streamed_unterm) = collect_sse_chunks(&chunks);
-        let (whole, whole_unterm) = collect_sse_chunks(&[&raw]);
-        prop_assert_eq!(&streamed, &whole);
-        prop_assert_eq!(streamed_unterm, whole_unterm);
-        prop_assert_eq!(streamed, expected_events);
-        prop_assert_eq!(streamed_unterm, unclosed_tail);
     }
 
     #[test]

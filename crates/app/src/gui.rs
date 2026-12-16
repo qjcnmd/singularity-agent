@@ -316,11 +316,15 @@ fn resolve_existing_windows_path(cwd: &str, path: &str) -> Result<String, String
 }
 
 fn is_blocked_open_extension(ext: &str) -> bool {
+    is_blocked_open_extension_with_pathext(ext, std::env::var_os("PATHEXT").as_deref())
+}
+
+fn is_blocked_open_extension_with_pathext(ext: &str, pathext: Option<&std::ffi::OsStr>) -> bool {
     let ext = ext.split(':').next().unwrap_or(ext);
     if BLOCKED_OPEN_EXTENSIONS.iter().any(|blocked| ext.eq_ignore_ascii_case(blocked)) {
         return true;
     }
-    std::env::var_os("PATHEXT").is_some_and(|pathext| {
+    pathext.is_some_and(|pathext| {
         pathext.to_string_lossy().split(';').any(|entry| {
             let normalized = entry.trim().trim_start_matches('.');
             !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)

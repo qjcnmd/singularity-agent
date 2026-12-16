@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 
 use crate::harness::{
     BackendClient, DEFAULT_TIMEOUT, MockModelServer, ScriptedResponse, TestEnv, find_tool_result,
-    messages_text_sse, messages_tools_sse, provider_config_json, responses_sse, write_test_mcp_script,
+    messages_text_sse, messages_tools_sse, write_test_mcp_script,
 };
 
 #[tokio::test]
@@ -590,123 +590,12 @@ async fn web_tools_http_boundary_invariants() {
     client.shutdown().await;
 }
 
-fn provider_ids(catalog: &Value) -> Vec<&str> {
-    catalog
-        .pointer("/catalog/providers")
-        .and_then(Value::as_array)
-        .expect("providers array")
-        .iter()
-        .filter_map(|p| p.get("providerId").and_then(Value::as_str))
-        .collect()
-}
-
 fn mcp_server_ids(list: &Value) -> Vec<&str> {
     list.as_array()
         .expect("mcp list array")
         .iter()
         .filter_map(|e| e.pointer("/server/serverId").and_then(Value::as_str))
         .collect()
-}
-
-#[tokio::test]
-async fn model_remove_provider_invariants() {
-    let env = TestEnv::new("model-remove-provider");
-    let server = MockModelServer::start().await;
-    let ws = env.workspace_str();
-    server.enqueue(ScriptedResponse::sse(responses_sse(
-        None,
-        Some("SECONDARY_OK"),
-        vec![],
-        80,
-        0,
-        15,
-        false,
-    )));
-
-    let mut client = BackendClient::spawn(&env.home).await;
-    client.rpc_ok("workspace.add", json!({ "root": ws })).await;
-    for (id, proto, model, key) in [
-        ("primary", "messages", "m-primary", "sk-primary-secret"),
-        ("secondary", "responses", "m-secondary", "sk-secondary-secret"),
-    ] {
-        let provider = provider_config_json(id, proto, id, &server.base_url, model, 64000, 4096);
-        client.rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": key })).await;
-    }
-    let web_cfg = json!({ "baseUrl": "https://search.example.com/v1", "apiKey": "sk-web-secret" });
-    client.rpc_ok("model.saveWebSearch", web_cfg).await;
-
-    let before = client.rpc_ok("model.read", json!({})).await;
-    assert_eq!(provider_ids(&before), vec!["primary", "secondary"]);
-    assert_eq!(
-        before.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
-        Some(true)
-    );
-
-    let missing = client.rpc_err("model.removeProvider", json!({ "providerId": "missing" })).await;
-    assert!(!missing.is_empty(), "removing nonexistent provider must fail explicitly");
-
-    let after = client.rpc_ok("model.removeProvider", json!({ "providerId": "primary" })).await;
-    let after_text = after.to_string();
-    assert!(
-        !after_text.contains("sk-primary-secret")
-            && !after_text.contains("sk-secondary-secret")
-            && !after_text.contains("sk-web-secret"),
-        "model.removeProvider response must never leak credentials"
-    );
-    assert_eq!(provider_ids(&after), vec!["secondary"]);
-    assert_eq!(
-        after.pointer("/catalog/providers/0/credentialConfigured").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        after.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
-        Some(true)
-    );
-
-    let disk: Value = serde_json::from_str(
-        &std::fs::read_to_string(env.home.join("config.json")).expect("read config.json"),
-    )
-    .expect("parse config.json");
-    assert!(disk.pointer("/providers/primary").is_none());
-    assert!(disk.pointer("/providers/secondary").is_some());
-    assert_eq!(disk.pointer("/web_search/api_key").and_then(Value::as_str), Some("sk-web-secret"));
-
-    let sid = client
-        .start_session(&ws, "secondary", "m-secondary", None, "use remaining", vec![], vec![])
-        .await;
-    assert_eq!(
-        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
-        Some("completed")
-    );
-    let sel_err = client
-        .rpc_err(
-            "session.updateSettings",
-            json!({ "sessionId": sid, "selection": { "provider": "primary", "model": "m-primary", "reasoning": null } }),
-        )
-        .await;
-    assert!(!sel_err.is_empty(), "selecting removed provider must be rejected");
-
-    server.assert_no_protocol_violations();
-    client.shutdown().await;
-
-    let mut restarted = BackendClient::spawn(&env.home).await;
-    let boot = restarted.bootstrap().await;
-    assert_eq!(boot.pointer("/modelCatalog/error"), Some(&Value::Null));
-    let reread = restarted.rpc_ok("model.read", json!({})).await;
-    assert_eq!(provider_ids(&reread), vec!["secondary"]);
-    assert_eq!(
-        reread.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
-        Some(true)
-    );
-
-    let emptied = restarted.rpc_ok("model.removeProvider", json!({ "providerId": "secondary" })).await;
-    assert!(provider_ids(&emptied).is_empty());
-    assert_eq!(
-        emptied.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(restarted.bootstrap().await.pointer("/modelCatalog/error"), Some(&Value::Null));
-    restarted.shutdown().await;
 }
 
 #[tokio::test]

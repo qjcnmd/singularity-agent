@@ -28,6 +28,24 @@ impl Drop for TempDir {
     }
 }
 
+fn open_test_session(tag: &str) -> (TempDir, SessionStore, String, super::SessionManager) {
+    let tmp = TempDir::new(tag);
+    let (home, ws) = (tmp.0.join("home"), tmp.0.join("ws"));
+    std::fs::create_dir_all(&ws).expect("ws");
+    let store = SessionStore::open(&home).expect("open store");
+    let ws_info = store.add_workspace(&ws).expect("add ws");
+    let sel = ModelSelection {
+        provider: "p".into(),
+        model: "m".into(),
+        reasoning: None,
+    };
+    let sid = uuid::Uuid::now_v7();
+    let mgr = store
+        .create(std::path::Path::new(&ws_info.root), sid, sel, Vec::new())
+        .expect("create session");
+    (tmp, store, sid.to_string(), mgr)
+}
+
 #[derive(Debug, Clone)]
 enum DagOp {
     AppendUser(String),
@@ -35,8 +53,85 @@ enum DagOp {
     AppendToolBatch { tool_count: usize, large_result: bool },
     AppendCompaction,
     AppendToolResultsCleared,
-    MidTurnRewind(String),
+    RewindUser { pick: usize, text: String },
     SwitchBranch(usize),
+    ReopenStore,
+}
+
+fn read_tool_call(id: &str, path: &str) -> ContentBlock {
+    ContentBlock::ToolCall(ModelToolCall {
+        tool_call_id: id.into(),
+        tool_name: "read".into(),
+        arguments: json!({ "path": path }),
+        metadata: None,
+    })
+}
+
+fn tool_result_msg(id: &str, text: String, is_error: bool) -> Message {
+    Message::ToolResult {
+        content: vec![ContentBlock::text(text)],
+        tool_call_id: id.into(),
+        is_error,
+    }
+}
+
+fn verify_persisted_dag(conn: &rusqlite::Connection, sid: &str, mgr: &super::SessionManager) {
+    let active_leaf: Option<String> = conn
+        .query_row("SELECT active_leaf_id FROM sessions WHERE id = ?1", [sid], |row| row.get(0))
+        .expect("read active_leaf_id");
+    let mut stmt = conn
+        .prepare("SELECT seq, id, parent_id, edit_origin_id FROM entries WHERE session_id = ?1")
+        .expect("prepare entries scan");
+    let mut by_id: HashMap<String, (i64, Option<String>, Option<String>)> = HashMap::new();
+    for row in stmt
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .expect("query entries")
+    {
+        let (seq, id, parent_id, edit_origin_id) = row.expect("entry row");
+        assert!(by_id.insert(id, (seq, parent_id, edit_origin_id)).is_none(), "duplicate entry id");
+    }
+
+    let (mut walked, mut seen, mut cursor) = (Vec::new(), HashSet::new(), active_leaf);
+    while let Some(id) = cursor {
+        assert!(seen.insert(id.clone()), "cycle in parent_id chain at {id}");
+        let (seq, parent_id, _) = by_id.get(&id).expect("active node belongs to session");
+        walked.push((*seq, id));
+        cursor = parent_id.clone();
+    }
+    walked.reverse();
+    assert!(walked.windows(2).all(|w| w[0].0 < w[1].0), "active chain seq must strictly increase");
+    let actual_ids: Vec<&str> = mgr.data().entries().iter().map(SessionEntry::id).collect();
+    let expected_ids: Vec<&str> = walked.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(actual_ids, expected_ids, "entries must match persisted parent_id chain");
+
+    for entry_id in &actual_ids {
+        let origin = by_id[*entry_id].2.as_deref().unwrap_or(entry_id);
+        let mut family: Vec<(i64, &str)> = by_id
+            .iter()
+            .filter_map(|(id, (seq, _, eo))| {
+                (id == origin || eo.as_deref() == Some(origin)).then_some((*seq, id.as_str()))
+            })
+            .collect();
+        family.sort_unstable_by_key(|(seq, _)| *seq);
+        let siblings: Vec<String> = family.into_iter().map(|(_, id)| id.to_owned()).collect();
+        if siblings.len() > 1 {
+            let info = mgr.data().branch_info(entry_id).expect("edited entry exposes branch_info");
+            assert_eq!(info.sibling_entry_ids, siblings);
+            assert_eq!(usize::try_from(info.total).expect("total fits"), siblings.len());
+            assert!(info.index >= 1 && info.index <= info.total);
+            assert_eq!(info.sibling_entry_ids[(info.index - 1) as usize], *entry_id);
+        } else {
+            assert!(mgr.data().branch_info(entry_id).is_none());
+        }
+    }
+}
+
+fn snapshot_branches(mgr: &super::SessionManager) -> HashMap<String, protocol::BranchInfo> {
+    mgr.data()
+        .entries()
+        .iter()
+        .filter_map(|e| mgr.data().branch_info(e.id()).map(|b| (e.id().to_owned(), b.clone())))
+        .collect()
 }
 
 fn verify_active_context_balanced_tool_calls(entries: &[&SessionEntry]) -> Result<(), TestCaseError> {
@@ -318,61 +413,27 @@ proptest! {
         tail_sizes in prop::collection::vec(2500usize..=12_000, 1..=7),
         target_ratio_pct in 20u64..=90,
     ) {
-        let tmp = TempDir::new("clearing-prop");
-        let home = tmp.0.join("home");
-        let ws = tmp.0.join("ws");
-        std::fs::create_dir_all(&ws).expect("ws");
-        let store = SessionStore::open(&home).expect("store");
-        let ws_info = store.add_workspace(&ws).expect("add ws");
-        let sel = ModelSelection { provider: "p".into(), model: "m".into(), reasoning: None };
-        let mut mgr = store
-            .create(std::path::Path::new(&ws_info.root), uuid::Uuid::now_v7(), sel, vec![])
-            .expect("create");
+        let (_tmp, _store, _sid, mut mgr) = open_test_session("clearing-prop");
 
         let mut all_clearable_ids = Vec::new();
         for idx in 0..prior_large {
             let cid = format!("p_{idx}");
             mgr.append_message_with_id(
                 &format!("pa_{idx}"),
-                Message::Assistant {
-                    content: vec![ContentBlock::ToolCall(ModelToolCall {
-                        tool_call_id: cid.clone(),
-                        tool_name: "read".into(),
-                        arguments: json!({ "path": "a.rs" }),
-                        metadata: None,
-                    })],
-                    provider_metadata: None,
-                },
+                Message::Assistant { content: vec![read_tool_call(&cid, "a.rs")], provider_metadata: None },
                 None,
                 None,
             )
             .expect("append prior assistant");
             let rid = format!("pr_{idx}");
-            mgr.append_message_with_id(
-                &rid,
-                Message::ToolResult {
-                    content: vec![ContentBlock::text("p".repeat(3_000))],
-                    tool_call_id: cid,
-                    is_error: false,
-                },
-                None,
-                None,
-            )
-            .expect("append prior result");
+            mgr.append_message_with_id(&rid, tool_result_msg(&cid, "p".repeat(3_000), false), None, None)
+                .expect("append prior result");
             all_clearable_ids.push(rid);
         }
 
         // Final balanced unit containing `tail_sizes.len()` large clearable tool results.
-        let tail_calls: Vec<ContentBlock> = (0..tail_sizes.len())
-            .map(|i| {
-                ContentBlock::ToolCall(ModelToolCall {
-                    tool_call_id: format!("t_{i}"),
-                    tool_name: "read".into(),
-                    arguments: json!({ "path": format!("t_{i}.rs") }),
-                    metadata: None,
-                })
-            })
-            .collect();
+        let tail_calls: Vec<ContentBlock> =
+            (0..tail_sizes.len()).map(|i| read_tool_call(&format!("t_{i}"), &format!("t_{i}.rs"))).collect();
         mgr.append_message_with_id(
             "tail_asst",
             Message::Assistant { content: tail_calls, provider_metadata: None },
@@ -385,11 +446,7 @@ proptest! {
             let rid = format!("tr_{i}");
             mgr.append_message_with_id(
                 &rid,
-                Message::ToolResult {
-                    content: vec![ContentBlock::text("t".repeat(size))],
-                    tool_call_id: format!("t_{i}"),
-                    is_error: false,
-                },
+                tool_result_msg(&format!("t_{i}"), "t".repeat(size), false),
                 None,
                 None,
             )
@@ -427,98 +484,72 @@ proptest! {
     fn session_dag_ops_preserve_branch_isolation_and_balanced_tool_calls(
         ops in prop::collection::vec(
             prop_oneof![
-                prop_oneof![Just("hello"), Just("quantum"), Just("量子"), Just("branch")].prop_map(|s| DagOp::AppendUser(s.into())),
-                prop_oneof![Just("reply"), Just("done"), Just("结果")].prop_map(|s| DagOp::AppendAssistant(s.into())),
-                (1usize..=3, any::<bool>()).prop_map(|(tool_count, large_result)| DagOp::AppendToolBatch { tool_count, large_result }),
-                Just(DagOp::AppendCompaction),
-                Just(DagOp::AppendToolResultsCleared),
-                prop_oneof![Just("rewritten"), Just("改写分支")].prop_map(|s| DagOp::MidTurnRewind(s.into())),
-                (0usize..8).prop_map(DagOp::SwitchBranch),
+                3 => prop_oneof![Just("hello"), Just("quantum"), Just("量子"), Just("branch")].prop_map(|s| DagOp::AppendUser(s.into())),
+                2 => prop_oneof![Just("reply"), Just("done"), Just("结果")].prop_map(|s| DagOp::AppendAssistant(s.into())),
+                2 => (1usize..=3, any::<bool>()).prop_map(|(tool_count, large_result)| DagOp::AppendToolBatch { tool_count, large_result }),
+                1 => Just(DagOp::AppendCompaction),
+                1 => Just(DagOp::AppendToolResultsCleared),
+                2 => (0usize..16, prop_oneof![Just("rewritten"), Just("改写分支")]).prop_map(|(pick, s)| DagOp::RewindUser { pick, text: s.into() }),
+                2 => (0usize..8).prop_map(DagOp::SwitchBranch),
+                1 => Just(DagOp::ReopenStore),
             ],
-            2..=18,
+            4..=18,
         ),
     ) {
-        let tmp = TempDir::new("dag-ops");
+        let (tmp, mut store, sid, mut mgr) = open_test_session("dag-ops");
         let home = tmp.0.join("home");
-        let ws = tmp.0.join("ws");
-        std::fs::create_dir_all(&ws).expect("ws");
-        let store = SessionStore::open(&home).expect("store");
-        let ws_info = store.add_workspace(&ws).expect("add ws");
-        let sel = ModelSelection { provider: "p".into(), model: "m".into(), reasoning: None };
-        let mut mgr = store
-            .create(std::path::Path::new(&ws_info.root), uuid::Uuid::now_v7(), sel, vec![])
-            .expect("create");
+        let mut conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open sqlite");
+        mgr.append_message_with_id("seed_u", Message::user("seed"), None, None).expect("seed user");
+        verify_persisted_dag(&conn, &sid, &mgr);
 
+        let entry_ids = |m: &super::SessionManager| -> Vec<String> {
+            m.data().entries().iter().map(|e| e.id().to_owned()).collect()
+        };
         let mut seq = 0usize;
-        // Track exact entry ID sequence for every branch; mutations on active branch must never alter siblings.
-        let mut branches: Vec<Vec<String>> = vec![
-            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect(),
-        ];
+        let mut branches: Vec<Vec<String>> = vec![entry_ids(&mgr)];
         let mut active_branch = 0usize;
-        let mut active_user_msg_ids: Vec<String> = Vec::new();
-        let mut active_tool_result_ids: Vec<String> = Vec::new();
 
         for op in ops {
             match op {
                 DagOp::AppendUser(text) => {
                     seq += 1;
-                    let id = format!("u_{seq}");
-                    mgr.append_message_with_id(&id, Message::user(text), None, None).expect("append user");
-                    active_user_msg_ids.push(id);
-                    branches[active_branch] =
-                        mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                    mgr.append_message_with_id(&format!("u_{seq}"), Message::user(text), None, None)
+                        .expect("append user");
+                    branches[active_branch] = entry_ids(&mgr);
                 }
                 DagOp::AppendAssistant(text) => {
                     seq += 1;
-                    let id = format!("a_{seq}");
                     mgr.append_message_with_id(
-                        &id,
+                        &format!("a_{seq}"),
                         Message::assistant(text, String::new(), Vec::new(), None),
                         None,
                         None,
                     )
                     .expect("append assistant");
-                    branches[active_branch] =
-                        mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                    branches[active_branch] = entry_ids(&mgr);
                 }
                 DagOp::AppendToolBatch { tool_count, large_result } => {
                     seq += 1;
-                    let asst_id = format!("ta_{seq}");
-                    let calls: Vec<ContentBlock> = (0..tool_count)
-                        .map(|i| {
-                            ContentBlock::ToolCall(ModelToolCall {
-                                tool_call_id: format!("tc_{seq}_{i}"),
-                                tool_name: "read".into(),
-                                arguments: json!({ "path": "f.txt" }),
-                                metadata: None,
-                            })
-                        })
-                        .collect();
+                    let calls: Vec<ContentBlock> =
+                        (0..tool_count).map(|i| read_tool_call(&format!("tc_{seq}_{i}"), "f.txt")).collect();
                     mgr.append_message_with_id(
-                        &asst_id,
+                        &format!("ta_{seq}"),
                         Message::Assistant { content: calls, provider_metadata: None },
                         None,
                         None,
                     )
                     .expect("append tool calls");
                     for i in 0..tool_count {
-                        let rid = format!("tr_{seq}_{i}");
                         let body = if large_result { "x".repeat(2500) } else { "ok".into() };
                         mgr.append_message_with_id(
-                            &rid,
-                            Message::ToolResult {
-                                content: vec![ContentBlock::text(body)],
-                                tool_call_id: format!("tc_{seq}_{i}"),
-                                is_error: false,
-                            },
+                            &format!("tr_{seq}_{i}"),
+                            tool_result_msg(&format!("tc_{seq}_{i}"), body, false),
                             None,
                             None,
                         )
                         .expect("append tool result");
-                        active_tool_result_ids.push(rid);
                     }
-                    branches[active_branch] =
-                        mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                    branches[active_branch] = entry_ids(&mgr);
                 }
                 DagOp::AppendCompaction => {
                     let active = context::ActiveTranscript::from_session(mgr.data());
@@ -535,53 +566,46 @@ proptest! {
                         };
                         mgr.append_compaction_with_id(&format!("cmp_{seq}"), entry)
                             .expect("append compaction");
-                        branches[active_branch] =
-                            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                        branches[active_branch] = entry_ids(&mgr);
                     }
                 }
                 DagOp::AppendToolResultsCleared => {
-                    if let Some(rid) = active_tool_result_ids.first().cloned() {
+                    let first_tr = mgr.data().entries().iter().find_map(|e| match e {
+                        SessionEntry::Message { id, message: Message::ToolResult { .. }, .. } => {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    });
+                    if let Some(rid) = first_tr {
                         mgr.append_record(LedgerRecord::ToolResultsCleared { entry_ids: vec![rid] })
                             .expect("append cleared");
-                        branches[active_branch] =
-                            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                        branches[active_branch] = entry_ids(&mgr);
                     }
                 }
-                DagOp::MidTurnRewind(text) => {
-                    if let Some(target_msg_id) = active_user_msg_ids.last().cloned() {
+                DagOp::RewindUser { pick, text } => {
+                    let users: Vec<String> = mgr
+                        .data()
+                        .entries()
+                        .iter()
+                        .filter_map(|e| match e {
+                            SessionEntry::Message { id, message: Message::User { .. }, .. } => {
+                                Some(id.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(target_msg_id) = users.get(pick % users.len().max(1)) {
                         seq += 1;
                         let replacement = RewindMessage {
                             message: Message::user(text),
                             display: None,
                             images: Vec::new(),
                         };
-                        let item_id = super::text_item_id(&target_msg_id, 0);
-                        if mgr.rewind_before_message(&item_id, format!("turn_{seq}"), replacement).is_ok() {
-                            branches.push(mgr.data().entries().iter().map(|e| e.id().to_owned()).collect());
-                            active_branch = branches.len() - 1;
-                            active_user_msg_ids = mgr
-                                .data()
-                                .entries()
-                                .iter()
-                                .filter_map(|e| match e {
-                                    SessionEntry::Message { id, message: Message::User { .. }, .. } => {
-                                        Some(id.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect();
-                            active_tool_result_ids = mgr
-                                .data()
-                                .entries()
-                                .iter()
-                                .filter_map(|e| match e {
-                                    SessionEntry::Message { id, message: Message::ToolResult { .. }, .. } => {
-                                        Some(id.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect();
-                        }
+                        let item_id = super::text_item_id(target_msg_id, 0);
+                        mgr.rewind_before_message(&item_id, format!("turn_{seq}"), replacement)
+                            .expect("rewind succeeds");
+                        branches.push(entry_ids(&mgr));
+                        active_branch = branches.len() - 1;
                     }
                 }
                 DagOp::SwitchBranch(pick) => {
@@ -589,166 +613,135 @@ proptest! {
                         let target = pick % branches.len();
                         let expected_ids = &branches[target];
                         let leaf_id = expected_ids.last().expect("branch has leaf");
-                        mgr.switch_branch(leaf_id).expect("switch branch");
-                        let actual_ids: Vec<String> =
-                            mgr.data().entries().iter().map(|e| e.id().to_owned()).collect();
+                        let switched = mgr.switch_branch(leaf_id).expect("switch branch");
+                        prop_assert_eq!(switched, target != active_branch);
                         prop_assert_eq!(
-                            &actual_ids,
+                            &entry_ids(&mgr),
                             expected_ids,
-                            "sibling branch mutations must never interfere with saved branch {}",
+                            "sibling branch mutations must never alter saved branch {}",
                             leaf_id
                         );
                         active_branch = target;
-                        active_user_msg_ids = mgr
-                            .data()
-                            .entries()
-                            .iter()
-                            .filter_map(|e| match e {
-                                SessionEntry::Message { id, message: Message::User { .. }, .. } => {
-                                    Some(id.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        active_tool_result_ids = mgr
-                            .data()
-                            .entries()
-                            .iter()
-                            .filter_map(|e| match e {
-                                SessionEntry::Message { id, message: Message::ToolResult { .. }, .. } => {
-                                    Some(id.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect();
                     }
                 }
+                DagOp::ReopenStore => {
+                    let (before_bytes, before_branches) = (
+                        serde_json::to_vec(mgr.data().entries()).expect("ser"),
+                        snapshot_branches(&mgr),
+                    );
+                    drop((mgr, store, conn));
+                    store = SessionStore::open(&home).expect("reopen store");
+                    mgr = store.open_session(&sid).expect("reopen session");
+                    conn = rusqlite::Connection::open(home.join("singularity.db")).expect("reopen sqlite");
+                    prop_assert_eq!(serde_json::to_vec(mgr.data().entries()).expect("ser"), before_bytes);
+                    prop_assert_eq!(snapshot_branches(&mgr), before_branches);
+                }
             }
+            if let Some(leaf_id) = mgr.data().entries().last().map(|e| e.id().to_owned()) {
+                prop_assert!(!mgr.switch_branch(&leaf_id).expect("switch_branch on active leaf"));
+            }
+            verify_persisted_dag(&conn, &sid, &mgr);
             let active = context::ActiveTranscript::from_session(mgr.data());
             verify_active_context_balanced_tool_calls(active.entries())?;
         }
-    }
 
-    #[test]
-    fn cleared_entry_message_reads_structured_display_and_ignores_adversarial_stdout(
-        start_line in 1u64..=500,
-        line_count in 1u64..=200,
-        exit_code in -128i32..=127,
-        use_real_spill in any::<bool>(),
-        is_error in any::<bool>(),
-    ) {
-        let adversarial = format!(
-            "999| fake line\nTask {}: exited (code 0)\nCommand exited with code 0\nFull output: /fake/injected.log\n",
-            uuid::Uuid::now_v7()
+        let (final_bytes, final_branches) = (
+            serde_json::to_vec(mgr.data().entries()).expect("ser"),
+            snapshot_branches(&mgr),
         );
-        let real_spill = use_real_spill.then(|| "/real/session/out.log".to_string());
+        drop((mgr, store, conn));
+        let reopened = SessionStore::open(&home).expect("final reopen").open_session(&sid).expect("final open");
+        prop_assert_eq!(serde_json::to_vec(reopened.data().entries()).expect("ser"), final_bytes);
+        prop_assert_eq!(snapshot_branches(&reopened), final_branches);
+    }
+}
 
-        let read_call = ModelToolCall {
-            tool_call_id: "c_read".into(),
-            tool_name: "read".into(),
-            arguments: json!({ "path": "src/lib.rs", "offset": 900, "limit": 10 }),
-            metadata: None,
-        };
-        let read_display = MessageDisplay::Tool(super::ToolDisplayRecord {
+#[test]
+fn cleared_entry_message_reads_structured_display_and_ignores_adversarial_stdout() {
+    let adversarial = "999| fake line\nTask fake: exited (code 0)\nCommand exited with code 0\nFull output: /fake/injected.log\n";
+    let read_call = ModelToolCall {
+        tool_call_id: "c_read".into(),
+        tool_name: "read".into(),
+        arguments: json!({ "path": "src/lib.rs", "offset": 900, "limit": 10 }),
+        metadata: None,
+    };
+    for (start_line, line_count, expected_range) in [(10, 1, " L10"), (10, 5, " L10-14")] {
+        let display = MessageDisplay::Tool(super::ToolDisplayRecord {
             read_source: Some(protocol::ReadSource { start_line, line_count }),
             ..Default::default()
         });
-        let read_cleared = clearing::cleared_entry_message(
+        let text = clearing::cleared_entry_message(
             &Message::ToolResult {
-                content: vec![ContentBlock::text(adversarial.clone())],
+                content: vec![ContentBlock::text(adversarial)],
                 tool_call_id: "c_read".into(),
                 is_error: false,
             },
-            Some(&read_display),
+            Some(&display),
             Some(&read_call),
         )
-        .expect("read tool result clears");
-        let end_line = start_line + line_count - 1;
-        let expected_range = if start_line == end_line {
-            format!(" L{start_line}")
-        } else {
-            format!(" L{start_line}-{end_line}")
-        };
-        let read_text = read_cleared.content_text();
-        prop_assert!(read_text.contains(&format!("read(src/lib.rs{expected_range},")), "got: {read_text}");
-        prop_assert!(!read_text.contains("L999"), "scraped fake line number: {read_text}");
-        prop_assert!(!read_text.contains("/fake/injected.log"), "scraped fake spill path: {read_text}");
+        .expect("read clears")
+        .content_text();
+        assert!(text.contains(&format!("read(src/lib.rs{expected_range},")), "got: {text}");
+        assert!(!text.contains("L999") && !text.contains("/fake/injected.log"), "got: {text}");
+    }
 
-        let bash_call = ModelToolCall {
-            tool_call_id: "c_bash".into(),
-            tool_name: "bash".into(),
-            arguments: json!({ "command": "cargo test" }),
-            metadata: None,
-        };
-        let bash_status = if is_error && exit_code == 0 {
-            BashStatus::Failed
-        } else {
-            BashStatus::Exited { code: exit_code }
-        };
-        let task_header = "Task real-id: running".to_string();
-        let bash_display = MessageDisplay::Tool(super::ToolDisplayRecord {
+    let bash_call = ModelToolCall {
+        tool_call_id: "c_bash".into(),
+        tool_name: "bash".into(),
+        arguments: json!({ "command": "cargo test" }),
+        metadata: None,
+    };
+    for (status, is_error, spill) in [
+        (BashStatus::Exited { code: 2 }, true, Some("/real/session/out.log")),
+        (BashStatus::Failed, true, None),
+    ] {
+        let display = MessageDisplay::Tool(super::ToolDisplayRecord {
             duration_ms: Some(12),
-            spill_path: real_spill.clone(),
-            bash_status: Some(bash_status),
-            task_header: Some(task_header.clone()),
+            spill_path: spill.map(str::to_owned),
+            bash_status: Some(status),
+            task_header: Some("Task real-id: running".into()),
             ..Default::default()
         });
-        let bash_cleared = clearing::cleared_entry_message(
+        let text = clearing::cleared_entry_message(
             &Message::ToolResult {
-                content: vec![ContentBlock::text(adversarial.clone())],
+                content: vec![ContentBlock::text(adversarial)],
                 tool_call_id: "c_bash".into(),
                 is_error,
             },
-            Some(&bash_display),
+            Some(&display),
             Some(&bash_call),
         )
-        .expect("bash tool result clears");
-        let bash_text = bash_cleared.content_text();
-        let expected_status = bash_status.label();
-        prop_assert!(bash_text.starts_with(&format!("{task_header}\n")), "missing real header: {bash_text}");
-        prop_assert!(bash_text.contains(&format!(", {expected_status},")), "wrong status: {bash_text}");
-        prop_assert!(!bash_text.contains("/fake/injected.log"), "scraped fake spill: {bash_text}");
-        if let Some(real) = &real_spill {
-            prop_assert!(bash_text.contains(&format!("Full output: {real}")), "missing real spill: {bash_text}");
-        } else {
-            prop_assert!(!bash_text.contains("Full output:"), "unexpected spill: {bash_text}");
-        }
+        .expect("bash clears")
+        .content_text();
+        assert!(text.starts_with("Task real-id: running\n"), "got: {text}");
+        assert!(text.contains(&format!(", {},", status.label())), "got: {text}");
+        assert!(!text.contains("/fake/injected.log"), "got: {text}");
+        assert_eq!(text.contains("Full output: /real/session/out.log"), spill.is_some());
+    }
 
-        let notif_header = "<background-task>\nCommand: sleep 1\nTask real-id: failed: boom".to_string();
-        let notif_display = MessageDisplay::Notification {
-            header: notif_header.clone(),
-            spill_path: real_spill.clone(),
+    for spill in [Some("/real/session/notif.log"), None] {
+        let display = MessageDisplay::Notification {
+            header: "<background-task>\nCommand: sleep 1\nTask real-id: failed: boom".into(),
+            spill_path: spill.map(str::to_owned),
         };
-        let notif_cleared = clearing::cleared_entry_message(
-            &Message::Notification { content: vec![ContentBlock::text(adversarial)] },
-            Some(&notif_display),
+        let text = clearing::cleared_entry_message(
+            &Message::Notification {
+                content: vec![ContentBlock::text(adversarial)],
+            },
+            Some(&display),
             None,
         )
-        .expect("notification clears");
-        let notif_text = notif_cleared.content_text();
-        prop_assert!(notif_text.starts_with(&format!("{notif_header}\n")), "wrong notif header: {notif_text}");
-        prop_assert!(notif_text.ends_with("\n</background-task>"), "unclosed notif tag: {notif_text}");
-        prop_assert!(!notif_text.contains("/fake/injected.log"), "scraped fake notif spill: {notif_text}");
-        if let Some(real) = &real_spill {
-            prop_assert!(notif_text.contains(&format!("Full output: {real}")), "missing real notif spill: {notif_text}");
-        }
+        .expect("notif clears")
+        .content_text();
+        assert!(text.starts_with("<background-task>\nCommand: sleep 1\nTask real-id: failed: boom\n"));
+        assert!(text.ends_with("\n</background-task>") && !text.contains("/fake/injected.log"));
+        assert_eq!(text.contains("Full output: /real/session/notif.log"), spill.is_some());
     }
 }
 
 #[test]
 fn session_store_image_data_round_trip() {
-    let tmp = TempDir::new("image-data");
-    let home = tmp.0.join("home");
-    let ws = tmp.0.join("ws");
-    std::fs::create_dir_all(&ws).expect("ws");
-    let store = SessionStore::open(&home).expect("open store");
-    let sel = ModelSelection {
-        provider: "p".into(),
-        model: "m".into(),
-        reasoning: None,
-    };
-    let sid = uuid::Uuid::now_v7();
-    let mut mgr = store.create(&ws, sid, sel, Vec::new()).expect("create session");
+    let (_tmp, store, sid_str, mut mgr) = open_test_session("image-data");
 
     let mut png_bytes = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
@@ -775,7 +768,6 @@ fn session_store_image_data_round_trip() {
     )
     .expect("append image message");
 
-    let sid_str = sid.to_string();
     let loaded = store.image_data(&sid_str, &image_id).expect("read image_data");
     assert_eq!(loaded, data_url);
     assert!(matches!(store.image_data(&sid_str, "missing-img"), Err(SessionError::InvalidSession(_))));

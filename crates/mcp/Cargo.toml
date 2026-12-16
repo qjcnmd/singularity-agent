@@ -29,6 +29,3 @@ windows.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { workspace = true, features = ["process-group"] }
-
-[dev-dependencies]
-proptest.workspace = true

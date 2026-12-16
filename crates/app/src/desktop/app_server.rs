@@ -1,4 +1,7 @@
+#[cfg(not(test))]
 mod actions;
+#[cfg(test)]
+pub(super) mod actions;
 mod registry;
 mod workspace;
 

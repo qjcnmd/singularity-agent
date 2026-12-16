@@ -299,7 +299,10 @@ fn text_delta_len(frame: &StreamEnvelope) -> Option<usize> {
     }
 }
 
-fn try_coalesce_text_delta(base: &mut StreamEnvelope, next: StreamEnvelope) -> Option<StreamEnvelope> {
+pub(super) fn try_coalesce_text_delta(
+    base: &mut StreamEnvelope,
+    next: StreamEnvelope,
+) -> Option<StreamEnvelope> {
     let can_merge = match (&base.event, &next.event) {
         (
             StreamEvent::TurnEvent {

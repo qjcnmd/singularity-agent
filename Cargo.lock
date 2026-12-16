@@ -2183,7 +2183,6 @@ version = "0.1.0"
 dependencies = [
  "app_core",
  "process-wrap",
- "proptest",
  "protocol",
  "reqwest",
  "rmcp",
