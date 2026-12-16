@@ -11,9 +11,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::registry::{
-    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, GLOB_TOOL_NAME, ToolExecution, default_max_kb, error_result,
-};
+use super::registry::{ABORTED_MESSAGE, DEFAULT_MAX_BYTES, ToolExecution, default_max_kb, error_result};
+use protocol::BuiltinToolName;
 
 const DEFAULT_GLOB_LIMIT: usize = 100;
 const MAX_GLOB_LIMIT: usize = 1000;
@@ -41,7 +40,7 @@ impl GlobArgs {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: GLOB_TOOL_NAME.to_string(),
+        name: BuiltinToolName::Glob.as_str().to_string(),
         description: format!(
             "Find workspace files by glob, respecting .gitignore and skipping hidden dirs (e.g. .github/) unless targeted (newest first; capped at {DEFAULT_GLOB_LIMIT} paths / {}KB).",
             default_max_kb()

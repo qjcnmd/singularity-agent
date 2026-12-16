@@ -1,4 +1,7 @@
-import type { ThreadTurn } from './protocol'
+import type { BuiltinToolName, HistoryItem, ThreadTurn } from './protocol'
+
+const TODO_TOOL = 'todo' satisfies BuiltinToolName
+type TodoToolItem = Extract<HistoryItem, { type: 'tool' }>
 
 type TodoStatus = 'pending' | 'in_progress' | 'completed'
 
@@ -26,20 +29,24 @@ export function parseTodos(args: unknown): TodoItem[] | null {
   return items
 }
 
-export function latestTodos(facts: ThreadTurn[] | undefined): TodoItem[] {
-  if (!facts) return []
+export function latestTodoSnapshot(facts: ThreadTurn[] | undefined): { item: TodoToolItem; todos: TodoItem[] } | null {
+  if (!facts) return null
   for (let turnIndex = facts.length - 1; turnIndex >= 0; turnIndex--) {
     const turn = facts[turnIndex]
     if (!turn) continue
     const items = turn.items
     for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex--) {
       const item = items[itemIndex]
-      if (!item || item.type !== 'tool' || item.name !== 'todo' || item.status !== 'completed' || item.result?.isError) continue
-      const parsed = parseTodos(item.args)
-      if (parsed !== null) return parsed
+      if (!item || item.type !== 'tool' || item.name !== TODO_TOOL || item.status !== 'completed' || item.result?.isError) continue
+      const todos = parseTodos(item.args)
+      if (todos !== null) return { item, todos }
     }
   }
-  return []
+  return null
+}
+
+export function latestTodos(facts: ThreadTurn[] | undefined): TodoItem[] {
+  return latestTodoSnapshot(facts)?.todos ?? []
 }
 
 export function todoProgress(todos: TodoItem[]): { done: number; total: number } {

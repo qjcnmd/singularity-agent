@@ -241,7 +241,7 @@ class AppStore extends SessionStore {
     await this.selectSession(sessionId)
     const session = this.state.session
     if (session?.summary.threadId !== sessionId) return
-    const active = session.facts.some(turn => turn.items.some(item => item.id.startsWith(`${entryId}:`)))
+    const active = session.facts.some(turn => turn.items.some(item => item.id === entryId || item.id.startsWith(`${entryId}:`)))
     if (!active) await this.switchBranch(sessionId, entryId)
   }
 

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use model::{ContentBlock, Message, ModelToolCall};
+use protocol::BuiltinToolName;
 
 use super::context::{context_token_estimate_for, resolve_context_entries};
 use super::format::{LedgerRecord, Result as SessionResult, SessionEntry};
+use super::ledger::{ProviderAttemptStatus, RequestPurpose};
 use super::manager::{SessionData, SessionManager};
 
 const IDLE_CLEAR_THRESHOLD_SECS: i64 = 600;
@@ -211,13 +213,13 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
     };
     let size = format_cleared_size(text.len());
     let arg_str = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
-    let mut body = match call.tool_name.as_str() {
-        "read" => {
+    let mut body = match BuiltinToolName::from_name(&call.tool_name) {
+        Some(BuiltinToolName::Read) => {
             let path = arg_str("path").unwrap_or("file");
             let range = parse_read_line_range(text, &call.arguments);
             format!("[Cleared read({path}{range}, {size}); re-read if needed]")
         }
-        "bash" => {
+        Some(BuiltinToolName::Bash) => {
             let cmd = arg_str("command").map_or_else(|| "command".to_string(), |c| compact_preview(c, 48));
             let status = infer_bash_status(text, is_error);
             if let Some(path) = spill_path {
@@ -229,7 +231,7 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
                 format!("[Cleared bash({cmd}, {status}, {size}); re-run if needed]")
             }
         }
-        "grep" => {
+        Some(BuiltinToolName::Grep) => {
             let pat = arg_str("pattern").map_or_else(String::new, |p| compact_preview(p, 32));
             let target = match arg_str("path") {
                 Some(path) if !pat.is_empty() => format!("{pat} in {path}, "),
@@ -239,7 +241,7 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
             };
             format!("[Cleared grep({target}{size}); re-run if needed]")
         }
-        "glob" => {
+        Some(BuiltinToolName::Glob) => {
             let pat = arg_str("pattern").map_or_else(String::new, |p| compact_preview(p, 32));
             let target = if pat.is_empty() {
                 String::new()
@@ -248,11 +250,22 @@ fn cleared_tool_placeholder(call: Option<&ModelToolCall>, text: &str, is_error: 
             };
             format!("[Cleared glob({target}{size}); re-run if needed]")
         }
-        "edit" => {
+        Some(BuiltinToolName::Edit) => {
             let path = arg_str("path").unwrap_or("file");
             format!("[Cleared edit({path}, {size})]")
         }
-        other => {
+        Some(
+            BuiltinToolName::Write
+            | BuiltinToolName::Todo
+            | BuiltinToolName::AskUserQuestion
+            | BuiltinToolName::Skill
+            | BuiltinToolName::WebSearch
+            | BuiltinToolName::WebFetch
+            | BuiltinToolName::McpSchema
+            | BuiltinToolName::McpCall,
+        )
+        | None => {
+            let other = call.tool_name.as_str();
             let hint = arg_str("path")
                 .or_else(|| arg_str("url"))
                 .or_else(|| arg_str("query"))
@@ -323,11 +336,8 @@ pub(super) fn cleared_entry_message(message: &Message, call: Option<&ModelToolCa
 pub(crate) fn is_session_idle_cold(session: &SessionData, now_iso: &str) -> bool {
     let Some(last_request) = session.entries().iter().rev().find(|entry| {
         entry.request_observation().is_some_and(|obs| {
-            obs.status == protocol::ProviderAttemptStatus::Ok
-                && matches!(
-                    obs.purpose,
-                    protocol::RequestPurpose::Generation | protocol::RequestPurpose::Compaction
-                )
+            obs.status == ProviderAttemptStatus::Ok
+                && matches!(obs.purpose, RequestPurpose::Generation | RequestPurpose::Compaction)
         })
     }) else {
         return false;

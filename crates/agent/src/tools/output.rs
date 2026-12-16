@@ -255,9 +255,9 @@ impl CaptureState {
         self.spill.as_ref().and_then(|spill| spill.as_ref().err().map(ToString::to_string))
     }
 
-    pub(super) fn model_snapshot(&self) -> protocol::CommandOutputSnapshot {
+    pub(super) fn model_snapshot(&self) -> crate::session::CommandOutputSnapshot {
         let (text, _) = self.model_text();
-        protocol::CommandOutputSnapshot {
+        crate::session::CommandOutputSnapshot {
             text,
             total_bytes: self.total_bytes as u64,
             full_output: self.spill_path(),
@@ -282,7 +282,7 @@ impl CaptureState {
         } else {
             self.tail
         };
-        let model_snapshot = protocol::CommandOutputSnapshot {
+        let model_snapshot = crate::session::CommandOutputSnapshot {
             text: model_content.clone(),
             total_bytes,
             full_output,
@@ -412,7 +412,7 @@ pub(super) struct FinishedCapture {
     pub(super) display_spill_note: Option<String>,
     pub(super) model_content: String,
     pub(super) model_spill_note: Option<String>,
-    pub(super) model_snapshot: protocol::CommandOutputSnapshot,
+    pub(super) model_snapshot: crate::session::CommandOutputSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

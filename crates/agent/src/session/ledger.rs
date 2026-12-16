@@ -1,3 +1,4 @@
+pub use model::ModelUsage;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5,16 +6,6 @@ use serde::{Deserialize, Serialize};
 pub enum RequestPurpose {
     Generation,
     Compaction,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_tokens: u64,
-    /// None 为未上报；Some(0) 为明确上报零缓存用量。
-    pub cached_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,11 +17,11 @@ pub enum ProviderAttemptStatus {
 }
 
 impl ProviderAttemptStatus {
-    pub const fn turn_status(self) -> crate::TurnStatus {
+    pub const fn turn_status(self) -> protocol::TurnStatus {
         match self {
-            Self::Ok => crate::TurnStatus::Completed,
-            Self::Cancelled => crate::TurnStatus::Interrupted,
-            Self::Error => crate::TurnStatus::Failed,
+            Self::Ok => protocol::TurnStatus::Completed,
+            Self::Cancelled => protocol::TurnStatus::Interrupted,
+            Self::Error => protocol::TurnStatus::Failed,
         }
     }
 }
@@ -70,5 +61,17 @@ pub struct BackgroundTask {
     pub description: String,
     pub output: String,
     pub model_output: CommandOutputSnapshot,
-    pub state: crate::BackgroundTaskState,
+    pub state: protocol::BackgroundTaskState,
+}
+
+impl From<BackgroundTask> for protocol::VisibleBackgroundTask {
+    fn from(task: BackgroundTask) -> Self {
+        Self {
+            task_id: task.task_id,
+            command: task.command,
+            description: task.description,
+            output: task.output,
+            state: task.state,
+        }
+    }
 }

@@ -110,7 +110,7 @@ pub(super) enum ContextEntry<'a> {
 pub(super) fn context_entry(entry: &SessionEntry) -> Option<ContextEntry<'_>> {
     match entry {
         SessionEntry::Message { observation: Some(observation), .. }
-            if observation.status != protocol::ProviderAttemptStatus::Ok =>
+            if observation.status != super::ledger::ProviderAttemptStatus::Ok =>
         {
             None
         }

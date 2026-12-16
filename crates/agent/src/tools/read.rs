@@ -11,11 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::file_ops::{FileReadTracker, MAX_SINGLE_SNAPSHOT_BYTES, resolve_tool_path};
 use super::registry::{
-    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, READ_TOOL_NAME, ToolDisplay, ToolExecution,
-    default_cap_summary, default_max_kb, error_result,
+    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, ToolDisplay, ToolExecution, default_cap_summary,
+    default_max_kb, error_result,
 };
 pub(super) use outline::strip_decl_modifiers;
 use outline::{AUTO_OUTLINE_MIN_BYTES, try_large_file_preview};
+use protocol::BuiltinToolName;
 
 const MAX_LINE_COUNT_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const MIN_DEDUP_READ_BYTES: usize = 512;
@@ -30,7 +31,7 @@ pub(crate) struct ReadArgs {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: READ_TOOL_NAME.to_string(),
+        name: BuiltinToolName::Read.as_str().to_string(),
         description: format!(
             "Read a text file (1-indexed `N| ` line prefixes are reference only), image (PNG/JPEG/WebP/GIF/BMP), or directory. Capped at {}; use offset/limit to paginate.",
             default_cap_summary(),

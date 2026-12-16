@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::registry::{ToolDisplay, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
+use super::registry::ToolDisplay;
 use super::{ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 const MAX_QUERY_CHARS: usize = 128;
 const DEFAULT_SEARCH_COUNT: u8 = 10;
@@ -118,7 +119,7 @@ struct FetchResponse {
 
 pub(crate) fn search_spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: WEB_SEARCH_TOOL_NAME.into(),
+        name: BuiltinToolName::WebSearch.as_str().into(),
         description: "Search the web for up-to-date documentation, APIs, issues, and facts. Returns ranked titles, URLs, and summaries. Call web_fetch on a specific URL when you need the full page.".into(),
         parameters_schema: json!({
             "type": "object",
@@ -146,7 +147,7 @@ pub(crate) fn search_spec() -> model::ToolDefinition {
 
 pub(crate) fn fetch_spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: WEB_FETCH_TOOL_NAME.into(),
+        name: BuiltinToolName::WebFetch.as_str().into(),
         description: "Fetch a specific http/https web page and return its cleaned Markdown content. Use after web_search or on a user-provided URL when full page details are needed.".into(),
         parameters_schema: json!({
             "type": "object",

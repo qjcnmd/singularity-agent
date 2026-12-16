@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use agent::session::{LedgerRecord, SessionData, SessionEntry, SessionError};
+use agent::session::{
+    LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionData, SessionEntry,
+    SessionError,
+};
 use model::Message;
 use protocol::{HistoryItem, SessionModelUsage, ThreadHistory, ThreadTurn, ToolStatus, TurnStatus};
 
@@ -71,7 +74,6 @@ impl HistoryProjector {
             self.turns.push(ThreadTurn {
                 started_at: timestamp.clone(),
                 finished_at: None,
-                first_token_at: None,
                 turn_id: turn_id.clone(),
                 status: TurnStatus::Interrupted,
                 manually_stopped: false,
@@ -99,13 +101,6 @@ impl HistoryProjector {
                 Message::Developer { .. } | Message::Notification { .. } => {}
                 Message::User { .. } | Message::Assistant { .. } => {
                     let mut calls = message.tool_calls();
-                    if turn.first_token_at.is_none()
-                        && matches!(message, Message::Assistant { .. })
-                        && let Some(decode_ms) =
-                            observation.as_ref().and_then(|observation| observation.decode_ms)
-                    {
-                        turn.first_token_at = app_core::iso_minus_millis(timestamp, decode_ms);
-                    }
                     let status = observation
                         .as_ref()
                         .map_or(TurnStatus::Completed, |observation| observation.status.turn_status());
@@ -210,10 +205,13 @@ pub(crate) fn latest_context_usage(entries: &[SessionEntry]) -> Option<LatestCon
         let Some(request) = entry.request_observation() else {
             continue;
         };
-        if request.purpose == protocol::RequestPurpose::Compaction {
+        if request.purpose == RequestPurpose::Compaction || request.status != ProviderAttemptStatus::Ok {
             continue;
         }
         let Some(usage) = &request.usage else { continue };
+        if usage.input_tokens == 0 {
+            continue;
+        }
         return Some(LatestContextUsage {
             provider: request.provider.clone(),
             model: request.model.clone(),
@@ -244,10 +242,7 @@ pub(crate) fn session_usage(entries: &[SessionEntry]) -> SessionModelUsage {
     usage
 }
 
-pub(crate) fn accumulate_request_usage(
-    usage: &mut SessionModelUsage,
-    observation: &protocol::RequestObservation,
-) {
+pub(crate) fn accumulate_request_usage(usage: &mut SessionModelUsage, observation: &RequestObservation) {
     if let Some(ttft_ms) = observation.ttft_ms {
         usage.ttft_ms = usage.ttft_ms.saturating_add(ttft_ms);
         usage.ttft_requests = usage.ttft_requests.saturating_add(1);

@@ -3,7 +3,7 @@ import { ChevronRight, FileDiff } from 'lucide-react'
 import { appStore, useAppStore, type AppState } from '../appStore'
 import { runningTaskCount } from '../sessionState'
 import { formatSessionMetrics } from '../timeline'
-import { latestTodos, todoProgress } from '../todos'
+import { latestTodos, latestTodoSnapshot, todoProgress } from '../todos'
 import { BackgroundTasks } from './BackgroundTasks'
 import { sumDiffCounts } from './EditDiff'
 import { useWorkspaceChangedFiles } from '../workspaceChanges'
@@ -30,20 +30,6 @@ function resolveInspectorCwd(state: Pick<InspectorState, 'bootstrap' | 'selected
   )?.root ?? null
 }
 
-function latestTodoItem(facts: NonNullable<AppState['session']>['facts'] | undefined) {
-  if (!facts) return undefined
-  for (let t = facts.length - 1; t >= 0; t -= 1) {
-    const turn = facts[t]
-    if (!turn) continue
-    const items = turn.items
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const item = items[i]
-      if (item?.type === 'tool' && item.name === 'todo' && item.status === 'completed' && !item.result?.isError) return item
-    }
-  }
-  return undefined
-}
-
 function formatCompactDiff(count: number): string {
   if (count < 10_000) return String(count)
   const k = count / 1000
@@ -58,7 +44,7 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
     && resolveInspectorCwd(a) === resolveInspectorCwd(b)
     && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
     && a.session?.runtime.modelUsage === b.session?.runtime.modelUsage
-    && latestTodoItem(a.session?.facts) === latestTodoItem(b.session?.facts)
+    && latestTodoSnapshot(a.session?.facts)?.item === latestTodoSnapshot(b.session?.facts)?.item
     && runningTaskCount(a.liveSessions, a.selectedSessionId) === runningTaskCount(b.liveSessions, b.selectedSessionId)
 }
 

@@ -134,6 +134,17 @@ impl SessionActor {
         let background_tasks = self.resources.handles.bash_tasks.list().into_iter().map(Into::into).collect();
         let runtime = self.runtime_with_context_usage(context_usage);
         self.view.activity.merge(&mut history);
+        if let Some(failure) = &self.view.failure
+            && let Some(item_id) = &failure.error.item_id
+            && let Some(turn) = history.turns.last_mut()
+            && !turn.items.iter().any(|item| item.id() == item_id)
+        {
+            turn.items.push(protocol::HistoryItem::CompactionResult {
+                id: item_id.clone(),
+                status: TurnStatus::Failed,
+                message: Some(failure.error.message.clone()),
+            });
+        }
         SessionReadResult {
             revision: self.view.last_event_revision,
             history,

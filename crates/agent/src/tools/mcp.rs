@@ -5,9 +5,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::registry::{MCP_CALL_TOOL_NAME, MCP_SCHEMA_TOOL_NAME};
 use super::{ToolExecution, error_result};
 use crate::image::InputImage;
+use protocol::BuiltinToolName;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +27,7 @@ pub(crate) struct McpCallArgs {
 
 pub(crate) fn schema_spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: MCP_SCHEMA_TOOL_NAME.into(),
+        name: BuiltinToolName::McpSchema.as_str().into(),
         description: "Inspect the full description and JSON input schema of one or more specific MCP tools on a server before invoking them via mcp_call. Only request the tools you need.".into(),
         parameters_schema: json!({
             "type": "object",
@@ -48,7 +48,7 @@ pub(crate) fn schema_spec() -> model::ToolDefinition {
 
 pub(crate) fn call_spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: MCP_CALL_TOOL_NAME.into(),
+        name: BuiltinToolName::McpCall.as_str().into(),
         description: "Invoke an MCP tool by server ID and tool name. Call mcp_schema first if the tool takes arguments whose schema you have not yet inspected; tools marked (no args) can be called directly.".into(),
         parameters_schema: json!({
             "type": "object",

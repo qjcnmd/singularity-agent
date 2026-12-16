@@ -1,7 +1,7 @@
 use super::request::LoadedPrefix;
 use super::{Agent, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
-use crate::tools::{PreparedTool, ToolConcurrency, ToolExecution, error_result};
+use crate::tools::{DispatchedTool, ToolConcurrency, ToolExecution, error_result};
 use model::ModelToolCall;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -43,35 +43,40 @@ pub(super) fn can_start_tool(
 }
 
 fn planned_concurrency(
-    tool: &std::result::Result<PreparedTool, ToolExecution>,
+    tool: &std::result::Result<DispatchedTool, ToolExecution>,
     cwd: &std::path::Path,
     signal: &CancellationToken,
     question_answered: bool,
     bash_yielded: bool,
-) -> ToolConcurrency {
-    if question_answered
-        || signal.is_cancelled()
-        || (bash_yielded && matches!(tool, Ok(tool) if !tool.is_read_only()))
-    {
-        return ToolConcurrency::Parallel;
+) -> (ToolConcurrency, bool) {
+    if question_answered || signal.is_cancelled() {
+        return (ToolConcurrency::Parallel, false);
     }
     match tool {
-        Ok(tool) => tool.concurrency(cwd),
-        Err(_) => ToolConcurrency::Parallel,
+        Ok(tool) => {
+            let concurrency = tool.concurrency(cwd);
+            let read_only = concurrency.is_read_only();
+            if bash_yielded && !read_only {
+                (ToolConcurrency::Parallel, false)
+            } else {
+                (concurrency, read_only)
+            }
+        }
+        Err(_) => (ToolConcurrency::Parallel, false),
     }
 }
 
 fn apply_dispatch_barriers(
-    tool: std::result::Result<PreparedTool, ToolExecution>,
+    tool: std::result::Result<DispatchedTool, ToolExecution>,
     signal: &CancellationToken,
     question_answered: bool,
-    bash_yielded: bool,
-) -> std::result::Result<PreparedTool, ToolExecution> {
+    bash_yield_blocks: bool,
+) -> std::result::Result<DispatchedTool, ToolExecution> {
     if signal.is_cancelled() {
         Err(error_result(crate::tools::ABORTED_MESSAGE))
     } else if question_answered {
         Err(error_result(QUESTION_SKIP_MESSAGE))
-    } else if bash_yielded && matches!(&tool, Ok(tool) if !tool.is_read_only()) {
+    } else if bash_yield_blocks && tool.is_ok() {
         Err(error_result(BASH_YIELD_SKIP_MESSAGE))
     } else {
         tool
@@ -143,7 +148,7 @@ impl Agent {
         loop {
             while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
                 let Some((_, _, next)) = pending.peek() else { break };
-                let next_concurrency =
+                let (next_concurrency, is_read_only) =
                     planned_concurrency(next, &cwd, &signal, question_answered, bash_yielded);
                 if !can_start_tool(&next_concurrency, &in_flight) {
                     break;
@@ -158,8 +163,9 @@ impl Agent {
                         status: protocol::ToolStatus::Running,
                     },
                 }));
-                let tool = apply_dispatch_barriers(tool, &signal, question_answered, bash_yielded);
-                let tool = match tool {
+                let tool =
+                    apply_dispatch_barriers(tool, &signal, question_answered, bash_yielded && !is_read_only);
+                let worker = match tool {
                     Err(execution) if workers.is_empty() => {
                         if let Err(error) =
                             self.finish_tool(item_id, call.tool_call_id, execution, on_event).await
@@ -169,7 +175,7 @@ impl Agent {
                         }
                         continue;
                     }
-                    Ok(PreparedTool::Question(args)) => {
+                    Ok(DispatchedTool::Control(args)) => {
                         let started = Instant::now();
                         let mut execution = self
                             .questions
@@ -193,7 +199,8 @@ impl Agent {
                         }
                         continue;
                     }
-                    other => other,
+                    Ok(DispatchedTool::Worker(worker)) => Ok(worker),
+                    Err(execution) => Err(execution),
                 };
                 let context = crate::tools::ToolContext {
                     cwd: cwd.clone(),
@@ -207,7 +214,7 @@ impl Agent {
                 let tracked_call_id = call.tool_call_id.clone();
                 let handle = workers.spawn(async move {
                     let started = Instant::now();
-                    let execution = match tool {
+                    let execution = match worker {
                         Err(execution) => execution,
                         Ok(tool) => {
                             let id = item_id.clone();
@@ -265,7 +272,7 @@ impl Agent {
         let (message, display) = tool_result_message(&call_id, &execution);
         let result = crate::message::public_tool_result(&message, display.as_ref())
             .expect("tool execution produces a tool result");
-        self.append_message(&item_id, message, display, execution.images()).await?;
+        self.append_message(&item_id, message, display, execution.images(), false).await?;
         on_event(AgentEvent::Turn(TurnEvent::ToolFinished { item_id, result }));
         Ok(())
     }

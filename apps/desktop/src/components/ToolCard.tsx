@@ -5,7 +5,8 @@ import { factStatusText } from '../copy'
 import { useSelectionGuard } from '../interactions'
 import { sessionBackgroundTasks } from '../sessionState'
 import { formatTurnDuration, parseDiffSummary, toolDisplay } from '../timeline'
-import { parseTodos, todoSummary } from '../todos'
+import { parseTodos } from '../todos'
+import { getToolSpec, type ToolArgRecord, type ToolIconKind, type ToolSpec } from '../toolCatalog'
 import { displayPath, workspaceRelativePath } from '../workspace'
 import { routeWorkspaceFileOrDiff } from '../workspaceChanges'
 import type { HistoryItem, ReadSource, ToolStatus, UserQuestion, UserQuestionAnswer, VisibleBackgroundTask } from '../protocol'
@@ -17,134 +18,31 @@ import { AttachedImages } from './Images'
 import { TodoList } from './TodoList'
 
 type ToolItem = Extract<HistoryItem, { type: 'tool' }>
-type ArgRecord = Record<string, unknown>
 
-interface ToolPresentation {
-  title?: string
-  fileArg?: boolean
-  diffOutput?: boolean
-  background?: boolean
-  tracksLiveTasks?: boolean
-  argument?: (input: ArgRecord) => string | null
-  summary?: (input: ArgRecord) => string
-}
-
-const textField = (field: string) => (input: ArgRecord): string | null =>
-  typeof input[field] === 'string' ? input[field] : null
-
-const fileToolSpec = (extra?: Partial<ToolPresentation>): ToolPresentation => ({
-  fileArg: true,
-  argument: textField('path'),
-  ...extra,
-})
-
-const toolPresentations: Record<string, ToolPresentation> = {
-  bash: {
-    title: '运行命令',
-    background: true,
-    tracksLiveTasks: true,
-    argument: textField('command'),
-    summary: input => {
-      const description = typeof input.description === 'string' ? input.description.trim() : ''
-      const command = typeof input.command === 'string' ? input.command : ''
-      const taskAction = typeof input.task_action === 'string' ? input.task_action.trim() : ''
-      return firstLine(description || command || taskAction)
-    },
-  },
-  read: fileToolSpec({ title: '读取文件' }),
-  grep: {
-    title: '搜索内容',
-    argument: input => {
-      const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
-      const scope = [input.path, input.glob]
-        .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-        .map(value => value.trim())
-        .join(' · ')
-      if (pattern && scope) return `${pattern} (${scope})`
-      return pattern || scope || null
-    },
-  },
-  glob: {
-    title: '查找文件',
-    argument: input => {
-      const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
-      const path = typeof input.path === 'string' ? input.path.trim() : ''
-      if (pattern && path) return `${pattern} (${path})`
-      return pattern || path || null
-    },
-  },
-  edit: fileToolSpec({ title: '编辑文件', diffOutput: true }),
-  write: fileToolSpec({ title: '写入文件', diffOutput: true }),
-  web_search: { title: '联网搜索', argument: textField('query') },
-  web_fetch: { title: '读取网页', argument: textField('url') },
-  skill: { title: '读取技能', argument: textField('name') },
-  todo: {
-    title: '待办',
-    summary: input => {
-      const todos = parseTodos(input)
-      return todos !== null ? todoSummary(todos) : ''
-    },
-  },
-  ask_user_question: {
-    title: '询问用户',
-    summary: input => {
-      const questions = input.questions
-      const question = Array.isArray(questions) ? asRecord(questions[0]).question : undefined
-      return typeof question === 'string' ? firstLine(question) : ''
-    },
-  },
-  mcp_schema: {
-    argument: input => {
-      const server = typeof input.server === 'string' ? input.server.trim() : ''
-      const tools = Array.isArray(input.tools)
-        ? input.tools.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
-        : []
-      if (server && tools.length > 0) return `${server} / ${tools.join(', ')}`
-      return tools.join(', ') || server || null
-    },
-  },
-  mcp_call: {
-    argument: input => {
-      const server = typeof input.server === 'string' ? input.server.trim() : ''
-      const tool = typeof input.tool === 'string' ? input.tool.trim() : ''
-      if (server && tool) return `${server} / ${tool}`
-      return tool || server || null
-    },
-  },
-}
-
-function ToolStepIcon({ name }: { name: string }) {
+function ToolStepIcon({ icon }: { icon: ToolIconKind | undefined }) {
   const iconProps = { size: 13, strokeWidth: 1.65, className: 'step-icon', 'aria-hidden': true as const }
-  switch (name) {
-    case 'bash':
+  switch (icon) {
+    case 'terminal':
       return <Terminal {...iconProps} />
-    case 'read':
+    case 'file':
       return <FileText {...iconProps} />
     case 'edit':
-    case 'write':
       return <FilePenLine {...iconProps} />
-    case 'grep':
-    case 'glob':
+    case 'search':
       return <Search {...iconProps} />
-    case 'web_search':
-    case 'web_fetch':
+    case 'web':
       return <Globe {...iconProps} />
     case 'skill':
       return <Sparkles {...iconProps} />
     case 'todo':
       return <ListChecks {...iconProps} />
-    case 'mcp_schema':
-    case 'mcp_call':
+    case 'mcp':
       return <Plug {...iconProps} />
-    case 'ask_user_question':
+    case 'question':
       return <HelpCircle {...iconProps} />
-    default:
+    case undefined:
       return <Wrench {...iconProps} />
   }
-}
-
-export function toolTracksLiveTasks(name: string): boolean {
-  return toolPresentations[name]?.tracksLiveTasks === true
 }
 
 const noopSubscribe = () => () => {}
@@ -169,9 +67,9 @@ interface ToolCardProps {
 export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosureChange }: ToolCardProps) {
   const [expanded, setExpanded] = useState(false)
   const selectionGuard = useSelectionGuard(onDisclosureChange)
-  const spec = toolPresentations[item.name]
+  const spec = getToolSpec(item.name)
   const input = asRecord(item.args)
-  const isTaskAction = item.name === 'bash' && Boolean(input.task_action)
+  const isTaskAction = spec?.tracksLiveTasks === true && Boolean(input.task_action)
   const tasks = useBackgroundTasks(sessionId, spec?.tracksLiveTasks === true && !isTaskAction)
   const { status, shown } = toolDisplay(item, tasks)
   const argument = spec?.argument?.(input) ?? null
@@ -184,7 +82,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   const durationText = shown.result?.durationMs !== undefined && shown.result.durationMs >= 1000
     ? formatTurnDuration(shown.result.durationMs)
     : undefined
-  const isBashCommand = item.name === 'bash' && !isTaskAction && argument !== null
+  const isBashCommand = spec?.specialOutput === 'command' && !isTaskAction && argument !== null
   const diffCounts = spec?.diffOutput && shown.status === 'completed' && !shown.result?.isError
     ? parseDiffSummary(firstLine(shown.result?.output ?? ''))
     : null
@@ -192,7 +90,7 @@ export function ToolCard({ item, itemKey, cwd, userHome, sessionId, onDisclosure
   return (
     <article className="timeline-item activity-step" data-item-id={itemKey} aria-label={`${title}，${factStatusText[status]}`}>
       <button type="button" className="activity-toggle" {...selectionGuard(() => setExpanded(value => !value))} aria-expanded={expanded}>
-        <ToolStepIcon name={item.name} />
+        <ToolStepIcon icon={spec?.icon} />
         <StepText
           title={title}
           summary={summary}
@@ -240,16 +138,16 @@ function QuestionAnswers({ questions, output }: { questions?: UserQuestion[]; ou
 }
 
 function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
-  item: ToolItem; spec: ToolPresentation | undefined; filePath: string | null; command: string | null; duration?: string; cwd: string
+  item: ToolItem; spec: ToolSpec | undefined; filePath: string | null; command: string | null; duration?: string; cwd: string
 }) {
   const input = fact.args
   const background = spec?.background === true
   const displayJson = (key: string, value: unknown) => background && (key === 'taskId' || key === 'task_id') ? undefined : value
   const parameters = JSON.stringify(input, displayJson, 2)
-  if (fact.name === 'ask_user_question' && fact.status === 'completed' && fact.result) {
+  if (spec?.specialOutput === 'question' && fact.status === 'completed' && fact.result) {
     return <QuestionAnswers questions={(input as { questions?: UserQuestion[] })?.questions} output={fact.result.output} />
   }
-  if (fact.name === 'todo' && fact.status !== 'failed') {
+  if (spec?.specialOutput === 'todo' && fact.status !== 'failed') {
     const todos = parseTodos(input)
     if (todos !== null) return <TodoList todos={todos} />
   }
@@ -278,7 +176,7 @@ function ToolOutput({ item: fact, spec, filePath, command, duration, cwd }: {
   const readSource = fact.result?.readSource
   if (filePath !== null && (output !== '' || (readSource !== undefined && readSource.lineCount > 0)) && fact.status !== 'failed') return <div>
     <div className="tool-output-header">
-      {fact.name === 'read'
+      {spec?.openableFile
         ? <button type="button" className="tool-file-button" data-keep-file-panel title={`在文件栏打开 ${filePath}`} onClick={() => appStore.openFile(filePath, cwd)}>{filePath}</button>
         : filePath}
     </div>
@@ -331,8 +229,8 @@ function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
 }
 
-function asRecord(value: unknown): ArgRecord {
-  return typeof value === 'object' && value !== null ? value as ArgRecord : {}
+function asRecord(value: unknown): ToolArgRecord {
+  return typeof value === 'object' && value !== null ? value as ToolArgRecord : {}
 }
 
 function readOutputLines(text: string, source: ReadSource): Array<{ text: string; number?: number }> {

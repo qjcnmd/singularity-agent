@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use protocol::{BackgroundTask, BackgroundTaskState};
+use protocol::BackgroundTaskState;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::session::{LedgerRecord, SessionEntry, SessionError, new_entry_id};
+use crate::session::{BackgroundTask, LedgerRecord, SessionEntry, SessionError, new_entry_id};
 use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution, error_result};
 use model::{ContentBlock, Message};
 

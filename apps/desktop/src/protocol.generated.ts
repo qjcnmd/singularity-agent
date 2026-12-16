@@ -10,6 +10,8 @@ export type BackgroundTaskUpdate = { phase: SessionPhase, task: VisibleBackgroun
 
 export type BranchInfo = { index: number, total: number, siblingEntryIds: Array<string>, };
 
+export type BuiltinToolName = "bash" | "read" | "grep" | "glob" | "edit" | "write" | "todo" | "ask_user_question" | "skill" | "web_search" | "web_fetch" | "mcp_schema" | "mcp_call";
+
 export type ChangedFile = { path: string, added: number, deleted: number, status: ChangedFileStatus, };
 
 export type ChangedFileStatus = "added" | "modified" | "deleted";
@@ -122,6 +124,8 @@ export type SessionParams = { sessionId: string, };
 
 export type SessionPhase = "idle" | "running" | "compacting" | "stopping";
 
+export type SessionReadParams = { sessionId: string, focusSeq?: number, };
+
 export type SessionReadResult = { revision: number, history: ThreadHistory, runtime: SessionRuntime, backgroundTasks: Array<VisibleBackgroundTask>, context: Array<ContextModule> | null, };
 
 export type SessionRenameParams = { sessionId: string, name: string, };
@@ -160,7 +164,7 @@ export type ThreadHistory = { summary: ThreadSummary, turns: Array<ThreadTurn>, 
 
 export type ThreadSummary = { threadId: string, cwd: string, createdAt: string, updatedAt: string, title: string | null, status: TurnStatus | null, manuallyStopped: boolean, };
 
-export type ThreadTurn = { startedAt: string, finishedAt?: string, firstTokenAt?: string, turnId: string, status: TurnStatus, manuallyStopped: boolean, error?: TurnErrorDetail, items: Array<HistoryItem>, stats?: SessionModelUsage, };
+export type ThreadTurn = { startedAt: string, finishedAt?: string, turnId: string, status: TurnStatus, manuallyStopped: boolean, error?: TurnErrorDetail, items: Array<HistoryItem>, stats?: SessionModelUsage, };
 
 export type ToolResult = { output: string, backgroundTaskId?: string, images?: Array<ImageAttachment>, readSource?: ReadSource, fileCreated?: boolean, isError: boolean, durationMs?: number, };
 
@@ -213,7 +217,7 @@ export interface RpcContract {
   "mcp.reconnect": { params: McpServerParams; result: McpServerState }
   "context.preview": { params: WorkspaceParams; result: Array<ContextModule> }
   "session.start": { params: SessionStartParams; result: SessionStartResult }
-  "session.read": { params: SessionParams; result: SessionReadResult }
+  "session.read": { params: SessionReadParams; result: SessionReadResult }
   "session.focus": { params: SessionFocusParams; result: null }
   "session.imageRead": { params: SessionImageParams; result: string }
   "session.rename": { params: SessionRenameParams; result: null }

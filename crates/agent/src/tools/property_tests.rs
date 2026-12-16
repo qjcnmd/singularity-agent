@@ -8,9 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::registry::COMMAND_MODEL_MAX_BYTES;
 use super::{
-    COMMAND_MAX_BYTES, COMMAND_MAX_LINES, CaptureState, FileReadTracker, PreparedTool, ToolRegistrySnapshot,
-    WEB_MAX_BYTES, WEB_MAX_LINES, bash, bash_tool, edit, edit_execute, edit_tool, format_head_bounded, glob,
-    grep, grep_tool, mcp, question_tool, read, read_tool, write, write_tool,
+    COMMAND_MAX_BYTES, COMMAND_MAX_LINES, CaptureState, DispatchedTool, FileReadTracker,
+    ToolRegistrySnapshot, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool, bash, bash_tool, edit, edit_execute,
+    edit_tool, format_head_bounded, glob, grep, grep_tool, mcp, question_tool, read, read_tool, write,
+    write_tool,
 };
 
 fn test_runtime() -> &'static tokio::runtime::Runtime {
@@ -64,7 +65,7 @@ async fn write_and_tool_validation_contracts() {
         CancellationToken::new(),
     );
     let run_write = |content: &str| {
-        let Ok(PreparedTool::Write(args)) =
+        let Ok(DispatchedTool::Worker(WorkerTool::Write(args))) =
             reg.preflight("write", &json!({ "path": "note.txt", "content": content }))
         else {
             panic!("write preflight");
@@ -82,7 +83,7 @@ async fn write_and_tool_validation_contracts() {
 
     // Untracked binary file must propagate honest binary error, not lie "read the file first".
     std::fs::write(tmp.0.join("bin.dat"), b"abc\0def").expect("write bin");
-    let Ok(PreparedTool::Write(bin_args)) =
+    let Ok(DispatchedTool::Worker(WorkerTool::Write(bin_args))) =
         reg.preflight("write", &json!({ "path": "bin.dat", "content": "replacement\n" }))
     else {
         panic!("bin write preflight");
@@ -93,28 +94,28 @@ async fn write_and_tool_validation_contracts() {
     // Typed BashCommand validation & null-tolerance on grep / ask_user_question.
     assert!(matches!(
         reg.preflight("bash", &json!({ "command": "echo hi" })),
-        Ok(PreparedTool::Bash(bash::BashCommand::Run(_)))
+        Ok(DispatchedTool::Worker(WorkerTool::Bash(bash::BashCommand::Run(_))))
     ));
     assert!(matches!(
         reg.preflight("bash", &json!({ "task_action": "list" })),
-        Ok(PreparedTool::Bash(bash::BashCommand::ListTasks))
+        Ok(DispatchedTool::Worker(WorkerTool::Bash(bash::BashCommand::ListTasks)))
     ));
     assert!(matches!(
         reg.preflight("bash", &json!({ "task_action": "stop", "task_id": "t1" })),
-        Ok(PreparedTool::Bash(bash::BashCommand::StopTask { .. }))
+        Ok(DispatchedTool::Worker(WorkerTool::Bash(bash::BashCommand::StopTask { .. })))
     ));
     assert!(reg.preflight("bash", &json!({ "task_action": "output" })).is_err());
     assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_001 })).is_err());
     assert!(reg.preflight("bash", &json!({ "command": "x", "description": "removed" })).is_err());
 
-    let Ok(PreparedTool::Grep(args)) = reg.preflight(
+    let Ok(DispatchedTool::Worker(WorkerTool::Grep(args))) = reg.preflight(
         "grep",
         &json!({ "pattern": "needle", "ignore_case": null, "literal": null, "output_mode": null, "limit": 5 }),
     ) else {
         panic!("grep null tolerance");
     };
     assert!(!args.ignore_case && !args.literal && args.output_mode == grep::GrepOutputMode::Content);
-    let Ok(PreparedTool::Question(q)) = reg.preflight(
+    let Ok(DispatchedTool::Control(q)) = reg.preflight(
         "ask_user_question",
         &json!({ "questions": [{ "id": "q1", "question": "Proceed?", "options": null, "multiSelect": null }] }),
     ) else {
@@ -286,7 +287,7 @@ proptest! {
             match op {
                 TrackerOp::ReadSpan { start, len } => {
                     let end = (start + len - 1).min(35);
-                    let Ok(PreparedTool::Read(args)) =
+                    let Ok(DispatchedTool::Worker(WorkerTool::Read(args))) =
                         reg.preflight("read", &json!({ "path": "tracked.txt", "offset": start, "limit": len }))
                     else {
                         panic!("read preflight");
@@ -315,7 +316,7 @@ proptest! {
                     }
                 }
                 TrackerOp::FullRead => {
-                    let Ok(PreparedTool::Read(args)) =
+                    let Ok(DispatchedTool::Worker(WorkerTool::Read(args))) =
                         reg.preflight("read", &json!({ "path": "tracked.txt" }))
                     else {
                         panic!("full read preflight");
@@ -563,7 +564,7 @@ proptest! {
 
         let mut registry = ToolRegistrySnapshot::default();
         registry.add_builtin([edit_tool()]);
-        let Ok(PreparedTool::Edit(args)) = registry.preflight(
+        let Ok(DispatchedTool::Worker(WorkerTool::Edit(args))) = registry.preflight(
             "edit",
             &json!({ "path": "demo.rs", "edits": [{ "old_text": old_query, "new_text": new_text }] }),
         ) else {

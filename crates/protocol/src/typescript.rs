@@ -44,6 +44,7 @@ pub fn client_types() -> String {
         visited: HashSet::new(),
     };
     let rpc_contract = crate::rpc::export_rpc_types(&mut bindings);
+    bindings.add::<crate::BuiltinToolName>();
     bindings.add::<crate::StreamEnvelope>();
     bindings.add::<crate::RpcResponse>();
     let mut output = String::from(

@@ -23,26 +23,15 @@ impl StreamHub {
         })
     }
 
-    pub(crate) fn set_focused_session(
-        &self,
-        session_id: Option<String>,
-        focus_seq: Option<u64>,
-        explicit: bool,
-    ) {
+    pub(crate) fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
         let mut state = self.state.lock().expect("stream state lock poisoned");
-        match focus_seq {
-            Some(seq) => {
-                if seq < state.last_focus_seq {
-                    return;
-                }
-                state.last_focus_seq = seq;
-                state.focused_session = session_id;
+        if let Some(seq) = focus_seq {
+            if seq < state.last_focus_seq {
+                return;
             }
-            None if explicit || state.last_focus_seq == 0 => {
-                state.focused_session = session_id;
-            }
-            None => {}
+            state.last_focus_seq = seq;
         }
+        state.focused_session = session_id;
     }
 
     pub(crate) fn reset_focus(&self) {

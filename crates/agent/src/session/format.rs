@@ -1,3 +1,4 @@
+use super::ledger::{BackgroundTask, RequestObservation};
 use model::Message;
 use protocol::TurnStatus;
 use serde::{Deserialize, Serialize};
@@ -72,10 +73,10 @@ pub enum MessageDisplay {
 #[serde(tag = "recordType", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LedgerRecord {
     BackgroundTaskUpdated {
-        task: protocol::BackgroundTask,
+        task: BackgroundTask,
     },
     ModelRequest {
-        observation: protocol::RequestObservation,
+        observation: RequestObservation,
     },
     OperationStarted,
     OperationFinished {
@@ -101,7 +102,7 @@ pub enum SessionEntry {
         timestamp: String,
         message: Message,
         #[serde(skip_serializing_if = "Option::is_none")]
-        observation: Option<protocol::RequestObservation>,
+        observation: Option<RequestObservation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display: Option<MessageDisplay>,
     },
@@ -123,7 +124,7 @@ pub enum SessionEntry {
 }
 
 impl SessionEntry {
-    pub fn request_observation(&self) -> Option<&protocol::RequestObservation> {
+    pub fn request_observation(&self) -> Option<&RequestObservation> {
         match self {
             Self::Message { observation, .. } => observation.as_ref(),
             Self::Record {

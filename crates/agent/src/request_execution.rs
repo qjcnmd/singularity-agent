@@ -1,12 +1,14 @@
 use crate::agent::{AgentError, AgentEvent};
 use crate::message::public_items;
-use crate::session::{LedgerRecord, SessionError, SessionWriter};
+use crate::session::{
+    LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionError, SessionWriter,
+};
 use app_core::duration_millis;
 use model::{
     ModelClient, ModelConfigurationSnapshot, ModelErrorKind, ModelTurnRequest, ModelTurnResponse,
     ProviderStreamEvent,
 };
-use protocol::{ProviderAttemptStatus, RequestObservation, RequestPurpose, TurnEvent};
+use protocol::TurnEvent;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 

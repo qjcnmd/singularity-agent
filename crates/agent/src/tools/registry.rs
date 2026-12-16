@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ::mcp::McpTool;
 use app_core::skills::SkillCatalog;
 use model::ToolDefinition;
+use protocol::BuiltinToolName;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -21,37 +22,24 @@ use super::todo;
 use super::web;
 use super::write;
 
-pub(crate) const BASH_TOOL_NAME: &str = "bash";
-pub(crate) const READ_TOOL_NAME: &str = "read";
-pub(crate) const GREP_TOOL_NAME: &str = "grep";
-pub(crate) const GLOB_TOOL_NAME: &str = "glob";
-pub(crate) const EDIT_TOOL_NAME: &str = "edit";
-pub(crate) const WRITE_TOOL_NAME: &str = "write";
-pub(crate) const TODO_TOOL_NAME: &str = "todo";
-pub(crate) const QUESTION_TOOL_NAME: &str = "ask_user_question";
-pub(crate) const SKILL_TOOL_NAME: &str = "skill";
-pub(crate) const WEB_SEARCH_TOOL_NAME: &str = "web_search";
-pub(crate) const WEB_FETCH_TOOL_NAME: &str = "web_fetch";
-pub(crate) const MCP_SCHEMA_TOOL_NAME: &str = "mcp_schema";
-pub(crate) const MCP_CALL_TOOL_NAME: &str = "mcp_call";
-
 pub(crate) fn is_clearable_tool(name: &str) -> bool {
-    matches!(
-        name,
-        READ_TOOL_NAME
-            | EDIT_TOOL_NAME
-            | BASH_TOOL_NAME
-            | SKILL_TOOL_NAME
-            | WEB_SEARCH_TOOL_NAME
-            | WEB_FETCH_TOOL_NAME
-            | MCP_SCHEMA_TOOL_NAME
-            | MCP_CALL_TOOL_NAME
-            | GREP_TOOL_NAME
-            | GLOB_TOOL_NAME
-            // Legacy tool names retained for SQLite v1 historical session micro-clearing.
-            | "view_image"
-            | "task_output"
-    )
+    match BuiltinToolName::from_name(name) {
+        Some(
+            BuiltinToolName::Read
+            | BuiltinToolName::Edit
+            | BuiltinToolName::Bash
+            | BuiltinToolName::Skill
+            | BuiltinToolName::WebSearch
+            | BuiltinToolName::WebFetch
+            | BuiltinToolName::McpSchema
+            | BuiltinToolName::McpCall
+            | BuiltinToolName::Grep
+            | BuiltinToolName::Glob,
+        ) => true,
+        Some(BuiltinToolName::Write | BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion) => false,
+        // Legacy tool names retained for SQLite v1 historical session micro-clearing.
+        None => matches!(name, "view_image" | "task_output"),
+    }
 }
 
 pub(crate) const DEFAULT_MAX_LINES: usize = 2000;
@@ -244,6 +232,12 @@ pub(crate) enum ToolConcurrency {
     GlobalBarrier,
 }
 
+impl ToolConcurrency {
+    pub(crate) const fn is_read_only(&self) -> bool {
+        matches!(self, Self::Parallel | Self::PathRead(_) | Self::WorkspaceRead)
+    }
+}
+
 fn normalized_path_key(cwd: &Path, raw: &str) -> String {
     let joined = super::file_ops::resolve_tool_path(cwd, raw);
     if let Ok(canonical) = joined.canonicalize() {
@@ -279,7 +273,12 @@ fn normalized_path_key(cwd: &Path, raw: &str) -> String {
     app_core::workspace_key(&normalized)
 }
 
-pub(crate) enum PreparedTool {
+pub(crate) enum DispatchedTool {
+    Control(super::question::QuestionArgs),
+    Worker(WorkerTool),
+}
+
+pub(crate) enum WorkerTool {
     Edit(edit::EditArgs),
     Write(write::WriteArgs),
     Read(read::ReadArgs),
@@ -287,7 +286,6 @@ pub(crate) enum PreparedTool {
     Glob(glob::GlobArgs),
     Skill(skill::SkillArgs, Arc<SkillCatalog>),
     Todo(todo::TodoArgs),
-    Question(super::question::QuestionArgs),
     Bash(bash::BashCommand),
     McpSchema(Vec<McpTool>),
     Mcp(McpTool, serde_json::Map<String, Value>),
@@ -295,27 +293,25 @@ pub(crate) enum PreparedTool {
     WebFetch(web::WebFetchArgs, Arc<model::WebSearchAccess>),
 }
 
-impl PreparedTool {
-    pub(crate) const fn is_read_only(&self) -> bool {
+enum BlockingTool {
+    Read(read::ReadArgs),
+    Grep(grep::GrepArgs),
+    Glob(glob::GlobArgs),
+    Skill(skill::SkillArgs, Arc<SkillCatalog>),
+    McpSchema(Vec<McpTool>),
+}
+
+impl DispatchedTool {
+    pub(crate) fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
         match self {
-            Self::Read(_)
-            | Self::Grep(_)
-            | Self::Glob(_)
-            | Self::Skill(_, _)
-            | Self::McpSchema(_)
-            | Self::WebSearch(_, _)
-            | Self::WebFetch(_, _) => true,
-            Self::Bash(bash::BashCommand::ListTasks) => true,
-            Self::Bash(_)
-            | Self::Edit(_)
-            | Self::Write(_)
-            | Self::Todo(_)
-            | Self::Question(_)
-            | Self::Mcp(_, _) => false,
+            Self::Control(_) => ToolConcurrency::GlobalBarrier,
+            Self::Worker(worker) => worker.concurrency(cwd),
         }
     }
+}
 
-    pub(crate) fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
+impl WorkerTool {
+    fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
         match self {
             Self::Read(args) => {
                 if super::file_ops::resolve_tool_path(cwd, &args.path).is_dir() {
@@ -332,7 +328,7 @@ impl PreparedTool {
                 ToolConcurrency::Parallel
             }
             Self::Bash(bash::BashCommand::ListTasks) => ToolConcurrency::Parallel,
-            Self::Question(_) | Self::Bash(_) | Self::Mcp(_, _) => ToolConcurrency::GlobalBarrier,
+            Self::Bash(_) | Self::Mcp(_, _) => ToolConcurrency::GlobalBarrier,
         }
     }
 
@@ -348,66 +344,80 @@ impl PreparedTool {
             bash_tasks,
             file_reads,
         } = context;
-        match self {
-            Self::Edit(args) => Box::pin(edit::execute(args, cwd, file_reads, signal)).await,
-            Self::Write(args) => Box::pin(write::execute(args, cwd, file_reads, signal)).await,
-            Self::Todo(args) => todo::execute(&args),
-            Self::Mcp(tool, args) => Box::pin(mcp::execute(tool, args, output_directory, &signal)).await,
+        let blocking = match self {
+            Self::Edit(args) => return Box::pin(edit::execute(args, cwd, file_reads, signal)).await,
+            Self::Write(args) => return Box::pin(write::execute(args, cwd, file_reads, signal)).await,
+            Self::Todo(args) => return todo::execute(&args),
+            Self::Mcp(tool, args) => {
+                return Box::pin(mcp::execute(tool, args, output_directory, &signal)).await;
+            }
             Self::WebSearch(args, access) => {
-                Box::pin(web::execute_search(args, access, output_directory, &signal)).await
+                return Box::pin(web::execute_search(args, access, output_directory, &signal)).await;
             }
             Self::WebFetch(args, access) => {
-                Box::pin(web::execute_fetch(args, access, output_directory, &signal)).await
+                return Box::pin(web::execute_fetch(args, access, output_directory, &signal)).await;
             }
             Self::Bash(args) => {
-                Box::pin(bash_tasks.execute(args, cwd, output_directory, signal, on_update)).await
+                return Box::pin(bash_tasks.execute(args, cwd, output_directory, signal, on_update)).await;
             }
-            Self::Read(_) | Self::Grep(_) | Self::Glob(_) | Self::Skill(_, _) | Self::McpSchema(_) => {
-                tokio::task::spawn_blocking(move || match self {
-                    Self::Read(args) => read::execute(&args, &cwd, &file_reads, &signal),
-                    Self::Grep(args) => grep::execute(&args, &cwd, &signal),
-                    Self::Glob(args) => glob::execute(&args, &cwd, &signal),
-                    Self::Skill(args, catalog) => skill::execute(&args, &catalog),
-                    Self::McpSchema(tools) => mcp::execute_schema(&tools, &output_directory),
-                    _ => unreachable!("non-blocking tool handled above"),
-                })
-                .await
-                .expect("tool worker completes while the runtime is running")
-            }
-            Self::Question(_) => unreachable!("questions execute on the turn control plane"),
-        }
+            Self::Read(args) => BlockingTool::Read(args),
+            Self::Grep(args) => BlockingTool::Grep(args),
+            Self::Glob(args) => BlockingTool::Glob(args),
+            Self::Skill(args, catalog) => BlockingTool::Skill(args, catalog),
+            Self::McpSchema(tools) => BlockingTool::McpSchema(tools),
+        };
+        tokio::task::spawn_blocking(move || match blocking {
+            BlockingTool::Read(args) => read::execute(&args, &cwd, &file_reads, &signal),
+            BlockingTool::Grep(args) => grep::execute(&args, &cwd, &signal),
+            BlockingTool::Glob(args) => glob::execute(&args, &cwd, &signal),
+            BlockingTool::Skill(args, catalog) => skill::execute(&args, &catalog),
+            BlockingTool::McpSchema(tools) => mcp::execute_schema(&tools, &output_directory),
+        })
+        .await
+        .expect("tool worker completes while the runtime is running")
     }
 }
 
 pub(crate) const ABORTED_MESSAGE: &str = "Operation aborted";
 
-type ToolParser = fn(&Value) -> Result<PreparedTool, ToolExecution>;
+type ToolParser = fn(&Value) -> Result<DispatchedTool, ToolExecution>;
 
 pub(crate) type BuiltinTool = (ToolDefinition, ToolParser);
 
 macro_rules! builtin_tool {
-    ($fn_name:ident, $spec:path, $variant:ident) => {
-        pub(crate) fn $fn_name() -> BuiltinTool {
-            ($spec(), |args| deserialize_args_or_error(args).map(PreparedTool::$variant))
-        }
-    };
-    ($fn_name:ident, $spec:path, validated $args:ty => $variant:ident) => {
+    ($fn_name:ident, $spec:path, worker $variant:ident) => {
         pub(crate) fn $fn_name() -> BuiltinTool {
             ($spec(), |args| {
-                deserialize_args_or_error::<$args>(args)?.validate().map(PreparedTool::$variant)
+                deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::$variant(args)))
+            })
+        }
+    };
+    ($fn_name:ident, $spec:path, validated $args:ty => worker $variant:ident) => {
+        pub(crate) fn $fn_name() -> BuiltinTool {
+            ($spec(), |args| {
+                deserialize_args_or_error::<$args>(args)?
+                    .validate()
+                    .map(|args| DispatchedTool::Worker(WorkerTool::$variant(args)))
+            })
+        }
+    };
+    ($fn_name:ident, $spec:path, validated $args:ty => control) => {
+        pub(crate) fn $fn_name() -> BuiltinTool {
+            ($spec(), |args| {
+                deserialize_args_or_error::<$args>(args)?.validate().map(DispatchedTool::Control)
             })
         }
     };
 }
 
-builtin_tool!(bash_tool, bash::spec, validated bash::BashArgs => Bash);
-builtin_tool!(read_tool, read::spec, Read);
-builtin_tool!(grep_tool, grep::spec, validated grep::GrepArgs => Grep);
-builtin_tool!(glob_tool, glob::spec, validated glob::GlobArgs => Glob);
-builtin_tool!(edit_tool, edit::spec, Edit);
-builtin_tool!(write_tool, write::spec, Write);
-builtin_tool!(question_tool, super::question::spec, validated super::question::QuestionArgs => Question);
-builtin_tool!(todo_tool, todo::spec, validated todo::TodoArgs => Todo);
+builtin_tool!(bash_tool, bash::spec, validated bash::BashArgs => worker Bash);
+builtin_tool!(read_tool, read::spec, worker Read);
+builtin_tool!(grep_tool, grep::spec, validated grep::GrepArgs => worker Grep);
+builtin_tool!(glob_tool, glob::spec, validated glob::GlobArgs => worker Glob);
+builtin_tool!(edit_tool, edit::spec, worker Edit);
+builtin_tool!(write_tool, write::spec, worker Write);
+builtin_tool!(question_tool, super::question::spec, validated super::question::QuestionArgs => control);
+builtin_tool!(todo_tool, todo::spec, validated todo::TodoArgs => worker Todo);
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolRegistrySnapshot {
@@ -452,43 +462,59 @@ impl ToolRegistrySnapshot {
             .collect()
     }
 
-    pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<PreparedTool, ToolExecution> {
-        if !self.mcp_servers.is_empty() {
-            if name == MCP_SCHEMA_TOOL_NAME {
+    pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<DispatchedTool, ToolExecution> {
+        let unknown = || error_result(format!("tool execution failed: unknown tool: {name}"));
+        let tool_name = BuiltinToolName::from_name(name).ok_or_else(unknown)?;
+        match tool_name {
+            BuiltinToolName::McpSchema => {
+                if self.mcp_servers.is_empty() {
+                    return Err(unknown());
+                }
                 let args: mcp::McpSchemaArgs = deserialize_args_or_error(args)?;
                 let tools = mcp::lookup_tools(&self.mcp_servers, &args.server, &args.tools)?;
-                return Ok(PreparedTool::McpSchema(tools));
+                Ok(DispatchedTool::Worker(WorkerTool::McpSchema(tools)))
             }
-            if name == MCP_CALL_TOOL_NAME {
+            BuiltinToolName::McpCall => {
+                if self.mcp_servers.is_empty() {
+                    return Err(unknown());
+                }
                 let args: mcp::McpCallArgs = deserialize_args_or_error(args)?;
                 let tool = mcp::lookup_tool(&self.mcp_servers, &args.server, &args.tool)?;
-                return Ok(PreparedTool::Mcp(tool.clone(), args.arguments));
+                Ok(DispatchedTool::Worker(WorkerTool::Mcp(tool.clone(), args.arguments)))
             }
-        }
-        if let Some(access) = &self.web {
-            if name == WEB_SEARCH_TOOL_NAME {
-                return deserialize_args_or_error::<web::WebSearchArgs>(args)?
+            BuiltinToolName::WebSearch => {
+                let access = self.web.as_ref().ok_or_else(unknown)?;
+                deserialize_args_or_error::<web::WebSearchArgs>(args)?
                     .validate()
-                    .map(|args| PreparedTool::WebSearch(args, Arc::clone(access)));
+                    .map(|args| DispatchedTool::Worker(WorkerTool::WebSearch(args, Arc::clone(access))))
             }
-            if name == WEB_FETCH_TOOL_NAME {
-                return deserialize_args_or_error::<web::WebFetchArgs>(args)?
+            BuiltinToolName::WebFetch => {
+                let access = self.web.as_ref().ok_or_else(unknown)?;
+                deserialize_args_or_error::<web::WebFetchArgs>(args)?
                     .validate()
-                    .map(|args| PreparedTool::WebFetch(args, Arc::clone(access)));
+                    .map(|args| DispatchedTool::Worker(WorkerTool::WebFetch(args, Arc::clone(access))))
+            }
+            BuiltinToolName::Skill => {
+                let catalog = self.skills.as_ref().ok_or_else(unknown)?;
+                deserialize_args_or_error(args)
+                    .map(|args| DispatchedTool::Worker(WorkerTool::Skill(args, Arc::clone(catalog))))
+            }
+            BuiltinToolName::Bash
+            | BuiltinToolName::Read
+            | BuiltinToolName::Grep
+            | BuiltinToolName::Glob
+            | BuiltinToolName::Edit
+            | BuiltinToolName::Write
+            | BuiltinToolName::Todo
+            | BuiltinToolName::AskUserQuestion => {
+                let (_, parse) = self
+                    .tools
+                    .iter()
+                    .find(|(spec, _)| spec.name == tool_name.as_str())
+                    .ok_or_else(unknown)?;
+                parse(args)
             }
         }
-        if name == SKILL_TOOL_NAME
-            && let Some(catalog) = &self.skills
-        {
-            return deserialize_args_or_error(args)
-                .map(|args| PreparedTool::Skill(args, Arc::clone(catalog)));
-        }
-        let (_, parse) = self
-            .tools
-            .iter()
-            .find(|(spec, _)| spec.name == name)
-            .ok_or_else(|| error_result(format!("tool execution failed: unknown tool: {name}")))?;
-        parse(args)
     }
 }
 

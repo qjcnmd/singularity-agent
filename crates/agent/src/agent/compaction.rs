@@ -305,7 +305,7 @@ impl RequestContext {
                 &request,
                 on_event,
                 cancellation,
-                protocol::RequestPurpose::Compaction,
+                crate::session::RequestPurpose::Compaction,
             )
             .await?;
             let summary = validate_summary(&response, raw_prefix_tokens, snapshots.as_deref())?;

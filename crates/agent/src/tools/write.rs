@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 use super::file_ops::{
     FileReadTracker, FileTrackStatus, format_write_result, read_opened_text_file, resolve_tool_path,
 };
-use super::registry::{ABORTED_MESSAGE, ToolExecution, WRITE_TOOL_NAME, error_result};
+use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 const WITNESS_MIN_LINE_CHARS: usize = 20;
 const WITNESS_MIN_MATCHING_LINES: usize = 2;
@@ -24,7 +25,7 @@ pub(crate) struct WriteArgs {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: WRITE_TOOL_NAME.into(),
+        name: BuiltinToolName::Write.as_str().into(),
         description: "Create a new UTF-8 text file (creating parent dirs) or overwrite an entire existing file atomically. Read existing files before overwriting; provide complete content without omission placeholders.".into(),
         parameters_schema: json!({
             "type": "object",

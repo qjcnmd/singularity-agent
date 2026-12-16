@@ -1,15 +1,11 @@
-#[cfg(feature = "typescript")]
 use crate::{
-    AppBootstrap, ChangedFile, ContextModule, DirectoryPickResult, McpServerState, ModelCatalogResult,
-    SessionFileDiffResult, SessionReadResult, SessionSearchHit, SessionStartResult, SkillCatalog,
-    TextDocument, Workspace,
+    AppBootstrap, ChangedFile, ContextModule, DirectoryPickResult, ImageUpload, McpListParams, McpSaveParams,
+    McpServerParams, McpServerState, ModelCatalogResult, ModelSelection, ProviderApiProtocol,
+    ProviderConfigurationInput, QuestionAnswerParams, SessionFileDiffResult, SessionReadResult,
+    SessionSearchHit, SessionStartResult, SkillCatalog, TextDocument, Workspace,
 };
-use crate::{
-    ImageUpload, McpListParams, McpSaveParams, McpServerParams, ModelSelection, ProviderApiProtocol,
-    ProviderConfigurationInput, QuestionAnswerParams,
-};
-use serde::Deserialize;
-use std::fmt;
+use serde::{Deserialize, Serialize};
+use std::{fmt, marker::PhantomData};
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -142,6 +138,16 @@ impl fmt::Debug for DiscoverModelsParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionParams {
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionReadParams {
+    pub session_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub focus_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +291,24 @@ pub struct SavePrefsParams {
     pub prefs_json: serde_json::Value,
 }
 
+#[derive(Debug)]
+pub struct RpcEncoder<T>(PhantomData<fn(T)>);
+
+impl<T: Serialize> RpcEncoder<T> {
+    pub fn encode(self, value: T) -> RpcResult<T> {
+        RpcResult(value)
+    }
+}
+
+#[derive(Debug)]
+pub struct RpcResult<T>(T);
+
+impl<T: Serialize> RpcResult<T> {
+    pub fn value(&self) -> &T {
+        &self.0
+    }
+}
+
 macro_rules! rpc_methods {
     ($($variant:ident => $wire:literal ($params:ty) -> $result:ty),* $(,)?) => {
         #[derive(Debug, Deserialize)]
@@ -292,6 +316,20 @@ macro_rules! rpc_methods {
         pub enum RpcRequest {
             $(#[serde(rename = $wire)] $variant($params),)*
         }
+
+        #[derive(Debug)]
+        pub enum TypedRpcRequest {
+            $($variant($params, RpcEncoder<$result>),)*
+        }
+
+        impl RpcRequest {
+            pub fn into_typed(self) -> TypedRpcRequest {
+                match self {
+                    $(Self::$variant(params) => TypedRpcRequest::$variant(params, RpcEncoder(PhantomData)),)*
+                }
+            }
+        }
+
         #[cfg(feature = "typescript")]
         pub(crate) fn export_rpc_types(out: &mut crate::typescript::Bindings) -> String {
             $(out.add::<$params>(); out.add::<$result>();)*
@@ -327,7 +365,7 @@ rpc_methods! {
     McpReconnect => "mcp.reconnect" (McpServerParams) -> McpServerState,
     ContextPreview => "context.preview" (WorkspaceParams) -> Vec<ContextModule>,
     SessionStart => "session.start" (SessionStartParams) -> SessionStartResult,
-    SessionRead => "session.read" (SessionParams) -> SessionReadResult,
+    SessionRead => "session.read" (SessionReadParams) -> SessionReadResult,
     SessionFocus => "session.focus" (SessionFocusParams) -> (),
     SessionImageRead => "session.imageRead" (SessionImageParams) -> String,
     SessionRename => "session.rename" (SessionRenameParams) -> (),

@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use super::registry::{TODO_TOOL_NAME, ToolExecution, error_result};
+use super::registry::{ToolExecution, error_result};
+use protocol::BuiltinToolName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,7 +47,7 @@ impl TodoArgs {
 
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
-        name: TODO_TOOL_NAME.to_string(),
+        name: BuiltinToolName::Todo.as_str().to_string(),
         description: "Maintain a concise checklist for complex multi-step tasks (3+ steps); skip it for simple or single-step work. Each call replaces the full list; pass [] to clear it. Keep at most one item in_progress at a time, and mark an item completed only when its work is actually done and verified.".to_string(),
         parameters_schema: json!({
             "type": "object",

@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use protocol::{
     DirectoryPickResult, RpcError, RpcRequest, RpcResponse, StreamEnvelope, StreamEvent, TurnEvent,
+    TypedRpcRequest,
 };
-use serde_json::value::{RawValue, to_raw_value};
+use serde_json::value::RawValue;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -145,22 +146,25 @@ pub(super) async fn desktop_rpc(
             error: RpcError::new("工作台正在退出。")
         });
     }
-    let response = if matches!(request, RpcRequest::DirectoryPick(_)) {
-        let path = rfd::AsyncFileDialog::new()
-            .set_parent(&window)
-            .set_title("选择工作区文件夹")
-            .pick_folder()
-            .await
-            .map(|file| file.path().to_string_lossy().into_owned());
-        to_raw_value(&DirectoryPickResult { path }).map_err(RpcError::new)
-    } else {
-        let _accepted = state.requests.read().await;
-        if state.shutdown.is_cancelled() {
-            return Ok(RpcResponse::Error {
-                error: RpcError::new("工作台正在退出。")
-            });
+    let response = match request.into_typed() {
+        TypedRpcRequest::DirectoryPick(_, reply) => {
+            let path = rfd::AsyncFileDialog::new()
+                .set_parent(&window)
+                .set_title("选择工作区文件夹")
+                .pick_folder()
+                .await
+                .map(|file| file.path().to_string_lossy().into_owned());
+            Ok(rpc::encode(&reply.encode(DirectoryPickResult { path })))
         }
-        rpc::handle(&state.server, request, &state.shutdown).await
+        other => {
+            let _accepted = state.requests.read().await;
+            if state.shutdown.is_cancelled() {
+                return Ok(RpcResponse::Error {
+                    error: RpcError::new("工作台正在退出。")
+                });
+            }
+            rpc::handle_typed(&state.server, other, &state.shutdown).await
+        }
     };
     Ok(match response {
         Ok(result) => RpcResponse::Success { result },

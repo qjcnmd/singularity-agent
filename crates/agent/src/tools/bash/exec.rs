@@ -2,12 +2,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::session::CommandOutputSnapshot;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 #[cfg(windows)]
 use process_wrap::tokio::{CreationFlags, JobObject};
-use protocol::{BackgroundTaskState, CommandOutputSnapshot};
+use protocol::BackgroundTaskState;
 use tokio::process::Command;
 use tokio::time::{Instant, Interval};
 use tokio_util::sync::CancellationToken;

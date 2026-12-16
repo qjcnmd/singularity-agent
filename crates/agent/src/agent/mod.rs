@@ -28,7 +28,7 @@ pub enum AgentEvent {
         summary: protocol::ThreadSummary,
     },
     ProviderAttempt {
-        observation: protocol::RequestObservation,
+        observation: crate::session::RequestObservation,
     },
     SessionStateChanged,
 }
@@ -240,8 +240,7 @@ impl Agent {
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text)],
                 };
-                self.append_message(&request.message_id, message, None, &[]).await?;
-                self.inbox.confirm_saved(&request.message_id);
+                self.append_message(&request.message_id, message, None, &[], true).await?;
                 return Ok(());
             }
         };
@@ -258,8 +257,7 @@ impl Agent {
         .next()
         .expect("user input produces a history item");
         let (saved_at, version, summary) =
-            self.append_message(&request.message_id, message, display, &input.images).await?;
-        self.inbox.confirm_saved(&request.message_id);
+            self.append_message(&request.message_id, message, display, &input.images, true).await?;
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
@@ -274,8 +272,10 @@ impl Agent {
         message: Message,
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
+        confirm_inbox: bool,
     ) -> Result<(String, u64, protocol::ThreadSummary)> {
         let session = self.requests.handles.session.clone();
+        let inbox = confirm_inbox.then(|| self.inbox.clone());
         let id = id.to_string();
         let images = images.to_vec();
         Ok(tokio::task::spawn_blocking(move || {
@@ -287,6 +287,9 @@ impl Agent {
             }
             session.with_sync(|writer| {
                 let saved_at = writer.append_message_with_id(&id, message, None, display)?;
+                if let Some(inbox) = &inbox {
+                    inbox.confirm_saved(&id);
+                }
                 let (version, summary) = writer.data().summary_snapshot();
                 Ok::<_, SessionError>((saved_at, version, summary))
             })
