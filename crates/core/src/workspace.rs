@@ -17,16 +17,6 @@ impl WorkspaceKey {
         }
         Self(key)
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for WorkspaceKey {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
 }
 
 pub fn workspace_key(path: &Path) -> String {

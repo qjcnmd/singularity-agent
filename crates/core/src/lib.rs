@@ -1,5 +1,7 @@
 pub mod identity;
 mod project_instructions;
+#[cfg(test)]
+mod property_tests;
 pub mod skills;
 mod user_home;
 mod workspace;
@@ -18,8 +20,12 @@ pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
 }
 
+const ASCII_TOKEN_SIXTHS: u64 = 2;
+const NON_ASCII_TOKEN_SIXTHS: u64 = 9;
+const TOKEN_SIXTHS_DENOM: u64 = 6;
+
 pub fn estimate_tokens_of(text: &str) -> u64 {
-    token_sixths(text.as_bytes()).div_ceil(6)
+    token_sixths(text.as_bytes()).div_ceil(TOKEN_SIXTHS_DENOM)
 }
 
 /// Estimates the tokens of a value's compact JSON text without building the string.
@@ -36,13 +42,51 @@ pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     }
     let mut sixths = Sixths(0);
     serde_json::to_writer(&mut sixths, value).expect("token estimation values serialize");
-    sixths.0.div_ceil(6)
+    sixths.0.div_ceil(TOKEN_SIXTHS_DENOM)
+}
+
+/// Returns the longest UTF-8 prefix of `text` whose `estimate_tokens_of` is `<= max_tokens`.
+pub fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
+    let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
+    let (mut sixths, mut end) = (0u64, 0usize);
+    for (idx, ch) in text.char_indices() {
+        let cost = if ch.is_ascii() {
+            ASCII_TOKEN_SIXTHS
+        } else {
+            NON_ASCII_TOKEN_SIXTHS
+        };
+        if sixths.saturating_add(cost) > limit {
+            break;
+        }
+        sixths += cost;
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
+}
+
+/// Returns the longest UTF-8 suffix of `text` whose `estimate_tokens_of` is `<= max_tokens`.
+pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
+    let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
+    let (mut sixths, mut start) = (0u64, text.len());
+    for (idx, ch) in text.char_indices().rev() {
+        let cost = if ch.is_ascii() {
+            ASCII_TOKEN_SIXTHS
+        } else {
+            NON_ASCII_TOKEN_SIXTHS
+        };
+        if sixths.saturating_add(cost) > limit {
+            break;
+        }
+        sixths += cost;
+        start = idx;
+    }
+    &text[start..]
 }
 
 /// Counts an ASCII character as 2/6 and any other character as 9/6 of a token, charged on its UTF-8 leading byte.
 fn token_sixths(bytes: &[u8]) -> u64 {
     if bytes.is_ascii() {
-        return bytes.len() as u64 * 2;
+        return bytes.len() as u64 * ASCII_TOKEN_SIXTHS;
     }
     let mut ascii = 0u64;
     let mut non_ascii = 0u64;
@@ -50,7 +94,7 @@ fn token_sixths(bytes: &[u8]) -> u64 {
         ascii += u64::from(byte < 0x80);
         non_ascii += u64::from(byte >= 0xC0);
     }
-    ascii * 2 + non_ascii * 9
+    ascii * ASCII_TOKEN_SIXTHS + non_ascii * NON_ASCII_TOKEN_SIXTHS
 }
 
 pub fn duration_millis(duration: std::time::Duration) -> u64 {

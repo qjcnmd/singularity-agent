@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpTransportConfig {
     Stdio {
         command: String,
@@ -19,33 +19,6 @@ pub enum McpTransportConfig {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
     },
-}
-
-impl<'de> Deserialize<'de> for McpTransportConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-        enum Wire {
-            Stdio {
-                command: String,
-                #[serde(default)]
-                args: Vec<String>,
-                #[serde(default)]
-                cwd: Option<String>,
-                #[serde(default)]
-                env: BTreeMap<String, String>,
-            },
-            Http {
-                url: String,
-                #[serde(default)]
-                headers: BTreeMap<String, String>,
-            },
-        }
-        Ok(match Wire::deserialize(deserializer)? {
-            Wire::Stdio { command, args, cwd, env } => Self::Stdio { command, args, cwd, env },
-            Wire::Http { url, headers } => Self::Http { url, headers },
-        })
-    }
 }
 
 impl fmt::Debug for McpTransportConfig {

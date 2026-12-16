@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use app_core::estimate_tokens_of;
+use app_core::{estimate_tokens_of, take_prefix_for_tokens, take_suffix_for_tokens};
 use model::{ContentBlock, Message, ModelConfigurationSnapshot};
 
 use super::context::{
@@ -469,32 +469,4 @@ fn trim_text_to_tokens(text: &mut String, max_tokens: u64) {
         return;
     }
     *text = format!("{head}{MARKER}{tail}");
-}
-
-fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(6);
-    let (mut sixths, mut end) = (0u64, 0usize);
-    for (idx, ch) in text.char_indices() {
-        let cost = if ch.is_ascii() { 2 } else { 9 };
-        if sixths + cost > limit {
-            break;
-        }
-        sixths += cost;
-        end = idx + ch.len_utf8();
-    }
-    &text[..end]
-}
-
-fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(6);
-    let (mut sixths, mut start) = (0u64, text.len());
-    for (idx, ch) in text.char_indices().rev() {
-        let cost = if ch.is_ascii() { 2 } else { 9 };
-        if sixths + cost > limit {
-            break;
-        }
-        sixths += cost;
-        start = idx;
-    }
-    &text[start..]
 }

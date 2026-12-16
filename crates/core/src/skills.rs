@@ -236,10 +236,11 @@ impl SkillCatalog {
         ];
         #[expect(
             clippy::disallowed_methods,
-            reason = "user-level ~/.agents/skills discovery intentionally reads the OS home directory"
+            reason = "user-level ~/.agents/skills discovery intentionally checks the OS home directory"
         )]
-        if crate::user_home::custom_home_env().is_none()
-            && let Some(os_home) = std::env::home_dir()
+        if let Some(os_home) = std::env::home_dir()
+            && crate::WorkspaceKey::from_path(home)
+                == crate::WorkspaceKey::from_path(&os_home.join(crate::identity::DATA_DIR_NAME))
         {
             roots.push(os_home.join(".agents").join("skills"));
         }

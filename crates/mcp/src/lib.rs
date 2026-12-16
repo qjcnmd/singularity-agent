@@ -1,6 +1,8 @@
 mod actor;
 mod client;
 mod config;
+#[cfg(test)]
+mod property_tests;
 mod result;
 
 pub use result::{McpDiscovery, McpError, McpServerDiscovery, McpTool, McpToolResult};
