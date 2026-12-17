@@ -84,7 +84,7 @@ export function Settings() {
 }
 
 function AppearanceSection() {
-  const state = useAppStore(['theme', 'accentColor', 'messageFontSize', 'stepsDefaultExpanded'])
+  const state = useAppStore(['theme', 'modelPickerStyle', 'accentColor', 'messageFontSize', 'stepsDefaultExpanded'])
   const [fontSizeDraft, setFontSizeDraft] = useState(() => String(state.messageFontSize))
   const skipBlurCommitRef = useRef(false)
   useEffect(() => {
@@ -113,6 +113,16 @@ function AppearanceSection() {
             {([['light', '浅色'], ['dark', '深色']] as const).map(([theme, label]) => (
               <label key={theme} className="segmented-option">
                 <input type="radio" name="settings-theme" checked={state.theme === theme} onChange={() => appStore.setTheme(theme)} />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="settings-row"><span>模型选择器</span>
+          <div className="segmented" role="radiogroup" aria-label="模型选择器风格">
+            {([['auto', '自动'], ['day', '白天'], ['night', '星空']] as const).map(([style, label]) => (
+              <label key={style} className="segmented-option">
+                <input type="radio" name="settings-model-picker-style" checked={state.modelPickerStyle === style} onChange={() => appStore.setModelPickerStyle(style)} />
                 <span>{label}</span>
               </label>
             ))}

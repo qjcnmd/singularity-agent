@@ -51,7 +51,7 @@ const {
 const { SessionStore } = await import('../src/sessionStore.ts')
 const { buildHistoryRows } = await import('../src/timeline.ts')
 const { parseQuestionAnswers, parseQuestionArgs } = await import('../src/toolCatalog.ts')
-const { loadPersisted } = await import('../src/viewPersistence.ts')
+const { loadPersisted, persistedView, resolveModelPickerSky } = await import('../src/viewPersistence.ts')
 const { clearWorkspaceCache, getLatestChangedFiles, loadChangedFiles, subscribeChangedFiles } = await import('../src/workspaceChanges.ts')
 const { resolveSvgLinkHref } = await import('../src/interactions.ts')
 
@@ -757,6 +757,15 @@ void describe('loadPersisted viewportAnchors validation', () => {
       okAnchored: { mode: 'anchored', anchorItemId: 'item-1', offset: 12.5 },
       okFollowing: { mode: 'following', anchorItemId: null, offset: 0 },
     })
+    assert.equal(view.modelPickerStyle, 'auto')
+    assert.equal(loadPersisted({ modelPickerStyle: 'day' }).modelPickerStyle, 'day')
+    assert.equal(loadPersisted({ modelPickerStyle: 'night' }).modelPickerStyle, 'night')
+    assert.equal(persistedView(loadPersisted({ modelPickerStyle: 'night' })).modelPickerStyle, 'night')
+    assert.equal(loadPersisted({ modelPickerStyle: 'invalid' }).modelPickerStyle, 'auto')
+    assert.equal(resolveModelPickerSky('auto', 'light'), 'day')
+    assert.equal(resolveModelPickerSky('auto', 'dark'), 'night')
+    assert.equal(resolveModelPickerSky('day', 'dark'), 'day')
+    assert.equal(resolveModelPickerSky('night', 'light'), 'night')
   })
 })
 

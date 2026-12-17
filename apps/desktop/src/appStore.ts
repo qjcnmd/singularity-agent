@@ -404,6 +404,10 @@ class AppStore extends SessionStore {
     this.saveView({ theme })
   }
 
+  setModelPickerStyle(modelPickerStyle: PersistedView['modelPickerStyle']): void {
+    this.saveView({ modelPickerStyle })
+  }
+
   setStepsDefaultExpanded(stepsDefaultExpanded: boolean): void {
     this.saveView({ stepsDefaultExpanded })
   }

@@ -11,8 +11,15 @@ export function normalizeMessageFontSize(value: number): number {
 }
 
 
+export type ModelPickerStyle = 'auto' | 'day' | 'night'
+
+export function resolveModelPickerSky(style: ModelPickerStyle, theme: PersistedView['theme']): 'day' | 'night' {
+  return style === 'auto' ? (theme === 'dark' ? 'night' : 'day') : style
+}
+
 export interface PersistedView {
   theme: 'light' | 'dark'
+  modelPickerStyle: ModelPickerStyle
   messageFontSize: number
   accentColor: string
   selectedWorkspaceRoot: string | null
@@ -62,6 +69,7 @@ export function loadPersisted(raw?: unknown): PersistedView {
     && window.matchMedia('(prefers-color-scheme: dark)').matches
   const fallback: PersistedView = {
     theme: prefersDark ? 'dark' : 'light',
+    modelPickerStyle: 'auto',
     messageFontSize: messageFontSize.default,
     accentColor: defaultAccentColor,
     selectedWorkspaceRoot: null,
@@ -80,6 +88,9 @@ export function loadPersisted(raw?: unknown): PersistedView {
   const stored = raw as Partial<PersistedView>
   return {
     theme: stored.theme === 'dark' || stored.theme === 'light' ? stored.theme : fallback.theme,
+    modelPickerStyle: stored.modelPickerStyle === 'auto' || stored.modelPickerStyle === 'day' || stored.modelPickerStyle === 'night'
+      ? stored.modelPickerStyle
+      : fallback.modelPickerStyle,
     messageFontSize: typeof stored.messageFontSize === 'number'
       ? normalizeMessageFontSize(stored.messageFontSize)
       : fallback.messageFontSize,
@@ -111,8 +122,8 @@ export function loadPersisted(raw?: unknown): PersistedView {
 }
 
 export function persistedView(value: PersistedView) {
-  const { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors } = value
-  return { theme, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors }
+  const { theme, modelPickerStyle, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors } = value
+  return { theme, modelPickerStyle, messageFontSize, accentColor, selectedWorkspaceRoot, selectedSessionId, lastModelSelection, disabledModules, sidebarWidth, filePanelWidth, sidebarCollapsed, sidebarView, backgroundOpen, stepsDefaultExpanded, viewportAnchors } satisfies PersistedView
 }
 
 export function clampFilePanelWidth(value: number): number {
