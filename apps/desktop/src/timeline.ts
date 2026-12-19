@@ -140,18 +140,49 @@ function hasModelStats(stats: SessionModelUsage | null | undefined): stats is Se
   return stats != null && (stats.ttftRequests > 0 || stats.decodeMs > 0 || stats.tokens !== null)
 }
 
-export function formatSessionMetrics(stats: SessionModelUsage | null | undefined): string {
-  if (!hasModelStats(stats)) return ''
-  const parts: string[] = []
-  if (stats.ttftRequests > 0) parts.push(`TTFT ${(stats.ttftMs / stats.ttftRequests / 1000).toFixed(1)}s`)
-  if (stats.decodeMs > 0) parts.push(`${Math.round(stats.decodeTokens * 1000 / stats.decodeMs)} tok/s`)
+export interface SessionMetricItem {
+  key: 'ttft' | 'tps' | 'tokens' | 'cache'
+  shortLabel: string
+  value: string
+  title: string
+}
+
+export function sessionMetricsItems(stats: SessionModelUsage | null | undefined): SessionMetricItem[] {
+  if (!hasModelStats(stats)) return []
+  const items: SessionMetricItem[] = []
+  if (stats.ttftRequests > 0) {
+    items.push({
+      key: 'ttft',
+      shortLabel: '首',
+      value: `${(stats.ttftMs / stats.ttftRequests / 1000).toFixed(1)}s`,
+      title: '平均首 token 时间',
+    })
+  }
+  if (stats.decodeMs > 0) {
+    items.push({
+      key: 'tps',
+      shortLabel: '速',
+      value: `${Math.round(stats.decodeTokens * 1000 / stats.decodeMs)}/s`,
+      title: '平均输出速度 (tok/s)',
+    })
+  }
   if (stats.tokens !== null) {
-    parts.push(`${formatTokenCount(stats.tokens.totalTokens)} tokens`)
+    items.push({
+      key: 'tokens',
+      shortLabel: '量',
+      value: formatTokenCount(stats.tokens.totalTokens).toLowerCase(),
+      title: '会话总 token 用量',
+    })
     if (stats.tokens.cachedInputTokens !== null && stats.tokens.inputTokens > 0) {
-      parts.push(`${Math.floor(stats.tokens.cachedInputTokens / stats.tokens.inputTokens * 100)}%`)
+      items.push({
+        key: 'cache',
+        shortLabel: '缓',
+        value: `${Math.floor(stats.tokens.cachedInputTokens / stats.tokens.inputTokens * 100)}%`,
+        title: '缓存命中率',
+      })
     }
   }
-  return parts.join(' · ')
+  return items
 }
 
 function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {

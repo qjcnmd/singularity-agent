@@ -499,6 +499,7 @@ async function runStage3RestartAndRunPanel(ctx, env, mock) {
   await todoList.getByText('Verify RunPanel').waitFor({ state: 'visible', timeout: 10_000 })
   await runPanel.getByText('1/2').waitFor({ state: 'visible', timeout: 10_000 })
 
+  await runPanel.getByRole('button', { name: '展开已加载内容' }).click()
   const contextPanel = runPanel.locator('.context-panel')
   await contextPanel.waitFor({ state: 'visible', timeout: 15_000 })
   const toolsGroup = contextPanel.getByRole('button', { name: /工具/ })

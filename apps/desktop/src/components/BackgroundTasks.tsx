@@ -1,4 +1,4 @@
-import { LoaderCircle } from 'lucide-react'
+import { Square } from 'lucide-react'
 import { memo, useId, useState } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type ActionError } from '../appStore'
 import type { VisibleBackgroundTask } from '../protocol'
@@ -17,43 +17,90 @@ export const BackgroundTasks = memo(function BackgroundTasks() {
   const tasks = sessionBackgroundTasks(state.liveSessions, state.selectedSessionId).filter(task => task.state.status === 'running')
   const sessionId = state.selectedSessionId
   if (sessionId === null || tasks.length === 0) return null
-  return <section aria-label="后台命令">
-    {tasks.map(task => {
-      const origin = actionOrigin.control(sessionId, task.taskId)
-      return <BackgroundTaskRow key={`${sessionId}:${task.taskId}`} task={task} sessionId={sessionId}
-        pending={state.pendingActions.has(pendingKey('session.stopBackgroundTask', origin))}
-        error={state.actionErrors[origin]} />
-    })}
-  </section>
+
+  return (
+    <section className="bg-sec" aria-label="后台命令">
+      <div className="bg-head">
+        <span className="inspector-title">后台任务</span>
+        <span className="bg-count">{tasks.length}</span>
+      </div>
+      <div className="bg-sky-rail" aria-hidden="true">
+        <span className="bg-sky-flow" />
+        <span className="bg-sky-glint" />
+      </div>
+      <div className="bg-list">
+        {tasks.map(task => {
+          const origin = actionOrigin.control(sessionId, task.taskId)
+          return (
+            <BackgroundTaskRow
+              key={`${sessionId}:${task.taskId}`}
+              task={task}
+              sessionId={sessionId}
+              pending={state.pendingActions.has(pendingKey('session.stopBackgroundTask', origin))}
+              error={state.actionErrors[origin]}
+            />
+          )
+        })}
+      </div>
+    </section>
+  )
 })
 
 const BackgroundTaskRow = memo(function BackgroundTaskRow({ task, sessionId, pending, error }: {
-  task: VisibleBackgroundTask; sessionId: string; pending: boolean; error: ActionError | undefined
+  task: VisibleBackgroundTask
+  sessionId: string
+  pending: boolean
+  error: ActionError | undefined
 }) {
   const [expanded, setExpanded] = useState(false)
   const outputId = useId()
-  const description = task.description || task.command
-  return <article className="activity-step background-task">
-    <div className="background-task-head">
-      <button type="button" className="task-stop" disabled={pending}
-        aria-busy={pending} aria-label={`${error ? '重试停止' : '停止'}后台命令：${description}`}
-        title={pending ? '正在停止' : '停止命令'}
-        onClick={() => void appStore.stopBackgroundTask(sessionId, task.taskId)}>
-        <LoaderCircle size={13} className="spinner" aria-hidden="true" />
-      </button>
-      <button type="button" className="activity-toggle" aria-expanded={expanded} aria-controls={outputId}
-        title={task.command} onClick={() => setExpanded(value => !value)}>
-        <span className="step-summary">{task.command}</span>
-        <ExpandChevron expanded={expanded} size={13} />
-      </button>
-    </div>
-    {error && <div className="background-task-error" role="alert">
-      <span>{error.message}</span>
-    </div>}
-    <div id={outputId}><Disclosure open={expanded}><div className="activity-expanded">
-      <div className="timeline-body activity-output" tabIndex={0} aria-label={`${description}，命令与输出`}>
-        <CommandOutput command={task.command} output={task.output} />
+  const title = task.description || task.command
+  const stop = () => void appStore.stopBackgroundTask(sessionId, task.taskId)
+
+  return (
+    <article className={`bg-item${expanded ? ' is-open' : ''}${error ? ' has-error' : ''}${pending ? ' is-pending' : ''}`}>
+      <div className="bg-row">
+        <button
+          type="button"
+          className="bg-main"
+          aria-expanded={expanded}
+          aria-controls={outputId}
+          title={task.command}
+          onClick={() => setExpanded(value => !value)}
+        >
+          <span className="bg-name">{title}</span>
+          <ExpandChevron expanded={expanded} size={11.5} />
+        </button>
+
+        <button
+          type="button"
+          className={`bg-stop-icon${error ? ' is-retry' : ''}`}
+          disabled={pending}
+          aria-busy={pending}
+          aria-label={`${error ? '重试停止' : '停止'}后台命令：${title}`}
+          title={pending ? '正在停止…' : error ? '重试停止' : '停止命令'}
+          onClick={stop}
+        >
+          {pending
+            ? <span className="bg-busy-dash" aria-hidden="true" />
+            : <Square size={9.5} fill="currentColor" strokeWidth={0} aria-hidden="true" />}
+        </button>
       </div>
-    </div></Disclosure></div>
-  </article>
+
+      {error && (
+        <div className="bg-error" role="alert">
+          <span className="bg-error-msg">{error.message}</span>
+          <button type="button" className="bg-error-retry" disabled={pending} onClick={stop}>重试停止</button>
+        </div>
+      )}
+
+      <div id={outputId}>
+        <Disclosure open={expanded}>
+          <div className="bg-output">
+            <CommandOutput command={task.command} output={task.output} />
+          </div>
+        </Disclosure>
+      </div>
+    </article>
+  )
 })

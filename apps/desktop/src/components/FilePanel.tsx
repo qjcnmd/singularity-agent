@@ -18,6 +18,7 @@ import { CodeView, MarkdownDocumentView } from './DocumentView'
 import { preloadLanguages } from '../highlight'
 import { Disclosure } from './Disclosure'
 import { DiffCounts, EditDiff, FileChangeStats, prewarmDiffHighlight, sumDiffCounts } from './EditDiff'
+import { FileTypeIcon } from './FileTypeIcon'
 
 type TabLoadState =
   | { status: 'loading' }
@@ -386,6 +387,7 @@ const ChangedFileItem = memo(function ChangedFileItem({
         onFocus={() => onPrefetch(file.path)}
         onClick={() => onToggle(file.path)}
       >
+        <FileTypeIcon path={file.path} status={file.status} />
         <span className="changes-path">
           {dir && <span className="changes-dir">{dir}/</span>}
           <span className="changes-name">{name}</span>

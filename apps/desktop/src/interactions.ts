@@ -145,3 +145,25 @@ export function useDismissOnOutside(
     }
   }, [container, active, capture, hasEscape, escapeCapture])
 }
+
+export function useOverflowFade<T extends HTMLElement>(dep: number) {
+  const ref = useRef<T>(null)
+  const [fade, setFade] = useState(false)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) {
+      setFade(false)
+      return
+    }
+    const update = () => setFade(el.scrollHeight - el.clientHeight - el.scrollTop > 2)
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [dep])
+  const onScroll = () => {
+    const el = ref.current
+    if (el) setFade(el.scrollHeight - el.clientHeight - el.scrollTop > 2)
+  }
+  return { ref, fade, onScroll }
+}

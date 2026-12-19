@@ -89,12 +89,10 @@ textarea.input { resize: vertical; line-height: 1.5; font-family: var(--font-san
 @keyframes modal-pop { from { opacity: 0; transform: translateY(12px) scale(.96); } }
 @keyframes pane-enter { from { opacity: 0; transform: translateY(6px); } }
 @keyframes slide-in-x { from { opacity: 0; transform: translateX(14px); } }
-@keyframes inspector-enter { from { opacity: 0; transform: translateX(14px) scale(.985); } }
 @keyframes question-enter { from { opacity: 0; transform: translateY(8px); } }
 
 .action-toast { animation: fade-in var(--spring-dur) var(--spring); }
 .conversation-document { animation: fade-in 200ms ease-out; }
-.inspector-panel { animation: inspector-enter 240ms var(--smooth); }
 .question-body { animation: slide-in-x var(--smooth-dur) var(--smooth); }
 .settings-pane-inner { animation: pane-enter var(--smooth-dur) var(--smooth); }
 .instruction-editor { animation: fade-in 180ms ease-out; }

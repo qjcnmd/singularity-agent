@@ -1,15 +1,17 @@
-import { memo, useCallback, useEffect } from 'react'
-import { ChevronRight, FileDiff } from 'lucide-react'
-import { appStore, useAppStore, type AppState } from '../appStore'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { appStore, useAppStore, type AppState, type FileTab } from '../appStore'
 import { runningTaskCount } from '../sessionState'
-import { formatSessionMetrics } from '../timeline'
-import { latestTodos, latestTodoSnapshot, todoProgress } from '../todos'
-import { BackgroundTasks } from './BackgroundTasks'
-import { sumDiffCounts } from './EditDiff'
+import { sessionMetricsItems } from '../timeline'
+import { latestTodos, latestTodoSnapshot } from '../todos'
 import { useWorkspaceChangedFiles } from '../workspaceChanges'
-import { RunPanelBody } from './RunPanel'
-import { TodoList } from './TodoList'
 import { workspaceKey } from '../workspace'
+import { BackgroundTasks } from './BackgroundTasks'
+import { ChangesBlock } from './ChangesBlock'
+import { RunPanelBody } from './RunPanel'
+import { TodoProgressPanel } from './TodoProgressPanel'
+
+const OPEN_MS = 390
+const CLOSE_MS = 170
 
 const inspectorFields = [
   'bootstrap',
@@ -30,12 +32,6 @@ function resolveInspectorCwd(state: Pick<InspectorState, 'bootstrap' | 'selected
   )?.root ?? null
 }
 
-function formatCompactDiff(count: number): string {
-  if (count < 10_000) return String(count)
-  const k = count / 1000
-  return k >= 100 ? `${Math.round(k)}k` : `${k.toFixed(1).replace(/\.0$/, '')}k`
-}
-
 function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
   return a.selectedSessionId === b.selectedSessionId
     && a.selectedWorkspaceRoot === b.selectedWorkspaceRoot
@@ -48,6 +44,8 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
     && runningTaskCount(a.liveSessions, a.selectedSessionId) === runningTaskCount(b.liveSessions, b.selectedSessionId)
 }
 
+type PanelPhase = 'closed' | 'opening' | 'open' | 'closing'
+
 export const RightInspector = memo(function RightInspector({
   compactDrawerOpen,
   filePanelVisible,
@@ -58,19 +56,50 @@ export const RightInspector = memo(function RightInspector({
   onShowFilePanel: () => void
 }) {
   const state = useAppStore(inspectorFields, sameInspectorState)
-  const cwd = resolveInspectorCwd(state)
   const visible = !filePanelVisible && !compactDrawerOpen && state.backgroundOpen
-  const changedFiles = useWorkspaceChangedFiles(visible ? cwd : null)
-  const changedCount = changedFiles?.length ?? 0
-  const { added: totalAdded, deleted: totalDeleted } = sumDiffCounts(changedFiles)
-  const hasDiffCounts = totalAdded > 0 || totalDeleted > 0
+
+  const [phase, setPhase] = useState<PanelPhase>(() => (visible ? 'open' : 'closed'))
+  const [openSeq, setOpenSeq] = useState(0)
+  const prevVisibleRef = useRef(visible)
+  const timerRef = useRef<number | null>(null)
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    const prev = prevVisibleRef.current
+    prevVisibleRef.current = visible
+    if (prev === visible) return
+
+    clearTimer()
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (visible) {
+      setOpenSeq(n => n + 1)
+      setPhase('opening')
+      timerRef.current = window.setTimeout(() => setPhase('open'), reduced ? 10 : OPEN_MS + 40)
+    } else if (reduced) {
+      setPhase('closed')
+    } else {
+      setPhase('closing')
+      timerRef.current = window.setTimeout(() => setPhase('closed'), CLOSE_MS + 35)
+    }
+  }, [visible])
+
+  useEffect(() => () => clearTimer(), [])
+
+  const cwd = resolveInspectorCwd(state)
+  const mounted = phase !== 'closed'
+  const changedFiles = useWorkspaceChangedFiles(mounted ? cwd : null) ?? []
+  const changedCount = changedFiles.length
   const currentWsKey = cwd ? workspaceKey(cwd) : null
   const workspaceFileTabs = currentWsKey ? state.fileTabs.filter(tab => workspaceKey(tab.cwd) === currentWsKey) : []
   const hasFileTabs = workspaceFileTabs.length > 0
   const todos = state.selectedSessionId ? latestTodos(state.session?.facts) : []
-  const { done: todosDone, total: todosTotal } = todoProgress(todos)
-  const running = runningTaskCount(state.liveSessions, state.selectedSessionId)
-  const sessionMetrics = state.selectedSessionId ? formatSessionMetrics(state.session?.runtime.modelUsage) : ''
+  const metrics = state.selectedSessionId ? sessionMetricsItems(state.session?.runtime.modelUsage) : []
 
   const close = useCallback(() => {
     appStore.setBackgroundOpen(false)
@@ -104,77 +133,77 @@ export const RightInspector = memo(function RightInspector({
     }
   }, [visible, close])
 
-  const openFiles = useCallback(() => {
+  const openAllFiles = useCallback(() => {
     appStore.setBackgroundOpen(false)
     if (cwd && changedCount > 0) appStore.openChangedFiles(cwd)
     else if (hasFileTabs) onShowFilePanel()
     else if (cwd) appStore.openChangedFiles(cwd)
   }, [cwd, changedCount, hasFileTabs, onShowFilePanel])
 
-  const hasContent = Boolean(state.selectedSessionId) || changedCount > 0 || hasFileTabs
+  const openFile = useCallback((path: string) => {
+    if (!cwd) return
+    appStore.setBackgroundOpen(false)
+    appStore.openChangedFiles(cwd, path)
+  }, [cwd])
 
-  if (!visible) return null
+  const openTab = useCallback((tab: FileTab) => {
+    appStore.setBackgroundOpen(false)
+    appStore.selectFile(tab.id)
+    onShowFilePanel()
+  }, [onShowFilePanel])
+
+  const hasContent = Boolean(state.selectedSessionId) || changedCount > 0 || hasFileTabs
+  if (!mounted) return null
 
   return (
     <aside
+      key={phase === 'opening' ? `open-${openSeq}` : 'panel'}
       id="inspector-panel"
-      className="inspector-panel"
+      className={`inspector-panel is-${phase}`}
+      data-phase={phase}
       aria-label="状态面板"
+      aria-hidden={phase === 'closing' ? true : undefined}
     >
-          <div className="inspector-scroll">
-            {state.selectedSessionId && (
-              <div className="inspector-section">
-                <RunPanelBody />
-              </div>
-            )}
-
-            {(changedCount > 0 || hasFileTabs) && (
-              <div className="inspector-section">
-                <button type="button" className="inspector-changes-row" onClick={openFiles}>
-                  <FileDiff size={14} strokeWidth={1.7} className="inspector-row-icon" aria-hidden="true" />
-                  <span className="inspector-changes-label">
-                    {changedCount > 0 ? `未提交改动 (${changedCount})` : `已打开文件 (${workspaceFileTabs.length})`}
-                  </span>
-                  {hasDiffCounts && (
-                    <span className="inspector-changes-diff">
-                      {totalAdded > 0 && <span className="rail-diff-added">+{formatCompactDiff(totalAdded)}</span>}
-                      {totalDeleted > 0 && <span className="rail-diff-deleted">-{formatCompactDiff(totalDeleted)}</span>}
-                    </span>
-                  )}
-                  <ChevronRight size={13} className="inspector-row-chev" aria-hidden="true" />
-                </button>
-              </div>
-            )}
-
-            {state.selectedSessionId && todos.length > 0 && (
-              <div className="inspector-section">
-                <div className="inspector-section-head">
-                  <strong>任务清单</strong>
-                  <span className="rail-popover-count">{todosDone}/{todosTotal}</span>
-                </div>
-                <TodoList todos={todos} />
-              </div>
-            )}
-
-            {state.selectedSessionId && running > 0 && (
-              <div className="inspector-section">
-                <div className="inspector-section-head">
-                  <strong>后台任务</strong>
-                  <span className="rail-popover-count">{running}</span>
-                </div>
-                <BackgroundTasks />
-              </div>
-            )}
-
-            {!hasContent && (
-              <p className="inspector-empty">暂无活动状态</p>
-            )}
+      <div className="inspector-scroll">
+        {state.selectedSessionId && (
+          <div className="inspector-sec inspector-sec-ctx">
+            <RunPanelBody />
           </div>
-          {sessionMetrics && (
-            <div className="inspector-metrics" title="平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率">
-              {sessionMetrics}
-            </div>
-          )}
+        )}
+
+        {(changedCount > 0 || hasFileTabs) && (
+          <div className="inspector-sec inspector-sec-divided">
+            <ChangesBlock
+              changedFiles={changedFiles}
+              fileTabs={workspaceFileTabs}
+              onOpenAll={openAllFiles}
+              onOpenFile={openFile}
+              onOpenTab={openTab}
+            />
+          </div>
+        )}
+
+        {state.selectedSessionId && <TodoProgressPanel todos={todos} />}
+
+        <BackgroundTasks />
+
+        {!hasContent && (
+          <p className="inspector-empty">暂无活动状态</p>
+        )}
+      </div>
+      {metrics.length > 0 && (
+        <div
+          className="inspector-metrics"
+          title="平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率"
+        >
+          {metrics.map(item => (
+            <span key={item.key} className="inspector-metric-item" title={item.title}>
+              <span className="inspector-metric-k">{item.shortLabel}</span>
+              <span className="inspector-metric-v">{item.value}</span>
+            </span>
+          ))}
+        </div>
+      )}
     </aside>
   )
 })

@@ -73,8 +73,31 @@
 .changes-item.is-open { margin: 4px 0; border: 1px solid var(--line); overflow: hidden; }
 .changes-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 33px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-soft); font-size: 12.5px; text-align: left; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); }
 .changes-row:hover { background: var(--soft-fill); color: var(--ink); }
-.changes-item.is-open > .changes-row { position: sticky; top: 0; z-index: var(--z-sticky); border-radius: 0; background: var(--fill-subtle); border-bottom: 1px solid var(--line); }
-.changes-item.is-open > .changes-row:hover { background: var(--soft-fill-hover); }
+.changes-item.is-open > .changes-row { position: sticky; top: 0; z-index: var(--z-sticky); border-radius: 0; background: var(--canvas); border-bottom: 0; }
+.changes-item.is-open > .changes-row:hover { background: var(--soft-fill); }
+.changes-file-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  color: var(--ink-faint);
+}
+.changes-file-badge {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.changes-file-icon.is-react { color: #0ea5e9; }
+.changes-file-icon.is-ts { color: #2563eb; }
+.changes-file-icon.is-js { color: #ca8a04; }
+.changes-file-icon.is-css { color: #7c3aed; }
+.changes-file-icon.is-rs { color: #c2410c; }
+.changes-file-icon.is-json { color: #d97706; }
+.changes-file-icon.is-deleted { color: var(--diff-deleted-ink); }
 .changes-inline-diff { min-width: 0; background: var(--canvas); }
 .changes-inline-status { margin: 0; padding: 10px 16px; color: var(--ink-faint); font-size: 12px; }
 .changes-path { flex: 1; min-width: 0; display: flex; align-items: baseline; overflow: hidden; }
