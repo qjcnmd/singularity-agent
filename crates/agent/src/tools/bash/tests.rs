@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use super::exec::{INLINE_COMMAND_MAX_BYTES, Outcome, Process, ProcessEvent};
+use std::fmt::Write as _;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -170,4 +173,111 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(!spill_exec.is_error(), "spill foreground command failed: {}", spill_exec.content());
     let spill_path = spill_exec.spill_path().expect("large foreground output must spill to disk");
     assert!(std::path::Path::new(spill_path).is_file(), "spill file missing: {spill_path}");
+}
+
+async fn run_cmd(
+    command: String,
+    cwd: &Path,
+    spill_dir: &Path,
+    timeout_ms: Option<u64>,
+    cancel: CancellationToken,
+) -> (crate::tools::registry::ToolExecution, Outcome, crate::session::CommandOutputSnapshot) {
+    let run = RunCommand {
+        command,
+        timeout_ms: timeout_ms.and_then(NonZeroU64::new),
+        yield_time_ms: 30_000,
+    };
+    let mut process = Process::spawn(&run, cwd, spill_dir).await.expect("spawn bash");
+    let outcome = loop {
+        if let ProcessEvent::Finished(outcome) = process.next(&cancel).await {
+            break outcome;
+        }
+    };
+    process.finish(outcome).await
+}
+
+fn assert_no_leftover_scripts(dir: &Path) {
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
+        .expect("read spill dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sh"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary script leaked: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn oversized_heredoc_executes_byte_exact_with_unicode_paths_and_cleans_up() {
+    let root = TempDir::new("bash-oversized-测试 'q' (1)");
+    let work_dir = root.0.join("工作区 'work'");
+    let spill_dir = root.0.join("临时目录 'spill'");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+    std::fs::create_dir_all(&spill_dir).expect("mkdir spill");
+
+    let mut payload = String::new();
+    for idx in 0..1000 {
+        let _ = writeln!(payload, "line_{idx:04}_中文_{}", "x".repeat(60));
+    }
+    assert!(payload.len() > INLINE_COMMAND_MAX_BYTES);
+
+    let command = format!(
+        "cat <<'EOF' > result.txt\n{payload}EOF\nprintf 'STDIN_BYTES=%s\\n' \"$(wc -c)\"\necho DONE_OK\n"
+    );
+    let (execution, outcome, snapshot) =
+        Box::pin(run_cmd(command, &work_dir, &spill_dir, None, CancellationToken::new())).await;
+
+    assert!(
+        matches!(outcome, Outcome::Exited(0)) && !execution.is_error(),
+        "expected exit 0, got error output: {}",
+        snapshot.text
+    );
+    assert!(!snapshot.text.contains("delimited by end-of-file"));
+    assert!(snapshot.text.contains("STDIN_BYTES=0"), "stdin not /dev/null: {}", snapshot.text);
+    assert!(snapshot.text.contains("DONE_OK"));
+    assert_eq!(std::fs::read_to_string(work_dir.join("result.txt")).expect("read result"), payload);
+    assert_no_leftover_scripts(&spill_dir);
+}
+
+#[tokio::test]
+async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_scripts() {
+    let work_dir = TempDir::new("bash-oversized-edge-work");
+    let spill_dir = TempDir::new("bash-oversized-edge-spill");
+    let pad = format!("# {}\n", "p".repeat(INLINE_COMMAND_MAX_BYTES));
+
+    // 1. Near-4096B inline command works cleanly
+    let inline_cmd = format!("x='{}'; printf 'INLINE_LEN=%d\\n' ${{#x}}", "a".repeat(4000));
+    assert!(inline_cmd.len() <= 4096);
+    let (exec, outcome, snap) =
+        Box::pin(run_cmd(inline_cmd, &work_dir.0, &spill_dir.0, None, CancellationToken::new())).await;
+    assert!(matches!(outcome, Outcome::Exited(0)) && !exec.is_error());
+    assert!(snap.text.contains("INLINE_LEN=4000"));
+
+    // 2. Oversized CRLF heredoc + non-zero exit code 7
+    #[cfg(windows)]
+    let crlf_cmd = format!("{pad}cat <<'EOF'\r\nalpha\r\nbeta\r\nEOF\r\nexit 7\r\n");
+    #[cfg(not(windows))]
+    let crlf_cmd = format!("{pad}cat <<'EOF'\nalpha\r\nbeta\r\nEOF\nexit 7\n");
+    let (exec, outcome, snap) =
+        Box::pin(run_cmd(crlf_cmd, &work_dir.0, &spill_dir.0, None, CancellationToken::new())).await;
+    assert!(matches!(outcome, Outcome::Exited(7)) && exec.is_error());
+    assert!(snap.text.contains("alpha") && snap.text.contains("beta"));
+    assert_no_leftover_scripts(&spill_dir.0);
+
+    // 3. Oversized timeout cleanup
+    let timeout_cmd = format!("{pad}sleep 5\n");
+    let (exec, outcome, _) =
+        Box::pin(run_cmd(timeout_cmd, &work_dir.0, &spill_dir.0, Some(300), CancellationToken::new())).await;
+    assert!(matches!(outcome, Outcome::Failed(_)) && exec.is_error());
+    assert_no_leftover_scripts(&spill_dir.0);
+
+    // 4. Oversized cancellation cleanup
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        cancel_clone.cancel();
+    });
+    let cancel_cmd = format!("{pad}sleep 5\n");
+    let (exec, outcome, _) = Box::pin(run_cmd(cancel_cmd, &work_dir.0, &spill_dir.0, None, cancel)).await;
+    assert!(matches!(outcome, Outcome::Stopped) && exec.is_error());
+    assert_no_leftover_scripts(&spill_dir.0);
 }

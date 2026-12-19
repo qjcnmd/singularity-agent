@@ -1,6 +1,9 @@
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+
+use uuid::Uuid;
 
 use crate::session::{BashStatus, CommandOutputSnapshot};
 #[cfg(unix)]
@@ -23,8 +26,47 @@ use super::spec::RunCommand;
 use crate::tools::output::CaptureState;
 
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+// MSYS2 `Git\usr\bin\bash.exe -c <cmd>` silently truncates arguments past ~8,186 bytes
+// even when Win32 CreateProcessW succeeds. On Unix, a single `-c` arg past MAX_ARG_STRLEN
+// (128 KiB on Linux) fails with E2BIG. Route commands above the threshold via a temp script.
+#[cfg(windows)]
+pub(super) const INLINE_COMMAND_MAX_BYTES: usize = 4 * 1024;
+#[cfg(not(windows))]
+pub(super) const INLINE_COMMAND_MAX_BYTES: usize = 64 * 1024;
 pub(super) const OUTPUT_TRUNCATED_BACKGROUND_NOTE: &str =
     "[output truncated: a descendant process was still writing when the command exited]";
+
+struct TempScriptFile {
+    path: PathBuf,
+}
+
+impl TempScriptFile {
+    fn create(directory: &Path, command_text: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            format!("failed to create bash script directory {}: {error}", directory.display())
+        })?;
+        let path = directory.join(format!("cmd-{}.sh", Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .open(&path)
+            .map_err(|error| format!("failed to create temporary bash script {}: {error}", path.display()))?;
+        if let Err(error) = file.write_all(command_text.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("failed to write temporary bash script {}: {error}", path.display()));
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempScriptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 pub(super) enum ProcessEvent {
     Progress(String),
@@ -72,6 +114,9 @@ pub(super) struct Process {
     progress: Interval,
     started: Instant,
     timeout: Option<(Instant, u64)>,
+    // Dropped last so `ManagedChild` (`JobObject` / `KillOnDrop`) terminates the process tree
+    // before deleting the temporary script file.
+    _script_file: Option<TempScriptFile>,
 }
 
 fn run_blocking_inline<R>(operation: impl FnOnce() -> R) -> R {
@@ -100,14 +145,24 @@ impl Process {
     pub(super) async fn spawn(run: &RunCommand, cwd: &Path, output_directory: &Path) -> Result<Self, String> {
         let command_text = run.command.clone();
         let cwd = cwd.to_path_buf();
+        let script_directory = output_directory.to_path_buf();
         let timeout_ms = run.timeout_ms.map(std::num::NonZeroU64::get);
-        let (mut child, started, timeout) = tokio::task::spawn_blocking(move || {
+        let (mut child, started, timeout, script_file) = tokio::task::spawn_blocking(move || {
             let shell = bash_path()?;
             let started = Instant::now();
             let timeout = timeout_ms.map(|ms| (started + Duration::from_millis(ms), ms));
+            let script_file = if command_text.len() > INLINE_COMMAND_MAX_BYTES {
+                Some(TempScriptFile::create(&script_directory, &command_text)?)
+            } else {
+                None
+            };
             let mut command = Command::new(&shell);
+            if let Some(script) = &script_file {
+                command.arg("--").arg(&script.path);
+            } else {
+                command.args(["-c", &command_text]);
+            }
             command
-                .args(["-c", &command_text])
                 .current_dir(&cwd)
                 .env_remove("BASH_ENV")
                 .env_remove("ENV")
@@ -135,7 +190,7 @@ impl Process {
             let child = wrapped
                 .spawn()
                 .map_err(|error| format!("failed to spawn shell {}: {error}", shell.display()))?;
-            Ok::<_, String>((child, started, timeout))
+            Ok::<_, String>((child, started, timeout, script_file))
         })
         .await
         .expect("bash process spawn completes while the runtime is running")?;
@@ -156,6 +211,7 @@ impl Process {
             progress,
             started,
             timeout,
+            _script_file: script_file,
         })
     }
 
