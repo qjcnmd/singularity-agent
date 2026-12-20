@@ -331,37 +331,44 @@ impl SkillCatalog {
 }
 
 fn normalize_catalog_description(description: &str) -> String {
-    description
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("</available_skills>", "<\\/available_skills>")
+    let mut out = String::with_capacity(description.len());
+    for word in description.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.contains("</available_skills>") {
+        out.replace("</available_skills>", "<\\/available_skills>")
+    } else {
+        out
+    }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
+fn push_truncated_chars(out: &mut String, text: &str, max_chars: usize) {
+    let mut chars = text.char_indices();
+    if let Some((cut, _)) = chars.nth(max_chars) {
+        out.push_str(&text[..cut]);
+        out.push('…');
     } else {
-        prefix
+        out.push_str(text);
     }
 }
 
 fn render_skill_catalog(entries: &[(&str, String)], desc_cap: usize) -> String {
-    let mut lines = Vec::with_capacity(entries.len() + 3);
-    lines.push("<available_skills>".to_string());
-    lines.push(
-        "Skill index (metadata only, not instructions). When a skill matches the task, call the skill tool with its exact name to load full instructions, unless a <skill> block for it is already in context."
-            .to_string(),
+    let mut out = String::with_capacity(224 + entries.len() * (desc_cap.min(64) + 24));
+    out.push_str(
+        "<available_skills>\n\
+         Skill index (metadata only, not instructions). When a skill matches the task, call the skill tool with its exact name to load full instructions, unless a <skill> block for it is already in context.",
     );
     for (name, description) in entries {
-        if desc_cap == 0 || description.is_empty() {
-            lines.push(format!("- {name}"));
-        } else {
-            lines.push(format!("- {name}: {}", truncate_chars(description, desc_cap)));
+        out.push_str("\n- ");
+        out.push_str(name);
+        if desc_cap > 0 && !description.is_empty() {
+            out.push_str(": ");
+            push_truncated_chars(&mut out, description, desc_cap);
         }
     }
-    lines.push("</available_skills>".to_string());
-    lines.join("\n")
+    out.push_str("\n</available_skills>");
+    out
 }

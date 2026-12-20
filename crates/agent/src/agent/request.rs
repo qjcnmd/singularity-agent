@@ -56,6 +56,11 @@ impl std::fmt::Debug for PrefixCache {
     }
 }
 
+struct CachedPrefix {
+    prefix: std::sync::Arc<LoadedPrefix>,
+    context: Option<Vec<protocol::ContextModule>>,
+}
+
 impl PrefixCache {
     pub fn generation(&self) -> u64 {
         self.locked.lock().expect("prefix cache lock poisoned").0
@@ -77,9 +82,13 @@ impl PrefixCache {
         }
     }
 
-    fn get(&self) -> (u64, Option<LockedPrefix>) {
+    fn get_for_report(&self, last_reported: Option<u64>) -> (u64, Option<CachedPrefix>) {
         let guard = self.locked.lock().expect("prefix cache lock poisoned");
-        (guard.0, guard.1.clone())
+        let cached = guard.1.as_ref().map(|locked| CachedPrefix {
+            prefix: std::sync::Arc::clone(&locked.prefix),
+            context: (last_reported != Some(guard.0)).then(|| locked.context.clone()),
+        });
+        (guard.0, cached)
     }
 
     fn set(&self, expected_generation: u64, prefix: LockedPrefix) -> bool {
@@ -95,8 +104,11 @@ impl PrefixCache {
 
 impl RequestContext {
     pub fn preload_instructions(&mut self) -> std::result::Result<(), String> {
-        let (generation, cached) = self.handles.prefix_cache.get();
-        if cached.is_some() {
+        let (generation, locked) = {
+            let guard = self.handles.prefix_cache.locked.lock().expect("prefix cache lock poisoned");
+            (guard.0, guard.1.is_some())
+        };
+        if locked {
             return Ok(());
         }
         let cwd = self.handles.session.with_sync(|writer| writer.data().cwd().to_path_buf());
@@ -201,13 +213,14 @@ impl RequestContext {
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
-            let (generation, cached) = self.handles.prefix_cache.get();
-            if let Some(locked) = cached {
-                if self.last_reported_generation != Some(generation) {
-                    on_event(AgentEvent::ContextLoaded { generation, context: locked.context });
+            let (generation, cached) =
+                self.handles.prefix_cache.get_for_report(self.last_reported_generation);
+            if let Some(CachedPrefix { prefix, context }) = cached {
+                if let Some(context) = context {
+                    on_event(AgentEvent::ContextLoaded { generation, context });
                     self.last_reported_generation = Some(generation);
                 }
-                return Ok(locked.prefix);
+                return Ok(prefix);
             }
             let preloaded = self
                 .preloaded_instructions
@@ -287,7 +300,8 @@ async fn build_turn_request(
     image_cache: &mut std::collections::HashMap<String, std::sync::Arc<str>>,
 ) -> std::io::Result<(ModelTurnRequest, u64)> {
     let tools = loaded.definitions.tools.clone();
-    let mut messages = loaded.definitions.messages.clone();
+    let mut messages = Vec::with_capacity(loaded.definitions.messages.len() + prepared.messages.len());
+    messages.extend(loaded.definitions.messages.iter().cloned());
     let mut owned_cache = std::mem::take(image_cache);
     let (returned_cache, result) = tokio::task::spawn_blocking(move || {
         let input_tokens = prepared.input_tokens;

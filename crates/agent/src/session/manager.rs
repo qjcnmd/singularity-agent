@@ -10,7 +10,7 @@ use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
     entry_id_from_text_item, user_visible_text,
 };
-use super::store::{SessionStore, branch_info, insert_entry, load_entries};
+use super::store::{SessionStore, branch_info, insert_entry, load_entries_and_branches, turn_status_str};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug, Clone)]
@@ -276,8 +276,7 @@ impl SessionManager {
         if Some(leaf.as_str()) == self.data.leaf() {
             return Ok(false);
         }
-        let entries = load_entries(&txn, self.data.session_id(), Some(&leaf))?;
-        let branches = branch_info(&txn, self.data.session_id(), Some(&leaf))?;
+        let (entries, branches) = load_entries_and_branches(&txn, self.data.session_id(), Some(&leaf))?;
         let (mut summary, selection) = self.project_branch(&entries);
         summary.updated_at = now_iso();
         update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
@@ -485,13 +484,7 @@ fn update_session(
     previous_leaf: Option<&str>,
     next_leaf: Option<&str>,
 ) -> Result<()> {
-    let status = summary.status.map(|status| match status {
-        TurnStatus::Running => "running",
-        TurnStatus::Completed => "completed",
-        TurnStatus::Failed => "failed",
-        TurnStatus::Stopped => "stopped",
-        TurnStatus::Interrupted => "interrupted",
-    });
+    let status = summary.status.map(turn_status_str);
     if txn.execute(
         "UPDATE sessions
          SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,

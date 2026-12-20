@@ -4,9 +4,12 @@ use std::fmt::Write as _;
 use app_core::{estimate_tokens_of, take_prefix_for_tokens, take_suffix_for_tokens};
 use model::{ContentBlock, Message, ModelConfigurationSnapshot};
 
+use serde::Deserialize as _;
+
+use super::clearing::first_or_joined_text;
 use super::context::{
     ActiveTranscript, ContextEntry, PairedEntry, cleared_tool_result_ids, context_entry,
-    context_token_estimate_for, frame_compacted_summary, iter_paired_entries, message_content_mut,
+    context_token_estimate_with_dir, frame_compacted_summary, iter_paired_entries, message_content_mut,
     message_token_estimate, message_with_captions_tokens, project_messages,
 };
 use super::format::SessionEntry;
@@ -49,11 +52,13 @@ pub(crate) fn select_compactable_split(
         return None;
     }
 
+    let image_directory = session.image_directory();
     let mut accumulated = 0u64;
     let mut keep_unit = units.len();
     let mut first_unit_tokens = 0u64;
     for (idx, range) in units.iter().enumerate().rev() {
-        let unit_tokens = context_token_estimate_for(&active[range.clone()], session, Some(target), cleared);
+        let unit_tokens =
+            context_token_estimate_with_dir(&active[range.clone()], &image_directory, Some(target), cleared);
         accumulated = accumulated.saturating_add(unit_tokens);
         keep_unit = idx;
         if idx == 0 {
@@ -82,8 +87,13 @@ fn compactable_prefix_split(
 ) -> Option<(usize, String, u64)> {
     let (split_idx, first_kept_entry_id) =
         select_compactable_split(transcript, data, retain_tokens, identity, cleared)?;
-    let raw_prefix_tokens =
-        context_token_estimate_for(&transcript.entries()[..split_idx], data, Some(identity), cleared);
+    let image_directory = data.image_directory();
+    let raw_prefix_tokens = context_token_estimate_with_dir(
+        &transcript.entries()[..split_idx],
+        &image_directory,
+        Some(identity),
+        cleared,
+    );
     if raw_prefix_tokens <= message_token_estimate(&frame_compacted_summary("")) {
         return None;
     }
@@ -114,18 +124,29 @@ fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry
         let PairedEntry::ToolBatch { assistant_message, results, .. } = item else {
             continue;
         };
-        let succeeded: HashSet<&str> =
-            results.into_iter().filter(|r| !r.is_error).map(|r| r.tool_call_id).collect();
+        if !assistant_message
+            .tool_calls()
+            .any(|call| BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo))
+        {
+            continue;
+        }
         for call in assistant_message.tool_calls() {
             if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo)
-                && succeeded.contains(call.tool_call_id.as_str())
-                && let Ok(args) = serde_json::from_value::<TodoArgs>(call.arguments.clone())
+                && results.iter().any(|r| !r.is_error && r.tool_call_id == call.tool_call_id)
+                && let Ok(args) = TodoArgs::deserialize(&call.arguments)
             {
                 latest = Some(args);
             }
         }
     }
     latest
+}
+
+fn kept_pos_in_session(data: &SessionData, active: &[&SessionEntry], split_idx: usize) -> usize {
+    active
+        .get(split_idx)
+        .and_then(|entry| data.entries().iter().rposition(|e| e.id() == entry.id()))
+        .unwrap_or(data.entries().len())
 }
 
 pub(crate) fn unfinished_todo_snapshot(
@@ -137,10 +158,7 @@ pub(crate) fn unfinished_todo_snapshot(
     if latest_successful_todo(active[split_idx..].iter().copied()).is_some() {
         return None;
     }
-    let kept_pos = active
-        .get(split_idx)
-        .and_then(|entry| data.entries().iter().rposition(|e| e.id() == entry.id()))
-        .unwrap_or(data.entries().len());
+    let kept_pos = kept_pos_in_session(data, active, split_idx);
     let todo = latest_successful_todo(data.entries()[..kept_pos].iter())?;
     if !todo.todos.iter().any(|item| item.status != TodoStatus::Completed) {
         return None;
@@ -165,10 +183,7 @@ pub(crate) fn activated_skills_snapshot(
     let active = transcript.entries();
     let kept = collect_activated_skills(active[split_idx..].iter().copied());
     let kept_set: HashSet<&str> = kept.iter().map(|(name, _)| name.as_str()).collect();
-    let kept_pos = active
-        .get(split_idx)
-        .and_then(|entry| data.entries().iter().rposition(|e| e.id() == entry.id()))
-        .unwrap_or(data.entries().len());
+    let kept_pos = kept_pos_in_session(data, active, split_idx);
     let dropped: Vec<(String, Option<String>)> = collect_activated_skills(data.entries()[..kept_pos].iter())
         .into_iter()
         .filter(|(name, _)| !kept_set.contains(name.as_str()))
@@ -200,17 +215,15 @@ fn collect_activated_skills<'a>(
     entries: impl IntoIterator<Item = &'a SessionEntry>,
 ) -> Vec<(String, Option<String>)> {
     let mut skills: Vec<(String, Option<String>)> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
     let mut record = |name: &str, path: Option<&str>| {
         if name.is_empty() {
             return;
         }
-        if let Some(&idx) = positions.get(name) {
+        if let Some((_, existing_path)) = skills.iter_mut().find(|(n, _)| n == name) {
             if let Some(path) = path {
-                skills[idx].1 = Some(path.to_owned());
+                *existing_path = Some(path.to_owned());
             }
         } else {
-            positions.insert(name.to_owned(), skills.len());
             skills.push((name.to_owned(), path.map(str::to_owned)));
         }
     };
@@ -228,21 +241,20 @@ fn collect_activated_skills<'a>(
                 }
             }
             PairedEntry::ToolBatch { assistant_message, results, .. } => {
-                let succeeded: HashMap<&str, Option<String>> = results
-                    .into_iter()
-                    .filter(|r| !r.is_error)
-                    .map(|r| {
-                        let path = app_core::skills::parse_injected_skill_meta(&r.message.content_text())
-                            .and_then(|(_, path)| path.map(str::to_owned));
-                        (r.tool_call_id, path)
-                    })
-                    .collect();
                 for call in assistant_message.tool_calls() {
-                    if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Skill)
-                        && let Some(path) = succeeded.get(call.tool_call_id.as_str())
-                        && let Some(name) = call.arguments.get("name").and_then(serde_json::Value::as_str)
-                    {
-                        record(name.trim(), path.as_deref());
+                    if BuiltinToolName::from_name(&call.tool_name) != Some(BuiltinToolName::Skill) {
+                        continue;
+                    }
+                    let Some(result) =
+                        results.iter().rev().find(|r| !r.is_error && r.tool_call_id == call.tool_call_id)
+                    else {
+                        continue;
+                    };
+                    if let Some(name) = call.arguments.get("name").and_then(serde_json::Value::as_str) {
+                        let text = first_or_joined_text(result.message);
+                        let path =
+                            app_core::skills::parse_injected_skill_meta(&text).and_then(|(_, path)| path);
+                        record(name.trim(), path);
                     }
                 }
             }
@@ -369,7 +381,9 @@ pub(super) fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64)
 
     for message in messages.iter_mut() {
         let tool_meta = match message {
-            Message::ToolResult { tool_call_id, is_error, .. } => Some((tool_call_id.clone(), *is_error)),
+            Message::ToolResult { tool_call_id, is_error, .. } => {
+                Some((std::mem::take(tool_call_id), *is_error))
+            }
             _ => None,
         };
         is_tool_output.push(tool_meta.is_some());
@@ -420,39 +434,44 @@ pub(super) fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64)
         }
     }
 
+    let mut current = sum(messages);
     for tool_only in [true, false] {
-        let current = sum(messages);
         if current <= max_tokens {
             return current;
         }
-        let texts: Vec<&mut String> = messages
-            .iter_mut()
-            .zip(is_tool_output.iter().copied())
-            .zip(preserved_headers.iter())
-            .filter(|((_, is_tool), _)| !tool_only || *is_tool)
-            .flat_map(|((m, _), flags)| {
-                message_content_mut(m).iter_mut().zip(flags.iter().copied()).filter_map(|(b, is_header)| {
-                    match b {
-                        ContentBlock::Text { text, .. } if !is_header => Some(text),
-                        _ => None,
-                    }
-                })
-            })
-            .collect();
-        let total_text: u64 = texts.iter().map(|t| estimate_tokens_of(t)).sum();
+        let mut total_text = 0u64;
+        let mut texts: Vec<(&mut String, u64)> = Vec::new();
+        for ((message, is_tool), flags) in
+            messages.iter_mut().zip(is_tool_output.iter().copied()).zip(preserved_headers.iter())
+        {
+            if tool_only && !is_tool {
+                continue;
+            }
+            for (block, is_header) in message_content_mut(message).iter_mut().zip(flags.iter().copied()) {
+                if let ContentBlock::Text { text, .. } = block
+                    && !is_header
+                {
+                    let tokens = estimate_tokens_of(text);
+                    total_text = total_text.saturating_add(tokens);
+                    texts.push((text, tokens));
+                }
+            }
+        }
         if total_text == 0 {
             continue;
         }
-        let keep = total_text.saturating_sub(current - max_tokens);
-        for text in texts {
-            let tokens = estimate_tokens_of(text);
+        let excess = current - max_tokens;
+        let keep = total_text.saturating_sub(excess);
+        for (text, tokens) in texts {
             let cap = tokens.saturating_mul(keep) / total_text;
             if tokens > cap {
                 trim_text_to_tokens(text, cap);
+                let after = estimate_tokens_of(text);
+                current = current.saturating_add(after).saturating_sub(tokens);
             }
         }
     }
-    sum(messages)
+    current
 }
 
 fn trim_text_to_tokens(text: &mut String, max_tokens: u64) {

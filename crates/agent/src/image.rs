@@ -13,13 +13,22 @@ const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 /// Single source of truth for file extensions accepted as image uploads.
 /// Matches the 5 formats accepted by `InputImage::prepare` (PNG, JPEG, WebP, GIF, BMP).
 pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
-    match extension.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" | "jpe" | "jfif" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "bmp" | "dib" => Some("image/bmp"),
-        _ => None,
+    if extension.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if extension.eq_ignore_ascii_case("jpg")
+        || extension.eq_ignore_ascii_case("jpeg")
+        || extension.eq_ignore_ascii_case("jpe")
+        || extension.eq_ignore_ascii_case("jfif")
+    {
+        Some("image/jpeg")
+    } else if extension.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if extension.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else if extension.eq_ignore_ascii_case("bmp") || extension.eq_ignore_ascii_case("dib") {
+        Some("image/bmp")
+    } else {
+        None
     }
 }
 
@@ -153,7 +162,13 @@ impl InputImage {
 }
 
 fn data_url(mime: &str, bytes: &[u8]) -> String {
-    format!("data:{mime};base64,{}", STANDARD.encode(bytes))
+    let encoded_len = base64::encoded_len(bytes.len(), true).unwrap_or(0);
+    let mut out = String::with_capacity(13 + mime.len() + encoded_len);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    STANDARD.encode_string(bytes, &mut out);
+    out
 }
 
 fn read_saved_bytes(directory: &Path, attachment: &ImageAttachment) -> std::io::Result<Vec<u8>> {

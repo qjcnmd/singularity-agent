@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     fmt::Write as _,
     sync::{Arc, Mutex},
@@ -180,11 +181,16 @@ impl UserInput {
     }
 }
 
-fn escape_annotation_tags(text: &str) -> String {
-    text.replace("</quote>", "<\\/quote>")
-        .replace("</comment>", "<\\/comment>")
-        .replace("</annotation>", "<\\/annotation>")
-        .replace("</annotations>", "<\\/annotations>")
+fn escape_annotation_tags(text: &str) -> Cow<'_, str> {
+    if !text.contains("</") {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace("</quote>", "<\\/quote>")
+            .replace("</comment>", "<\\/comment>")
+            .replace("</annotation>", "<\\/annotation>")
+            .replace("</annotations>", "<\\/annotations>"),
+    )
 }
 
 fn load_selected_skills<'a>(
@@ -309,13 +315,14 @@ fn collect_whitespace_skill_tokens<'a>(
     }
     let skip_first = attached_left && segment.chars().next().is_some_and(|ch| !ch.is_whitespace());
     let skip_last = attached_right && segment.chars().next_back().is_some_and(|ch| !ch.is_whitespace());
-    let words: Vec<&str> = segment.split_whitespace().collect();
-    let last_idx = words.len().saturating_sub(1);
-    for (idx, word) in words.into_iter().enumerate() {
-        if (skip_first && idx == 0) || (skip_last && idx == last_idx) {
-            continue;
-        }
-        if let Some(name) = word.strip_prefix('/')
+    let mut words = segment.split_whitespace().peekable();
+    let mut is_first = true;
+    while let Some(word) = words.next() {
+        let is_last = words.peek().is_none();
+        let skip = (skip_first && is_first) || (skip_last && is_last);
+        is_first = false;
+        if !skip
+            && let Some(name) = word.strip_prefix('/')
             && !name.is_empty()
             && !name.contains(['/', '\\'])
         {

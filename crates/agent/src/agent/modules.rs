@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -83,23 +84,28 @@ fn format_mcp_prompt<'a>(
     server_prompt: Option<&str>,
     tools: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
 ) -> String {
-    let mut lines = Vec::new();
+    let mut out = String::new();
     if let Some(prompt) = server_prompt {
-        lines.push(prompt.to_string());
+        out.push_str(prompt);
+        out.push('\n');
     }
-    lines.push(format!(
+    let _ = write!(
+        out,
         "MCP server {server_id} (lazy-loaded — call mcp_schema(server, tools) to inspect only the specific tools you need, then call mcp_call(server, tool, arguments); tools marked (no args) can be called directly):"
-    ));
+    );
     for (name, description, no_args) in tools {
+        out.push_str("\n- ");
+        out.push_str(name);
+        if no_args {
+            out.push_str(" (no args)");
+        }
         let brief = brief_summary(description);
-        let tag = if no_args { " (no args)" } else { "" };
-        if brief.is_empty() {
-            lines.push(format!("- {name}{tag}"));
-        } else {
-            lines.push(format!("- {name}{tag}: {brief}"));
+        if !brief.is_empty() {
+            out.push_str(": ");
+            out.push_str(&brief);
         }
     }
-    lines.join("\n")
+    out
 }
 
 fn brief_summary(description: &str) -> String {
@@ -474,11 +480,19 @@ fn mcp_server_detail(error: Option<&str>, tool_names: impl Iterator<Item = impl 
     if let Some(error) = error {
         return format!("连接失败：{error}");
     }
-    let names: Vec<String> = tool_names.map(|name| name.as_ref().to_owned()).collect();
-    if names.is_empty() {
+    let mut count = 0usize;
+    let mut list = String::new();
+    for name in tool_names {
+        if count > 0 {
+            list.push('、');
+        }
+        list.push_str(name.as_ref());
+        count += 1;
+    }
+    if count == 0 {
         "已连接（无可用工具）".to_string()
     } else {
-        format!("按需加载（共 {} 个工具）：{}", names.len(), names.join("、"))
+        format!("按需加载（共 {count} 个工具）：{list}")
     }
 }
 
