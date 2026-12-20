@@ -139,21 +139,10 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
   }, [activeId, activeMode, activeCwd, activePath, activeOpened, attempt, refreshKey])
 
   useEffect(() => {
-    const openIds = new Set<string>()
-    for (const tab of state.fileTabs) openIds.add(tab.id)
-    setDocuments(all => {
-      let removed = false
-      for (const id in all) {
-        if (!openIds.has(id)) { removed = true; break }
-      }
-      if (!removed) return all
-      const next: Record<string, TabLoadState> = {}
-      for (const id in all) {
-        const value = all[id]
-        if (value !== undefined && openIds.has(id)) next[id] = value
-      }
-      return next
-    })
+    const openIds = new Set(state.fileTabs.map(tab => tab.id))
+    setDocuments(all => Object.keys(all).some(id => !openIds.has(id))
+      ? Object.fromEntries(Object.entries(all).filter(([id]) => openIds.has(id)))
+      : all)
     setSources(all => {
       const next = new Set([...all].filter(id => openIds.has(id)))
       return next.size === all.size ? all : next

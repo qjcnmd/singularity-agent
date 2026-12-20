@@ -1,10 +1,10 @@
 import { memo, useState, type MouseEvent } from 'react'
 import type { FileTab } from '../appStore'
 import { useOverflowFade } from '../interactions'
-import type { ChangedFile, ChangedFileStatus } from '../protocol'
+import type { ChangedFile } from '../protocol'
 import { splitPathNameDir } from '../workspace'
 import { Disclosure } from './Disclosure'
-import { sumDiffCounts } from './EditDiff'
+import { ChangedStatusBadge, changedStatusLabel, sumDiffCounts } from './EditDiff'
 import { ExpandChevron } from './ExpandChevron'
 import { FileTypeIcon } from './FileTypeIcon'
 
@@ -12,12 +12,6 @@ function formatCompactDiff(count: number): string {
   if (count < 10_000) return String(count)
   const k = count / 1000
   return k >= 100 ? `${Math.round(k)}k` : `${k.toFixed(1).replace(/\.0$/, '')}k`
-}
-
-function statusTitle(status: ChangedFileStatus): string {
-  if (status === 'added') return '新增'
-  if (status === 'deleted') return '删除'
-  return '修改'
 }
 
 function RowStats({ file }: { file: Pick<ChangedFile, 'added' | 'deleted' | 'status'> }) {
@@ -29,7 +23,7 @@ function RowStats({ file }: { file: Pick<ChangedFile, 'added' | 'deleted' | 'sta
       </span>
     )
   }
-  return <span className={`changed-file-badge is-${file.status}`}>{statusTitle(file.status)}</span>
+  return <ChangedStatusBadge status={file.status} />
 }
 
 function FileRowList({
@@ -58,7 +52,7 @@ function FileRowList({
             <button
               type="button"
               className="chg-file-row"
-              title={`${statusTitle(file.status)} · ${file.path}`}
+              title={`${changedStatusLabel(file.status)} · ${file.path}`}
               onClick={() => onOpenFile(file.path)}
             >
               <FileTypeIcon path={file.path} status={file.status} />

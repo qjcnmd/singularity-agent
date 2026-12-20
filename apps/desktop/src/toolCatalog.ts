@@ -81,6 +81,11 @@ export interface ToolSpec {
 
 const textField = (field: string) => (input: ToolArgRecord): string | null =>
   typeof input[field] === 'string' ? input[field] : null
+const trimText = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
+const joinPair = (left: string, right: string, sep: string): string | null =>
+  left && right ? `${left}${sep}${right}` : left || right || null
+const scopedArg = (main: string, scope: string): string | null =>
+  main && scope ? `${main} (${scope})` : main || scope || null
 
 export function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
@@ -121,27 +126,17 @@ const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
     icon: 'search',
     activityCategory: 'read',
     mutatesWorkspace: false,
-    argument: input => {
-      const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
-      const scope = [input.path, input.glob]
-        .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-        .map(value => value.trim())
-        .join(' · ')
-      if (pattern && scope) return `${pattern} (${scope})`
-      return pattern || scope || null
-    },
+    argument: input => scopedArg(
+      trimText(input.pattern),
+      [input.path, input.glob].map(trimText).filter(Boolean).join(' · '),
+    ),
   },
   glob: {
     title: '查找文件',
     icon: 'search',
     activityCategory: 'read',
     mutatesWorkspace: false,
-    argument: input => {
-      const pattern = typeof input.pattern === 'string' ? input.pattern.trim() : ''
-      const path = typeof input.path === 'string' ? input.path.trim() : ''
-      if (pattern && path) return `${pattern} (${path})`
-      return pattern || path || null
-    },
+    argument: input => scopedArg(trimText(input.pattern), trimText(input.path)),
   },
   edit: {
     title: '编辑文件',
@@ -209,25 +204,17 @@ const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
     icon: 'mcp',
     activityCategory: 'other',
     mutatesWorkspace: false,
-    argument: input => {
-      const server = typeof input.server === 'string' ? input.server.trim() : ''
-      const tools = Array.isArray(input.tools)
-        ? input.tools.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
-        : []
-      if (server && tools.length > 0) return `${server} / ${tools.join(', ')}`
-      return tools.join(', ') || server || null
-    },
+    argument: input => joinPair(
+      trimText(input.server),
+      Array.isArray(input.tools) ? input.tools.map(trimText).filter(Boolean).join(', ') : '',
+      ' / ',
+    ),
   },
   mcp_call: {
     icon: 'mcp',
     activityCategory: 'other',
     mutatesWorkspace: true,
-    argument: input => {
-      const server = typeof input.server === 'string' ? input.server.trim() : ''
-      const tool = typeof input.tool === 'string' ? input.tool.trim() : ''
-      if (server && tool) return `${server} / ${tool}`
-      return tool || server || null
-    },
+    argument: input => joinPair(trimText(input.server), trimText(input.tool), ' / '),
   },
 }
 

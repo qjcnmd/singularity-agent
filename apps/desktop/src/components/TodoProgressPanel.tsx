@@ -1,14 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useOverflowFade } from '../interactions'
-import { todoProgress, type TodoItem } from '../todos'
+import { TODO_STATUS_LABELS, todoProgress, type TodoItem } from '../todos'
 import { ExpandChevron } from './ExpandChevron'
-
-const statusLabels: Record<TodoItem['status'], string> = {
-  completed: '已完成',
-  in_progress: '进行中',
-  pending: '待办',
-}
 
 type HoverTip = { text: string; left: number; top: number } | null
 
@@ -243,7 +237,7 @@ export const TodoProgressPanel = memo(function TodoProgressPanel({
                       <span className="tp-slot" aria-hidden="true">
                         {item.status === 'completed' ? <CheckMark size={10.5} animate={isJustDone} /> : null}
                       </span>
-                      <span className="sr-only">{statusLabels[item.status]}：</span>
+                      <span className="sr-only">{TODO_STATUS_LABELS[item.status]}：</span>
                       <span className="tp-text">{item.content}</span>
                     </li>
                   )

@@ -1,8 +1,8 @@
 import { memo, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
-import { CONTEXT_GROUP_ORDER, workspaceName } from '../copy'
+import { CONTEXT_GROUP_LABELS, CONTEXT_GROUP_ORDER, workspaceName } from '../copy'
 import { focusableElements, navigateList, usePopoverFocus } from '../interactions'
-import type { ContextGroup, ContextModule } from '../protocol'
+import type { ContextModule } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { workspaceKey } from '../workspace'
 import { Check, Folder, Plus } from 'lucide-react'
@@ -33,8 +33,6 @@ function useContextModules(workspaceRoot: string | null, ready: boolean, setting
   }, [workspaceRoot, ready, settingsOpen, webSearchKey, reload])
   return { query, retry: () => setReload(value => value + 1) }
 }
-
-const groupTitles: Record<ContextGroup, string> = { instructions: '指令', tools: '工具', skills: '技能', mcp: 'MCP' }
 
 const capsulesFields = ['disabledModules', 'bootstrap', 'selectedWorkspaceRoot', 'pendingActions', 'settingsOpen'] as const
 const groupFocusOrder = ['button:not([aria-disabled="true"])', 'button'] as const
@@ -72,7 +70,7 @@ export const ContextCapsules = memo(function ContextCapsules() {
   const groups = query.status === 'ready'
     ? CONTEXT_GROUP_ORDER.map(group => ({
       group,
-      title: groupTitles[group],
+      title: CONTEXT_GROUP_LABELS[group],
       members: query.modules.filter(module => module.group === group),
     })).filter(entry => entry.members.length > 0)
     : []

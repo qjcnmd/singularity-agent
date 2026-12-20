@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { LoaderCircle } from 'lucide-react'
 import { appStore, actionOrigin, pendingKey, useAppStore, type AppState } from '../appStore'
+import { findLatestTurnItem } from '../todos'
 import { contextUsageStats, selectedSessionPhase } from '../sessionState'
 import { formatTokenCount } from '../copy'
 import { useDismissOnOutside, useTimedFlag } from '../interactions'
@@ -8,19 +9,8 @@ import { ContextPanel } from './ContextPanel'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
 
-function latestCompaction(facts: NonNullable<AppState['session']>['facts'] | undefined) {
-  if (!facts) return undefined
-  for (let turnIndex = facts.length - 1; turnIndex >= 0; turnIndex--) {
-    const turn = facts[turnIndex]
-    if (!turn) continue
-    const items = turn.items
-    for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex--) {
-      const item = items[itemIndex]
-      if (item && (item.type === 'compaction' || item.type === 'compaction_result')) return item
-    }
-  }
-  return undefined
-}
+const latestCompaction = (facts: NonNullable<AppState['session']>['facts'] | undefined) =>
+  findLatestTurnItem(facts, item => (item.type === 'compaction' || item.type === 'compaction_result' ? item : null))
 
 const runBodyFields = ['bootstrap', 'session', 'selectedSessionId', 'liveSessions', 'pendingActions'] as const
 type RunBodyState = Pick<AppState, typeof runBodyFields[number]>

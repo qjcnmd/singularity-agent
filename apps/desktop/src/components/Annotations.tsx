@@ -164,19 +164,17 @@ export function useConversationAnnotations({
       return body ? resolveAnnotationRange(body, anchor, cache, prevObserved.has(body)) : null
     }
 
-    for (let idx = 0; idx < list.length; idx += 1) {
-      const item = list[idx]
-      if (!item) continue
+    list.forEach((item, idx) => {
       const body = lookupBody(item.messageId)
       if (body) activeBodies.add(body)
       const range = body ? resolveAnnotationRange(body, item, cache, prevObserved.has(body)) : null
-      if (!range) continue
+      if (!range) return
       ranges.set(item.id, range)
       ;(item.id === activeEditId || item.id === curHovered ? activeRanges : baseRanges).push(range)
       const lead = rangeLeadRect(range)
       const left = lead ? computeBadgeLeft(range, lead, docRect) : null
       if (lead && left !== null) nextBadges.push({ id: item.id, index: idx + 1, top: lead.top - docRect.top - 9, left })
-    }
+    })
 
     const createRange = curEditor?.mode === 'create' ? resolveLive(curEditor.captured) : null
     if (createRange) activeRanges.push(createRange)
@@ -263,15 +261,14 @@ export function useConversationAnnotations({
     })
     const observedNow = [...observedBodiesRef.current]
     for (const body of observedNow) mo.observe(body, { childList: true, subtree: true, characterData: true })
-    viewport.addEventListener('scroll', onViewportScroll, { passive: true })
-    doc.addEventListener('scroll', onChange, { passive: true, capture: true })
-    window.addEventListener('resize', onChange, { passive: true })
+    const controller = new AbortController()
+    const { signal } = controller
+    viewport.addEventListener('scroll', onViewportScroll, { passive: true, signal })
+    doc.addEventListener('scroll', onChange, { passive: true, capture: true, signal })
+    window.addEventListener('resize', onChange, { passive: true, signal })
     return () => {
-      ro.disconnect(); mo.disconnect()
+      ro.disconnect(); mo.disconnect(); controller.abort()
       for (const body of observedNow) invalidateTextMap(body)
-      viewport.removeEventListener('scroll', onViewportScroll)
-      doc.removeEventListener('scroll', onChange, true)
-      window.removeEventListener('resize', onChange)
     }
   }, [documentRef, viewportRef, sessionId, annotations, itemKeysVersion, visibleIdentity, trigger, editor, scheduleRecompute])
 
@@ -304,18 +301,16 @@ export function useConversationAnnotations({
         setTrigger(null); setEditor({ mode: 'edit', annotationId: target.id, comment: target.comment }); return
       }
     }
-    document.addEventListener('pointerdown', clearDismissed, true)
-    document.addEventListener('pointerup', onPointerUp)
-    document.addEventListener('keyup', onKeyUp)
-    document.addEventListener('selectionchange', onSelectionChange)
-    doc.addEventListener('click', onDocClick)
+    const controller = new AbortController()
+    const { signal } = controller
+    document.addEventListener('pointerdown', clearDismissed, { capture: true, signal })
+    document.addEventListener('pointerup', onPointerUp, { signal })
+    document.addEventListener('keyup', onKeyUp, { signal })
+    document.addEventListener('selectionchange', onSelectionChange, { signal })
+    doc.addEventListener('click', onDocClick, { signal })
     return () => {
       cancelAnimationFrame(raf)
-      document.removeEventListener('pointerdown', clearDismissed, true)
-      document.removeEventListener('pointerup', onPointerUp)
-      document.removeEventListener('keyup', onKeyUp)
-      document.removeEventListener('selectionchange', onSelectionChange)
-      doc.removeEventListener('click', onDocClick)
+      controller.abort()
     }
   }, [documentRef, sessionId])
 
@@ -377,22 +372,18 @@ export function useConversationAnnotations({
       const top = Math.max(0, viewport.scrollTop + (rect.top - vRect.top) - vRect.height * 0.34)
       viewport.scrollTo({ top, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
     }
-    if (target.kind === 'draft') {
-      const item = live.current.annotations.find(x => x.id === target.annotationId)
-      if (!item) return
-      const body = findBody(doc, item.messageId)
-      if (!body) {
-        if (allowDefer && ensureMessageVisible?.(item.messageId)) pendingJumpRef.current = target
-        return
-      }
-      const range = resolvedRangesRef.current.get(item.id) ?? resolveAnnotationRange(body, item)
-      scrollTo(body, range ?? null)
-      setTrigger(null); setEditor({ mode: 'edit', annotationId: item.id, comment: item.comment })
+    const draftItem = target.kind === 'draft' ? live.current.annotations.find(x => x.id === target.annotationId) : undefined
+    const messageId = target.kind === 'draft' ? draftItem?.messageId : target.messageId
+    if (!messageId) return
+    const body = findBody(doc, messageId)
+    if (!body) {
+      if (allowDefer && ensureMessageVisible?.(messageId)) pendingJumpRef.current = target
       return
     }
-    const body = findBody(doc, target.messageId)
-    if (!body) {
-      if (allowDefer && ensureMessageVisible?.(target.messageId)) pendingJumpRef.current = target
+    if (target.kind === 'draft') {
+      if (!draftItem) return
+      scrollTo(body, resolvedRangesRef.current.get(draftItem.id) ?? resolveAnnotationRange(body, draftItem) ?? null)
+      setTrigger(null); setEditor({ mode: 'edit', annotationId: draftItem.id, comment: draftItem.comment })
       return
     }
     const range = resolveAnnotationRange(body, { quote: target.quote })

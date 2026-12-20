@@ -3,7 +3,7 @@ import { useAppStore } from '../appStore'
 import { desktopBridge } from '../desktopBridge'
 import { CodeTokens, prewarmCode, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
-import type { ChangedFile, DiffStats } from '../protocol'
+import type { ChangedFile, ChangedFileStatus, DiffStats } from '../protocol'
 import type { TurnFileEdit } from '../timeline'
 import { useFixedVirtualRange } from '../virtualList'
 import { normalizePath, pathBaseName, pathExtension, splitPathNameDir, workspaceKey, workspaceRelativePath } from '../workspace'
@@ -113,12 +113,16 @@ export const EditDiff = memo(function EditDiff({ path, output, diffStats, onOpen
   </div>
 })
 
+export const changedStatusLabel = (status: ChangedFileStatus): string =>
+  status === 'added' ? '新增' : status === 'deleted' ? '删除' : '修改'
+
+export function ChangedStatusBadge({ status }: { status: ChangedFileStatus }) {
+  return <span className={`changed-file-badge is-${status}`}>{changedStatusLabel(status)}</span>
+}
+
 export function FileChangeStats({ file }: { file: Pick<ChangedFile, 'added' | 'deleted' | 'status'> }) {
-  if (file.added > 0 || file.deleted > 0) {
-    return <DiffCounts added={file.added} deleted={file.deleted} />
-  }
-  const label = file.status === 'added' ? '新增' : file.status === 'deleted' ? '删除' : '修改'
-  return <span className={`changed-file-badge is-${file.status}`}>{label}</span>
+  if (file.added > 0 || file.deleted > 0) return <DiffCounts added={file.added} deleted={file.deleted} />
+  return <ChangedStatusBadge status={file.status} />
 }
 
 interface SummarizedTurnFile {

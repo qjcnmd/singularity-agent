@@ -218,11 +218,11 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
   return <div className="markdown-table-scroll"><table className={streaming ? 'is-streaming' : undefined}>{children}</table></div>
 }
 
-function activateLocalFile(path: string, cwd: string, event: MouseEvent<HTMLElement>) {
+function activateLocalFile(path: string, base: string | null, event: MouseEvent<HTMLElement>) {
+  const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
+  if (!cwd) return
   if (event.ctrlKey || event.metaKey) {
-    void desktopBridge.openPath(cwd, path).catch(() => {
-      appStore.openFile(path, cwd)
-    })
+    void desktopBridge.openPath(cwd, path).catch(() => { appStore.openFile(path, cwd) })
   } else {
     appStore.openFile(path, cwd)
   }
@@ -242,13 +242,9 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
     )
   }
   if (target.kind === 'file') {
-    const open = (event: MouseEvent<HTMLElement>) => {
-      const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
-      if (cwd) activateLocalFile(target.path, cwd, event)
-    }
     return (
       <InsideLink.Provider value={true}>
-        <button type="button" className="file-link markdown-file-link" data-keep-file-panel title={`在文件栏打开 ${target.path}（Ctrl+点击用默认程序打开）`} {...selectionGuard(open)}>
+        <button type="button" className="file-link markdown-file-link" data-keep-file-panel title={`在文件栏打开 ${target.path}（Ctrl+点击用默认程序打开）`} {...selectionGuard(event => activateLocalFile(target.path, base, event))}>
           <StreamText>{children}</StreamText>
         </button>
       </InsideLink.Provider>
@@ -280,11 +276,7 @@ function InlineCode({ children, className }: { children?: ReactNode; className?:
     return className?.split(' ').includes('language-math') ? <MathSource>{code}</MathSource> : code
   }
   const path = text.replace(/(?::\d+){1,2}$/, '')
-  const open = (event: MouseEvent<HTMLElement>) => {
-    const cwd = base ?? appStore.getSnapshot().session?.summary.cwd
-    if (cwd) activateLocalFile(path, cwd, event)
-  }
-  return <button type="button" className="file-link" data-keep-file-panel title={`在文件栏打开 ${path}（Ctrl+点击用默认程序打开）`} {...selectionGuard(open)}><code>{children}</code></button>
+  return <button type="button" className="file-link" data-keep-file-panel title={`在文件栏打开 ${path}（Ctrl+点击用默认程序打开）`} {...selectionGuard(event => activateLocalFile(path, base, event))}><code>{children}</code></button>
 }
 
 const Streaming = createContext(false)

@@ -14,13 +14,13 @@ const DEFAULT_ROW_HEIGHT = 110
 const OVERSCAN_PX = 900
 const TAIL_WINDOW = 40
 
-function collectItemKeys(items: readonly TimelineRow[]): Set<string> {
-  const keys = new Set<string>()
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]
-    if (item !== undefined) keys.add(item.key)
-  }
-  return keys
+function findNearestStableIndex(items: readonly TimelineRow[], index: number): number {
+  let prev = index
+  while (prev >= 0 && !items[prev]?.stable) prev -= 1
+  if (prev >= 0) return prev
+  let next = index + 1
+  while (next < items.length && !items[next]?.stable) next += 1
+  return next
 }
 
 interface MarginCacheEntry { className: string; isFirst: boolean; margin: number }
@@ -48,11 +48,11 @@ export function Conversation({ state, items }: Props) {
     heightsRef.current = new Map()
     offsetCache.reset()
     marginCacheRef.current = new WeakMap()
-    seenKeysRef.current = collectItemKeys(items)
+    seenKeysRef.current = new Set(items.map(item => item.key))
     lastScrollHeightRef.current = 0
     lastTailUserKeyRef.current = null
   } else if (seenKeysRef.current.size === 0 && items.length > 0 && restoredSession.current !== sessionId) {
-    seenKeysRef.current = collectItemKeys(items)
+    seenKeysRef.current = new Set(items.map(item => item.key))
   }
   offsetCache.syncItems(items)
   const itemKeysVersion = offsetCache.version
@@ -172,11 +172,8 @@ export function Conversation({ state, items }: Props) {
     if (idx < 0) return false
     cancelAnchorScan()
     clearSmoothScroll()
-    let previous = idx
-    while (previous >= 0 && !list[previous]?.stable) previous -= 1
-    let forward = idx + 1
-    if (previous < 0) while (forward < list.length && !list[forward]?.stable) forward += 1
-    const stableIdx = previous >= 0 ? previous : forward < list.length ? forward : idx
+    const found = findNearestStableIndex(list, idx)
+    const stableIdx = found < list.length ? found : idx
     const stable = list[stableIdx]
     if (!stable) return false
     const node = viewport.current
@@ -357,11 +354,7 @@ export function Conversation({ state, items }: Props) {
     const anchorElement = element.closest<HTMLElement>('.activity-card') ?? element
     const { items, itemIndices } = currentRows.current
     const index = itemIndices.get(anchorElement.dataset.itemId ?? '') ?? -1
-    let previous = index
-    while (previous >= 0 && !items[previous]?.stable) previous--
-    let next = index + 1
-    if (previous < 0) while (next < items.length && !items[next]?.stable) next++
-    const stable = items[previous < 0 ? next : previous]
+    const stable = items[findNearestStableIndex(items, index)]
     const target = stable?.key === anchorElement.dataset.itemId ? anchorElement
       : stable && node.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(stable.key)}"]`)
     if (!stable || !target) { appStore.setViewportAnchor(defaultAnchor()); return }

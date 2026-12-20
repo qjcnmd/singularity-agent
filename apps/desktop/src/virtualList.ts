@@ -6,11 +6,8 @@ export interface VirtualRange {
 }
 
 export interface RowOffsetCache {
-  keys: string[]
-  indices: Map<string, number>
-  offsets: number[]
-  dirtyFrom: number
-  version: number
+  readonly indices: Map<string, number>
+  readonly version: number
   syncItems: (items: readonly { key: string }[]) => boolean
   markDirty: (index: number) => void
   getOffsets: (items: readonly { key: string }[], heights: ReadonlyMap<string, number>, defaultHeight: number) => readonly number[]
@@ -18,65 +15,64 @@ export interface RowOffsetCache {
 }
 
 export function createRowOffsetCache(): RowOffsetCache {
-  const cache: RowOffsetCache = {
-    keys: [],
-    indices: new Map(),
-    offsets: [0],
-    dirtyFrom: 0,
-    version: 0,
+  let keys: string[] = []
+  let offsets: number[] = [0]
+  let dirtyFrom = 0
+  let version = 0
+  const indices = new Map<string, number>()
+
+  return {
+    indices,
+    get version() { return version },
     syncItems(items) {
       const len = items.length
-      const prevKeys = cache.keys
-      const prevLen = prevKeys.length
+      const prevLen = keys.length
       const shared = Math.min(len, prevLen)
       let firstDiff = 0
-      while (firstDiff < shared && items[firstDiff]?.key === prevKeys[firstDiff]) firstDiff += 1
+      while (firstDiff < shared && items[firstDiff]?.key === keys[firstDiff]) firstDiff += 1
       if (firstDiff === len && len === prevLen) return false
 
       for (let i = firstDiff; i < prevLen; i += 1) {
-        const oldKey = prevKeys[i]
-        if (oldKey !== undefined) cache.indices.delete(oldKey)
+        const oldKey = keys[i]
+        if (oldKey !== undefined) indices.delete(oldKey)
       }
-      prevKeys.length = len
+      keys.length = len
       for (let i = firstDiff; i < len; i += 1) {
         const key = items[i]?.key ?? ''
-        prevKeys[i] = key
-        cache.indices.set(key, i)
+        keys[i] = key
+        indices.set(key, i)
       }
-      if (firstDiff < cache.dirtyFrom) cache.dirtyFrom = firstDiff
-      if (cache.offsets.length > len + 1) cache.offsets.length = len + 1
-      cache.version += 1
+      dirtyFrom = Math.min(dirtyFrom, firstDiff)
+      if (offsets.length > len + 1) offsets.length = len + 1
+      version += 1
       return true
     },
     markDirty(index) {
-      if (index >= 0 && index < cache.dirtyFrom) cache.dirtyFrom = index
+      if (index >= 0 && index < dirtyFrom) dirtyFrom = index
     },
     getOffsets(items, heights, defaultHeight) {
       const len = items.length
-      const offsets = cache.offsets
-      if (cache.dirtyFrom >= len && offsets.length === len + 1) return offsets
-      const start = Math.max(0, Math.min(cache.dirtyFrom, len, Math.max(0, offsets.length - 1)))
+      if (dirtyFrom >= len && offsets.length === len + 1) return offsets
+      const start = Math.max(0, Math.min(dirtyFrom, len, Math.max(0, offsets.length - 1)))
       if (offsets.length < len + 1) offsets.length = len + 1
       if (start === 0) offsets[0] = 0
       let total = offsets[start] ?? 0
       for (let i = start; i < len; i += 1) {
-        const key = items[i]?.key ?? ''
-        total += heights.get(key) ?? defaultHeight
+        total += heights.get(items[i]?.key ?? '') ?? defaultHeight
         offsets[i + 1] = total
       }
       offsets.length = len + 1
-      cache.dirtyFrom = len
+      dirtyFrom = len
       return offsets
     },
     reset() {
-      cache.keys = []
-      cache.indices.clear()
-      cache.offsets = [0]
-      cache.dirtyFrom = 0
-      cache.version += 1
+      keys = []
+      offsets = [0]
+      dirtyFrom = 0
+      indices.clear()
+      version += 1
     },
   }
-  return cache
 }
 
 export function computeVariableRange(

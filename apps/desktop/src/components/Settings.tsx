@@ -83,6 +83,28 @@ export function Settings() {
   )
 }
 
+function SegmentedRow<T extends string | boolean>({ label, groupLabel, name, options, value, onChange }: {
+  label: string
+  groupLabel: string
+  name: string
+  options: ReadonlyArray<readonly [T, string]>
+  value: T
+  onChange: (value: T) => void
+}) {
+  return (
+    <div className="settings-row"><span>{label}</span>
+      <div className="segmented" role="radiogroup" aria-label={groupLabel}>
+        {options.map(([option, text]) => (
+          <label key={String(option)} className="segmented-option">
+            <input type="radio" name={name} checked={value === option} onChange={() => onChange(option)} />
+            <span>{text}</span>
+          </label>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function AppearanceSection() {
   const state = useAppStore(['theme', 'modelPickerStyle', 'accentColor', 'messageFontSize', 'stepsDefaultExpanded'])
   const [fontSizeDraft, setFontSizeDraft] = useState(() => String(state.messageFontSize))
@@ -108,26 +130,12 @@ function AppearanceSection() {
   return (
     <PageFrame title="外观">
       <div className="settings-group">
-        <div className="settings-row"><span>主题</span>
-          <div className="segmented" role="radiogroup" aria-label="主题">
-            {([['light', '浅色'], ['dark', '深色']] as const).map(([theme, label]) => (
-              <label key={theme} className="segmented-option">
-                <input type="radio" name="settings-theme" checked={state.theme === theme} onChange={() => appStore.setTheme(theme)} />
-                <span>{label}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-        <div className="settings-row"><span>模型选择器</span>
-          <div className="segmented" role="radiogroup" aria-label="模型选择器风格">
-            {([['auto', '自动'], ['day', '白天'], ['night', '星空']] as const).map(([style, label]) => (
-              <label key={style} className="segmented-option">
-                <input type="radio" name="settings-model-picker-style" checked={state.modelPickerStyle === style} onChange={() => appStore.setModelPickerStyle(style)} />
-                <span>{label}</span>
-              </label>
-            ))}
-          </div>
-        </div>
+        <SegmentedRow label="主题" groupLabel="主题" name="settings-theme"
+          options={[['light', '浅色'], ['dark', '深色']] as const}
+          value={state.theme} onChange={theme => appStore.setTheme(theme)} />
+        <SegmentedRow label="模型选择器" groupLabel="模型选择器风格" name="settings-model-picker-style"
+          options={[['auto', '自动'], ['day', '白天'], ['night', '星空']] as const}
+          value={state.modelPickerStyle} onChange={style => appStore.setModelPickerStyle(style)} />
         <div className="settings-row"><span>强调色</span>
           <div className="accent-swatches" role="radiogroup" aria-label="强调色">
             {palette.map(color => (
@@ -177,16 +185,9 @@ function AppearanceSection() {
             <button type="button" className="icon-button small" aria-label="增大字号" disabled={state.messageFontSize >= messageFontSize.max} onClick={() => appStore.setMessageFontSize(state.messageFontSize + .5)}>+</button>
           </div>
         </div>
-        <div className="settings-row"><span>默认执行步骤</span>
-          <div className="segmented" role="radiogroup" aria-label="执行步骤默认状态">
-            {([[true, '展开'], [false, '收起']] as const).map(([expanded, label]) => (
-              <label key={label} className="segmented-option">
-                <input type="radio" name="settings-steps-expanded" checked={state.stepsDefaultExpanded === expanded} onChange={() => appStore.setStepsDefaultExpanded(expanded)} />
-                <span>{label}</span>
-              </label>
-            ))}
-          </div>
-        </div>
+        <SegmentedRow label="默认执行步骤" groupLabel="执行步骤默认状态" name="settings-steps-expanded"
+          options={[[true, '展开'], [false, '收起']] as const}
+          value={state.stepsDefaultExpanded} onChange={expanded => appStore.setStepsDefaultExpanded(expanded)} />
       </div>
     </PageFrame>
   )

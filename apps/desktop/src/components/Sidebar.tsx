@@ -27,26 +27,13 @@ type SidebarState = Pick<AppState, typeof sidebarFields[number]>
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' })
 
 function sameSidebarState(previous: SidebarState, next: SidebarState): boolean {
-  for (const key of sidebarFields) {
-    if (key !== 'liveSessions') {
-      if (!Object.is(previous[key], next[key])) return false
-      continue
-    }
-    const left = previous.liveSessions
-    const right = next.liveSessions
-    if (left === right) continue
-    let leftCount = 0
-    for (const id in left) {
-      leftCount += 1
-      const a = left[id]
-      const b = right[id]
-      if (a?.phase !== b?.phase || a?.failure?.source !== b?.failure?.source) return false
-    }
-    let rightCount = 0
-    for (const _ in right) rightCount += 1
-    if (leftCount !== rightCount) return false
-  }
-  return true
+  return sidebarFields.every(key => {
+    if (key !== 'liveSessions') return Object.is(previous[key], next[key])
+    const left = previous.liveSessions, right = next.liveSessions
+    if (left === right) return true
+    return Object.keys(left).length === Object.keys(right).length && Object.entries(left).every(([id, value]) =>
+      value.phase === right[id]?.phase && value.failure?.source === right[id]?.failure?.source)
+  })
 }
 
 function SidebarView({

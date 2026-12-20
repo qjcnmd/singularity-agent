@@ -137,35 +137,18 @@ export function loadFileDiff(workspaceRoot: string, path: string, version: strin
 export function workspaceChangedRefreshKey(state: Pick<AppState, 'bootstrap' | 'liveSessions' | 'session'>, cwd: string | null): string {
   if (!cwd) return ''
   const wsKey = workspaceKey(cwd)
-  const sessions = state.bootstrap?.sessionsByWorkspace[wsKey]
-  let sessionKeys = ''
-  if (sessions) {
-    for (let i = 0; i < sessions.length; i += 1) {
-      const item = sessions[i]
-      if (!item) continue
-      const live = state.liveSessions[item.threadId]
-      let tasks = ''
-      if (live && live.backgroundTasks.length > 0) {
-        for (let j = 0; j < live.backgroundTasks.length; j += 1) {
-          const task = live.backgroundTasks[j]
-          if (!task) continue
-          tasks += j === 0 ? `${task.taskId}:${task.state.status}` : `,${task.taskId}:${task.state.status}`
-        }
-      }
-      const part = `${item.threadId}:${item.updatedAt}:${item.status ?? ''}:${live?.phase ?? ''}:${tasks}`
-      sessionKeys += i === 0 ? part : `|${part}`
-    }
-  }
+  const sessions = state.bootstrap?.sessionsByWorkspace[wsKey] ?? []
+  const sessionKeys = sessions.map(item => {
+    const live = state.liveSessions[item.threadId]
+    const tasks = live?.backgroundTasks.map(task => `${task.taskId}:${task.state.status}`).join(',') ?? ''
+    return `${item.threadId}:${item.updatedAt}:${item.status ?? ''}:${live?.phase ?? ''}:${tasks}`
+  }).join('|')
   const current = state.session && workspaceKey(state.session.summary.cwd) === wsKey ? state.session : null
   const lastTurn = current?.facts.at(-1)
-  let completedTools = 0
-  if (lastTurn) {
-    for (const item of lastTurn.items) {
-      if (item.type === 'tool' && item.status === 'completed' && MUTATING_TOOLS.has(item.name)) {
-        completedTools += 1
-      }
-    }
-  }
+  const completedTools = lastTurn?.items.reduce(
+    (count, item) => count + (item.type === 'tool' && item.status === 'completed' && MUTATING_TOOLS.has(item.name) ? 1 : 0),
+    0,
+  ) ?? 0
   return `${sessionKeys}#${current?.summary.threadId ?? ''}:${current?.facts.length ?? ''}:${lastTurn?.status ?? ''}:${completedTools}`
 }
 

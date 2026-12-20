@@ -250,38 +250,16 @@ function McpEditor({ server, busy, error, onSave, onCancel }: { server?: McpServ
         <label className="sg-field"><span>请求头</span><textarea className="input" aria-label="MCP 请求头" placeholder='{"Authorization": "Bearer ..."}' rows={3} spellCheck={false} value={headers} onChange={event => setHeaders(event.target.value)} /></label>
       </>}
       <div className="mcp-timeouts">
-        <label className="sg-field">
-          <span>连接超时</span>
-          <span className="mcp-timeout-input">
-            <input
-              className="input"
-              aria-label="MCP 连接超时"
-              type="number"
-              min={1}
-              step={1}
-              required
-              value={startup}
-              onChange={event => setStartup(event.target.value)}
-            />
-            <span>秒</span>
-          </span>
-        </label>
-        <label className="sg-field">
-          <span>调用超时</span>
-          <span className="mcp-timeout-input">
-            <input
-              className="input"
-              aria-label="MCP 调用超时"
-              type="number"
-              min={1}
-              step={1}
-              required
-              value={timeout}
-              onChange={event => setTimeout(event.target.value)}
-            />
-            <span>秒</span>
-          </span>
-        </label>
+        {([['连接超时', startup, setStartup], ['调用超时', timeout, setTimeout]] as const).map(([label, value, onChange]) => (
+          <label key={label} className="sg-field">
+            <span>{label}</span>
+            <span className="mcp-timeout-input">
+              <input className="input" aria-label={`MCP ${label}`} type="number" min={1} step={1} required
+                value={value} onChange={event => onChange(event.target.value)} />
+              <span>秒</span>
+            </span>
+          </label>
+        ))}
       </div>
       {(failure || error) && <p role="alert" className="form-error">{failure || error}</p>}
     </fieldset>

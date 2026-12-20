@@ -5,6 +5,30 @@ type TodoToolItem = Extract<HistoryItem, { type: 'tool' }>
 
 type TodoStatus = 'pending' | 'in_progress' | 'completed'
 
+export function findLatestTurnItem<T>(
+  facts: readonly ThreadTurn[] | undefined,
+  pick: (item: HistoryItem) => T | null | undefined,
+): T | undefined {
+  if (!facts) return undefined
+  for (let t = facts.length - 1; t >= 0; t -= 1) {
+    const items = facts[t]?.items
+    if (!items) continue
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i]
+      if (item === undefined) continue
+      const hit = pick(item)
+      if (hit !== null && hit !== undefined) return hit
+    }
+  }
+  return undefined
+}
+
+export const TODO_STATUS_LABELS: Record<TodoStatus, string> = {
+  completed: '已完成',
+  in_progress: '进行中',
+  pending: '待办',
+}
+
 export interface TodoItem {
   content: string
   status: TodoStatus
@@ -30,19 +54,11 @@ export function parseTodos(args: unknown): TodoItem[] | null {
 }
 
 export function latestTodoSnapshot(facts: ThreadTurn[] | undefined): { item: TodoToolItem; todos: TodoItem[] } | null {
-  if (!facts) return null
-  for (let turnIndex = facts.length - 1; turnIndex >= 0; turnIndex--) {
-    const turn = facts[turnIndex]
-    if (!turn) continue
-    const items = turn.items
-    for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex--) {
-      const item = items[itemIndex]
-      if (!item || item.type !== 'tool' || item.name !== TODO_TOOL || item.status !== 'completed' || item.result?.isError) continue
-      const todos = parseTodos(item.args)
-      if (todos !== null) return { item, todos }
-    }
-  }
-  return null
+  return findLatestTurnItem(facts, item => {
+    if (item.type !== 'tool' || item.name !== TODO_TOOL || item.status !== 'completed' || item.result?.isError) return null
+    const todos = parseTodos(item.args)
+    return todos !== null ? { item, todos } : null
+  }) ?? null
 }
 
 export function latestTodos(facts: ThreadTurn[] | undefined): TodoItem[] {

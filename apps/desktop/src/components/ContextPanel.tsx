@@ -1,17 +1,10 @@
 import { memo, useEffect, useState } from 'react'
 import { appStore, useAppStore } from '../appStore'
-import { CONTEXT_GROUP_ORDER, formatTokenCount } from '../copy'
+import { CONTEXT_GROUP_LABELS, CONTEXT_GROUP_ORDER, formatTokenCount } from '../copy'
 import type { ContextGroup, ContextModule } from '../protocol'
 import { errorMessage } from '../rpcClient'
 import { Disclosure } from './Disclosure'
 import { ExpandChevron } from './ExpandChevron'
-
-const groupLabels: Record<ContextGroup, string> = {
-  instructions: '指令',
-  tools: '工具',
-  skills: '技能',
-  mcp: 'MCP',
-}
 
 function formatApproxTokens(tokens: number): string {
   return tokens > 0 ? `~${formatTokenCount(tokens).toLowerCase()}` : '—'
@@ -100,7 +93,7 @@ function ContextGroupRow({
   open: boolean
   onToggle: () => void
 }) {
-  const title = groupLabels[group]
+  const title = CONTEXT_GROUP_LABELS[group]
   const totalTokens = members.reduce((sum, module) => sum + module.tokens, 0)
   const isSkills = group === 'skills'
   const solo = members.length === 1 ? members[0] : undefined
