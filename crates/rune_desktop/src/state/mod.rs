@@ -647,6 +647,10 @@ impl AppStore {
         self.pending_actions.remove(&pending_key(method, origin));
     }
 
+    pub fn schedule_prefs_save(&mut self, now: Instant) {
+        self.prefs_debouncer.schedule(now);
+    }
+
     pub(super) fn save_prefs_now(&mut self, bridge: &Bridge) {
         self.prefs_debouncer.cancel();
         if !self.drafts.is_hydrated() {
