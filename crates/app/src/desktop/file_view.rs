@@ -32,7 +32,7 @@ pub(crate) fn read_text_file(resolved: &Path) -> Result<TextDocument, RpcError> 
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(RpcError::new(format!("文件超过 2 MB，请用编辑器打开：{shown}")));
     }
-    if bytes.contains(&0) {
+    if memchr::memchr(0, &bytes).is_some() {
         return Err(RpcError::new(format!("不是文本文件：{shown}")));
     }
     let content = String::from_utf8(bytes).map_err(|_| RpcError::new(format!("不是 UTF-8 文本：{shown}")))?;

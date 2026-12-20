@@ -3,7 +3,7 @@ import { useAppStore } from '../appStore'
 import { desktopBridge } from '../desktopBridge'
 import { CodeTokens, prewarmCode, useCodeTokens } from '../highlight'
 import { useSelectionGuard } from '../interactions'
-import type { ChangedFile, DiffStats } from '../protocol'
+import type { ChangedFile, ChangedFileStatus, DiffStats } from '../protocol'
 import type { TurnFileEdit } from '../timeline'
 import { useFixedVirtualRange } from '../virtualList'
 import { normalizePath, pathBaseName, pathExtension, splitPathNameDir, workspaceKey, workspaceRelativePath } from '../workspace'
@@ -30,17 +30,24 @@ function parseDiffHeader(line: string): { added: number; deleted: number } | nul
   return counts ? { added: Number(counts[1]), deleted: Number(counts[2]) } : null
 }
 
+function stripDiffHeader(output: string): string {
+  const nl = output.indexOf('\n')
+  return nl >= 0 ? output.slice(nl + 1) : ''
+}
+
 function parseEditDiff(output: string, diffStats?: DiffStats) {
-  const [firstLine = '', ...rest] = output.split('\n')
+  const lines = output.split('\n')
+  const firstLine = lines[0] ?? ''
   const headerCounts = parseDiffHeader(firstLine)
   const counts = diffStats ?? headerCounts
   if (!counts) return null
-  const lines = headerCounts ? rest : [firstLine, ...rest]
+  const startIndex = headerCounts ? 1 : 0
   let oldLine = 0
   let newLine = 0
   let truncated = diffStats?.truncated ?? false
   const hunks: DiffHunk[] = []
-  for (const line of lines) {
+  for (let i = startIndex; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
     const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
     if (header) {
       oldLine = Number(header[1])
@@ -97,7 +104,7 @@ export const EditDiff = memo(function EditDiff({ path, output, diffStats, onOpen
           ? <button type="button" className="edit-filename edit-filename-button" data-keep-file-panel title={`打开 ${path}`} onClick={onOpenFile}>{filename}</button>
           : <span className="edit-filename" title={path}>{filename}</span>}
         {diff && <DiffCounts added={diff.added} deleted={diff.deleted} showZero labelled />}
-        {diff && <CopyButton text={diff.hasHeader ? output.split('\n').slice(1).join('\n') : output} label="复制差异" iconOnly />}
+        {diff && <CopyButton text={diff.hasHeader ? stripDiffHeader(output) : output} label="复制差异" iconOnly />}
       </div>}
       <div className="edit-diff-scroll" tabIndex={0} role="region" aria-label={`${filename} 的代码差异`}>
         {diff ? diff.hunks.map((hunk, index) => <Hunk key={index} hunk={hunk} language={language} />) : <pre className="edit-diff-fallback">{output}</pre>}
@@ -106,12 +113,16 @@ export const EditDiff = memo(function EditDiff({ path, output, diffStats, onOpen
   </div>
 })
 
+export const changedStatusLabel = (status: ChangedFileStatus): string =>
+  status === 'added' ? '新增' : status === 'deleted' ? '删除' : '修改'
+
+export function ChangedStatusBadge({ status }: { status: ChangedFileStatus }) {
+  return <span className={`changed-file-badge is-${status}`}>{changedStatusLabel(status)}</span>
+}
+
 export function FileChangeStats({ file }: { file: Pick<ChangedFile, 'added' | 'deleted' | 'status'> }) {
-  if (file.added > 0 || file.deleted > 0) {
-    return <DiffCounts added={file.added} deleted={file.deleted} />
-  }
-  const label = file.status === 'added' ? '新增' : file.status === 'deleted' ? '删除' : '修改'
-  return <span className={`changed-file-badge is-${file.status}`}>{label}</span>
+  if (file.added > 0 || file.deleted > 0) return <DiffCounts added={file.added} deleted={file.deleted} />
+  return <ChangedStatusBadge status={file.status} />
 }
 
 interface SummarizedTurnFile {

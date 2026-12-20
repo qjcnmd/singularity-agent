@@ -10,7 +10,7 @@ use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
     entry_id_from_text_item, user_visible_text,
 };
-use super::store::{SessionStore, branch_info, insert_entry, load_entries};
+use super::store::{SessionStore, branch_info, insert_entry, load_entries_and_branches, turn_status_str};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug, Clone)]
@@ -222,11 +222,11 @@ impl SessionManager {
         let saved = {
             let mut db = self.store.lock();
             let txn = db.transaction()?;
-            let origin_id: String = txn.query_row(
-                "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
-                params![target_id, self.data.session_id()],
-                |row| row.get(0),
-            )?;
+            let origin_id: String = txn
+                .prepare_cached(
+                    "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
+                )?
+                .query_row(params![target_id, self.data.session_id()], |row| row.get(0))?;
             let mut leaf = kept.last().map(SessionEntry::id);
             for entry in &new_entries {
                 insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
@@ -260,7 +260,7 @@ impl SessionManager {
         let mut db = self.store.lock();
         let txn = db.transaction()?;
         let leaf: String = txn
-            .query_row(
+            .prepare_cached(
                 "WITH RECURSIVE descendants(id, seq) AS (
                  SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
                  UNION ALL
@@ -268,16 +268,14 @@ impl SessionManager {
                  JOIN entries e ON e.session_id = ?1 AND e.parent_id = d.id
              )
              SELECT id FROM descendants ORDER BY seq DESC LIMIT 1",
-                params![self.data.session_id(), entry_id],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))
             .optional()?
             .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
         if Some(leaf.as_str()) == self.data.leaf() {
             return Ok(false);
         }
-        let entries = load_entries(&txn, self.data.session_id(), Some(&leaf))?;
-        let branches = branch_info(&txn, self.data.session_id(), Some(&leaf))?;
+        let (entries, branches) = load_entries_and_branches(&txn, self.data.session_id(), Some(&leaf))?;
         let (mut summary, selection) = self.project_branch(&entries);
         summary.updated_at = now_iso();
         update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
@@ -485,19 +483,15 @@ fn update_session(
     previous_leaf: Option<&str>,
     next_leaf: Option<&str>,
 ) -> Result<()> {
-    let status = summary.status.map(|status| match status {
-        TurnStatus::Running => "running",
-        TurnStatus::Completed => "completed",
-        TurnStatus::Failed => "failed",
-        TurnStatus::Stopped => "stopped",
-        TurnStatus::Interrupted => "interrupted",
-    });
-    if txn.execute(
-        "UPDATE sessions
-         SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
-             active_leaf_id = ?6
-         WHERE id = ?1 AND active_leaf_id IS ?7",
-        params![
+    let status = summary.status.map(turn_status_str);
+    if txn
+        .prepare_cached(
+            "UPDATE sessions
+             SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
+                 active_leaf_id = ?6
+             WHERE id = ?1 AND active_leaf_id IS ?7",
+        )?
+        .execute(params![
             summary.thread_id,
             summary.updated_at,
             summary.title,
@@ -505,8 +499,8 @@ fn update_session(
             status,
             next_leaf,
             previous_leaf,
-        ],
-    )? == 0
+        ])?
+        == 0
     {
         return Err(SessionError::InvalidSession("任务历史已变化，请重新打开任务。".into()));
     }

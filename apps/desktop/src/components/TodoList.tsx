@@ -1,14 +1,8 @@
 import { useState, type FocusEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Circle, LoaderCircle } from 'lucide-react'
-import type { TodoItem } from '../todos'
+import { TODO_STATUS_LABELS, type TodoItem } from '../todos'
 import { StepCheckIcon } from './StepCheckIcon'
-
-const statusLabels: Record<TodoItem['status'], string> = {
-  completed: '已完成',
-  in_progress: '进行中',
-  pending: '待办',
-}
 
 interface HoverPreview {
   text: string
@@ -71,7 +65,7 @@ export function TodoList({ todos }: { todos: TodoItem[] }) {
                 ? <LoaderCircle size={14} className="spinner step-spinner" aria-hidden="true" />
                 : <Circle size={13} strokeWidth={1.75} aria-hidden="true" />}
             </span>
-            <span className="sr-only">{statusLabels[item.status]}：</span>
+            <span className="sr-only">{TODO_STATUS_LABELS[item.status]}：</span>
             <span className="todo-text">{item.content}</span>
           </li>
         ))}

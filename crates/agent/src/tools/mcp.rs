@@ -106,23 +106,46 @@ const SCHEMA_MAP_KEYS: &[&str] = &[
 ];
 const SCHEMA_DATA_KEYS: &[&str] = &["default", "const", "enum", "dependentRequired"];
 
-fn compact_schema_value(value: &mut Value, strip_descriptions: bool) {
+fn compact_description(desc: &mut String) {
+    let mut out = String::with_capacity(desc.len().min(COMPACT_SCHEMA_DESC_CHARS * 4 + 4));
+    let mut left = COMPACT_SCHEMA_DESC_CHARS;
+    let mut truncated = false;
+    'outer: for (i, word) in desc.split_whitespace().enumerate() {
+        if i > 0 {
+            if left == 0 {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            left -= 1;
+        }
+        for ch in word.chars() {
+            if left == 0 {
+                truncated = true;
+                break 'outer;
+            }
+            out.push(ch);
+            left -= 1;
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    *desc = out;
+}
+
+fn compact_schema_value(value: &mut Value, strip_metadata: bool, strip_descriptions: bool) {
     match value {
         Value::Object(map) => {
-            for key in ["$schema", "$comment", "title", "examples", "example"] {
-                map.remove(key);
+            if strip_metadata {
+                for key in ["$schema", "$comment", "title", "examples", "example"] {
+                    map.remove(key);
+                }
             }
             if strip_descriptions {
                 map.remove("description");
             } else if let Some(Value::String(desc)) = map.get_mut("description") {
-                let compact = desc.split_whitespace().collect::<Vec<_>>().join(" ");
-                let mut chars = compact.chars();
-                let prefix: String = chars.by_ref().take(COMPACT_SCHEMA_DESC_CHARS).collect();
-                *desc = if chars.next().is_some() {
-                    format!("{prefix}…")
-                } else {
-                    prefix
-                };
+                compact_description(desc);
             }
             for (key, child) in map.iter_mut() {
                 if SCHEMA_DATA_KEYS.contains(&key.as_str()) {
@@ -131,50 +154,80 @@ fn compact_schema_value(value: &mut Value, strip_descriptions: bool) {
                 if SCHEMA_MAP_KEYS.contains(&key.as_str()) {
                     if let Value::Object(entries) = child {
                         for subschema in entries.values_mut() {
-                            compact_schema_value(subschema, strip_descriptions);
+                            compact_schema_value(subschema, strip_metadata, strip_descriptions);
                         }
                     }
                 } else {
-                    compact_schema_value(child, strip_descriptions);
+                    compact_schema_value(child, strip_metadata, strip_descriptions);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                compact_schema_value(item, strip_descriptions);
+                compact_schema_value(item, strip_metadata, strip_descriptions);
             }
         }
         _ => {}
     }
 }
 
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    len: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.len += data.len();
+        if self.len <= self.limit {
+            self.buf.extend_from_slice(data);
+        } else {
+            self.buf.clear();
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl BoundedJsonWriter {
+    fn encode_if_fits(&mut self, value: &impl serde::Serialize) -> Result<String, usize> {
+        self.buf.clear();
+        self.len = 0;
+        serde_json::to_writer(&mut *self, value).expect("tool schema is JSON");
+        if self.len <= self.limit {
+            Ok(String::from_utf8(std::mem::take(&mut self.buf)).expect("serde_json emits valid UTF-8"))
+        } else {
+            Err(self.len)
+        }
+    }
+}
+
 fn serialize_bounded_schema(schema: &Map<String, Value>) -> String {
-    let raw = serde_json::to_string(schema).expect("tool schema is JSON");
-    if raw.len() <= MAX_MCP_SCHEMA_BYTES {
-        return raw;
-    }
-    let orig_len = raw.len();
+    let mut writer = BoundedJsonWriter {
+        buf: Vec::with_capacity(MAX_MCP_SCHEMA_BYTES.min(1024)),
+        len: 0,
+        limit: MAX_MCP_SCHEMA_BYTES,
+    };
+    let orig_len = match writer.encode_if_fits(schema) {
+        Ok(s) => return s,
+        Err(len) => len,
+    };
     let mut val = Value::Object(schema.clone());
-    compact_schema_value(&mut val, false);
-    let pass1 = serde_json::to_string(&val).expect("compacted schema is JSON");
-    if pass1.len() <= MAX_MCP_SCHEMA_BYTES {
-        return pass1;
+    compact_schema_value(&mut val, true, false);
+    if let Ok(s) = writer.encode_if_fits(&val) {
+        return s;
     }
-    compact_schema_value(&mut val, true);
+    compact_schema_value(&mut val, false, true);
     let pass2 = serde_json::to_string(&val).expect("stripped schema is JSON");
     if pass2.len() <= MAX_MCP_SCHEMA_BYTES {
         return pass2;
     }
     let suffix = format!("… [schema truncated from {orig_len} bytes]");
-    let budget = MAX_MCP_SCHEMA_BYTES.saturating_sub(suffix.len());
-    let mut cut = 0usize;
-    for (idx, ch) in pass2.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > budget {
-            break;
-        }
-        cut = next;
-    }
+    let cut = pass2.floor_char_boundary(MAX_MCP_SCHEMA_BYTES.saturating_sub(suffix.len()));
     format!("{}{suffix}", &pass2[..cut])
 }
 
@@ -189,11 +242,17 @@ pub(super) fn format_schema_section(name: &str, description: &str, schema: &Map<
 }
 
 pub(crate) fn execute_schema(tools: &[McpTool], output_directory: &std::path::Path) -> ToolExecution {
-    let sections: Vec<String> = tools
-        .iter()
-        .map(|tool| format_schema_section(&tool.name, &tool.description, tool.parameters_schema.as_ref()))
-        .collect();
-    let joined = sections.join("\n\n---\n\n");
+    let mut joined = String::new();
+    for (idx, tool) in tools.iter().enumerate() {
+        if idx > 0 {
+            joined.push_str("\n\n---\n\n");
+        }
+        joined.push_str(&format_schema_section(
+            &tool.name,
+            &tool.description,
+            tool.parameters_schema.as_ref(),
+        ));
+    }
     let bounded = super::output::format_head_bounded_with_spill(&joined, output_directory);
     ToolExecution::text(bounded.display).with_spill_path(bounded.spill_path)
 }

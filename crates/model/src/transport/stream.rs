@@ -1,5 +1,10 @@
+use std::borrow::Cow;
+
+use memchr::{memchr, memchr_iter, memchr2};
 use reqwest::Response;
+use serde::de;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{
@@ -19,28 +24,35 @@ struct SseFrameDecoder {
 }
 
 impl SseFrameDecoder {
-    fn push_into(&mut self, chunk: &[u8], complete: &mut Vec<u8>) -> Result<(), &'static str> {
+    fn push_into(&mut self, mut rest: &[u8], complete: &mut Vec<u8>) -> Result<(), &'static str> {
         complete.clear();
-        self.pending.reserve(chunk.len());
+        self.pending.reserve(rest.len());
         let mut last_newline = None;
         let mut line_len = self.pending.len();
-        for &byte in chunk {
-            let follows_cr = self.previous_cr;
-            self.previous_cr = byte == b'\r';
-            if follows_cr && byte == b'\n' {
-                continue;
-            }
-            let byte = if byte == b'\r' { b'\n' } else { byte };
-            self.pending.push(byte);
-            if byte == b'\n' {
-                last_newline = Some(self.pending.len());
-                line_len = 0;
-            } else {
-                line_len += 1;
-                if line_len > MAX_SSE_FRAME_BYTES {
-                    return Err("event_frame_too_large");
+        while !rest.is_empty() {
+            if self.previous_cr {
+                self.previous_cr = false;
+                if rest[0] == b'\n' {
+                    rest = &rest[1..];
+                    continue;
                 }
             }
+            let Some(pos) = memchr2(b'\r', b'\n', rest) else {
+                if line_len.saturating_add(rest.len()) > MAX_SSE_FRAME_BYTES {
+                    return Err("event_frame_too_large");
+                }
+                self.pending.extend_from_slice(rest);
+                break;
+            };
+            if line_len.saturating_add(pos) > MAX_SSE_FRAME_BYTES {
+                return Err("event_frame_too_large");
+            }
+            self.pending.extend_from_slice(&rest[..pos]);
+            self.pending.push(b'\n');
+            last_newline = Some(self.pending.len());
+            line_len = 0;
+            self.previous_cr = rest[pos] == b'\r';
+            rest = &rest[pos + 1..];
         }
         if let Some(end) = last_newline {
             complete.extend_from_slice(&self.pending[..end]);
@@ -63,7 +75,7 @@ impl SseFrameDecoder {
         if line.first() == Some(&b':') {
             return Ok(false);
         }
-        let (field, value) = if let Some(separator) = line.iter().position(|byte| *byte == b':') {
+        let (field, value) = if let Some(separator) = memchr(b':', line) {
             // 值前按 SSE 约定只去掉一个空格。
             let value = &line[separator + 1..];
             (&line[..separator], value.strip_prefix(b" ").unwrap_or(value))
@@ -83,51 +95,95 @@ impl SseFrameDecoder {
         Ok(false)
     }
 
-    fn event_data(&self) -> &[u8] {
-        &self.event_data
-    }
-
-    fn clear_event(&mut self) {
-        self.event_data.clear();
-    }
-
-    fn has_trailing_event(&self) -> bool {
-        self.pending.is_empty() && !self.event_data.is_empty()
-    }
-
-    fn has_unterminated(&self) -> bool {
-        !self.pending.is_empty() || !self.event_data.is_empty()
-    }
-
     fn feed_chunk<D: SseStreamDecoder>(
         &mut self,
         chunk: &[u8],
         complete: &mut Vec<u8>,
         decoder: &mut D,
     ) -> Result<bool, ProviderError> {
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        if memchr(b'\r', chunk).is_none() {
+            let slice = if self.previous_cr && chunk[0] == b'\n' {
+                &chunk[1..]
+            } else {
+                chunk
+            };
+            self.previous_cr = false;
+            return self.feed_lf_chunk(slice, decoder);
+        }
         self.push_into(chunk, complete).map_err(D::frame_malformed)?;
-        for line in complete.split_inclusive(|byte| *byte == b'\n') {
-            if self.process_line(line).map_err(D::frame_malformed)? {
-                decoder.dispatch_event(self.event_data())?;
-                self.clear_event();
-                if decoder.protocol_complete() {
-                    return Ok(true);
-                }
+        let mut start = 0;
+        for pos in memchr_iter(b'\n', complete) {
+            if self.dispatch_line(&complete[start..pos], decoder)? {
+                return Ok(true);
             }
+            start = pos + 1;
+        }
+        Ok(false)
+    }
+
+    fn dispatch_line<D: SseStreamDecoder>(
+        &mut self,
+        line: &[u8],
+        decoder: &mut D,
+    ) -> Result<bool, ProviderError> {
+        if self.process_line(line).map_err(D::frame_malformed)? {
+            decoder.dispatch_event(&self.event_data)?;
+            self.event_data.clear();
+            return Ok(decoder.protocol_complete());
+        }
+        Ok(false)
+    }
+
+    fn feed_lf_chunk<D: SseStreamDecoder>(
+        &mut self,
+        chunk: &[u8],
+        decoder: &mut D,
+    ) -> Result<bool, ProviderError> {
+        let mut start = 0;
+        for pos in memchr_iter(b'\n', chunk) {
+            let body = &chunk[start..pos];
+            start = pos + 1;
+            if self.pending.len().saturating_add(body.len()) > MAX_SSE_FRAME_BYTES {
+                return Err(D::frame_malformed("event_frame_too_large"));
+            }
+            let done = if self.pending.is_empty() {
+                self.dispatch_line(body, decoder)?
+            } else {
+                self.pending.extend_from_slice(body);
+                let mut pending = std::mem::take(&mut self.pending);
+                let res = self.dispatch_line(&pending, decoder);
+                pending.clear();
+                self.pending = pending;
+                res?
+            };
+            if done {
+                return Ok(true);
+            }
+        }
+        let tail = &chunk[start..];
+        if !tail.is_empty() {
+            if self.pending.len().saturating_add(tail.len()) > MAX_SSE_FRAME_BYTES {
+                return Err(D::frame_malformed("event_frame_too_large"));
+            }
+            self.pending.extend_from_slice(tail);
         }
         Ok(false)
     }
 
     fn finish<D: SseStreamDecoder>(&mut self, decoder: &mut D) -> Result<(), ProviderError> {
-        if self.has_trailing_event() {
-            decoder.dispatch_event(self.event_data())?;
-            self.clear_event();
-            if decoder.protocol_complete() {
-                return Ok(());
-            }
-            return Err(decoder.frame_unterminated());
+        if self.pending.is_empty() && !self.event_data.is_empty() {
+            decoder.dispatch_event(&self.event_data)?;
+            self.event_data.clear();
+            return if decoder.protocol_complete() {
+                Ok(())
+            } else {
+                Err(decoder.frame_unterminated())
+            };
         }
-        if self.has_unterminated() {
+        if !self.pending.is_empty() || !self.event_data.is_empty() {
             return Err(decoder.frame_unterminated());
         }
         Ok(())
@@ -166,29 +222,75 @@ pub(crate) async fn read_sse_stream<D: SseStreamDecoder>(
     }
 }
 
-pub(crate) fn parse_sse_json_event(
-    data: &[u8],
+pub(crate) fn json_parse_malformed_error(
     malformed_message: &'static str,
-) -> Result<(String, Value), ProviderError> {
-    let payload = serde_json::from_slice::<Value>(data).map_err(|error| {
-        let detail = bounded_provider_error_diagnostic(&error.to_string());
-        ProviderError::diagnostic(
-            ModelErrorKind::Other,
-            malformed_message,
-            &["event_data_invalid_json", detail.as_str()],
-        )
-    })?;
-    let event_type = payload
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| provider_stream_malformed_error(malformed_message, "event_type_missing"))?
-        .to_owned();
-    Ok((event_type, payload))
+    error: &serde_json::Error,
+) -> ProviderError {
+    let detail = bounded_provider_error_diagnostic(&error.to_string());
+    ProviderError::diagnostic(
+        ModelErrorKind::Other,
+        malformed_message,
+        &["event_data_invalid_json", detail.as_str()],
+    )
 }
 
-pub(crate) fn embedded_stream_error(payload: &Value, fallback_message: &str, api_key: &str) -> ProviderError {
+pub(crate) fn parse_sse_json_value(
+    data: &[u8],
+    malformed_message: &'static str,
+) -> Result<Value, ProviderError> {
+    serde_json::from_slice::<Value>(data)
+        .map_err(|error| json_parse_malformed_error(malformed_message, &error))
+}
+
+pub(crate) fn raw_str(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
+    let s = raw?.get();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return None;
+    }
+    let inner = &s[1..s.len() - 1];
+    if memchr(b'\\', inner.as_bytes()).is_none() {
+        return Some(Cow::Borrowed(inner));
+    }
+    serde_json::from_str::<String>(s).ok().map(Cow::Owned)
+}
+
+pub(crate) fn raw_u64(raw: Option<&RawValue>) -> Option<u64> {
+    raw?.get().parse().ok()
+}
+
+pub(crate) fn raw_obj<'a, T: de::Deserialize<'a>>(
+    raw: Option<&'a RawValue>,
+) -> Result<Option<T>, serde_json::Error> {
+    match raw.filter(|r| r.get().starts_with('{')) {
+        Some(raw) => serde_json::from_str(raw.get()).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn is_json_object_bytes(data: &[u8]) -> bool {
+    data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+}
+
+pub(crate) fn embedded_stream_error_raw(
+    error_field: Option<&RawValue>,
+    data: &[u8],
+    malformed_message: &'static str,
+    fallback_message: &str,
+    api_key: &str,
+) -> ProviderError {
+    if let Some(raw) = error_field.filter(|r| r.get().starts_with('{')) {
+        return match serde_json::from_str::<Value>(raw.get()) {
+            Ok(error) => provider_embedded_error(&provider_error_fields(&error), fallback_message, api_key),
+            Err(error) => json_parse_malformed_error(malformed_message, &error),
+        };
+    }
+    let payload = match parse_sse_json_value(data, malformed_message) {
+        Ok(payload) => payload,
+        Err(error) => return error,
+    };
     let fields =
-        provider_error_fields(payload.get("error").filter(|error| error.is_object()).unwrap_or(payload));
+        provider_error_fields(payload.get("error").filter(|error| error.is_object()).unwrap_or(&payload));
     provider_embedded_error(&fields, fallback_message, api_key)
 }
 

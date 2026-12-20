@@ -281,35 +281,23 @@ fn text_delta_len(frame: &StreamEnvelope) -> Option<usize> {
     }
 }
 
+fn text_delta_parts(event: &StreamEvent) -> Option<(&str, Option<&str>, protocol::SessionPhase, &str, bool)> {
+    if let StreamEvent::TurnEvent { session_id, payload } = event
+        && let TurnEvent::TextDelta { item_id, thinking, .. } = &payload.event
+    {
+        return Some((session_id, payload.turn_id.as_deref(), payload.phase, item_id, *thinking));
+    }
+    None
+}
+
 pub(super) fn try_coalesce_text_delta(
     base: &mut StreamEnvelope,
     next: StreamEnvelope,
 ) -> Option<StreamEnvelope> {
-    let can_merge = match (&base.event, &next.event) {
-        (
-            StreamEvent::TurnEvent {
-                session_id: base_sid,
-                payload: base_payload,
-            },
-            StreamEvent::TurnEvent {
-                session_id: next_sid,
-                payload: next_payload,
-            },
-        ) if base_sid == next_sid
-            && base_payload.turn_id == next_payload.turn_id
-            && base_payload.phase == next_payload.phase =>
-        {
-            matches!(
-                (&base_payload.event, &next_payload.event),
-                (
-                    TurnEvent::TextDelta { item_id: base_id, thinking: base_thinking, .. },
-                    TurnEvent::TextDelta { item_id: next_id, thinking: next_thinking, .. },
-                ) if base_id == next_id && base_thinking == next_thinking
-            )
-        }
-        _ => false,
+    let (Some(left), Some(right)) = (text_delta_parts(&base.event), text_delta_parts(&next.event)) else {
+        return Some(next);
     };
-    if !can_merge {
+    if left != right {
         return Some(next);
     }
     if let (

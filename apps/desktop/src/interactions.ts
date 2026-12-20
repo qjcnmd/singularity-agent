@@ -146,6 +146,30 @@ export function useDismissOnOutside(
   }, [container, active, capture, hasEscape, escapeCapture])
 }
 
+export function useDismissOnOverlayEscape(active: boolean, onClose: () => void, ignoreSelector?: string) {
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+  useEffect(() => {
+    if (!active) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null
+      if (!target || (ignoreSelector !== undefined && target.closest(ignoreSelector))) return
+      closeRef.current()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector(':modal, :popover-open')) return
+      event.preventDefault()
+      closeRef.current()
+    }
+    if (ignoreSelector !== undefined) document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      if (ignoreSelector !== undefined) document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [active, ignoreSelector])
+}
+
 export function useOverflowFade<T extends HTMLElement>(dep: number) {
   const ref = useRef<T>(null)
   const [fade, setFade] = useState(false)

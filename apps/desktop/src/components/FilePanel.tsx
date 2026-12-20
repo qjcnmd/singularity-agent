@@ -52,16 +52,19 @@ function disambiguateWorkspaceLabel(cwd: string, allCwds: readonly string[]): st
   return selfSegments.join('/')
 }
 
+function hasActiveFileTab(state: { activeFileTab: string | null; fileTabs: readonly FileTab[] }): boolean {
+  return state.activeFileTab !== null && state.fileTabs.some(item => item.id === state.activeFileTab)
+}
+
 export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resizeHandle, onHidePanel }: {
   hiddenForDrawer?: boolean
   resizeHandle?: ReactNode
   onHidePanel?: () => void
 }) {
   const hasActive = useAppStore(['fileTabs', 'activeFileTab'], (previous, next) => (
-    (previous.activeFileTab !== null && previous.fileTabs.some(item => item.id === previous.activeFileTab))
-    === (next.activeFileTab !== null && next.fileTabs.some(item => item.id === next.activeFileTab))
+    hasActiveFileTab(previous) === hasActiveFileTab(next)
   ))
-  const isOpen = hasActive.activeFileTab !== null && hasActive.fileTabs.some(item => item.id === hasActive.activeFileTab)
+  const isOpen = hasActiveFileTab(hasActive)
   const visible = isOpen && !hiddenForDrawer
   useEffect(() => {
     if (!visible) return
@@ -137,7 +140,9 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
 
   useEffect(() => {
     const openIds = new Set(state.fileTabs.map(tab => tab.id))
-    setDocuments(all => Object.fromEntries(Object.entries(all).filter(([id]) => openIds.has(id))))
+    setDocuments(all => Object.keys(all).some(id => !openIds.has(id))
+      ? Object.fromEntries(Object.entries(all).filter(([id]) => openIds.has(id)))
+      : all)
     setSources(all => {
       const next = new Set([...all].filter(id => openIds.has(id)))
       return next.size === all.size ? all : next

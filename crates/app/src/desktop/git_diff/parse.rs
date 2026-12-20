@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use protocol::{ChangedFile, ChangedFileStatus};
 
@@ -9,28 +11,37 @@ const EMPTY_TEXT_DIFF_MESSAGE: &str = "无文本内容差异（空文件或文�
 pub(super) const NO_CHANGES_MESSAGE: &str = "该文件当前无改动。";
 const TRUNCATED_MARKER: &str = "[Diff truncated]\n";
 
+pub(super) fn normalize_git_path(raw: &[u8]) -> Cow<'_, str> {
+    let text = String::from_utf8_lossy(raw);
+    if memchr::memchr(b'\\', raw).is_none() {
+        text
+    } else {
+        Cow::Owned(text.replace('\\', "/"))
+    }
+}
+
 pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, ChangedFile>) {
-    let parse_count = |s: &str| s.parse::<u64>().ok().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    let parse_count = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+    };
     let mut parts = out.split(|&b| b == 0);
     while let Some(chunk) = parts.next() {
         if chunk.is_empty() {
             continue;
         }
         if chunk.starts_with(b":") {
-            let header = String::from_utf8_lossy(chunk);
-            let Some(status_token) = header.split_ascii_whitespace().last() else {
+            let Some(status_token) = chunk.split(u8::is_ascii_whitespace).rfind(|s| !s.is_empty()) else {
                 continue;
             };
-            let first_char = status_token.as_bytes().first().copied().unwrap_or(b'M');
-            let raw_path = if matches!(first_char, b'R' | b'C') {
+            let first_char = status_token[0];
+            if matches!(first_char, b'R' | b'C') {
                 let _old = parts.next();
-                let Some(new_bytes) = parts.next() else { break };
-                String::from_utf8_lossy(new_bytes).into_owned()
-            } else {
-                let Some(path_bytes) = parts.next() else { break };
-                String::from_utf8_lossy(path_bytes).into_owned()
-            };
-            let rel = raw_path.replace('\\', "/");
+            }
+            let Some(path_bytes) = parts.next() else { break };
+            let rel = normalize_git_path(path_bytes);
             if rel.is_empty() {
                 continue;
             }
@@ -39,25 +50,30 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
                 b'D' => ChangedFileStatus::Deleted,
                 _ => ChangedFileStatus::Modified,
             };
-            files.insert(rel.clone(), ChangedFile { path: rel, added: 0, deleted: 0, status });
+            let path = rel.into_owned();
+            files.insert(path.clone(), ChangedFile { path, added: 0, deleted: 0, status });
             continue;
         }
-        let text = String::from_utf8_lossy(chunk);
-        let mut fields = text.splitn(3, '\t');
-        let (Some(added), Some(deleted), Some(path_field)) = (fields.next(), fields.next(), fields.next())
-        else {
+        let Some(first_tab) = memchr::memchr(b'\t', chunk) else {
             continue;
         };
-        let raw_path = if path_field.is_empty() {
+        let after_first = &chunk[first_tab + 1..];
+        let Some(second_tab) = memchr::memchr(b'\t', after_first) else {
+            continue;
+        };
+        let added = &chunk[..first_tab];
+        let deleted = &after_first[..second_tab];
+        let path_field = &after_first[second_tab + 1..];
+        let path_bytes = if path_field.is_empty() {
             let _old = parts.next();
             let Some(new_bytes) = parts.next() else { break };
-            String::from_utf8_lossy(new_bytes).into_owned()
+            new_bytes
         } else {
-            path_field.to_owned()
+            path_field
         };
-        let rel = raw_path.replace('\\', "/");
+        let rel = normalize_git_path(path_bytes);
         if !rel.is_empty()
-            && let Some(file) = files.get_mut(&rel)
+            && let Some(file) = files.get_mut(rel.as_ref())
         {
             file.added = parse_count(added);
             file.deleted = parse_count(deleted);
@@ -65,12 +81,19 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
     }
 }
 
-pub(super) fn count_lines_in_bytes(bytes: &[u8]) -> u32 {
-    if bytes.is_empty() || bytes.contains(&0) {
+/// Returns `None` if a NUL byte is found, otherwise counts `\n` bytes.
+pub(super) fn scan_text_newlines(bytes: &[u8]) -> Option<usize> {
+    if memchr::memchr(0, bytes).is_some() {
+        return None;
+    }
+    Some(memchr::memchr_iter(b'\n', bytes).count())
+}
+
+pub(super) fn finalize_line_count(newlines: usize, total_bytes: usize, last_byte: u8) -> u32 {
+    if total_bytes == 0 {
         return 0;
     }
-    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
-    let total = if bytes.last() == Some(&b'\n') {
+    let total = if last_byte == b'\n' {
         newlines
     } else {
         newlines + 1
@@ -79,25 +102,36 @@ pub(super) fn count_lines_in_bytes(bytes: &[u8]) -> u32 {
 }
 
 pub(super) fn format_untracked_bytes(bytes: &[u8], truncated_file: bool) -> String {
-    if bytes.contains(&0) {
-        return BINARY_DIFF_MESSAGE.to_owned();
-    }
-    if bytes.is_empty() {
+    let Some(&last) = bytes.last() else {
         return EMPTY_TEXT_DIFF_MESSAGE.to_owned();
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.split_terminator('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let added = u32::try_from(lines.len()).unwrap_or(u32::MAX);
-    let mut output = format!("+{added} -0\n@@ -0,0 +1,{added} @@\n");
+    };
+    let Some(newlines) = scan_text_newlines(bytes) else {
+        return BINARY_DIFF_MESSAGE.to_owned();
+    };
+    let added = finalize_line_count(newlines, bytes.len(), last);
+    let mut output = String::with_capacity(bytes.len().min(MAX_DIFF_BYTES) + 64);
+    let _ = write!(output, "+{added} -0\n@@ -0,0 +1,{added} @@\n");
     let mut truncated = truncated_file;
-    for (index, line) in lines.iter().enumerate() {
-        if index >= MAX_DIFF_LINES || output.len() + line.len() + 2 > MAX_DIFF_BYTES {
+    let mut start = 0;
+    let mut nl_iter = memchr::memchr_iter(b'\n', bytes);
+    let mut index = 0;
+    while start < bytes.len() {
+        let (end, next_start) = nl_iter.next().map_or((bytes.len(), bytes.len()), |nl| (nl, nl + 1));
+        let raw_line = bytes[start..end].strip_suffix(b"\r").unwrap_or(&bytes[start..end]);
+        start = next_start;
+        if index >= MAX_DIFF_LINES || output.len() + raw_line.len() + 2 > MAX_DIFF_BYTES {
+            truncated = true;
+            break;
+        }
+        let line = String::from_utf8_lossy(raw_line);
+        if output.len() + line.len() + 2 > MAX_DIFF_BYTES {
             truncated = true;
             break;
         }
         output.push('+');
-        output.push_str(line);
+        output.push_str(&line);
         output.push('\n');
+        index += 1;
     }
     if truncated {
         output.push_str(TRUNCATED_MARKER);
@@ -110,14 +144,14 @@ pub(crate) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
         return NO_CHANGES_MESSAGE.to_owned();
     }
     let body = if truncated_stream && !raw.ends_with('\n') {
-        raw.rfind('\n').map_or(raw, |idx| &raw[..=idx])
+        memchr::memrchr(b'\n', raw.as_bytes()).map_or(raw, |idx| &raw[..=idx])
     } else {
         raw
     };
     let (mut in_hunks, mut saw_hunk, mut is_binary, mut buf_full, mut truncated) =
         (false, false, false, false, truncated_stream);
     let (mut added, mut deleted, mut hunk_lines) = (0u32, 0u32, 0usize);
-    let mut hunk_buf = String::new();
+    let mut hunk_buf = String::with_capacity(body.len().min(MAX_DIFF_BYTES));
     for line in body.lines() {
         if line.starts_with("diff --git ") {
             in_hunks = false;
@@ -157,7 +191,10 @@ pub(crate) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
     } else if !saw_hunk {
         EMPTY_TEXT_DIFF_MESSAGE.to_owned()
     } else {
-        let mut out = format!("+{added} -{deleted}\n{hunk_buf}");
+        let extra = 32 + if truncated { TRUNCATED_MARKER.len() } else { 0 };
+        let mut out = String::with_capacity(hunk_buf.len() + extra);
+        let _ = writeln!(out, "+{added} -{deleted}");
+        out.push_str(&hunk_buf);
         if truncated {
             out.push_str(TRUNCATED_MARKER);
         }

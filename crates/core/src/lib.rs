@@ -36,6 +36,10 @@ pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
             self.0 += token_sixths(bytes);
             Ok(bytes.len())
         }
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0 += token_sixths(bytes);
+            Ok(())
+        }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
@@ -85,12 +89,23 @@ pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
 
 /// Counts an ASCII character as 2/6 and any other character as 9/6 of a token, charged on its UTF-8 leading byte.
 fn token_sixths(bytes: &[u8]) -> u64 {
-    if bytes.is_ascii() {
+    if bytes.len() >= 16 && bytes.is_ascii() {
         return bytes.len() as u64 * ASCII_TOKEN_SIXTHS;
     }
-    let mut ascii = 0u64;
-    let mut non_ascii = 0u64;
-    for &byte in bytes {
+    let (mut ascii, mut non_ascii) = (0u64, 0u64);
+    let chunks = bytes.chunks_exact(128);
+    let remainder = chunks.remainder();
+    // Bounded u8 accumulators per 128-byte chunk let LLVM auto-vectorize byte classification.
+    for chunk in chunks {
+        let (mut a, mut n) = (0u8, 0u8);
+        for &byte in chunk {
+            a += u8::from(byte < 0x80);
+            n += u8::from(byte >= 0xC0);
+        }
+        ascii += u64::from(a);
+        non_ascii += u64::from(n);
+    }
+    for &byte in remainder {
         ascii += u64::from(byte < 0x80);
         non_ascii += u64::from(byte >= 0xC0);
     }
@@ -126,13 +141,18 @@ pub fn iso_to_system_time(timestamp: &str) -> Option<std::time::SystemTime> {
 }
 
 pub fn display_path(path: &std::path::Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
+    let raw = path.to_string_lossy();
+    let text = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        raw
+    };
     if text.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/UNC/")) {
         format!("//{}", &text[8..])
     } else if let Some(rest) = text.strip_prefix("//?/") {
         rest.to_owned()
     } else {
-        text
+        text.into_owned()
     }
 }
 

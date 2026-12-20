@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use protocol::{StreamEnvelope, StreamEvent, TurnEvent};
+use protocol::{SessionPhase, StreamEnvelope, StreamEvent, TurnEvent, TurnEventEnvelope};
 use tokio::sync::mpsc;
 
 pub(crate) const LIFECYCLE_RESERVE: usize = 1024;
@@ -53,17 +53,51 @@ impl StreamHub {
     }
 
     pub(crate) fn emit(&self, event: StreamEvent) -> u64 {
+        self.emit_with(
+            event,
+            |event, focused| high_frequency_session(event).map(|target| focused == Some(target)),
+            |event| event,
+        )
+    }
+
+    pub(crate) fn emit_turn_event(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        phase: SessionPhase,
+        event: TurnEvent,
+    ) -> u64 {
+        self.emit_with(
+            event,
+            |event, focused| is_high_frequency_turn_event(event).then_some(focused == Some(session_id)),
+            |event| StreamEvent::TurnEvent {
+                session_id: session_id.to_owned(),
+                payload: Box::new(TurnEventEnvelope {
+                    turn_id: turn_id.map(str::to_owned),
+                    event,
+                    phase,
+                }),
+            },
+        )
+    }
+
+    fn emit_with<T>(
+        &self,
+        value: T,
+        telemetry_focused: impl FnOnce(&T, Option<&str>) -> Option<bool>,
+        build: impl FnOnce(T) -> StreamEvent,
+    ) -> u64 {
         let mut state = self.state.lock().expect("stream state lock poisoned");
         if self.stream.is_closed() {
             return state.revision;
         }
-        if let Some(target_session) = high_frequency_session(&event) {
-            if state.focused_session.as_deref() != Some(target_session) {
+        if let Some(focused) = telemetry_focused(&value, state.focused_session.as_deref()) {
+            if !focused {
                 return state.revision;
             }
-            if self.stream.capacity() <= LIFECYCLE_RESERVE {
+            let remaining = self.stream.capacity();
+            if remaining <= LIFECYCLE_RESERVE {
                 let current = state.revision;
-                let remaining = self.stream.capacity();
                 drop(state);
                 tracing::warn!(
                     revision = current,
@@ -77,7 +111,7 @@ impl StreamHub {
             Ok(permit) => {
                 state.revision += 1;
                 let current = state.revision;
-                permit.send(StreamEnvelope { revision: current, event });
+                permit.send(StreamEnvelope { revision: current, event: build(value) });
                 current
             }
             Err(mpsc::error::TrySendError::Closed(())) => state.revision,
@@ -91,20 +125,26 @@ impl StreamHub {
     }
 }
 
+fn is_high_frequency_turn_event(event: &TurnEvent) -> bool {
+    match event {
+        TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } => true,
+        TurnEvent::ContextLoaded { .. }
+        | TurnEvent::ContextInvalidated
+        | TurnEvent::TurnStarted { .. }
+        | TurnEvent::ItemUpdated { .. }
+        | TurnEvent::MessageFinished { .. }
+        | TurnEvent::MessageDiscarded { .. }
+        | TurnEvent::ToolFinished { .. }
+        | TurnEvent::TurnCompleted { .. }
+        | TurnEvent::TurnFailed { .. } => false,
+    }
+}
+
 fn high_frequency_session(event: &StreamEvent) -> Option<&str> {
     match event {
-        StreamEvent::TurnEvent { session_id, payload } => match payload.event {
-            TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } => Some(session_id.as_str()),
-            TurnEvent::ContextLoaded { .. }
-            | TurnEvent::ContextInvalidated
-            | TurnEvent::TurnStarted { .. }
-            | TurnEvent::ItemUpdated { .. }
-            | TurnEvent::MessageFinished { .. }
-            | TurnEvent::MessageDiscarded { .. }
-            | TurnEvent::ToolFinished { .. }
-            | TurnEvent::TurnCompleted { .. }
-            | TurnEvent::TurnFailed { .. } => None,
-        },
+        StreamEvent::TurnEvent { session_id, payload } => {
+            is_high_frequency_turn_event(&payload.event).then_some(session_id.as_str())
+        }
         StreamEvent::BackgroundTaskUpdated { session_id, payload } => {
             payload.task.state.is_running().then_some(session_id.as_str())
         }

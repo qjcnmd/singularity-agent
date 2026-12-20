@@ -36,7 +36,9 @@ impl HistoryProjector {
         if self.last_observed_entry_id.as_deref() == Some(entry_id) {
             return;
         }
-        self.last_observed_entry_id = Some(entry_id.to_owned());
+        let id = self.last_observed_entry_id.get_or_insert_with(String::new);
+        id.clear();
+        id.push_str(entry_id);
         accumulate_request_usage(&mut self.usage, observation);
         if let Some(turn) = self.turns.last_mut() {
             turn.stats = Some(self.usage.clone());
@@ -140,6 +142,7 @@ impl HistoryProjector {
                     if observation.is_some() {
                         agent::message::attach_usage(&mut public, &self.usage);
                     }
+                    turn.items.reserve(public.len());
                     for mut item in public {
                         if let HistoryItem::Message { branch: item_branch, .. } = &mut item {
                             *item_branch = branch.cloned();

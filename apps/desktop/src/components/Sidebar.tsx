@@ -2,7 +2,7 @@ import { SelectionSlider } from './SelectionSlider'
 import { APP_NAME } from '../identity'
 import { workspaceKey } from '../workspace'
 import { Folder, FolderOpen, Moon, Pencil, Plus, PanelLeft, Search, Settings as SettingsIcon, SquarePen, Sun, Trash2, X } from 'lucide-react'
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { actionOrigin, appStore, pendingKey, useAppStore, type AppState } from '../appStore'
 import type { SessionSearchHit, ThreadSummary, Workspace } from '../protocol'
 import { errorMessage } from '../rpcClient'
@@ -24,13 +24,15 @@ export const Sidebar = memo(SidebarView)
 const sidebarFields = ['bootstrap', 'liveSessions', 'selectedSessionId', 'selectedWorkspaceRoot', 'sidebarCollapsed', 'sidebarView', 'unreadSessions', 'theme'] as const
 type SidebarState = Pick<AppState, typeof sidebarFields[number]>
 
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' })
+
 function sameSidebarState(previous: SidebarState, next: SidebarState): boolean {
   return sidebarFields.every(key => {
     if (key !== 'liveSessions') return Object.is(previous[key], next[key])
     const left = previous.liveSessions, right = next.liveSessions
+    if (left === right) return true
     return Object.keys(left).length === Object.keys(right).length && Object.entries(left).every(([id, value]) =>
-      value.phase === right[id]?.phase && value.failure?.source === right[id]?.failure?.source
-)
+      value.phase === right[id]?.phase && value.failure?.source === right[id]?.failure?.source)
   })
 }
 
@@ -55,7 +57,7 @@ function SidebarView({
     const id = window.setInterval(() => setTimeTick(tick => tick + 1), 60_000)
     return () => window.clearInterval(id)
   }, [])
-  const collapsed = new Set(state.sidebarView.collapsed)
+  const collapsed = useMemo(() => new Set(state.sidebarView.collapsed), [state.sidebarView.collapsed])
   const [showAll, setShowAll] = useState<Set<string>>(new Set())
   const sidebarHidden = compact ? !compactDrawerOpen : state.sidebarCollapsed
   const sidebarInert = sidebarHidden || inertBackground
@@ -419,7 +421,7 @@ function relativeTime(value: string): string {
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}小时`
   const days = Math.floor(hours / 24)
-  return days < 7 ? `${days}天` : new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' }).format(then)
+  return days < 7 ? `${days}天` : dateFormatter.format(then)
 }
 
 export function SidebarToggle({ expanded, controls, className, inert = false, onClick }: {

@@ -8,7 +8,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::file_ops::{
-    FileReadTracker, FileTrackStatus, format_diff_result, read_opened_text_file, resolve_tool_path,
+    FileReadTracker, FileTrackStatus, format_diff_result, normalize_crlf, read_opened_text_file,
+    resolve_tool_path,
 };
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 use protocol::BuiltinToolName;
@@ -200,6 +201,40 @@ fn execute_locked(
     Ok(format_diff_result("Edited", &args.path, &view, &updated, used_fuzzy))
 }
 
+fn push_replacement(
+    out: &mut String,
+    replacement: &str,
+    reindent: Option<&(String, String)>,
+    use_crlf: bool,
+) {
+    let can_reindent = reindent.is_some_and(|(old_indent, file_indent)| {
+        !replacement.is_empty()
+            && old_indent != file_indent
+            && replacement
+                .split('\n')
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| line.starts_with(old_indent))
+    });
+    if !(can_reindent || use_crlf && replacement.contains('\n')) {
+        out.push_str(replacement);
+        return;
+    }
+    for (idx, line) in replacement.split('\n').enumerate() {
+        if idx > 0 {
+            out.push_str(if use_crlf { "\r\n" } else { "\n" });
+        }
+        if can_reindent
+            && let Some((old_indent, file_indent)) = reindent
+            && !line.trim().is_empty()
+        {
+            out.push_str(file_indent);
+            out.push_str(line.strip_prefix(old_indent).unwrap_or(line));
+        } else {
+            out.push_str(line);
+        }
+    }
+}
+
 fn apply_edits<'a>(
     content: &'a str,
     display_path: &str,
@@ -235,7 +270,7 @@ fn apply_edits<'a>(
         if edit.new_text.contains('\0') {
             errors.push(format!("edits[{index}].new_text must not contain NUL bytes"));
         }
-        let old = edit.old_text.replace("\r\n", "\n");
+        let old = normalize_crlf(&edit.old_text);
         if old.is_empty() {
             errors.push(format!("edits[{index}].old_text must not be empty"));
             continue;
@@ -286,23 +321,9 @@ fn apply_edits<'a>(
     for (start, end, index, reindent) in matches {
         updated.push_str(&source[cursor..start]);
         let region = &source[start..end];
-        let raw_replacement = if edits[index].new_text.contains("\r\n") {
-            std::borrow::Cow::Owned(edits[index].new_text.replace("\r\n", "\n"))
-        } else {
-            std::borrow::Cow::Borrowed(edits[index].new_text.as_str())
-        };
-        let replacement = match &reindent {
-            Some((old_indent, file_indent)) => {
-                std::borrow::Cow::Owned(reindent_replacement(&raw_replacement, old_indent, file_indent))
-            }
-            None => raw_replacement,
-        };
+        let raw_replacement = normalize_crlf(&edits[index].new_text);
         let use_crlf = region.contains("\r\n") || (!region.contains('\n') && !removed.is_empty());
-        if use_crlf && replacement.contains('\n') {
-            updated.push_str(&replacement.replace('\n', "\r\n"));
-        } else {
-            updated.push_str(&replacement);
-        }
+        push_replacement(&mut updated, &raw_replacement, reindent.as_ref(), use_crlf);
         cursor = end;
     }
     updated.push_str(&source[cursor..]);
@@ -490,6 +511,21 @@ fn normalize_char(ch: char, unicode: bool) -> char {
     }
 }
 
+fn trimmed_norm_end(segment: &str, unicode: bool) -> usize {
+    if !unicode {
+        return segment.trim_end_matches([' ', '\t']).len();
+    }
+    let mut trimmed_end = segment.len();
+    for (rel, ch) in segment.char_indices().rev() {
+        if matches!(normalize_char(ch, true), ' ' | '\t') {
+            trimmed_end = rel;
+        } else {
+            break;
+        }
+    }
+    trimmed_end
+}
+
 pub(super) fn normalize_with_map(text: &str, unicode: bool) -> (String, Vec<usize>, Vec<usize>) {
     let mut norm = String::with_capacity(text.len());
     let mut byte_start = Vec::with_capacity(text.len() + 1);
@@ -497,14 +533,7 @@ pub(super) fn normalize_with_map(text: &str, unicode: bool) -> (String, Vec<usiz
     byte_end.push(0);
     let mut line_start = 0usize;
     for segment in text.split('\n') {
-        let mut trimmed_end = segment.len();
-        for (rel, ch) in segment.char_indices().rev() {
-            if matches!(normalize_char(ch, unicode), ' ' | '\t') {
-                trimmed_end = rel;
-            } else {
-                break;
-            }
-        }
+        let trimmed_end = trimmed_norm_end(segment, unicode);
         for (rel, ch) in segment[..trimmed_end].char_indices() {
             let (orig_s, orig_e, prev) = (line_start + rel, line_start + rel + ch.len_utf8(), norm.len());
             norm.push(normalize_char(ch, unicode));
@@ -527,7 +556,7 @@ pub(super) fn normalize_with_map(text: &str, unicode: bool) -> (String, Vec<usiz
 
 fn split_line_spans(view: &str) -> Vec<LineSpan<'_>> {
     let (mut spans, mut start) = (Vec::new(), 0usize);
-    for (idx, _) in view.match_indices('\n') {
+    for idx in memchr::memchr_iter(b'\n', view.as_bytes()) {
         spans.push(LineSpan {
             text: &view[start..idx],
             start,
@@ -552,8 +581,8 @@ fn normalize_line(line: &str, base_indent: &str) -> String {
         return String::new();
     }
     let slice = line.strip_prefix(base_indent).unwrap_or(line);
-    let mapped: String = slice.chars().map(|ch| normalize_char(ch, true)).collect();
-    mapped.trim_end_matches([' ', '\t']).to_string()
+    let end = trimmed_norm_end(slice, true);
+    slice[..end].chars().map(|ch| normalize_char(ch, true)).collect()
 }
 
 fn leading_indent(line: &str) -> &str {
@@ -572,6 +601,19 @@ fn common_indent<'a>(lines: impl Iterator<Item = &'a str>) -> &'a str {
     common.unwrap_or("")
 }
 
+fn line_matches_trimmed(raw: &str, expected: &str, base_indent: Option<&str>) -> bool {
+    let empty = raw.trim().is_empty();
+    if empty || expected.is_empty() {
+        return base_indent.is_some() && empty && expected.is_empty();
+    }
+    let slice = match base_indent {
+        Some(indent) => raw.strip_prefix(indent).unwrap_or(raw),
+        None => raw.trim_start_matches([' ', '\t']),
+    };
+    let end = trimmed_norm_end(slice, true);
+    slice[..end].chars().map(|ch| normalize_char(ch, true)).eq(expected.chars())
+}
+
 fn find_line_block_matches(
     lines: &[LineSpan<'_>],
     old: &str,
@@ -587,17 +629,11 @@ fn find_line_block_matches(
     }
     let old_indent = common_indent(old_lines.iter().copied());
     let old_norm: Vec<String> = old_lines.iter().map(|line| normalize_line(line, old_indent)).collect();
-    // Pre-check one nonblank line's indent-stripped text before computing each window's common_indent.
     let anchor = old_norm
         .iter()
         .enumerate()
         .find(|(_, line)| !line.is_empty())
         .map(|(offset, line)| (offset, line.trim_start_matches([' ', '\t'])));
-    // A nonblank line always starts with the window's common indent, made of bytes the normalization keeps.
-    let file_norm: Vec<Option<String>> = lines
-        .iter()
-        .map(|span| (!span.text.trim().is_empty()).then(|| normalize_line(span.text, "")))
-        .collect();
     let mut matched = Vec::new();
     let mut idx = 0usize;
     while idx + old_lines.len() <= lines.len() {
@@ -608,17 +644,17 @@ fn find_line_block_matches(
             continue;
         }
         if let Some((offset, expected)) = anchor
-            && file_norm[idx + offset].as_deref().map(|line| line.trim_start_matches([' ', '\t']))
-                != Some(expected)
+            && !line_matches_trimmed(window[offset].text, expected, None)
         {
             idx += 1;
             continue;
         }
         let file_indent = common_indent(window.iter().map(|span| span.text));
-        if !file_norm[idx..].iter().zip(&old_norm).all(|(line, expected)| match line {
-            Some(line) => line[file_indent.len()..] == *expected,
-            None => expected.is_empty(),
-        }) {
+        if !window
+            .iter()
+            .zip(&old_norm)
+            .all(|(span, expected)| line_matches_trimmed(span.text, expected, Some(file_indent)))
+        {
             idx += 1;
             continue;
         }
@@ -632,29 +668,6 @@ fn find_line_block_matches(
         idx += if replace_all { old_lines.len() } else { 1 };
     }
     Ok(matched)
-}
-
-fn reindent_replacement(replacement: &str, old_indent: &str, file_indent: &str) -> String {
-    if replacement.is_empty()
-        || old_indent == file_indent
-        || !replacement
-            .split('\n')
-            .filter(|line| !line.trim().is_empty())
-            .all(|line| line.starts_with(old_indent))
-    {
-        return replacement.to_string();
-    }
-    replacement
-        .split('\n')
-        .map(|line| {
-            if line.trim().is_empty() {
-                line.to_string()
-            } else {
-                format!("{file_indent}{}", line.strip_prefix(old_indent).unwrap_or(line))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn truncate_snippet_line(text: &str) -> String {
@@ -701,7 +714,7 @@ fn not_found_error<'a>(
             .map(|idx| format!("{}| {}", idx + 1, truncate_snippet_line(lines[idx].text)))
             .collect::<Vec<_>>()
             .join("\n");
-        return format!("edits[{index}].old_text was not found in {path} (near L{hit_list}):\n{snippet}",);
+        return format!("edits[{index}].old_text was not found in {path} (near L{hit_list}):\n{snippet}");
     }
     format!("edits[{index}].old_text was not found in {path}.")
 }

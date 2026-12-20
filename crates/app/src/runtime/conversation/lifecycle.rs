@@ -219,14 +219,9 @@ impl SessionActor {
             },
             |actor, outcome| {
                 let result = outcome.and_then(|(operation, (version, summary), projector)| {
-                    let (projector, projector_error) = match projector {
-                        Ok(projector) => (projector, None),
-                        Err(error) => (HistoryProjector::default(), Some(error)),
-                    };
-                    actor.reset_branch_runtime(projector);
+                    let projector_error = actor.apply_branch_projector(projector);
                     actor.publish_summary(version, summary);
                     if let Some(error) = projector_error {
-                        actor.view.set_projector_error(error.to_string());
                         actor.publish_changed();
                         return Err(error.into());
                     }
@@ -272,13 +267,7 @@ impl SessionActor {
                         actor.state.model = selection;
                         actor.state.last_context_window = context_window;
                         actor.state.auto_resume = true;
-                        match projector {
-                            Ok(projector) => actor.reset_branch_runtime(projector),
-                            Err(error) => {
-                                actor.reset_branch_runtime(HistoryProjector::default());
-                                actor.view.set_projector_error(error.to_string());
-                            }
-                        }
+                        let _ = actor.apply_branch_projector(projector);
                         actor.publish_summary(version, summary);
                         actor.publish_changed();
                     }
@@ -287,6 +276,23 @@ impl SessionActor {
                 let _ = reply.send(result.map_err(Into::into));
             },
         );
+    }
+
+    fn apply_branch_projector(
+        &mut self,
+        projector: Result<HistoryProjector, agent::session::SessionError>,
+    ) -> Option<agent::session::SessionError> {
+        match projector {
+            Ok(projector) => {
+                self.reset_branch_runtime(projector);
+                None
+            }
+            Err(error) => {
+                self.reset_branch_runtime(HistoryProjector::default());
+                self.view.set_projector_error(error.to_string());
+                Some(error)
+            }
+        }
     }
 
     fn reset_branch_runtime(&mut self, projector: HistoryProjector) {

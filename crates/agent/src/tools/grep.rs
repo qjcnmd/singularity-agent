@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::glob::{
     CompiledGlob, SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target,
-    walk_files,
+    push_bounded_line, walk_files,
 };
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 use protocol::BuiltinToolName;
@@ -29,18 +29,8 @@ const MAX_LINE_CHARS: usize = 240;
 const GREP_MAX_BYTES: usize = 20 * 1024;
 const MAX_COLLECT_FILES: usize = 10_000;
 const MAX_SUMMARY_FILES: usize = 8;
-
-fn push_grep_line(output: &mut String, line: &str) -> bool {
-    let extra = line.len() + usize::from(!output.is_empty());
-    if output.len() + extra > GREP_MAX_BYTES {
-        return false;
-    }
-    if !output.is_empty() {
-        output.push('\n');
-    }
-    output.push_str(line);
-    true
-}
+const MAX_SEARCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const SEARCHER_HEAP_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,36 +99,38 @@ pub(crate) fn spec() -> model::ToolDefinition {
 }
 
 pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -> ToolExecution {
+    execute_inner(args, cwd, signal).unwrap_or_else(|exec| exec)
+}
+
+fn execute_inner(
+    args: &GrepArgs,
+    cwd: &Path,
+    signal: &CancellationToken,
+) -> Result<ToolExecution, ToolExecution> {
     if signal.is_cancelled() {
-        return error_result(ABORTED_MESSAGE);
+        return Err(error_result(ABORTED_MESSAGE));
     }
-    let matcher = match build_matcher(args) {
-        Ok(built) => built,
-        Err(error) => return error_result(format!("Invalid regex pattern: {error}")),
-    };
-    let file_glob = match args.glob.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        Some(raw) => match compile_glob(raw) {
-            Ok(compiled) => Some(compiled),
-            Err(error) => return error,
-        },
-        None => None,
-    };
+    let matcher =
+        build_matcher(args).map_err(|error| error_result(format!("Invalid regex pattern: {error}")))?;
+    let file_glob = args
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(compile_glob)
+        .transpose()?;
     let context_lines = if args.output_mode == GrepOutputMode::Content {
         args.context
-            .map_or(0, |value| usize::try_from(value).unwrap_or(MAX_GREP_CONTEXT).min(MAX_GREP_CONTEXT))
+            .map_or(0, |v| usize::try_from(v).unwrap_or(MAX_GREP_CONTEXT).min(MAX_GREP_CONTEXT))
     } else {
         0
     };
-    let limit = args.limit.map_or(DEFAULT_GREP_LIMIT, |value| {
-        usize::try_from(value).unwrap_or(MAX_GREP_LIMIT).clamp(1, MAX_GREP_LIMIT)
+    let limit = args.limit.map_or(DEFAULT_GREP_LIMIT, |v| {
+        usize::try_from(v).unwrap_or(MAX_GREP_LIMIT).clamp(1, MAX_GREP_LIMIT)
     });
-
-    let (search_path, metadata) = match inspect_search_target(args.path.as_deref(), cwd) {
-        Ok(SearchTarget::Skip) => return ToolExecution::text("No matches found."),
-        Ok(SearchTarget::Ready(path, metadata)) => (path, metadata),
-        Err(error) => return error,
+    let SearchTarget::Ready(search_path, metadata) = inspect_search_target(args.path.as_deref(), cwd)? else {
+        return Ok(ToolExecution::text("No matches found."));
     };
-
     let opts = FileSearchOpts {
         matcher: &matcher,
         mode: args.output_mode,
@@ -146,23 +138,20 @@ pub(crate) fn execute(args: &GrepArgs, cwd: &Path, signal: &CancellationToken) -
         match_limit: limit,
         signal,
     };
-    let mut scanned = match scan_target(args, &search_path, &metadata, file_glob.as_ref(), &opts, cwd) {
-        Ok(scanned) => scanned,
-        Err(error) => return error,
-    };
+    let mut scanned = scan_target(args, &search_path, &metadata, file_glob.as_ref(), &opts, cwd)?;
     if signal.is_cancelled() {
-        return error_result(ABORTED_MESSAGE);
+        return Err(error_result(ABORTED_MESSAGE));
     }
     if scanned.hits.is_empty() {
-        return empty_scan_result(&scanned);
+        return Ok(empty_scan_result(&scanned));
     }
-
     scanned.hits.sort_by(|left, right| left.display.cmp(&right.display));
     let mut rendered = render_hits(&scanned.hits, args.output_mode, context_lines, limit);
     append_result_notes(&mut rendered, &scanned, args.output_mode, limit);
-    ToolExecution::text(rendered.output)
+    Ok(ToolExecution::text(rendered.output))
 }
 
+#[derive(Default)]
 struct ScanOutcome {
     hits: Vec<FileHit>,
     read_errors: usize,
@@ -186,35 +175,54 @@ fn scan_target(
         let shown = args.path.as_deref().unwrap_or(".");
         return Err(error_result(format!("Path is neither a file nor a directory: {shown}")));
     }
-    let shared = Mutex::new(CollectedSearch::default());
+    struct LocalCollected<'a> {
+        shared: &'a Mutex<ScanOutcome>,
+        buf: ScanOutcome,
+    }
+    impl Drop for LocalCollected<'_> {
+        fn drop(&mut self) {
+            if self.buf.hits.is_empty() && self.buf.skipped_large == 0 && self.buf.read_errors == 0 {
+                return;
+            }
+            let mut collected = self.shared.lock().expect("grep results mutex poisoned");
+            collected.hits.append(&mut self.buf.hits);
+            collected.skipped_large += self.buf.skipped_large;
+            collected.read_errors += self.buf.read_errors;
+            collected.first_read_error =
+                collected.first_read_error.take().or_else(|| self.buf.first_read_error.take());
+        }
+    }
+
+    let shared = Mutex::new(ScanOutcome::default());
     let matched_files = AtomicUsize::new(0);
     let stop_flag = AtomicBool::new(false);
     let (shared_ref, matched_ref, stop_ref) = (&shared, &matched_files, &stop_flag);
     walk_files(search_path, file_glob, opts.signal, stop_ref, || {
         let mut searcher = build_searcher(opts.context_lines);
+        let mut local = LocalCollected {
+            shared: shared_ref,
+            buf: ScanOutcome::default(),
+        };
         move |entry: &ignore::DirEntry| {
             match search_single_file(&mut searcher, opts, entry.path(), cwd) {
                 Ok(SingleFileSearch::Hit(hit)) => {
                     if !claim_slot(matched_ref, stop_ref, MAX_COLLECT_FILES) {
                         return WalkState::Quit;
                     }
-                    shared_ref.lock().expect("grep results mutex poisoned").hits.push(hit);
+                    local.buf.hits.push(hit);
                     if stop_ref.load(Ordering::Relaxed) {
                         return WalkState::Quit;
                     }
                 }
                 Ok(SingleFileSearch::NoMatch) => {}
-                Ok(SingleFileSearch::SkippedLarge) => {
-                    shared_ref.lock().expect("grep results mutex poisoned").skipped_large += 1;
-                }
+                Ok(SingleFileSearch::SkippedLarge) => local.buf.skipped_large += 1,
                 Err(error) => {
                     if opts.signal.is_cancelled() {
                         return WalkState::Quit;
                     }
-                    let mut collected = shared_ref.lock().expect("grep results mutex poisoned");
-                    collected.read_errors += 1;
-                    if collected.first_read_error.is_none() {
-                        collected.first_read_error =
+                    local.buf.read_errors += 1;
+                    if local.buf.first_read_error.is_none() {
+                        local.buf.first_read_error =
                             Some((format_display_path(entry.path(), cwd), error.to_string()));
                     }
                 }
@@ -225,14 +233,9 @@ fn scan_target(
     if opts.signal.is_cancelled() {
         return Err(error_result(ABORTED_MESSAGE));
     }
-    let collected = shared.into_inner().expect("grep results mutex poisoned");
-    Ok(ScanOutcome {
-        hits: collected.hits,
-        read_errors: collected.read_errors,
-        first_read_error: collected.first_read_error,
-        skipped_large: collected.skipped_large,
-        stopped_early: stop_flag.load(Ordering::Relaxed),
-    })
+    let mut collected = shared.into_inner().expect("grep results mutex poisoned");
+    collected.stopped_early = stop_flag.load(Ordering::Relaxed);
+    Ok(collected)
 }
 
 fn scan_single_target(
@@ -242,37 +245,26 @@ fn scan_single_target(
     cwd: &Path,
 ) -> Result<ScanOutcome, ToolExecution> {
     let mut searcher = build_searcher(opts.context_lines);
-    let mut hits = Vec::new();
+    let mut outcome = ScanOutcome::default();
+    let shown = args
+        .path
+        .as_deref()
+        .map_or_else(|| Cow::Owned(format_display_path(search_path, cwd)), Cow::Borrowed);
     match search_single_file(&mut searcher, opts, search_path, cwd) {
-        Ok(SingleFileSearch::Hit(hit)) => hits.push(hit),
+        Ok(SingleFileSearch::Hit(hit)) => outcome.hits.push(hit),
         Ok(SingleFileSearch::NoMatch) => {}
         Ok(SingleFileSearch::SkippedLarge) => {
-            let shown = args
-                .path
-                .as_deref()
-                .map_or_else(|| Cow::Owned(format_display_path(search_path, cwd)), Cow::Borrowed);
             return Err(error_result(format!(
                 "Could not search file: {shown}. file exceeds 32 MiB search limit"
             )));
         }
-        Err(error) => {
-            if opts.signal.is_cancelled() {
-                return Err(error_result(ABORTED_MESSAGE));
-            }
-            let shown = args
-                .path
-                .as_deref()
-                .map_or_else(|| Cow::Owned(format_display_path(search_path, cwd)), Cow::Borrowed);
-            return Err(error_result(format!("Could not search file: {shown}. {error}")));
+        Err(error) if opts.signal.is_cancelled() => {
+            let _ = error;
+            return Err(error_result(ABORTED_MESSAGE));
         }
+        Err(error) => return Err(error_result(format!("Could not search file: {shown}. {error}"))),
     }
-    Ok(ScanOutcome {
-        hits,
-        read_errors: 0,
-        first_read_error: None,
-        skipped_large: 0,
-        stopped_early: false,
-    })
+    Ok(outcome)
 }
 
 fn empty_scan_result(scanned: &ScanOutcome) -> ToolExecution {
@@ -324,7 +316,6 @@ fn render_hits(
         hit_byte_limit: false,
         remaining_files: Vec::new(),
     };
-
     for (file_idx, hit) in file_hits.iter().enumerate() {
         if rendered.emitted_units >= limit {
             rendered.hit_match_limit = true;
@@ -332,15 +323,23 @@ fn render_hits(
             break;
         }
         let stopped = match mode {
-            GrepOutputMode::FilesWithMatches => {
-                render_single_line_hit(&hit.display, file_hits, file_idx, mode, &mut rendered)
-            }
-            GrepOutputMode::Count => {
-                let line = format!("{}:{}", hit.display, hit.match_count);
-                render_single_line_hit(&line, file_hits, file_idx, mode, &mut rendered)
+            GrepOutputMode::FilesWithMatches | GrepOutputMode::Count => {
+                let line = if mode == GrepOutputMode::Count {
+                    Cow::Owned(format!("{}:{}", hit.display, hit.match_count))
+                } else {
+                    Cow::Borrowed(hit.display.as_str())
+                };
+                if !push_bounded_line(&mut rendered.output, &line, GREP_MAX_BYTES) {
+                    rendered.hit_byte_limit = true;
+                    push_remaining_files(&mut rendered.remaining_files, &file_hits[file_idx..], mode);
+                    true
+                } else {
+                    rendered.emitted_units += 1;
+                    false
+                }
             }
             GrepOutputMode::Content => {
-                render_content_hit(hit, &file_hits[file_idx + 1..], context_lines, limit, &mut rendered)
+                render_content_hit(&file_hits[file_idx..], context_lines, limit, &mut rendered)
             }
         };
         if stopped {
@@ -350,61 +349,36 @@ fn render_hits(
     rendered
 }
 
-fn render_single_line_hit(
-    line: &str,
-    file_hits: &[FileHit],
-    file_idx: usize,
-    mode: GrepOutputMode,
-    rendered: &mut RenderedHits,
-) -> bool {
-    if !push_grep_line(&mut rendered.output, line) {
-        rendered.hit_byte_limit = true;
-        push_remaining_files(&mut rendered.remaining_files, &file_hits[file_idx..], mode);
-        return true;
-    }
-    rendered.emitted_units += 1;
-    false
-}
-
 fn render_content_hit(
-    hit: &FileHit,
-    trailing_hits: &[FileHit],
+    hits: &[FileHit],
     context_lines: usize,
     limit: usize,
     rendered: &mut RenderedHits,
 ) -> bool {
+    let (hit, trailing_hits) = (&hits[0], &hits[1..]);
     let saved_len = rendered.output.len();
-    let header = format!("{}:", hit.display);
-    if !push_grep_line(&mut rendered.output, &header) {
+    let header_sep = usize::from(saved_len > 0);
+    if saved_len + header_sep + hit.display.len() + 1 > GREP_MAX_BYTES {
         rendered.hit_byte_limit = true;
-        rendered.remaining_files.push((
-            hit.display.clone(),
-            hit.match_count,
-            hit.hit_limit || hit.hit_byte_limit,
-        ));
-        push_remaining_files(&mut rendered.remaining_files, trailing_hits, GrepOutputMode::Content);
+        push_remaining_files(&mut rendered.remaining_files, hits, GrepOutputMode::Content);
         return true;
     }
-    let mut file_hit_limit = false;
-    let mut remaining_after = 0usize;
-    let mut emitted_in_file = 0usize;
+    if header_sep > 0 {
+        rendered.output.push('\n');
+    }
+    let _ = write!(rendered.output, "{}:", hit.display);
+    let (mut file_hit_limit, mut remaining_after, mut emitted_in_file) = (false, 0usize, 0usize);
     for entry in &hit.entries {
-        if file_hit_limit {
-            if !entry.is_after_context || remaining_after == 0 {
-                break;
-            }
-            if !push_grep_line(&mut rendered.output, &entry.text) {
-                rendered.hit_byte_limit = true;
-                break;
-            }
-            remaining_after -= 1;
-            continue;
+        if file_hit_limit && (!entry.is_after_context || remaining_after == 0) {
+            break;
         }
-        if !push_grep_line(&mut rendered.output, &entry.text) {
+        if !push_bounded_line(&mut rendered.output, &entry.text, GREP_MAX_BYTES) {
             rendered.hit_byte_limit = true;
             break;
         }
-        if entry.is_match {
+        if file_hit_limit {
+            remaining_after -= 1;
+        } else if entry.is_match {
             rendered.emitted_units += 1;
             emitted_in_file += 1;
             if rendered.emitted_units >= limit {
@@ -417,20 +391,15 @@ fn render_content_hit(
             }
         }
     }
-    if !rendered.hit_match_limit && hit.hit_byte_limit {
-        rendered.hit_byte_limit = true;
-    }
+    rendered.hit_byte_limit |= !rendered.hit_match_limit && hit.hit_byte_limit;
     if rendered.hit_byte_limit && emitted_in_file == 0 {
         rendered.output.truncate(saved_len);
     }
     if rendered.hit_byte_limit || rendered.hit_match_limit {
         let unemitted = hit.match_count.saturating_sub(emitted_in_file);
-        if unemitted > 0 || hit.hit_limit || hit.hit_byte_limit {
-            rendered.remaining_files.push((
-                hit.display.clone(),
-                unemitted,
-                hit.hit_limit || hit.hit_byte_limit,
-            ));
+        let capped = hit.hit_limit || hit.hit_byte_limit;
+        if unemitted > 0 || capped {
+            rendered.remaining_files.push((hit.display.clone(), unemitted, capped));
         }
         push_remaining_files(&mut rendered.remaining_files, trailing_hits, GrepOutputMode::Content);
         return true;
@@ -444,20 +413,22 @@ fn append_result_notes(
     mode: GrepOutputMode,
     limit: usize,
 ) {
-    let remaining_summary = format_remaining_summary(&rendered.remaining_files, mode);
     let output = &mut rendered.output;
-    if rendered.hit_byte_limit {
-        let _ = write!(
-            output,
-            "\n\n[Output truncated at {}KB after {} matches.{remaining_summary} Narrow the path or glob filter.]",
-            GREP_MAX_BYTES / 1024,
-            rendered.emitted_units
-        );
-    } else if rendered.hit_match_limit {
-        let _ = write!(
-            output,
-            "\n\n[Stopped at match limit ({limit}).{remaining_summary} Narrow the path or glob filter, or increase limit.]"
-        );
+    if rendered.hit_byte_limit || rendered.hit_match_limit {
+        let rest = format_remaining_summary(&rendered.remaining_files, mode);
+        if rendered.hit_byte_limit {
+            let _ = write!(
+                output,
+                "\n\n[Output truncated at {}KB after {} matches.{rest} Narrow the path or glob filter.]",
+                GREP_MAX_BYTES / 1024,
+                rendered.emitted_units
+            );
+        } else {
+            let _ = write!(
+                output,
+                "\n\n[Stopped at match limit ({limit}).{rest} Narrow the path or glob filter, or increase limit.]"
+            );
+        }
     }
     if scanned.stopped_early {
         let _ = write!(
@@ -497,9 +468,6 @@ fn build_matcher(args: &GrepArgs) -> Result<grep_regex::RegexMatcher, grep_regex
     }
 }
 
-const MAX_SEARCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const SEARCHER_HEAP_LIMIT_BYTES: usize = 16 * 1024 * 1024;
-
 fn build_searcher(context_lines: usize) -> Searcher {
     SearcherBuilder::new()
         .binary_detection(BinaryDetection::quit(b'\x00'))
@@ -518,6 +486,7 @@ struct ContentEntry {
     is_after_context: bool,
 }
 
+#[derive(Default)]
 struct FileHit {
     display: String,
     match_count: usize,
@@ -530,37 +499,25 @@ fn format_remaining_summary(remaining: &[(String, usize, bool)], mode: GrepOutpu
     if remaining.is_empty() {
         return String::new();
     }
-    let shown: Vec<String> = remaining
-        .iter()
-        .take(MAX_SUMMARY_FILES)
-        .map(|(path, count, more)| {
-            if mode == GrepOutputMode::FilesWithMatches {
-                path.clone()
-            } else if *more {
-                if *count > 0 {
-                    format!("{path} ({count}+)")
-                } else {
-                    format!("{path} (+)")
-                }
-            } else {
-                format!("{path} ({count})")
-            }
-        })
-        .collect();
-    let extra = remaining.len().saturating_sub(MAX_SUMMARY_FILES);
-    if extra > 0 {
-        format!(" Remaining: {}, +{extra} more files.", shown.join(", "))
-    } else {
-        format!(" Remaining: {}.", shown.join(", "))
+    let mut out = String::from(" Remaining: ");
+    for (idx, (path, count, more)) in remaining.iter().take(MAX_SUMMARY_FILES).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = match (mode, *more, *count > 0) {
+            (GrepOutputMode::FilesWithMatches, _, _) => out.write_str(path),
+            (_, true, true) => write!(out, "{path} ({count}+)"),
+            (_, true, false) => write!(out, "{path} (+)"),
+            (_, false, _) => write!(out, "{path} ({count})"),
+        };
     }
-}
-
-#[derive(Default)]
-struct CollectedSearch {
-    hits: Vec<FileHit>,
-    read_errors: usize,
-    first_read_error: Option<(String, String)>,
-    skipped_large: usize,
+    match remaining.len().saturating_sub(MAX_SUMMARY_FILES) {
+        0 => out.push('.'),
+        extra => {
+            let _ = write!(out, ", +{extra} more files.");
+        }
+    }
+    out
 }
 
 enum SingleFileSearch {
@@ -606,11 +563,8 @@ fn search_single_file(
     }
     let mut sink = FileSink {
         opts,
-        entries: Vec::new(),
+        hit: FileHit::default(),
         bytes: 0,
-        match_count: 0,
-        hit_limit: false,
-        hit_byte_limit: false,
         remaining_after: 0,
     };
     searcher.search_reader(
@@ -618,37 +572,29 @@ fn search_single_file(
         CancellableReader { inner: file, signal: opts.signal },
         &mut sink,
     )?;
-    if sink.match_count == 0 && !sink.hit_byte_limit {
+    if sink.hit.match_count == 0 && !sink.hit.hit_byte_limit {
         return Ok(SingleFileSearch::NoMatch);
     }
-    Ok(SingleFileSearch::Hit(FileHit {
-        display: format_display_path(path, cwd),
-        match_count: sink.match_count,
-        entries: sink.entries,
-        hit_limit: sink.hit_limit,
-        hit_byte_limit: sink.hit_byte_limit,
-    }))
+    sink.hit.display = format_display_path(path, cwd);
+    Ok(SingleFileSearch::Hit(sink.hit))
 }
 
 struct FileSink<'a> {
     opts: &'a FileSearchOpts<'a>,
-    entries: Vec<ContentEntry>,
+    hit: FileHit,
     bytes: usize,
-    match_count: usize,
-    hit_limit: bool,
-    hit_byte_limit: bool,
     remaining_after: usize,
 }
 
 impl FileSink<'_> {
     fn push_entry(&mut self, text: String, is_match: bool, is_after_context: bool) -> bool {
-        let extra = text.len() + usize::from(!self.entries.is_empty());
+        let extra = text.len() + usize::from(!self.hit.entries.is_empty());
         if self.bytes + extra > GREP_MAX_BYTES {
-            self.hit_byte_limit = true;
+            self.hit.hit_byte_limit = true;
             return false;
         }
         self.bytes += extra;
-        self.entries.push(ContentEntry { text, is_match, is_after_context });
+        self.hit.entries.push(ContentEntry { text, is_match, is_after_context });
         true
     }
 }
@@ -663,28 +609,32 @@ impl Sink for FileSink<'_> {
         let raw = mat.bytes().strip_suffix(b"\n").unwrap_or(mat.bytes());
         match self.opts.mode {
             GrepOutputMode::FilesWithMatches => {
-                self.match_count = 1;
+                self.hit.match_count = 1;
                 return Ok(false);
             }
             GrepOutputMode::Count => {
-                self.match_count += raw.split(|byte| *byte == b'\n').count();
+                self.hit.match_count += memchr::memchr_iter(b'\n', raw).count() + 1;
                 return Ok(true);
             }
             GrepOutputMode::Content => {}
         }
-        if self.hit_limit {
+        if self.hit.hit_limit {
             return Ok(false);
         }
         let start_line = mat.line_number().unwrap_or(0);
         for (offset, segment) in raw.split(|byte| *byte == b'\n').enumerate() {
-            let line_no = start_line.saturating_add(offset as u64);
-            let formatted = format!("  {line_no}: {}", format_matched_line_bytes(segment, self.opts.matcher));
+            let formatted = format_sink_line(
+                start_line.saturating_add(offset as u64),
+                ':',
+                segment,
+                Some(self.opts.matcher),
+            );
             if !self.push_entry(formatted, true, false) {
                 return Ok(false);
             }
-            self.match_count += 1;
-            if self.match_count >= self.opts.match_limit {
-                self.hit_limit = true;
+            self.hit.match_count += 1;
+            if self.hit.match_count >= self.opts.match_limit {
+                self.hit.hit_limit = true;
                 self.remaining_after = self.opts.context_lines;
                 return Ok(self.opts.context_lines > 0);
             }
@@ -697,14 +647,14 @@ impl Sink for FileSink<'_> {
             return Ok(false);
         }
         let is_after = *ctx.kind() == SinkContextKind::After;
-        if self.hit_limit && (!is_after || self.remaining_after == 0) {
+        if self.hit.hit_limit && (!is_after || self.remaining_after == 0) {
             return Ok(false);
         }
-        let formatted = format!("  {}- {}", ctx.line_number().unwrap_or(0), format_line_bytes(ctx.bytes()));
+        let formatted = format_sink_line(ctx.line_number().unwrap_or(0), '-', ctx.bytes(), None);
         if !self.push_entry(formatted, false, is_after) {
             return Ok(false);
         }
-        if self.hit_limit {
+        if self.hit.hit_limit {
             self.remaining_after -= 1;
             return Ok(self.remaining_after > 0);
         }
@@ -712,50 +662,65 @@ impl Sink for FileSink<'_> {
     }
 
     fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, Self::Error> {
-        if self.opts.signal.is_cancelled() || self.opts.mode != GrepOutputMode::Content || self.hit_limit {
+        if self.opts.signal.is_cancelled() || self.opts.mode != GrepOutputMode::Content || self.hit.hit_limit
+        {
             return Ok(false);
         }
         Ok(self.opts.context_lines == 0
-            || self.entries.is_empty()
+            || self.hit.entries.is_empty()
             || self.push_entry("--".to_owned(), false, false))
     }
 }
 
-fn format_matched_line_bytes<'a>(raw: &'a [u8], matcher: &grep_regex::RegexMatcher) -> Cow<'a, str> {
+fn format_sink_line(
+    line_no: u64,
+    sep: char,
+    raw: &[u8],
+    matcher: Option<&grep_regex::RegexMatcher>,
+) -> String {
+    let mut formatted = String::with_capacity(raw.len().min(MAX_LINE_CHARS * 4) + 24);
+    let _ = write!(formatted, "  {line_no}{sep} ");
+    write_line_bytes(&mut formatted, raw, matcher);
+    formatted
+}
+
+fn write_line_bytes(out: &mut String, raw: &[u8], matcher: Option<&grep_regex::RegexMatcher>) {
     let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
-    let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
-    let text = String::from_utf8_lossy(stripped);
-    let char_count = text.chars().count();
-    if char_count <= MAX_LINE_CHARS {
-        return text;
+    let text = String::from_utf8_lossy(stripped.strip_suffix(b"\r").unwrap_or(stripped));
+    if text.len() <= MAX_LINE_CHARS {
+        out.push_str(&text);
+        return;
     }
-    let match_char_mid =
-        grep_matcher::Matcher::find(matcher, text.as_bytes()).ok().flatten().map_or(0, |m| {
-            let start = text.floor_char_boundary(m.start().min(text.len()));
-            let end = text.floor_char_boundary(m.end().min(text.len()));
-            let start_c = text[..start].chars().count();
-            let end_c = text[..end].chars().count();
-            start_c.saturating_add(end_c) / 2
+    let match_bounds = matcher
+        .and_then(|m| grep_matcher::Matcher::find(m, text.as_bytes()).ok().flatten())
+        .map(|m| {
+            (
+                text.floor_char_boundary(m.start().min(text.len())),
+                text.floor_char_boundary(m.end().min(text.len())),
+            )
         });
-    let start_c = match_char_mid
+    let (mut char_count, mut ms_c, mut me_c) = (0usize, 0usize, 0usize);
+    for (bi, _) in text.char_indices() {
+        if let Some((ms, me)) = match_bounds {
+            ms_c += usize::from(bi < ms);
+            me_c += usize::from(bi < me);
+        }
+        char_count += 1;
+    }
+    if char_count <= MAX_LINE_CHARS {
+        out.push_str(&text);
+        return;
+    }
+    let start_c = match_bounds
+        .map_or(0, |_| ms_c.saturating_add(me_c) / 2)
         .saturating_sub(MAX_LINE_CHARS / 2)
         .min(char_count.saturating_sub(MAX_LINE_CHARS));
     let end_c = (start_c + MAX_LINE_CHARS).min(char_count);
-    let start_b = text.char_indices().nth(start_c).map_or(0, |(b, _)| b);
-    let end_b = text.char_indices().nth(end_c).map_or(text.len(), |(b, _)| b);
-    let lead = if start_c > 0 { "..." } else { "" };
-    let trail = if end_c < char_count { "..." } else { "" };
-    Cow::Owned(format!("{lead}{}{trail} [clipped, {char_count} chars total]", &text[start_b..end_b]))
-}
-
-fn format_line_bytes(raw: &[u8]) -> Cow<'_, str> {
-    let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
-    let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
-    let text = String::from_utf8_lossy(stripped);
-    let char_count = text.chars().count();
-    if char_count <= MAX_LINE_CHARS {
-        return text;
-    }
-    let byte_idx = text.char_indices().nth(MAX_LINE_CHARS).map_or(text.len(), |(b, _)| b);
-    Cow::Owned(format!("{}... [clipped, {char_count} chars total]", &text[..byte_idx]))
+    let start_b = text.char_indices().nth(start_c).map_or(0, |(bi, _)| bi);
+    let end_b = text[start_b..]
+        .char_indices()
+        .nth(end_c - start_c)
+        .map_or(text.len(), |(rel, _)| start_b + rel);
+    let (lead, trail) = (if start_c > 0 { "..." } else { "" }, if end_c < char_count { "..." } else { "" });
+    let _ = write!(out, "{lead}{}{trail} [clipped, {char_count} chars total]", &text[start_b..end_b]);
 }

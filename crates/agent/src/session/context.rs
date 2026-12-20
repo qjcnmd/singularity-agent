@@ -94,6 +94,36 @@ pub(super) fn iter_paired_entries<'a>(
     }
 }
 
+const INLINE_CALL_LIMIT: usize = 8;
+
+enum CallLookup<'a> {
+    Inline(&'a [ContentBlock]),
+    Map(HashMap<&'a str, &'a ModelToolCall>),
+}
+
+impl<'a> CallLookup<'a> {
+    fn from_message(message: &'a Message) -> Option<Self> {
+        let mut count = 0usize;
+        for _ in message.tool_calls() {
+            count += 1;
+            if count > INLINE_CALL_LIMIT {
+                return Some(Self::Map(message.tool_calls().map(|c| (c.tool_call_id.as_str(), c)).collect()));
+            }
+        }
+        (count > 0).then(|| Self::Inline(message.content()))
+    }
+
+    fn find(&self, tool_call_id: &str) -> Option<&'a ModelToolCall> {
+        match self {
+            Self::Inline(blocks) => blocks.iter().rev().find_map(|block| match block {
+                ContentBlock::ToolCall(call) if call.tool_call_id == tool_call_id => Some(call),
+                _ => None,
+            }),
+            Self::Map(map) => map.get(tool_call_id).copied(),
+        }
+    }
+}
+
 impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, I> {
     type Item = PairedEntry<'a>;
 
@@ -107,11 +137,9 @@ impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, 
         let Some(ContextEntry::Message(message @ Message::Assistant { .. }, _)) = context_entry(entry) else {
             return Some(PairedEntry::Single(entry));
         };
-        let call_map: HashMap<&str, &ModelToolCall> =
-            message.tool_calls().map(|call| (call.tool_call_id.as_str(), call)).collect();
-        if call_map.is_empty() {
+        let Some(calls) = CallLookup::from_message(message) else {
             return Some(PairedEntry::Single(entry));
-        }
+        };
         let mut results = Vec::new();
         while let Some(&next_entry) = self.remaining.peek() {
             match context_entry(next_entry) {
@@ -128,7 +156,7 @@ impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, 
                         message: result_msg,
                         tool_call_id: tool_call_id.as_str(),
                         is_error: *is_error,
-                        call: call_map.get(tool_call_id.as_str()).copied(),
+                        call: calls.find(tool_call_id.as_str()),
                     });
                 }
                 Some(_) => break,
@@ -143,7 +171,7 @@ impl<'a, I: Iterator<Item = &'a SessionEntry>> Iterator for PairedEntryIter<'a, 
 }
 
 pub(crate) fn project_messages(entries: &[&SessionEntry], cleared: &HashSet<&str>) -> Vec<Message> {
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(entries.len());
     for item in iter_paired_entries(entries.iter().copied()) {
         match item {
             PairedEntry::Single(entry) => messages.push(model_message(entry, None, cleared)),
@@ -152,14 +180,13 @@ pub(crate) fn project_messages(entries: &[&SessionEntry], cleared: &HashSet<&str
                 let mut by_call_id: HashMap<&str, &SessionEntry> =
                     results.into_iter().map(|r| (r.tool_call_id, r.entry)).collect();
                 for call in assistant_message.tool_calls() {
-                    messages.push(if let Some(entry) = by_call_id.remove(call.tool_call_id.as_str()) {
-                        model_message(entry, Some(call), cleared)
-                    } else {
-                        Message::ToolResult {
+                    messages.push(match by_call_id.remove(call.tool_call_id.as_str()) {
+                        Some(entry) => model_message(entry, Some(call), cleared),
+                        None => Message::ToolResult {
                             content: vec![ContentBlock::text(UNKNOWN_TOOL_OUTCOME)],
                             tool_call_id: call.tool_call_id.clone(),
                             is_error: true,
-                        }
+                        },
                     });
                 }
             }
@@ -174,16 +201,25 @@ pub(super) fn context_token_estimate_for(
     target: Option<(&str, &str)>,
     cleared: &HashSet<&str>,
 ) -> u64 {
+    let image_directory = session.image_directory();
+    context_token_estimate_with_dir(entries, &image_directory, target, cleared)
+}
+
+pub(super) fn context_token_estimate_with_dir(
+    entries: &[&SessionEntry],
+    image_directory: &std::path::Path,
+    target: Option<(&str, &str)>,
+    cleared: &HashSet<&str>,
+) -> u64 {
     let mut tokens = 0u64;
     let mut missing_results = 0u64;
-    let image_directory = session.image_directory();
     for item in iter_paired_entries(entries.iter().copied()) {
         match item {
             PairedEntry::Single(entry) => {
                 tokens = tokens.saturating_add(entry_token_estimate_for(
                     entry,
                     None,
-                    &image_directory,
+                    image_directory,
                     target,
                     cleared,
                 ));
@@ -192,25 +228,30 @@ pub(super) fn context_token_estimate_for(
                 tokens = tokens.saturating_add(entry_token_estimate_for(
                     assistant,
                     None,
-                    &image_directory,
+                    image_directory,
                     target,
                     cleared,
                 ));
-                let mut matched_ids = HashSet::new();
-                for res in &results {
+                let mut matched_ids = (results.len() > INLINE_CALL_LIMIT).then(HashSet::new);
+                let mut matched_count = 0usize;
+                for (idx, res) in results.iter().enumerate() {
                     tokens = tokens.saturating_add(entry_token_estimate_for(
                         res.entry,
                         res.call,
-                        &image_directory,
+                        image_directory,
                         target,
                         cleared,
                     ));
                     if res.call.is_some() {
-                        matched_ids.insert(res.tool_call_id);
+                        let is_new = match &mut matched_ids {
+                            Some(set) => set.insert(res.tool_call_id),
+                            None => !results[..idx].iter().any(|prev| prev.tool_call_id == res.tool_call_id),
+                        };
+                        matched_count += usize::from(is_new);
                     }
                 }
                 let calls = assistant_message.tool_calls().count();
-                let missing = u64::try_from(calls.saturating_sub(matched_ids.len())).unwrap_or(u64::MAX);
+                let missing = u64::try_from(calls.saturating_sub(matched_count)).unwrap_or(u64::MAX);
                 missing_results = missing_results.saturating_add(missing);
             }
         }
@@ -254,7 +295,7 @@ pub(super) fn message_with_captions_tokens(
     tokens
 }
 
-fn entry_token_estimate_for(
+pub(super) fn entry_token_estimate_for(
     entry: &SessionEntry,
     call: Option<&ModelToolCall>,
     image_directory: &std::path::Path,
@@ -344,7 +385,7 @@ fn latest_reply_usage<'a>(
     if usage.input_tokens == 0 {
         return None;
     }
-    let reply_pos = entries.iter().position(|e| e.id() == id).expect("latest assistant in active context");
+    let reply_pos = entries.iter().rposition(|e| e.id() == id).expect("latest assistant in active context");
     let id_pair = (obs.provider.as_str(), obs.model.as_str());
     let tail = context_token_estimate_for(&entries[reply_pos + 1..], session, Some(id_pair), cleared);
     Some((id_pair.0, id_pair.1, usage.total_tokens, tail, obs.definition_tokens))

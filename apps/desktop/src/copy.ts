@@ -2,6 +2,7 @@ import type { ContextGroup, SessionPhase, ToolStatus, TurnStatus, Workspace } fr
 import { pathBaseName } from './workspace'
 
 export const CONTEXT_GROUP_ORDER = ['instructions', 'tools', 'skills', 'mcp'] as const satisfies readonly ContextGroup[]
+export const CONTEXT_GROUP_LABELS: Record<ContextGroup, string> = { instructions: '指令', tools: '工具', skills: '技能', mcp: 'MCP' }
 
 export function workspaceName(workspace: Workspace): string {
   return pathBaseName(workspace.root)

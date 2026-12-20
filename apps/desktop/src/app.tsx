@@ -13,6 +13,7 @@ const RightInspector = lazy(() => import('./components/RightRail').then(module =
 
 import { hasInlineActionError, useAppStore, appStore } from './appStore'
 import { buildHistoryRows, buildTimeline } from './timeline'
+import { useDismissOnOverlayEscape } from './interactions'
 import { bubbleVariables } from './bubbleColors'
 import { clampFilePanelWidth } from './viewPersistence'
 import { sessionTitles } from './sessionTitle'
@@ -81,17 +82,9 @@ export function App() {
       }
     }
   }, [drawerOpen, compact])
-  useEffect(() => {
-    if (!drawerOpen) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
-      if (document.querySelector(':modal, :popover-open')) return
-      event.preventDefault()
-      setCompactDrawerOpen(false)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [drawerOpen])
+  const handleHideFilePanel = useCallback(() => appStore.setFilePanelHidden(true), [])
+  const handleCloseDrawer = useCallback(() => setCompactDrawerOpen(false), [])
+  useDismissOnOverlayEscape(drawerOpen, handleCloseDrawer)
   const filePanelOpenerRef = useRef<HTMLElement | null>(null)
   const prevFilePanelVisible = useRef(false)
   useLayoutEffect(() => {
@@ -99,50 +92,28 @@ export function App() {
     prevFilePanelVisible.current = filePanelVisible
     if (filePanelVisible && !wasVisible) {
       const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
-      if (active && active !== document.body && !active.closest('.file-panel-shell')) {
-        filePanelOpenerRef.current = active.closest('.inspector-panel')
-          ? document.querySelector<HTMLElement>('.header-panel-toggle')
-          : active
-      } else {
-        filePanelOpenerRef.current = document.querySelector<HTMLElement>('.header-panel-toggle')
-      }
+      filePanelOpenerRef.current = active && active !== document.body && !active.closest('.file-panel-shell, .inspector-panel')
+        ? active
+        : null
       return
     }
     if (!filePanelVisible && wasVisible && !drawerOpen) {
       const active = document.activeElement
       if (!active || active === document.body || active.closest('.file-panel-shell')) {
         const opener = filePanelOpenerRef.current
+        if (!opener) return
         const raf = requestAnimationFrame(() => {
-          const target = opener && opener.isConnected && !opener.closest('[inert], [aria-hidden="true"]')
-            ? opener
-            : document.querySelector<HTMLElement>('.header-panel-toggle')
-          target?.focus({ preventScroll: true })
+          if (opener.isConnected && !opener.closest('[inert], [aria-hidden="true"]')) opener.focus({ preventScroll: true })
         })
         return () => cancelAnimationFrame(raf)
       }
     }
   }, [filePanelVisible, drawerOpen])
-  useEffect(() => {
-    if (!filePanelVisible) return
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Element ? event.target : null
-      if (!target) return
-      if (target.closest('[data-keep-file-panel], .file-panel-shell, .composer-region, .header-actions, .inspector-panel, :modal, :popover-open')) return
-      appStore.setFilePanelHidden(true)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
-      if (document.querySelector(':modal, :popover-open')) return
-      event.preventDefault()
-      appStore.setFilePanelHidden(true)
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [filePanelVisible])
+  useDismissOnOverlayEscape(
+    filePanelVisible,
+    handleHideFilePanel,
+    '[data-keep-file-panel], .file-panel-shell, .composer-region, .header-actions, .inspector-panel, :modal, :popover-open',
+  )
   const clampedFilePanelWidth = clampFilePanelWidth(state.filePanelWidth)
   const sidebarCol = !state.sidebarCollapsed ? state.sidebarWidth : 0
   const style = useMemo(() => ({
@@ -155,8 +126,6 @@ export function App() {
     if (window.innerWidth <= 760) setCompactDrawerOpen(false)
     appStore.setFilePanelHidden(false)
   }, [])
-  const handleHideFilePanel = useCallback(() => appStore.setFilePanelHidden(true), [])
-  const handleCloseDrawer = useCallback(() => setCompactDrawerOpen(false), [])
   const handleResizeFilePanel = useCallback((value: number) => appStore.setFilePanelWidth(value), [])
   const fileResizeHandle = useMemo(
     () => <ResizeSeparator className="file-resize" label="调整文件栏宽度" reversed value={clampedFilePanelWidth} onChange={handleResizeFilePanel} />,

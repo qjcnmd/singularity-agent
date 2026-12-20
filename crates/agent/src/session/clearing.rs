@@ -1,9 +1,13 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use model::{ContentBlock, Message, ModelToolCall};
 use protocol::BuiltinToolName;
 
-use super::context::{ActiveTranscript, PairedEntry, context_token_estimate_for, iter_paired_entries};
+use super::context::{
+    ActiveTranscript, PairedEntry, context_token_estimate_with_dir, entry_token_estimate_for,
+    iter_paired_entries, message_token_estimate_for,
+};
 use super::format::{LedgerRecord, MessageDisplay, Result as SessionResult, SessionEntry};
 use super::ledger::{ProviderAttemptStatus, RequestPurpose};
 use super::manager::{SessionData, SessionManager};
@@ -87,15 +91,58 @@ fn format_cleared_size(bytes: usize) -> String {
     }
 }
 
-fn compact_preview(raw: &str, max_chars: usize) -> String {
-    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+pub(super) fn content_text_len(message: &Message) -> usize {
+    let mut len = 0usize;
+    for block in message.content() {
+        if let ContentBlock::Text { text, .. } = block
+            && !text.is_empty()
+        {
+            if len > 0 {
+                len += 1;
+            }
+            len += text.len();
+        }
     }
+    len
+}
+
+pub(super) fn first_or_joined_text(message: &Message) -> Cow<'_, str> {
+    let mut single: Option<&str> = None;
+    for block in message.content() {
+        if let ContentBlock::Text { text, .. } = block
+            && !text.is_empty()
+        {
+            if single.is_some() {
+                return Cow::Owned(message.content_text());
+            }
+            single = Some(text.as_str());
+        }
+    }
+    Cow::Borrowed(single.unwrap_or(""))
+}
+
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let mut prefix = String::new();
+    let mut count = 0usize;
+    for word in raw.split_whitespace() {
+        if count > 0 {
+            if count == max_chars {
+                prefix.push('…');
+                return prefix;
+            }
+            prefix.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count == max_chars {
+                prefix.push('…');
+                return prefix;
+            }
+            prefix.push(ch);
+            count += 1;
+        }
+    }
+    prefix
 }
 
 fn format_read_range(read_source: Option<protocol::ReadSource>) -> String {
@@ -225,7 +272,7 @@ pub(super) fn cleared_entry_message(
 ) -> Option<Message> {
     match message {
         Message::ToolResult { tool_call_id, is_error, .. } => {
-            let text = message.content_text();
+            let text = first_or_joined_text(message);
             let placeholder = if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(&text) {
                 cleared_skill_placeholder(name, path)
             } else {
@@ -282,21 +329,23 @@ pub(crate) fn is_session_idle_cold(session: &SessionData, now_iso: &str) -> bool
         .is_some_and(|elapsed| elapsed >= IDLE_CLEAR_THRESHOLD_SECS)
 }
 
-fn collect_clearable_candidates<'a>(entries: &[&'a SessionEntry]) -> Vec<(&'a str, &'a Message)> {
-    let mut candidates: Vec<(&str, &Message)> = Vec::new();
+fn collect_clearable_candidates<'a>(
+    entries: &[&'a SessionEntry],
+) -> Vec<(&'a SessionEntry, &'a Message, Option<&'a ModelToolCall>)> {
+    let mut candidates = Vec::new();
     for item in iter_paired_entries(entries.iter().copied()) {
         match item {
-            PairedEntry::Single(SessionEntry::Message { id, message, display, .. })
+            PairedEntry::Single(entry @ SessionEntry::Message { message, display, .. })
                 if is_background_task_notification(message, display.as_ref())
                     || user_injected_skill_bytes(message) > 0 =>
             {
-                candidates.push((id.as_str(), message));
+                candidates.push((entry, message, None));
             }
             PairedEntry::Single(_) => {}
             PairedEntry::ToolBatch { results, .. } => {
                 for res in results {
                     if res.call.is_some_and(|call| is_clearable_tool(&call.tool_name)) {
-                        candidates.push((res.entry.id(), res.message));
+                        candidates.push((res.entry, res.message, res.call));
                     }
                 }
             }
@@ -309,7 +358,7 @@ fn is_large_clearable(message: &Message) -> bool {
     if matches!(message, Message::User { .. }) {
         user_injected_skill_bytes(message) >= CLEAR_MIN_TEXT_BYTES
     } else {
-        message.content_text().len() >= CLEAR_MIN_TEXT_BYTES || message.images().next().is_some()
+        content_text_len(message) >= CLEAR_MIN_TEXT_BYTES || message.images().next().is_some()
     }
 }
 
@@ -321,8 +370,8 @@ pub(crate) fn select_clearable_entry_ids(
     let eligible_end = candidates.len().saturating_sub(KEEP_RECENT_CLEARABLE_RESULTS);
     candidates[..eligible_end]
         .iter()
-        .filter(|(id, message)| !already_cleared.contains(id) && is_large_clearable(message))
-        .map(|(id, _)| (*id).to_owned())
+        .filter(|(entry, message, _)| !already_cleared.contains(entry.id()) && is_large_clearable(message))
+        .map(|(entry, _, _)| entry.id().to_owned())
         .collect()
 }
 
@@ -350,39 +399,48 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
         return Vec::new();
     };
     let already_cleared = cleared_tool_result_ids(session);
-    let current_tokens = context_token_estimate_for(active, session, Some(identity), &already_cleared)
-        .saturating_add(definition_tokens);
+    let image_directory = session.image_directory();
+    let mut current_tokens =
+        context_token_estimate_with_dir(active, &image_directory, Some(identity), &already_cleared)
+            .saturating_add(definition_tokens);
     if current_tokens <= target_input_limit {
         return Vec::new();
     }
-    let mut candidates: Vec<(&str, usize)> = collect_clearable_candidates(&active[last_unit.clone()])
-        .into_iter()
-        .filter(|(id, message)| !already_cleared.contains(id) && is_large_clearable(message))
-        .map(|(id, message)| {
-            let image_weight = message.images().count().saturating_mul(100_000);
-            let weight = if matches!(message, Message::User { .. }) {
-                user_injected_skill_bytes(message)
-            } else {
-                message.content_text().len().saturating_add(image_weight)
-            };
-            (id, weight)
-        })
-        .collect();
-    candidates.sort_by_key(|(_, weight)| std::cmp::Reverse(*weight));
+    let mut candidates: Vec<(&SessionEntry, &Message, Option<&ModelToolCall>, usize)> =
+        collect_clearable_candidates(&active[last_unit.clone()])
+            .into_iter()
+            .filter(|(entry, message, _)| {
+                !already_cleared.contains(entry.id()) && is_large_clearable(message)
+            })
+            .map(|(entry, message, call)| {
+                let image_weight = message.images().count().saturating_mul(100_000);
+                let weight = if matches!(message, Message::User { .. }) {
+                    user_injected_skill_bytes(message)
+                } else {
+                    content_text_len(message).saturating_add(image_weight)
+                };
+                (entry, message, call, weight)
+            })
+            .collect();
+    candidates.sort_by_key(|(_, _, _, weight)| std::cmp::Reverse(*weight));
 
+    let empty_cleared = HashSet::new();
     let mut selected = Vec::new();
     let mut reached_target = false;
-    for (id, _) in candidates {
-        selected.push(id.to_owned());
-        let estimated = estimate_tokens_after_clearing(
-            session,
-            active,
-            identity,
-            definition_tokens,
-            &already_cleared,
-            &selected,
-        );
-        if estimated <= target_input_limit {
+    for (entry, message, call, _) in candidates {
+        selected.push(entry.id().to_owned());
+        let display = match entry {
+            SessionEntry::Message { display, .. } => display.as_ref(),
+            _ => None,
+        };
+        if let Some(cleared_msg) = cleared_entry_message(message, display, call) {
+            let before =
+                entry_token_estimate_for(entry, call, &image_directory, Some(identity), &empty_cleared);
+            let after = message_token_estimate_for(&cleared_msg, Some(identity));
+            let delta = i128::from(after) - i128::from(before);
+            current_tokens = u64::try_from((i128::from(current_tokens) + delta).max(0)).unwrap_or(u64::MAX);
+        }
+        if current_tokens <= target_input_limit {
             reached_target = true;
             break;
         }
@@ -391,19 +449,6 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
         return Vec::new();
     }
     selected
-}
-
-fn estimate_tokens_after_clearing(
-    session: &SessionData,
-    entries: &[&SessionEntry],
-    identity: (&str, &str),
-    definition_tokens: u64,
-    already_cleared: &HashSet<&str>,
-    extra_cleared: &[String],
-) -> u64 {
-    let mut simulated = already_cleared.clone();
-    simulated.extend(extra_cleared.iter().map(String::as_str));
-    context_token_estimate_for(entries, session, Some(identity), &simulated).saturating_add(definition_tokens)
 }
 
 pub(crate) fn clear_idle_tool_results(writer: &mut SessionManager) -> SessionResult<bool> {

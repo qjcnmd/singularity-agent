@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use protocol::{HistoryItem, HistoryMessageRole, ThreadHistory, ToolStatus, TurnEvent, TurnStatus};
 
 #[derive(Default)]
@@ -10,7 +12,7 @@ impl Activity {
         match event {
             TurnEvent::TextDelta { item_id, thinking, delta } => {
                 if let Some(HistoryItem::Message { text, .. } | HistoryItem::Thinking { text, .. }) =
-                    self.items.iter_mut().find(|item| item.id() == item_id)
+                    self.items.iter_mut().rev().find(|item| item.id() == item_id)
                 {
                     text.push_str(delta);
                 } else {
@@ -54,10 +56,12 @@ impl Activity {
             }
             TurnEvent::ToolOutput { item_id, output } => {
                 if let Some(HistoryItem::Tool { result, .. }) =
-                    self.items.iter_mut().find(|item| item.id() == item_id)
+                    self.items.iter_mut().rev().find(|item| item.id() == item_id)
                 {
+                    let mut reused = result.take().map_or_else(String::new, |prev| prev.output);
+                    reused.clone_from(output);
                     *result = Some(protocol::ToolResult {
-                        output: output.clone(),
+                        output: reused,
                         background_task_id: None,
                         images: Vec::new(),
                         read_source: None,
@@ -85,16 +89,28 @@ impl Activity {
         }
         turn.status = TurnStatus::Running;
         turn.stats = None;
-        for item in &mut turn.items {
-            if let HistoryItem::Tool { status, result: None, .. } = item {
+        let active_by_id: HashMap<&str, usize> = if self.items.is_empty() {
+            HashMap::new()
+        } else {
+            self.items.iter().enumerate().map(|(idx, item)| (item.id(), idx)).collect()
+        };
+        let mut matched = vec![false; self.items.len()];
+        for saved in &mut turn.items {
+            if let HistoryItem::Tool { status, result: None, .. } = saved {
                 *status = ToolStatus::Pending;
             }
+            if let Some(&idx) = active_by_id.get(saved.id())
+                && !matched[idx]
+            {
+                matched[idx] = true;
+                if matches!(saved, HistoryItem::Tool { result: None, .. }) {
+                    *saved = self.items[idx].clone();
+                }
+            }
         }
-        for item in &self.items {
-            match turn.items.iter_mut().find(|saved| saved.id() == item.id()) {
-                Some(saved @ HistoryItem::Tool { result: None, .. }) => *saved = item.clone(),
-                Some(_) => {}
-                None => turn.items.push(item.clone()),
+        for (idx, item) in self.items.iter().enumerate() {
+            if !matched[idx] {
+                turn.items.push(item.clone());
             }
         }
     }
@@ -114,7 +130,7 @@ impl Activity {
 }
 
 fn upsert(items: &mut Vec<HistoryItem>, item: HistoryItem) {
-    if let Some(previous) = items.iter_mut().find(|previous| previous.id() == item.id()) {
+    if let Some(previous) = items.iter_mut().rev().find(|previous| previous.id() == item.id()) {
         *previous = item;
     } else {
         items.push(item);

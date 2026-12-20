@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use model::Message;
@@ -43,7 +44,7 @@ struct TrackedFile {
     stamp: FileStamp,
     read_stamp: Option<FileStamp>,
     spans: Vec<(usize, usize)>,
-    last_read_text: Option<String>,
+    last_read_text: Option<Arc<str>>,
     snapshot_seq: u64,
 }
 
@@ -61,27 +62,43 @@ struct TrackerState {
 }
 
 impl TrackerState {
+    fn entry_mut(&mut self, key: String, stamp: FileStamp) -> &mut TrackedFile {
+        let entry = self.files.entry(key).or_insert_with(|| TrackedFile {
+            stamp,
+            read_stamp: None,
+            spans: Vec::new(),
+            last_read_text: None,
+            snapshot_seq: 0,
+        });
+        entry.stamp = stamp;
+        entry
+    }
+
     fn evict_snapshots(&mut self) {
+        let (mut count, mut bytes) = self
+            .files
+            .values()
+            .filter_map(|t| t.last_read_text.as_ref())
+            .fold((0usize, 0usize), |(c, b), t| (c + 1, b + t.len()));
+        let within_cap = |c, b| c <= MAX_SNAPSHOT_FILES && b <= MAX_SNAPSHOT_TOTAL_BYTES;
+        if within_cap(count, bytes) {
+            return;
+        }
         let mut snaps: Vec<(String, u64, usize)> = self
             .files
             .iter()
             .filter_map(|(k, v)| v.last_read_text.as_ref().map(|t| (k.clone(), v.snapshot_seq, t.len())))
             .collect();
-        let mut total_bytes: usize = snaps.iter().map(|(_, _, len)| *len).sum();
-        if snaps.len() <= MAX_SNAPSHOT_FILES && total_bytes <= MAX_SNAPSHOT_TOTAL_BYTES {
-            return;
-        }
         snaps.sort_by_key(|(_, seq, _)| *seq);
-        let mut remaining_count = snaps.len();
         for (key, _, len) in snaps {
-            if remaining_count <= MAX_SNAPSHOT_FILES && total_bytes <= MAX_SNAPSHOT_TOTAL_BYTES {
+            if within_cap(count, bytes) {
                 break;
             }
             if let Some(entry) = self.files.get_mut(&key) {
                 entry.last_read_text = None;
             }
-            remaining_count = remaining_count.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(len);
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(len);
         }
     }
 }
@@ -95,14 +112,7 @@ impl FileReadTracker {
     pub(crate) fn record_metadata(&self, key: String, metadata: &std::fs::Metadata) {
         let stamp = FileStamp::from_metadata(metadata);
         let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        let entry = state.files.entry(key).or_insert_with(|| TrackedFile {
-            stamp,
-            read_stamp: None,
-            spans: Vec::new(),
-            last_read_text: None,
-            snapshot_seq: 0,
-        });
-        entry.stamp = stamp;
+        state.entry_mut(key, stamp);
     }
 
     /// Update the disk stamp after an edit/write and invalidate verbatim read spans
@@ -111,16 +121,45 @@ impl FileReadTracker {
     pub(crate) fn record_edit(&self, key: String, metadata: &std::fs::Metadata) {
         let stamp = FileStamp::from_metadata(metadata);
         let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        let entry = state.files.entry(key).or_insert_with(|| TrackedFile {
-            stamp,
-            read_stamp: None,
-            spans: Vec::new(),
-            last_read_text: None,
-            snapshot_seq: 0,
-        });
-        entry.stamp = stamp;
+        let entry = state.entry_mut(key, stamp);
         entry.read_stamp = None;
         entry.spans.clear();
+    }
+
+    fn record_snapshot(
+        &self,
+        key: String,
+        metadata: &std::fs::Metadata,
+        span: Option<(usize, usize)>,
+        full_text: Option<String>,
+    ) {
+        let stamp = FileStamp::from_metadata(metadata);
+        let mut state = self.state.lock().expect("file read tracker lock poisoned");
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        let entry = state.entry_mut(key, stamp);
+        match span {
+            Some((start_line, end_line)) => {
+                if entry.read_stamp != Some(stamp) {
+                    entry.read_stamp = Some(stamp);
+                    entry.spans.clear();
+                }
+                if !entry.spans.iter().any(|&(s, e)| s <= start_line && end_line <= e) {
+                    entry.spans.push((start_line, end_line));
+                }
+            }
+            None => {
+                entry.read_stamp = Some(stamp);
+                entry.spans.clear();
+            }
+        }
+        if let Some(text) = full_text
+            && text.len() <= MAX_SINGLE_SNAPSHOT_BYTES
+        {
+            entry.last_read_text = Some(Arc::from(text));
+            entry.snapshot_seq = seq;
+            state.evict_snapshots();
+        }
     }
 
     pub(crate) fn record_read_span_and_snapshot(
@@ -131,32 +170,7 @@ impl FileReadTracker {
         end_line: usize,
         full_text: Option<String>,
     ) {
-        let stamp = FileStamp::from_metadata(metadata);
-        let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        state.next_seq = state.next_seq.saturating_add(1);
-        let seq = state.next_seq;
-        let entry = state.files.entry(key).or_insert_with(|| TrackedFile {
-            stamp,
-            read_stamp: Some(stamp),
-            spans: Vec::new(),
-            last_read_text: None,
-            snapshot_seq: 0,
-        });
-        entry.stamp = stamp;
-        if entry.read_stamp != Some(stamp) {
-            entry.read_stamp = Some(stamp);
-            entry.spans.clear();
-        }
-        if !entry.spans.iter().any(|&(s, e)| s <= start_line && end_line <= e) {
-            entry.spans.push((start_line, end_line));
-        }
-        if let Some(text) = full_text
-            && text.len() <= MAX_SINGLE_SNAPSHOT_BYTES
-        {
-            entry.last_read_text = Some(text);
-            entry.snapshot_seq = seq;
-            state.evict_snapshots();
-        }
+        self.record_snapshot(key, metadata, Some((start_line, end_line)), full_text);
     }
 
     /// Record updated snapshot after serving a compact re-read diff, clearing verbatim
@@ -167,27 +181,7 @@ impl FileReadTracker {
         metadata: &std::fs::Metadata,
         full_text: Option<String>,
     ) {
-        let stamp = FileStamp::from_metadata(metadata);
-        let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        state.next_seq = state.next_seq.saturating_add(1);
-        let seq = state.next_seq;
-        let entry = state.files.entry(key).or_insert_with(|| TrackedFile {
-            stamp,
-            read_stamp: Some(stamp),
-            spans: Vec::new(),
-            last_read_text: None,
-            snapshot_seq: 0,
-        });
-        entry.stamp = stamp;
-        entry.read_stamp = Some(stamp);
-        entry.spans.clear();
-        if let Some(text) = full_text
-            && text.len() <= MAX_SINGLE_SNAPSHOT_BYTES
-        {
-            entry.last_read_text = Some(text);
-            entry.snapshot_seq = seq;
-            state.evict_snapshots();
-        }
+        self.record_snapshot(key, metadata, None, full_text);
     }
 
     pub(crate) fn is_span_in_context(
@@ -224,7 +218,7 @@ impl FileReadTracker {
             if tracked.read_stamp == Some(stamp) {
                 return None;
             }
-            tracked.last_read_text.clone()?
+            tracked.last_read_text.as_ref().map(Arc::clone)?
         };
         format_compact_reread_diff(&previous, current_text)
     }
@@ -270,25 +264,10 @@ impl FileReadTracker {
             match message {
                 Message::Assistant { .. } => {
                     for call in message.tool_calls() {
-                        let tracks_file = match BuiltinToolName::from_name(&call.tool_name) {
-                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit) => {
-                                true
-                            }
-                            Some(
-                                BuiltinToolName::Bash
-                                | BuiltinToolName::Grep
-                                | BuiltinToolName::Glob
-                                | BuiltinToolName::Todo
-                                | BuiltinToolName::AskUserQuestion
-                                | BuiltinToolName::Skill
-                                | BuiltinToolName::WebSearch
-                                | BuiltinToolName::WebFetch
-                                | BuiltinToolName::McpSchema
-                                | BuiltinToolName::McpCall,
-                            )
-                            | None => false,
-                        };
-                        if tracks_file {
+                        if matches!(
+                            BuiltinToolName::from_name(&call.tool_name),
+                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit)
+                        ) {
                             call_map.insert(call.tool_call_id.as_str(), &call.arguments);
                         }
                     }
@@ -308,15 +287,10 @@ impl FileReadTracker {
                     let Some(entry_time) = app_core::iso_to_system_time(timestamp) else {
                         continue;
                     };
-                    let resolved = resolve_tool_path(cwd, raw_path);
-                    latest_seen
-                        .entry(resolved)
-                        .and_modify(|prev| {
-                            if entry_time > *prev {
-                                *prev = entry_time;
-                            }
-                        })
-                        .or_insert(entry_time);
+                    let slot = latest_seen.entry(resolve_tool_path(cwd, raw_path)).or_insert(entry_time);
+                    if entry_time > *slot {
+                        *slot = entry_time;
+                    }
                 }
                 _ => {}
             }
@@ -326,10 +300,7 @@ impl FileReadTracker {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(mtime) = meta.modified().ok() else {
+            let Some(mtime) = meta.is_file().then(|| meta.modified().ok()).flatten() else {
                 continue;
             };
             if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
@@ -338,11 +309,10 @@ impl FileReadTracker {
             let Ok(canonical) = path.canonicalize() else {
                 continue;
             };
-            let stamp = FileStamp::from_metadata(&meta);
             hydrated_files.insert(
                 app_core::workspace_key(&canonical),
                 TrackedFile {
-                    stamp,
+                    stamp: FileStamp::from_metadata(&meta),
                     read_stamp: None,
                     spans: Vec::new(),
                     last_read_text: None,
@@ -454,29 +424,35 @@ fn normalize_msys_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn read_opened_text_file(file: File, display_path: &str) -> Result<String, String> {
+pub(super) fn read_opened_text_file(mut file: File, display_path: &str) -> Result<String, String> {
     let metadata = file.metadata().map_err(|error| format!("Could not inspect {display_path}: {error}"))?;
     if !metadata.is_file() {
         return Err(format!("{display_path} is not a regular file"));
     }
-    if metadata.len() > MAX_EDIT_FILE_BYTES {
+    let meta_len = metadata.len();
+    if meta_len > MAX_EDIT_FILE_BYTES {
         return Err(format!("{display_path} exceeds the 20 MB text file limit"));
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let head = reader.fill_buf().map_err(|error| format!("Could not read {display_path}: {error}"))?;
-    if head.contains(&0) {
-        return Err(format!("{display_path} is a binary file, not UTF-8 text"));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).expect("file size is at most 20 MiB"));
-    reader
-        .take(MAX_EDIT_FILE_BYTES + 1)
+    const PROBE_BYTES: usize = 64 * 1024;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta_len).expect("file size is at most 20 MiB"));
+    let head_len = file
+        .by_ref()
+        .take(PROBE_BYTES as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read {display_path}: {error}"))?;
-    if bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
-        return Err(format!("{display_path} exceeds the 20 MB text file limit"));
-    }
-    if bytes.contains(&0) {
+    if memchr::memchr(0, &bytes).is_some() {
         return Err(format!("{display_path} is a binary file, not UTF-8 text"));
+    }
+    if head_len == PROBE_BYTES {
+        file.take(MAX_EDIT_FILE_BYTES + 1 - head_len as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("Could not read {display_path}: {error}"))?;
+        if bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
+            return Err(format!("{display_path} exceeds the 20 MB text file limit"));
+        }
+        if memchr::memchr(0, &bytes[head_len..]).is_some() {
+            return Err(format!("{display_path} is a binary file, not UTF-8 text"));
+        }
     }
     String::from_utf8(bytes).map_err(|error| format!("Could not read {display_path} as UTF-8 text: {error}"))
 }
@@ -486,30 +462,141 @@ struct DiffReport {
     deleted: usize,
     truncated: bool,
     changed_range: Option<(usize, usize)>,
-    patch: String,
+    fuzzy_preview: Option<String>,
     display_output: String,
 }
 
-impl DiffReport {
-    fn diff_stats(&self) -> protocol::DiffStats {
-        protocol::DiffStats {
-            added: u32::try_from(self.added).unwrap_or(u32::MAX),
-            deleted: u32::try_from(self.deleted).unwrap_or(u32::MAX),
-            truncated: self.truncated,
+pub(super) fn normalize_crlf(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    normalize_crlf(app_core::strip_utf8_bom(text))
+}
+
+#[derive(Default)]
+struct FuzzyPreview {
+    text: String,
+    lines: usize,
+    truncated_bytes: bool,
+    remaining_lines: usize,
+}
+
+impl FuzzyPreview {
+    fn push_line(&mut self, line: &str) {
+        if self.lines >= COMPACT_FUZZY_DIFF_LINES || self.truncated_bytes {
+            self.remaining_lines += 1;
+            return;
+        }
+        let sep = usize::from(!self.text.is_empty());
+        if self.text.len() + sep + line.len() > COMPACT_FUZZY_DIFF_BYTES {
+            let budget = COMPACT_FUZZY_DIFF_BYTES.saturating_sub(self.text.len() + sep + '…'.len_utf8());
+            let cut = line.floor_char_boundary(budget);
+            if cut > 0 {
+                if sep > 0 {
+                    self.text.push('\n');
+                }
+                self.text.push_str(&line[..cut]);
+                self.text.push('…');
+            } else {
+                self.remaining_lines += 1;
+            }
+            self.truncated_bytes = true;
+        } else {
+            if sep > 0 {
+                self.text.push('\n');
+            }
+            self.text.push_str(line);
+        }
+        self.lines += 1;
+    }
+
+    fn finish(self, saw_patch_content: bool) -> Option<String> {
+        saw_patch_content.then(|| {
+            let mut msg = String::with_capacity(self.text.len() + 64);
+            msg.push_str("\n[Fuzzy match applied]\n");
+            msg.push_str(&self.text);
+            if self.remaining_lines > 0 {
+                let _ = write!(msg, "\n... ({} more diff lines)", self.remaining_lines);
+            } else if self.truncated_bytes {
+                msg.push_str("\n... (diff preview truncated)");
+            }
+            msg
+        })
+    }
+}
+
+struct DiffLineWriter {
+    line_buf: String,
+    display_output: String,
+    display_lines: usize,
+    truncated: bool,
+    saw_patch_content: bool,
+    fuzzy: Option<FuzzyPreview>,
+}
+
+impl DiffLineWriter {
+    fn new(added: usize, deleted: usize, capture_fuzzy: bool) -> Self {
+        Self {
+            line_buf: String::new(),
+            display_output: format!("+{added} -{deleted}\n"),
+            display_lines: 0,
+            truncated: false,
+            saw_patch_content: false,
+            fuzzy: capture_fuzzy.then(FuzzyPreview::default),
         }
     }
-}
 
-fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
-    let stripped = app_core::strip_utf8_bom(text);
-    if stripped.contains("\r\n") {
-        std::borrow::Cow::Owned(stripped.replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(stripped)
+    fn flush_line(&mut self) -> bool {
+        let line = self.line_buf.strip_suffix('\r').unwrap_or(&self.line_buf);
+        self.saw_patch_content = true;
+        if !self.truncated {
+            if self.display_lines >= COMMAND_MAX_LINES
+                || self.display_output.len() + line.len() + 1 > COMMAND_MAX_BYTES
+            {
+                self.display_output.push_str("[Diff truncated]\n");
+                self.truncated = true;
+            } else {
+                self.display_output.push_str(line);
+                self.display_output.push('\n');
+                self.display_lines += 1;
+            }
+        }
+        if let Some(fuzzy) = &mut self.fuzzy {
+            fuzzy.push_line(line);
+        }
+        self.line_buf.clear();
+        !self.truncated || self.fuzzy.is_some()
+    }
+
+    fn finish(mut self) -> (String, bool, Option<String>) {
+        if !self.line_buf.is_empty() {
+            self.flush_line();
+        }
+        let fuzzy = self.fuzzy.and_then(|preview| preview.finish(self.saw_patch_content));
+        (self.display_output, self.truncated, fuzzy)
     }
 }
 
-fn compute_diff(before: &str, after: &str) -> DiffReport {
+impl fmt::Write for DiffLineWriter {
+    fn write_str(&mut self, mut s: &str) -> fmt::Result {
+        while let Some(pos) = memchr::memchr(b'\n', s.as_bytes()) {
+            self.line_buf.push_str(&s[..pos]);
+            if !self.flush_line() {
+                return Err(fmt::Error);
+            }
+            s = &s[pos + 1..];
+        }
+        self.line_buf.push_str(s);
+        Ok(())
+    }
+}
+
+fn compute_diff(before: &str, after: &str, capture_fuzzy: bool) -> DiffReport {
     let before = normalize_line_endings(before);
     let after = normalize_line_endings(after);
     let diff = TextDiff::from_lines(&*before, &*after);
@@ -542,26 +629,32 @@ fn compute_diff(before: &str, after: &str) -> DiffReport {
         let e = end.clamp(s, max_line);
         (s, e)
     });
-    let patch = diff.unified_diff().context_radius(2).to_string();
-    let summary = format!("+{added} -{deleted}\n");
-    let mut display_output = summary;
-    let mut truncated = false;
-    for (index, line) in patch.lines().enumerate() {
-        if index >= COMMAND_MAX_LINES || display_output.len() + line.len() + 1 > COMMAND_MAX_BYTES {
-            display_output.push_str("[Diff truncated]\n");
-            truncated = true;
-            break;
-        }
-        display_output.push_str(line);
-        display_output.push('\n');
-    }
+    let mut writer = DiffLineWriter::new(added, deleted, capture_fuzzy);
+    let _ = write!(writer, "{}", diff.unified_diff().context_radius(2));
+    let (display_output, truncated, fuzzy_preview) = writer.finish();
     DiffReport {
         added,
         deleted,
         truncated,
         changed_range,
-        patch,
+        fuzzy_preview,
         display_output,
+    }
+}
+
+fn build_diff_execution(message: String, report: DiffReport, file_created: Option<bool>) -> ToolExecution {
+    let stats = protocol::DiffStats {
+        added: u32::try_from(report.added).unwrap_or(u32::MAX),
+        deleted: u32::try_from(report.deleted).unwrap_or(u32::MAX),
+        truncated: report.truncated,
+    };
+    let exec = ToolExecution::text(message).with_display(ToolDisplay {
+        output: report.display_output,
+        background_task_id: None,
+    });
+    match file_created {
+        Some(created) => exec.with_write_outcome(created, stats),
+        None => exec.with_diff_stats(stats),
     }
 }
 
@@ -572,70 +665,30 @@ pub(super) fn format_diff_result(
     after: &str,
     used_fuzzy: bool,
 ) -> ToolExecution {
-    let report = compute_diff(before, after);
-    let range_suffix = match report.changed_range {
-        Some((start, end)) if start == end => format!(", L{start}"),
-        Some((start, end)) => format!(", L{start}-L{end}"),
-        None => String::new(),
-    };
-    let mut message = format!("{verb} {path} (+{} -{} lines{range_suffix}).", report.added, report.deleted);
-    if used_fuzzy && !report.patch.is_empty() {
-        let mut preview = String::new();
-        let mut truncated_bytes = false;
-        let mut remaining_lines = 0usize;
-        for (idx, line) in report.patch.lines().enumerate() {
-            if idx >= COMPACT_FUZZY_DIFF_LINES || truncated_bytes {
-                remaining_lines += 1;
-                continue;
-            }
-            let sep = usize::from(!preview.is_empty());
-            if preview.len() + sep + line.len() > COMPACT_FUZZY_DIFF_BYTES {
-                let budget = COMPACT_FUZZY_DIFF_BYTES.saturating_sub(preview.len() + sep + '…'.len_utf8());
-                let cut = line.floor_char_boundary(budget);
-                if cut > 0 {
-                    if sep > 0 {
-                        preview.push('\n');
-                    }
-                    preview.push_str(&line[..cut]);
-                    preview.push('…');
-                } else {
-                    remaining_lines += 1;
-                }
-                truncated_bytes = true;
-                continue;
-            }
-            if sep > 0 {
-                preview.push('\n');
-            }
-            preview.push_str(line);
+    let report = compute_diff(before, after, used_fuzzy);
+    let mut message = format!("{verb} {path} (+{} -{} lines", report.added, report.deleted);
+    match report.changed_range {
+        Some((start, end)) if start == end => {
+            let _ = write!(message, ", L{start}");
         }
-        message.push_str("\n[Fuzzy match applied]\n");
-        message.push_str(&preview);
-        if remaining_lines > 0 {
-            let _ = write!(message, "\n... ({remaining_lines} more diff lines)");
-        } else if truncated_bytes {
-            message.push_str("\n... (diff preview truncated)");
+        Some((start, end)) => {
+            let _ = write!(message, ", L{start}-L{end}");
         }
+        None => {}
     }
-    ToolExecution::text(message)
-        .with_diff_stats(report.diff_stats())
-        .with_display(ToolDisplay {
-            output: report.display_output,
-            background_task_id: None,
-        })
+    message.push_str(").");
+    if let Some(fuzzy) = &report.fuzzy_preview {
+        message.push_str(fuzzy);
+    }
+    build_diff_execution(message, report, None)
 }
 
 pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
-    let report = compute_diff(before, after);
+    let report = compute_diff(before, after, false);
     let message = if existed {
         format!("Wrote {path} (+{} -{} lines).", report.added, report.deleted)
     } else {
         format!("Created {path} ({} lines, {} bytes).", report.added, after.len())
     };
-    ToolExecution::text(message)
-        .with_write_outcome(!existed, report.diff_stats())
-        .with_display(ToolDisplay {
-            output: report.display_output,
-            background_task_id: None,
-        })
+    build_diff_execution(message, report, Some(!existed))
 }

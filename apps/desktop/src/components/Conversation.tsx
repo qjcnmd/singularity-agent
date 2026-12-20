@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
 import { useReducedMotion } from '../motion'
 import { appStore, useAppStore, type AppState } from '../appStore'
@@ -6,7 +6,7 @@ import { hasRunningBackgroundTask } from '../sessionState'
 import { type TimelineRow } from '../timeline'
 import { TimelineItem } from './TimelineItem'
 import { useConversationAnnotations } from './Annotations'
-import { computeVariableRange, type VirtualRange } from '../virtualList'
+import { computeVariableRange, createRowOffsetCache, type RowOffsetCache, type VirtualRange } from '../virtualList'
 import { defaultAnchor } from '../viewPersistence'
 
 const VIRTUAL_THRESHOLD = 60
@@ -14,15 +14,16 @@ const DEFAULT_ROW_HEIGHT = 110
 const OVERSCAN_PX = 900
 const TAIL_WINDOW = 40
 
-function buildOffsets(items: readonly TimelineRow[], heights: ReadonlyMap<string, number>): number[] {
-  const offsets: number[] = [0]
-  let total = 0
-  for (const item of items) {
-    total += heights.get(item.key) ?? DEFAULT_ROW_HEIGHT
-    offsets.push(total)
-  }
-  return offsets
+function findNearestStableIndex(items: readonly TimelineRow[], index: number): number {
+  let prev = index
+  while (prev >= 0 && !items[prev]?.stable) prev -= 1
+  if (prev >= 0) return prev
+  let next = index + 1
+  while (next < items.length && !items[next]?.stable) next += 1
+  return next
 }
+
+interface MarginCacheEntry { className: string; isFirst: boolean; margin: number }
 
 interface Props {
   state: Pick<AppState, 'selectedSessionId' | 'session' | 'sessionLoad' | 'bootstrap'>
@@ -31,10 +32,32 @@ interface Props {
 
 export function Conversation({ state, items }: Props) {
   const sessionId = state.selectedSessionId
-  const itemIdentity = useMemo(() => items.map((item) => item.key).join('\u0000'), [items])
-  const itemIndices = useMemo(() => new Map(itemIdentity ? itemIdentity.split('\u0000').map((key, index) => [key, index]) : []), [itemIdentity])
-  const currentRows = useRef({ items, itemIndices })
-  currentRows.current = { items, itemIndices }
+  const offsetCacheRef = useRef<RowOffsetCache | null>(null)
+  offsetCacheRef.current ??= createRowOffsetCache()
+  const offsetCache = offsetCacheRef.current
+  const marginCacheRef = useRef<WeakMap<HTMLElement, MarginCacheEntry> | null>(null)
+  marginCacheRef.current ??= new WeakMap()
+  const settledSessionRef = useRef<string | null>(null)
+  const heightsRef = useRef<Map<string, number>>(new Map())
+  const seenKeysRef = useRef<Set<string>>(new Set())
+  const lastScrollHeightRef = useRef<number>(0)
+  const lastTailUserKeyRef = useRef<string | null>(null)
+  const restoredSession = useRef<string | null>(null)
+  if (settledSessionRef.current !== sessionId) {
+    settledSessionRef.current = sessionId
+    heightsRef.current = new Map()
+    offsetCache.reset()
+    marginCacheRef.current = new WeakMap()
+    seenKeysRef.current = new Set(items.map(item => item.key))
+    lastScrollHeightRef.current = 0
+    lastTailUserKeyRef.current = null
+  } else if (seenKeysRef.current.size === 0 && items.length > 0 && restoredSession.current !== sessionId) {
+    seenKeysRef.current = new Set(items.map(item => item.key))
+  }
+  offsetCache.syncItems(items)
+  const itemKeysVersion = offsetCache.version
+  const currentRows = useRef({ items, itemIndices: offsetCache.indices })
+  currentRows.current = { items, itemIndices: offsetCache.indices }
   const surface = useRef<HTMLDivElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const documentNode = useRef<HTMLDivElement>(null)
@@ -50,32 +73,17 @@ export function Conversation({ state, items }: Props) {
     cancelAnimationFrame(anchorFrame.current)
     anchorFrame.current = 0
   }, [])
-  const restoredSession = useRef<string | null>(null)
   const reduced = useReducedMotion()
   const disclosurePause = useRef(0)
   const disclosureTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [awayFromLatest, setAwayFromLatest] = useState(false)
   const virtualized = items.length > VIRTUAL_THRESHOLD
-  const heightsRef = useRef<Map<string, number>>(new Map())
-  const settledSessionRef = useRef<string | null>(null)
-  const seenKeysRef = useRef<Set<string>>(new Set())
-  const lastScrollHeightRef = useRef<number>(0)
-  const lastTailUserKeyRef = useRef<string | null>(null)
   const pushAnimRef = useRef<Animation | null>(null)
-  if (settledSessionRef.current !== sessionId) {
-    settledSessionRef.current = sessionId
-    heightsRef.current = new Map()
-    seenKeysRef.current = new Set(items.map(item => item.key))
-    lastScrollHeightRef.current = 0
-    lastTailUserKeyRef.current = null
-  } else if (seenKeysRef.current.size === 0 && items.length > 0 && restoredSession.current !== sessionId) {
-    seenKeysRef.current = new Set(items.map(item => item.key))
-  }
   const [windowRange, setWindowRange] = useState<VirtualRange>(() => ({
     start: Math.max(0, items.length - TAIL_WINDOW),
     end: items.length,
   }))
-  const offsets = virtualized ? buildOffsets(items, heightsRef.current) : []
+  const offsets = virtualized ? offsetCache.getOffsets(items, heightsRef.current, DEFAULT_ROW_HEIGHT) : []
   const effectiveRange: VirtualRange = virtualized
     ? {
         start: Math.max(0, Math.min(windowRange.start, Math.max(0, items.length - 1))),
@@ -90,45 +98,72 @@ export function Conversation({ state, items }: Props) {
   const syncWindow = useCallback((node: HTMLDivElement) => {
     const { items: list } = currentRows.current
     if (list.length <= VIRTUAL_THRESHOLD) return
-    const nextOffsets = buildOffsets(list, heightsRef.current)
+    const nextOffsets = offsetCache.getOffsets(list, heightsRef.current, DEFAULT_ROW_HEIGHT)
     const latest = appStore.viewportAnchor()
     let next = computeVariableRange(nextOffsets, node.scrollTop, node.clientHeight, OVERSCAN_PX)
     if (latest.mode === 'following') {
       next = { start: Math.min(next.start, Math.max(0, list.length - TAIL_WINDOW)), end: list.length }
     }
     setWindowRange(prev => (prev.start === next.start && prev.end === next.end ? prev : next))
-  }, [])
+  }, [offsetCache])
 
   const measureRenderedRows = useCallback(() => {
     const doc = documentNode.current
     const node = viewport.current
-    if (!doc || !node || currentRows.current.items.length <= VIRTUAL_THRESHOLD) return
+    const marginCache = marginCacheRef.current
+    if (!doc || !node || !marginCache || currentRows.current.items.length <= VIRTUAL_THRESHOLD) return
+    const { itemIndices } = currentRows.current
     const latest = appStore.viewportAnchor()
-    const anchorIdx = latest.mode === 'anchored' ? (currentRows.current.itemIndices.get(latest.anchorItemId) ?? -1) : -1
-    let scrollDelta = 0
-    for (let i = 0; i < doc.children.length; i += 1) {
-      const child = doc.children[i] as HTMLElement
+    const anchorIdx = latest.mode === 'anchored' ? (itemIndices.get(latest.anchorItemId) ?? -1) : -1
+    const children = doc.children
+    const childCount = children.length
+    // Batch DOM geometry reads separately from the single scrollTop write at the end.
+    const measurements: Array<{ key: string; measured: number }> = []
+    const styleMisses: Array<{ child: HTMLElement; className: string; isFirst: boolean; slot: number }> = []
+    for (let i = 0; i < childCount; i += 1) {
+      const child = children[i] as HTMLElement
       const key = child.dataset.itemId
       if (!key) continue
-      const style = getComputedStyle(child)
-      const measured = child.getBoundingClientRect().height
-        + (parseFloat(style.marginTop) || 0)
-        + (parseFloat(style.marginBottom) || 0)
-      if (measured <= 0) continue
-      const prev = heightsRef.current.get(key)
-      if (prev === undefined || Math.abs(prev - measured) > 1) {
-        const idx = currentRows.current.itemIndices.get(key) ?? -1
+      const height = child.getBoundingClientRect().height
+      const className = child.className
+      const isFirst = i === 0
+      const cached = marginCache.get(child)
+      if (cached && cached.className === className && cached.isFirst === isFirst) {
+        measurements.push({ key, measured: height + cached.margin })
+      } else {
+        const slot = measurements.length
+        measurements.push({ key, measured: height })
+        styleMisses.push({ child, className, isFirst, slot })
+      }
+    }
+    for (let i = 0; i < styleMisses.length; i += 1) {
+      const miss = styleMisses[i]
+      if (!miss) continue
+      const style = getComputedStyle(miss.child)
+      const margin = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0)
+      marginCache.set(miss.child, { className: miss.className, isFirst: miss.isFirst, margin })
+      const entry = measurements[miss.slot]
+      if (entry) entry.measured += margin
+    }
+    let scrollDelta = 0
+    for (let i = 0; i < measurements.length; i += 1) {
+      const entry = measurements[i]
+      if (!entry || entry.measured <= 0) continue
+      const prev = heightsRef.current.get(entry.key)
+      if (prev === undefined || Math.abs(prev - entry.measured) > 1) {
+        const idx = itemIndices.get(entry.key) ?? -1
         if (anchorIdx >= 0 && idx >= 0 && idx < anchorIdx) {
-          scrollDelta += measured - (prev ?? DEFAULT_ROW_HEIGHT)
+          scrollDelta += entry.measured - (prev ?? DEFAULT_ROW_HEIGHT)
         }
-        heightsRef.current.set(key, measured)
+        heightsRef.current.set(entry.key, entry.measured)
+        if (idx >= 0) offsetCache.markDirty(idx)
       }
     }
     if (Math.abs(scrollDelta) > 1) {
       node.scrollTop += scrollDelta
       observedTop.current = node.scrollTop
     }
-  }, [])
+  }, [offsetCache])
 
   const ensureMessageVisible = useCallback((messageId: string): boolean => {
     const { items: list } = currentRows.current
@@ -137,17 +172,14 @@ export function Conversation({ state, items }: Props) {
     if (idx < 0) return false
     cancelAnchorScan()
     clearSmoothScroll()
-    let previous = idx
-    while (previous >= 0 && !list[previous]?.stable) previous -= 1
-    let forward = idx + 1
-    if (previous < 0) while (forward < list.length && !list[forward]?.stable) forward += 1
-    const stableIdx = previous >= 0 ? previous : forward < list.length ? forward : idx
+    const found = findNearestStableIndex(list, idx)
+    const stableIdx = found < list.length ? found : idx
     const stable = list[stableIdx]
     if (!stable) return false
     const node = viewport.current
     const offset = node ? node.clientHeight * 0.34 : 0
     appStore.setViewportAnchor({ mode: 'anchored', anchorItemId: stable.key, offset })
-    const nextOffsets = buildOffsets(list, heightsRef.current)
+    const nextOffsets = offsetCache.getOffsets(list, heightsRef.current, DEFAULT_ROW_HEIGHT)
     const next: VirtualRange = {
       start: Math.max(0, Math.min(idx - 15, stableIdx)),
       end: Math.min(list.length, Math.max(idx + 25, stableIdx + 1)),
@@ -158,12 +190,12 @@ export function Conversation({ state, items }: Props) {
       observedTop.current = node.scrollTop
     }
     return true
-  }, [cancelAnchorScan, clearSmoothScroll])
+  }, [cancelAnchorScan, clearSmoothScroll, offsetCache])
 
   useLayoutEffect(() => {
     if (!virtualized) return
     measureRenderedRows()
-  }, [virtualized, visibleIdentity, itemIdentity, measureRenderedRows])
+  }, [virtualized, visibleIdentity, itemKeysVersion, measureRenderedRows])
   useEffect(() => {
     for (const item of visibleItems) seenKeysRef.current.add(item.key)
   }, [visibleItems])
@@ -247,7 +279,7 @@ export function Conversation({ state, items }: Props) {
         )
       }
     }
-  }, [itemIdentity, sessionId, reduced, items])
+  }, [itemKeysVersion, sessionId, reduced, items])
 
   useLayoutEffect(() => {
     const node = viewport.current
@@ -269,7 +301,7 @@ export function Conversation({ state, items }: Props) {
         const { items: list, itemIndices: indices } = currentRows.current
         const anchorIndex = indices.get(latest.anchorItemId)
         if (anchorIndex !== undefined && list.length > VIRTUAL_THRESHOLD) {
-          const nextOffsets = buildOffsets(list, heightsRef.current)
+          const nextOffsets = offsetCache.getOffsets(list, heightsRef.current, DEFAULT_ROW_HEIGHT)
           const next: VirtualRange = { start: Math.max(0, anchorIndex - 15), end: Math.min(list.length, anchorIndex + 25) }
           setWindowRange(prev => (prev.start === next.start && prev.end === next.end ? prev : next))
           node.scrollTop = Math.max(0, (nextOffsets[anchorIndex] ?? 0) - latest.offset)
@@ -316,17 +348,13 @@ export function Conversation({ state, items }: Props) {
       cancelAnimationFrame(resizeRaf)
       clearSmoothScroll()
     }
-  }, [itemIdentity, visibleIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState, clearSmoothScroll])
+  }, [itemKeysVersion, visibleIdentity, sessionId, state.session?.runtime.phase, followLatest, updateScrollState, clearSmoothScroll, offsetCache])
 
   const saveReadingPosition = (node: HTMLDivElement, element: HTMLElement) => {
     const anchorElement = element.closest<HTMLElement>('.activity-card') ?? element
     const { items, itemIndices } = currentRows.current
     const index = itemIndices.get(anchorElement.dataset.itemId ?? '') ?? -1
-    let previous = index
-    while (previous >= 0 && !items[previous]?.stable) previous--
-    let next = index + 1
-    if (previous < 0) while (next < items.length && !items[next]?.stable) next++
-    const stable = items[previous < 0 ? next : previous]
+    const stable = items[findNearestStableIndex(items, index)]
     const target = stable?.key === anchorElement.dataset.itemId ? anchorElement
       : stable && node.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(stable.key)}"]`)
     if (!stable || !target) { appStore.setViewportAnchor(defaultAnchor()); return }
@@ -456,7 +484,7 @@ export function Conversation({ state, items }: Props) {
 
   const { badgeLayer, floatingPopover } = useConversationAnnotations({
     sessionId: state.session ? sessionId : null,
-    itemIdentity,
+    itemKeysVersion,
     visibleIdentity,
     surfaceRef: surface,
     viewportRef: viewport,

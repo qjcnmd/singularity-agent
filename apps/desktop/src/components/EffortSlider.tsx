@@ -116,47 +116,26 @@ function MoonSphere({ ratio }: { ratio: number }) {
   )
 }
 
+const NIGHT_LAYERS = [
+  { key: 'far', stars: BASE_STARS_FAR, mountain: FAR_MOUNTAIN_D, fill: '#1f2c5b88' },
+  { key: 'near', stars: BASE_STARS_NEAR, mountain: NEAR_MOUNTAIN_D, fill: '#0e1836d6' },
+] as const
+
 function NightTrack() {
   return (
     <div className="effort-horizon">
-      <div className="effort-parallax-far">
-        <div className="effort-strip effort-drift-stars-far">
-          {[0, 1, 2].map(tile => BASE_STARS_FAR.map((s, i) => (
-            <em
-              key={`${tile}-${i}`}
-              style={{
-                left: `${tile * TILE + s.x}px`,
-                top: `${s.y}px`,
-                width: `${s.size}px`,
-                height: `${s.size}px`,
-                animationDelay: `${s.delay}s`,
-              }}
-            />
-          )))}
+      {NIGHT_LAYERS.map(layer => (
+        <div key={layer.key} className={`effort-parallax-${layer.key}`}>
+          <div className={`effort-strip effort-drift-stars-${layer.key}`}>
+            {[0, 1, 2].map(tile => layer.stars.map((s, i) => (
+              <em key={`${tile}-${i}`} style={{ left: `${tile * TILE + s.x}px`, top: `${s.y}px`, width: `${s.size}px`, height: `${s.size}px`, animationDelay: `${s.delay}s` }} />
+            )))}
+          </div>
+          <svg className={`effort-strip effort-drift-${layer.key}`} viewBox="0 0 660 21" preserveAspectRatio="none">
+            <path d={layer.mountain} fill={layer.fill} />
+          </svg>
         </div>
-        <svg className="effort-strip effort-drift-far" viewBox="0 0 660 21" preserveAspectRatio="none">
-          <path d={FAR_MOUNTAIN_D} fill="#1f2c5b88" />
-        </svg>
-      </div>
-      <div className="effort-parallax-near">
-        <div className="effort-strip effort-drift-stars-near">
-          {[0, 1, 2].map(tile => BASE_STARS_NEAR.map((s, i) => (
-            <em
-              key={`${tile}-${i}`}
-              style={{
-                left: `${tile * TILE + s.x}px`,
-                top: `${s.y}px`,
-                width: `${s.size}px`,
-                height: `${s.size}px`,
-                animationDelay: `${s.delay}s`,
-              }}
-            />
-          )))}
-        </div>
-        <svg className="effort-strip effort-drift-near" viewBox="0 0 660 21" preserveAspectRatio="none">
-          <path d={NEAR_MOUNTAIN_D} fill="#0e1836d6" />
-        </svg>
-      </div>
+      ))}
     </div>
   )
 }

@@ -35,6 +35,15 @@ CREATE INDEX IF NOT EXISTS entry_children ON entries(session_id, parent_id);
 CREATE INDEX IF NOT EXISTS entry_edits ON entries(session_id, edit_origin_id)
     WHERE edit_origin_id IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS entry_images (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    image_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    attachment_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, image_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS entry_images_entry ON entry_images(entry_id);
+
 CREATE TABLE IF NOT EXISTS search_docs (
     entry_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

@@ -39,17 +39,27 @@ export interface TimelineRow {
 
 const turnRowCache = new WeakMap<ThreadTurn, RawTimelineRow[]>()
 const groupedRowCache = new WeakMap<RawTimelineRow, { sources: RawTimelineRow[]; row: TimelineRow }>()
+const clockFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
 export function buildHistoryRows(turns: ThreadTurn[] | undefined, failureFromRuntime: boolean): RawTimelineRow[] {
-  return turns?.flatMap(turn => {
-    if (failureFromRuntime && turn === turns.at(-1)) return turnRows(turn, true)
+  if (!turns || turns.length === 0) return []
+  const result: RawTimelineRow[] = []
+  const lastIndex = turns.length - 1
+  for (let i = 0; i <= lastIndex; i += 1) {
+    const turn = turns[i]
+    if (turn === undefined) continue
+    if (failureFromRuntime && i === lastIndex) {
+      for (const row of turnRows(turn, true)) result.push(row)
+      continue
+    }
     let cached = turnRowCache.get(turn)
     if (!cached) {
       cached = turnRows(turn, false)
       turnRowCache.set(turn, cached)
     }
-    return cached
-  }) ?? []
+    for (const row of cached) result.push(row)
+  }
+  return result
 }
 
 export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | undefined, runtime: Pick<SessionRuntime, 'failure' | 'pendingQuestion' | 'pendingMessages'> | undefined): TimelineRow[] {
@@ -68,7 +78,7 @@ export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | unde
   }
   if (runtime.pendingMessages.length === 0) return groupActivityRuns(result)
   const savedMessages = new Set(rows.flatMap(row => row.item.type === 'message' && row.item.role === 'user' ? [row.item.id] : []))
-  if (result === rows) result = [...result]
+  if (result === rows) result = rows.slice()
   for (const message of runtime.pendingMessages) {
     if (savedMessages.has(message.itemId)) continue
     result.push({ key: `user:${message.itemId}`, stable: false,
@@ -123,7 +133,7 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
     const sources = rows.slice(start, end)
     const row: TimelineRow = {
       key: `activity:${first.key}`,
-      stable: sources.every(row => row.stable),
+      stable: sources.every(src => src.stable),
       item: {
         type: 'activity_group',
         rows: sources.map(({ key, item }) => ({ key, item: item as ActivityRowItem })),
@@ -185,79 +195,59 @@ export function sessionMetricsItems(stats: SessionModelUsage | null | undefined)
   return items
 }
 
-function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {
-  const edits: TurnFileEdit[] = []
-  for (const item of items) {
-    if (item.type !== 'tool' || getToolSpec(item.name)?.diffOutput !== true) continue
-    if (item.status !== 'completed' || item.result?.isError) continue
-    const args = item.args
-    const rawPath = typeof args === 'object' && args !== null && !Array.isArray(args) && typeof args.path === 'string'
-      ? args.path.trim()
-      : ''
-    if (!rawPath) continue
-    const stats = item.result?.diffStats
-    const added = stats?.added ?? 0
-    const deleted = stats?.deleted ?? 0
-    const created = item.result?.fileCreated === true
-    if (!created && added === 0 && deleted === 0) continue
-    edits.push({ path: rawPath, added, deleted, created })
-  }
-  return edits
-}
-
 function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow[] {
-  const rawItems = mergeAdjacentThinking(turn.items).filter(item =>
-    !(item.type === 'message'
-      && item.role === 'assistant'
-      && item.text.trim() === ''
-      && !item.images?.length
-      && !item.files?.length
-      && item.status !== 'failed'),
-  )
-  const items = rawItems.map((item, index) => (
-    item.type === 'thinking'
-    && item.status === 'running'
-    && index < rawItems.length - 1
-      ? { ...item, status: 'completed' as const }
-      : item
-  ))
-  const turnEdits = turn.status !== 'running' ? extractTurnEdits(turn.items) : []
+  const items: HistoryItem[] = []
+  const turnEdits: TurnFileEdit[] = []
+  let prevRawType: HistoryItem['type'] | undefined
+  for (const item of turn.items) {
+    if (turn.status !== 'running' && item.type === 'tool') {
+      const edit = extractToolEdit(item)
+      if (edit !== null) turnEdits.push(edit)
+    }
+    if (item.type === 'thinking' && prevRawType === 'thinking') {
+      const previous = items.at(-1)
+      if (previous?.type === 'thinking') {
+        const text = previous.text && item.text ? `${previous.text}\n\n${item.text}` : (previous.text || item.text)
+        items[items.length - 1] = { ...previous, status: item.status, text }
+      }
+      continue
+    }
+    prevRawType = item.type
+    if (item.type === 'message' && item.role === 'assistant' && item.text.trim() === ''
+      && !item.images?.length && !item.files?.length && item.status !== 'failed') continue
+    items.push(item)
+  }
+
   const hasTurnChanges = turnEdits.length > 0
   const lastStepIndex = items.findLastIndex(item => item.type !== 'compaction' && item.type !== 'compaction_result')
   const lastStep = lastStepIndex >= 0 ? items[lastStepIndex] : undefined
   const lastAssistant = lastStep?.type === 'message' && lastStep.role === 'assistant' ? lastStep : undefined
   const turnStats = hasModelStats(lastAssistant?.stats)
     ? lastAssistant.stats
-    : hasModelStats(turn.stats)
-      ? turn.stats
-      : undefined
+    : hasModelStats(turn.stats) ? turn.stats : undefined
   const keepAssistantEndTimeInline = !hasTurnChanges && Boolean(lastAssistant?.at)
   const trailingAt = lastAssistant?.at ?? turn.finishedAt
   const hasTrailingEndTime = turn.status !== 'running'
     && !keepAssistantEndTimeInline
     && trailingAt !== undefined
     && (turnStats !== undefined || hasTurnChanges || lastAssistant !== undefined)
-  const hasBottomEndTime = keepAssistantEndTimeInline || hasTrailingEndTime
-  const terminalAt = hasBottomEndTime ? undefined : turn.finishedAt
-  const result: RawTimelineRow[] = items.map((item, index) => {
-    const stripEndTime = index < lastStepIndex || hasTurnChanges
+  const terminalAt = keepAssistantEndTimeInline || hasTrailingEndTime ? undefined : turn.finishedAt
+  const result: RawTimelineRow[] = items.map((raw, i) => {
+    const item = raw.type === 'thinking' && raw.status === 'running' && i < items.length - 1
+      ? { ...raw, status: 'completed' as const } : raw
+    const stripEndTime = i < lastStepIndex || hasTurnChanges
     return {
       key: item.type === 'compaction' || item.type === 'compaction_result'
         ? `compaction:${item.id}`
-        : item.type === 'message' && item.role === 'user'
-          ? `user:${item.id}`
-          : `content:${turn.turnId}:${item.id}`,
+        : item.type === 'message' && item.role === 'user' ? `user:${item.id}` : `content:${turn.turnId}:${item.id}`,
       stable: !('status' in item) || item.status !== 'running' || item.type === 'tool',
-      item: item.type === 'message'
-        && item.role === 'assistant'
+      item: item.type === 'message' && item.role === 'assistant'
         && (item.stats !== undefined || (stripEndTime && item.at !== undefined))
         ? { ...item, stats: undefined, at: stripEndTime ? undefined : item.at } : item,
     }
   })
   const trailingCompactions = result.splice(lastStepIndex + 1)
-  const working = items.some(item =>
-    'status' in item && (item.status === 'running' || item.status === 'pending'),
-  )
+  const working = items.some(item => 'status' in item && (item.status === 'running' || item.status === 'pending'))
   const pushInterruptedTerminal = turn.status === 'interrupted'
   const pushFailedTerminal = turn.status === 'failed' && !hasErrorItem(turn, turn.error) && (turn.error || !failureFromRuntime)
   if (turn.status === 'running' && !working) result.push({ key: `content:${turn.turnId}:typing`, stable: false, item: { type: 'typing' } })
@@ -285,16 +275,19 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
   return result
 }
 
-function mergeAdjacentThinking(items: HistoryItem[]): HistoryItem[] {
-  const merged: HistoryItem[] = []
-  for (const item of items) {
-    const previous = merged.at(-1)
-    if (item.type === 'thinking' && previous?.type === 'thinking') {
-      merged[merged.length - 1] = { ...previous, status: item.status,
-        text: [previous.text, item.text].filter(Boolean).join('\n\n') }
-    } else merged.push(item)
-  }
-  return merged
+function extractToolEdit(item: ToolItem): TurnFileEdit | null {
+  if (getToolSpec(item.name)?.diffOutput !== true) return null
+  if (item.status !== 'completed' || item.result?.isError) return null
+  const args = item.args
+  const rawPath = typeof args === 'object' && args !== null && !Array.isArray(args) && typeof args.path === 'string'
+    ? args.path.trim()
+    : ''
+  if (!rawPath) return null
+  const stats = item.result?.diffStats
+  const added = stats?.added ?? 0
+  const deleted = stats?.deleted ?? 0
+  const created = item.result?.fileCreated === true
+  return created || added !== 0 || deleted !== 0 ? { path: rawPath, added, deleted, created } : null
 }
 
 export function formatTurnDuration(milliseconds: number): string {
@@ -313,8 +306,13 @@ export function compactionResultText(item: Extract<HistoryItem, { type: 'compact
 
 export function formatClock(value: string, includeDate = false): string {
   const date = new Date(value)
-  const clock = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-  return includeDate && date.toDateString() !== new Date().toDateString() ? `${date.getMonth() + 1}/${date.getDate()} ${clock}` : clock
+  const clock = clockFormatter.format(date)
+  if (!includeDate) return clock
+  const now = new Date()
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate()
+  return sameDay ? clock : `${date.getMonth() + 1}/${date.getDate()} ${clock}`
 }
 
 export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = []) {
@@ -338,45 +336,27 @@ export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = [])
 
 export type ActivityIconKind = 'terminal' | 'file' | 'edit' | 'search' | 'question' | 'thinking' | 'steps'
 
+const COMPLETED_SUMMARY_RULES: ReadonlyArray<readonly [ToolActivityCategory, string, string, ActivityIconKind]> = [
+  ['ask', '已询问问题', '已询问问题', 'question'],
+  ['edit', '已编辑文件', '编辑了文件', 'edit'],
+  ['read', '已读取文件', '读取了文件', 'file'],
+  ['bash', '已运行命令', '运行了命令', 'terminal'],
+  ['web', '已检索网页', '检索了网页', 'search'],
+]
+
 function summarizeCompletedActions(rows: ActivityGroup['rows'], stepCount: number): { label: string; icon: ActivityIconKind } {
-  const counts: Record<ToolActivityCategory, number> = {
-    ask: 0,
-    edit: 0,
-    read: 0,
-    bash: 0,
-    web: 0,
-    other: 0,
-  }
+  const counts: Record<ToolActivityCategory, number> = { ask: 0, edit: 0, read: 0, bash: 0, web: 0, other: 0 }
   let thinkingCount = 0
   for (const { item } of rows) {
-    if (item.type === 'thinking') {
-      thinkingCount += 1
-    } else if (item.type === 'tool') {
-      const category = getToolSpec(item.name)?.activityCategory ?? 'other'
-      counts[category] += 1
-    }
+    if (item.type === 'thinking') thinkingCount += 1
+    else if (item.type === 'tool') counts[getToolSpec(item.name)?.activityCategory ?? 'other'] += 1
   }
   const parts: string[] = []
   let icon: ActivityIconKind = 'steps'
-  if (counts.ask > 0) {
-    parts.push('已询问问题')
-    icon = 'question'
-  }
-  if (counts.edit > 0) {
-    parts.push(parts.length === 0 ? '已编辑文件' : '编辑了文件')
-    if (icon === 'steps') icon = 'edit'
-  }
-  if (counts.read > 0) {
-    parts.push(parts.length === 0 ? '已读取文件' : '读取了文件')
-    if (icon === 'steps') icon = 'file'
-  }
-  if (counts.bash > 0) {
-    parts.push(parts.length === 0 ? '已运行命令' : '运行了命令')
-    if (icon === 'steps') icon = 'terminal'
-  }
-  if (counts.web > 0) {
-    parts.push(parts.length === 0 ? '已检索网页' : '检索了网页')
-    if (icon === 'steps') icon = 'search'
+  for (const [category, first, rest, kind] of COMPLETED_SUMMARY_RULES) {
+    if (counts[category] <= 0) continue
+    parts.push(parts.length === 0 ? first : rest)
+    if (icon === 'steps') icon = kind
   }
   if (parts.length > 0) return { label: parts.slice(0, 3).join('、'), icon }
   if (thinkingCount > 0 && stepCount === thinkingCount) return { label: '已思考', icon: 'thinking' }

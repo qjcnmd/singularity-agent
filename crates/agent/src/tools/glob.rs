@@ -73,23 +73,18 @@ impl CompiledGlob {
 
 pub(super) fn compile_glob(raw_pattern: &str) -> Result<CompiledGlob, ToolExecution> {
     let has_sep = raw_pattern.contains('/') || raw_pattern.contains('\\');
-    let mut normalized = raw_pattern.replace('\\', "/");
-    loop {
-        if let Some(rest) = normalized.strip_prefix("./") {
-            normalized = rest.to_owned();
-        } else if let Some(rest) = normalized.strip_prefix('/') {
-            normalized = rest.to_owned();
-        } else {
-            break;
-        }
+    let normalized = raw_pattern.replace('\\', "/");
+    let mut trimmed = normalized.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./").or_else(|| trimmed.strip_prefix('/')) {
+        trimmed = rest;
     }
-    if normalized.is_empty() {
+    if trimmed.is_empty() {
         return Err(error_result("invalid tool arguments: pattern must not be empty"));
     }
     let effective = if has_sep {
-        normalized
+        trimmed.to_owned()
     } else {
-        format!("**/{normalized}")
+        format!("**/{trimmed}")
     };
     let include_hidden = pattern_targets_hidden(&effective);
     let matcher = GlobBuilder::new(&effective)
@@ -223,7 +218,7 @@ pub(super) fn walk_files<'s, V>(
                     let Ok(rel) = entry.path().strip_prefix(root) else {
                         return WalkState::Continue;
                     };
-                    if !glob.matcher.is_match(rel.to_string_lossy().replace('\\', "/")) {
+                    if !glob.matcher.is_match(rel) {
                         return WalkState::Continue;
                     }
                 }
@@ -241,9 +236,9 @@ pub(super) fn claim_slot(claimed: &AtomicUsize, stop: &AtomicBool, max: usize) -
     previous < max
 }
 
-pub(super) fn push_bounded_line(output: &mut String, line: &str) -> bool {
+pub(super) fn push_bounded_line(output: &mut String, line: &str, max_bytes: usize) -> bool {
     let sep = usize::from(!output.is_empty());
-    if output.len() + sep + line.len() > DEFAULT_MAX_BYTES {
+    if output.len() + sep + line.len() > max_bytes {
         return false;
     }
     if !output.is_empty() {
@@ -274,11 +269,24 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
         return error_result(format!("Path is not a directory: {shown}"));
     }
 
+    struct LocalMatches<'a> {
+        shared: &'a Mutex<Vec<(SystemTime, String)>>,
+        buf: Vec<(SystemTime, String)>,
+    }
+    impl Drop for LocalMatches<'_> {
+        fn drop(&mut self) {
+            if !self.buf.is_empty() {
+                self.shared.lock().expect("glob results mutex poisoned").append(&mut self.buf);
+            }
+        }
+    }
+
     let shared_matches = Mutex::new(Vec::<(SystemTime, String)>::new());
     let collected = AtomicUsize::new(0);
     let hit_collect_cap = AtomicBool::new(false);
     let (matches, claimed, cap) = (&shared_matches, &collected, &hit_collect_cap);
     walk_files(&search_root, Some(&compiled), signal, cap, || {
+        let mut local = LocalMatches { shared: matches, buf: Vec::new() };
         move |entry: &ignore::DirEntry| {
             if !claim_slot(claimed, cap, MAX_COLLECT_MATCHES) {
                 return WalkState::Quit;
@@ -288,8 +296,7 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
                 .ok()
                 .and_then(|meta| meta.modified().ok())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let found = (mtime, format_display_path(entry.path(), cwd));
-            matches.lock().expect("glob results mutex poisoned").push(found);
+            local.buf.push((mtime, format_display_path(entry.path(), cwd)));
             if cap.load(Ordering::Relaxed) {
                 WalkState::Quit
             } else {
@@ -322,7 +329,7 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
     let mut truncated_by_bytes = false;
 
     for (_, path) in &matches {
-        if !push_bounded_line(&mut output, path) {
+        if !push_bounded_line(&mut output, path, DEFAULT_MAX_BYTES) {
             truncated_by_bytes = true;
             break;
         }

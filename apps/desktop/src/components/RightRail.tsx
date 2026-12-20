@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { appStore, useAppStore, type AppState, type FileTab } from '../appStore'
+import { useDismissOnOverlayEscape } from '../interactions'
 import { runningTaskCount, selectedSessionPhase } from '../sessionState'
 import { sessionMetricsItems } from '../timeline'
 import { latestTodos, latestTodoSnapshot } from '../todos'
@@ -113,27 +114,7 @@ export const RightInspector = memo(function RightInspector({
     }
   }, [compactDrawerOpen])
 
-  useEffect(() => {
-    if (!visible) return
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Element ? event.target : null
-      if (!target) return
-      if (target.closest('.inspector-panel, .header-actions, :modal, :popover-open')) return
-      close()
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
-      if (document.querySelector(':modal, :popover-open')) return
-      event.preventDefault()
-      close()
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [visible, close])
+  useDismissOnOverlayEscape(visible, close, '.inspector-panel, .header-actions, :modal, :popover-open')
 
   const openAllFiles = useCallback(() => {
     appStore.setBackgroundOpen(false)

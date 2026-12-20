@@ -63,8 +63,6 @@
   --scrollbar-thumb-hover: rgb(0 0 0 / 26%);
   --selected: #ffffff;
   --selected-shadow: 0 1px 2px rgb(0 0 0 / 5.5%), 0 0 0 1px rgb(0 0 0 / 5.5%);
-  --chip-bg: #ffffff;
-  --chip-shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 0 0 1px rgb(0 0 0 / 8%);
   --shadow-card: 0 1px 2px rgb(0 0 0 / 3%), 0 0 0 1px rgb(0 0 0 / 6.5%);
   --shadow-soft: 0 2px 10px -3px rgb(0 0 0 / 8%), 0 0 0 1px rgb(0 0 0 / 7%);
   --shadow-floating: 0 12px 32px -8px rgb(0 0 0 / 13%), 0 2px 6px -1px rgb(0 0 0 / 5%), 0 0 0 1px rgb(0 0 0 / 7.5%);
@@ -129,8 +127,6 @@ button { color: inherit; user-select: none; }
   --scrollbar-thumb-hover: rgb(255 255 255 / 24%);
   --selected: #232328;
   --selected-shadow: inset 0 1px 0 rgb(255 255 255 / 5%), 0 0 0 1px rgb(255 255 255 / 8%), 0 1px 3px rgb(0 0 0 / 28%);
-  --chip-bg: #26262c;
-  --chip-shadow: 0 0 0 1px rgb(255 255 255 / 9%);
   --shadow-card: inset 0 1px 0 rgb(255 255 255 / 3.5%), 0 0 0 1px rgb(255 255 255 / 7.5%);
   --shadow-soft: 0 4px 14px -4px rgb(0 0 0 / 44%), 0 0 0 1px rgb(255 255 255 / 8%);
   --shadow-floating: 0 16px 40px -10px rgb(0 0 0 / 60%), inset 0 1px 0 rgb(255 255 255 / 5%), 0 0 0 1px rgb(255 255 255 / 9%);

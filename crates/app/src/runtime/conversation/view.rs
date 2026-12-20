@@ -4,7 +4,7 @@ use agent::agent::AgentEvent;
 use agent::session::{RequestObservation, SessionData, SessionEntry, SessionError};
 use protocol::{
     ContextUsage, ModelSelection, SessionFailure, SessionReadResult, SessionRuntime, StreamEvent,
-    ThreadHistory, ThreadSummary, TurnEvent, TurnEventEnvelope, TurnStatus,
+    ThreadHistory, ThreadSummary, TurnEvent, TurnStatus,
 };
 
 pub(super) struct ConversationView {
@@ -259,10 +259,7 @@ impl SessionActor {
         }
         let phase = self.state.phase();
         self.state.turn.apply_event(&event);
-        let turn_id = self.state.turn.turn_id().map(str::to_owned);
-        self.publish(StreamEvent::TurnEvent {
-            session_id: self.thread_id.clone(),
-            payload: Box::new(TurnEventEnvelope { turn_id, event, phase }),
-        });
+        let turn_id = self.state.turn.turn_id();
+        self.view.last_event_revision = self.hub.emit_turn_event(&self.thread_id, turn_id, phase, event);
     }
 }

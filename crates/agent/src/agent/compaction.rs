@@ -210,7 +210,8 @@ impl RequestContext {
                     snapshots.push_str(&skills_snapshot);
                 }
                 let snapshots = (!snapshots.is_empty()).then_some(snapshots);
-                let mut messages = definitions.messages;
+                let mut messages = Vec::with_capacity(definitions.messages.len() + step.messages.len() + 1);
+                messages.extend(definitions.messages);
                 messages.extend(step.messages);
                 let images = context::load_images(&messages, &step.image_directory, &mut image_cache)?;
                 if !images.is_empty() {
