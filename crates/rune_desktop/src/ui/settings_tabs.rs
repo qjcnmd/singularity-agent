@@ -703,7 +703,7 @@ pub(crate) fn model_editor_dialog<S: 'static>(
     let can_save = !form.model_id.text.trim().is_empty()
         && !form.context_text.text.trim().is_empty()
         && !form.output_text.text.trim().is_empty();
-    let mut chips = row().w_full().gap(6.0);
+    let mut chips = row().w_full().gap(6.0).flex_wrap();
     for opt in reasoning_options_for(Some(&form.reasoning_variants), protocol) {
         let active = form.reasoning_variants.iter().any(|v| v == &opt);
         let (val, act) = (opt.clone(), on_action.clone());
@@ -1258,28 +1258,24 @@ pub(crate) fn skills_section_view<S: 'static>(
                     )),
                 );
             }
-            list = list.child(
-                row()
-                    .role("button")
-                    .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .gap(12.0)
-                    .radius(RADIUS_LG)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(tokens.soft_fill)
-                    .on_press(move |s: &mut S| o_act(s, SettingsAction::SelectSkill(sk_c.clone())))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(hline_row)
-                            .child(lbl(&sk.description, 12.5, 400.0, 18.0, tokens.ink_faint).wrap()),
-                    )
-                    .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
-            );
+            list =
+                list.child(
+                    row()
+                        .role("button")
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .radius(RADIUS_LG)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(tokens.soft_fill)
+                        .on_press(move |s: &mut S| o_act(s, SettingsAction::SelectSkill(sk_c.clone())))
+                        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(hline_row).child(
+                            lbl(&sk.description, 12.5, 400.0, 18.0, tokens.ink_faint).wrap().max_lines(2),
+                        ))
+                        .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
+                );
         }
         content = content.child(settings_card(vec![list], tokens));
     }

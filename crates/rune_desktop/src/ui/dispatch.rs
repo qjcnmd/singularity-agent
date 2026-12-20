@@ -8,6 +8,7 @@ use protocol::{
 };
 use rune::TextEdit;
 
+use crate::state::SettingsTab;
 use crate::state::annotations::AnnotationJumpTarget;
 use crate::state::drafts::{
     InputTriggerKind, filter_file_candidates, filter_skill_candidates, input_trigger,
@@ -15,7 +16,6 @@ use crate::state::drafts::{
 use crate::state::models::{parse_capacity, selected_model};
 use crate::state::prefs::clamp_sidebar_width;
 use crate::state::workspace::{FileTab, workspace_key};
-use crate::state::{SettingsTab, ToastKind};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
 use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
@@ -71,6 +71,34 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
             app.settings.skill_loading = false;
         }
     }
+    if let Some(models) = app.store.discovered_models.take() {
+        app.settings.discovered_models = Some(models);
+        app.settings.discovered_picked.clear();
+        app.settings.sub_dialog_enter.restart();
+        if let Some(p) = app.settings.provider_editor.as_mut() {
+            p.fetching = false;
+        }
+    }
+    if app.store.instructions_saved_seq > app.settings.last_instructions_saved_seq {
+        app.settings.last_instructions_saved_seq = app.store.instructions_saved_seq;
+        app.settings.instructions_saving = false;
+        app.settings.instructions_saved = true;
+        app.settings.instructions_saved_timer = 2.4;
+    }
+    if let Some(cwd) = active_changes_cwd(app) {
+        let cwd_key = workspace_key(&cwd);
+        for (ws, path, err) in std::mem::take(&mut app.store.failed_diffs) {
+            if workspace_key(&ws) == cwd_key {
+                app.file_panel.inflight_diffs.remove(&path);
+                app.file_panel.diff_errors.insert(path, err);
+            }
+        }
+        let changes = &app.store.workspace_changes;
+        app.file_panel.inflight_diffs.retain(|path| changes.cached_diff(&cwd, path, "").is_none());
+        app.file_panel.diff_errors.retain(|path, _| changes.cached_diff(&cwd, path, "").is_none());
+    } else {
+        app.store.failed_diffs.clear();
+    }
     let open_docs = &app.store.open_documents;
     let tabs = &app.store.file_tabs.tabs;
     app.file_panel.loading_tabs.retain(|id| {
@@ -100,17 +128,14 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
                     let seq = app.store.workspace_changes.begin_request();
                     bridge.changed_files(cwd.clone(), String::new(), seq);
                 }
-                let expand_target = focus_path.or_else(|| {
-                    app.store
-                        .workspace_changes
-                        .latest_changed_files(&cwd)
-                        .and_then(|files| files.first().map(|f| f.path.clone()))
-                });
-                if let Some(path) = expand_target {
+                if let Some(path) = focus_path {
                     if app.file_panel.expanded_diff_files.is_empty() {
                         app.file_panel.expanded_diff_files.insert(path.clone());
                     }
-                    if app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none() {
+                    if app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none()
+                        && !app.file_panel.inflight_diffs.contains(&path)
+                    {
+                        app.file_panel.inflight_diffs.insert(path.clone());
                         let seq = app.store.workspace_changes.begin_request();
                         bridge.file_diff(cwd, path, String::new(), seq);
                     }
@@ -340,9 +365,12 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
             app.sidebar.tick(0.0, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
         }
         HeaderAction::ToggleStatusPanel | HeaderAction::ToggleRightRail => {
-            app.store.prefs.background_open = !app.store.prefs.background_open;
-            if app.store.prefs.background_open {
+            let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+            if file_panel_visible {
                 app.store.file_panel_hidden = true;
+                app.store.prefs.background_open = true;
+            } else {
+                app.store.prefs.background_open = !app.store.prefs.background_open;
             }
             sync_right_rail_open(app);
             app.store.schedule_prefs_save(Instant::now());
@@ -573,6 +601,10 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
         ConversationAction::OpenDiagram { source } => {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
         }
+        ConversationAction::CopyDiffText { key, text } => {
+            app.pending_copy = Some(text);
+            app.conversation.copied_key = Some(key);
+        }
         ConversationAction::OpenExternalUrl { url } => {
             if let Some(bridge) = app.bridge.as_ref() {
                 bridge.open_local_path_async(String::new(), url);
@@ -668,7 +700,10 @@ pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
                 .and_then(|m| m.reasoning_variants.as_ref())
                 .and_then(|vs| {
                     let prev = app.current_selection().and_then(|s| s.reasoning);
-                    prev.filter(|p| vs.contains(p)).or_else(|| vs.first().cloned())
+                    prev.filter(|p| vs.contains(p))
+                        .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
+                        .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
+                        .or_else(|| vs.first().cloned())
                 });
             let next = ModelSelection {
                 provider: provider_id,
@@ -782,20 +817,25 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
         RightRailAction::OpenAllChanges => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
                 app.store.open_changed_files_tab(&ws, None);
+                app.store.prefs.background_open = false;
+                sync_right_rail_open(app);
                 ensure_data_loaded(app);
             }
         }
         RightRailAction::OpenChangedFile(path) => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
                 app.store.open_changed_files_tab(&ws, Some(path));
+                app.store.prefs.background_open = false;
+                sync_right_rail_open(app);
                 ensure_data_loaded(app);
             }
         }
-        RightRailAction::OpenFileTab(path) => {
-            if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-                app.store.open_file_tab(&path, &ws, None);
-                ensure_data_loaded(app);
-            }
+        RightRailAction::OpenFileTab(id) => {
+            app.store.file_tabs.select(&id);
+            app.store.file_panel_hidden = false;
+            app.store.prefs.background_open = false;
+            sync_right_rail_open(app);
+            ensure_data_loaded(app);
         }
         RightRailAction::ToggleTodoFold => app.right_rail.todo_open = !app.right_rail.todo_open,
         RightRailAction::ToggleBackgroundTask(id) => app.right_rail.toggle_bg_task(&id),
@@ -806,6 +846,29 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
             }
         }
     }
+}
+
+fn active_changes_cwd(app: &DesktopApp) -> Option<String> {
+    match app.store.file_tabs.active_tab() {
+        Some(FileTab::Changes { cwd, .. }) => Some(cwd.clone()),
+        _ => app.store.active_workspace().map(str::to_owned),
+    }
+}
+
+fn request_diff(app: &mut DesktopApp, cwd: String, path: String) {
+    let Some(bridge) = app.bridge.as_ref() else {
+        return;
+    };
+    if bridge.is_offline()
+        || app.store.workspace_changes.cached_diff(&cwd, &path, "").is_some()
+        || app.file_panel.inflight_diffs.contains(&path)
+    {
+        return;
+    }
+    app.file_panel.diff_errors.remove(&path);
+    app.file_panel.inflight_diffs.insert(path.clone());
+    let seq = app.store.workspace_changes.begin_request();
+    bridge.file_diff(cwd, path, String::new(), seq);
 }
 
 pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
@@ -828,23 +891,28 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         }
         FilePanelAction::SetResizing(r) => app.file_panel.resizing = r,
         FilePanelAction::RefreshChanges => {
-            if let Some(ws) = app.store.active_workspace().map(str::to_owned)
+            if let Some(cwd) = active_changes_cwd(app)
                 && let Some(bridge) = app.bridge.as_ref()
                 && !bridge.is_offline()
             {
+                app.store.workspace_changes.clear(Some(&cwd));
+                app.file_panel.inflight_diffs.clear();
+                app.file_panel.diff_errors.clear();
                 let seq = app.store.workspace_changes.begin_request();
-                bridge.changed_files(ws, String::new(), seq);
+                bridge.changed_files(cwd, String::new(), seq);
+            }
+        }
+        FilePanelAction::PrefetchDiff(path) => {
+            if let Some(cwd) = active_changes_cwd(app) {
+                request_diff(app, cwd, path);
             }
         }
         FilePanelAction::ToggleDiffFile(path) => {
             app.file_panel.toggle_diff_file(&path);
-            if let Some(ws) = app.store.active_workspace().map(str::to_owned)
-                && let Some(bridge) = app.bridge.as_ref()
-                && !bridge.is_offline()
-                && app.store.workspace_changes.cached_diff(&ws, &path, "").is_none()
+            if app.file_panel.expanded_diff_files.contains(&path)
+                && let Some(cwd) = active_changes_cwd(app)
             {
-                let seq = app.store.workspace_changes.begin_request();
-                bridge.file_diff(ws, path, String::new(), seq);
+                request_diff(app, cwd, path);
             }
         }
         FilePanelAction::ToggleMarkdownSource(id) => app.file_panel.toggle_markdown_source(&id),
@@ -859,7 +927,12 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
                 bridge.open_local_path_async(cwd, path);
             }
         }
-        FilePanelAction::RetryTab(_) | FilePanelAction::RetryDiff { .. } => ensure_data_loaded(app),
+        FilePanelAction::RetryTab(_) => ensure_data_loaded(app),
+        FilePanelAction::RetryDiff { cwd, path } => {
+            app.file_panel.diff_errors.remove(&path);
+            app.file_panel.inflight_diffs.remove(&path);
+            request_diff(app, cwd, path);
+        }
         FilePanelAction::OpenFileFromDiff { cwd, path } => {
             app.store.open_file_tab(&path, &cwd, None);
             ensure_data_loaded(app);
@@ -886,11 +959,13 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::SetAccent(accent) => app.store.set_accent_color(accent, app.bridge.as_ref()),
         SettingsAction::SetMessageFontSize(size) => {
             let n = app.store.set_message_font_size(size, app.bridge.as_ref());
+            app.settings.last_synced_font_size = n;
             app.settings.font_size_edit = TextEdit::new(super::settings::format_font_size(n));
         }
         SettingsAction::CommitFontSize => {
             if let Ok(parsed) = app.settings.font_size_edit.text.trim().parse::<f32>() {
                 let n = app.store.set_message_font_size(parsed, app.bridge.as_ref());
+                app.settings.last_synced_font_size = n;
                 app.settings.font_size_edit = TextEdit::new(super::settings::format_font_size(n));
             }
         }
@@ -1165,8 +1240,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 (app.settings.instructions_drafts.get(&key), app.bridge.as_ref())
             {
                 app.settings.instructions_saving = true;
+                app.settings.instructions_saved = false;
+                app.settings.instructions_saved_timer = 0.0;
                 bridge.save_instructions(target, draft.text.clone());
-                app.store.push_toast(ToastKind::Success, "已保存自定义指令");
             }
         }
         SettingsAction::RetryInstructions => fetch_settings_section(app, SettingsSection::Instructions),

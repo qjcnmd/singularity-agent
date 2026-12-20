@@ -232,7 +232,10 @@ impl AppStore {
                     Ok(diff) => {
                         self.workspace_changes.store_diff(&workspace_root, &path, &version, seq, diff);
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => {
+                        self.failed_diffs.push((workspace_root, path, err.message.clone()));
+                        self.push_toast(ToastKind::Error, err.message);
+                    }
                 }
                 true
             }
@@ -361,11 +364,20 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::InstructionsRead { workspace_root, result }
-            | BridgeEvent::InstructionsSaved { workspace_root, result } => {
+            BridgeEvent::InstructionsRead { workspace_root, result } => {
                 match result {
                     Ok(doc) => {
                         self.instructions.insert(workspace_root.map(|r| workspace_key(&r)), doc);
+                    }
+                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                }
+                true
+            }
+            BridgeEvent::InstructionsSaved { workspace_root, result } => {
+                match result {
+                    Ok(doc) => {
+                        self.instructions.insert(workspace_root.map(|r| workspace_key(&r)), doc);
+                        self.instructions_saved_seq += 1;
                     }
                     Err(err) => self.push_toast(ToastKind::Error, err.message),
                 }
@@ -428,12 +440,18 @@ impl AppStore {
                     false
                 }
             }
+            BridgeEvent::ModelsDiscovered { result, .. } => {
+                match result {
+                    Ok(models) => self.discovered_models = Some(models),
+                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                }
+                true
+            }
             // Draft/prefs storage errors degrade silently per docs/decisions.md.
             BridgeEvent::DraftSaved { .. }
             | BridgeEvent::DraftsRemoved { .. }
             | BridgeEvent::PrefsSaved { .. }
-            | BridgeEvent::SessionContextInspected { .. }
-            | BridgeEvent::ModelsDiscovered { .. } => false,
+            | BridgeEvent::SessionContextInspected { .. } => false,
         }
     }
 }

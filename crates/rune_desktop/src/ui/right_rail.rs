@@ -185,10 +185,16 @@ impl RightRailUi {
         active
     }
 
-    /// Convenience wrapper reading running background tasks directly from [`AppStore`].
+    /// Convenience wrapper reading running background tasks and active todos directly from [`AppStore`].
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32) -> bool {
-        let running = store.active_background_tasks().iter().any(|t| t.state.is_running());
-        self.tick(dt_sec, running)
+        let running_bg = store.active_background_tasks().iter().any(|t| t.state.is_running());
+        let todos = store.active_todos();
+        let all_done = !todos.is_empty() && todos.iter().all(|t| t.status == TodoStatus::Completed);
+        let phase = selected_session_phase(&store.sync, store.active_session_id());
+        let todos_moving = !todos.is_empty()
+            && !all_done
+            && (todos.iter().any(|t| t.status == TodoStatus::InProgress) || phase == SessionPhase::Running);
+        self.tick(dt_sec, running_bg || todos_moving)
     }
 
     pub fn reset_for_session(&mut self) {
@@ -316,6 +322,7 @@ pub fn right_rail_view<S: 'static>(
     tokens: &ThemeTokens,
     _kit: &Kit,
     ui: &RightRailUi,
+    max_height: f32,
     on_action: impl Fn(&mut S, RightRailAction) + Clone + 'static,
 ) -> El {
     let cwd = resolve_inspector_cwd(store);
@@ -380,7 +387,7 @@ pub fn right_rail_view<S: 'static>(
     let mut inner = col()
         .w_full()
         .min_w(0.0)
-        .child(body.scroll(ScrollSpec { stick_bottom: false }).max_h(720.0));
+        .child(body.scroll(ScrollSpec { stick_bottom: false }).max_h(max_height));
     if !metrics.is_empty() {
         let last_idx = metrics.len() - 1;
         let mut r = row()
@@ -603,7 +610,7 @@ fn run_section<S: 'static>(
                 .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ga), (1.0, gb)]),
         );
 
-    let mut sec = col()
+    let sec = col()
         .w_full()
         .px(12.0)
         .pt(11.0)
@@ -618,16 +625,18 @@ fn run_section<S: 'static>(
                 .child(metric_cell("剩余", &remaining, Some("tokens"), tokens)),
         )
         .child(meter);
-    if ui.context_open {
-        sec = sec.child(context_drawer(
-            store.active_context_modules(),
-            ui.active_context_group,
-            ui.context_error.as_deref(),
-            tokens,
-            on_action,
-        ));
-    }
-    sec
+    sec.child(
+        el().key("rail-context-fold")
+            .w_full()
+            .animated_height_auto(ui.context_open, super::motion::smooth_anim())
+            .child(context_drawer(
+                store.active_context_modules(),
+                ui.active_context_group,
+                ui.context_error.as_deref(),
+                tokens,
+                on_action,
+            )),
+    )
 }
 
 fn context_drawer<S: 'static>(
@@ -808,15 +817,69 @@ fn changes_section<S: 'static>(
                 .child(diffs),
         );
     }
-    let mut sec = col().w_full().px(12.0).py(9.0).gap(4.0).child(head).child(split);
-    if open {
-        let hover = hover_tint(tokens);
-        let mut list = col().w_full().pt(4.0).gap(1.0);
-        if is_changes {
-            for f in changed_files {
-                let (name, _) = split_path_name_dir(&f.path);
-                let (path, act) = (f.path.clone(), on_action.clone());
-                let mut item = row()
+    let sec = col().w_full().px(12.0).py(9.0).gap(4.0).child(head).child(split);
+    let hover = hover_tint(tokens);
+    let mut list = col().w_full().pt(4.0).gap(1.0).max_h(184.0).scroll(ScrollSpec { stick_bottom: false });
+    if is_changes {
+        for f in changed_files {
+            let (name, _) = split_path_name_dir(&f.path);
+            let (path, act) = (f.path.clone(), on_action.clone());
+            let mut item = row()
+                .role("button")
+                .w_full()
+                .min_h(23.0)
+                .px(4.0)
+                .gap(6.0)
+                .radius(5.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(hover)
+                .on_press(move |s: &mut S| act(s, RightRailAction::OpenChangedFile(path.clone())))
+                .child(file_type_icon_with_deleted(
+                    &f.path,
+                    14.0,
+                    tokens.dark,
+                    f.status == ChangedFileStatus::Deleted,
+                ))
+                .child(lbl(name, 11.5, 400.0, 15.0, tokens.ink_soft).grow(1.0).min_w(0.0).truncate());
+            if f.added > 0 {
+                item = item.child(lbl(
+                    format!("+{}", format_compact_diff(f.added)),
+                    11.0,
+                    450.0,
+                    12.0,
+                    tokens.diff_added_ink,
+                ));
+            }
+            if f.deleted > 0 {
+                item = item.child(lbl(
+                    format!("-{}", format_compact_diff(f.deleted)),
+                    11.0,
+                    450.0,
+                    12.0,
+                    tokens.diff_deleted_ink,
+                ));
+            }
+            if f.added == 0 && f.deleted == 0 {
+                let c = match f.status {
+                    ChangedFileStatus::Added => tokens.diff_added_ink,
+                    ChangedFileStatus::Deleted => tokens.diff_deleted_ink,
+                    ChangedFileStatus::Modified => tokens.ink_faint,
+                };
+                item =
+                    item.child(lbl(super::file_panel::changed_status_label(f.status), 10.5, 400.0, 12.0, c));
+            }
+            list = list.child(item);
+        }
+    } else {
+        for tab in file_tabs {
+            let (tid, act) = (tab.id().to_owned(), on_action.clone());
+            let ic = match tab {
+                FileTab::File { path, .. } => path.as_str(),
+                FileTab::Changes { title, .. } => title.as_str(),
+            };
+            list = list.child(
+                row()
                     .role("button")
                     .w_full()
                     .min_h(23.0)
@@ -826,66 +889,20 @@ fn changes_section<S: 'static>(
                     .center_y()
                     .cursor(Cursor::Pointer)
                     .hover_fill(hover)
-                    .on_press(move |s: &mut S| act(s, RightRailAction::OpenChangedFile(path.clone())))
-                    .child(file_type_icon_with_deleted(
-                        &f.path,
-                        14.0,
-                        tokens.dark,
-                        f.status == ChangedFileStatus::Deleted,
-                    ))
-                    .child(lbl(name, 11.5, 400.0, 15.0, tokens.ink_soft).grow(1.0).min_w(0.0).truncate());
-                if f.added > 0 {
-                    item = item.child(lbl(
-                        format!("+{}", format_compact_diff(f.added)),
-                        11.0,
-                        450.0,
-                        12.0,
-                        tokens.diff_added_ink,
-                    ));
-                }
-                if f.deleted > 0 {
-                    item = item.child(lbl(
-                        format!("-{}", format_compact_diff(f.deleted)),
-                        11.0,
-                        450.0,
-                        12.0,
-                        tokens.diff_deleted_ink,
-                    ));
-                }
-                list = list.child(item);
-            }
-        } else {
-            for tab in file_tabs {
-                let (tid, act) = (tab.id().to_owned(), on_action.clone());
-                let ic = match tab {
-                    FileTab::File { path, .. } => path.as_str(),
-                    FileTab::Changes { title, .. } => title.as_str(),
-                };
-                list = list.child(
-                    row()
-                        .role("button")
-                        .w_full()
-                        .min_h(23.0)
-                        .px(4.0)
-                        .gap(6.0)
-                        .radius(5.0)
-                        .center_y()
-                        .cursor(Cursor::Pointer)
-                        .hover_fill(hover)
-                        .on_press(move |s: &mut S| act(s, RightRailAction::OpenFileTab(tid.clone())))
-                        .child(file_type_icon_with_deleted(ic, 14.0, tokens.dark, false))
-                        .child(
-                            lbl(tab.title(), 11.5, 400.0, 15.0, tokens.ink_soft)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        ),
-                );
-            }
+                    .on_press(move |s: &mut S| act(s, RightRailAction::OpenFileTab(tid.clone())))
+                    .child(file_type_icon_with_deleted(ic, 14.0, tokens.dark, false))
+                    .child(
+                        lbl(tab.title(), 11.5, 400.0, 15.0, tokens.ink_soft).grow(1.0).min_w(0.0).truncate(),
+                    ),
+            );
         }
-        sec = sec.child(list);
     }
-    sec
+    sec.child(
+        el().key("rail-changes-fold")
+            .w_full()
+            .animated_height_auto(open, super::motion::smooth_anim())
+            .child(list),
+    )
 }
 
 fn todo_section<S: 'static>(
@@ -980,7 +997,7 @@ fn todo_section<S: 'static>(
     let track = track.child(fill);
     let done_ink =
         color_mix_srgb(tokens.ink_faint, Color::TRANSPARENT, if tokens.dark { 0.78 } else { 0.88 });
-    let mut list = col().w_full().pt(2.0).gap(1.0);
+    let mut list = col().w_full().pt(2.0).gap(1.0).max_h(228.0).scroll(ScrollSpec { stick_bottom: false });
     for item in todos {
         let (done, active) = (item.status == TodoStatus::Completed, item.status == TodoStatus::InProgress);
         let fg = if active {

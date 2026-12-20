@@ -5,6 +5,7 @@
 
 use rune::color::{extended_srgb_decode, extended_srgb_encode};
 use rune::{BackdropBlur, Color, Easing, El, Shadow, Spring, TextStyle, col};
+use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Kit, MarkdownStyle, ScrollBarStyle};
 use serde::{Deserialize, Serialize};
 
@@ -428,12 +429,26 @@ pub struct ThemeTokens {
     pub sidebar_scrim: Color,
 
     pub shadows: ThemeShadows,
+
+    // Dynamic typography derived from user preference (tokens.css:17-19)
+    pub message_font_size: f32,
+    pub block_font_size: f32,
+    pub meta_font_size: f32,
 }
 
 impl ThemeTokens {
     pub fn new(dark: bool, accent: AccentId) -> Self {
+        Self::with_font_size(dark, accent, FONT_SIZE_MESSAGE)
+    }
+
+    pub fn with_font_size(dark: bool, accent: AccentId, message_font_size: f32) -> Self {
         let pick = |l: &str, d: &str| hex(if dark { d } else { l });
         let pick_a = |l: Color, d: Color| if dark { d } else { l };
+        let msg = if message_font_size.is_finite() {
+            message_font_size
+        } else {
+            FONT_SIZE_MESSAGE
+        };
         let canvas = pick("#ffffff", "#18181b");
         let message_ink = pick("#0d0d0d", "#e9e9ed");
         let base = Self {
@@ -450,7 +465,7 @@ impl ThemeTokens {
             button_hover: pick("#dfdfe4", "#35353e"),
             surface_hover: pick_a(Color::BLACK.alpha(0.04), Color::WHITE.alpha(0.048)),
             selected: pick("#ffffff", "#232328"),
-            porcelain_bg: pick_a(Color::srgba_u8(252, 252, 253, 245), Color::srgba_u8(26, 27, 30, 242)),
+            porcelain_bg: pick_a(Color::srgba_u8(252, 252, 253, 230), Color::srgba_u8(26, 27, 30, 224)),
             ink: pick("#0d0d0d", "#f1f1f4"),
             message_ink,
             ink_soft: pick("#4c4e56", "#a1a1aa"),
@@ -503,6 +518,9 @@ impl ThemeTokens {
             } else {
                 ThemeShadows::light()
             },
+            message_font_size: msg,
+            block_font_size: (msg - 1.0).max(12.0),
+            meta_font_size: (msg - 2.0).max(11.0),
         };
         base.with_accent(accent)
     }
@@ -701,41 +719,92 @@ pub fn build_kit(dark: bool, tokens: &ThemeTokens) -> Kit {
     k.roles.removed = Some(tokens.diff_deleted_ink);
     k.roles.error = Some(tokens.danger_ink);
 
-    k.ty.body = TextStyle::new(FONT_SIZE_MESSAGE, 400.0).lh(23.5);
-    k.ty.body_medium = TextStyle::new(FONT_SIZE_MESSAGE, 500.0).lh(23.5);
-    k.ty.ui = TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(20.0);
-    k.ty.ui_medium = TextStyle::new(FONT_SIZE_BLOCK, 500.0).lh(20.0);
-    k.ty.ui_compact = TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(16.0);
-    k.ty.mono = TextStyle::new(FONT_SIZE_BLOCK, 400.0).mono().lh(20.8);
+    k.ty.body = TextStyle::new(tokens.message_font_size, 400.0).lh(tokens.message_font_size * 1.68);
+    k.ty.body_medium = TextStyle::new(tokens.message_font_size, 500.0).lh(tokens.message_font_size * 1.68);
+    k.ty.ui = TextStyle::new(tokens.block_font_size, 400.0).lh(20.0);
+    k.ty.ui_medium = TextStyle::new(tokens.block_font_size, 500.0).lh(20.0);
+    k.ty.ui_compact = TextStyle::new(tokens.block_font_size, 400.0).lh(16.0);
+    k.ty.mono = TextStyle::new(tokens.block_font_size, 400.0).mono().lh(tokens.block_font_size * 1.6);
     k
+}
+
+const GITHUB_LIGHT_PALETTE: [(Syntax, &str); 16] = [
+    (Syntax::Keyword, "#d73a49"),
+    (Syntax::String, "#032f62"),
+    (Syntax::Number, "#005cc5"),
+    (Syntax::Comment, "#6a737d"),
+    (Syntax::Type, "#005cc5"),
+    (Syntax::Function, "#6f42c1"),
+    (Syntax::Property, "#005cc5"),
+    (Syntax::Heading, "#005cc5"),
+    (Syntax::Link, "#032f62"),
+    (Syntax::Attribute, "#6f42c1"),
+    (Syntax::Regex, "#032f62"),
+    (Syntax::Operator, "#d73a49"),
+    (Syntax::Variable, "#24292e"),
+    (Syntax::Punctuation, "#24292e"),
+    (Syntax::Inserted, "#22863a"),
+    (Syntax::Deleted, "#b31d28"),
+];
+
+const GITHUB_DARK_PALETTE: [(Syntax, &str); 16] = [
+    (Syntax::Keyword, "#f97583"),
+    (Syntax::String, "#9ecbff"),
+    (Syntax::Number, "#79b8ff"),
+    (Syntax::Comment, "#6a737d"),
+    (Syntax::Type, "#79b8ff"),
+    (Syntax::Function, "#b392f0"),
+    (Syntax::Property, "#79b8ff"),
+    (Syntax::Heading, "#79b8ff"),
+    (Syntax::Link, "#9ecbff"),
+    (Syntax::Attribute, "#b392f0"),
+    (Syntax::Regex, "#9ecbff"),
+    (Syntax::Operator, "#f97583"),
+    (Syntax::Variable, "#e1e4e8"),
+    (Syntax::Punctuation, "#e1e4e8"),
+    (Syntax::Inserted, "#85e89d"),
+    (Syntax::Deleted, "#fdaeb7"),
+];
+
+/// GitHub Light/Dark syntax palette matching WebView2's Shiki `github-light` / `github-dark`.
+pub fn build_syntax_theme(kit: &Kit, dark: bool) -> SyntaxTheme {
+    let mut theme = SyntaxTheme::from_kit(kit);
+    let palette = if dark {
+        &GITHUB_DARK_PALETTE
+    } else {
+        &GITHUB_LIGHT_PALETTE
+    };
+    for &(kind, color_hex) in palette {
+        theme = theme.with(kind, hex(color_hex));
+    }
+    theme
 }
 
 /// Builds Singularity's Markdown rendering style matching `conversation.css` typography,
 /// spacing, inline code chips, blockquotes, full-width GFM tables, diff hues, and Mermaid styling.
 pub fn build_markdown_style(kit: &Kit, tokens: &ThemeTokens) -> MarkdownStyle {
+    let msg = tokens.message_font_size;
+    let blk = tokens.block_font_size;
     let inline_bg = color_mix_srgb(tokens.ink, Color::TRANSPARENT, if tokens.dark { 0.08 } else { 0.045 });
-    let body = TextStyle::new(FONT_SIZE_MESSAGE, 400.0).lh(23.5);
-    let heading = |scale: f32, lh: f32| {
-        TextStyle::new(FONT_SIZE_MESSAGE * scale, 600.0)
-            .lh(lh)
-            .tracking(-0.015 * FONT_SIZE_MESSAGE)
-    };
+    let body = TextStyle::new(msg, 400.0).lh((msg * 1.68).max(20.0));
+    let heading = |scale: f32, lh: f32| TextStyle::new(msg * scale, 600.0).lh(lh).tracking(-0.015 * msg);
     let scroll_bar = ScrollBarStyle::from_kit(kit);
+    let syn_theme = build_syntax_theme(kit, tokens.dark);
 
-    MarkdownStyle::from_kit(kit)
+    let mut md = MarkdownStyle::from_kit(kit)
         .text(tokens.message_ink)
         .muted(tokens.ink_soft)
         .body_font(body)
         .strong_weight(600.0)
         .heading_color(tokens.ink)
         .lead_heading_margin(false)
-        .heading_font(1, heading(1.16, 23.5))
+        .heading_font(1, heading(1.16, (msg * 1.68).max(20.0)))
         .heading_margin(1, 14.0, 4.0)
-        .heading_font(2, heading(1.08, 22.0))
+        .heading_font(2, heading(1.08, (msg * 1.57).max(19.0)))
         .heading_margin(2, 14.0, 4.0)
-        .heading_font(3, heading(1.02, 20.7))
+        .heading_font(3, heading(1.02, (msg * 1.48).max(18.0)))
         .heading_margin(3, 14.0, 4.0)
-        .heading_font(4, heading(0.98, 20.0))
+        .heading_font(4, heading(0.98, (msg * 1.43).max(18.0)))
         .heading_margin(4, 10.0, 4.0)
         .paragraph_margin(0.0, 10.0)
         .list(20.0, 4.0)
@@ -751,7 +820,7 @@ pub fn build_markdown_style(kit: &Kit, tokens: &ThemeTokens) -> MarkdownStyle {
         .inline_code_pad(5.0)
         .code_block(tokens.fill_subtle, tokens.line)
         .code_block_text(tokens.ink)
-        .code_block_font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).mono().lh(20.8))
+        .code_block_font(TextStyle::new(blk, 400.0).mono().lh((blk * 1.6).max(19.0)))
         .code_block_padding(12.0, 10.0)
         .code_block_radius(RADIUS_LG)
         .code_margin(10.0, 10.0)
@@ -765,7 +834,7 @@ pub fn build_markdown_style(kit: &Kit, tokens: &ThemeTokens) -> MarkdownStyle {
         .table_header_weight(500.0)
         .table_header_rule(tokens.line)
         .table_cell_padding(10.0, 6.0)
-        .table_font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(20.8))
+        .table_font(TextStyle::new(blk, 400.0).lh((blk * 1.6).max(19.0)))
         .table_margin(10.0, 10.0)
         .table_fade(0.0)
         .table_scroll_bar(tokens.scrollbar_thumb, tokens.scrollbar_thumb_hover)
@@ -774,6 +843,15 @@ pub fn build_markdown_style(kit: &Kit, tokens: &ThemeTokens) -> MarkdownStyle {
         .diff_hunk(tokens.ink_faint)
         .diagram(tokens.card, tokens.line_strong, tokens.mermaid_line)
         .diagram_surface(tokens.card, tokens.line, tokens.fill_subtle)
-        .diagram_font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(18.0))
-        .selection(tokens.accent_selection)
+        .diagram_font(TextStyle::new(blk, 400.0).lh(18.0))
+        .selection(tokens.accent_selection);
+    let palette = if tokens.dark {
+        &GITHUB_DARK_PALETTE
+    } else {
+        &GITHUB_LIGHT_PALETTE
+    };
+    for &(kind, _) in palette {
+        md = md.syntax(kind, syn_theme.color(kind));
+    }
+    md
 }

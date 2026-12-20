@@ -74,7 +74,7 @@ pub fn header_view<S: 'static>(
     let left_pad = if store.prefs.sidebar_collapsed { 52.0 } else { 24.0 };
 
     let title_block = resolve_header_title(store).map(|(title, ws_name)| {
-        let mut h = row().gap(8.0).min_w(0.0).grow(1.0).center_y().child(
+        let mut h = row().gap(8.0).min_w(0.0).center_y().child(
             text(title)
                 .font(TextStyle::new(14.0, 600.0).lh(20.0).tracking(-0.21))
                 .color(tokens.ink)

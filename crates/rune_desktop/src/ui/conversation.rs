@@ -37,9 +37,8 @@ use crate::state::timeline::{
 use crate::state::workspace::{FileTab, MarkdownLinkTarget, classify_markdown_href, workspace_key};
 use crate::state::{AppStore, LoadStatus, QuestionDraft, origin_control, origin_session, pending_key};
 use crate::theme::{
-    CONVERSATION_MAX_WIDTH, FONT_SIZE_BLOCK, FONT_SIZE_MESSAGE, FONT_SIZE_META, RADIUS_LG, RADIUS_MD,
-    RADIUS_PILL, RADIUS_PORCELAIN, RADIUS_SM, ThemeTokens, apply_shadows, build_markdown_style,
-    color_mix_srgb,
+    CONVERSATION_MAX_WIDTH, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_PORCELAIN, RADIUS_SM, ThemeTokens,
+    apply_shadows, build_markdown_style, color_mix_srgb,
 };
 
 const USER_PREVIEW_LINE_COUNT: usize = 8;
@@ -76,6 +75,7 @@ pub enum ConversationAction {
     CancelEditMessage,
     SubmitEditMessage { message_id: String, text: String },
     Copied { key: String },
+    CopyDiffText { key: String, text: String },
     HoverUserMessage(Option<String>),
     HoverTurnKey(Option<String>),
     RetrySession,
@@ -134,6 +134,7 @@ pub fn apply_conversation_action(
         ConversationAction::Question(event) => apply_question_event(store, ui, event),
         ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann, now),
         ConversationAction::OpenDiagram { .. }
+        | ConversationAction::CopyDiffText { .. }
         | ConversationAction::OpenExternalUrl { .. }
         | ConversationAction::SwitchBranch { .. }
         | ConversationAction::SubmitEditMessage { .. }
@@ -266,7 +267,7 @@ pub fn conversation_view<S: 'static>(
         .max_w(CONVERSATION_MAX_WIDTH)
         .px(24.0)
         .pt(24.0)
-        .pb(156.0)
+        .pb(24.0)
         .gap(10.0)
         .selection_group(true)
         .on_selection_change(move |s: &mut S, change, _| {
@@ -329,7 +330,7 @@ pub fn conversation_view<S: 'static>(
                 .child(icons::arrow_down(16.0, tokens.ink_soft, 1.8)),
             &tokens.shadows.soft,
         );
-        surface = surface.child(row().w_full().pb(8.0).center().child(btn));
+        surface = surface.child(row().pin(Some(0.0), None, Some(0.0), Some(12.0)).center().child(btn));
     }
     surface
 }
@@ -346,7 +347,7 @@ fn render_no_session<S: 'static>(store: &AppStore, tokens: &ThemeTokens, cb: &Co
         .gap(10.0)
         .px(24.0)
         .child(txt("任务读取失败", 18.0, 600.0, tokens.ink))
-        .children((!msg.is_empty()).then(|| txt(msg, FONT_SIZE_BLOCK, 400.0, tokens.ink_faint)))
+        .children((!msg.is_empty()).then(|| txt(msg, tokens.block_font_size, 400.0, tokens.ink_faint)))
         .child(
             el().key("retry-session-btn")
                 .h(32.0)
@@ -595,7 +596,7 @@ fn render_user_message<S: 'static>(
                 .fill(tokens.card)
                 .border(1.0, color_mix_srgb(tokens.accent, tokens.line_strong, 0.5))
                 .child(auto_grow(
-                    text_input(&ui.inline_edit, TextStyle::new(FONT_SIZE_MESSAGE, 400.0).lh(22.5))
+                    text_input(&ui.inline_edit, TextStyle::new(tokens.message_font_size, 400.0).lh(22.5))
                         .key(format!("inline-edit-input-{message_id}"))
                         .w_full()
                         .label("编辑消息内容")
@@ -650,7 +651,7 @@ fn render_user_message<S: 'static>(
         stack = stack.child(row().w_full().child(el().grow(1.0)).child(editor));
     } else if has_content {
         let mut bubble = col()
-            .max_w(460.0)
+            .max_w(540.0)
             .min_w(0.0)
             .px(16.0)
             .py(10.0)
@@ -685,56 +686,62 @@ fn render_user_message<S: 'static>(
                     .on_press(move |s: &mut S| {
                         cb_t(s, ConversationAction::ToggleExpanded { key: tk.clone() })
                     })
-                    .child(txt(label, FONT_SIZE_BLOCK, 500.0, tokens.user_bubble_ink.alpha(0.8))),
+                    .child(txt(label, tokens.block_font_size, 500.0, tokens.user_bubble_ink.alpha(0.8))),
             );
         }
         stack = stack.child(row().w_full().child(el().grow(1.0)).child(bubble));
     }
 
-    if !is_editing
-        && (ui.hovered_user_msg.as_deref() == Some(message_id) || branch.is_some_and(|b| b.total > 1))
-    {
-        let mut meta = row().gap(4.0).center_y();
-        if let Some(ts) = at {
-            meta = meta.child(txt(format_clock(ts), FONT_SIZE_META, 400.0, tokens.ink_faint));
-        }
-        if !body_text.is_empty() {
-            let (cid, cb_cp) = (format!("copy-user-{message_id}"), cb.clone());
-            let on_copied: super::conversation_cards::StrCb<S> =
-                Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
-            meta = meta.child(copy_button(
-                cid.clone(),
-                body_text.to_owned(),
-                "复制",
-                ui.copied_key.as_deref() == Some(cid.as_str()),
-                tokens,
-                &on_copied,
-            ));
-        }
-        if can_edit && let Some(br) = branch.filter(|b| b.total > 1) {
-            meta = meta.child(render_branch_switcher(br, session_id, tokens, cb));
-        }
-        if can_edit {
-            let (mid, orig, cb_e) = (message_id.to_owned(), body_text.to_owned(), cb.clone());
-            meta = meta.child(icon_btn(
-                format!("user-edit-btn-{message_id}"),
-                20.0,
-                5.0,
-                "编辑消息",
-                false,
-                icons::pencil(12.5, tokens.ink_faint, 1.8),
-                Rc::new(move |s: &mut S, _| {
-                    cb_e(
-                        s,
-                        ConversationAction::StartEditMessage {
-                            message_id: mid.clone(),
-                            text: orig.clone(),
-                        },
-                    );
-                }),
-            ));
-        }
-        stack = stack.child(row().w_full().pr(2.0).child(el().grow(1.0)).child(meta));
+    if !is_editing {
+        let show_meta =
+            ui.hovered_user_msg.as_deref() == Some(message_id) || branch.is_some_and(|b| b.total > 1);
+        let meta_row = row().w_full().h(20.0).pr(2.0).center_y();
+        let meta_row = if show_meta {
+            let mut meta = row().gap(4.0).center_y();
+            if let Some(ts) = at {
+                meta = meta.child(txt(format_clock(ts), tokens.meta_font_size, 400.0, tokens.ink_faint));
+            }
+            if !body_text.is_empty() {
+                let (cid, cb_cp) = (format!("copy-user-{message_id}"), cb.clone());
+                let on_copied: super::conversation_cards::StrCb<S> =
+                    Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
+                meta = meta.child(copy_button(
+                    cid.clone(),
+                    body_text.to_owned(),
+                    "复制",
+                    ui.copied_key.as_deref() == Some(cid.as_str()),
+                    tokens,
+                    &on_copied,
+                ));
+            }
+            if can_edit && let Some(br) = branch.filter(|b| b.total > 1) {
+                meta = meta.child(render_branch_switcher(br, session_id, tokens, cb));
+            }
+            if can_edit {
+                let (mid, orig, cb_e) = (message_id.to_owned(), body_text.to_owned(), cb.clone());
+                meta = meta.child(icon_btn(
+                    format!("user-edit-btn-{message_id}"),
+                    20.0,
+                    5.0,
+                    "编辑消息",
+                    false,
+                    icons::pencil(12.5, tokens.ink_faint, 1.8),
+                    Rc::new(move |s: &mut S, _| {
+                        cb_e(
+                            s,
+                            ConversationAction::StartEditMessage {
+                                message_id: mid.clone(),
+                                text: orig.clone(),
+                            },
+                        );
+                    }),
+                ));
+            }
+            meta_row.child(el().grow(1.0)).child(meta)
+        } else {
+            meta_row
+        };
+        stack = stack.child(meta_row);
     }
     let (id_h, cb_h) = (message_id.to_owned(), cb.clone());
     stack.key(item_key.to_owned()).on_hover_change(move |s: &mut S, inside: bool, _| {
@@ -748,12 +755,12 @@ fn render_user_text<S: 'static>(
     tokens: &ThemeTokens,
     cb: &ConvCb<S>,
 ) -> El {
-    let style = TextStyle::new(FONT_SIZE_MESSAGE, 400.0).lh(22.2);
+    let style = TextStyle::new(tokens.message_font_size, 400.0).lh(22.2);
     if skills.is_empty() {
         return text(display_text.to_owned())
             .font(style)
             .color(tokens.user_bubble_ink)
-            .max_w(428.0)
+            .max_w(508.0)
             .wrap()
             .selectable(true);
     }
@@ -772,7 +779,7 @@ fn render_user_text<S: 'static>(
                     .on_press(move |s: &mut S| cb_o(s, ConversationAction::OpenFile { path: path.clone() }))
                     .child(
                         text(t)
-                            .font(TextStyle::new(FONT_SIZE_MESSAGE, 500.0).lh(21.0))
+                            .font(TextStyle::new(tokens.message_font_size, 500.0).lh(21.0))
                             .color(tokens.accent_ink),
                     )
             }
@@ -851,6 +858,19 @@ fn render_assistant_message<S: 'static>(
         (tokens.clone(), tokens.clone(), message_id.to_owned(), message_id.to_owned());
     let (copied_c, shown_src, cb_c, cb_d, cb_l) =
         (ui.copied_key.clone(), ui.mermaid_source_shown.clone(), cb.clone(), cb.clone(), cb.clone());
+    let code_prefix = format!("copy-code-{message_id}-");
+    let copied_for_msg = ui
+        .copied_key
+        .as_deref()
+        .filter(|k| k.starts_with(code_prefix.as_str()))
+        .map(str::to_owned);
+    let diag_prefix = format!("{message_id}:");
+    let shown_src_for_msg: Vec<String> = ui
+        .mermaid_source_shown
+        .iter()
+        .filter(|k| k.starts_with(diag_prefix.as_str()))
+        .cloned()
+        .collect();
 
     let md = Markdown::new(body_text)
         .key(format!("md-{message_id}"))
@@ -859,45 +879,61 @@ fn render_assistant_message<S: 'static>(
         .streaming(streaming)
         .streaming_motion(streaming)
         .highlights(highlights)
+        .on_link_key(0u8)
         .on_link(move |s: &mut S, url: &str| match classify_markdown_href(url) {
             MarkdownLinkTarget::External(href) => cb_l(s, ConversationAction::OpenExternalUrl { url: href }),
             MarkdownLinkTarget::File(path) => cb_l(s, ConversationAction::OpenFile { path }),
             MarkdownLinkTarget::None => {}
         })
+        .code_frame_key((tokens.dark, tokens.message_font_size.to_bits(), copied_for_msg))
         .code_frame(move |card, frame| {
             let cid = format!("copy-code-{mid_c}-{}", frame.index);
             let cb_cp = cb_c.clone();
             let on_copied: super::conversation_cards::StrCb<S> =
                 Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
-            let head = row()
-                .w_full()
-                .pl(12.0)
-                .pr(6.0)
-                .py(4.0)
-                .fill(color_mix_srgb(code_tok.fill_subtle, code_tok.canvas, 0.65))
-                .border_sides([0.0, 0.0, 1.0, 0.0], code_tok.line)
-                .center_y()
-                .child(txt(frame.language.unwrap_or("text"), FONT_SIZE_META, 400.0, code_tok.ink_faint))
-                .child(el().grow(1.0))
-                .child(copy_button(
-                    cid.clone(),
-                    frame.source.to_owned(),
-                    "复制代码",
-                    copied_c.as_deref() == Some(cid.as_str()),
-                    &code_tok,
-                    &on_copied,
-                ));
-            col()
-                .key(format!("code-{mid_c}-{}", frame.index))
-                .w_full()
-                .radius(RADIUS_LG)
-                .continuous_corners()
-                .clip_rounded(RADIUS_LG)
-                .fill(code_tok.fill_subtle)
-                .border(0.75, code_tok.line)
-                .child(head)
-                .child(card)
+            let copy_btn = copy_button(
+                cid.clone(),
+                frame.source.to_owned(),
+                "复制代码",
+                copied_c.as_deref() == Some(cid.as_str()),
+                &code_tok,
+                &on_copied,
+            );
+            if let Some(lang) = frame.language {
+                let head = row()
+                    .w_full()
+                    .pl(12.0)
+                    .pr(6.0)
+                    .py(4.0)
+                    .fill(color_mix_srgb(code_tok.fill_subtle, code_tok.canvas, 0.65))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], code_tok.line)
+                    .center_y()
+                    .child(txt(lang, code_tok.meta_font_size, 400.0, code_tok.ink_faint))
+                    .child(el().grow(1.0))
+                    .child(copy_btn);
+                col()
+                    .key(format!("code-{mid_c}-{}", frame.index))
+                    .w_full()
+                    .radius(RADIUS_LG)
+                    .continuous_corners()
+                    .clip_rounded(RADIUS_LG)
+                    .fill(code_tok.fill_subtle)
+                    .border(0.75, code_tok.line)
+                    .child(head)
+                    .child(card)
+            } else {
+                el().key(format!("code-{mid_c}-{}", frame.index))
+                    .w_full()
+                    .radius(RADIUS_LG)
+                    .continuous_corners()
+                    .clip_rounded(RADIUS_LG)
+                    .fill(code_tok.fill_subtle)
+                    .border(0.75, code_tok.line)
+                    .child(card)
+                    .child(el().pin(None, Some(6.0), Some(6.0), None).child(copy_btn))
+            }
         })
+        .diagram_frame_key((tokens.dark, tokens.message_font_size.to_bits(), shown_src_for_msg))
         .diagram_frame(move |card, frame| {
             let fk = format!("{mid_d}:{}", frame.index);
             let (s_card, s_btn, s_code, fk_t) =
@@ -951,7 +987,10 @@ fn render_assistant_message<S: 'static>(
                         .radius(RADIUS_LG)
                         .fill(diag_tok.fill_subtle)
                         .border(0.75, diag_tok.line)
-                        .child(mono_txt(s_code, FONT_SIZE_BLOCK, 20.0, diag_tok.ink_soft).selectable(true)),
+                        .child(
+                            mono_txt(s_code, diag_tok.block_font_size, 20.0, diag_tok.ink_soft)
+                                .selectable(true),
+                        ),
                 );
             }
             wrap
@@ -984,9 +1023,6 @@ fn render_assistant_message<S: 'static>(
     } else {
         md
     });
-    if streaming {
-        content = content.child(el().size(6.0, 14.0).radius(2.0).fill(tokens.accent));
-    }
     if !images.is_empty() {
         content = content.child(attached_images_view(images, tokens));
     }
@@ -1057,7 +1093,7 @@ fn render_activity_group<S: 'static>(
         .children(
             (summary.step_count > 0).then(|| activity_group_icon(summary.icon, 14.0, tokens.step_faint)),
         )
-        .child(txt(summary.label, FONT_SIZE_BLOCK, 400.0, step_tone_color(summary.status, tokens)))
+        .child(txt(summary.label, tokens.block_font_size, 400.0, step_tone_color(summary.status, tokens)))
         .children(collapsible.then(|| expand_chevron(expanded, 13.0, tokens.step_faint)));
     let mut body = col().w_full().pl(16.0).gap(2.0);
     for item in rows {
@@ -1103,7 +1139,7 @@ fn render_activity_row<S: 'static>(
                 .child(
                     el().grow(1.0).child(
                         text(msg.clone())
-                            .font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(19.5))
+                            .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
                             .color(if is_failed {
                                 tokens.danger_ink
                             } else {
@@ -1113,7 +1149,8 @@ fn render_activity_row<S: 'static>(
                     ),
                 )
                 .children(
-                    at.as_ref().map(|ts| txt(format_clock(ts), FONT_SIZE_META, 400.0, tokens.step_faint)),
+                    at.as_ref()
+                        .map(|ts| txt(format_clock(ts), tokens.meta_font_size, 400.0, tokens.step_faint)),
                 )
         }
         ActivityRowItem::History(history) => match history.as_ref() {
@@ -1148,8 +1185,8 @@ fn render_activity_row<S: 'static>(
                 )
             }
             HistoryItem::Tool { name, status, args, result, .. } => {
-                let (kt, cb_t, cb_f, cb_c, cb_cp) =
-                    (row_item.key.clone(), cb.clone(), cb.clone(), cb.clone(), cb.clone());
+                let (kt, cb_t, cb_f, cb_c, cb_cp, cb_cd) =
+                    (row_item.key.clone(), cb.clone(), cb.clone(), cb.clone(), cb.clone(), cb.clone());
                 tool_card_view(
                     &row_item.key,
                     name,
@@ -1162,12 +1199,16 @@ fn render_activity_row<S: 'static>(
                     ui.expanded_keys.contains(&row_item.key),
                     ui.copied_key.as_deref(),
                     tokens,
+                    kit,
                     Rc::new(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() })),
                     Rc::new(move |s: &mut S, path| cb_f(s, ConversationAction::OpenFile { path })),
                     Rc::new(move |s: &mut S, focus_path| {
                         cb_c(s, ConversationAction::OpenChangedFiles { focus_path })
                     }),
                     Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k })),
+                    Rc::new(move |s: &mut S, k, t| {
+                        cb_cd(s, ConversationAction::CopyDiffText { key: k, text: t })
+                    }),
                 )
             }
             HistoryItem::Message { .. } => el(),
@@ -1211,8 +1252,8 @@ fn disclosure_block<S: 'static>(
             }
         })
         .child(icon_el)
-        .child(txt(title, FONT_SIZE_BLOCK, 400.0, tone))
-        .children(preview.map(|p| txt(p, FONT_SIZE_BLOCK, 400.0, tokens.step_faint).max_lines(1)))
+        .child(txt(title, tokens.block_font_size, 400.0, tone))
+        .children(preview.map(|p| txt(p, tokens.block_font_size, 400.0, tokens.step_faint).max_lines(1)))
         .children(can_expand.then(|| expand_chevron(expanded, 12.5, tokens.step_faint)));
     let mut block = col().key(item_key.to_owned()).w_full().gap(2.0).child(toggle);
     if let Some(b) = body {
@@ -1249,7 +1290,7 @@ fn render_thinking_row<S: 'static>(
     let body = (!trimmed.is_empty()).then(|| {
         el().px(10.0).py(4.0).child(
             text(trimmed.to_owned())
-                .font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(20.5))
+                .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
                 .color(tokens.ink_soft)
                 .selectable(true),
         )
@@ -1258,7 +1299,7 @@ fn render_thinking_row<S: 'static>(
         item_key,
         format!("thinking-toggle-{item_key}"),
         icons::brain(13.0, tokens.step_faint, 1.6),
-        if running { "思考中" } else { "已思考" },
+        if running { "思考中" } else { "思考" },
         preview,
         turn_tone_color(status, tokens),
         true,

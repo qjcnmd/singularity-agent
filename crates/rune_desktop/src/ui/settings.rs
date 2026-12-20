@@ -324,6 +324,7 @@ pub enum SettingsAction {
 pub struct SettingsUi {
     pub active_section: SettingsSection,
     pub font_size_edit: TextEdit,
+    pub last_synced_font_size: f32,
     pub web_search_url: TextEdit,
     pub web_search_key: TextEdit,
     pub web_search_clear_key: bool,
@@ -350,6 +351,8 @@ pub struct SettingsUi {
     pub instructions_loading: bool,
     pub instructions_saving: bool,
     pub instructions_saved: bool,
+    pub instructions_saved_timer: f64,
+    pub last_instructions_saved_seq: u64,
     pub instructions_error: Option<String>,
     pub nav_slider: SlidingPill,
     pub modal_enter: EnterAnim,
@@ -364,6 +367,7 @@ impl Default for SettingsUi {
         Self {
             active_section: SettingsSection::Appearance,
             font_size_edit: TextEdit::new("14.5"),
+            last_synced_font_size: 14.5,
             web_search_url: TextEdit::new(""),
             web_search_key: TextEdit::new(""),
             web_search_clear_key: false,
@@ -390,6 +394,8 @@ impl Default for SettingsUi {
             instructions_loading: false,
             instructions_saving: false,
             instructions_saved: false,
+            instructions_saved_timer: 0.0,
+            last_instructions_saved_seq: 0,
             instructions_error: None,
             nav_slider: SlidingPill::new(DUR_SMOOTH),
             modal_enter: EnterAnim::settled(DUR_SPRING),
@@ -412,11 +418,27 @@ impl SettingsUi {
         active |= self.skill_detail_enter.tick(dt);
         active |= self.instructions_enter.tick(dt);
         active |= self.sub_dialog_enter.tick(dt);
+        if self.instructions_saved_timer > 0.0 {
+            let step = if dt.is_finite() && dt > 0.0 {
+                dt.min(0.25)
+            } else {
+                0.0
+            };
+            self.instructions_saved_timer = (self.instructions_saved_timer - step).max(0.0);
+            if self.instructions_saved_timer == 0.0 {
+                self.instructions_saved = false;
+            }
+            active = true;
+        }
         active
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
-        self.font_size_edit = TextEdit::new(format_font_size(store.prefs.message_font_size));
+        let cur_fs = store.prefs.message_font_size;
+        if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
+            self.last_synced_font_size = cur_fs;
+            self.font_size_edit = TextEdit::new(format_font_size(cur_fs));
+        }
         if let Some(catalog) = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
             && self.web_search_url.text.is_empty()
             && !catalog.web_search.base_url.is_empty()
@@ -621,9 +643,12 @@ pub fn settings_modal_view<S: 'static>(
     tokens: &ThemeTokens,
     kit: &Kit,
     ui: &SettingsUi,
+    viewport_size: (f32, f32),
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
+    let modal_w = SETTINGS_MODAL_WIDTH.min((viewport_size.0 - 48.0).max(360.0));
+    let modal_h = SETTINGS_MODAL_HEIGHT.min((viewport_size.1 - 48.0).max(320.0));
     let busy = has_pending_model_mutation(store);
     let slider_y = if ui.nav_slider.is_initialized() {
         ui.nav_slider.current_y()
@@ -707,7 +732,7 @@ pub fn settings_modal_view<S: 'static>(
         .key("settings-close-btn")
         .role("button")
         .label("关闭设置")
-        .absolute(SETTINGS_MODAL_WIDTH - SETTINGS_SIDEBAR_WIDTH - 46.0, 14.0)
+        .pin(None, Some(14.0), Some(16.0), None)
         .size(30.0, 30.0)
         .radius(RADIUS_SM)
         .center()
@@ -736,8 +761,8 @@ pub fn settings_modal_view<S: 'static>(
     let card = apply_shadows(
         row()
             .key("settings-modal")
-            .w(SETTINGS_MODAL_WIDTH)
-            .h(SETTINGS_MODAL_HEIGHT)
+            .w(modal_w)
+            .h(modal_h)
             .radius(RADIUS_MODAL)
             .continuous_corners()
             .clip_rounded(RADIUS_MODAL)
@@ -864,7 +889,7 @@ fn appearance_section_view<S: 'static>(
         tokens,
         move |s: &mut S, style| a_sky(s, SettingsAction::SetModelPickerStyle(style)),
     );
-    let mut swatches = row().gap(6.0).center_y();
+    let mut swatches = row().gap(6.0).center_y().flex_wrap();
     for accent in AccentId::ALL {
         let selected = store.prefs.accent_color == accent;
         let act = on_action.clone();

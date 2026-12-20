@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use protocol::{
-    DiffStats, ImageAttachment, PendingQuestion, ReadSource, ToolResult, ToolStatus, TurnStatus,
-    VisibleBackgroundTask,
+    ImageAttachment, PendingQuestion, ReadSource, ToolResult, ToolStatus, TurnStatus, VisibleBackgroundTask,
 };
-use rune::{Color, Cursor, El, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune_kit::Kit;
 use serde_json::Value;
 
 use crate::icons;
@@ -234,156 +234,6 @@ fn command_output_view<S: 'static>(
     body
 }
 
-#[derive(Clone, Copy)]
-enum DiffKind {
-    Ctx,
-    Add,
-    Del,
-}
-
-struct ParsedDiff<'a> {
-    added: u32,
-    deleted: u32,
-    lines: Vec<(DiffKind, u32, &'a str)>,
-    truncated: bool,
-    has_header: bool,
-}
-
-fn parse_edit_diff<'a>(output: &'a str, diff_stats: Option<DiffStats>) -> Option<ParsedDiff<'a>> {
-    let header_counts = output.lines().next().unwrap_or("").strip_prefix('+').and_then(|rest| {
-        let (a, d) = rest.split_once(" -")?;
-        Some((a.parse::<u32>().ok()?, d.parse::<u32>().ok()?))
-    });
-    let (added, deleted) = diff_stats.map(|s| (s.added, s.deleted)).or(header_counts)?;
-    let (mut old_ln, mut new_ln, mut in_hunk) = (0u32, 0u32, false);
-    let mut truncated = diff_stats.is_some_and(|s| s.truncated);
-    let mut lines = Vec::new();
-    for line in output.lines().skip(usize::from(header_counts.is_some())) {
-        if let Some(rest) = line.strip_prefix("@@ -")
-            && let Some((o, after)) = rest.split_once(" +")
-            && let Some((n, _)) = after.split_once(" @@")
-        {
-            old_ln = o.split(',').next()?.parse().ok()?;
-            new_ln = n.split(',').next()?.parse().ok()?;
-            in_hunk = true;
-        } else if line == "[Diff truncated]" {
-            truncated = true;
-        } else if line.is_empty() || line.starts_with('\\') {
-            continue;
-        } else if !in_hunk {
-            return None;
-        } else if let Some(b) = line.strip_prefix('+') {
-            lines.push((DiffKind::Add, new_ln, b));
-            new_ln += 1;
-        } else if let Some(b) = line.strip_prefix('-') {
-            lines.push((DiffKind::Del, old_ln, b));
-            old_ln += 1;
-        } else if let Some(b) = line.strip_prefix(' ') {
-            lines.push((DiffKind::Ctx, new_ln, b));
-            old_ln += 1;
-            new_ln += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(ParsedDiff {
-        added,
-        deleted,
-        lines,
-        truncated,
-        has_header: header_counts.is_some(),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn edit_diff_view<S: 'static>(
-    key_prefix: &str,
-    path: &str,
-    output: &str,
-    diff_stats: Option<DiffStats>,
-    copied_key: Option<&str>,
-    tokens: &ThemeTokens,
-    on_open_file: PressCb<S>,
-    on_copied: &StrCb<S>,
-) -> El {
-    let parsed = parse_edit_diff(output, diff_stats);
-    let copy_id = format!("copy-diff-{key_prefix}");
-    let copy_text = match parsed.as_ref() {
-        Some(d) if d.has_header => output.split_once('\n').map_or("", |(_, r)| r).to_owned(),
-        _ => output.to_owned(),
-    };
-    let head = row()
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(8.0)
-        .fill(tokens.fill_subtle)
-        .border_sides([0.0, 0.0, 1.0, 0.0], tokens.line)
-        .center_y()
-        .child(el().cursor(Cursor::Pointer).on_press(move |s: &mut S| on_open_file(s)).child(txt(
-            path_base_name(path),
-            12.5,
-            500.0,
-            tokens.ink,
-        )))
-        .child(el().grow(1.0))
-        .children(parsed.as_ref().and_then(|d| diff_counts(d.added, d.deleted, true, tokens)))
-        .child(copy_button(
-            copy_id.clone(),
-            copy_text,
-            "复制差异",
-            copied_key == Some(copy_id.as_str()),
-            tokens,
-            on_copied,
-        ));
-    let mut card = col().w_full().child(head);
-    match parsed {
-        Some(diff) => {
-            let mut lines_col = col().w_full().py(4.0);
-            for (kind, num, body) in diff.lines {
-                let (bg, ink, pfx) = match kind {
-                    DiffKind::Add => (tokens.diff_added_bg, tokens.diff_added_ink, "+"),
-                    DiffKind::Del => (tokens.diff_deleted_bg, tokens.diff_deleted_ink, "-"),
-                    DiffKind::Ctx => (Color::TRANSPARENT, tokens.ink_soft, " "),
-                };
-                lines_col = lines_col.child(
-                    row()
-                        .w_full()
-                        .px(10.0)
-                        .py(1.0)
-                        .gap(8.0)
-                        .fill(bg)
-                        .child(el().w(34.0).child(mono_txt(format!("{num}"), 11.5, 18.5, tokens.ink_faint)))
-                        .child(mono_txt(pfx, 12.0, 18.5, ink))
-                        .child(
-                            el().grow(1.0).child(
-                                mono_txt(if body.is_empty() { " " } else { body }, 12.0, 18.5, ink)
-                                    .selectable(true),
-                            ),
-                        ),
-                );
-            }
-            card = card.child(lines_col);
-            if diff.truncated {
-                card = card.child(el().px(12.0).py(6.0).child(txt(
-                    "差异已截断（文件已完整写入）",
-                    11.5,
-                    400.0,
-                    tokens.ink_faint,
-                )));
-            }
-        }
-        None => {
-            card = card.child(
-                el().px(14.0)
-                    .py(10.0)
-                    .child(mono_txt(output, 12.0, 18.5, tokens.ink_soft).selectable(true)),
-            )
-        }
-    }
-    card
-}
-
 struct SummarizedTurnFile {
     raw_path: String,
     rel_path: String,
@@ -476,63 +326,67 @@ pub(super) fn turn_changes_card<S: 'static>(
                 .child(txt("查看改动", 12.0, 500.0, tokens.ink_soft)),
         );
     }
-    let mut card = col()
+    let mut list = col().w_full().py(4.0).fill(tokens.canvas).border_sides([1.0, 0.0, 0.0, 0.0], tokens.line);
+    for file in files {
+        let (open_c, open_f, focus, raw) = (
+            on_open_changes.clone(),
+            on_open_file.clone(),
+            file.in_workspace.then(|| file.rel_path.clone()),
+            file.raw_path,
+        );
+        let stats = diff_counts(file.added, file.deleted, false, tokens).or_else(|| {
+            Some(txt(
+                if file.created { "新增" } else { "修改" },
+                11.5,
+                500.0,
+                if file.created {
+                    tokens.diff_added_ink
+                } else {
+                    tokens.ink_faint
+                },
+            ))
+        });
+        list = list.child(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(12.0)
+                .gap(8.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(tokens.soft_fill)
+                .center_y()
+                .on_press(move |s: &mut S| match focus.as_ref() {
+                    Some(rel) => open_c(s, Some(rel.clone())),
+                    None => open_f(s, raw.clone()),
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .center_y()
+                        .children(
+                            (!file.dir.is_empty())
+                                .then(|| txt(format!("{}/", file.dir), 12.5, 400.0, tokens.ink_faint)),
+                        )
+                        .child(txt(file.name, 12.5, 500.0, tokens.ink)),
+                )
+                .children(stats),
+        );
+    }
+    let card = col()
         .key(item_key.to_owned())
         .w_full()
         .radius(RADIUS_LG)
         .continuous_corners()
+        .clip_rounded(RADIUS_LG)
         .fill(tokens.fill_subtle)
         .border(0.75, tokens.line)
-        .child(head);
-    if expanded {
-        let mut list = col().w_full().py(4.0).border_sides([1.0, 0.0, 0.0, 0.0], tokens.line);
-        for file in files {
-            let (open_c, open_f, focus, raw) = (
-                on_open_changes.clone(),
-                on_open_file.clone(),
-                file.in_workspace.then(|| file.rel_path.clone()),
-                file.raw_path,
-            );
-            let stats = diff_counts(file.added, file.deleted, false, tokens).or_else(|| {
-                Some(txt(
-                    if file.created { "新增" } else { "修改" },
-                    11.5,
-                    500.0,
-                    if file.created {
-                        tokens.diff_added_ink
-                    } else {
-                        tokens.ink_faint
-                    },
-                ))
-            });
-            list = list.child(
-                row()
-                    .w_full()
-                    .h(30.0)
-                    .px(12.0)
-                    .gap(8.0)
-                    .cursor(Cursor::Pointer)
-                    .center_y()
-                    .on_press(move |s: &mut S| match focus.as_ref() {
-                        Some(rel) => open_c(s, Some(rel.clone())),
-                        None => open_f(s, raw.clone()),
-                    })
-                    .child(icons::file_type_icon(&file.name, 14.0, tokens.dark))
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .center_y()
-                            .children(
-                                (!file.dir.is_empty())
-                                    .then(|| txt(format!("{}/", file.dir), 12.5, 400.0, tokens.ink_faint)),
-                            )
-                            .child(txt(file.name, 12.5, 500.0, tokens.ink)),
-                    )
-                    .children(stats),
-            );
-        }
-        card = card.child(list);
-    }
+        .child(head)
+        .child(
+            el().key(format!("turn-changes-list-{item_key}"))
+                .w_full()
+                .animated_height_auto(expanded, super::motion::smooth_anim())
+                .child(list),
+        );
     Some(card)
 }
 
@@ -870,10 +724,12 @@ pub(super) fn tool_card_view<S: 'static>(
     expanded: bool,
     copied_key: Option<&str>,
     tokens: &ThemeTokens,
+    kit: &Kit,
     on_toggle: PressCb<S>,
     on_open_file: StrCb<S>,
     on_open_changes: OptStrCb<S>,
     on_copied: StrCb<S>,
+    on_copy_diff: Rc<dyn Fn(&mut S, String, String)>,
 ) -> El {
     let spec = get_tool_spec(name);
     let tracks_live = tool_tracks_live_tasks(name);
@@ -947,45 +803,55 @@ pub(super) fn tool_card_view<S: 'static>(
         .children(inline_diff.and_then(|d| diff_counts(d.added, d.deleted, false, tokens)))
         .child(expand_chevron(expanded, 12.5, tokens.step_faint));
 
-    let mut article = col().key(item_key.to_owned()).w_full().gap(4.0).child(toggle);
-    if expanded {
-        let mut body = col()
-            .w_full()
-            .radius(RADIUS_LG)
-            .continuous_corners()
-            .fill(tokens.card)
-            .border(0.75, tokens.line_strong)
-            .clip_rounded(RADIUS_LG);
-        if let Some(dur) = duration.as_deref().filter(|_| !is_bash) {
-            body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
-                format!("耗时 {dur}"),
-                11.5,
-                400.0,
-                tokens.ink_faint,
-            )));
-        }
-        body = body.child(render_tool_output(
-            item_key,
-            spec,
-            shown.status,
-            args,
-            shown.result.as_ref(),
-            file_path,
-            is_bash.then_some(argument.as_deref()).flatten(),
-            duration.as_deref(),
-            cwd,
-            copied_key,
-            tokens,
-            on_open_file,
-            on_open_changes,
-            &on_copied,
-        ));
-        if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
-            body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(images, tokens)));
-        }
-        article = article.child(body);
+    let is_diff =
+        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && shown.status == ToolStatus::Completed;
+    let mut body = col()
+        .w_full()
+        .radius(RADIUS_LG)
+        .continuous_corners()
+        .fill(tokens.card)
+        .border(0.75, tokens.line_strong)
+        .clip_rounded(RADIUS_LG);
+    if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
+        body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
+            format!("耗时 {dur}"),
+            11.5,
+            400.0,
+            tokens.ink_faint,
+        )));
     }
-    article
+    let output_el = render_tool_output(
+        item_key,
+        spec,
+        shown.status,
+        args,
+        shown.result.as_ref(),
+        file_path,
+        is_bash.then_some(argument.as_deref()).flatten(),
+        duration.as_deref(),
+        cwd,
+        copied_key,
+        tokens,
+        kit,
+        on_open_file,
+        on_open_changes,
+        &on_copied,
+        &on_copy_diff,
+    );
+    body = body.child(if is_diff {
+        output_el
+    } else {
+        el().w_full().max_h(260.0).scroll(ScrollSpec { stick_bottom: false }).child(output_el)
+    });
+    if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
+        body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(images, tokens)));
+    }
+    col().key(item_key.to_owned()).w_full().gap(4.0).child(toggle).child(
+        el().key(format!("tool-body-{item_key}"))
+            .w_full()
+            .animated_height_auto(expanded, super::motion::smooth_anim())
+            .child(body),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,9 +867,11 @@ fn render_tool_output<S: 'static>(
     cwd: &str,
     copied_key: Option<&str>,
     tokens: &ThemeTokens,
+    kit: &Kit,
     on_open_file: StrCb<S>,
     on_open_changes: OptStrCb<S>,
     on_copied: &StrCb<S>,
+    on_copy_diff: &Rc<dyn Fn(&mut S, String, String)>,
 ) -> El {
     if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Question))
         && status == ToolStatus::Completed
@@ -1026,18 +894,20 @@ fn render_tool_output<S: 'static>(
         && status == ToolStatus::Completed
     {
         let (rel, raw_fp) = (workspace_relative_path(fp, cwd), fp.to_owned());
-        return edit_diff_view(
-            key_prefix,
+        let copy_id = format!("copy-diff-{key_prefix}");
+        let on_copy_d = on_copy_diff.clone();
+        return super::file_panel::edit_diff_view(
             fp,
             raw_output,
-            result.and_then(|r| r.diff_stats),
-            copied_key,
+            result.and_then(|r| r.diff_stats.as_ref()),
+            false,
             tokens,
-            Rc::new(move |s: &mut S| match rel.as_ref() {
+            kit,
+            Some(move |s: &mut S| match rel.as_ref() {
                 Some(r) => on_open_changes(s, Some(r.clone())),
                 None => on_open_file(s, raw_fp.clone()),
             }),
-            on_copied,
+            Some(move |s: &mut S, text: String| on_copy_d(s, copy_id.clone(), text)),
         );
     }
     if let Some(fp) = file_path

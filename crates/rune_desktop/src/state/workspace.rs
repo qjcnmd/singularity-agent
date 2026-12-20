@@ -383,6 +383,7 @@ impl FileTabState {
 pub struct WorkspaceChangesCache {
     next_seq: u64,
     cleared_all_seq: u64,
+    cleared_seq: BTreeMap<String, u64>,
     latest_seq: BTreeMap<String, u64>,
     latest_files: BTreeMap<String, Vec<ChangedFile>>,
     files_by_version: BTreeMap<String, Vec<ChangedFile>>,
@@ -402,6 +403,7 @@ impl WorkspaceChangesCache {
         match workspace_root {
             None => {
                 self.cleared_all_seq = clear_seq;
+                self.cleared_seq.clear();
                 self.latest_seq.clear();
                 self.latest_files.clear();
                 self.files_by_version.clear();
@@ -413,6 +415,7 @@ impl WorkspaceChangesCache {
                 let ws_key = workspace_key(root);
                 let prefix = format!("{ws_key}\0");
                 self.latest_files.remove(&ws_key);
+                self.cleared_seq.insert(ws_key.clone(), clear_seq);
                 self.latest_seq.insert(ws_key, clear_seq);
                 remove_prefixed(&mut self.files_by_version, &mut self.files_order, &prefix);
                 remove_prefixed(&mut self.diffs, &mut self.diffs_order, &prefix);
@@ -454,7 +457,7 @@ impl WorkspaceChangesCache {
         diff: SessionFileDiffResult,
     ) -> bool {
         let ws_key = workspace_key(workspace_root);
-        let floor = self.cleared_all_seq.max(self.latest_seq.get(&ws_key).copied().unwrap_or(0));
+        let floor = self.cleared_all_seq.max(self.cleared_seq.get(&ws_key).copied().unwrap_or(0));
         if seq <= floor {
             return false;
         }
@@ -582,5 +585,23 @@ mod tests {
         let fresh = cache.begin_request();
         assert!(cache.store_changed_files("c:\\repo", "v1", fresh, Vec::new()));
         assert!(cache.latest_changed_files("C:/repo").is_some());
+    }
+
+    #[test]
+    fn store_diff_survives_newer_changed_files_seq_but_respects_clear() {
+        let mut cache = WorkspaceChangesCache::default();
+        let diff_seq = cache.begin_request();
+        let files_seq = cache.begin_request();
+        assert!(cache.store_changed_files("C:/repo", "", files_seq, Vec::new()));
+        let sample = SessionFileDiffResult {
+            path: "readme.md".into(),
+            output: "+1 -0\n@@ -1,0 +1,1 @@\n+# hi\n".into(),
+        };
+        assert!(cache.store_diff("C:/repo", "readme.md", "", diff_seq, sample.clone()));
+        assert!(cache.cached_diff("C:/repo", "readme.md", "").is_some());
+
+        let stale_seq = cache.begin_request();
+        cache.clear(Some("C:/repo"));
+        assert!(!cache.store_diff("C:/repo", "readme.md", "", stale_seq, sample));
     }
 }

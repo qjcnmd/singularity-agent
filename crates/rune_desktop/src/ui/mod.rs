@@ -79,6 +79,7 @@ pub struct DesktopApp {
     pub dialog_enter: motion::EnterAnim,
     pub last_draft_key: Option<String>,
     pub last_session_id: Option<String>,
+    pub last_scroll_to_latest_seq: u64,
     pub pending_copy: Option<String>,
     pub viewport_size: std::cell::Cell<(f32, f32)>,
     pub system_dark: bool,
@@ -122,6 +123,7 @@ impl DesktopApp {
             dialog_enter: motion::EnterAnim::settled(motion::DUR_SPRING),
             last_draft_key: None,
             last_session_id: None,
+            last_scroll_to_latest_seq: 0,
             pending_copy: None,
             viewport_size: std::cell::Cell::new((DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT)),
             system_dark,
@@ -143,7 +145,11 @@ impl DesktopApp {
     }
 
     pub fn tokens(&self) -> ThemeTokens {
-        ThemeTokens::new(self.is_dark(), self.store.prefs.accent_color)
+        ThemeTokens::with_font_size(
+            self.is_dark(),
+            self.store.prefs.accent_color,
+            self.store.prefs.message_font_size,
+        )
     }
 
     pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
@@ -223,6 +229,26 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
     if let Some(text_to_copy) = app.pending_copy.take() {
         tx.copy(text_to_copy);
+    }
+    if app.conversation.scroll_to_latest_seq != app.last_scroll_to_latest_seq {
+        app.last_scroll_to_latest_seq = app.conversation.scroll_to_latest_seq;
+        tx.scroll_to_bottom("conversation-scroll");
+    }
+    if let Some(req) = app.annotations.jump_request.take() {
+        let target_key = match req {
+            crate::state::annotations::AnnotationJumpTarget::Sent { message_id, .. } => {
+                Some(format!("md-{message_id}"))
+            }
+            crate::state::annotations::AnnotationJumpTarget::Draft { annotation_id } => app
+                .store
+                .active_annotations()
+                .iter()
+                .find(|a| a.id == annotation_id)
+                .map(|a| format!("md-{}", a.message_id)),
+        };
+        if let Some(key) = target_key {
+            tx.scroll_into_view(key);
+        }
     }
 
     let now = Instant::now();
@@ -327,6 +353,17 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         if app.annotations.editor.take().is_some() {
             return true;
         }
+        if app.right_rail.compact_confirming {
+            app.right_rail.compact_confirming = false;
+            return true;
+        }
+        let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+        if app.store.prefs.background_open && !file_panel_visible {
+            app.store.prefs.background_open = false;
+            dispatch::sync_right_rail_open(app);
+            app.store.schedule_prefs_save(Instant::now());
+            return true;
+        }
     }
     if ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("b")) {
         dispatch::handle_sidebar(app, sidebar::SidebarAction::ToggleCollapse);
@@ -428,11 +465,34 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if right_rail_visible {
+        if app.store.prefs.background_open {
+            let bd = el()
+                .key("right-rail-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_press(|s: &mut DesktopApp| {
+                    if s.right_rail.compact_confirming {
+                        s.right_rail.compact_confirming = false;
+                    } else {
+                        s.store.prefs.background_open = false;
+                        dispatch::sync_right_rail_open(s);
+                        s.store.schedule_prefs_save(Instant::now());
+                    }
+                });
+            root = root.child(bd);
+        }
         let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
-        let rail = right_rail_view(&app.store, &tokens, &kit, &app.right_rail, dispatch::handle_right_rail)
-            .origin(1.0, 0.0)
-            .scale(scale)
-            .opacity(opacity);
+        let rail_max_h = (win_size.1 - 68.0).max(200.0);
+        let rail = right_rail_view(
+            &app.store,
+            &tokens,
+            &kit,
+            &app.right_rail,
+            rail_max_h,
+            dispatch::handle_right_rail,
+        )
+        .origin(1.0, 0.0)
+        .scale(scale)
+        .opacity(opacity);
         // `background-tasks.css`: position: absolute; top: 52px; right: 16px (HEADER_HEIGHT + 4.0 == 52.0).
         root = root.child(
             el().key("right-rail-anchor")
@@ -581,6 +641,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             &tokens,
             &kit,
             &app.settings,
+            win_size,
             dispatch::handle_settings,
             |s: &mut DesktopApp| &mut s.settings,
         );
