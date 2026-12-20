@@ -576,9 +576,9 @@ impl Bridge {
         if let Some(backend) = &self.backend {
             self.set_stage(ShutdownStage::ServerShutdown);
             let server = Arc::clone(&backend.server);
-            let _ = backend
-                .runtime
-                .block_on(tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown()));
+            let _ = backend.runtime.block_on(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown()).await
+            });
             self.set_stage(ShutdownStage::DrainPump);
             let pump = backend.pump.lock().expect("bridge pump lock poisoned").take();
             if let Some(handle) = pump {
