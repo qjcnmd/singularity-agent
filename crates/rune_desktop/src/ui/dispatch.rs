@@ -1011,12 +1011,29 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 bridge.list_skills(ws, true);
             }
         }
-        SettingsAction::SelectSkill(skill) => app.settings.selected_skill = Some(skill),
+        SettingsAction::SelectSkill(skill) => {
+            if let (Some(ws), Some(bridge)) =
+                (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
+                && !bridge.is_offline()
+            {
+                bridge.read_text_file(ws, skill.path.clone());
+            }
+            app.settings.selected_skill = Some(skill);
+        }
         SettingsAction::BackToSkills => app.settings.selected_skill = None,
         SettingsAction::ToggleSkillSource => {
             app.settings.skill_show_source = !app.settings.skill_show_source;
         }
-        SettingsAction::RetrySkillDetail => {}
+        SettingsAction::RetrySkillDetail => {
+            if let (Some(skill), Some(ws), Some(bridge)) = (
+                app.settings.selected_skill.as_ref(),
+                app.store.active_workspace().map(str::to_owned),
+                app.bridge.as_ref(),
+            ) && !bridge.is_offline()
+            {
+                bridge.read_text_file(ws, skill.path.clone());
+            }
+        }
         SettingsAction::SelectInstructionsTarget(target) => {
             app.settings.instructions_target = target.clone();
             if let Some(bridge) = app.bridge.as_ref()

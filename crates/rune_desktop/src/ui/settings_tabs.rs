@@ -1217,9 +1217,11 @@ fn skill_detail_view<S: 'static>(
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
-    let doc = store.open_documents.get(&skill.path).or_else(|| {
-        root.and_then(|r| store.open_documents.get(&format!("{}\0{}", workspace_key(r), skill.path)))
-    });
+    let norm = crate::state::workspace::normalize_path(&skill.path);
+    let doc = store
+        .open_documents
+        .get(&norm)
+        .or_else(|| root.and_then(|r| store.open_documents.get(&format!("{}\0{norm}", workspace_key(r)))));
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()

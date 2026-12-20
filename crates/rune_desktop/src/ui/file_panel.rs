@@ -592,7 +592,9 @@ fn changed_files_body<S: 'static>(
         };
         let mut card = col().w_full().min_w(0.0).child(
             row()
+                .key(format!("diff-file-{}", file.path))
                 .role("button")
+                .label(file.path.clone())
                 .expanded(is_open)
                 .w_full()
                 .min_h(33.0)

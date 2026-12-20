@@ -620,7 +620,8 @@ fn render_user_message<S: 'static>(
         stack = stack.child(row().w_full().child(el().grow(1.0)).child(editor));
     } else if has_content {
         let mut bubble = col()
-            .max_w(440.0)
+            .max_w(460.0)
+            .min_w(0.0)
             .px(16.0)
             .py(10.0)
             .gap(6.0)
@@ -719,7 +720,12 @@ fn render_user_text<S: 'static>(
 ) -> El {
     let style = TextStyle::new(FONT_SIZE_MESSAGE, 400.0).lh(22.2);
     if skills.is_empty() {
-        return text(display_text.to_owned()).font(style).color(tokens.user_bubble_ink).selectable(true);
+        return text(display_text.to_owned())
+            .font(style)
+            .color(tokens.user_bubble_ink)
+            .max_w(428.0)
+            .wrap()
+            .selectable(true);
     }
     let mut wrap = row().flex_wrap().gap(2.0).center_y();
     for seg in tokenize_skill_message(display_text, skills) {
