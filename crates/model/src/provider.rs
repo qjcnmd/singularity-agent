@@ -24,23 +24,12 @@ pub(crate) fn endpoint(base_url: &str, path: &str) -> String {
 pub(crate) fn split_leading_instructions(messages: &[Message]) -> (Option<String>, &[Message]) {
     let instruction_count =
         messages.iter().take_while(|message| matches!(message, Message::Developer { .. })).count();
-    let mut instructions = String::new();
-    for message in &messages[..instruction_count] {
-        let mut msg_started = false;
-        for block in message.content() {
-            if let crate::types::ContentBlock::Text { text, .. } = block
-                && !text.is_empty()
-            {
-                if msg_started {
-                    instructions.push('\n');
-                } else if !instructions.is_empty() {
-                    instructions.push_str("\n\n");
-                }
-                instructions.push_str(text);
-                msg_started = true;
-            }
-        }
-    }
+    let instructions = messages[..instruction_count]
+        .iter()
+        .map(Message::content_text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     ((!instructions.is_empty()).then_some(instructions), &messages[instruction_count..])
 }
 

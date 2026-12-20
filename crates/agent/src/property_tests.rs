@@ -603,7 +603,7 @@ proptest! {
                             description: "echo hi".into(),
                             output: String::new(),
                             model_output: CommandOutputSnapshot {
-                                text: String::new(),
+                                text: "".into(),
                                 total_bytes: 0,
                                 full_output: None,
                                 file_error: None,

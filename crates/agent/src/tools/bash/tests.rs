@@ -140,7 +140,7 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
         description: "sleep 1".into(),
         output: String::new(),
         model_output: CommandOutputSnapshot {
-            text: String::new(),
+            text: "".into(),
             total_bytes: 0,
             full_output: None,
             file_error: None,
@@ -233,6 +233,12 @@ async fn oversized_heredoc_executes_byte_exact_with_unicode_paths_and_cleans_up(
     assert!(!snapshot.text.contains("delimited by end-of-file"));
     assert!(snapshot.text.contains("STDIN_BYTES=0"), "stdin not /dev/null: {}", snapshot.text);
     assert!(snapshot.text.contains("DONE_OK"));
+    let wire = serde_json::to_value(&snapshot).expect("serialize CommandOutputSnapshot");
+    assert_eq!(wire["text"].as_str(), Some(snapshot.text.as_ref()));
+    assert_eq!(
+        serde_json::from_value::<CommandOutputSnapshot>(wire).expect("deserialize CommandOutputSnapshot"),
+        snapshot
+    );
     assert_eq!(std::fs::read_to_string(work_dir.join("result.txt")).expect("read result"), payload);
     assert_no_leftover_scripts(&spill_dir);
 }

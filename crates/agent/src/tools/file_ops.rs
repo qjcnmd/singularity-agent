@@ -75,14 +75,13 @@ impl TrackerState {
     }
 
     fn evict_snapshots(&mut self) {
-        let (mut remaining_count, mut total_bytes) = (0usize, 0usize);
-        for tracked in self.files.values() {
-            if let Some(text) = &tracked.last_read_text {
-                remaining_count += 1;
-                total_bytes += text.len();
-            }
-        }
-        if remaining_count <= MAX_SNAPSHOT_FILES && total_bytes <= MAX_SNAPSHOT_TOTAL_BYTES {
+        let (mut count, mut bytes) = self
+            .files
+            .values()
+            .filter_map(|t| t.last_read_text.as_ref())
+            .fold((0usize, 0usize), |(c, b), t| (c + 1, b + t.len()));
+        let within_cap = |c, b| c <= MAX_SNAPSHOT_FILES && b <= MAX_SNAPSHOT_TOTAL_BYTES;
+        if within_cap(count, bytes) {
             return;
         }
         let mut snaps: Vec<(String, u64, usize)> = self
@@ -92,14 +91,14 @@ impl TrackerState {
             .collect();
         snaps.sort_by_key(|(_, seq, _)| *seq);
         for (key, _, len) in snaps {
-            if remaining_count <= MAX_SNAPSHOT_FILES && total_bytes <= MAX_SNAPSHOT_TOTAL_BYTES {
+            if within_cap(count, bytes) {
                 break;
             }
             if let Some(entry) = self.files.get_mut(&key) {
                 entry.last_read_text = None;
             }
-            remaining_count = remaining_count.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(len);
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(len);
         }
     }
 }
@@ -265,25 +264,10 @@ impl FileReadTracker {
             match message {
                 Message::Assistant { .. } => {
                     for call in message.tool_calls() {
-                        let tracks_file = match BuiltinToolName::from_name(&call.tool_name) {
-                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit) => {
-                                true
-                            }
-                            Some(
-                                BuiltinToolName::Bash
-                                | BuiltinToolName::Grep
-                                | BuiltinToolName::Glob
-                                | BuiltinToolName::Todo
-                                | BuiltinToolName::AskUserQuestion
-                                | BuiltinToolName::Skill
-                                | BuiltinToolName::WebSearch
-                                | BuiltinToolName::WebFetch
-                                | BuiltinToolName::McpSchema
-                                | BuiltinToolName::McpCall,
-                            )
-                            | None => false,
-                        };
-                        if tracks_file {
+                        if matches!(
+                            BuiltinToolName::from_name(&call.tool_name),
+                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit)
+                        ) {
                             call_map.insert(call.tool_call_id.as_str(), &call.arguments);
                         }
                     }
@@ -303,15 +287,10 @@ impl FileReadTracker {
                     let Some(entry_time) = app_core::iso_to_system_time(timestamp) else {
                         continue;
                     };
-                    let resolved = resolve_tool_path(cwd, raw_path);
-                    latest_seen
-                        .entry(resolved)
-                        .and_modify(|prev| {
-                            if entry_time > *prev {
-                                *prev = entry_time;
-                            }
-                        })
-                        .or_insert(entry_time);
+                    let slot = latest_seen.entry(resolve_tool_path(cwd, raw_path)).or_insert(entry_time);
+                    if entry_time > *slot {
+                        *slot = entry_time;
+                    }
                 }
                 _ => {}
             }
@@ -321,10 +300,7 @@ impl FileReadTracker {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(mtime) = meta.modified().ok() else {
+            let Some(mtime) = meta.is_file().then(|| meta.modified().ok()).flatten() else {
                 continue;
             };
             if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
@@ -333,11 +309,10 @@ impl FileReadTracker {
             let Ok(canonical) = path.canonicalize() else {
                 continue;
             };
-            let stamp = FileStamp::from_metadata(&meta);
             hydrated_files.insert(
                 app_core::workspace_key(&canonical),
                 TrackedFile {
-                    stamp,
+                    stamp: FileStamp::from_metadata(&meta),
                     read_stamp: None,
                     spans: Vec::new(),
                     last_read_text: None,
@@ -465,7 +440,7 @@ pub(super) fn read_opened_text_file(mut file: File, display_path: &str) -> Resul
         .take(PROBE_BYTES as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read {display_path}: {error}"))?;
-    if bytes.contains(&0) {
+    if memchr::memchr(0, &bytes).is_some() {
         return Err(format!("{display_path} is a binary file, not UTF-8 text"));
     }
     if head_len == PROBE_BYTES {
@@ -475,7 +450,7 @@ pub(super) fn read_opened_text_file(mut file: File, display_path: &str) -> Resul
         if bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
             return Err(format!("{display_path} exceeds the 20 MB text file limit"));
         }
-        if bytes[head_len..].contains(&0) {
+        if memchr::memchr(0, &bytes[head_len..]).is_some() {
             return Err(format!("{display_path} is a binary file, not UTF-8 text"));
         }
     }
@@ -489,16 +464,6 @@ struct DiffReport {
     changed_range: Option<(usize, usize)>,
     fuzzy_preview: Option<String>,
     display_output: String,
-}
-
-impl DiffReport {
-    fn diff_stats(&self) -> protocol::DiffStats {
-        protocol::DiffStats {
-            added: u32::try_from(self.added).unwrap_or(u32::MAX),
-            deleted: u32::try_from(self.deleted).unwrap_or(u32::MAX),
-            truncated: self.truncated,
-        }
-    }
 }
 
 pub(super) fn normalize_crlf(text: &str) -> Cow<'_, str> {
@@ -619,7 +584,7 @@ impl DiffLineWriter {
 
 impl fmt::Write for DiffLineWriter {
     fn write_str(&mut self, mut s: &str) -> fmt::Result {
-        while let Some(pos) = s.find('\n') {
+        while let Some(pos) = memchr::memchr(b'\n', s.as_bytes()) {
             self.line_buf.push_str(&s[..pos]);
             if !self.flush_line() {
                 return Err(fmt::Error);
@@ -677,6 +642,22 @@ fn compute_diff(before: &str, after: &str, capture_fuzzy: bool) -> DiffReport {
     }
 }
 
+fn build_diff_execution(message: String, report: DiffReport, file_created: Option<bool>) -> ToolExecution {
+    let stats = protocol::DiffStats {
+        added: u32::try_from(report.added).unwrap_or(u32::MAX),
+        deleted: u32::try_from(report.deleted).unwrap_or(u32::MAX),
+        truncated: report.truncated,
+    };
+    let exec = ToolExecution::text(message).with_display(ToolDisplay {
+        output: report.display_output,
+        background_task_id: None,
+    });
+    match file_created {
+        Some(created) => exec.with_write_outcome(created, stats),
+        None => exec.with_diff_stats(stats),
+    }
+}
+
 pub(super) fn format_diff_result(
     verb: &str,
     path: &str,
@@ -699,12 +680,7 @@ pub(super) fn format_diff_result(
     if let Some(fuzzy) = &report.fuzzy_preview {
         message.push_str(fuzzy);
     }
-    ToolExecution::text(message)
-        .with_diff_stats(report.diff_stats())
-        .with_display(ToolDisplay {
-            output: report.display_output,
-            background_task_id: None,
-        })
+    build_diff_execution(message, report, None)
 }
 
 pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
@@ -714,10 +690,5 @@ pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after
     } else {
         format!("Created {path} ({} lines, {} bytes).", report.added, after.len())
     };
-    ToolExecution::text(message)
-        .with_write_outcome(!existed, report.diff_stats())
-        .with_display(ToolDisplay {
-            output: report.display_output,
-            background_task_id: None,
-        })
+    build_diff_execution(message, report, Some(!existed))
 }

@@ -10,7 +10,7 @@ pub(super) fn output_text(output: &CommandOutputSnapshot) -> String {
     let mut result = if output.text.is_empty() {
         "(no output)".to_owned()
     } else {
-        output.text.clone()
+        output.text.as_ref().to_owned()
     };
     if output.incomplete {
         result.push('\n');

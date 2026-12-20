@@ -74,7 +74,7 @@ pub(crate) fn execute(
             drop(reader);
             return super::view_image::load_image(&full_path, &args.path, signal);
         }
-        Ok(bytes) if bytes.contains(&0) => {
+        Ok(bytes) if memchr::memchr(0, bytes).is_some() => {
             return error_result(format!("{} is a binary file, not text.", args.path));
         }
         Ok(_) => {}
@@ -142,7 +142,7 @@ fn looks_like_image(bytes: &[u8]) -> bool {
         ) => true,
         Ok(image::ImageFormat::Bmp) => {
             bytes.len() >= 14
-                && (bytes.contains(&0)
+                && (memchr::memchr(0, bytes).is_some()
                     || std::str::from_utf8(bytes).is_err_and(|err| err.error_len().is_some()))
         }
         _ => false,
@@ -328,7 +328,7 @@ fn count_remaining_lines(
             break;
         }
         let len = buf.len();
-        lines = lines.saturating_add(buf.iter().filter(|&&b| b == b'\n').count());
+        lines = lines.saturating_add(memchr::memchr_iter(b'\n', buf).count());
         saw_any_after_nl = buf[len - 1] != b'\n';
         reader.consume(len);
         scanned = scanned.saturating_add(len);
@@ -399,25 +399,19 @@ fn render_read_output(start_line_display: usize, state: ReadState) -> (String, S
                 default_max_kb()
             )
         } else {
-            match state.total_lines {
+            let scope = match state.total_lines {
                 Some((total, true)) => {
-                    let remaining = total.saturating_sub(end_line_display);
-                    format!(
-                        "[Showing lines {start_line_display}-{end_line_display} of {total} ({remaining} remaining). Pass offset={next_offset} (and optional limit), or use grep to jump to symbols.]"
-                    )
+                    format!(" of {total} ({} remaining)", total.saturating_sub(end_line_display))
                 }
-                Some((total, false)) => format!(
-                    "[Showing lines {start_line_display}-{end_line_display} of >{total} lines. Pass offset={next_offset} (and optional limit), or use grep to jump to symbols.]"
-                ),
-                None => format!(
-                    "[Showing lines {start_line_display}-{end_line_display}. Pass offset={next_offset} (and optional limit), or use grep to jump to symbols.]"
-                ),
-            }
+                Some((total, false)) => format!(" of >{total} lines"),
+                None => String::new(),
+            };
+            format!(
+                "[Showing lines {start_line_display}-{end_line_display}{scope}. Pass offset={next_offset} (and optional limit), or use grep to jump to symbols.]"
+            )
         };
-        numbered_body.push_str("\n\n");
-        numbered_body.push_str(&footer);
-        display_body.push_str("\n\n");
-        display_body.push_str(&footer);
+        let _ = write!(numbered_body, "\n\n{footer}");
+        let _ = write!(display_body, "\n\n{footer}");
     }
     (numbered_body, display_body)
 }

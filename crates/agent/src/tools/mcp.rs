@@ -108,30 +108,25 @@ const SCHEMA_DATA_KEYS: &[&str] = &["default", "const", "enum", "dependentRequir
 
 fn compact_description(desc: &mut String) {
     let mut out = String::with_capacity(desc.len().min(COMPACT_SCHEMA_DESC_CHARS * 4 + 4));
-    let mut count = 0usize;
+    let mut left = COMPACT_SCHEMA_DESC_CHARS;
     let mut truncated = false;
-    let mut pending_space = false;
-    for word in desc.split_whitespace() {
-        if pending_space {
-            if count >= COMPACT_SCHEMA_DESC_CHARS {
+    'outer: for (i, word) in desc.split_whitespace().enumerate() {
+        if i > 0 {
+            if left == 0 {
                 truncated = true;
                 break;
             }
             out.push(' ');
-            count += 1;
+            left -= 1;
         }
         for ch in word.chars() {
-            if count >= COMPACT_SCHEMA_DESC_CHARS {
+            if left == 0 {
                 truncated = true;
-                break;
+                break 'outer;
             }
             out.push(ch);
-            count += 1;
+            left -= 1;
         }
-        if truncated {
-            break;
-        }
-        pending_space = true;
     }
     if truncated {
         out.push('…');
@@ -198,24 +193,33 @@ impl std::io::Write for BoundedJsonWriter {
     }
 }
 
+impl BoundedJsonWriter {
+    fn encode_if_fits(&mut self, value: &impl serde::Serialize) -> Result<String, usize> {
+        self.buf.clear();
+        self.len = 0;
+        serde_json::to_writer(&mut *self, value).expect("tool schema is JSON");
+        if self.len <= self.limit {
+            Ok(String::from_utf8(std::mem::take(&mut self.buf)).expect("serde_json emits valid UTF-8"))
+        } else {
+            Err(self.len)
+        }
+    }
+}
+
 fn serialize_bounded_schema(schema: &Map<String, Value>) -> String {
     let mut writer = BoundedJsonWriter {
         buf: Vec::with_capacity(MAX_MCP_SCHEMA_BYTES.min(1024)),
         len: 0,
         limit: MAX_MCP_SCHEMA_BYTES,
     };
-    serde_json::to_writer(&mut writer, schema).expect("tool schema is JSON");
-    if writer.len <= MAX_MCP_SCHEMA_BYTES {
-        return String::from_utf8(writer.buf).expect("serde_json emits valid UTF-8");
-    }
-    let orig_len = writer.len;
+    let orig_len = match writer.encode_if_fits(schema) {
+        Ok(s) => return s,
+        Err(len) => len,
+    };
     let mut val = Value::Object(schema.clone());
     compact_schema_value(&mut val, true, false);
-    writer.buf.clear();
-    writer.len = 0;
-    serde_json::to_writer(&mut writer, &val).expect("compacted schema is JSON");
-    if writer.len <= MAX_MCP_SCHEMA_BYTES {
-        return String::from_utf8(writer.buf).expect("serde_json emits valid UTF-8");
+    if let Ok(s) = writer.encode_if_fits(&val) {
+        return s;
     }
     compact_schema_value(&mut val, false, true);
     let pass2 = serde_json::to_string(&val).expect("stripped schema is JSON");
@@ -223,8 +227,7 @@ fn serialize_bounded_schema(schema: &Map<String, Value>) -> String {
         return pass2;
     }
     let suffix = format!("… [schema truncated from {orig_len} bytes]");
-    let budget = MAX_MCP_SCHEMA_BYTES.saturating_sub(suffix.len());
-    let cut = pass2.floor_char_boundary(budget);
+    let cut = pass2.floor_char_boundary(MAX_MCP_SCHEMA_BYTES.saturating_sub(suffix.len()));
     format!("{}{suffix}", &pass2[..cut])
 }
 

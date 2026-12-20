@@ -91,16 +91,23 @@ impl TerminalStripper {
             });
             if printable {
                 // In the ground state the parser prints every other character verbatim and drops carriage returns.
-                if !text.as_bytes().contains(&b'\r') {
+                let bytes = text.as_bytes();
+                let Some(first_cr) = memchr::memchr(b'\r', bytes) else {
                     return text.to_owned();
-                }
+                };
                 let mut out = String::with_capacity(text.len());
-                for segment in text.split('\r') {
-                    out.push_str(segment);
+                out.push_str(&text[..first_cr]);
+                let base = first_cr + 1;
+                let mut start = base;
+                for pos in memchr::memchr_iter(b'\r', &bytes[base..]) {
+                    let abs = base + pos;
+                    out.push_str(&text[start..abs]);
+                    start = abs + 1;
                 }
+                out.push_str(&text[start..]);
                 return out;
             }
-            self.ground = !text.as_bytes().contains(&0x1B);
+            self.ground = memchr::memchr(0x1B, text.as_bytes()).is_none();
         }
         let mut plain = PlainText::default();
         self.terminal.advance(&mut plain, text.as_bytes());

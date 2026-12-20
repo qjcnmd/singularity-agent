@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use model::ModelUsage;
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +48,7 @@ pub struct RequestObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CommandOutputSnapshot {
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
     pub(crate) total_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) full_output: Option<String>,
