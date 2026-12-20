@@ -364,10 +364,12 @@ pub(crate) fn model_config_error_alert<S: 'static>(
         .border(1.0, tokens.line)
         .child(lbl(title, 13.5, 600.0, 18.0, tokens.ink))
         .child(
-            el().w_full().min_w(0.0).max_h(120.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().w_full().min_w(0.0).max_h(120.0).scroll(ScrollSpec { stick_bottom: false }).child(
                 text(error)
                     .font(TextStyle::new(12.0, 400.0).mono().lh(17.0))
                     .color(tokens.ink_soft)
+                    .w_full()
+                    .min_w(0.0)
                     .wrap_anywhere(),
             ),
         )
@@ -660,7 +662,7 @@ fn provider_editor_view<S: 'static>(
                 && m.reasoning_variants.as_ref().is_some_and(|v| v.iter().any(|x| x == "on"))
             {
                 catalog = catalog.child(
-                    el().w_full().min_w(0.0).pl(10.0).child(
+                    col().w_full().min_w(0.0).pl(10.0).child(
                         lbl(
                             format!(
                                 "{} 须选择具体思考档位，不支持 on 开关。",
@@ -671,6 +673,8 @@ fn provider_editor_view<S: 'static>(
                             16.0,
                             tokens.danger_ink,
                         )
+                        .w_full()
+                        .min_w(0.0)
                         .wrap_anywhere(),
                     ),
                 );
@@ -1527,13 +1531,12 @@ pub(crate) fn instructions_section_view<S: 'static>(
         )
         .child(hline(tokens.line));
     if let Some(ref err) = ui.instructions_error {
-        card = card.child(
-            el().w_full()
-                .min_w(0.0)
-                .px(14.0)
-                .pt(10.0)
-                .child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere()),
-        );
+        card =
+            card.child(
+                col().w_full().min_w(0.0).px(14.0).pt(10.0).child(
+                    lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).w_full().min_w(0.0).wrap_anywhere(),
+                ),
+            );
     }
     card = card.child(el().w_full().px(14.0).py(10.0).child(editor)).child(hline(tokens.line)).child(
         row()

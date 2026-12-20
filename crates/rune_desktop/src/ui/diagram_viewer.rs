@@ -282,7 +282,8 @@ pub fn diagram_viewer_view<S: 'static>(
                             .color(tokens.ink_faint),
                     )
                     .child(
-                        el().w_full()
+                        col()
+                            .w_full()
                             .min_w(0.0)
                             .max_h((max_stage_h - 110.0).max(120.0))
                             .scroll(ScrollSpec { stick_bottom: false })
@@ -290,6 +291,8 @@ pub fn diagram_viewer_view<S: 'static>(
                                 text(ui.source.clone())
                                     .font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).mono().lh(20.0))
                                     .color(tokens.ink)
+                                    .w_full()
+                                    .min_w(0.0)
                                     .wrap_anywhere(),
                             ),
                     ),

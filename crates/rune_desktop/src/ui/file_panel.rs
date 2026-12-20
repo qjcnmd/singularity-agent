@@ -336,10 +336,9 @@ pub fn file_panel_view<S: 'static>(
     if let Some(err) = ui.action_errors.get(active.id()) {
         body = body
             .child(
-                el().w_full()
-                    .px(16.0)
-                    .py(6.0)
-                    .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).wrap_anywhere()),
+                col().w_full().min_w(0.0).px(16.0).py(6.0).child(
+                    lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).w_full().min_w(0.0).wrap_anywhere(),
+                ),
             )
             .child(hline(tokens.line));
     }
@@ -1023,11 +1022,13 @@ pub fn edit_diff_view<S: 'static>(
         }
     } else {
         card = card.child(
-            el().px(16.0).py(12.0).child(
+            col().w_full().min_w(0.0).px(16.0).py(12.0).child(
                 text(output)
                     .font(TextStyle::new(tokens.block_font_size, 400.0).lh(18.0))
                     .color(tokens.ink_faint)
-                    .wrap(),
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
             ),
         );
     }

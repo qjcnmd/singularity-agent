@@ -809,10 +809,12 @@ pub fn sent_annotations_view<S: 'static>(
                         ),
                 )
                 .children((!item.comment.trim().is_empty()).then(|| {
-                    el().w_full().min_w(0.0).pl(24.0).child(
+                    col().w_full().min_w(0.0).pl(24.0).child(
                         text(item.comment.clone())
                             .font(TextStyle::new(13.0, 400.0).lh(19.0))
                             .color(tokens.ink)
+                            .w_full()
+                            .min_w(0.0)
                             .wrap_anywhere(),
                     )
                 })),

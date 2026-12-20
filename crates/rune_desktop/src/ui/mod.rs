@@ -284,6 +284,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     };
     app.last_clock = Some(clock_sec);
 
+    let mut animating = false;
     if app.model_picker.is_visible() {
         let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
         let (provider_id, model_id, row_y, is_max) = {
@@ -294,8 +295,8 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
             let is_max = cur.as_ref().is_some_and(|c| {
                 let variants =
                     crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
-                !variants.is_empty()
-                    && c.effort.is_some_and(|e| variants.last().map(String::as_str) == Some(e))
+                let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
+                app.model_picker.effort.is_max(variants.len(), selected_idx)
             });
             (
                 cur.as_ref().map(|c| c.provider.provider_id.clone()),
@@ -308,7 +309,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
             dispatch::sync_picker_effort(app, false);
         }
         app.model_picker.sync_chosen(provider_id.as_deref(), model_id.as_deref(), row_y);
-        changed |= app.model_picker.tick(dt, sky, is_max);
+        animating |= app.model_picker.tick(dt, sky, is_max);
     }
 
     if app.model_picker.open && app.model_picker.pending_scroll_selected {
@@ -323,26 +324,32 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     let file_panel_open = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
     app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
-    changed |= app.conversation.tick(&app.store, dt as f32);
-    changed |= app.right_rail.tick_for_store(&app.store, dt as f32);
+    animating |= app.conversation.tick(&app.store, dt as f32);
+    animating |= app.right_rail.tick_for_store(&app.store, dt as f32);
     let composer_busy = matches!(
         crate::state::sync::selected_session_phase(&app.store.sync, app.store.active_session_id()),
         protocol::SessionPhase::Compacting | protocol::SessionPhase::Stopping
     );
-    changed |= app.composer.tick_capsule(dt);
-    changed |= app.composer.tick_busy(dt, composer_busy);
-    changed |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
+    animating |= app.composer.tick_capsule(dt);
+    animating |= app.composer.tick_busy(dt, composer_busy);
+    animating |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
     let any_running_session =
         app.store.sync.live_sessions.values().any(|l| l.phase != protocol::SessionPhase::Idle);
-    changed |= app.sidebar.tick_effects(dt, any_running_session);
+    animating |= app.sidebar.tick_effects(dt, any_running_session);
     let header_running =
         crate::state::sync::running_task_count(&app.store.sync.live_sessions, app.store.active_session_id())
             > 0;
-    changed |= app.header.tick(dt, header_running);
-    changed |= app.file_panel.tick(dt, file_panel_open);
-    changed |= app.settings.tick(dt, app.store.settings_modal.open);
-    changed |= app.diagram_viewer.tick(dt);
-    changed |= app.dialog_enter.tick(dt);
+    animating |= app.header.tick(dt, header_running);
+    animating |= app.file_panel.tick(dt, file_panel_open);
+    animating |= app.settings.tick(dt, app.store.settings_modal.open);
+    animating |= app.diagram_viewer.tick(dt);
+    animating |= app.dialog_enter.tick(dt);
+    if animating {
+        // Returning `true` from `poll` rebuilds the current frame, while `wake_after(ZERO)`
+        // schedules the next display-rate vsync frame so continuous animations glide smoothly.
+        tx.wake_after(std::time::Duration::ZERO);
+    }
+    changed |= animating;
     changed |= app.math.changed();
     changed
 }

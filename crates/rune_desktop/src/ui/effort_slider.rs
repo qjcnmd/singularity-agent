@@ -276,12 +276,20 @@ fn stars_shape(stars: &[StarSpec], time_sec: f64, ratio: f32, offset_x: f32) -> 
             let u = if phase <= 1.0 { phase } else { 2.0 - phase } as f32;
             let wave = u * u * (3.0 - 2.0 * u);
             let rad = star.size * 0.5;
-            if wave > 0.2 {
-                shape = shape.rounded_rect(
-                    [sx - 1.1, star.y - 1.1, star.size + 2.2, star.size + 2.2],
-                    rad + 1.1,
-                    rgba_f(255, 252, 232, glow_base * wave * 0.24),
-                );
+            if wave > 0.15 {
+                let outer_r = rad + 1.6;
+                let inner_r = rad + 0.8;
+                shape = shape
+                    .rounded_rect(
+                        [sx - 1.6, star.y - 1.6, star.size + 3.2, star.size + 3.2],
+                        outer_r,
+                        rgba_f(255, 252, 232, glow_base * wave * 0.10),
+                    )
+                    .rounded_rect(
+                        [sx - 0.8, star.y - 0.8, star.size + 1.6, star.size + 1.6],
+                        inner_r,
+                        rgba_f(255, 252, 232, glow_base * wave * 0.22),
+                    );
             }
             shape = shape.rounded_rect(
                 [sx, star.y, star.size, star.size],
@@ -538,9 +546,14 @@ fn full_track_el() -> El {
     el().absolute(0.0, 0.0).size(EFFORT_TRACK_WIDTH, EFFORT_TRACK_HEIGHT)
 }
 
-fn sky_strip_el(x: f32, y: f32, path: &Path, color: Color) -> El {
-    el().absolute(x, y)
+fn sky_strip_el(key: &'static str, x: f32, y: f32, path: &Path, color: Color) -> El {
+    el().key(key)
+        .absolute(0.0, y)
         .size(SKY_STRIP_WIDTH, EFFORT_TRACK_HEIGHT)
+        .offset(x, 0.0)
+        .offset_motion(rune::Spring::NONE)
+        .pixel_snap(false)
+        .pixel_snap_offset(false)
         .shape(Shape::new().fill_path(path, color))
 }
 
@@ -566,21 +579,33 @@ fn build_sky_scene(sky: ModelPickerSky, ratio: f32, state: &EffortSliderState) -
             ];
             wrap.linear_gradient(PI, night_stops)
                 .child(radial_wash(glow_cx, 0.5, 93.2, rgba_f(255, 243, 198, 0.08 + 0.24 * r)))
-                .child(full_track_el().shape(stars_shape(&*STARS_FAR, state.time_sec, r, sf)))
-                .child(sky_strip_el(far_x, 0.0, &FAR_MOUNTAIN_PATH, hex("#1f2c5b88")))
-                .child(full_track_el().shape(stars_shape(&*STARS_NEAR, state.time_sec, r, sn)))
-                .child(sky_strip_el(near_x, 0.0, &NEAR_MOUNTAIN_PATH, hex("#0e1836d6")))
+                .child(full_track_el().key("effort-stars-far").pixel_snap(false).shape(stars_shape(
+                    &*STARS_FAR,
+                    state.time_sec,
+                    r,
+                    sf,
+                )))
+                .child(sky_strip_el("effort-far-strip", far_x, 0.0, &FAR_MOUNTAIN_PATH, hex("#1f2c5b88")))
+                .child(full_track_el().key("effort-stars-near").pixel_snap(false).shape(stars_shape(
+                    &*STARS_NEAR,
+                    state.time_sec,
+                    r,
+                    sn,
+                )))
+                .child(sky_strip_el("effort-near-strip", near_x, 0.0, &NEAR_MOUNTAIN_PATH, hex("#0e1836d6")))
         }
         ModelPickerSky::Day => {
             let wash_cx = (16.0 + 190.0 * r) / EFFORT_TRACK_WIDTH;
             wrap.child(radial_wash(wash_cx, 0.52, [122.0, 18.0], rgba_f(255, 232, 162, 0.32 + 0.52 * r)))
                 .child(sky_strip_el(
+                    "effort-far-strip",
                     far_x,
                     0.0,
                     &FAR_CLOUD_PATH,
                     rgba_f(255, 250, 242, 0.72 * (0.68 - 0.18 * r)),
                 ))
                 .child(sky_strip_el(
+                    "effort-near-strip",
                     near_x,
                     2.0,
                     &NEAR_CLOUD_PATH,
@@ -596,6 +621,7 @@ fn knob_el(sky: ModelPickerSky, ratio: f32, scale: f32) -> El {
         .absolute(knob_center_x(ratio) - KNOB_SIZE * 0.5, (EFFORT_SLIDER_HEIGHT - KNOB_SIZE) * 0.5)
         .size(KNOB_SIZE, KNOB_SIZE)
         .radius(KNOB_SIZE * 0.5)
+        .pixel_snap(false)
         .scale(scale);
     match sky {
         ModelPickerSky::Night => {
@@ -686,6 +712,7 @@ pub fn effort_slider<S: 'static>(
         .key("effort-paint")
         .absolute(0.0, 0.0)
         .size(paint_w, EFFORT_TRACK_HEIGHT)
+        .pixel_snap(false)
         .clip_rounded(0.0);
     paint_el = match sky {
         ModelPickerSky::Night => {

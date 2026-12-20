@@ -1285,17 +1285,27 @@ fn background_tasks_section<S: 'static>(
             format!("$ {}\n{plain}", task.command)
         };
         item = item.child(
-            el().key(format!("bg-body-{}", task.task_id))
+            col()
+                .key(format!("bg-body-{}", task.task_id))
                 .w_full()
+                .min_w(0.0)
                 .animated_height_auto(expanded, super::motion::smooth_anim())
                 .child(
-                    col().w_full().px(6.0).gap(4.0).child(hline(tokens.line)).child(
-                        el().w_full().py(4.0).max_h(196.0).scroll(ScrollSpec { stick_bottom: false }).child(
-                            text(out_text)
-                                .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
-                                .color(tokens.ink_soft)
-                                .wrap_anywhere(),
-                        ),
+                    col().w_full().min_w(0.0).px(6.0).gap(4.0).child(hline(tokens.line)).child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .py(4.0)
+                            .max_h(196.0)
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .child(
+                                text(out_text)
+                                    .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                                    .color(tokens.ink_soft)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            ),
                     ),
                 ),
         );

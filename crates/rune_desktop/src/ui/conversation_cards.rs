@@ -263,9 +263,13 @@ fn command_output_view<S: 'static>(
         )
         .child(mono_txt("$", 12.5, 19.5, tokens.ink_faint).shrink_by(0.0))
         .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .child(mono_txt(command, 12.5, 19.5, tokens.ink).wrap_anywhere().selectable(true)),
+            col().grow(1.0).min_w(0.0).child(
+                mono_txt(command, 12.5, 19.5, tokens.ink)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .selectable(true),
+            ),
         )
         .children(duration.map(|d| txt(d, 11.5, 400.0, tokens.ink_faint).shrink_by(0.0)))
         .child(copy_button(
@@ -279,12 +283,13 @@ fn command_output_view<S: 'static>(
     let mut body = col().w_full().min_w(0.0).child(head);
     if !plain.is_empty() {
         body = body.child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .px(14.0)
-                .py(10.0)
-                .child(mono_txt(plain, 12.5, 19.5, tokens.ink_soft).wrap_anywhere().selectable(true)),
+            col().w_full().min_w(0.0).px(14.0).py(10.0).child(
+                mono_txt(plain, 12.5, 19.5, tokens.ink_soft)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .selectable(true),
+            ),
         );
     }
     body
@@ -926,13 +931,19 @@ pub(super) fn tool_card_view<S: 'static>(
     body = body.child(if is_diff {
         output_el
     } else {
-        el().w_full().max_h(260.0).scroll(ScrollSpec { stick_bottom: false }).child(output_el)
+        col()
+            .w_full()
+            .min_w(0.0)
+            .max_h(260.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(output_el)
     });
     if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
         body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(images, tokens)));
     }
     col().key(item_key.to_owned()).w_full().min_w(0.0).gap(4.0).child(toggle).child(
-        el().key(format!("tool-body-{item_key}"))
+        col()
+            .key(format!("tool-body-{item_key}"))
             .w_full()
             .min_w(0.0)
             .animated_height_auto(expanded, super::motion::smooth_anim())

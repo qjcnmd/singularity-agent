@@ -1164,7 +1164,8 @@ fn render_activity_group<S: 'static>(
         body = body.child(render_activity_row(item, true, cwd, user_home, tasks, tokens, kit, ui, cb));
     }
     col().key(group_key.to_owned()).w_full().min_w(0.0).gap(2.0).child(head).child(
-        el().key(format!("activity-body-{group_key}"))
+        col()
+            .key(format!("activity-body-{group_key}"))
             .w_full()
             .min_w(0.0)
             .animated_height_auto(expanded || !collapsible, super::motion::smooth_anim())
@@ -1208,7 +1209,7 @@ fn render_activity_row<S: 'static>(
                         .then(|| el().shrink_by(0.0).child(icons::circle_alert(14.0, tokens.danger, 1.8))),
                 )
                 .child(
-                    el().grow(1.0).min_w(0.0).child(
+                    col().grow(1.0).min_w(0.0).child(
                         text(msg.clone())
                             .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
                             .color(if is_failed {
@@ -1216,6 +1217,8 @@ fn render_activity_row<S: 'static>(
                             } else {
                                 tokens.step_faint
                             })
+                            .w_full()
+                            .min_w(0.0)
                             .wrap_anywhere()
                             .selectable(true),
                     ),
@@ -1399,7 +1402,8 @@ fn disclosure_block<S: 'static>(args: DisclosureArgs<'_>, tokens: &ThemeTokens, 
     let mut block = col().key(item_key.to_owned()).w_full().min_w(0.0).gap(2.0).child(toggle);
     if let Some(b) = body {
         block = block.child(
-            el().key(format!("disc-body-{item_key}"))
+            col()
+                .key(format!("disc-body-{item_key}"))
                 .w_full()
                 .min_w(0.0)
                 .animated_height_auto(expanded, super::motion::smooth_anim())
@@ -1433,10 +1437,12 @@ fn render_thinking_row<S: 'static>(
         })
         .filter(|s| !s.is_empty());
     let body = (!trimmed.is_empty()).then(|| {
-        el().w_full().min_w(0.0).px(10.0).py(4.0).child(
+        col().w_full().min_w(0.0).px(10.0).py(4.0).child(
             text(trimmed.to_owned())
                 .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
                 .color(tokens.ink_soft)
+                .w_full()
+                .min_w(0.0)
                 .wrap_anywhere()
                 .selectable(true),
         )
@@ -1480,7 +1486,7 @@ fn render_compaction_row<S: 'static>(
     let can_expand = !content.is_empty() && content != title;
     let expanded = can_expand && ui.expanded_keys.contains(item_key);
     let body = can_expand.then(|| {
-        el().w_full().min_w(0.0).px(10.0).py(6.0).child(
+        col().w_full().min_w(0.0).px(10.0).py(6.0).child(
             Markdown::new(content)
                 .key(format!("compact-md-{item_key}"))
                 .style(build_markdown_style(kit, tokens))
