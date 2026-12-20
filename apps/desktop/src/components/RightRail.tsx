@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { appStore, useAppStore, type AppState, type FileTab } from '../appStore'
-import { runningTaskCount } from '../sessionState'
+import { runningTaskCount, selectedSessionPhase } from '../sessionState'
 import { sessionMetricsItems } from '../timeline'
 import { latestTodos, latestTodoSnapshot } from '../todos'
 import { useWorkspaceChangedFiles } from '../workspaceChanges'
@@ -41,6 +41,7 @@ function sameInspectorState(a: InspectorState, b: InspectorState): boolean {
     && a.session?.runtime.contextUsage === b.session?.runtime.contextUsage
     && a.session?.runtime.modelUsage === b.session?.runtime.modelUsage
     && latestTodoSnapshot(a.session?.facts)?.item === latestTodoSnapshot(b.session?.facts)?.item
+    && selectedSessionPhase(a) === selectedSessionPhase(b)
     && runningTaskCount(a.liveSessions, a.selectedSessionId) === runningTaskCount(b.liveSessions, b.selectedSessionId)
 }
 
@@ -99,6 +100,7 @@ export const RightInspector = memo(function RightInspector({
   const workspaceFileTabs = currentWsKey ? state.fileTabs.filter(tab => workspaceKey(tab.cwd) === currentWsKey) : []
   const hasFileTabs = workspaceFileTabs.length > 0
   const todos = state.selectedSessionId ? latestTodos(state.session?.facts) : []
+  const sessionRunning = state.selectedSessionId ? selectedSessionPhase(state) === 'running' : false
   const metrics = state.selectedSessionId ? sessionMetricsItems(state.session?.runtime.modelUsage) : []
 
   const close = useCallback(() => {
@@ -183,7 +185,7 @@ export const RightInspector = memo(function RightInspector({
           </div>
         )}
 
-        {state.selectedSessionId && <TodoProgressPanel todos={todos} />}
+        {state.selectedSessionId && <TodoProgressPanel todos={todos} sessionRunning={sessionRunning} />}
 
         <BackgroundTasks />
 
