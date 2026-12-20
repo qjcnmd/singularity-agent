@@ -346,13 +346,18 @@ function StreamingText({ text }: { text: string }) {
     <span className="stream-char" style={streamChunkStyle} key={chunk.id}>{chunk.text}</span>)}</>
 }
 
-function StreamText({ children }: { children?: ReactNode }) {
-  const animate = useContext(AnimateStream)
+function AnimatedStreamText({ children }: { children?: ReactNode }) {
   const reduced = useReducedMotion()
-  if (!animate || reduced) return children
+  if (reduced) return children
   return Children.map(children, child => typeof child === 'string'
     ? <StreamingText text={child} />
     : child)
+}
+
+function StreamText({ children }: { children?: ReactNode }) {
+  const animate = useContext(AnimateStream)
+  if (!animate) return children
+  return <AnimatedStreamText>{children}</AnimatedStreamText>
 }
 
 const streamTagNames = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'td', 'th', 'del', 'strong', 'em'] as const

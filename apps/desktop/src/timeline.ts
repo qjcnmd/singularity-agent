@@ -39,17 +39,27 @@ export interface TimelineRow {
 
 const turnRowCache = new WeakMap<ThreadTurn, RawTimelineRow[]>()
 const groupedRowCache = new WeakMap<RawTimelineRow, { sources: RawTimelineRow[]; row: TimelineRow }>()
+const clockFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
 export function buildHistoryRows(turns: ThreadTurn[] | undefined, failureFromRuntime: boolean): RawTimelineRow[] {
-  return turns?.flatMap(turn => {
-    if (failureFromRuntime && turn === turns.at(-1)) return turnRows(turn, true)
+  if (!turns || turns.length === 0) return []
+  const result: RawTimelineRow[] = []
+  const lastIndex = turns.length - 1
+  for (let i = 0; i <= lastIndex; i += 1) {
+    const turn = turns[i]
+    if (turn === undefined) continue
+    if (failureFromRuntime && i === lastIndex) {
+      for (const row of turnRows(turn, true)) result.push(row)
+      continue
+    }
     let cached = turnRowCache.get(turn)
     if (!cached) {
       cached = turnRows(turn, false)
       turnRowCache.set(turn, cached)
     }
-    return cached
-  }) ?? []
+    for (const row of cached) result.push(row)
+  }
+  return result
 }
 
 export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | undefined, runtime: Pick<SessionRuntime, 'failure' | 'pendingQuestion' | 'pendingMessages'> | undefined): TimelineRow[] {
@@ -67,8 +77,11 @@ export function buildTimeline(rows: RawTimelineRow[], turns: ThreadTurn[] | unde
     result[asking] = { key: `question:${question.itemId}`, stable: false, item: { type: 'question', request: question } }
   }
   if (runtime.pendingMessages.length === 0) return groupActivityRuns(result)
-  const savedMessages = new Set(rows.flatMap(row => row.item.type === 'message' && row.item.role === 'user' ? [row.item.id] : []))
-  if (result === rows) result = [...result]
+  const savedMessages = new Set<string>()
+  for (const row of rows) {
+    if (row.item.type === 'message' && row.item.role === 'user') savedMessages.add(row.item.id)
+  }
+  if (result === rows) result = rows.slice()
   for (const message of runtime.pendingMessages) {
     if (savedMessages.has(message.itemId)) continue
     result.push({ key: `user:${message.itemId}`, stable: false,
@@ -108,26 +121,34 @@ function groupActivityRuns(rows: RawTimelineRow[]): TimelineRow[] {
     }
 
     let end = start + 1
+    let stable = first.stable
     while (end < rows.length) {
       const candidate = rows[end]
       if (candidate === undefined || !isActivityItem(candidate.item)) break
+      if (!candidate.stable) stable = false
       end++
     }
+    const len = end - start
     const cached = groupedRowCache.get(first)
-    if (cached?.sources.length === end - start && cached.sources.every((row, index) => row === rows[start + index])) {
-      grouped.push(cached.row)
-      start = end
-      continue
+    if (cached !== undefined && cached.sources.length === len) {
+      let matched = true
+      for (let i = 0; i < len; i += 1) {
+        if (cached.sources[i] !== rows[start + i]) { matched = false; break }
+      }
+      if (matched) {
+        grouped.push(cached.row)
+        start = end
+        continue
+      }
     }
 
     const sources = rows.slice(start, end)
+    const groupRows: ActivityGroup['rows'] = []
+    for (const src of sources) groupRows.push({ key: src.key, item: src.item as ActivityRowItem })
     const row: TimelineRow = {
       key: `activity:${first.key}`,
-      stable: sources.every(row => row.stable),
-      item: {
-        type: 'activity_group',
-        rows: sources.map(({ key, item }) => ({ key, item: item as ActivityRowItem })),
-      },
+      stable,
+      item: { type: 'activity_group', rows: groupRows },
     }
     groupedRowCache.set(first, { sources, row })
     grouped.push(row)
@@ -185,45 +206,51 @@ export function sessionMetricsItems(stats: SessionModelUsage | null | undefined)
   return items
 }
 
-function extractTurnEdits(items: HistoryItem[]): TurnFileEdit[] {
-  const edits: TurnFileEdit[] = []
-  for (const item of items) {
-    if (item.type !== 'tool' || getToolSpec(item.name)?.diffOutput !== true) continue
-    if (item.status !== 'completed' || item.result?.isError) continue
-    const args = item.args
-    const rawPath = typeof args === 'object' && args !== null && !Array.isArray(args) && typeof args.path === 'string'
-      ? args.path.trim()
-      : ''
-    if (!rawPath) continue
-    const stats = item.result?.diffStats
-    const added = stats?.added ?? 0
-    const deleted = stats?.deleted ?? 0
-    const created = item.result?.fileCreated === true
-    if (!created && added === 0 && deleted === 0) continue
-    edits.push({ path: rawPath, added, deleted, created })
-  }
-  return edits
-}
-
 function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow[] {
-  const rawItems = mergeAdjacentThinking(turn.items).filter(item =>
-    !(item.type === 'message'
+  const sourceItems = turn.items
+  const items: HistoryItem[] = []
+  const turnEdits: TurnFileEdit[] = []
+  const collectEdits = turn.status !== 'running'
+  let prevRawType: HistoryItem['type'] | undefined
+  for (const item of sourceItems) {
+    if (collectEdits && item.type === 'tool') {
+      const edit = extractToolEdit(item)
+      if (edit !== null) turnEdits.push(edit)
+    }
+    if (item.type === 'thinking' && prevRawType === 'thinking') {
+      const previous = items.at(-1)
+      if (previous?.type === 'thinking') {
+        const text = previous.text && item.text ? `${previous.text}\n\n${item.text}` : (previous.text || item.text)
+        items[items.length - 1] = { ...previous, status: item.status, text }
+      }
+      prevRawType = 'thinking'
+      continue
+    }
+    prevRawType = item.type
+    if (
+      item.type === 'message'
       && item.role === 'assistant'
       && item.text.trim() === ''
       && !item.images?.length
       && !item.files?.length
-      && item.status !== 'failed'),
-  )
-  const items = rawItems.map((item, index) => (
-    item.type === 'thinking'
-    && item.status === 'running'
-    && index < rawItems.length - 1
-      ? { ...item, status: 'completed' as const }
-      : item
-  ))
-  const turnEdits = turn.status !== 'running' ? extractTurnEdits(turn.items) : []
+      && item.status !== 'failed'
+    ) {
+      continue
+    }
+    items.push(item)
+  }
+
+  let lastStepIndex = -1
+  let working = false
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (item === undefined) continue
+    if (item.type !== 'compaction' && item.type !== 'compaction_result') lastStepIndex = i
+    if ('status' in item && (item.status === 'running' || item.status === 'pending')) {
+      working = true
+    }
+  }
   const hasTurnChanges = turnEdits.length > 0
-  const lastStepIndex = items.findLastIndex(item => item.type !== 'compaction' && item.type !== 'compaction_result')
   const lastStep = lastStepIndex >= 0 ? items[lastStepIndex] : undefined
   const lastAssistant = lastStep?.type === 'message' && lastStep.role === 'assistant' ? lastStep : undefined
   const turnStats = hasModelStats(lastAssistant?.stats)
@@ -237,11 +264,18 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
     && !keepAssistantEndTimeInline
     && trailingAt !== undefined
     && (turnStats !== undefined || hasTurnChanges || lastAssistant !== undefined)
-  const hasBottomEndTime = keepAssistantEndTimeInline || hasTrailingEndTime
-  const terminalAt = hasBottomEndTime ? undefined : turn.finishedAt
-  const result: RawTimelineRow[] = items.map((item, index) => {
-    const stripEndTime = index < lastStepIndex || hasTurnChanges
-    return {
+  const terminalAt = keepAssistantEndTimeInline || hasTrailingEndTime ? undefined : turn.finishedAt
+  const lastItemIndex = items.length - 1
+  const result: RawTimelineRow[] = []
+  const trailingCompactions: RawTimelineRow[] = []
+  for (let i = 0; i < items.length; i += 1) {
+    const raw = items[i]
+    if (raw === undefined) continue
+    const item = raw.type === 'thinking' && raw.status === 'running' && i < lastItemIndex
+      ? { ...raw, status: 'completed' as const }
+      : raw
+    const stripEndTime = i < lastStepIndex || hasTurnChanges
+    const row: RawTimelineRow = {
       key: item.type === 'compaction' || item.type === 'compaction_result'
         ? `compaction:${item.id}`
         : item.type === 'message' && item.role === 'user'
@@ -253,11 +287,9 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
         && (item.stats !== undefined || (stripEndTime && item.at !== undefined))
         ? { ...item, stats: undefined, at: stripEndTime ? undefined : item.at } : item,
     }
-  })
-  const trailingCompactions = result.splice(lastStepIndex + 1)
-  const working = items.some(item =>
-    'status' in item && (item.status === 'running' || item.status === 'pending'),
-  )
+    if (i > lastStepIndex) trailingCompactions.push(row)
+    else result.push(row)
+  }
   const pushInterruptedTerminal = turn.status === 'interrupted'
   const pushFailedTerminal = turn.status === 'failed' && !hasErrorItem(turn, turn.error) && (turn.error || !failureFromRuntime)
   if (turn.status === 'running' && !working) result.push({ key: `content:${turn.turnId}:typing`, stable: false, item: { type: 'typing' } })
@@ -281,20 +313,23 @@ function turnRows(turn: ThreadTurn, failureFromRuntime: boolean): RawTimelineRow
       item: { type: 'stats', at: trailingAt },
     })
   }
-  result.push(...trailingCompactions)
+  for (const row of trailingCompactions) result.push(row)
   return result
 }
 
-function mergeAdjacentThinking(items: HistoryItem[]): HistoryItem[] {
-  const merged: HistoryItem[] = []
-  for (const item of items) {
-    const previous = merged.at(-1)
-    if (item.type === 'thinking' && previous?.type === 'thinking') {
-      merged[merged.length - 1] = { ...previous, status: item.status,
-        text: [previous.text, item.text].filter(Boolean).join('\n\n') }
-    } else merged.push(item)
-  }
-  return merged
+function extractToolEdit(item: ToolItem): TurnFileEdit | null {
+  if (getToolSpec(item.name)?.diffOutput !== true) return null
+  if (item.status !== 'completed' || item.result?.isError) return null
+  const args = item.args
+  const rawPath = typeof args === 'object' && args !== null && !Array.isArray(args) && typeof args.path === 'string'
+    ? args.path.trim()
+    : ''
+  if (!rawPath) return null
+  const stats = item.result?.diffStats
+  const added = stats?.added ?? 0
+  const deleted = stats?.deleted ?? 0
+  const created = item.result?.fileCreated === true
+  return created || added !== 0 || deleted !== 0 ? { path: rawPath, added, deleted, created } : null
 }
 
 export function formatTurnDuration(milliseconds: number): string {
@@ -313,8 +348,13 @@ export function compactionResultText(item: Extract<HistoryItem, { type: 'compact
 
 export function formatClock(value: string, includeDate = false): string {
   const date = new Date(value)
-  const clock = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-  return includeDate && date.toDateString() !== new Date().toDateString() ? `${date.getMonth() + 1}/${date.getDate()} ${clock}` : clock
+  const clock = clockFormatter.format(date)
+  if (!includeDate) return clock
+  const now = new Date()
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate()
+  return sameDay ? clock : `${date.getMonth() + 1}/${date.getDate()} ${clock}`
 }
 
 export function toolDisplay(item: ToolItem, tasks: VisibleBackgroundTask[] = []) {

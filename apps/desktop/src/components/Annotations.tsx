@@ -20,7 +20,7 @@ type ActiveEditor =
 
 interface HookProps {
   sessionId: string | null
-  itemIdentity: string
+  itemKeysVersion: number
   visibleIdentity?: string
   surfaceRef: RefObject<HTMLDivElement | null>
   viewportRef: RefObject<HTMLDivElement | null>
@@ -79,7 +79,7 @@ function computeBadgeLeft(range: Range, lead: DOMRect, docRect: DOMRect): number
 }
 
 export function useConversationAnnotations({
-  sessionId, itemIdentity, visibleIdentity, surfaceRef, viewportRef, documentRef, onJumpAnchor, ensureMessageVisible,
+  sessionId, itemKeysVersion, visibleIdentity, surfaceRef, viewportRef, documentRef, onJumpAnchor, ensureMessageVisible,
 }: HookProps) {
   const state = useAppStore(['drafts'], (a, b) =>
     (a.drafts === null) === (b.drafts === null)
@@ -142,6 +142,13 @@ export function useConversationAnnotations({
     const prevObserved = observedBodiesRef.current
     const ranges = new Map<string, Range>()
     const cache = new Map<HTMLElement, TextMap>()
+    const bodyCache = new Map<string, HTMLElement | null>()
+    const lookupBody = (messageId: string) => {
+      if (bodyCache.has(messageId)) return bodyCache.get(messageId) ?? null
+      const found = findBody(doc, messageId)
+      bodyCache.set(messageId, found)
+      return found
+    }
     const activeBodies = new Set<HTMLElement>()
     const nextBadges: BadgePos[] = []
     const baseRanges: Range[] = []
@@ -149,7 +156,7 @@ export function useConversationAnnotations({
     const activeEditId = curEditor?.mode === 'edit' ? curEditor.annotationId : null
 
     const resolveLive = (anchor: CapturedAnnotation) => {
-      const body = findBody(doc, anchor.messageId)
+      const body = lookupBody(anchor.messageId)
       if (body) activeBodies.add(body)
       if (anchor.range.startContainer.isConnected && !anchor.range.collapsed && anchor.range.toString() === anchor.quote) {
         return anchor.range
@@ -157,17 +164,19 @@ export function useConversationAnnotations({
       return body ? resolveAnnotationRange(body, anchor, cache, prevObserved.has(body)) : null
     }
 
-    list.forEach((item, idx) => {
-      const body = findBody(doc, item.messageId)
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const item = list[idx]
+      if (!item) continue
+      const body = lookupBody(item.messageId)
       if (body) activeBodies.add(body)
       const range = body ? resolveAnnotationRange(body, item, cache, prevObserved.has(body)) : null
-      if (!range) return
+      if (!range) continue
       ranges.set(item.id, range)
       ;(item.id === activeEditId || item.id === curHovered ? activeRanges : baseRanges).push(range)
       const lead = rangeLeadRect(range)
       const left = lead ? computeBadgeLeft(range, lead, docRect) : null
       if (lead && left !== null) nextBadges.push({ id: item.id, index: idx + 1, top: lead.top - docRect.top - 9, left })
-    })
+    }
 
     const createRange = curEditor?.mode === 'create' ? resolveLive(curEditor.captured) : null
     if (createRange) activeRanges.push(createRange)
@@ -210,7 +219,7 @@ export function useConversationAnnotations({
     layoutRafRef.current = requestAnimationFrame(recomputeVisuals)
   }, [recomputeVisuals])
 
-  useLayoutEffect(() => { recomputeVisuals() }, [annotations, sessionId, itemIdentity, visibleIdentity, trigger, editor, hoveredId, flashRange, recomputeVisuals])
+  useLayoutEffect(() => { recomputeVisuals() }, [annotations, sessionId, itemKeysVersion, visibleIdentity, trigger, editor, hoveredId, flashRange, recomputeVisuals])
   useEffect(() => {
     if (editor?.mode === 'edit' && !annotations.some(item => item.id === editor.annotationId)) setEditor(null)
   }, [annotations, editor])
@@ -264,7 +273,7 @@ export function useConversationAnnotations({
       doc.removeEventListener('scroll', onChange, true)
       window.removeEventListener('resize', onChange)
     }
-  }, [documentRef, viewportRef, sessionId, annotations, itemIdentity, visibleIdentity, trigger, editor, scheduleRecompute])
+  }, [documentRef, viewportRef, sessionId, annotations, itemKeysVersion, visibleIdentity, trigger, editor, scheduleRecompute])
 
   useEffect(() => {
     const doc = documentRef.current
@@ -405,7 +414,7 @@ export function useConversationAnnotations({
     if (!pending) return
     pendingJumpRef.current = null
     executeJump(pending, false)
-  }, [visibleIdentity, itemIdentity, executeJump])
+  }, [visibleIdentity, itemKeysVersion, executeJump])
 
   const commitEditor = () => {
     if (!editor || !draftsReady) return

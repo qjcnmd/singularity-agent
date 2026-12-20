@@ -462,7 +462,8 @@ export class SessionStore {
           patch.filePanelHidden = true
         }
       }
-      const existingWorkspaces = new Set(bootstrap.workspaces.map(item => workspaceKey(item.root)))
+      const existingWorkspaces = new Set<string>()
+      for (const item of bootstrap.workspaces) existingWorkspaces.add(workspaceKey(item.root))
       const retainedTabs = retainFileTabs(this.state, existingWorkspaces)
       if (retainedTabs) Object.assign(patch, retainedTabs)
     }

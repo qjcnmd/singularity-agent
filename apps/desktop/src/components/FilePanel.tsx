@@ -52,16 +52,19 @@ function disambiguateWorkspaceLabel(cwd: string, allCwds: readonly string[]): st
   return selfSegments.join('/')
 }
 
+function hasActiveFileTab(state: { activeFileTab: string | null; fileTabs: readonly FileTab[] }): boolean {
+  return state.activeFileTab !== null && state.fileTabs.some(item => item.id === state.activeFileTab)
+}
+
 export const FilePanel = memo(function FilePanel({ hiddenForDrawer = false, resizeHandle, onHidePanel }: {
   hiddenForDrawer?: boolean
   resizeHandle?: ReactNode
   onHidePanel?: () => void
 }) {
   const hasActive = useAppStore(['fileTabs', 'activeFileTab'], (previous, next) => (
-    (previous.activeFileTab !== null && previous.fileTabs.some(item => item.id === previous.activeFileTab))
-    === (next.activeFileTab !== null && next.fileTabs.some(item => item.id === next.activeFileTab))
+    hasActiveFileTab(previous) === hasActiveFileTab(next)
   ))
-  const isOpen = hasActive.activeFileTab !== null && hasActive.fileTabs.some(item => item.id === hasActive.activeFileTab)
+  const isOpen = hasActiveFileTab(hasActive)
   const visible = isOpen && !hiddenForDrawer
   useEffect(() => {
     if (!visible) return
@@ -136,8 +139,21 @@ const FilePanelContent = memo(function FilePanelContent({ onHidePanel }: { onHid
   }, [activeId, activeMode, activeCwd, activePath, activeOpened, attempt, refreshKey])
 
   useEffect(() => {
-    const openIds = new Set(state.fileTabs.map(tab => tab.id))
-    setDocuments(all => Object.fromEntries(Object.entries(all).filter(([id]) => openIds.has(id))))
+    const openIds = new Set<string>()
+    for (const tab of state.fileTabs) openIds.add(tab.id)
+    setDocuments(all => {
+      let removed = false
+      for (const id in all) {
+        if (!openIds.has(id)) { removed = true; break }
+      }
+      if (!removed) return all
+      const next: Record<string, TabLoadState> = {}
+      for (const id in all) {
+        const value = all[id]
+        if (value !== undefined && openIds.has(id)) next[id] = value
+      }
+      return next
+    })
     setSources(all => {
       const next = new Set([...all].filter(id => openIds.has(id)))
       return next.size === all.size ? all : next
