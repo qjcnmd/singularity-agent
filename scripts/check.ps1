@@ -159,6 +159,7 @@ function Invoke-SizeCheck {
     $maxLines = 800
     $testFileWarnLines = 800
     $testDeltaWarnLines = 150
+    $prodNetPruneNoteLines = 150
     $batchFileWarnCount = 20
     $batchNetWarnLines = 500
 
@@ -269,8 +270,12 @@ function Invoke-SizeCheck {
         Write-Host "  Warning: Test net delta (+$testNet > +$testDeltaWarnLines lines); verify user confirmation and docs/development.md test retention standard." -ForegroundColor Yellow
     }
 
+    if ($net -gt $prodNetPruneNoteLines -and $net -le $batchNetWarnLines) {
+        Write-Host "  Note: Production net delta (+$net > +$prodNetPruneNoteLines lines); review diff for removable defensive code, one-off wrappers, or stale branches." -ForegroundColor Yellow
+    }
+
     if ($changedProdFiles.Count -gt $batchFileWarnCount -or $net -gt $batchNetWarnLines) {
-        Write-Host "  Warning: Large working-tree batch ($($changedProdFiles.Count) prod files, net $netText lines; threshold: >$batchFileWarnCount files or >+$batchNetWarnLines lines). Consider splitting by topic." -ForegroundColor Yellow
+        Write-Host "  Warning: Large working-tree batch ($($changedProdFiles.Count) prod files, net $netText lines; threshold: >$batchFileWarnCount files or >+$batchNetWarnLines lines). Review diff for removable bloat or split by topic." -ForegroundColor Yellow
     }
 
     if ($hasBusinessChange -and $hasWorkflowChange) {
