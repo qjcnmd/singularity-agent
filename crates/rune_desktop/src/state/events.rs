@@ -157,8 +157,9 @@ impl AppStore {
             BridgeEvent::SessionCompacted { session_id, result } => {
                 let origin = origin_session(Some(&session_id));
                 self.finish_pending("session.compact", &origin);
-                if let Err(err) = result {
-                    self.report_error(err.message, origin);
+                match result {
+                    Ok(()) => self.compaction_done_seq += 1,
+                    Err(err) => self.report_error(err.message, origin),
                 }
                 true
             }

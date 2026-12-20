@@ -85,6 +85,12 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.settings.instructions_saved = true;
         app.settings.instructions_saved_timer = 2.4;
     }
+    if app.store.compaction_done_seq > app.right_rail.last_compaction_done_seq {
+        app.right_rail.last_compaction_done_seq = app.store.compaction_done_seq;
+        app.right_rail.compact_done = true;
+        app.right_rail.compact_done_timer = 1.4;
+        app.right_rail.compact_confirming = false;
+    }
     if let Some(cwd) = active_changes_cwd(app) {
         let cwd_key = workspace_key(&cwd);
         for (ws, path, err) in std::mem::take(&mut app.store.failed_diffs) {
@@ -286,8 +292,10 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             }
         }
         SidebarAction::RemoveWorkspace(root) => {
-            if let Some(bridge) = app.bridge.as_ref() {
-                bridge.remove_workspace(root);
+            let key = workspace_key(&root);
+            if let Some(ws) = app.store.workspaces().iter().find(|w| workspace_key(&w.root) == key).cloned() {
+                app.dialog_enter.restart();
+                app.remove_workspace_dialog = Some(ws);
             }
         }
         SidebarAction::ToggleWorkspace(root) => {
@@ -885,11 +893,15 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             }
         }
         FilePanelAction::HidePanel => app.store.file_panel_hidden = true,
-        FilePanelAction::ResizeDelta(dx) => {
-            let next = app.store.prefs.file_panel_width - dx;
-            app.store.set_file_panel_width(next, now);
+        FilePanelAction::ResizeWidth(w) => {
+            app.store.set_file_panel_width(w, now);
         }
-        FilePanelAction::SetResizing(r) => app.file_panel.resizing = r,
+        FilePanelAction::SetResizing(r) => {
+            app.file_panel.resizing = r;
+            if r {
+                app.file_panel.resize_start_width = app.store.prefs.file_panel_width;
+            }
+        }
         FilePanelAction::RefreshChanges => {
             if let Some(cwd) = active_changes_cwd(app)
                 && let Some(bridge) = app.bridge.as_ref()

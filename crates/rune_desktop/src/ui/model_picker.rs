@@ -71,6 +71,7 @@ pub struct ModelPickerUi {
     pub effort: EffortSliderState,
     pub time_sec: f64,
     pub reduced_motion: bool,
+    pub pending_scroll_selected: bool,
     hover_y: ScalarTween,
     hover_alpha: ScalarTween,
     chosen_y: ScalarTween,
@@ -93,12 +94,14 @@ impl ModelPickerUi {
         self.open = open;
         self.anim_start = self.time_sec;
         if open {
+            self.pending_scroll_selected = true;
             self.anim_phase = if self.reduced_motion {
                 PopoverPhase::Open
             } else {
                 PopoverPhase::Opening
             };
         } else {
+            self.pending_scroll_selected = false;
             self.anim_phase = if self.reduced_motion || self.anim_phase == PopoverPhase::Closed {
                 PopoverPhase::Closed
             } else {
@@ -546,6 +549,12 @@ pub fn model_picker_popover<S: 'static>(
                     .disabled(switching_disabled)
                     .role("option")
                     .label(model.model_id.clone())
+                    .help(if switching_disabled {
+                        "任务运行中无法切换模型".to_owned()
+                    } else {
+                        model.model_id.clone()
+                    })
+                    .press_scale(0.985)
                     .checked(is_selected)
                     .on_hover_change(move |s: &mut S, over, _tx| {
                         let st = ui_hover(s);
@@ -730,4 +739,15 @@ pub fn selected_model_row_y(
     rows.into_iter()
         .find(|r| r.provider_id == current.provider.provider_id && r.model_id == current.model.model_id)
         .map(|r| r.y)
+}
+
+/// Returns the flat row index for the selected model (`sg-option-{idx}`).
+pub fn selected_model_flat_index(
+    catalog: Option<&RedactedModelCatalog>,
+    selection: Option<&ModelSelection>,
+) -> Option<usize> {
+    let current = selected_model(catalog, selection)?;
+    let (rows, _) = flatten_model_rows(catalog);
+    rows.into_iter()
+        .position(|r| r.provider_id == current.provider.provider_id && r.model_id == current.model.model_id)
 }

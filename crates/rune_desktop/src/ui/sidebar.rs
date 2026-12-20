@@ -60,6 +60,7 @@ pub struct SidebarUi {
     pub session_slider_ws: Option<String>,
     pub session_slider: SlidingPill,
     pub menu_enter: EnterAnim,
+    pub breathe_time_sec: f32,
 }
 
 impl Default for SidebarUi {
@@ -83,6 +84,7 @@ impl Default for SidebarUi {
             session_slider_ws: None,
             session_slider: SlidingPill::new(DUR_SMOOTH),
             menu_enter: EnterAnim::settled(DUR_MENU),
+            breathe_time_sec: 0.0,
         }
     }
 }
@@ -130,9 +132,18 @@ impl SidebarUi {
         }
     }
 
-    pub fn tick_effects(&mut self, dt_sec: f64) -> bool {
+    pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool) -> bool {
         let mut active = self.session_slider.tick(dt_sec);
         active |= self.menu_enter.tick(dt_sec);
+        if has_running_session {
+            let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+                (dt_sec as f32).min(0.25)
+            } else {
+                0.0
+            };
+            self.breathe_time_sec = (self.breathe_time_sec + dt) % 1.6;
+            active = true;
+        }
         active
     }
 
@@ -598,8 +609,8 @@ fn search_results_section<S: 'static>(
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(lbl(title, 13.0, 550.0, 17.0, tokens.ink).single_line().grow(1.0).min_w(0.0))
-            .child(lbl(&ws_label, 11.0, 400.0, 14.0, tokens.ink_faint).single_line().max_w(96.0));
+            .child(lbl(title, 13.0, 550.0, 17.0, tokens.ink).truncate().grow(1.0).min_w(0.0))
+            .child(lbl(&ws_label, 11.0, 400.0, 14.0, tokens.ink_faint).truncate().max_w(96.0));
         let card = col()
             .key(format!("sidebar-hit-{}", hit.session_id))
             .w_full()
@@ -628,7 +639,7 @@ fn search_results_section<S: 'static>(
                 )
             })
             .child(head)
-            .child(lbl(&hit.snippet, 12.0, 400.0, 16.0, tokens.ink_soft).wrap().max_lines(2));
+            .child(lbl(&hit.snippet, 12.0, 400.0, 16.0, tokens.ink_soft).wrap_anywhere().max_lines(2));
         list = list.child(item);
     }
     list
@@ -727,8 +738,9 @@ fn workspace_section<S: 'static>(
                 };
                 let more_btn = el()
                     .key(format!("sidebar-more-{ws_idx}"))
+                    .self_start()
                     .ml(17.0)
-                    .h(26.0)
+                    .h(28.0)
                     .px(9.0)
                     .radius(RADIUS_MD)
                     .fill(Color::TRANSPARENT)
@@ -822,22 +834,22 @@ fn workspace_row<S: 'static>(
             );
         })
         .child(folder)
-        .child(lbl(&name, 13.0, 400.0, 20.0, tokens.ink).single_line().grow(1.0).min_w(0.0));
-    let new_btn = (hovered || selected).then(|| {
-        let (rn, na) = (root.to_owned(), on_action.clone());
-        let ic = icons::plus(14.0, tokens.ink_soft, 1.7);
-        icon_btn(
-            &format!("sidebar-ws-new-{ws_idx}"),
-            26.0,
-            7.0,
-            &format!("在 {name} 新建任务"),
-            tokens,
-            ic,
-            move |s| {
+        .child(lbl(&name, 13.0, 400.0, 20.0, tokens.ink).truncate().grow(1.0).min_w(0.0));
+    let (rn, na) = (root.to_owned(), on_action.clone());
+    let ic = icons::plus(14.0, tokens.ink_soft, 1.7);
+    let new_btn = el().shrink_by(0.0).opacity(if hovered { 1.0 } else { 0.0 }).child(icon_btn(
+        &format!("sidebar-ws-new-{ws_idx}"),
+        26.0,
+        7.0,
+        &format!("在 {name} 新建任务"),
+        tokens,
+        ic,
+        move |s| {
+            if hovered {
                 na(s, SidebarAction::NewTask { workspace_root: Some(rn.clone()) });
-            },
-        )
-    });
+            }
+        },
+    ));
     let (re, ha) = (root.to_owned(), on_action);
     let bg = if selected {
         tokens.soft_fill_hover
@@ -862,7 +874,7 @@ fn workspace_row<S: 'static>(
             ha(s, SidebarAction::HoverWorkspace(over.then(|| re.clone())))
         })
         .child(main)
-        .children(new_btn)
+        .child(new_btn)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,7 +891,8 @@ fn session_row<S: 'static>(
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
     let badge = session_state_badge(session, live);
-    let dot_color = if live.is_some_and(|l| l.phase != SessionPhase::Idle) {
+    let is_running = live.is_some_and(|l| l.phase != SessionPhase::Idle);
+    let dot_color = if is_running {
         Some(tokens.accent)
     } else if unread && !selected {
         match badge.class_name {
@@ -891,7 +904,9 @@ fn session_row<S: 'static>(
         None
     };
     let hovered = ui.hovered_session.as_deref() == Some(session.thread_id.as_str());
-    let rel = if session.status.is_some() && (hovered || selected) {
+    let has_status_time = session.status.is_some();
+    let show_rel = hovered || selected;
+    let rel = if has_status_time {
         relative_time(&session.updated_at, now_secs)
     } else {
         String::new()
@@ -945,15 +960,28 @@ fn session_row<S: 'static>(
         })
         .child(
             lbl(title, 13.0, 400.0, 18.0, if selected { tokens.ink } else { tokens.ink_soft })
-                .single_line()
+                .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         );
     if let Some(color) = dot_color {
-        item = item.child(el().absolute(11.0, 13.0).size(6.0, 6.0).radius(3.0).fill(color));
+        let dot_opacity = if is_running {
+            let phase = (ui.breathe_time_sec / 1.6).rem_euclid(1.0);
+            let u = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+            0.35 + 0.65 * u
+        } else {
+            1.0
+        };
+        item =
+            item.child(el().absolute(11.0, 13.0).size(6.0, 6.0).radius(3.0).fill(color).opacity(dot_opacity));
     }
     if !rel.is_empty() {
-        item = item.child(lbl(&rel, 11.0, 400.0, 14.0, tokens.ink_faint.alpha(0.85)));
+        item =
+            item.child(lbl(&rel, 11.0, 400.0, 14.0, tokens.ink_faint).shrink_by(0.0).opacity(if show_rel {
+                0.85
+            } else {
+                0.0
+            }));
     }
     if selected && !slider_active {
         apply_shadows(item.continuous_corners(), &tokens.shadows.selected)

@@ -6,8 +6,8 @@
 use std::rc::Rc;
 
 use rune::{
-    BackdropBlur, Color, Cursor, Drag, El, Key, KeyEvent, Phase, TextStyle, Tx, WheelEvent, col, el, row,
-    text,
+    BackdropBlur, Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, WheelEvent, col,
+    el, row, text,
 };
 use rune_kit::{Kit, math, mermaid};
 
@@ -23,9 +23,7 @@ pub const MAX_FIT_SCALE: f32 = 1.5;
 pub const ZOOM_STEP: f32 = 1.2;
 pub const PAN_STEP: f32 = 48.0;
 const FIT_MARGIN: f32 = 40.0;
-const STAGE_MAX_W: f32 = 1020.0;
 const STAGE_MIN_H: f32 = 240.0;
-const STAGE_MAX_H: f32 = 656.0;
 const DRAG_THRESHOLD: f32 = 4.0;
 const TOOLBAR_BUTTON_SIZE: f32 = 28.0;
 
@@ -50,6 +48,7 @@ pub struct DiagramViewerUi {
     pub drag_origin: Option<[f32; 2]>,
     pub dragging: bool,
     pub hovered_control: Option<DiagramControl>,
+    pub enter: super::motion::EnterAnim,
 }
 
 impl Default for DiagramViewerUi {
@@ -63,22 +62,41 @@ impl Default for DiagramViewerUi {
             drag_origin: None,
             dragging: false,
             hovered_control: None,
+            enter: super::motion::EnterAnim::settled(super::motion::DUR_SPRING),
         }
+    }
+}
+
+impl DiagramViewerUi {
+    pub fn tick(&mut self, dt: f64) -> bool {
+        if self.open { self.enter.tick(dt) } else { false }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DiagramViewerAction {
-    Open { source: String },
+    Open {
+        source: String,
+    },
     Close,
     ZoomIn,
     ZoomOut,
     Reset,
-    WheelZoom { delta_y: f32, focal: [f32; 2] },
+    WheelZoom {
+        delta_y: f32,
+        focal: [f32; 2],
+        fit_scale: f32,
+    },
     PanStart,
-    PanMove { dx: f32, dy: f32 },
+    PanMove {
+        dx: f32,
+        dy: f32,
+    },
     PanEnd,
-    PanBy { dx: f32, dy: f32 },
+    PanBy {
+        dx: f32,
+        dy: f32,
+    },
     HoverControl(Option<DiagramControl>),
 }
 
@@ -87,6 +105,7 @@ pub fn apply_diagram_action(ui: &mut DiagramViewerUi, action: DiagramViewerActio
     match action {
         DiagramViewerAction::Open { source } => {
             *ui = DiagramViewerUi { open: true, source, ..Default::default() };
+            ui.enter.restart();
         }
         DiagramViewerAction::Close => {
             ui.open = false;
@@ -94,8 +113,22 @@ pub fn apply_diagram_action(ui: &mut DiagramViewerUi, action: DiagramViewerActio
             ui.dragging = false;
             ui.hovered_control = None;
         }
-        DiagramViewerAction::ZoomIn => ui.zoom = clamp_zoom(ui.zoom * ZOOM_STEP),
-        DiagramViewerAction::ZoomOut => ui.zoom = clamp_zoom(ui.zoom / ZOOM_STEP),
+        DiagramViewerAction::ZoomIn => {
+            let prev = clamp_zoom(ui.zoom);
+            let next = clamp_zoom(prev * ZOOM_STEP);
+            let ratio = next / prev;
+            ui.pan_x *= ratio;
+            ui.pan_y *= ratio;
+            ui.zoom = next;
+        }
+        DiagramViewerAction::ZoomOut => {
+            let prev = clamp_zoom(ui.zoom);
+            let next = clamp_zoom(prev / ZOOM_STEP);
+            let ratio = next / prev;
+            ui.pan_x *= ratio;
+            ui.pan_y *= ratio;
+            ui.zoom = next;
+        }
         DiagramViewerAction::Reset => {
             ui.zoom = 1.0;
             ui.pan_x = 0.0;
@@ -103,13 +136,21 @@ pub fn apply_diagram_action(ui: &mut DiagramViewerUi, action: DiagramViewerActio
             ui.drag_origin = None;
             ui.dragging = false;
         }
-        DiagramViewerAction::WheelZoom { delta_y, focal } if delta_y.is_finite() => {
-            let prev = clamp_zoom(ui.zoom);
-            let next = clamp_zoom(prev * (-delta_y * 0.0015).exp());
-            let ratio = next / prev;
+        DiagramViewerAction::WheelZoom { delta_y, focal, fit_scale } if delta_y.is_finite() => {
+            let fit = if fit_scale.is_finite() && fit_scale > 0.0 {
+                fit_scale
+            } else {
+                1.0
+            };
+            let prev_zoom = clamp_zoom(ui.zoom);
+            let prev_eff = (fit * prev_zoom).clamp(MIN_SCALE, MAX_SCALE);
+            let next_eff = (prev_eff * (-delta_y * 0.0015).exp()).clamp(MIN_SCALE, MAX_SCALE);
+            let next_zoom = clamp_zoom(next_eff / fit);
+            let final_eff = (fit * next_zoom).clamp(MIN_SCALE, MAX_SCALE);
+            let ratio = final_eff / prev_eff;
             ui.pan_x = focal[0] - (focal[0] - ui.pan_x) * ratio;
             ui.pan_y = focal[1] - (focal[1] - ui.pan_y) * ratio;
-            ui.zoom = next;
+            ui.zoom = next_zoom;
         }
         DiagramViewerAction::PanStart => {
             ui.drag_origin = Some([ui.pan_x, ui.pan_y]);
@@ -180,6 +221,7 @@ fn control_btn<S: 'static>(
         .focusable(true)
         .role("button")
         .label(label)
+        .help(label)
         .center()
         .on_hover_change(move |s: &mut S, inside: bool, _| {
             cb_h(s, DiagramViewerAction::HoverControl(inside.then_some(control)));
@@ -189,26 +231,30 @@ fn control_btn<S: 'static>(
 }
 
 /// Renders the Mermaid diagram lightbox overlay when `ui.open` is `true`.
+#[allow(clippy::too_many_arguments)]
 pub fn diagram_viewer_view<S: 'static>(
     _store: &AppStore,
     tokens: &ThemeTokens,
     kit: &Kit,
     _math: &math::Client,
     ui: &DiagramViewerUi,
+    viewport_size: (f32, f32),
     _selection_rects: &[[f32; 4]],
     on_action: impl Fn(&mut S, DiagramViewerAction) + Clone + 'static,
 ) -> Option<El> {
     if !ui.open {
         return None;
     }
+    let stage_w = (viewport_size.0 - 48.0).clamp(320.0, 1100.0);
+    let max_stage_h = (viewport_size.1 - 64.0).clamp(STAGE_MIN_H, 760.0);
     let cb: DiagramCb<S> = Rc::new(on_action);
     let md_style = build_markdown_style(kit, tokens);
-    let (stage_h, stage_content) = match mermaid::drawing(&ui.source, &md_style, STAGE_MAX_W) {
+    let (fit_scale, stage_h, stage_content) = match mermaid::drawing(&ui.source, &md_style, stage_w) {
         Some(drawing) => {
             let [cw, ch] = [drawing.size[0].max(1.0), drawing.size[1].max(1.0)];
-            let (fit_scale, fitted_h) = compute_fit([cw, ch], STAGE_MAX_W, STAGE_MAX_H);
+            let (fit_scale, fitted_h) = compute_fit([cw, ch], stage_w, max_stage_h);
             let scale = clamp_zoom(fit_scale * clamp_zoom(ui.zoom));
-            let x = (STAGE_MAX_W - cw * scale) * 0.5 + ui.pan_x;
+            let x = (stage_w - cw * scale) * 0.5 + ui.pan_x;
             let y = (fitted_h - ch * scale) * 0.5 + ui.pan_y;
             let node = el()
                 .key("diagram-viewer-canvas")
@@ -217,13 +263,14 @@ pub fn diagram_viewer_view<S: 'static>(
                 .origin(0.0, 0.0)
                 .scale(scale)
                 .child(drawing.el);
-            (fitted_h, node)
+            (fit_scale, fitted_h, node)
         }
         None => {
             let fallback = col().w_full().h(STAGE_MIN_H).padding(24.0).center().child(
                 col()
                     .w_full()
                     .max_w(720.0)
+                    .min_w(0.0)
                     .padding(14.0)
                     .gap(6.0)
                     .radius(RADIUS_LG)
@@ -235,12 +282,19 @@ pub fn diagram_viewer_view<S: 'static>(
                             .color(tokens.ink_faint),
                     )
                     .child(
-                        text(ui.source.clone())
-                            .font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).mono().lh(20.0))
-                            .color(tokens.ink),
+                        el().w_full()
+                            .min_w(0.0)
+                            .max_h((max_stage_h - 110.0).max(120.0))
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .child(
+                                text(ui.source.clone())
+                                    .font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).mono().lh(20.0))
+                                    .color(tokens.ink)
+                                    .wrap_anywhere(),
+                            ),
                     ),
             );
-            (STAGE_MIN_H, fallback)
+            (1.0, STAGE_MIN_H, fallback)
         }
     };
 
@@ -254,7 +308,7 @@ pub fn diagram_viewer_view<S: 'static>(
     let toolbar = apply_shadows(
         row()
             .key("diagram-viewer-controls")
-            .absolute(STAGE_MAX_W - 12.0 - (TOOLBAR_BUTTON_SIZE * 4.0 + 10.0), 12.0)
+            .pin(None, Some(12.0), Some(12.0), None)
             .h(TOOLBAR_BUTTON_SIZE + 4.0)
             .px(2.0)
             .gap(2.0)
@@ -309,7 +363,7 @@ pub fn diagram_viewer_view<S: 'static>(
     let (cb_drag, cb_wheel, cb_key, cb_bg, cb_esc) = (cb.clone(), cb.clone(), cb.clone(), cb.clone(), cb);
     let stage = el()
         .key("diagram-viewer-stage")
-        .w(STAGE_MAX_W)
+        .w(stage_w)
         .h(stage_h)
         .clip_rounded(RADIUS_MODAL)
         .cursor(if ui.dragging {
@@ -330,7 +384,8 @@ pub fn diagram_viewer_view<S: 'static>(
                 s,
                 DiagramViewerAction::WheelZoom {
                     delta_y: ev.dy,
-                    focal: [ev.x - STAGE_MAX_W * 0.5, ev.y - stage_h * 0.5],
+                    focal: [ev.x - stage_w * 0.5, ev.y - stage_h * 0.5],
+                    fit_scale,
                 },
             );
             true
@@ -355,10 +410,11 @@ pub fn diagram_viewer_view<S: 'static>(
         })
         .child(stage_content);
 
+    let enter_p = ui.enter.progress();
     let card = apply_shadows(
         col()
             .key("diagram-viewer")
-            .w(STAGE_MAX_W)
+            .w(stage_w)
             .h(stage_h)
             .radius(RADIUS_MODAL)
             .continuous_corners()
@@ -372,13 +428,17 @@ pub fn diagram_viewer_view<S: 'static>(
             .child(toolbar),
         &tokens.shadows.floating,
     );
+    let card = super::motion::apply_modal_enter(card, enter_p);
+    let scrim = tokens
+        .backdrop_scrim
+        .alpha(tokens.backdrop_scrim.a * super::motion::backdrop_alpha(enter_p));
     Some(
         col()
             .key("diagram-viewer-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .fill(tokens.backdrop_scrim)
+            .fill(scrim)
             .backdrop_blur(BackdropBlur::new(6.0))
             .center()
             .on_background_press(move |s: &mut S| cb_bg(s, DiagramViewerAction::Close))

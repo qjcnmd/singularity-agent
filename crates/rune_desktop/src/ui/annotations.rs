@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use protocol::{HistoryItem, HistoryMessageRole, MessageAnnotation};
 use rune::{
-    Color, Cursor, El, Key, KeyEvent, TextEdit, TextStyle, Tx, auto_grow, col, el, row, text, text_input,
+    Color, Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow, col, el, row, text,
+    text_input,
 };
 use rune_kit::{Highlight, Kit, math};
 
@@ -342,26 +343,36 @@ fn editor_btn<S: 'static>(
     key: &'static str,
     label: &'static str,
     bg: Color,
+    hover_bg: Option<Color>,
     icon_el: El,
     cb: AnnCb<S>,
     action: AnnotationsAction,
 ) -> El {
-    pill_btn(key, label, 28.0, RADIUS_PILL)
+    let mut b = pill_btn(key, label, 28.0, RADIUS_PILL)
         .w(28.0)
         .fill(bg)
         .keeps_text_selection()
         .on_press(move |s: &mut S| cb(s, action.clone()))
-        .child(icon_el)
+        .child(icon_el);
+    if let Some(h) = hover_bg {
+        b = b.hover_fill(h);
+    }
+    b
 }
 
-fn anchor_coords(rect: Option<&[f32; 4]>, width: f32, height: f32) -> (f32, f32) {
-    let Some(r) = rect else { return (340.0, 120.0) };
-    let x = (r[0] + r[2] * 0.5 - width * 0.5).max(16.0);
+fn anchor_coords(rect: Option<&[f32; 4]>, width: f32, height: f32, viewport_size: (f32, f32)) -> (f32, f32) {
+    let max_x = (viewport_size.0 - width - 16.0).max(16.0);
+    let max_y = (viewport_size.1 - height - 104.0).max(POPOVER_SAFE_TOP);
+    let Some(r) = rect else {
+        return (340.0_f32.clamp(16.0, max_x), 120.0_f32.clamp(POPOVER_SAFE_TOP, max_y));
+    };
+    let x = (r[0] + r[2] * 0.5 - width * 0.5).clamp(16.0, max_x);
     let y = if r[1] - POPOVER_SAFE_TOP >= height + 10.0 {
         r[1] - height - 10.0
     } else {
         (r[1] + r[3] + 10.0).max(POPOVER_SAFE_TOP)
-    };
+    }
+    .clamp(POPOVER_SAFE_TOP, max_y);
     (x, y)
 }
 
@@ -395,6 +406,7 @@ pub fn selection_toolbar_view<S: 'static>(
     _kit: &Kit,
     _math: &math::Client,
     ui: &AnnotationsUi,
+    viewport_size: (f32, f32),
     selection_rects: &[[f32; 4]],
     on_action: impl Fn(&mut S, AnnotationsAction) + Clone + 'static,
     on_comment_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
@@ -402,10 +414,11 @@ pub fn selection_toolbar_view<S: 'static>(
     let cb: AnnCb<S> = Rc::new(on_action);
     if let Some(mode) = ui.editor.as_ref() {
         let is_edit = matches!(mode, AnnotationEditorMode::Edit { .. });
+        let editor_w = POPOVER_EDITOR_WIDTH.min((viewport_size.0 - 32.0).max(220.0));
         let est_h = if is_edit { 46.0 } else { 66.0 };
         let anchor = ui.anchor_rect.as_ref().or_else(|| selection_rects.first());
-        let (x, y) = anchor_coords(anchor, POPOVER_EDITOR_WIDTH, est_h);
-        let (cb_key, cb_esc) = (cb.clone(), cb.clone());
+        let (x, y) = anchor_coords(anchor, editor_w, est_h, viewport_size);
+        let (cb_key, cb_esc, cb_bd) = (cb.clone(), cb.clone(), cb.clone());
         let input = auto_grow(
             text_input(&ui.comment, TextStyle::new(13.5, 400.0).lh(20.0))
                 .key("annotation-comment-input")
@@ -428,12 +441,18 @@ pub fn selection_toolbar_view<S: 'static>(
             1,
             4,
         );
-        let mut bar = row().w_full().gap(6.0).center_y().child(el().grow(1.0).child(input));
+        let mut bar = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(el().grow(1.0).min_w(0.0).child(input));
         if is_edit {
             bar = bar.child(editor_btn(
                 "annotation-delete-btn",
                 "删除批注",
                 Color::TRANSPARENT,
+                Some(tokens.soft_fill),
                 icons::trash_2(14.0, tokens.danger, 1.8),
                 cb.clone(),
                 AnnotationsAction::DeleteEditing,
@@ -444,6 +463,7 @@ pub fn selection_toolbar_view<S: 'static>(
                 "annotation-cancel-btn",
                 "取消",
                 Color::TRANSPARENT,
+                Some(tokens.soft_fill),
                 icons::x(14.0, tokens.ink_faint, 1.8),
                 cb.clone(),
                 AnnotationsAction::CancelEditor,
@@ -452,6 +472,7 @@ pub fn selection_toolbar_view<S: 'static>(
                 "annotation-save-btn",
                 if is_edit { "更新批注" } else { "保存批注" },
                 tokens.accent,
+                None,
                 icons::check(14.0, tokens.ink_on_accent, 2.2),
                 cb,
                 AnnotationsAction::SaveEditor,
@@ -459,7 +480,7 @@ pub fn selection_toolbar_view<S: 'static>(
 
         let mut card = col()
             .key("annotation-editor")
-            .w(POPOVER_EDITOR_WIDTH)
+            .w(editor_w)
             .pl(14.0)
             .pr(7.0)
             .py(6.0)
@@ -471,6 +492,7 @@ pub fn selection_toolbar_view<S: 'static>(
             .keeps_text_selection()
             .role("dialog")
             .label(if is_edit { "编辑批注" } else { "添加批注" })
+            .on_press(|_: &mut S| {})
             .on_escape(move |s: &mut S, _: &mut Tx| cb_esc(s, AnnotationsAction::CancelEditor));
         if let AnnotationEditorMode::Create { quote, .. } = mode {
             let trimmed: String = quote.chars().take(42).collect();
@@ -479,12 +501,17 @@ pub fn selection_toolbar_view<S: 'static>(
                 text(format!("「{trimmed}{more}」"))
                     .font(TextStyle::new(11.5, 400.0).lh(16.0))
                     .color(tokens.ink_faint)
-                    .max_lines(1),
+                    .truncate(),
             );
         }
         let card =
             apply_shadows(card.child(bar).absolute(x, y), &tokens.shadows.floating).key("annotation-popover");
-        return Some(card);
+        return Some(
+            el().key("annotation-editor-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_background_press(move |s: &mut S| cb_bd(s, AnnotationsAction::CancelEditor))
+                .child(card),
+        );
     }
 
     let first_rect = selection_rects.first()?;
@@ -492,17 +519,19 @@ pub fn selection_toolbar_view<S: 'static>(
     if selected.is_empty() {
         return None;
     }
-    let (x, y) = anchor_coords(Some(first_rect), TRIGGER_APPROX_WIDTH, 32.0);
+    let (x, y) = anchor_coords(Some(first_rect), TRIGGER_APPROX_WIDTH, 32.0, viewport_size);
     let (copy_payload, cb_ann, cb_copy) = (selected.to_owned(), cb.clone(), cb);
     let annotate_btn = row_btn("annotation-trigger-btn", "批注", 30.0, RADIUS_PILL)
         .px(11.0)
         .gap(5.0)
+        .hover_fill(tokens.soft_fill)
         .keeps_text_selection()
         .on_press(move |s: &mut S| cb_ann(s, AnnotationsAction::OpenCreate))
         .child(icons::message_square_plus(14.0, tokens.ink, 1.8))
         .child(text("批注").font(TextStyle::new(12.5, 500.0)).color(tokens.ink));
     let copy_btn = row_btn("annotation-copy-btn", "复制", 30.0, RADIUS_PILL)
         .px(9.0)
+        .hover_fill(tokens.soft_fill)
         .keeps_text_selection()
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.copy(copy_payload.clone());
@@ -648,12 +677,14 @@ pub fn draft_annotations_tray_view<S: 'static>(
                 row()
                     .key(format!("draft-annotation-{}", item.id))
                     .w_full()
+                    .min_w(0.0)
                     .gap(4.0)
                     .radius(RADIUS_LG)
                     .center_y()
                     .child(
                         row()
                             .grow(1.0)
+                            .min_w(0.0)
                             .px(8.0)
                             .py(6.0)
                             .gap(8.0)
@@ -670,18 +701,19 @@ pub fn draft_annotations_tray_view<S: 'static>(
                             .child(
                                 col()
                                     .grow(1.0)
+                                    .min_w(0.0)
                                     .gap(2.0)
                                     .child(
                                         text(format!("“{}”", item.quote))
                                             .font(TextStyle::new(12.0, 400.0).lh(17.0))
                                             .color(tokens.ink_soft)
-                                            .max_lines(1),
+                                            .truncate(),
                                     )
                                     .children((!item.comment.trim().is_empty()).then(|| {
                                         text(item.comment.clone())
                                             .font(TextStyle::new(12.5, 400.0).lh(17.5))
                                             .color(tokens.ink)
-                                            .max_lines(1)
+                                            .truncate()
                                     })),
                             ),
                     )
@@ -693,6 +725,7 @@ pub fn draft_annotations_tray_view<S: 'static>(
                             RADIUS_PILL,
                         )
                         .w(24.0)
+                        .shrink_by(0.0)
                         .on_press(move |s: &mut S| {
                             cb_r(s, AnnotationsAction::RemoveDraft { annotation_id: id_r.clone() })
                         })
@@ -700,7 +733,7 @@ pub fn draft_annotations_tray_view<S: 'static>(
                     ),
             );
         }
-        root = root.child(list);
+        root = root.child(list.max_h(168.0).scroll(ScrollSpec { stick_bottom: false }));
     }
     Some(root)
 }
@@ -738,53 +771,66 @@ pub fn sent_annotations_view<S: 'static>(
             .color(tokens.ink_soft),
     )
     .child(chevron(expanded, tokens));
-    let mut wrapper = col().gap(6.0).child(row().child(el().grow(1.0)).child(pill));
-    if expanded {
-        let mut list = col().w(440.0).max_w(440.0).padding(4.0).gap(2.0);
-        for (idx, item) in annotations.iter().enumerate() {
-            let (msg_id, quote, cb_j) = (item.message_id.clone(), item.quote.clone(), cb.clone());
-            list = list.child(
-                col()
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(3.0)
-                    .border_sides(if idx == 0 { [0.0; 4] } else { [1.0, 0.0, 0.0, 0.0] }, tokens.line)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(7.0)
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut S| {
-                                cb_j(
-                                    s,
-                                    AnnotationsAction::JumpTo(AnnotationJumpTarget::Sent {
-                                        message_id: msg_id.clone(),
-                                        quote: quote.clone(),
-                                    }),
-                                )
-                            })
-                            .child(index_chip(idx + 1, tokens))
-                            .child(
-                                text(item.quote.clone())
-                                    .font(TextStyle::new(FONT_SIZE_META, 400.0).lh(17.5))
-                                    .color(tokens.ink_soft)
-                                    .max_lines(2),
-                            ),
+    let mut list = col().w_full().max_w(440.0).min_w(0.0).padding(4.0).gap(2.0);
+    for (idx, item) in annotations.iter().enumerate() {
+        let (msg_id, quote, cb_j) = (item.message_id.clone(), item.quote.clone(), cb.clone());
+        list = list.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(3.0)
+                .border_sides(if idx == 0 { [0.0; 4] } else { [1.0, 0.0, 0.0, 0.0] }, tokens.line)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut S| {
+                            cb_j(
+                                s,
+                                AnnotationsAction::JumpTo(AnnotationJumpTarget::Sent {
+                                    message_id: msg_id.clone(),
+                                    quote: quote.clone(),
+                                }),
+                            )
+                        })
+                        .child(index_chip(idx + 1, tokens).shrink_by(0.0))
+                        .child(
+                            text(item.quote.clone())
+                                .font(TextStyle::new(FONT_SIZE_META, 400.0).lh(17.5))
+                                .color(tokens.ink_soft)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere()
+                                .max_lines(2),
+                        ),
+                )
+                .children((!item.comment.trim().is_empty()).then(|| {
+                    el().w_full().min_w(0.0).pl(24.0).child(
+                        text(item.comment.clone())
+                            .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                            .color(tokens.ink)
+                            .wrap_anywhere(),
                     )
-                    .children((!item.comment.trim().is_empty()).then(|| {
-                        el().pl(24.0).child(
-                            text(item.comment.clone())
-                                .font(TextStyle::new(13.0, 400.0).lh(19.0))
-                                .color(tokens.ink),
-                        )
-                    })),
-            );
-        }
-        wrapper = wrapper.child(row().child(el().grow(1.0)).child(apply_shadows(
+                })),
+        );
+    }
+    let body = el()
+        .key(format!("sent-ann-body-{group_key}"))
+        .w_full()
+        .animated_height_auto(expanded, super::motion::smooth_anim())
+        .child(row().w_full().child(el().grow(1.0)).child(apply_shadows(
             list.radius(14.0).continuous_corners().fill(tokens.card).border(0.75, tokens.line_strong),
             &tokens.shadows.soft,
         )));
-    }
+    let wrapper = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(row().child(el().grow(1.0)).child(pill))
+        .child(body);
     Some(wrapper)
 }

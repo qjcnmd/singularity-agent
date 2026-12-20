@@ -11,7 +11,9 @@ use std::rc::Rc;
 use protocol::{
     ImageAttachment, PendingQuestion, ReadSource, ToolResult, ToolStatus, TurnStatus, VisibleBackgroundTask,
 };
-use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{
+    Color, Cursor, El, Gradient, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+};
 use rune_kit::Kit;
 use serde_json::Value;
 
@@ -84,7 +86,7 @@ pub(super) fn expand_chevron(expanded: bool, size: f32, color: Color) -> El {
 pub(super) fn step_tone_color(status: ToolStatus, tokens: &ThemeTokens) -> Color {
     match status {
         ToolStatus::Completed => tokens.step_done,
-        ToolStatus::Running => tokens.accent_ink,
+        ToolStatus::Running => tokens.step_faint,
         ToolStatus::Failed => tokens.danger_ink,
         ToolStatus::Pending | ToolStatus::Interrupted => tokens.step_faint,
     }
@@ -93,10 +95,48 @@ pub(super) fn step_tone_color(status: ToolStatus, tokens: &ThemeTokens) -> Color
 pub(super) fn turn_tone_color(status: TurnStatus, tokens: &ThemeTokens) -> Color {
     match status {
         TurnStatus::Completed => tokens.step_done,
-        TurnStatus::Running => tokens.accent_ink,
+        TurnStatus::Running => tokens.step_faint,
         TurnStatus::Failed => tokens.danger_ink,
         TurnStatus::Stopped | TurnStatus::Interrupted => tokens.step_faint,
     }
+}
+
+fn ease_in_out_cos(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+}
+
+/// Computes `(opacity, scale)` for a typing dot matching `conversation.css:113-116`.
+pub(super) fn typing_breathe_frame(time_sec: f32, delay_sec: f32) -> (f32, f32) {
+    let phase = (time_sec - delay_sec).rem_euclid(1.25) / 1.25;
+    if phase < 0.4 {
+        let u = ease_in_out_cos(phase / 0.4);
+        (0.26 + 0.62 * u, 0.86 + 0.14 * u)
+    } else if phase < 0.8 {
+        let u = ease_in_out_cos((phase - 0.4) / 0.4);
+        (0.88 - 0.62 * u, 1.0 - 0.14 * u)
+    } else {
+        (0.26, 0.86)
+    }
+}
+
+/// Applies the 1.55s grey gleaming shimmer sweep matching `conversation.css:83` when `running`.
+pub(super) fn running_shimmer_text(el: El, running: bool, tokens: &ThemeTokens, time_sec: f32) -> El {
+    if !running {
+        return el;
+    }
+    let p = ease_in_out_cos(time_sec.rem_euclid(1.55) / 1.55);
+    let center = 1.25 - 1.5 * p;
+    let half = 0.22;
+    let s0 = (center - half).clamp(0.0, 1.0);
+    let sc = center.clamp(0.0, 1.0);
+    let s1 = (center + half).clamp(0.0, 1.0);
+    let base = tokens.step_faint;
+    let gleam = tokens.step_gleam;
+    el.text_gradient(Gradient::linear_deg(
+        90.0,
+        [(0.0, base), (s0, base), (sc, gleam), (s1, base), (1.0, base)],
+    ))
 }
 
 pub(super) fn activity_group_icon(kind: ActivityIconKind, size: f32, color: Color) -> El {
@@ -126,16 +166,27 @@ pub(super) fn tool_step_icon(icon: Option<ToolIconKind>, size: f32, color: Color
     }
 }
 
-pub(super) fn typing_indicator(tokens: &ThemeTokens) -> El {
-    let dot = |a: f32| el().size(5.0, 5.0).radius(RADIUS_PILL).fill(tokens.ink_faint.alpha(a));
-    row()
+pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32) -> El {
+    let dot = |delay: f32| {
+        let (opacity, scale) = typing_breathe_frame(time_sec, delay);
+        el().size(5.0, 5.0)
+            .radius(RADIUS_PILL)
+            .fill(tokens.ink_faint)
+            .scale(scale)
+            .opacity(opacity)
+    };
+    let dots = row()
+        .key("typing-indicator")
+        .role("status")
+        .label("正在等待回复")
         .h(24.0)
         .px(2.0)
         .gap(5.0)
         .center_y()
-        .child(dot(0.32))
-        .child(dot(0.58))
-        .child(dot(0.84))
+        .child(dot(0.0))
+        .child(dot(0.18))
+        .child(dot(0.36));
+    row().w_full().min_h(27.0).px(8.0).py(4.0).center_y().child(dots)
 }
 
 pub(super) fn copy_button<S: 'static>(
@@ -210,9 +261,13 @@ fn command_output_view<S: 'static>(
             },
             tokens.line,
         )
-        .child(mono_txt("$", 12.5, 19.5, tokens.ink_faint))
-        .child(el().grow(1.0).child(mono_txt(command, 12.5, 19.5, tokens.ink).selectable(true)))
-        .children(duration.map(|d| txt(d, 11.5, 400.0, tokens.ink_faint)))
+        .child(mono_txt("$", 12.5, 19.5, tokens.ink_faint).shrink_by(0.0))
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .child(mono_txt(command, 12.5, 19.5, tokens.ink).wrap_anywhere().selectable(true)),
+        )
+        .children(duration.map(|d| txt(d, 11.5, 400.0, tokens.ink_faint).shrink_by(0.0)))
         .child(copy_button(
             copy_id.clone(),
             payload,
@@ -221,14 +276,15 @@ fn command_output_view<S: 'static>(
             tokens,
             on_copied,
         ));
-    let mut body = col().w_full().child(head);
+    let mut body = col().w_full().min_w(0.0).child(head);
     if !plain.is_empty() {
         body = body.child(
             col()
                 .w_full()
+                .min_w(0.0)
                 .px(14.0)
                 .py(10.0)
-                .child(mono_txt(plain, 12.5, 19.5, tokens.ink_soft).selectable(true)),
+                .child(mono_txt(plain, 12.5, 19.5, tokens.ink_soft).wrap_anywhere().selectable(true)),
         );
     }
     body
@@ -722,10 +778,14 @@ pub(super) fn tool_card_view<S: 'static>(
     user_home: Option<&str>,
     tasks: &[VisibleBackgroundTask],
     expanded: bool,
+    in_group: bool,
+    hovered: bool,
+    time_sec: f32,
     copied_key: Option<&str>,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_toggle: PressCb<S>,
+    on_hover: Rc<dyn Fn(&mut S, bool)>,
     on_open_file: StrCb<S>,
     on_open_changes: OptStrCb<S>,
     on_copied: StrCb<S>,
@@ -781,27 +841,52 @@ pub(super) fn tool_card_view<S: 'static>(
         .filter(|r| shown.status == ToolStatus::Completed && !r.is_error)
         .and_then(|r| r.diff_stats);
 
+    let is_running = shown.status == ToolStatus::Running;
     let toggle = row()
         .key(format!("tool-toggle-{item_key}"))
+        .w_fit()
+        .max_w_full()
+        .min_w(0.0)
         .min_h(26.0)
         .px(6.0)
         .py(2.0)
-        .gap(7.0)
+        .gap(8.0)
         .radius(RADIUS_SM)
+        .hover_fill(tokens.soft_fill)
         .cursor(Cursor::Pointer)
         .focusable(true)
         .role("button")
         .label(format!("{title}，{}", tool_status_text(shown.status)))
         .center_y()
         .on_press(move |s: &mut S| on_toggle(s))
-        .child(tool_step_icon(spec.map(|s| s.icon), 13.0, tokens.step_faint))
-        .child(txt(title, FONT_SIZE_BLOCK, 400.0, step_tone_color(shown.status, tokens)))
+        .on_hover_change(move |s: &mut S, over, _| on_hover(s, over))
+        .child(el().shrink_by(0.0).child(tool_step_icon(spec.map(|s| s.icon), 13.0, tokens.step_faint)))
+        .child(
+            running_shimmer_text(
+                txt(title, tokens.block_font_size, 400.0, step_tone_color(shown.status, tokens)),
+                is_running,
+                tokens,
+                time_sec,
+            )
+            .shrink_by(0.0),
+        )
         .children(
             (!summary.is_empty())
-                .then(|| txt(summary, FONT_SIZE_BLOCK, 400.0, tokens.step_faint).max_lines(1)),
+                .then(|| txt(summary, tokens.block_font_size, 400.0, tokens.step_faint).truncate()),
         )
-        .children(inline_diff.and_then(|d| diff_counts(d.added, d.deleted, false, tokens)))
-        .child(expand_chevron(expanded, 12.5, tokens.step_faint));
+        .children(
+            inline_diff
+                .and_then(|d| diff_counts(d.added, d.deleted, false, tokens).map(|c| c.shrink_by(0.0))),
+        )
+        .child(
+            el().shrink_by(0.0)
+                .opacity(if !in_group || expanded || hovered {
+                    0.85
+                } else {
+                    0.0
+                })
+                .child(expand_chevron(expanded, 12.5, tokens.step_faint)),
+        );
 
     let is_diff =
         spec.is_some_and(|s| s.diff_output) && file_path.is_some() && shown.status == ToolStatus::Completed;
@@ -846,9 +931,10 @@ pub(super) fn tool_card_view<S: 'static>(
     if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
         body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(images, tokens)));
     }
-    col().key(item_key.to_owned()).w_full().gap(4.0).child(toggle).child(
+    col().key(item_key.to_owned()).w_full().min_w(0.0).gap(4.0).child(toggle).child(
         el().key(format!("tool-body-{item_key}"))
             .w_full()
+            .min_w(0.0)
             .animated_height_auto(expanded, super::motion::smooth_anim())
             .child(body),
     )
@@ -1074,9 +1160,31 @@ pub(super) fn attached_images_view(images: &[ImageAttachment], tokens: &ThemeTok
                 .center()
                 .gap(4.0)
                 .child(icons::file_text(18.0, tokens.ink_faint, 1.6))
-                .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).max_lines(1))
+                .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).truncate())
                 .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint)),
         );
     }
     strip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typing_breathe_frame;
+
+    #[test]
+    fn typing_breathe_frame_matches_keyframes_and_staggers() {
+        let (a0, s0) = typing_breathe_frame(0.0, 0.0);
+        assert!((a0 - 0.26).abs() < 1e-3);
+        assert!((s0 - 0.86).abs() < 1e-3);
+        let (ap, sp) = typing_breathe_frame(0.5, 0.0);
+        assert!((ap - 0.88).abs() < 1e-3);
+        assert!((sp - 1.0).abs() < 1e-3);
+        let (a_rest, s_rest) = typing_breathe_frame(1.1, 0.0);
+        assert!((a_rest - 0.26).abs() < 1e-3);
+        assert!((s_rest - 0.86).abs() < 1e-3);
+        let (d0, _) = typing_breathe_frame(0.35, 0.0);
+        let (d1, _) = typing_breathe_frame(0.35, 0.18);
+        let (d2, _) = typing_breathe_frame(0.35, 0.36);
+        assert!((d0 - d1).abs() > 0.05 && (d1 - d2).abs() > 0.05);
+    }
 }

@@ -13,7 +13,7 @@ use crate::state::workspace::{session_titles, workspace_key};
 use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb, hex};
 
 const RAIL_WIDTH: f32 = 24.0;
-const RAIL_HEIGHT: f32 = 2.5;
+const RAIL_HEIGHT: f32 = 2.0;
 /// Minimum visible rounded pill width for non-zero context usage so `1%` never renders as a ragged sliver.
 const MIN_NONZERO_FILL_WIDTH: f32 = 4.0;
 
@@ -27,6 +27,7 @@ pub struct HeaderUi {
     /// Optional compact drawer open state (shifts active status pill state).
     pub compact_drawer_open: bool,
     pub menu_enter: EnterAnim,
+    pub stream_time_sec: f32,
 }
 
 impl Default for HeaderUi {
@@ -37,13 +38,24 @@ impl Default for HeaderUi {
             show_more_button: false,
             compact_drawer_open: false,
             menu_enter: EnterAnim::settled(DUR_MENU),
+            stream_time_sec: 0.0,
         }
     }
 }
 
 impl HeaderUi {
-    pub fn tick(&mut self, dt_sec: f64) -> bool {
-        self.menu_enter.tick(dt_sec)
+    pub fn tick(&mut self, dt_sec: f64, is_running: bool) -> bool {
+        let mut active = self.menu_enter.tick(dt_sec);
+        if is_running {
+            let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+                (dt_sec as f32).min(0.25)
+            } else {
+                0.0
+            };
+            self.stream_time_sec = (self.stream_time_sec + dt) % 2.8;
+            active = true;
+        }
+        active
     }
 }
 
@@ -74,11 +86,11 @@ pub fn header_view<S: 'static>(
     let left_pad = if store.prefs.sidebar_collapsed { 52.0 } else { 24.0 };
 
     let title_block = resolve_header_title(store).map(|(title, ws_name)| {
-        let mut h = row().gap(8.0).min_w(0.0).center_y().child(
+        let mut h = row().gap(8.0).min_w(0.0).shrink_by(1.0).center_y().child(
             text(title)
                 .font(TextStyle::new(14.0, 600.0).lh(20.0).tracking(-0.21))
                 .color(tokens.ink)
-                .single_line()
+                .truncate()
                 .min_w(0.0),
         );
         if let Some(ws) = ws_name {
@@ -86,7 +98,7 @@ pub fn header_view<S: 'static>(
                 text(ws)
                     .font(TextStyle::new(12.0, 400.0).lh(16.0))
                     .color(tokens.ink_faint)
-                    .single_line()
+                    .truncate()
                     .max_w(140.0),
             );
         }
@@ -97,7 +109,7 @@ pub fn header_view<S: 'static>(
         !store.file_tabs.tabs.is_empty() && !store.file_panel_hidden && !ui.compact_drawer_open;
     let inspector_open = !file_panel_visible && !ui.compact_drawer_open && store.prefs.background_open;
 
-    let mut actions = row().gap(6.0).center_y();
+    let mut actions = row().gap(6.0).shrink_by(0.0).center_y();
     if ui.show_more_button {
         let toggle_menu = on_action.clone();
         actions = actions.child(
@@ -295,25 +307,33 @@ fn status_capsule_pill<S: 'static>(
         ContextUsageTone::Normal => tokens.accent,
     };
 
-    // Clean sliver-free capsule fill: 0 width when idle/empty, smooth >= 4pt rounded cap when > 0%.
-    let fill_el = if running > 0 {
+    let tone_override = matches!(stats.tone, ContextUsageTone::Warning | ContextUsageTone::Danger);
+    let fill_el = if running > 0 && !tone_override {
         let edge = color_mix_srgb(tokens.accent, Color::TRANSPARENT, if tokens.dark { 0.56 } else { 0.68 });
         let peak = color_mix_srgb(tokens.accent, Color::WHITE, if tokens.dark { 0.55 } else { 0.42 });
-        el().w(RAIL_WIDTH).h(RAIL_HEIGHT).radius(RADIUS_PILL).linear_gradient(
+        let shift_x = -((ui.stream_time_sec % 2.8) / 2.8) * RAIL_WIDTH;
+        el().absolute(shift_x, 0.0).w(RAIL_WIDTH * 2.0).h(RAIL_HEIGHT).linear_gradient(
             90.0_f32.to_radians(),
             [
                 (0.0, edge),
-                (0.34, tokens.accent),
-                (0.52, peak),
-                (0.72, tokens.accent),
+                (0.17, tokens.accent),
+                (0.26, peak),
+                (0.36, tokens.accent),
+                (0.50, edge),
+                (0.67, tokens.accent),
+                (0.76, peak),
+                (0.86, tokens.accent),
                 (1.0, edge),
             ],
         )
     } else if usage.is_some() && stats.percent > 0 {
         let fill_w = (RAIL_WIDTH * (stats.percent as f32 / 100.0)).clamp(MIN_NONZERO_FILL_WIDTH, RAIL_WIDTH);
-        el().w(fill_w).h(RAIL_HEIGHT).radius(RADIUS_PILL).fill(fill_color)
+        el().animated_width(fill_w, super::motion::bar_anim())
+            .h(RAIL_HEIGHT)
+            .radius(RADIUS_PILL)
+            .fill(fill_color)
     } else {
-        el().w(0.0).h(RAIL_HEIGHT)
+        el().animated_width(0.0, super::motion::bar_anim()).h(RAIL_HEIGHT)
     };
 
     let rail = el()

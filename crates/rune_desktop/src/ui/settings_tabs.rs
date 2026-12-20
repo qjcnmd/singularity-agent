@@ -72,6 +72,7 @@ fn tab_pill<S: 'static>(
         .role("tab")
         .h(28.0)
         .px(12.0)
+        .shrink_by(0.0)
         .radius(RADIUS_MD)
         .center()
         .cursor(Cursor::Pointer)
@@ -127,6 +128,7 @@ struct DialogConfig<'a> {
     header_title: &'a str,
     show_close: bool,
     enter_progress: f32,
+    viewport_size: (f32, f32),
 }
 
 fn dialog_shell_inner<S: 'static>(
@@ -136,18 +138,23 @@ fn dialog_shell_inner<S: 'static>(
     tokens: &ThemeTokens,
     on_close: impl Fn(&mut S) + Clone + 'static,
 ) -> El {
-    let mut header = row().w_full().px(22.0).pt(18.0).pb(10.0).gap(12.0).center_y().child(lbl(
-        cfg.header_title,
-        15.5,
-        600.0,
-        20.0,
-        tokens.ink,
-    ));
+    let modal_w = cfg.width.min((cfg.viewport_size.0 - 48.0).max(260.0));
+    let modal_max_h = 560.0_f32.min((cfg.viewport_size.1 - 48.0).max(240.0));
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .px(22.0)
+        .pt(18.0)
+        .pb(10.0)
+        .gap(12.0)
+        .center_y()
+        .child(lbl(cfg.header_title, 15.5, 600.0, 20.0, tokens.ink).min_w(0.0).truncate());
     if cfg.show_close {
         header = header.child(el().grow(1.0)).child(
             el().role("button")
                 .label("关闭对话框")
                 .size(28.0, 28.0)
+                .shrink_by(0.0)
                 .radius(RADIUS_SM)
                 .center()
                 .cursor(Cursor::Pointer)
@@ -156,7 +163,7 @@ fn dialog_shell_inner<S: 'static>(
                 .child(lucide(&X, 16.0, tokens.ink_soft)),
         );
     }
-    let mut card = col().w(cfg.width).max_h(560.0).child(header).child(body);
+    let mut card = col().w(modal_w).max_h(modal_max_h).child(header).child(body);
     if let Some(foot) = footer {
         card = card.child(foot);
     }
@@ -185,6 +192,7 @@ pub fn dialog_shell<S: 'static>(
     width: f32,
     header_title: &str,
     enter_progress: f32,
+    viewport_size: (f32, f32),
     body: El,
     footer: Option<El>,
     tokens: &ThemeTokens,
@@ -197,6 +205,7 @@ pub fn dialog_shell<S: 'static>(
             header_title,
             show_close: true,
             enter_progress,
+            viewport_size,
         },
         body,
         footer,
@@ -214,18 +223,20 @@ pub fn confirm_dialog_view<S: 'static>(
     pending: bool,
     error: Option<&str>,
     enter_progress: f32,
+    viewport_size: (f32, f32),
     tokens: &ThemeTokens,
     on_cancel: impl Fn(&mut S) + Clone + 'static,
     on_confirm: impl Fn(&mut S) + 'static,
 ) -> El {
     let mut body = col()
         .w_full()
+        .min_w(0.0)
         .px(22.0)
         .pb(6.0)
         .gap(10.0)
-        .child(lbl(message, 13.5, 400.0, 20.0, tokens.ink_soft).wrap());
+        .child(lbl(message, 13.5, 400.0, 20.0, tokens.ink_soft).wrap_anywhere());
     if let Some(err) = error {
-        body = body.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap());
+        body = body.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let confirm_btn = if danger {
         danger_button(confirm_label, pending, tokens, on_confirm)
@@ -259,6 +270,7 @@ pub fn confirm_dialog_view<S: 'static>(
             header_title: title,
             show_close: false,
             enter_progress,
+            viewport_size,
         },
         body,
         Some(footer),
@@ -352,11 +364,11 @@ pub(crate) fn model_config_error_alert<S: 'static>(
         .border(1.0, tokens.line)
         .child(lbl(title, 13.5, 600.0, 18.0, tokens.ink))
         .child(
-            el().w_full().max_h(120.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            el().w_full().min_w(0.0).max_h(120.0).scroll(ScrollSpec { stick_bottom: false }).child(
                 text(error)
                     .font(TextStyle::new(12.0, 400.0).mono().lh(17.0))
                     .color(tokens.ink_soft)
-                    .wrap(),
+                    .wrap_anywhere(),
             ),
         )
         .child(secondary_button("重新读取", false, tokens, move |s: &mut S| {
@@ -608,6 +620,7 @@ fn provider_editor_view<S: 'static>(
             catalog = catalog.child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .min_h(36.0)
                     .pl(10.0)
                     .pr(4.0)
@@ -615,41 +628,52 @@ fn provider_editor_view<S: 'static>(
                     .radius(10.0)
                     .center_y()
                     .hover_fill(tokens.fill_hover)
-                    .child(lbl(&m.model_id, 13.0, 400.0, 18.0, tokens.ink))
+                    .child(lbl(&m.model_id, 13.0, 400.0, 18.0, tokens.ink).max_w(240.0).min_w(0.0).truncate())
                     .child(
                         lbl(format_model_summary(m), 12.0, 400.0, 16.0, tokens.ink_faint)
                             .grow(1.0)
                             .min_w(0.0)
                             .truncate(),
                     )
-                    .child(text_btn("编辑", tokens.ink_soft, tokens.soft_fill, false, move |s| {
+                    .child(text_btn("编辑", tokens.ink_soft, tokens.soft_fill, busy, move |s| {
                         e_act(s, SettingsAction::EditModel(idx))
                     }))
                     .child(
                         el().role("button")
                             .label("删除模型")
                             .size(26.0, 26.0)
+                            .shrink_by(0.0)
                             .radius(RADIUS_SM)
                             .center()
-                            .cursor(Cursor::Pointer)
+                            .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
+                            .opacity(if busy { 0.45 } else { 1.0 })
                             .hover_fill(tokens.danger_soft)
-                            .on_press(move |s: &mut S| r_act(s, SettingsAction::RemoveModel(idx)))
+                            .on_press(move |s: &mut S| {
+                                if !busy {
+                                    r_act(s, SettingsAction::RemoveModel(idx));
+                                }
+                            })
                             .child(lucide(&X, 14.0, tokens.danger)),
                     ),
             );
             if !provider_supports_thinking_toggle(form.protocol)
                 && m.reasoning_variants.as_ref().is_some_and(|v| v.iter().any(|x| x == "on"))
             {
-                catalog = catalog.child(el().pl(10.0).child(lbl(
-                    format!(
-                        "{} 须选择具体思考档位，不支持 on 开关。",
-                        provider_protocol_label(form.protocol)
+                catalog = catalog.child(
+                    el().w_full().min_w(0.0).pl(10.0).child(
+                        lbl(
+                            format!(
+                                "{} 须选择具体思考档位，不支持 on 开关。",
+                                provider_protocol_label(form.protocol)
+                            ),
+                            12.0,
+                            400.0,
+                            16.0,
+                            tokens.danger_ink,
+                        )
+                        .wrap_anywhere(),
                     ),
-                    12.0,
-                    400.0,
-                    16.0,
-                    tokens.danger_ink,
-                )));
+                );
             }
         }
     }
@@ -663,15 +687,20 @@ fn provider_editor_view<S: 'static>(
                 .gap(4.0)
                 .radius(9.0)
                 .center_y()
-                .cursor(Cursor::Pointer)
+                .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
+                .opacity(if busy { 0.45 } else { 1.0 })
                 .hover_fill(tokens.accent_soft)
-                .on_press(move |s: &mut S| add_m(s, SettingsAction::OpenNewModel))
+                .on_press(move |s: &mut S| {
+                    if !busy {
+                        add_m(s, SettingsAction::OpenNewModel);
+                    }
+                })
                 .child(lucide(&PLUS, 14.0, tokens.accent_ink))
                 .child(lbl("添加模型", 13.0, 400.0, 16.0, tokens.accent_ink)),
         ),
     );
     if let Some(err) = form.failure.as_deref().or(save_err.map(String::as_str)) {
-        box_el = box_el.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap());
+        box_el = box_el.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let (c_act, s_act) = (on_action.clone(), on_action);
     box_el.child(
@@ -691,10 +720,12 @@ fn provider_editor_view<S: 'static>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn model_editor_dialog<S: 'static>(
     form: &ModelFormState,
     protocol: ProviderApiProtocol,
     enter_progress: f32,
+    viewport_size: (f32, f32),
     tokens: &ThemeTokens,
     kit: &Kit,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -762,8 +793,9 @@ pub(crate) fn model_editor_dialog<S: 'static>(
         )
         .child(field_col("推理强度", chips, tokens));
     if let Some(ref err) = form.error {
-        body = body.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap());
+        body = body.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
+    let body_max_h = (560.0_f32.min((viewport_size.1 - 48.0).max(240.0)) - 120.0).max(140.0);
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
     let footer = row()
         .w_full()
@@ -786,28 +818,32 @@ pub(crate) fn model_editor_dialog<S: 'static>(
             "编辑模型"
         },
         enter_progress,
-        body,
+        viewport_size,
+        body.max_h(body_max_h).scroll(ScrollSpec { stick_bottom: false }),
         Some(footer),
         tokens,
         move |s| cl(s, SettingsAction::CloseModelEditor),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discovered_models_dialog<S: 'static>(
     candidates: &[String],
     picked: &BTreeSet<String>,
     existing: &[ModelConfigurationInput],
     enter_progress: f32,
+    viewport_size: (f32, f32),
     tokens: &ThemeTokens,
     kit: &Kit,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
-    let mut list = col().w_full().px(24.0).py(8.0).gap(6.0);
+    let mut list = col().w_full().min_w(0.0).px(24.0).py(8.0).gap(6.0);
     for id in candidates {
         let checked = picked.contains(id);
         let (val, act) = (id.clone(), on_action.clone());
         let mut r = row()
             .w_full()
+            .min_w(0.0)
             .px(12.0)
             .py(10.0)
             .gap(12.0)
@@ -818,12 +854,13 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| act(s, SettingsAction::ToggleDiscoveredModel(val.clone())))
             .child(Checkbox::new(checked).build(kit))
-            .child(lbl(id, 13.0, 500.0, 18.0, tokens.ink).grow(1.0));
+            .child(lbl(id, 13.0, 500.0, 18.0, tokens.ink).grow(1.0).min_w(0.0).truncate());
         if existing.iter().any(|m| m.model_id.trim() == id) {
-            r = r.child(lbl("已添加", 12.0, 400.0, 16.0, tokens.accent_ink));
+            r = r.child(lbl("已添加", 12.0, 400.0, 16.0, tokens.accent_ink).shrink_by(0.0));
         }
         list = list.child(r);
     }
+    let list_max_h = (560.0_f32.min((viewport_size.1 - 48.0).max(240.0)) - 120.0).max(140.0);
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
     let footer = row()
         .w_full()
@@ -842,7 +879,8 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
         520.0,
         "选择可用模型",
         enter_progress,
-        list.max_h(340.0).scroll(ScrollSpec { stick_bottom: false }),
+        viewport_size,
+        list.max_h(list_max_h).scroll(ScrollSpec { stick_bottom: false }),
         Some(footer),
         tokens,
         move |s| cl(s, SettingsAction::CloseDiscoveredModels),
@@ -930,7 +968,7 @@ pub(crate) fn mcp_section_view<S: 'static>(
                             .px(14.0)
                             .py(12.0)
                             .gap(10.0)
-                            .child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).wrap())
+                            .child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere())
                             .child(secondary_button(
                                 "重试连接",
                                 ui.mcp_busy || ui.mcp_loading,
@@ -946,12 +984,16 @@ pub(crate) fn mcp_section_view<S: 'static>(
                     if idx > 0 {
                         tl_el = tl_el.child(hline(tokens.line));
                     }
-                    let mut t =
-                        col().w_full().py(7.0).gap(3.0).child(
-                            text(&tool.name).font(TextStyle::new(12.0, 500.0).mono()).color(tokens.ink),
-                        );
+                    let mut t = col().w_full().min_w(0.0).py(7.0).gap(3.0).child(
+                        text(&tool.name)
+                            .font(TextStyle::new(12.0, 500.0).mono())
+                            .color(tokens.ink)
+                            .wrap_anywhere(),
+                    );
                     if !tool.description.is_empty() {
-                        t = t.child(lbl(&tool.description, 12.0, 400.0, 17.0, tokens.ink_soft).wrap());
+                        t = t.child(
+                            lbl(&tool.description, 12.0, 400.0, 17.0, tokens.ink_soft).wrap_anywhere(),
+                        );
                     }
                     tl_el = tl_el.child(t);
                 }
@@ -983,14 +1025,20 @@ pub(crate) fn mcp_section_view<S: 'static>(
     );
     let mut content = col().w_full().gap(12.0);
     if let Some(ref err) = ui.mcp_error {
-        content =
-            content.child(
-                row().gap(8.0).center_y().child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink)).child(
+        content = content.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
+                .child(
                     text_btn("重新读取", tokens.accent_ink, tokens.soft_fill, false, move |s| {
                         on_action(s, SettingsAction::RetryLoadMcp)
-                    }),
+                    })
+                    .shrink_by(0.0),
                 ),
-            );
+        );
     }
     page_frame("MCP", None, content.child(settings_card(rows, tokens)), tokens)
 }
@@ -1001,6 +1049,7 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
     busy: bool,
     mutation_error: Option<&str>,
     enter_progress: f32,
+    viewport_size: (f32, f32),
     tokens: &ThemeTokens,
     kit: &Kit,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -1105,8 +1154,9 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
             ),
     );
     if let Some(err) = form.error.as_deref().or(mutation_error) {
-        f = f.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap());
+        f = f.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
+    let form_max_h = (560.0_f32.min((viewport_size.1 - 48.0).max(240.0)) - 120.0).max(140.0);
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
     let footer = row()
         .w_full()
@@ -1123,7 +1173,8 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
         520.0,
         if form.is_new { "添加 MCP" } else { "编辑 MCP" },
         enter_progress,
-        f.max_h(400.0).scroll(ScrollSpec { stick_bottom: false }),
+        viewport_size,
+        f.max_h(form_max_h).scroll(ScrollSpec { stick_bottom: false }),
         Some(footer),
         tokens,
         move |s| cl(s, SettingsAction::CloseMcpEditor),
@@ -1168,7 +1219,14 @@ pub(crate) fn skills_section_view<S: 'static>(
                 r_act(s, SettingsAction::RefreshSkills);
             }
         })
-        .child(lucide(&REFRESH_CW, 15.0, tokens.ink_soft));
+        .child(if skill_loading {
+            el().size(15.0, 15.0)
+                .center()
+                .rotate(ui.skill_spin_sec / 0.8 * std::f32::consts::TAU)
+                .child(lucide(&REFRESH_CW, 15.0, tokens.ink_soft))
+        } else {
+            lucide(&REFRESH_CW, 15.0, tokens.ink_soft)
+        });
     let (skills, diagnostics) = (
         catalog.map_or(&[][..], |c| c.skills.as_slice()),
         catalog.map_or(&[][..], |c| c.diagnostics.as_slice()),
@@ -1198,7 +1256,7 @@ pub(crate) fn skills_section_view<S: 'static>(
         );
     }
     if let Some(ref err) = ui.skill_error {
-        content = content.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink));
+        content = content.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     if !diagnostics.is_empty() {
         let mut dbox = col()
@@ -1217,7 +1275,7 @@ pub(crate) fn skills_section_view<S: 'static>(
                 tokens.danger_ink,
             ));
         for d in diagnostics {
-            dbox = dbox.child(lbl(d, 12.0, 400.0, 16.0, tokens.danger_ink));
+            dbox = dbox.child(lbl(d, 12.0, 400.0, 16.0, tokens.danger_ink).wrap_anywhere());
         }
         content = content.child(dbox);
     }
@@ -1240,7 +1298,12 @@ pub(crate) fn skills_section_view<S: 'static>(
         let mut list = col().w_full().px(4.0).py(4.0).gap(1.0);
         for sk in filtered {
             let (sk_c, o_act) = (sk.clone(), on_action.clone());
-            let mut hline_row = row().gap(6.0).center_y().child(lbl(&sk.name, 13.5, 500.0, 19.0, tokens.ink));
+            let mut hline_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(lbl(&sk.name, 13.5, 500.0, 19.0, tokens.ink).min_w(0.0).truncate());
             let scope = match (sk.user_invocable, sk.disable_model_invocation) {
                 (false, true) => Some("不可调用"),
                 (false, false) => Some("仅模型"),
@@ -1249,33 +1312,36 @@ pub(crate) fn skills_section_view<S: 'static>(
             };
             if let Some(tag) = scope {
                 hline_row = hline_row.child(
-                    el().px(6.0).py(1.0).radius(RADIUS_PILL).fill(tokens.soft_fill).child(lbl(
-                        tag,
-                        11.0,
-                        400.0,
-                        14.0,
-                        tokens.ink_faint,
-                    )),
+                    el().px(6.0)
+                        .py(1.0)
+                        .shrink_by(0.0)
+                        .radius(RADIUS_PILL)
+                        .fill(tokens.soft_fill)
+                        .child(lbl(tag, 11.0, 400.0, 14.0, tokens.ink_faint)),
                 );
             }
-            list =
-                list.child(
-                    row()
-                        .role("button")
-                        .w_full()
-                        .px(12.0)
-                        .py(10.0)
-                        .gap(12.0)
-                        .radius(RADIUS_LG)
-                        .center_y()
-                        .cursor(Cursor::Pointer)
-                        .hover_fill(tokens.soft_fill)
-                        .on_press(move |s: &mut S| o_act(s, SettingsAction::SelectSkill(sk_c.clone())))
-                        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(hline_row).child(
-                            lbl(&sk.description, 12.5, 400.0, 18.0, tokens.ink_faint).wrap().max_lines(2),
-                        ))
-                        .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
-                );
+            list = list.child(
+                row()
+                    .role("button")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(12.0)
+                    .radius(RADIUS_LG)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(tokens.soft_fill)
+                    .on_press(move |s: &mut S| o_act(s, SettingsAction::SelectSkill(sk_c.clone())))
+                    .child(
+                        col().grow(1.0).min_w(0.0).gap(2.0).child(hline_row).child(
+                            lbl(&sk.description, 12.5, 400.0, 18.0, tokens.ink_faint)
+                                .wrap_anywhere()
+                                .max_lines(2),
+                        ),
+                    )
+                    .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
+            );
         }
         content = content.child(settings_card(vec![list], tokens));
     }
@@ -1326,30 +1392,42 @@ fn skill_detail_view<S: 'static>(
             move |s| t_act(s, SettingsAction::ToggleSkillSource),
         ));
     }
-    let mut page = col().w_full().gap(8.0).child(nav).child(
+    let mut page = col().w_full().min_w(0.0).gap(8.0).child(nav).child(
         col()
             .w_full()
+            .min_w(0.0)
             .gap(4.0)
             .pb(6.0)
-            .child(lbl(&skill.name, 18.0, 600.0, 24.0, tokens.ink))
+            .child(lbl(&skill.name, 18.0, 600.0, 24.0, tokens.ink).wrap_anywhere())
             .child(
                 text(doc.map_or(skill.path.as_str(), |d| d.path.as_str()))
                     .font(TextStyle::new(11.5, 400.0).mono())
-                    .color(tokens.ink_soft),
+                    .color(tokens.ink_soft)
+                    .wrap_anywhere(),
             ),
     );
     if let Some(d) = doc {
-        page = page.child(if ui.skill_show_source {
+        let body = if ui.skill_show_source {
             code_view(&d.content, "markdown", tokens, kit)
         } else {
             markdown_document_view(&d.content, true, tokens, kit)
-        });
+        };
+        page = page.child(el().w_full().min_w(0.0).scroll_x().child(body));
     } else if let Some(ref err) = ui.skill_error {
-        page = page.child(row().gap(8.0).child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink)).child(
-            text_btn("重试", tokens.accent_ink, tokens.soft_fill, false, move |s| {
-                on_action(s, SettingsAction::RetrySkillDetail)
-            }),
-        ));
+        page = page.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
+                .child(
+                    text_btn("重试", tokens.accent_ink, tokens.soft_fill, false, move |s| {
+                        on_action(s, SettingsAction::RetrySkillDetail)
+                    })
+                    .shrink_by(0.0),
+                ),
+        );
     } else {
         page = page.child(lbl("读取中…", 12.5, 400.0, 17.0, tokens.ink_faint));
     }
@@ -1365,17 +1443,18 @@ pub(crate) fn instructions_section_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let g_act = on_action.clone();
-    let mut tabs =
-        row()
-            .self_start()
-            .px(2.0)
-            .py(2.0)
-            .radius(RADIUS_LG)
-            .fill(tokens.fill)
-            .gap(2.0)
-            .child(tab_pill("全局".into(), ui.instructions_target.is_none(), tokens, move |s| {
-                g_act(s, SettingsAction::SelectInstructionsTarget(None))
-            }));
+    let mut tabs = row()
+        .self_start()
+        .max_w_full()
+        .scroll_x()
+        .px(2.0)
+        .py(2.0)
+        .radius(RADIUS_LG)
+        .fill(tokens.fill)
+        .gap(2.0)
+        .child(tab_pill("全局".into(), ui.instructions_target.is_none(), tokens, move |s| {
+            g_act(s, SettingsAction::SelectInstructionsTarget(None))
+        }));
     for ws in store.workspaces() {
         let key = workspace_key(&ws.root);
         let raw_root = ws.root.clone();
@@ -1418,26 +1497,43 @@ pub(crate) fn instructions_section_view<S: 'static>(
     } else if dirty {
         status = status.child(lbl("有未保存修改", 12.0, 400.0, 16.0, tokens.ink_faint));
     }
+    let inst_path = saved.map_or(
+        if ui.instructions_loading {
+            "读取中…"
+        } else {
+            "—"
+        },
+        |d| d.path.as_str(),
+    );
     let mut card = col()
         .w_full()
+        .min_w(0.0)
         .child(
-            row().w_full().min_h(36.0).px(14.0).py(8.0).fill(tokens.fill_subtle).center_y().child(
-                text(saved.map_or(
-                    if ui.instructions_loading {
-                        "读取中…"
-                    } else {
-                        "—"
-                    },
-                    |d| d.path.as_str(),
-                ))
-                .font(TextStyle::new(11.5, 400.0).mono())
-                .color(tokens.ink_soft)
-                .truncate(),
-            ),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .min_h(36.0)
+                .px(14.0)
+                .py(8.0)
+                .fill(tokens.fill_subtle)
+                .center_y()
+                .child(
+                    text(inst_path)
+                        .font(TextStyle::new(11.5, 400.0).mono())
+                        .color(tokens.ink_soft)
+                        .help(saved.map_or("", |d| d.path.as_str()))
+                        .truncate(),
+                ),
         )
         .child(hline(tokens.line));
     if let Some(ref err) = ui.instructions_error {
-        card = card.child(el().px(14.0).pt(10.0).child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink)));
+        card = card.child(
+            el().w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .pt(10.0)
+                .child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere()),
+        );
     }
     card = card.child(el().w_full().px(14.0).py(10.0).child(editor)).child(hline(tokens.line)).child(
         row()

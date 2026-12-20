@@ -61,6 +61,7 @@ pub struct ComposerUi {
     pub skill_candidates: Vec<SkillMetadata>,
     pub file_candidates: Vec<String>,
     pub decoded_images: BTreeMap<String, Pixels>,
+    pub busy_spin_sec: f32,
 }
 
 impl Default for ComposerUi {
@@ -84,6 +85,7 @@ impl Default for ComposerUi {
             skill_candidates: Vec::new(),
             file_candidates: Vec::new(),
             decoded_images: BTreeMap::new(),
+            busy_spin_sec: 0.0,
         }
     }
 }
@@ -160,6 +162,20 @@ impl ComposerUi {
         let p = ((self.capsule_time_sec - start) / DUR_CHECKBOX_SCALE).clamp(0.0, 1.0);
         let e = ease_cubic_bezier_y(0.16, 1.0, 0.3, 1.0, p) as f32;
         0.6 + 0.4 * e
+    }
+
+    /// Advances the busy send-button spinner clock ONLY while `Compacting | Stopping`.
+    pub fn tick_busy(&mut self, dt_sec: f64, is_busy: bool) -> bool {
+        if !is_busy {
+            return false;
+        }
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            (dt_sec as f32).min(0.25)
+        } else {
+            0.0
+        };
+        self.busy_spin_sec = (self.busy_spin_sec + dt) % 0.75;
+        true
     }
 
     /// Advances capsule popover open/close and checkbox scale animations. Returns `false` at rest.
@@ -290,6 +306,7 @@ pub fn composer_view<S: 'static>(
     tokens: &ThemeTokens,
     _kit: &Kit,
     ui: &ComposerUi,
+    win_size: (f32, f32),
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
     on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
 ) -> El {
@@ -307,6 +324,12 @@ pub fn composer_view<S: 'static>(
 
     let skill_fb = resolve_skill_fallback(store, ui);
     let trig = (!pending_q).then(|| active_composer_trigger(ui)).flatten();
+    let approx_anchor_top = if session_id.is_none() {
+        win_size.1 * 0.44
+    } else {
+        win_size.1 - 150.0
+    };
+    let cand_max_h = (approx_anchor_top - 52.0).clamp(60.0, CANDIDATE_MAX_HEIGHT);
     let popup = ui
         .suggestions_open
         .then(|| {
@@ -317,6 +340,7 @@ pub fn composer_view<S: 'static>(
                     skill_fb.as_ref(),
                     &ui.file_candidates,
                     ui.suggestion_index,
+                    cand_max_h,
                     tokens,
                     on_action.clone(),
                 )
@@ -440,6 +464,7 @@ fn build_candidate_popup<S: 'static>(
     cached: Option<&SkillCatalog>,
     file_paths: &[String],
     selected_idx: usize,
+    max_height: f32,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
 ) -> Option<(El, f32)> {
@@ -474,7 +499,7 @@ fn build_candidate_popup<S: 'static>(
                     .child(lbl("/", 13.0, 400.0, 18.0, tokens.ink_faint))
                     .child(
                         lbl(&skill.name, 13.0, 500.0, 18.0, if sel { tokens.accent_ink } else { tokens.ink })
-                            .single_line(),
+                            .truncate(),
                     );
                 let r = cand_row(
                     &format!("composer-candidate-skill-{}", skill.name),
@@ -492,7 +517,7 @@ fn build_candidate_popup<S: 'static>(
                 rows.push(
                     r.child(lead).child(
                         lbl(&skill.description, 12.5, 400.0, 16.0, tokens.ink_faint)
-                            .single_line()
+                            .truncate()
                             .grow(1.0)
                             .min_w(0.0),
                     ),
@@ -514,10 +539,10 @@ fn build_candidate_popup<S: 'static>(
                     r.child(icons::file_type_icon(path, 14.0, tokens.dark))
                         .child(
                             lbl(&name, 13.0, 500.0, 18.0, if sel { tokens.accent_ink } else { tokens.ink })
-                                .single_line(),
+                                .truncate(),
                         )
                         .child(
-                            lbl(&dir, 12.5, 400.0, 16.0, tokens.ink_faint).single_line().grow(1.0).min_w(0.0),
+                            lbl(&dir, 12.5, 400.0, 16.0, tokens.ink_faint).truncate().grow(1.0).min_w(0.0),
                         ),
                 );
             }
@@ -536,11 +561,11 @@ fn build_candidate_popup<S: 'static>(
     } else {
         let n = rows.len();
         content = content.children(rows);
-        ((n as f32) * (CANDIDATE_ROW_HEIGHT + 1.0) + 10.0).min(CANDIDATE_MAX_HEIGHT)
+        ((n as f32) * (CANDIDATE_ROW_HEIGHT + 1.0) + 10.0).min(max_height)
     };
     let shell = col()
         .w_full()
-        .max_h(CANDIDATE_MAX_HEIGHT)
+        .max_h(max_height)
         .padding(5.0)
         .radius(RADIUS_PANEL)
         .continuous_corners()
@@ -640,7 +665,7 @@ fn context_capsules_bar<S: 'static>(
         })
         .on_press(move |s: &mut S| pick_ws(s, ComposerAction::ToggleCapsulePopover(CapsulePopover::Project)))
         .child(icons::folder(12.5, tokens.ink.alpha(0.7), 1.85))
-        .child(lbl(&proj_name, 11.5, 400.0, 16.0, tokens.ink).single_line().max_w(150.0))
+        .child(lbl(&proj_name, 11.5, 400.0, 16.0, tokens.ink).truncate().max_w(150.0))
         .child(chevron(proj_open, 11.0, tokens.ink_soft));
 
     let disabled: BTreeSet<&str> = store.prefs.disabled_modules.iter().map(String::as_str).collect();
@@ -680,17 +705,15 @@ fn context_capsules_bar<S: 'static>(
                 } else {
                     tokens.ink_faint.alpha(0.35)
                 }))
-                .child(lbl(
-                    title,
-                    11.5,
-                    400.0,
-                    16.0,
-                    if on {
+                .child({
+                    let fg = if on {
                         tokens.ink_soft
                     } else {
                         tokens.ink_faint.alpha(0.55)
-                    },
-                ));
+                    };
+                    let t = lbl(title, 11.5, 400.0, 16.0, fg);
+                    if on { t } else { t.strike(0, title.len(), Some(fg)) }
+                });
             bar = bar.child(pill);
             continue;
         }
@@ -752,7 +775,7 @@ pub fn capsule_popover_view<S: 'static>(
                         pick(s, ComposerAction::SelectWorkspace(key.clone()));
                     })
                     .child(icons::folder(12.5, tokens.ink_soft.alpha(0.75), 1.85))
-                    .child(lbl(&name, 12.0, 400.0, 16.0, tokens.ink).single_line().grow(1.0));
+                    .child(lbl(&name, 12.0, 400.0, 16.0, tokens.ink).truncate().grow(1.0).min_w(0.0));
                 if active {
                     item = item.child(icons::check(13.5, tokens.accent, 2.4));
                 }
@@ -822,7 +845,7 @@ pub fn capsule_popover_view<S: 'static>(
                         }
                     })
                     .child(cb)
-                    .child(lbl(&m.label, 12.0, 400.0, 16.0, color).single_line());
+                    .child(lbl(&m.label, 12.0, 400.0, 16.0, color).truncate().grow(1.0).min_w(0.0));
                 rows.push(item);
             }
         }
@@ -907,9 +930,9 @@ fn draft_annotations_tray<S: 'static>(
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
-            .child(lbl(ann.quote.trim(), FONT_SIZE_META, 400.0, 16.8, tokens.ink_soft).single_line());
+            .child(lbl(ann.quote.trim(), FONT_SIZE_META, 400.0, 16.8, tokens.ink_soft).truncate());
         if !ann.comment.trim().is_empty() {
-            body = body.child(lbl(ann.comment.trim(), 12.5, 400.0, 17.5, tokens.ink).single_line());
+            body = body.child(lbl(ann.comment.trim(), 12.5, 400.0, 17.5, tokens.ink).truncate());
         }
         let badge = el()
             .min_w(17.0)
@@ -983,7 +1006,7 @@ fn draft_images_row<S: 'static>(
             Some(px) => base.pixels_fit(px, SurfaceFit::Fill),
             None => base.center().child(
                 lbl(&path_base_name(&img.name), 10.0, 400.0, 13.0, tokens.ink_faint)
-                    .single_line()
+                    .truncate()
                     .max_w(54.0),
             ),
         };
@@ -1035,11 +1058,7 @@ fn file_chips_row<S: 'static>(
             .fill(tokens.fill)
             .center_y()
             .child(icons::file_type_icon(path, 14.0, tokens.dark))
-            .child(
-                lbl(&path_base_name(path), FONT_SIZE_BLOCK, 400.0, 18.0, tokens.ink)
-                    .single_line()
-                    .min_w(0.0),
-            )
+            .child(lbl(&path_base_name(path), FONT_SIZE_BLOCK, 400.0, 18.0, tokens.ink).truncate().min_w(0.0))
             .child(x_btn);
         r = r.child(chip);
     }
@@ -1149,10 +1168,11 @@ fn composer_toolbar<S: 'static>(
                     tokens.ink
                 },
             )
-            .single_line(),
+            .truncate()
+            .min_w(0.0),
         );
     if let Some(eff) = choice.as_ref().and_then(|c| c.effort) {
-        picker = picker.child(lbl(eff, 12.5, 400.0, 16.0, tokens.ink_faint));
+        picker = picker.child(lbl(eff, 12.5, 400.0, 16.0, tokens.ink_faint).shrink_by(0.0));
     }
 
     let mode = if !shows_stop && can_send {
@@ -1167,7 +1187,14 @@ fn composer_toolbar<S: 'static>(
     let (core_bg, core_icon) = match mode {
         SendMode::Send => (tokens.accent, icons::arrow_up(16.0, tokens.ink_on_accent, 2.2)),
         SendMode::Stop => (tokens.ink, icons::stop_square_icon(10.0, tokens.canvas)),
-        SendMode::Busy => (tokens.fill, icons::loader_circle(15.0, tokens.ink_soft, 2.0)),
+        SendMode::Busy => (
+            tokens.fill,
+            el().rotate((ui.busy_spin_sec / 0.75) * std::f32::consts::TAU).child(icons::loader_circle(
+                15.0,
+                tokens.ink_soft,
+                2.0,
+            )),
+        ),
         SendMode::Idle => (
             if tokens.dark { hex("#2d2d2d") } else { tokens.fill },
             icons::arrow_up(
@@ -1200,6 +1227,7 @@ fn composer_toolbar<S: 'static>(
         .label(label)
         .help(label)
         .press_scale(if on { 0.94 } else { 1.0 })
+        .hover_scale(if on { 1.02 } else { 1.0 })
         .on_press(move |s: &mut S| match mode {
             SendMode::Send => on_action(s, ComposerAction::Submit),
             SendMode::Stop => on_action(s, ComposerAction::Abort),

@@ -23,8 +23,8 @@ use super::annotations::{
 };
 use super::conversation_cards::{
     EditLens, QuestionCardEvent, activity_group_icon, attached_images_view, copy_button, expand_chevron,
-    file_chips_view, icon_btn, mono_txt, question_panel_view, step_tone_color, tool_card_view,
-    turn_changes_card, turn_tone_color, txt, typing_indicator,
+    file_chips_view, icon_btn, mono_txt, question_panel_view, running_shimmer_text, step_tone_color,
+    tool_card_view, turn_changes_card, turn_tone_color, txt, typing_indicator,
 };
 use crate::icons;
 use crate::state::activity::summarize_activity;
@@ -57,8 +57,46 @@ pub struct ConversationUi {
     pub copied_key: Option<String>,
     pub hovered_user_msg: Option<String>,
     pub hovered_turn_key: Option<String>,
+    pub hovered_step_key: Option<String>,
+    pub anim_time_sec: f32,
     pub away_from_latest: bool,
     pub scroll_to_latest_seq: u64,
+}
+
+impl ConversationUi {
+    /// Advances the typing dots / running shimmer clock ONLY while an active indicator exists.
+    pub fn tick(&mut self, store: &AppStore, dt_sec: f32) -> bool {
+        let tasks = store.active_background_tasks();
+        let active = store.active_timeline().iter().any(|row| {
+            let TimelineItem::ActivityGroup { rows } = &row.item else {
+                return false;
+            };
+            rows.iter().any(|r| match &r.item {
+                ActivityRowItem::Typing => true,
+                ActivityRowItem::History(h) => match h.as_ref() {
+                    HistoryItem::Thinking { status: TurnStatus::Running, .. }
+                    | HistoryItem::CompactionResult { status: TurnStatus::Running, .. } => true,
+                    HistoryItem::Tool { name, status, args, result, .. } => {
+                        crate::state::activity::tool_display(name, *status, args, result.as_ref(), tasks)
+                            .status
+                            == protocol::ToolStatus::Running
+                    }
+                    _ => false,
+                },
+                ActivityRowItem::Terminal { .. } => false,
+            })
+        });
+        if !active {
+            return false;
+        }
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        self.anim_time_sec = (self.anim_time_sec + dt) % 60.0;
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +116,7 @@ pub enum ConversationAction {
     CopyDiffText { key: String, text: String },
     HoverUserMessage(Option<String>),
     HoverTurnKey(Option<String>),
+    HoverStep(Option<String>),
     RetrySession,
     ReturnToLatest,
     SetAwayFromLatest(bool),
@@ -126,6 +165,7 @@ pub fn apply_conversation_action(
         ConversationAction::Copied { key } => ui.copied_key = Some(key),
         ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
         ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
+        ConversationAction::HoverStep(key) => ui.hovered_step_key = key,
         ConversationAction::ReturnToLatest => {
             ui.away_from_latest = false;
             ui.scroll_to_latest_seq += 1;
@@ -265,6 +305,7 @@ pub fn conversation_view<S: 'static>(
         .key(format!("conversation-doc-{session_id}"))
         .w_full()
         .max_w(CONVERSATION_MAX_WIDTH)
+        .min_w(0.0)
         .px(24.0)
         .pt(24.0)
         .pb(24.0)
@@ -311,7 +352,7 @@ pub fn conversation_view<S: 'static>(
         .on_far_from_bottom(48.0, move |s: &mut S, away: bool| {
             cb_far(s, ConversationAction::SetAwayFromLatest(away))
         })
-        .child(row().w_full().center().child(doc));
+        .child(row().w_full().min_w(0.0).center().child(doc));
     let mut surface = col().key("conversation-surface").w_full().grow(1.0).child(scroll);
     if ui.away_from_latest {
         let cb_j = cb;
@@ -1063,45 +1104,69 @@ fn render_activity_group<S: 'static>(
         return col()
             .key(group_key.to_owned())
             .w_full()
-            .child(render_activity_row(&rows[0], cwd, user_home, tasks, tokens, kit, ui, cb));
+            .min_w(0.0)
+            .child(render_activity_row(&rows[0], false, cwd, user_home, tasks, tokens, kit, ui, cb));
     }
     let summary = summarize_activity(rows, tasks);
     let expanded = steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
     let collapsible = summary.step_count > 0;
+    let is_running = summary.status == protocol::ToolStatus::Running;
     let (gk, cb_t) = (group_key.to_owned(), cb.clone());
-    let head = row()
-        .key(format!("activity-head-{group_key}"))
-        .min_h(28.0)
-        .px(6.0)
-        .py(2.0)
-        .gap(6.0)
-        .radius(7.0)
-        .cursor(if collapsible {
-            Cursor::Pointer
-        } else {
-            Cursor::Default
-        })
-        .focusable(collapsible)
-        .role("button")
-        .label(&summary.label)
-        .center_y()
-        .on_press(move |s: &mut S| {
-            if collapsible {
-                cb_t(s, ConversationAction::ToggleActivityGroup { key: gk.clone() });
-            }
-        })
-        .children(
-            (summary.step_count > 0).then(|| activity_group_icon(summary.icon, 14.0, tokens.step_faint)),
-        )
-        .child(txt(summary.label, tokens.block_font_size, 400.0, step_tone_color(summary.status, tokens)))
-        .children(collapsible.then(|| expand_chevron(expanded, 13.0, tokens.step_faint)));
-    let mut body = col().w_full().pl(16.0).gap(2.0);
+    let head =
+        row()
+            .key(format!("activity-head-{group_key}"))
+            .w_fit()
+            .max_w_full()
+            .min_w(0.0)
+            .min_h(28.0)
+            .px(6.0)
+            .py(2.0)
+            .gap(6.0)
+            .radius(7.0)
+            .hover_fill(if collapsible {
+                tokens.soft_fill
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(if collapsible {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .focusable(collapsible)
+            .role("button")
+            .label(&summary.label)
+            .center_y()
+            .on_press(move |s: &mut S| {
+                if collapsible {
+                    cb_t(s, ConversationAction::ToggleActivityGroup { key: gk.clone() });
+                }
+            })
+            .children((summary.step_count > 0).then(|| {
+                el().shrink_by(0.0).child(activity_group_icon(summary.icon, 14.0, tokens.step_faint))
+            }))
+            .child(running_shimmer_text(
+                txt(summary.label, tokens.block_font_size, 400.0, step_tone_color(summary.status, tokens))
+                    .truncate(),
+                is_running,
+                tokens,
+                ui.anim_time_sec,
+            ))
+            .children(collapsible.then(|| {
+                el().shrink_by(0.0).opacity(if expanded { 0.9 } else { 0.65 }).child(expand_chevron(
+                    expanded,
+                    13.0,
+                    tokens.step_faint,
+                ))
+            }));
+    let mut body = col().w_full().min_w(0.0).pl(16.0).gap(2.0);
     for item in rows {
-        body = body.child(render_activity_row(item, cwd, user_home, tasks, tokens, kit, ui, cb));
+        body = body.child(render_activity_row(item, true, cwd, user_home, tasks, tokens, kit, ui, cb));
     }
-    col().key(group_key.to_owned()).w_full().gap(2.0).child(head).child(
+    col().key(group_key.to_owned()).w_full().min_w(0.0).gap(2.0).child(head).child(
         el().key(format!("activity-body-{group_key}"))
             .w_full()
+            .min_w(0.0)
             .animated_height_auto(expanded || !collapsible, super::motion::smooth_anim())
             .child(body),
     )
@@ -1110,6 +1175,7 @@ fn render_activity_group<S: 'static>(
 #[allow(clippy::too_many_arguments)]
 fn render_activity_row<S: 'static>(
     row_item: &ActivityRow,
+    in_group: bool,
     cwd: &str,
     user_home: Option<&str>,
     tasks: &[VisibleBackgroundTask],
@@ -1118,13 +1184,15 @@ fn render_activity_row<S: 'static>(
     ui: &ConversationUi,
     cb: &ConvCb<S>,
 ) -> El {
+    let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
-        ActivityRowItem::Typing => typing_indicator(tokens),
+        ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec),
         ActivityRowItem::Terminal { status, text: msg, at } => {
             let is_failed = *status == TerminalStatus::Failed;
             row()
                 .key(row_item.key.clone())
                 .w_full()
+                .min_w(0.0)
                 .px(8.0)
                 .py(4.0)
                 .gap(7.0)
@@ -1135,9 +1203,12 @@ fn render_activity_row<S: 'static>(
                     Color::TRANSPARENT
                 })
                 .center_y()
-                .children(is_failed.then(|| icons::circle_alert(14.0, tokens.danger, 1.8)))
+                .children(
+                    is_failed
+                        .then(|| el().shrink_by(0.0).child(icons::circle_alert(14.0, tokens.danger, 1.8))),
+                )
                 .child(
-                    el().grow(1.0).child(
+                    el().grow(1.0).min_w(0.0).child(
                         text(msg.clone())
                             .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
                             .color(if is_failed {
@@ -1145,23 +1216,25 @@ fn render_activity_row<S: 'static>(
                             } else {
                                 tokens.step_faint
                             })
+                            .wrap_anywhere()
                             .selectable(true),
                     ),
                 )
-                .children(
-                    at.as_ref()
-                        .map(|ts| txt(format_clock(ts), tokens.meta_font_size, 400.0, tokens.step_faint)),
-                )
+                .children(at.as_ref().map(|ts| {
+                    txt(format_clock(ts), tokens.meta_font_size, 400.0, tokens.step_faint).shrink_by(0.0)
+                }))
         }
         ActivityRowItem::History(history) => match history.as_ref() {
             HistoryItem::Thinking { status, text: t, .. } => {
-                render_thinking_row(&row_item.key, *status, t, tokens, ui, cb)
+                render_thinking_row(&row_item.key, *status, t, in_group, step_hovered, tokens, ui, cb)
             }
             HistoryItem::Compaction { summary, .. } => render_compaction_row(
                 &row_item.key,
                 TurnStatus::Completed,
                 COMPACTION_COMPLETED,
                 summary,
+                in_group,
+                step_hovered,
                 tokens,
                 kit,
                 ui,
@@ -1178,6 +1251,8 @@ fn render_activity_row<S: 'static>(
                         body.as_str()
                     },
                     &body,
+                    in_group,
+                    step_hovered,
                     tokens,
                     kit,
                     ui,
@@ -1185,8 +1260,16 @@ fn render_activity_row<S: 'static>(
                 )
             }
             HistoryItem::Tool { name, status, args, result, .. } => {
-                let (kt, cb_t, cb_f, cb_c, cb_cp, cb_cd) =
-                    (row_item.key.clone(), cb.clone(), cb.clone(), cb.clone(), cb.clone(), cb.clone());
+                let (kt, kh, cb_t, cb_h, cb_f, cb_c, cb_cp, cb_cd) = (
+                    row_item.key.clone(),
+                    row_item.key.clone(),
+                    cb.clone(),
+                    cb.clone(),
+                    cb.clone(),
+                    cb.clone(),
+                    cb.clone(),
+                    cb.clone(),
+                );
                 tool_card_view(
                     &row_item.key,
                     name,
@@ -1197,10 +1280,16 @@ fn render_activity_row<S: 'static>(
                     user_home,
                     tasks,
                     ui.expanded_keys.contains(&row_item.key),
+                    in_group,
+                    step_hovered,
+                    ui.anim_time_sec,
                     ui.copied_key.as_deref(),
                     tokens,
                     kit,
                     Rc::new(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() })),
+                    Rc::new(move |s: &mut S, over| {
+                        cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())))
+                    }),
                     Rc::new(move |s: &mut S, path| cb_f(s, ConversationAction::OpenFile { path })),
                     Rc::new(move |s: &mut S, focus_path| {
                         cb_c(s, ConversationAction::OpenChangedFiles { focus_path })
@@ -1216,27 +1305,68 @@ fn render_activity_row<S: 'static>(
     }
 }
 
-fn disclosure_block<S: 'static>(
-    item_key: &str,
+struct DisclosureArgs<'a> {
+    item_key: &'a str,
     toggle_key: String,
     icon_el: El,
-    title: &str,
+    title: &'a str,
     preview: Option<String>,
     tone: Color,
     can_expand: bool,
     expanded: bool,
+    in_group: bool,
+    hovered: bool,
+    running: bool,
+    ticker: bool,
+    title_min_w: f32,
+    time_sec: f32,
     body: Option<El>,
-    tokens: &ThemeTokens,
-    cb: &ConvCb<S>,
-) -> El {
-    let (k, cb_t) = (item_key.to_owned(), cb.clone());
+}
+
+fn disclosure_block<S: 'static>(args: DisclosureArgs<'_>, tokens: &ThemeTokens, cb: &ConvCb<S>) -> El {
+    let DisclosureArgs {
+        item_key,
+        toggle_key,
+        icon_el,
+        title,
+        preview,
+        tone,
+        can_expand,
+        expanded,
+        in_group,
+        hovered,
+        running,
+        ticker,
+        title_min_w,
+        time_sec,
+        body,
+    } = args;
+    let (k, kh, cb_t, cb_h) = (item_key.to_owned(), item_key.to_owned(), cb.clone(), cb.clone());
+    let mut title_el =
+        running_shimmer_text(txt(title, tokens.block_font_size, 400.0, tone), running, tokens, time_sec)
+            .shrink_by(0.0);
+    if title_min_w > 0.0 {
+        title_el = title_el.min_w(title_min_w);
+    }
+    let preview_el = preview.map(|p| {
+        let t = txt(p, tokens.block_font_size, 400.0, tokens.step_faint);
+        if ticker { t.truncate_head() } else { t.truncate() }
+    });
     let toggle = row()
         .key(toggle_key)
+        .w_fit()
+        .max_w_full()
+        .min_w(0.0)
         .min_h(26.0)
         .px(6.0)
         .py(2.0)
-        .gap(7.0)
+        .gap(8.0)
         .radius(RADIUS_SM)
+        .hover_fill(if can_expand {
+            tokens.soft_fill
+        } else {
+            Color::TRANSPARENT
+        })
         .cursor(if can_expand {
             Cursor::Pointer
         } else {
@@ -1251,15 +1381,27 @@ fn disclosure_block<S: 'static>(
                 cb_t(s, ConversationAction::ToggleExpanded { key: k.clone() });
             }
         })
-        .child(icon_el)
-        .child(txt(title, tokens.block_font_size, 400.0, tone))
-        .children(preview.map(|p| txt(p, tokens.block_font_size, 400.0, tokens.step_faint).max_lines(1)))
-        .children(can_expand.then(|| expand_chevron(expanded, 12.5, tokens.step_faint)));
-    let mut block = col().key(item_key.to_owned()).w_full().gap(2.0).child(toggle);
+        .on_hover_change(move |s: &mut S, over, _| {
+            cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())))
+        })
+        .child(el().shrink_by(0.0).child(icon_el))
+        .child(title_el)
+        .children(preview_el)
+        .children(can_expand.then(|| {
+            el().shrink_by(0.0)
+                .opacity(if !in_group || expanded || hovered {
+                    0.85
+                } else {
+                    0.0
+                })
+                .child(expand_chevron(expanded, 12.5, tokens.step_faint))
+        }));
+    let mut block = col().key(item_key.to_owned()).w_full().min_w(0.0).gap(2.0).child(toggle);
     if let Some(b) = body {
         block = block.child(
             el().key(format!("disc-body-{item_key}"))
                 .w_full()
+                .min_w(0.0)
                 .animated_height_auto(expanded, super::motion::smooth_anim())
                 .child(b),
         );
@@ -1267,10 +1409,13 @@ fn disclosure_block<S: 'static>(
     block
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thinking_row<S: 'static>(
     item_key: &str,
     status: TurnStatus,
     raw_text: &str,
+    in_group: bool,
+    hovered: bool,
     tokens: &ThemeTokens,
     ui: &ConversationUi,
     cb: &ConvCb<S>,
@@ -1281,30 +1426,39 @@ fn render_thinking_row<S: 'static>(
         .then(|| {
             if running {
                 let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-                collapsed.chars().skip(collapsed.chars().count().saturating_sub(80)).collect::<String>()
+                collapsed.chars().skip(collapsed.chars().count().saturating_sub(400)).collect::<String>()
             } else {
                 trimmed.lines().next().unwrap_or("").to_owned()
             }
         })
         .filter(|s| !s.is_empty());
     let body = (!trimmed.is_empty()).then(|| {
-        el().px(10.0).py(4.0).child(
+        el().w_full().min_w(0.0).px(10.0).py(4.0).child(
             text(trimmed.to_owned())
                 .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
                 .color(tokens.ink_soft)
+                .wrap_anywhere()
                 .selectable(true),
         )
     });
     disclosure_block(
-        item_key,
-        format!("thinking-toggle-{item_key}"),
-        icons::brain(13.0, tokens.step_faint, 1.6),
-        if running { "思考中" } else { "思考" },
-        preview,
-        turn_tone_color(status, tokens),
-        true,
-        expanded,
-        body,
+        DisclosureArgs {
+            item_key,
+            toggle_key: format!("thinking-toggle-{item_key}"),
+            icon_el: icons::brain(13.0, tokens.step_faint, 1.6),
+            title: if running { "思考中" } else { "思考" },
+            preview,
+            tone: turn_tone_color(status, tokens),
+            can_expand: true,
+            expanded,
+            in_group,
+            hovered,
+            running,
+            ticker: running && !expanded,
+            title_min_w: 39.0,
+            time_sec: ui.anim_time_sec,
+            body,
+        },
         tokens,
         cb,
     )
@@ -1316,6 +1470,8 @@ fn render_compaction_row<S: 'static>(
     status: TurnStatus,
     title: &str,
     content: &str,
+    in_group: bool,
+    hovered: bool,
     tokens: &ThemeTokens,
     kit: &Kit,
     ui: &ConversationUi,
@@ -1324,7 +1480,7 @@ fn render_compaction_row<S: 'static>(
     let can_expand = !content.is_empty() && content != title;
     let expanded = can_expand && ui.expanded_keys.contains(item_key);
     let body = can_expand.then(|| {
-        el().px(10.0).py(6.0).child(
+        el().w_full().min_w(0.0).px(10.0).py(6.0).child(
             Markdown::new(content)
                 .key(format!("compact-md-{item_key}"))
                 .style(build_markdown_style(kit, tokens))
@@ -1333,15 +1489,23 @@ fn render_compaction_row<S: 'static>(
         )
     });
     disclosure_block(
-        item_key,
-        format!("compact-toggle-{item_key}"),
-        icons::fold_vertical(13.0, tokens.step_faint, 1.65),
-        title,
-        None,
-        turn_tone_color(status, tokens),
-        can_expand,
-        expanded,
-        body,
+        DisclosureArgs {
+            item_key,
+            toggle_key: format!("compact-toggle-{item_key}"),
+            icon_el: icons::fold_vertical(13.0, tokens.step_faint, 1.65),
+            title,
+            preview: None,
+            tone: turn_tone_color(status, tokens),
+            can_expand,
+            expanded,
+            in_group,
+            hovered,
+            running: status == TurnStatus::Running,
+            ticker: false,
+            title_min_w: 0.0,
+            time_sec: ui.anim_time_sec,
+            body,
+        },
         tokens,
         cb,
     )

@@ -13,7 +13,8 @@ use rune::{Color, Cursor, El, ScrollSpec, Shadow, TextStyle, col, el, row, text}
 use rune_kit::Kit;
 
 use crate::icons::{
-    CHEVRON_RIGHT, compact_tick_icon, file_type_icon_with_deleted, lucide, stop_square_icon, todo_check_icon,
+    CHEVRON_RIGHT, compact_tick_icon, file_type_icon_with_deleted, loader_circle, lucide, stop_square_icon,
+    todo_check_icon,
 };
 use crate::state::copy::{CONTEXT_GROUP_ORDER, context_group_label, format_token_count};
 use crate::state::execution::SessionView;
@@ -63,6 +64,8 @@ pub struct RightRailUi {
     pub active_context_group: Option<ContextGroup>,
     pub compact_confirming: bool,
     pub compact_done: bool,
+    pub compact_done_timer: f32,
+    pub last_compaction_done_seq: u64,
     pub changes_open: bool,
     pub todo_open: bool,
     pub expanded_bg_tasks: BTreeSet<String>,
@@ -82,6 +85,8 @@ impl Default for RightRailUi {
             active_context_group: None,
             compact_confirming: false,
             compact_done: false,
+            compact_done_timer: 0.0,
+            last_compaction_done_seq: 0,
             changes_open: false,
             todo_open: true,
             expanded_bg_tasks: BTreeSet::new(),
@@ -187,14 +192,36 @@ impl RightRailUi {
 
     /// Convenience wrapper reading running background tasks and active todos directly from [`AppStore`].
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32) -> bool {
-        let running_bg = store.active_background_tasks().iter().any(|t| t.state.is_running());
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let mut active = false;
+        if self.compact_done_timer > 0.0 {
+            self.compact_done_timer = (self.compact_done_timer - dt).max(0.0);
+            if self.compact_done_timer == 0.0 {
+                self.compact_done = false;
+            }
+            active = true;
+        }
+        let open_anim = matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing);
+        let running_bg =
+            self.is_visible() && store.active_background_tasks().iter().any(|t| t.state.is_running());
+        let phase = selected_session_phase(&store.sync, store.active_session_id());
+        let compacting = self.is_visible()
+            && (phase == SessionPhase::Compacting
+                || store
+                    .pending_actions
+                    .contains(&pending_key("session.compact", &origin_session(store.active_session_id()))));
         let todos = store.active_todos();
         let all_done = !todos.is_empty() && todos.iter().all(|t| t.status == TodoStatus::Completed);
-        let phase = selected_session_phase(&store.sync, store.active_session_id());
-        let todos_moving = !todos.is_empty()
+        let todos_moving = self.is_visible()
+            && !todos.is_empty()
             && !all_done
             && (todos.iter().any(|t| t.status == TodoStatus::InProgress) || phase == SessionPhase::Running);
-        self.tick(dt_sec, running_bg || todos_moving)
+        active |= self.tick(dt, running_bg || todos_moving || compacting);
+        active || open_anim
     }
 
     pub fn reset_for_session(&mut self) {
@@ -322,6 +349,7 @@ pub fn right_rail_view<S: 'static>(
     tokens: &ThemeTokens,
     _kit: &Kit,
     ui: &RightRailUi,
+    max_width: f32,
     max_height: f32,
     on_action: impl Fn(&mut S, RightRailAction) + Clone + 'static,
 ) -> El {
@@ -384,38 +412,42 @@ pub fn right_rail_view<S: 'static>(
         }
     }
 
+    let scroll_max_h = if metrics.is_empty() {
+        max_height
+    } else {
+        (max_height - 30.0).max(120.0)
+    };
     let mut inner = col()
         .w_full()
         .min_w(0.0)
-        .child(body.scroll(ScrollSpec { stick_bottom: false }).max_h(max_height));
+        .child(body.scroll(ScrollSpec { stick_bottom: false }).max_h(scroll_max_h));
     if !metrics.is_empty() {
-        let last_idx = metrics.len() - 1;
         let mut r = row()
             .w_full()
             .px(12.0)
             .pt(5.0)
             .pb(10.0)
-            .gap(6.0)
+            .gap(4.0)
+            .justify_between()
+            .clip_soft(0.0)
             .center_y()
             .help("平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率");
-        for (idx, item) in metrics.into_iter().enumerate() {
+        for item in metrics {
             r = r.child(
                 row()
                     .gap(2.5)
+                    .shrink_by(0.0)
                     .center_y()
                     .help(item.title)
                     .child(lbl(item.short_label, 9.5, 400.0, 12.0, tokens.ink_faint))
                     .child(lbl(item.value, 10.5, 500.0, 13.0, tokens.ink_soft)),
             );
-            if idx < last_idx {
-                r = r.child(el().grow(1.0));
-            }
         }
         inner = inner.child(r);
     }
     porcelain_card(RADIUS_PORCELAIN, tokens.dark, tokens, inner)
         .key("right-rail-panel")
-        .w(INSPECTOR_WIDTH)
+        .w(max_width.min(INSPECTOR_WIDTH))
         .role("complementary")
         .label("状态面板")
 }
@@ -429,6 +461,8 @@ fn capsule_button<S: 'static>(
     error: bool,
     disabled: bool,
     done: bool,
+    busy: bool,
+    spin_sec: f32,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let (bg, fg, rim) = if confirm {
@@ -452,7 +486,11 @@ fn capsule_button<S: 'static>(
         Color::WHITE.alpha(0.75)
     };
     let mut content = row().gap(3.0).center();
-    if done {
+    if busy {
+        content = content.child(
+            el().rotate((spin_sec / 0.75) * std::f32::consts::TAU).child(loader_circle(11.0, fg, 2.0)),
+        );
+    } else if done {
         content = content.child(compact_tick_icon(11.0, tokens.positive));
     }
     let btn = el()
@@ -468,7 +506,7 @@ fn capsule_button<S: 'static>(
         .center()
         .child(content.child(lbl(label_text, 11.0, 500.0, 11.0, fg)));
     if disabled {
-        btn.opacity(0.55)
+        btn.opacity(if busy || done { 0.92 } else { 0.55 })
     } else {
         btn.cursor(Cursor::Pointer).hover_fill(hover).on_press(on_press)
     }
@@ -543,6 +581,7 @@ fn run_section<S: 'static>(
 
     let (t_act, c_act) = (on_action.clone(), on_action.clone());
     let confirming = ui.compact_confirming;
+    let btn_disabled = compacting || (!can_compact && !compact_err);
     let head = row()
         .w_full()
         .h(24.0)
@@ -569,17 +608,18 @@ fn run_section<S: 'static>(
             tokens,
             btn_cfm,
             btn_err,
-            !can_compact && !compact_err,
+            btn_disabled,
             ui.compact_done,
+            compacting,
+            ui.time_sec,
             move |s| {
-                c_act(
-                    s,
-                    if confirming {
-                        RightRailAction::ConfirmCompact
-                    } else {
-                        RightRailAction::CompactClick
-                    },
-                )
+                if compact_err {
+                    c_act(s, RightRailAction::ConfirmCompact);
+                } else if confirming {
+                    c_act(s, RightRailAction::ConfirmCompact);
+                } else {
+                    c_act(s, RightRailAction::CompactClick);
+                }
             },
         ));
 
@@ -653,7 +693,7 @@ fn context_drawer<S: 'static>(
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(lbl(err, 11.0, 400.0, 15.0, tokens.danger_ink).grow(1.0))
+                .child(lbl(err, 11.0, 400.0, 15.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
                 .child(
                     el().role("button")
                         .cursor(Cursor::Pointer)
@@ -775,9 +815,18 @@ fn changes_section<S: 'static>(
             move |s| t_act(s, RightRailAction::ToggleChangesList),
         ))
         .child(el().grow(1.0))
-        .child(capsule_button("chg-open-btn", "打开", tokens, false, false, false, false, move |s| {
-            o_act(s, RightRailAction::OpenAllChanges)
-        }));
+        .child(capsule_button(
+            "chg-open-btn",
+            "打开",
+            tokens,
+            false,
+            false,
+            false,
+            false,
+            false,
+            0.0,
+            move |s| o_act(s, RightRailAction::OpenAllChanges),
+        ));
 
     let mut split = row().w_full().gap(10.0).child(metric_cell(
         if is_changes { "文件" } else { "标签" },
@@ -834,6 +883,7 @@ fn changes_section<S: 'static>(
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(hover)
+                .help(format!("{} · {}", super::file_panel::changed_status_label(f.status), f.path))
                 .on_press(move |s: &mut S| act(s, RightRailAction::OpenChangedFile(path.clone())))
                 .child(file_type_icon_with_deleted(
                     &f.path,
@@ -1012,12 +1062,21 @@ fn todo_section<S: 'static>(
             .size(12.0, 12.0)
             .center()
             .children(done.then(|| todo_check_icon(10.5, tokens.panel_sage)));
-        let r = row().w_full().h(26.0).px(7.0).gap(6.0).radius(8.0).center_y().child(slot).child(
-            lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
+        let r = row()
+            .w_full()
+            .h(26.0)
+            .px(7.0)
+            .gap(6.0)
+            .radius(8.0)
+            .center_y()
+            .help(&item.content)
+            .child(slot)
+            .child(
+                lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
         list = list.child(if active {
             r.fill(if tokens.dark {
                 Color::WHITE.alpha(0.09)
@@ -1134,10 +1193,23 @@ fn background_tasks_section<S: 'static>(
             .size(22.0, 22.0)
             .radius(6.0)
             .center()
+            .disabled(!show_stop || pending)
             .opacity(if show_stop { 1.0 } else { 0.0 })
-            .cursor(Cursor::Pointer)
-            .hover_fill(color_mix_srgb(tokens.danger, Color::TRANSPARENT, 0.12))
-            .on_press(move |s: &mut S| act_s(s, RightRailAction::StopBackgroundTask(tid_s.clone())))
+            .cursor(if show_stop && !pending {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .hover_fill(if show_stop && !pending {
+                color_mix_srgb(tokens.danger, Color::TRANSPARENT, 0.12)
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut S| {
+                if show_stop && !pending {
+                    act_s(s, RightRailAction::StopBackgroundTask(tid_s.clone()));
+                }
+            })
             .child(if pending {
                 el().size(8.0, 2.0).radius(1.0).fill(tokens.ink_faint)
             } else {
@@ -1190,41 +1262,43 @@ fn background_tasks_section<S: 'static>(
                     .pb(4.0)
                     .gap(8.0)
                     .center_y()
-                    .child(lbl(error_msg, 11.0, 400.0, 15.0, tokens.danger).grow(1.0).min_w(0.0).wrap())
+                    .child(
+                        lbl(error_msg, 11.0, 400.0, 15.0, tokens.danger).grow(1.0).min_w(0.0).wrap_anywhere(),
+                    )
                     .child(
                         el().role("button")
-                            .cursor(Cursor::Pointer)
+                            .disabled(pending)
+                            .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
                             .on_press(move |s: &mut S| {
-                                act_r(s, RightRailAction::StopBackgroundTask(tid_r.clone()))
+                                if !pending {
+                                    act_r(s, RightRailAction::StopBackgroundTask(tid_r.clone()));
+                                }
                             })
                             .child(lbl("重试停止", 11.0, 500.0, 15.0, tokens.danger)),
                     ),
             );
         }
-        if expanded {
-            let plain = plain_command_output(&task.output);
-            let out_text = if plain.is_empty() {
-                format!("$ {}", task.command)
-            } else {
-                format!("$ {}\n{plain}", task.command)
-            };
-            item = item.child(
-                col()
-                    .w_full()
-                    .px(6.0)
-                    .py(6.0)
-                    .gap(4.0)
-                    .child(hline(tokens.line))
-                    .child(
-                        text(out_text)
-                            .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
-                            .color(tokens.ink_soft)
-                            .wrap(),
-                    )
-                    .scroll(ScrollSpec { stick_bottom: false })
-                    .max_h(196.0),
-            );
-        }
+        let plain = plain_command_output(&task.output);
+        let out_text = if plain.is_empty() {
+            format!("$ {}", task.command)
+        } else {
+            format!("$ {}\n{plain}", task.command)
+        };
+        item = item.child(
+            el().key(format!("bg-body-{}", task.task_id))
+                .w_full()
+                .animated_height_auto(expanded, super::motion::smooth_anim())
+                .child(
+                    col().w_full().px(6.0).gap(4.0).child(hline(tokens.line)).child(
+                        el().w_full().py(4.0).max_h(196.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                            text(out_text)
+                                .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                                .color(tokens.ink_soft)
+                                .wrap_anywhere(),
+                        ),
+                    ),
+                ),
+        );
         list = list.child(item);
     }
     col().w_full().px(12.0).py(9.0).gap(6.0).child(head).child(sky_rail).child(list)
@@ -1255,7 +1329,7 @@ pub fn todo_list_view(todos: &[TodoItem], tokens: &ThemeTokens) -> El {
         let mut t = lbl(&item.content, 12.5, if active { 500.0 } else { 400.0 }, 18.5, fg)
             .grow(1.0)
             .min_w(0.0)
-            .wrap();
+            .wrap_anywhere();
         if done {
             t = t.strike(0, item.content.len(), Some(tokens.ink_faint.alpha(0.55)));
         }

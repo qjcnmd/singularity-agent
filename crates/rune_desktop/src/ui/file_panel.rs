@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use protocol::{ChangedFile, ChangedFileStatus, DiffStats, TextDocument};
-use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextStyle, col, el, rich_shared, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, rich_shared, row, text};
 use rune_kit::syntax::{SyntaxSession, SyntaxTheme, lang_for_path};
 use rune_kit::{Kit, Markdown};
 
@@ -31,7 +31,7 @@ pub enum FilePanelAction {
     SelectTab(String),
     CloseTab(String),
     HidePanel,
-    ResizeDelta(f32),
+    ResizeWidth(f32),
     SetResizing(bool),
     RefreshChanges,
     PrefetchDiff(String),
@@ -53,6 +53,7 @@ pub struct FilePanelUi {
     pub inflight_diffs: BTreeSet<String>,
     pub markdown_source_tabs: BTreeSet<String>,
     pub resizing: bool,
+    pub resize_start_width: f32,
     pub loading_tabs: BTreeSet<String>,
     pub tab_errors: BTreeMap<String, String>,
     pub diff_errors: BTreeMap<String, String>,
@@ -71,6 +72,7 @@ impl Default for FilePanelUi {
             inflight_diffs: BTreeSet::new(),
             markdown_source_tabs: BTreeSet::new(),
             resizing: false,
+            resize_start_width: 0.0,
             loading_tabs: BTreeSet::new(),
             tab_errors: BTreeMap::new(),
             diff_errors: BTreeMap::new(),
@@ -324,6 +326,7 @@ pub fn file_panel_view<S: 'static>(
     tokens: &ThemeTokens,
     kit: &Kit,
     ui: &FilePanelUi,
+    panel_width: f32,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
     let Some(active) = store.file_tabs.active_tab() else {
@@ -336,7 +339,7 @@ pub fn file_panel_view<S: 'static>(
                 el().w_full()
                     .px(16.0)
                     .py(6.0)
-                    .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).wrap()),
+                    .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).wrap_anywhere()),
             )
             .child(hline(tokens.line));
     }
@@ -349,7 +352,7 @@ pub fn file_panel_view<S: 'static>(
             .py(16.0)
             .gap(8.0)
             .center_y()
-            .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).wrap())
+            .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
             .child(
                 el().role("button")
                     .cursor(Cursor::Pointer)
@@ -387,6 +390,27 @@ pub fn file_panel_view<S: 'static>(
     };
     body = body.child(content);
 
+    let start_w = if ui.resizing {
+        ui.resize_start_width
+    } else {
+        panel_width
+    };
+    let bar_color = if ui.resizing {
+        tokens.accent
+    } else {
+        crate::theme::color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.45)
+    };
+    let resize_bar = el()
+        .w(if ui.resizing { 3.0 } else { 2.0 })
+        .h_full()
+        .my(8.0)
+        .radius(2.0)
+        .fill(if ui.resizing {
+            bar_color
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(bar_color);
     let drag_act = on_action.clone();
     let resize = el()
         .key("file-panel-resize")
@@ -394,11 +418,13 @@ pub fn file_panel_view<S: 'static>(
         .w(6.0)
         .h_full()
         .cursor(Cursor::ResizeEw)
+        .center()
         .on_drag(move |s: &mut S, d: &mut Drag, _tx| match d.phase {
             Phase::Down => drag_act(s, FilePanelAction::SetResizing(true)),
-            Phase::Move => drag_act(s, FilePanelAction::ResizeDelta(-d.dx)),
+            Phase::Move => drag_act(s, FilePanelAction::ResizeWidth(start_w - d.dx)),
             Phase::Up => drag_act(s, FilePanelAction::SetResizing(false)),
-        });
+        })
+        .child(resize_bar);
     let panel = col()
         .grow(1.0)
         .min_w(0.0)
@@ -407,9 +433,9 @@ pub fn file_panel_view<S: 'static>(
         .child(tab_bar_view(store, active, tokens, on_action.clone()))
         .child(hline(tokens.line))
         .child(toolbar_view(store, active, tokens, ui, on_action))
-        .child(body.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }));
+        .child(body.grow(1.0).min_h(0.0).scroll_xy());
     el().key("file-panel-shell")
-        .w(store.prefs.file_panel_width)
+        .w(panel_width)
         .h_full()
         .fill(tokens.canvas)
         .role("complementary")
@@ -439,12 +465,15 @@ fn tab_bar_view<S: 'static>(
         let tab_btn = row()
             .role("tab")
             .checked(selected)
+            .min_w(0.0)
+            .shrink_by(1.0)
             .gap(6.0)
             .h(28.0)
             .pl(10.0)
             .pr(4.0)
             .center_y()
             .cursor(Cursor::Pointer)
+            .help(label.clone())
             .on_press(move |s: &mut S| act_s(s, FilePanelAction::SelectTab(tid_s.clone())))
             .child(
                 lbl(
@@ -460,6 +489,7 @@ fn tab_bar_view<S: 'static>(
             .role("button")
             .label("关闭标签")
             .size(20.0, 20.0)
+            .shrink_by(0.0)
             .mr(4.0)
             .radius(RADIUS_SM)
             .center()
@@ -473,6 +503,7 @@ fn tab_bar_view<S: 'static>(
                 .h(28.0)
                 .max_w(200.0)
                 .radius(RADIUS_MD)
+                .clip_rounded(RADIUS_MD)
                 .fill(if selected {
                     tokens.soft_fill
                 } else {
@@ -586,8 +617,14 @@ fn toolbar_view<S: 'static>(
                     move |s| act_o(s, FilePanelAction::OpenLocalPath { cwd: oc.clone(), path: op.clone() }),
                 ))
             };
-            bar.child(lbl(shown_path, 12.0, 400.0, 16.0, tokens.ink_faint).grow(1.0).min_w(0.0).truncate())
-                .child(actions)
+            bar.child(
+                lbl(shown_path, 12.0, 400.0, 16.0, tokens.ink_faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_head()
+                    .help(shown_path),
+            )
+            .child(actions)
         }
     }
 }
@@ -620,7 +657,7 @@ fn changed_files_body<S: 'static>(
         if !dir.is_empty() {
             path_row = path_row.child(lbl(format!("{dir}/"), 12.0, 400.0, 16.0, tokens.ink_faint).truncate());
         }
-        path_row = path_row.child(lbl(name, 12.5, 500.0, 16.0, tokens.ink).truncate());
+        path_row = path_row.child(lbl(name, 12.5, 500.0, 16.0, tokens.ink).truncate().shrink_by(0.0));
         let stats = if file.added > 0 || file.deleted > 0 {
             diff_counts_badge(file.added, file.deleted, false, tokens)
         } else {
@@ -645,6 +682,7 @@ fn changed_files_body<S: 'static>(
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(tokens.soft_fill)
+                .help(file.path.clone())
                 .on_hover_change(move |s: &mut S, over, _tx| {
                     if over {
                         act_p(s, FilePanelAction::PrefetchDiff(pp.clone()));
@@ -704,7 +742,12 @@ fn changed_files_body<S: 'static>(
                         .py(10.0)
                         .gap(8.0)
                         .center_y()
-                        .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink))
+                        .child(
+                            lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        )
                         .child(
                             el().role("button")
                                 .cursor(Cursor::Pointer)
@@ -918,14 +961,17 @@ pub fn edit_diff_view<S: 'static>(
         let name_el = match on_open_file {
             Some(cb) => el()
                 .role("button")
+                .min_w(0.0)
+                .shrink_by(1.0)
                 .cursor(Cursor::Pointer)
                 .px(6.0)
                 .py(2.0)
                 .radius(RADIUS_SM)
                 .hover_fill(tokens.soft_fill)
+                .help(path.to_owned())
                 .on_press(cb)
-                .child(lbl(filename, tokens.block_font_size, 400.0, 18.0, tokens.ink_soft)),
-            None => lbl(filename, tokens.block_font_size, 400.0, 18.0, tokens.ink_soft),
+                .child(lbl(filename, tokens.block_font_size, 400.0, 18.0, tokens.ink_soft).truncate()),
+            None => lbl(filename, tokens.block_font_size, 400.0, 18.0, tokens.ink_soft).truncate(),
         };
         let mut head = row().w_full().min_h(34.0).px(12.0).py(5.0).gap(10.0).center_y().child(name_el);
         if let Some(ref d) = cached {
@@ -944,12 +990,17 @@ pub fn edit_diff_view<S: 'static>(
         card = card.child(head).child(hline(tokens.line));
     }
     if let Some(d) = cached {
-        let mut body = col();
+        let mut body = col().min_w_frac(1.0);
         for (idx, hunk) in d.hunks.iter().enumerate() {
             let hunk_el = render_unified_hunk(hunk, tokens);
             if idx > 0 {
                 body = body.child(
-                    col().mt(5.0).pt(5.0).border_sides([1.0, 0.0, 0.0, 0.0], tokens.line).child(hunk_el),
+                    col()
+                        .w_full()
+                        .mt(5.0)
+                        .pt(5.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
+                        .child(hunk_el),
                 );
             } else {
                 body = body.child(hunk_el);
@@ -988,7 +1039,7 @@ pub fn edit_diff_view<S: 'static>(
 }
 
 fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
-    let mut out = col();
+    let mut out = col().min_w_frac(1.0);
     for line in lines {
         let (bg, bar, nc) = match line.kind {
             DiffLineKind::Added => (tokens.diff_added_bg, tokens.diff_added_bar, tokens.diff_added_ink),
@@ -999,6 +1050,7 @@ fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
         };
         out = out.child(
             row()
+                .w_full()
                 .min_h(DIFF_ROW_HEIGHT)
                 .fill(bg)
                 .center_y()
@@ -1060,10 +1112,11 @@ fn highlighted_line_mono(
 /// Syntax-highlighted code viewer matching `DocumentView.tsx::CodeView`.
 pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, kit: &Kit) -> El {
     let lines = cached_highlight_code(code, path_or_lang, tokens.dark, kit);
-    let mut out = col();
+    let mut out = col().min_w_frac(1.0);
     for (idx, (line, spans)) in lines.iter().enumerate() {
         out = out.child(
             row()
+                .w_full()
                 .min_h(CODE_ROW_HEIGHT)
                 .pr(16.0)
                 .center_y()

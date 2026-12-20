@@ -345,6 +345,7 @@ pub struct SettingsUi {
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
     pub skill_loading: bool,
+    pub skill_spin_sec: f32,
     pub skill_error: Option<String>,
     pub instructions_target: Option<String>,
     pub instructions_drafts: BTreeMap<String, TextEdit>,
@@ -388,6 +389,7 @@ impl Default for SettingsUi {
             selected_skill: None,
             skill_show_source: false,
             skill_loading: false,
+            skill_spin_sec: 0.0,
             skill_error: None,
             instructions_target: None,
             instructions_drafts: BTreeMap::new(),
@@ -429,6 +431,17 @@ impl SettingsUi {
                 self.instructions_saved = false;
             }
             active = true;
+        }
+        if self.skill_loading {
+            let step = if dt.is_finite() && dt > 0.0 {
+                (dt as f32).min(0.25)
+            } else {
+                0.0
+            };
+            self.skill_spin_sec = (self.skill_spin_sec + step) % 0.8;
+            active = true;
+        } else {
+            self.skill_spin_sec = 0.0;
         }
         active
     }
@@ -691,7 +704,12 @@ pub fn settings_modal_view<S: 'static>(
             item_el.hover_fill(tokens.soft_fill)
         });
     }
-    let nav_stack = el().w_full().child(slider_pill).child(nav);
+    let nav_stack = el()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(el().w_full().child(slider_pill).child(nav));
     let sidebar = col()
         .w(SETTINGS_SIDEBAR_WIDTH)
         .h_full()
@@ -797,6 +815,7 @@ pub fn settings_modal_view<S: 'static>(
             mf,
             proto,
             sub_p,
+            viewport_size,
             tokens,
             kit,
             on_action.clone(),
@@ -810,6 +829,7 @@ pub fn settings_modal_view<S: 'static>(
             &ui.discovered_picked,
             existing,
             sub_p,
+            viewport_size,
             tokens,
             kit,
             on_action.clone(),
@@ -821,6 +841,7 @@ pub fn settings_modal_view<S: 'static>(
             ui.mcp_busy,
             ui.mcp_error.as_deref(),
             sub_p,
+            viewport_size,
             tokens,
             kit,
             on_action.clone(),
@@ -839,6 +860,7 @@ pub fn settings_modal_view<S: 'static>(
             busy,
             err,
             sub_p,
+            viewport_size,
             tokens,
             move |s: &mut S| c_act(s, SettingsAction::CancelRemoveProvider),
             move |s: &mut S| ok_act(s, SettingsAction::ConfirmRemoveProvider),
@@ -854,6 +876,7 @@ pub fn settings_modal_view<S: 'static>(
             ui.mcp_busy,
             ui.mcp_error.as_deref(),
             sub_p,
+            viewport_size,
             tokens,
             move |s: &mut S| c_act(s, SettingsAction::CancelRemoveMcp),
             move |s: &mut S| ok_act(s, SettingsAction::ConfirmRemoveMcp),
@@ -1009,7 +1032,8 @@ fn web_search_section_view<S: 'static>(
             })
             .on_edit_opt(move |s: &mut S| Some(&mut l_key(s).web_search_key))
             .build(kit)
-            .grow(1.0),
+            .grow(1.0)
+            .min_w(0.0),
     );
     if cred_ok {
         let tc = on_action.clone();
@@ -1032,7 +1056,7 @@ fn web_search_section_view<S: 'static>(
         .child(field_col("API 地址", url_in, tokens))
         .child(field_col("API 密钥", key_row, tokens));
     if let Some(err) = store.action_errors.get(ORIGIN_WEB_SEARCH) {
-        form = form.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap());
+        form = form.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let mut saved_el = row().gap(6.0).center_y();
     if ui.web_search_saved {
