@@ -64,7 +64,7 @@ pub(crate) enum BashCommand {
 
 impl BashArgs {
     pub(crate) fn validate(self) -> Result<BashCommand, ToolExecution> {
-        let yield_time_ms = self.yield_time_ms.unwrap_or(DEFAULT_WAIT_MS);
+        let yield_time_ms = self.yield_time_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
         let command = match self.task_action {
             Some(TaskAction::List) => {
                 if self.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
@@ -103,33 +103,25 @@ impl BashArgs {
         if self.timeout_ms.is_some_and(|ms| ms.get() > MAX_TIMEOUT_MS) {
             return Err(error_result(format!("timeout_ms must be at most {MAX_TIMEOUT_MS}")));
         }
-        if yield_time_ms > MAX_WAIT_MS {
-            return Err(error_result(format!("yield_time_ms must be between 0 and {MAX_WAIT_MS}")));
-        }
         Ok(command)
     }
 }
 
 pub(crate) fn spec() -> model::ToolDefinition {
-    #[cfg(windows)]
-    let shell_guidance = "Run a Bash command in workspace cwd (no leading `cd` needed; Git Bash on Windows; POSIX syntax; prefix `MSYS_NO_PATHCONV=1` for Windows `/flag` args; non-interactive). On Windows, native python/node cannot open POSIX `/tmp/...` paths—use relative scratch paths or `$TMP`.";
-    #[cfg(not(windows))]
-    let shell_guidance =
-        "Run a Bash command in workspace cwd (no leading `cd` needed; POSIX bash; non-interactive).";
     model::ToolDefinition {
         name: BuiltinToolName::Bash.as_str().to_string(),
         description: format!(
-            "{shell_guidance} Chain independent inspection, build/test, or cleanup commands with `&&` in one call instead of multiple turns. Output over {} keeps head/tail and saves full output to disk. Verify paths and guard vars (`${{VAR:?}}`) before deleting/moving. If running past `yield_time_ms` (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns a `task_id` and notifies via `<background-task>` on completion (do not poll; manage tasks with `task_action`).",
+            "Run a non-interactive Bash command in workspace cwd. Output over {} keeps head/tail and saves full output to disk. Past `yield_time_ms` (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns a `task_id` and notifies via `<background-task>` on completion (manage via `task_action`).",
             crate::tools::registry::command_cap_summary()
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Bash command to run (required unless task_action is set)" },
-                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "description": "Optional timeout in ms" },
+                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "description": "Timeout in ms" },
                 "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS, "description": "Wait ms before backgrounding (0 = immediate)" },
-                "task_action": { "type": "string", "enum": ["list", "output", "stop"], "description": "Manage background tasks instead of running a command" },
-                "task_id": { "type": "string", "description": "Background task ID for task_action 'output' or 'stop'" }
+                "task_action": { "type": "string", "enum": ["list", "output", "stop"], "description": "Background task action" },
+                "task_id": { "type": "string", "description": "Task ID for 'output' or 'stop'" }
             },
             "additionalProperties": false
         }),

@@ -24,6 +24,10 @@ pub(crate) struct GlobArgs {
     pub(crate) pattern: String,
     pub(crate) path: Option<String>,
     pub(crate) limit: Option<u64>,
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
+    pub(crate) include_ignored: bool,
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
+    pub(crate) include_hidden: bool,
 }
 
 impl GlobArgs {
@@ -42,7 +46,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Glob.as_str().to_string(),
         description: format!(
-            "Find workspace files by glob, respecting .gitignore and skipping hidden dirs (e.g. .github/) unless targeted (newest first; capped at {DEFAULT_GLOB_LIMIT} paths / {}KB).",
+            "Find workspace files by glob, respecting .gitignore and skipping hidden dirs unless targeted (newest first; capped at {DEFAULT_GLOB_LIMIT} paths / {}KB).",
             default_max_kb()
         ),
         parameters_schema: json!({
@@ -50,7 +54,9 @@ pub(crate) fn spec() -> model::ToolDefinition {
             "properties": {
                 "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', 'src/**/*.ts')" },
                 "path": { "type": "string", "description": "Directory (default workspace root)" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GLOB_LIMIT, "description": format!("Max paths (default {DEFAULT_GLOB_LIMIT})") }
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GLOB_LIMIT, "default": DEFAULT_GLOB_LIMIT, "description": "Max paths" },
+                "include_ignored": { "type": "boolean", "default": false, "description": "Include gitignored files" },
+                "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files/dirs" }
             },
             "required": ["pattern"],
             "additionalProperties": false
@@ -161,11 +167,18 @@ pub(super) fn format_display_path(path: &Path, cwd: &Path) -> String {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct WalkOptions {
+    pub(super) include_ignored: bool,
+    pub(super) include_hidden: bool,
+}
+
 /// Visits the regular files under `root` that `glob` accepts on parallel walker threads until cancelled or stopped,
-/// respecting ignore files and skipping `.git` and hidden entries unless the glob targets them.
+/// respecting ignore files and skipping `.git` and hidden entries unless opted in or targeted by the glob.
 pub(super) fn walk_files<'s, V>(
     root: &'s Path,
     glob: Option<&'s CompiledGlob>,
+    options: WalkOptions,
     signal: &'s CancellationToken,
     stop: &'s AtomicBool,
     mut visitor: impl FnMut() -> V,
@@ -173,13 +186,15 @@ pub(super) fn walk_files<'s, V>(
     V: FnMut(&ignore::DirEntry) -> WalkState + Send + 's,
 {
     let prefix = glob.map_or_else(Vec::new, |glob| glob.static_prefix.clone());
+    let show_hidden = options.include_hidden || glob.is_some_and(|glob| glob.include_hidden);
+    let respect_ignore = !options.include_ignored;
     WalkBuilder::new(root)
-        .hidden(!glob.is_some_and(|glob| glob.include_hidden))
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
+        .hidden(!show_hidden)
+        .git_ignore(respect_ignore)
+        .git_global(respect_ignore)
+        .git_exclude(respect_ignore)
         .require_git(false)
-        .ignore(true)
+        .ignore(respect_ignore)
         .follow_links(false)
         .filter_entry(move |entry| {
             if is_git_dir_name(entry.file_name()) {
@@ -285,7 +300,11 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
     let collected = AtomicUsize::new(0);
     let hit_collect_cap = AtomicBool::new(false);
     let (matches, claimed, cap) = (&shared_matches, &collected, &hit_collect_cap);
-    walk_files(&search_root, Some(&compiled), signal, cap, || {
+    let walk_options = WalkOptions {
+        include_ignored: args.include_ignored,
+        include_hidden: args.include_hidden,
+    };
+    walk_files(&search_root, Some(&compiled), walk_options, signal, cap, || {
         let mut local = LocalMatches { shared: matches, buf: Vec::new() };
         move |entry: &ignore::DirEntry| {
             if !claim_slot(claimed, cap, MAX_COLLECT_MATCHES) {

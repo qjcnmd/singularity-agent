@@ -67,6 +67,24 @@ async fn stream_fault_recovery_and_truncation_invariants() {
         40,
         "max_tokens",
     )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(
+        None,
+        "RECOVERED_AFTER_TRUNCATION",
+        140,
+        0,
+        20,
+        "end_turn",
+    )));
+    for _ in 0..4 {
+        server.enqueue(ScriptedResponse::sse(messages_text_sse(
+            None,
+            "still truncated",
+            160,
+            0,
+            40,
+            "max_tokens",
+        )));
+    }
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
@@ -119,10 +137,23 @@ async fn stream_fault_recovery_and_truncation_invariants() {
 
     client.submit(&session_id, "trigger truncated tool").await;
     let settled5 = client.wait_settled(&session_id).await;
-    assert_eq!(settled5.pointer("/summary/status").and_then(Value::as_str), Some("failed"));
+    assert_eq!(settled5.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
     assert!(
         !env.workspace.join("should_not_exist.txt").exists(),
         "truncated tool call must never execute side effects"
+    );
+    let read5 = client.read_session(&session_id).await;
+    assert!(
+        read5.to_string().contains("RECOVERED_AFTER_TRUNCATION"),
+        "single max_tokens truncation should auto-continue and recover"
+    );
+
+    client.submit(&session_id, "trigger repeated truncation").await;
+    let settled6 = client.wait_settled(&session_id).await;
+    assert_eq!(
+        settled6.pointer("/summary/status").and_then(Value::as_str),
+        Some("failed"),
+        "repeated max_tokens beyond continuation cap must fail cleanly"
     );
 
     client.shutdown().await;

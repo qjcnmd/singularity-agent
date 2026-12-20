@@ -85,15 +85,21 @@ async fn write_and_tool_validation_contracts() {
     let ui = &updated.display().expect("ui").output;
     assert!(ui.contains("-beta") && ui.contains("+gamma"));
 
-    // Untracked binary file must propagate honest binary error, not lie "read the file first".
+    // Untracked existing files (including binary files) can be overwritten directly without prior read.
     std::fs::write(tmp.0.join("bin.dat"), b"abc\0def").expect("write bin");
     let Ok(DispatchedTool::Worker(WorkerTool::Write(bin_args))) =
         reg.preflight("write", &json!({ "path": "bin.dat", "content": "replacement\n" }))
     else {
         panic!("bin write preflight");
     };
-    let bin_err = write::execute(bin_args, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
-    assert!(bin_err.is_error() && !bin_err.content().contains("read the file first"));
+    let bin_res = write::execute(bin_args, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
+    assert!(!bin_res.is_error(), "untracked overwrite should succeed: {}", bin_res.content());
+    assert_eq!(std::fs::read_to_string(tmp.0.join("bin.dat")).expect("read replaced"), "replacement\n");
+
+    // Tracked files modified externally on disk are still rejected to prevent clobbering concurrent edits.
+    std::fs::write(tmp.0.join("note.txt"), "external modification with different length\n").expect("ext mod");
+    let conflict = run_write("stale overwrite\n").await;
+    assert!(conflict.is_error() && conflict.content().contains("changed on disk"));
 
     // Typed BashCommand validation & null-tolerance on grep / ask_user_question.
     assert!(matches!(
@@ -109,7 +115,12 @@ async fn write_and_tool_validation_contracts() {
         Ok(DispatchedTool::Worker(WorkerTool::Bash(bash::BashCommand::StopTask { .. })))
     ));
     assert!(reg.preflight("bash", &json!({ "task_action": "output" })).is_err());
-    assert!(reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_001 })).is_err());
+    let Ok(DispatchedTool::Worker(WorkerTool::Bash(bash::BashCommand::Run(clamped)))) =
+        reg.preflight("bash", &json!({ "command": "x", "yield_time_ms": 120_001 }))
+    else {
+        panic!("oversized yield_time_ms should clamp instead of rejecting");
+    };
+    assert_eq!(clamped.yield_time_ms, 120_000);
     assert!(reg.preflight("bash", &json!({ "command": "x", "description": "removed" })).is_err());
 
     let Ok(DispatchedTool::Worker(WorkerTool::Grep(args))) = reg.preflight(
@@ -127,16 +138,16 @@ async fn write_and_tool_validation_contracts() {
     };
     assert!(q.questions[0].options.is_empty() && !q.questions[0].multi_select);
 
-    // Compact MCP schema strips metadata keys while keeping property names and defaults.
+    // Compact MCP schema strips metadata keys when >16KB while keeping property names, defaults, and valid JSON.
     let mut props = Map::new();
     props.insert(
         "title".into(),
         json!({ "type": "string", "title": "Verbose Title", "default": { "title": "keep_default" } }),
     );
-    for idx in 0..45 {
+    for idx in 0..160 {
         props.insert(
             format!("field_{idx}"),
-            json!({ "type": "string", "title": format!("Verbose Title {idx}"), "description": "desc ".repeat(10) }),
+            json!({ "type": "string", "title": format!("Verbose Title {idx}"), "description": "desc ".repeat(12) }),
         );
     }
     let schema: Map<String, Value> = serde_json::from_value(json!({
@@ -150,10 +161,81 @@ async fn write_and_tool_validation_contracts() {
     let schema_body = compacted.split("Input schema:\n").nth(1).expect("compacted body");
     assert!(schema_body.len() < raw_len && !schema_body.contains('\n'));
     assert!(
+        serde_json::from_str::<Value>(schema_body).is_ok(),
+        "compacted schema must remain valid JSON"
+    );
+    assert!(
         schema_body.contains("\"title\":")
             && schema_body.contains("keep_default")
             && !schema_body.contains("Verbose Title")
             && !schema_body.contains("DropDefTitle")
+    );
+
+    // Even when a huge schema exceeds 16KB after stripping descriptions, output remains valid JSON (never sliced).
+    let mut huge_props = Map::new();
+    for idx in 0..600 {
+        huge_props.insert(
+            format!("very_long_property_name_{idx:04}"),
+            json!({ "type": "string", "description": "d".repeat(40) }),
+        );
+    }
+    let huge_schema: Map<String, Value> = serde_json::from_value(json!({
+        "type": "object",
+        "properties": huge_props
+    }))
+    .expect("huge schema");
+    let huge_section = mcp::format_schema_section("huge", "desc", &huge_schema);
+    let huge_body = huge_section.split("Input schema:\n").nth(1).expect("huge body");
+    assert!(serde_json::from_str::<Value>(huge_body).is_ok(), "oversized schema must stay valid JSON");
+
+    // glob and grep respect .gitignore and skip hidden files by default, and expose opt-in include_ignored/include_hidden.
+    let mut search_reg = registry();
+    search_reg.enable_static(BuiltinToolName::Glob);
+    std::fs::write(tmp.0.join(".gitignore"), "ignored.rs\n").expect("write gitignore");
+    std::fs::write(tmp.0.join("visible.rs"), "needle_token\n").expect("write visible");
+    std::fs::write(tmp.0.join("ignored.rs"), "needle_token\n").expect("write ignored");
+    std::fs::create_dir_all(tmp.0.join(".secret")).expect("mkdir .secret");
+    std::fs::write(tmp.0.join(".secret").join("hidden.rs"), "needle_token\n").expect("write hidden");
+
+    let run_glob = |args: Value| {
+        let Ok(DispatchedTool::Worker(WorkerTool::Glob(parsed))) = search_reg.preflight("glob", &args) else {
+            panic!("glob preflight");
+        };
+        glob::execute(&parsed, &tmp.0, &sig).content().to_owned()
+    };
+    let default_glob = run_glob(json!({ "pattern": "*.rs" }));
+    assert!(
+        default_glob.contains("visible.rs")
+            && !default_glob.contains("ignored.rs")
+            && !default_glob.contains("hidden.rs")
+    );
+    let ignored_glob = run_glob(json!({ "pattern": "*.rs", "include_ignored": true }));
+    assert!(ignored_glob.contains("ignored.rs") && !ignored_glob.contains("hidden.rs"));
+    let hidden_glob = run_glob(json!({ "pattern": "*.rs", "include_hidden": true }));
+    assert!(hidden_glob.contains("hidden.rs") && !hidden_glob.contains("ignored.rs"));
+
+    let run_grep = |args: Value| {
+        let Ok(DispatchedTool::Worker(WorkerTool::Grep(parsed))) = search_reg.preflight("grep", &args) else {
+            panic!("grep preflight");
+        };
+        grep::execute(&parsed, &tmp.0, &sig).content().to_owned()
+    };
+    let default_grep = run_grep(json!({ "pattern": "needle_token", "output_mode": "files_with_matches" }));
+    assert!(
+        default_grep.contains("visible.rs")
+            && !default_grep.contains("ignored.rs")
+            && !default_grep.contains("hidden.rs")
+    );
+    let both_grep = run_grep(json!({
+        "pattern": "needle_token",
+        "output_mode": "files_with_matches",
+        "include_ignored": true,
+        "include_hidden": true
+    }));
+    assert!(
+        both_grep.contains("visible.rs")
+            && both_grep.contains("ignored.rs")
+            && both_grep.contains("hidden.rs")
     );
 }
 
@@ -163,7 +245,6 @@ enum TrackerOp {
     FullRead,
     EditFile { suffix: u8 },
     ExternalModify { suffix: u8 },
-    Clear,
 }
 
 proptest! {
@@ -255,7 +336,6 @@ proptest! {
                 Just(TrackerOp::FullRead),
                 (1u8..=99).prop_map(|suffix| TrackerOp::EditFile { suffix }),
                 (100u8..=199).prop_map(|suffix| TrackerOp::ExternalModify { suffix }),
-                Just(TrackerOp::Clear),
             ],
             1..=16,
         ),
@@ -282,42 +362,25 @@ proptest! {
 
         // Reference model state.
         let mut tracked = false;
-        let mut disk_changed_since_track = false;
-        let mut known_spans: Vec<(usize, usize)> = Vec::new();
-        let mut has_snapshot = false;
-        let mut snapshot_stale = false;
 
         for op in ops {
             match op {
                 TrackerOp::ReadSpan { start, len } => {
-                    let end = (start + len - 1).min(35);
                     let Ok(DispatchedTool::Worker(WorkerTool::Read(args))) =
                         reg.preflight("read", &json!({ "path": "tracked.txt", "offset": start, "limit": len }))
                     else {
                         panic!("read preflight");
                     };
-                    let was_covered = !disk_changed_since_track
-                        && known_spans.iter().any(|&(s, e)| start >= s && end <= e);
-                    let meta = std::fs::metadata(&canonical).expect("meta");
-                    prop_assert_eq!(tracker.is_span_in_context(&key, &meta, start, end), was_covered);
                     let res = read::execute(&args, &tmp.0, &tracker, &sig);
                     prop_assert!(!res.is_error(), "read failed: {}", res.content());
-                    let expected_dedup = was_covered && (end - start + 1) >= 10;
-                    if expected_dedup {
-                        prop_assert!(
-                            res.content().contains("Already in context"),
-                            "expected dedup for covered span {start}-{end}, got: {}",
-                            res.content()
-                        );
-                    } else if !was_covered {
-                        prop_assert!(!res.content().contains("Already in context"));
-                        if disk_changed_since_track {
-                            known_spans.clear();
-                        }
-                        tracked = true;
-                        disk_changed_since_track = false;
-                        known_spans.push((start, end));
-                    }
+                    prop_assert!(
+                        res.content().contains(&format!("{start}| row {start:02}")),
+                        "read must always return requested lines verbatim, got: {}",
+                        res.content()
+                    );
+                    tracked = true;
+                    let meta = std::fs::metadata(&canonical).expect("meta");
+                    prop_assert_eq!(tracker.check_status(&key, &meta), super::file_ops::FileTrackStatus::Unchanged);
                 }
                 TrackerOp::FullRead => {
                     let Ok(DispatchedTool::Worker(WorkerTool::Read(args))) =
@@ -325,29 +388,16 @@ proptest! {
                     else {
                         panic!("full read preflight");
                     };
-                    let was_covered = !disk_changed_since_track
-                        && known_spans.iter().any(|&(s, e)| 1 >= s && 35 <= e);
                     let res = read::execute(&args, &tmp.0, &tracker, &sig);
                     prop_assert!(!res.is_error(), "full read failed: {}", res.content());
-                    if was_covered {
-                        prop_assert!(res.content().contains("Already in context"));
-                    } else {
-                        if has_snapshot && snapshot_stale {
-                            prop_assert!(
-                                res.content().contains("Re-read diff") || res.content().contains("1| row 01"),
-                                "expected diff or full body on stale snapshot: {}",
-                                res.content()
-                            );
-                        }
-                        if disk_changed_since_track {
-                            known_spans.clear();
-                        }
-                        tracked = true;
-                        disk_changed_since_track = false;
-                        known_spans.push((1, 35));
-                        has_snapshot = true;
-                        snapshot_stale = false;
-                    }
+                    prop_assert!(
+                        res.content().contains("1| row 01"),
+                        "full read must always return file contents verbatim, got: {}",
+                        res.content()
+                    );
+                    tracked = true;
+                    let meta = std::fs::metadata(&canonical).expect("meta");
+                    prop_assert_eq!(tracker.check_status(&key, &meta), super::file_ops::FileTrackStatus::Unchanged);
                 }
                 TrackerOp::EditFile { suffix } => {
                     // Change file size so FileStamp strictly changes even within the same NTFS mtime tick.
@@ -355,13 +405,8 @@ proptest! {
                     current_body = render_body(suffix, extra_len);
                     std::fs::write(&path, &current_body).expect("write edit");
                     let meta = std::fs::metadata(&canonical).expect("meta");
-                    tracker.record_edit(key.clone(), &meta);
+                    tracker.record_metadata(key.clone(), &meta);
                     tracked = true;
-                    disk_changed_since_track = false;
-                    known_spans.clear();
-                    if has_snapshot {
-                        snapshot_stale = true;
-                    }
                     prop_assert_eq!(tracker.check_status(&key, &meta), super::file_ops::FileTrackStatus::Unchanged);
                 }
                 TrackerOp::ExternalModify { suffix } => {
@@ -370,10 +415,6 @@ proptest! {
                     std::fs::write(&path, &current_body).expect("write external");
                     let meta = std::fs::metadata(&canonical).expect("meta");
                     if tracked {
-                        disk_changed_since_track = true;
-                        if has_snapshot {
-                            snapshot_stale = true;
-                        }
                         prop_assert_eq!(
                             tracker.check_status(&key, &meta),
                             super::file_ops::FileTrackStatus::ChangedOnDisk
@@ -382,20 +423,6 @@ proptest! {
                         prop_assert_eq!(
                             tracker.check_status(&key, &meta),
                             super::file_ops::FileTrackStatus::Untracked
-                        );
-                    }
-                }
-                TrackerOp::Clear => {
-                    tracker.clear();
-                    known_spans.clear();
-                    has_snapshot = false;
-                    snapshot_stale = false;
-                    let meta = std::fs::metadata(&canonical).expect("meta");
-                    if tracked && !disk_changed_since_track {
-                        // Clear must preserve disk stamp so unchanged files stay Unchanged.
-                        prop_assert_eq!(
-                            tracker.check_status(&key, &meta),
-                            super::file_ops::FileTrackStatus::Unchanged
                         );
                     }
                 }

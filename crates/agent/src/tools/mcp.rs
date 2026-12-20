@@ -28,16 +28,17 @@ pub(crate) struct McpCallArgs {
 pub(crate) fn schema_spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::McpSchema.as_str().into(),
-        description: "Inspect the full description and JSON input schema of one or more specific MCP tools on a server before invoking them via mcp_call. Only request the tools you need.".into(),
+        description: "Inspect the full description and JSON input schema of specific MCP tools on a server."
+            .into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "server": { "type": "string", "description": "MCP server ID from the developer instructions" },
+                "server": { "type": "string", "description": "MCP server ID" },
                 "tools": {
                     "type": "array",
                     "minItems": 1,
                     "items": { "type": "string" },
-                    "description": "One or more specific tool names exposed by that MCP server"
+                    "description": "Tool names on that server"
                 }
             },
             "required": ["server", "tools"],
@@ -49,13 +50,13 @@ pub(crate) fn schema_spec() -> model::ToolDefinition {
 pub(crate) fn call_spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::McpCall.as_str().into(),
-        description: "Invoke an MCP tool by server ID and tool name. Call mcp_schema first if the tool takes arguments whose schema you have not yet inspected; tools marked (no args) can be called directly.".into(),
+        description: "Invoke an MCP tool by server ID and tool name. Call mcp_schema first for tools taking arguments; tools marked (no args) can be called directly.".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "server": { "type": "string", "description": "MCP server ID" },
-                "tool": { "type": "string", "description": "Tool name exposed by that MCP server" },
-                "arguments": { "type": "object", "description": "JSON object arguments matching the tool input schema (omit or pass {} if the tool takes no arguments)" }
+                "tool": { "type": "string", "description": "Tool name" },
+                "arguments": { "type": "object", "description": "JSON arguments matching the tool schema" }
             },
             "required": ["server", "tool"],
             "additionalProperties": false
@@ -94,7 +95,7 @@ pub(crate) fn lookup_tools(
     Ok(resolved)
 }
 
-const MAX_MCP_SCHEMA_BYTES: usize = 5_000;
+const MAX_MCP_SCHEMA_BYTES: usize = 16_000;
 const COMPACT_SCHEMA_DESC_CHARS: usize = 120;
 const SCHEMA_MAP_KEYS: &[&str] = &[
     "properties",
@@ -212,23 +213,17 @@ fn serialize_bounded_schema(schema: &Map<String, Value>) -> String {
         len: 0,
         limit: MAX_MCP_SCHEMA_BYTES,
     };
-    let orig_len = match writer.encode_if_fits(schema) {
-        Ok(s) => return s,
-        Err(len) => len,
-    };
+    if let Ok(s) = writer.encode_if_fits(schema) {
+        return s;
+    }
     let mut val = Value::Object(schema.clone());
     compact_schema_value(&mut val, true, false);
     if let Ok(s) = writer.encode_if_fits(&val) {
         return s;
     }
     compact_schema_value(&mut val, false, true);
-    let pass2 = serde_json::to_string(&val).expect("stripped schema is JSON");
-    if pass2.len() <= MAX_MCP_SCHEMA_BYTES {
-        return pass2;
-    }
-    let suffix = format!("… [schema truncated from {orig_len} bytes]");
-    let cut = pass2.floor_char_boundary(MAX_MCP_SCHEMA_BYTES.saturating_sub(suffix.len()));
-    format!("{}{suffix}", &pass2[..cut])
+    // Keep valid JSON even above MAX_MCP_SCHEMA_BYTES; execute_schema bounds display and spills the full schema to disk.
+    serde_json::to_string(&val).expect("stripped schema is JSON")
 }
 
 pub(super) fn format_schema_section(name: &str, description: &str, schema: &Map<String, Value>) -> String {
@@ -279,7 +274,7 @@ pub(super) async fn execute(
                     match InputImage::from_base64(format!("{}.image", tool.name), &data) {
                         Ok(image) => execution.push_image(image),
                         Err(error) => {
-                            execution.append_content(&format!("\n\nMCP 图片无效：{error}"));
+                            execution.append_content(&format!("\n\nInvalid MCP image: {error}"));
                             execution.mark_error();
                         }
                     }

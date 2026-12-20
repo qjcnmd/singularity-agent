@@ -27,24 +27,23 @@ impl TodoArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Todo.as_str().to_string(),
-        description: "Maintain a concise checklist for complex multi-step tasks (3+ steps); skip it for simple or single-step work. Each call replaces the full list; pass [] to clear it. Keep at most one item in_progress at a time, and mark an item completed only when its work is actually done and verified.".to_string(),
+        description: "Maintain a checklist for multi-step tasks (3+ steps). Each call replaces the full list ([] clears); at most one item may be in_progress.".to_string(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "Full updated list of todo items; pass [] to clear the list",
+                    "description": "Full checklist",
                     "items": {
                         "type": "object",
                         "properties": {
                             "content": {
                                 "type": "string",
-                                "description": "Concise task description"
+                                "description": "Task description"
                             },
                             "status": {
                                 "type": "string",
-                                "enum": ["pending", "in_progress", "completed"],
-                                "description": "Item state: pending, in_progress, or completed"
+                                "enum": ["pending", "in_progress", "completed"]
                             }
                         },
                         "required": ["content", "status"],

@@ -85,7 +85,7 @@ pub(crate) struct Replacement {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Edit.as_str().into(),
-        description: "Apply targeted atomic replacements to an existing UTF-8 text file (preserves CRLF/LF and BOM). Read the file first unless old_text uniquely matches >=2 non-empty lines or >=40 chars; omit `1| ` line-number prefixes. Each old_text must match uniquely (or set replace_all=true); combine all non-overlapping edits to the same file in one call; issue edits to disjoint files in parallel.".into(),
+        description: "Apply atomic text replacements to an existing UTF-8 file (preserves CRLF/LF and BOM). Read the file first unless old_text uniquely matches >=2 non-empty lines or >=40 chars; omit `1| ` line-number prefixes. Each old_text must match uniquely unless replace_all is true.".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
@@ -97,9 +97,9 @@ pub(crate) fn spec() -> model::ToolDefinition {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace (no line-number prefixes)" },
+                            "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace" },
                             "new_text": { "type": "string", "description": "Replacement text (empty deletes)" },
-                            "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences (default false)" }
+                            "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences" }
                         },
                         "required": ["old_text", "new_text"],
                         "additionalProperties": false
@@ -196,7 +196,7 @@ fn execute_locked(
     app_core::write_bytes_atomic(&target, updated.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", args.path))?;
     if let Ok(updated_meta) = std::fs::metadata(&target) {
-        file_reads.record_edit(key, &updated_meta);
+        file_reads.record_metadata(key, &updated_meta);
     }
     Ok(format_diff_result("Edited", &args.path, &view, &updated, used_fuzzy))
 }

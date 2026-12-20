@@ -3,7 +3,11 @@ use super::{Agent, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
 use crate::tools::{DispatchedTool, ToolConcurrency, ToolExecution, error_result};
 use model::ModelToolCall;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -33,32 +37,31 @@ impl DispatchPlan {
     }
 }
 
+pub(super) fn select_next_ready_index<'a>(
+    candidates: impl IntoIterator<Item = &'a ToolConcurrency>,
+    in_flight: &[&ToolConcurrency],
+) -> Option<usize> {
+    let mut waiting: Vec<&ToolConcurrency> = Vec::new();
+    for (index, conc) in candidates.into_iter().enumerate() {
+        if in_flight.iter().all(|active| active.is_compatible_with(conc))
+            && waiting.iter().all(|prev| prev.is_compatible_with(conc))
+        {
+            return Some(index);
+        }
+        if matches!(conc, ToolConcurrency::GlobalBarrier) {
+            break;
+        }
+        waiting.push(conc);
+    }
+    None
+}
+
+#[cfg(test)]
 pub(super) fn can_start_tool(
     next: &ToolConcurrency,
     in_flight: &HashMap<tokio::task::Id, (String, String, ToolConcurrency)>,
 ) -> bool {
-    if in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::GlobalBarrier)) {
-        return false;
-    }
-    match next {
-        ToolConcurrency::GlobalBarrier => in_flight.is_empty(),
-        ToolConcurrency::Parallel => true,
-        ToolConcurrency::PathRead(path) => !in_flight.values().any(
-            |(_, _, active)| matches!(active, ToolConcurrency::PathWrite(write_path) if write_path == path),
-        ),
-        ToolConcurrency::WorkspaceRead => {
-            !in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::PathWrite(_)))
-        }
-        ToolConcurrency::Serial => {
-            !in_flight.values().any(|(_, _, active)| matches!(active, ToolConcurrency::Serial))
-        }
-        ToolConcurrency::PathWrite(path) => !in_flight.values().any(|(_, _, active)| match active {
-            ToolConcurrency::PathRead(read_path) => read_path == path,
-            ToolConcurrency::WorkspaceRead => true,
-            ToolConcurrency::PathWrite(write_path) => write_path == path,
-            ToolConcurrency::Parallel | ToolConcurrency::Serial | ToolConcurrency::GlobalBarrier => false,
-        }),
-    }
+    in_flight.values().all(|(_, _, active)| active.is_compatible_with(next))
 }
 
 fn plan_next_tool(
@@ -131,7 +134,7 @@ impl Agent {
             .session
             .read_async(|data| (data.cwd().to_path_buf(), data.output_directory()))
             .await;
-        let mut pending = tool_calls
+        let mut pending: VecDeque<_> = tool_calls
             .into_iter()
             .enumerate()
             .map(|(index, call)| {
@@ -144,7 +147,7 @@ impl Agent {
                 };
                 (crate::session::tool_item_id(assistant_result_entry_id, index), call, tool)
             })
-            .peekable();
+            .collect();
         let mut workers = JoinSet::new();
         let mut in_flight: HashMap<tokio::task::Id, (String, String, ToolConcurrency)> = HashMap::new();
         let (progress, mut updates) = mpsc::channel::<(String, String)>(32);
@@ -153,12 +156,18 @@ impl Agent {
         let mut barrier = BatchBarrier::None;
         loop {
             while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
-                let Some((_, _, next)) = pending.peek() else { break };
-                let plan = plan_next_tool(next, &cwd, signal.is_cancelled(), barrier);
-                if !can_start_tool(plan.concurrency(), &in_flight) {
+                let plans: Vec<DispatchPlan> = pending
+                    .iter()
+                    .map(|(_, _, candidate)| plan_next_tool(candidate, &cwd, signal.is_cancelled(), barrier))
+                    .collect();
+                let active: Vec<&ToolConcurrency> = in_flight.values().map(|(_, _, conc)| conc).collect();
+                let Some(index) =
+                    select_next_ready_index(plans.iter().map(DispatchPlan::concurrency), &active)
+                else {
                     break;
-                }
-                let (item_id, call, tool) = pending.next().expect("pending tool exists");
+                };
+                let plan = plans.into_iter().nth(index).expect("chosen plan exists");
+                let (item_id, call, tool) = pending.remove(index).expect("chosen pending tool exists");
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: protocol::HistoryItem::Tool {
                         id: item_id.clone(),

@@ -10,7 +10,7 @@ use protocol::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::dispatch::can_start_tool;
+use super::dispatch::{can_start_tool, select_next_ready_index};
 use super::modules::{ModuleInputs, assemble};
 use super::{
     AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
@@ -65,6 +65,30 @@ async fn can_start_tool_pairwise_compatibility_is_symmetric() {
             assert_eq!(ab, pairwise_compatible(class_a, class_b));
         }
     }
+}
+
+#[test]
+fn out_of_order_scheduler_avoids_hol_blocking_while_preserving_causality() {
+    let write_a = ToolConcurrency::PathWrite("a".into());
+    let write_b = ToolConcurrency::PathWrite("b".into());
+    let read_a = ToolConcurrency::PathRead("a".into());
+    let read_b = ToolConcurrency::PathRead("b".into());
+    let ws_read = ToolConcurrency::WorkspaceRead;
+    let barrier = ToolConcurrency::GlobalBarrier;
+    let parallel = ToolConcurrency::Parallel;
+
+    // [PathRead(a), PathRead(b)] while PathWrite(a) is in flight -> PathRead(b) skips head-of-line block.
+    assert_eq!(select_next_ready_index([&read_a, &read_b], &[&write_a]), Some(1));
+    // [PathWrite(a), PathRead(a)] while PathRead(a) is in flight -> second PathRead(a) must NOT jump ahead of PathWrite(a).
+    assert_eq!(select_next_ready_index([&write_a, &read_a], &[&read_a]), None);
+    // [PathWrite(a), PathWrite(b)] while PathRead(a) is in flight -> independent PathWrite(b) can run.
+    assert_eq!(select_next_ready_index([&write_a, &write_b], &[&read_a]), Some(1));
+    // [WorkspaceRead, PathRead(b)] while PathWrite(a) is in flight -> PathRead(b) can run without waiting on grep.
+    assert_eq!(select_next_ready_index([&ws_read, &read_b], &[&write_a]), Some(1));
+    // [WorkspaceRead, PathWrite(b)] while PathWrite(a) is in flight -> PathWrite(b) must NOT jump ahead of WorkspaceRead.
+    assert_eq!(select_next_ready_index([&ws_read, &write_b], &[&write_a]), None);
+    // [GlobalBarrier, Parallel] while PathRead(a) is in flight -> nothing jumps past GlobalBarrier.
+    assert_eq!(select_next_ready_index([&barrier, &parallel], &[&read_a]), None);
 }
 
 struct TempDir(PathBuf);

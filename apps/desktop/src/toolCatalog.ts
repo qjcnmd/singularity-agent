@@ -112,6 +112,15 @@ const TOOL_CATALOG: Record<BuiltinToolName, ToolSpec> = {
       return firstLine(description || command || taskAction)
     },
   },
+  code_exec: {
+    title: '编排脚本',
+    icon: 'terminal',
+    activityCategory: 'bash',
+    mutatesWorkspace: true,
+    specialOutput: 'command',
+    argument: textField('code'),
+    summary: input => (typeof input.code === 'string' ? firstLine(input.code) : ''),
+  },
   read: {
     title: '读取文件',
     icon: 'file',

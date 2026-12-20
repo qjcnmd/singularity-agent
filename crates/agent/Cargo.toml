@@ -27,6 +27,7 @@ base64 = "0.22"
 vte = { version = "0.15", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 similar = "3.2.1"
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 globset.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true

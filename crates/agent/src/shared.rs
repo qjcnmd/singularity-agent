@@ -16,6 +16,7 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
             BuiltinToolName::Read
             | BuiltinToolName::Edit
             | BuiltinToolName::Bash
+            | BuiltinToolName::CodeExec
             | BuiltinToolName::Skill
             | BuiltinToolName::WebSearch
             | BuiltinToolName::WebFetch

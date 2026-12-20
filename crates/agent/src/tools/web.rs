@@ -11,12 +11,12 @@ use super::registry::ToolDisplay;
 use super::{ToolExecution, error_result};
 use protocol::BuiltinToolName;
 
-const MAX_QUERY_CHARS: usize = 128;
+const MAX_QUERY_CHARS: usize = 512;
 const DEFAULT_SEARCH_COUNT: u8 = 10;
 const MIN_SEARCH_COUNT: u8 = 1;
 const MAX_SEARCH_COUNT: u8 = 50;
-const WEB_SEARCH_MODEL_MAX_BYTES: usize = 8 * 1024;
-const WEB_FETCH_MODEL_MAX_BYTES: usize = 12 * 1024;
+const WEB_SEARCH_MODEL_MAX_BYTES: usize = 24 * 1024;
+const WEB_FETCH_MODEL_MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +25,7 @@ pub(crate) struct WebSearchArgs {
     #[serde(default)]
     count: Option<u8>,
     #[serde(default)]
-    ori_question: Option<String>,
+    original_question: Option<String>,
 }
 
 impl WebSearchArgs {
@@ -44,14 +44,14 @@ impl WebSearchArgs {
                 "invalid tool arguments: count must be between {MIN_SEARCH_COUNT} and {MAX_SEARCH_COUNT}"
             )));
         }
-        let ori_question = match self.ori_question {
+        let original_question = match self.original_question {
             Some(value) => {
                 let trimmed = value.trim().to_string();
                 if trimmed.is_empty() {
                     None
                 } else if trimmed.chars().count() > MAX_QUERY_CHARS {
                     return Err(error_result(format!(
-                        "invalid tool arguments: ori_question must be at most {MAX_QUERY_CHARS} characters"
+                        "invalid tool arguments: original_question must be at most {MAX_QUERY_CHARS} characters"
                     )));
                 } else {
                     Some(trimmed)
@@ -59,7 +59,11 @@ impl WebSearchArgs {
             }
             None => None,
         };
-        Ok(Self { query, count: self.count, ori_question })
+        Ok(Self {
+            query,
+            count: self.count,
+            original_question,
+        })
     }
 }
 
@@ -120,23 +124,24 @@ struct FetchResponse {
 pub(crate) fn search_spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::WebSearch.as_str().into(),
-        description: "Search the web for up-to-date documentation, APIs, issues, and facts. Returns ranked titles, URLs, and summaries. Call web_fetch on a specific URL when you need the full page.".into(),
+        description: "Search the web and return ranked titles, URLs, and summaries.".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query (1-128 characters; supports site:, -site:, and quoted phrases)"
+                    "description": "Search query (1-512 chars; supports site:, -site:, quotes)"
                 },
                 "count": {
                     "type": "integer",
                     "minimum": MIN_SEARCH_COUNT,
                     "maximum": MAX_SEARCH_COUNT,
-                    "description": "Number of results to return (1-50, default 10)"
+                    "default": 10,
+                    "description": "Result count"
                 },
-                "ori_question": {
+                "original_question": {
                     "type": "string",
-                    "description": "Optional original user question (up to 128 characters) for query context"
+                    "description": "Optional original user question (<=512 chars)"
                 }
             },
             "required": ["query"],
@@ -148,13 +153,13 @@ pub(crate) fn search_spec() -> model::ToolDefinition {
 pub(crate) fn fetch_spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::WebFetch.as_str().into(),
-        description: "Fetch a specific http/https web page and return its cleaned Markdown content. Use after web_search or on a user-provided URL when full page details are needed.".into(),
+        description: "Fetch an http/https web page and return cleaned Markdown content.".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "Full http:// or https:// URL to fetch (without embedded username/password)"
+                    "description": "http:// or https:// URL"
                 }
             },
             "required": ["url"],
@@ -175,7 +180,7 @@ pub(super) async fn execute_search(
     let request = SearchRequest {
         query: &args.query,
         count: args.count.unwrap_or(DEFAULT_SEARCH_COUNT),
-        ori_question: args.ori_question.as_deref(),
+        ori_question: args.original_question.as_deref(),
         need_content: false,
     };
     let response: SearchResponse = match access.post_json("/v1/tools/search", &request, signal).await {
