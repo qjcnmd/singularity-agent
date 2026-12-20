@@ -1,0 +1,207 @@
+use protocol::{
+    ContextModule, HistoryItem, HistoryMessageRole, SessionReadResult, SessionRuntime, ThreadSummary,
+    ThreadTurn, ToolResult, ToolStatus, TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus,
+    VisibleBackgroundTask,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionView {
+    pub summary: ThreadSummary,
+    pub runtime: SessionRuntime,
+    pub facts: Vec<ThreadTurn>,
+    pub context: Option<Vec<ContextModule>>,
+}
+
+pub fn has_error_item(turn: &ThreadTurn, error: Option<&TurnErrorDetail>) -> bool {
+    let Some(item_id) = error.and_then(|e| e.item_id.as_deref()) else {
+        return false;
+    };
+    turn.items.iter().any(|item| {
+        item.id() == item_id
+            && matches!(
+                item,
+                HistoryItem::Message { status: TurnStatus::Failed, .. }
+                    | HistoryItem::Thinking { status: TurnStatus::Failed, .. }
+                    | HistoryItem::Tool { status: ToolStatus::Failed, .. }
+                    | HistoryItem::CompactionResult { status: TurnStatus::Failed, .. }
+            )
+    })
+}
+
+pub fn read_execution(source: SessionReadResult) -> (SessionView, Vec<VisibleBackgroundTask>, u64) {
+    let view = SessionView {
+        summary: source.history.summary,
+        runtime: source.runtime,
+        facts: source.history.turns,
+        context: source.context,
+    };
+    (view, source.background_tasks, source.revision)
+}
+
+pub fn finish_turn(turn: &mut ThreadTurn, status: TurnStatus) {
+    turn.status = status;
+    for item in &mut turn.items {
+        match item {
+            HistoryItem::Message { status: s, .. }
+            | HistoryItem::Thinking { status: s, .. }
+            | HistoryItem::CompactionResult { status: s, .. }
+                if *s == TurnStatus::Running =>
+            {
+                *s = status;
+            }
+            HistoryItem::Tool { status: s, .. }
+                if matches!(*s, ToolStatus::Running | ToolStatus::Pending) =>
+            {
+                *s = match status {
+                    TurnStatus::Failed | TurnStatus::Stopped | TurnStatus::Interrupted => {
+                        ToolStatus::Interrupted
+                    }
+                    TurnStatus::Completed => ToolStatus::Completed,
+                    TurnStatus::Running => ToolStatus::Running,
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn replace_message(turn: &mut ThreadTurn, message_id: &str, completed: Vec<HistoryItem>) {
+    let prefix = format!("{message_id}:");
+    let belongs = |item: &HistoryItem| {
+        let id = item.id();
+        id == message_id || id.starts_with(&prefix)
+    };
+    let position = turn.items.iter().position(belongs);
+    turn.items.retain(|item| !belongs(item));
+    let insert_at = position.unwrap_or(turn.items.len()).min(turn.items.len());
+    turn.items.splice(insert_at..insert_at, completed);
+}
+
+fn upsert_item(turn: &mut ThreadTurn, item: HistoryItem) {
+    if let Some(existing) = turn.items.iter_mut().rev().find(|prev| prev.id() == item.id()) {
+        *existing = item;
+    } else {
+        turn.items.push(item);
+    }
+}
+
+pub fn accept_execution_event(facts: &mut Vec<ThreadTurn>, envelope: TurnEventEnvelope) {
+    if matches!(envelope.event, TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated) {
+        return;
+    }
+    let Some(turn_id) = envelope.turn_id.or_else(|| facts.last().map(|t| t.turn_id.clone())) else {
+        return;
+    };
+    let Some(idx) = facts.iter().rposition(|turn| turn.turn_id == turn_id) else {
+        if let TurnEvent::TurnStarted { started_at } = envelope.event {
+            facts.push(ThreadTurn {
+                turn_id,
+                status: TurnStatus::Running,
+                started_at,
+                finished_at: None,
+                error: None,
+                items: Vec::new(),
+                stats: None,
+            });
+        }
+        return;
+    };
+    let Some(turn) = facts.get_mut(idx) else {
+        return;
+    };
+    match envelope.event {
+        TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated => {}
+        TurnEvent::TurnStarted { started_at } => {
+            turn.status = TurnStatus::Running;
+            turn.started_at = started_at;
+        }
+        TurnEvent::ItemUpdated { item } => upsert_item(turn, item),
+        TurnEvent::TextDelta { item_id, thinking, delta } => {
+            if let Some(existing) = turn.items.iter_mut().rev().find(|item| item.id() == item_id) {
+                match (thinking, existing) {
+                    (true, HistoryItem::Thinking { status, text, .. }) => {
+                        *status = TurnStatus::Running;
+                        text.push_str(&delta);
+                    }
+                    (false, HistoryItem::Message { status, text, .. }) => {
+                        *status = TurnStatus::Running;
+                        text.push_str(&delta);
+                    }
+                    (_, slot) => {
+                        let prev_text = match slot {
+                            HistoryItem::Message { text, .. } | HistoryItem::Thinking { text, .. } => {
+                                text.clone()
+                            }
+                            _ => String::new(),
+                        };
+                        *slot = new_streaming_item(item_id, thinking, prev_text + &delta);
+                    }
+                }
+            } else {
+                turn.items.push(new_streaming_item(item_id, thinking, delta));
+            }
+        }
+        TurnEvent::MessageDiscarded { message_id } => replace_message(turn, &message_id, Vec::new()),
+        TurnEvent::MessageFinished { message_id, items } => replace_message(turn, &message_id, items),
+        TurnEvent::ToolOutput { item_id, output } => {
+            if let Some(HistoryItem::Tool { status, result, .. }) =
+                turn.items.iter_mut().rev().find(|item| item.id() == item_id)
+            {
+                *status = ToolStatus::Running;
+                *result = Some(ToolResult {
+                    output,
+                    background_task_id: None,
+                    images: Vec::new(),
+                    read_source: None,
+                    file_created: None,
+                    diff_stats: None,
+                    is_error: false,
+                    duration_ms: None,
+                });
+            }
+        }
+        TurnEvent::ToolFinished { item_id, result: res } => {
+            if let Some(HistoryItem::Tool { status, result, .. }) =
+                turn.items.iter_mut().rev().find(|item| item.id() == item_id)
+            {
+                *status = if res.is_error {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Completed
+                };
+                *result = Some(res);
+            }
+        }
+        TurnEvent::TurnFailed { error, finished_at, stats } => {
+            finish_turn(turn, TurnStatus::Failed);
+            turn.error = Some(error);
+            turn.finished_at = Some(finished_at);
+            turn.stats = stats;
+        }
+        TurnEvent::TurnCompleted { status, finished_at, stats } => {
+            finish_turn(turn, status.into_turn_status());
+            turn.finished_at = Some(finished_at);
+            turn.stats = stats;
+        }
+    }
+}
+
+fn new_streaming_item(id: String, thinking: bool, text: String) -> HistoryItem {
+    if thinking {
+        HistoryItem::Thinking { id, status: TurnStatus::Running, text }
+    } else {
+        HistoryItem::Message {
+            id,
+            status: TurnStatus::Running,
+            role: HistoryMessageRole::Assistant,
+            text,
+            branch: None,
+            at: None,
+            stats: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            annotations: Vec::new(),
+            skills: Vec::new(),
+        }
+    }
+}
