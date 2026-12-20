@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use protocol::{SessionPhase, StreamEnvelope, StreamEvent, TurnEvent, TurnEventEnvelope};
 use tokio::sync::mpsc;
@@ -15,11 +15,6 @@ struct StreamState {
     revision: u64,
     focused_session: Option<String>,
     last_focus_seq: u64,
-}
-
-enum ReserveOutcome<'a> {
-    Permit(MutexGuard<'a, StreamState>, mpsc::Permit<'a, StreamEnvelope>),
-    Dropped(u64),
 }
 
 impl StreamHub {
@@ -58,15 +53,11 @@ impl StreamHub {
     }
 
     pub(crate) fn emit(&self, event: StreamEvent) -> u64 {
-        match self.reserve(high_frequency_session(&event)) {
-            ReserveOutcome::Permit(mut state, permit) => {
-                state.revision += 1;
-                let current = state.revision;
-                permit.send(StreamEnvelope { revision: current, event });
-                current
-            }
-            ReserveOutcome::Dropped(revision) => revision,
-        }
+        self.emit_with(
+            event,
+            |event, focused| high_frequency_session(event).map(|target| focused == Some(target)),
+            |event| event,
+        )
     }
 
     pub(crate) fn emit_turn_event(
@@ -76,34 +67,33 @@ impl StreamHub {
         phase: SessionPhase,
         event: TurnEvent,
     ) -> u64 {
-        let target = is_high_frequency_turn_event(&event).then_some(session_id);
-        match self.reserve(target) {
-            ReserveOutcome::Permit(mut state, permit) => {
-                state.revision += 1;
-                let current = state.revision;
-                let event = StreamEvent::TurnEvent {
-                    session_id: session_id.to_owned(),
-                    payload: Box::new(TurnEventEnvelope {
-                        turn_id: turn_id.map(str::to_owned),
-                        event,
-                        phase,
-                    }),
-                };
-                permit.send(StreamEnvelope { revision: current, event });
-                current
-            }
-            ReserveOutcome::Dropped(revision) => revision,
-        }
+        self.emit_with(
+            event,
+            |event, focused| is_high_frequency_turn_event(event).then_some(focused == Some(session_id)),
+            |event| StreamEvent::TurnEvent {
+                session_id: session_id.to_owned(),
+                payload: Box::new(TurnEventEnvelope {
+                    turn_id: turn_id.map(str::to_owned),
+                    event,
+                    phase,
+                }),
+            },
+        )
     }
 
-    fn reserve<'a>(&'a self, target_session: Option<&str>) -> ReserveOutcome<'a> {
-        let state = self.state.lock().expect("stream state lock poisoned");
+    fn emit_with<T>(
+        &self,
+        value: T,
+        telemetry_focused: impl FnOnce(&T, Option<&str>) -> Option<bool>,
+        build: impl FnOnce(T) -> StreamEvent,
+    ) -> u64 {
+        let mut state = self.state.lock().expect("stream state lock poisoned");
         if self.stream.is_closed() {
-            return ReserveOutcome::Dropped(state.revision);
+            return state.revision;
         }
-        if let Some(target) = target_session {
-            if state.focused_session.as_deref() != Some(target) {
-                return ReserveOutcome::Dropped(state.revision);
+        if let Some(focused) = telemetry_focused(&value, state.focused_session.as_deref()) {
+            if !focused {
+                return state.revision;
             }
             let remaining = self.stream.capacity();
             if remaining <= LIFECYCLE_RESERVE {
@@ -114,17 +104,22 @@ impl StreamHub {
                     remaining,
                     "stream channel within lifecycle headroom; dropping telemetry event"
                 );
-                return ReserveOutcome::Dropped(current);
+                return current;
             }
         }
         match self.stream.try_reserve() {
-            Ok(permit) => ReserveOutcome::Permit(state, permit),
-            Err(mpsc::error::TrySendError::Closed(())) => ReserveOutcome::Dropped(state.revision),
+            Ok(permit) => {
+                state.revision += 1;
+                let current = state.revision;
+                permit.send(StreamEnvelope { revision: current, event: build(value) });
+                current
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => state.revision,
             Err(mpsc::error::TrySendError::Full(())) => {
                 let current = state.revision;
                 drop(state);
                 tracing::warn!(revision = current, "stream channel saturated; dropping stream event");
-                ReserveOutcome::Dropped(current)
+                current
             }
         }
     }

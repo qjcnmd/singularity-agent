@@ -1,5 +1,6 @@
 pub(super) mod parse;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::collections::HashSet;
@@ -7,6 +8,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use protocol::{ChangedFile, ChangedFileStatus};
@@ -20,10 +22,13 @@ use self::parse::{
 };
 
 const NOT_GIT_REPO_MESSAGE: &str = "当前目录不是 Git 仓库。";
-
+const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
+const PARALLEL_UNTRACKED_THRESHOLD: usize = 16;
+const MAX_UNTRACKED_WORKERS: usize = 2;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
+#[cfg(windows)]
+const OPEN_NO_FOLLOW_FLAGS: u32 = 0x0020_0000 | 0x0200_0000; // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
 const MAX_PATCH_STDOUT_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,8 +61,7 @@ const LS_UNTRACKED_ARGS: &[&str] = &[
 
 static GIT_BINARY: OnceLock<PathBuf> = OnceLock::new();
 
-enum DiffAttempt<T> {
-    Ok(T),
+enum DiffStderr {
     NotGitRepo,
     UnbornHead,
 }
@@ -78,20 +82,18 @@ pub(crate) async fn changed_files(cwd: &Path, shutdown: &CancellationToken) -> i
     };
     let (untracked_res, diff_res) = tokio::join!(
         ls_untracked(git, cwd, ".", shutdown),
-        run_git_diff_with_empty_tree_fallback(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."], None, shutdown),
+        run_git_diff(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."], None, shutdown),
     );
     let Some(untracked_out) = untracked_res? else {
         return Ok(Vec::new());
     };
     let mut files = BTreeMap::<String, ChangedFile>::new();
-
     if let Some((raw_numstat, _)) = diff_res? {
         parse_raw_numstat(&raw_numstat, &mut files);
     }
 
     if !untracked_out.is_empty() {
-        let cwd = cwd.to_path_buf();
-        let shutdown = shutdown.clone();
+        let (cwd, shutdown) = (cwd.to_path_buf(), shutdown.clone());
         files = tokio::task::spawn_blocking(move || {
             append_untracked_files(&cwd, &untracked_out, files, &shutdown)
         })
@@ -111,8 +113,7 @@ fn append_untracked_files(
     let mut tracked_lower: Option<HashSet<String>> = None;
     #[cfg(windows)]
     let mut lower_buf = String::new();
-    let mut path_buf = PathBuf::new();
-    let mut read_buf = vec![0u8; 64 * 1024];
+    let mut pending: Vec<Cow<'_, str>> = Vec::new();
 
     for raw in untracked_out.split(|&b| b == 0) {
         if shutdown.is_cancelled() {
@@ -126,7 +127,7 @@ fn append_untracked_files(
             continue;
         }
         #[cfg(windows)]
-        {
+        if !files.is_empty() {
             let lower_set =
                 tracked_lower.get_or_insert_with(|| files.keys().map(|key| key.to_lowercase()).collect());
             lowercase_into(&mut lower_buf, &rel);
@@ -134,13 +135,34 @@ fn append_untracked_files(
                 continue;
             }
         }
-        path_buf.clear();
-        path_buf.push(cwd);
-        path_buf.push(rel.as_ref());
-        let Ok(Some(added)) = count_lines_in_file(&path_buf, MAX_UNTRACKED_BYTES, &mut read_buf) else {
-            continue;
-        };
-        let path = rel.into_owned();
+        pending.push(rel);
+    }
+    if pending.is_empty() {
+        return Ok(files);
+    }
+    let workers = if pending.len() >= PARALLEL_UNTRACKED_THRESHOLD {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, MAX_UNTRACKED_WORKERS.min(pending.len()))
+    } else {
+        1
+    };
+    let next = AtomicUsize::new(0);
+    let batches = std::thread::scope(|scope| {
+        let extra: Vec<_> = (1..workers)
+            .map(|_| scope.spawn(|| scan_untracked(cwd, &pending, &next, shutdown)))
+            .collect();
+        let mut out = vec![scan_untracked(cwd, &pending, &next, shutdown)];
+        for handle in extra {
+            out.push(handle.join().map_err(|_| io::Error::other("untracked scan worker panicked"))?);
+        }
+        io::Result::Ok(out)
+    })?;
+    if shutdown.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    for (idx, added) in batches.into_iter().flatten() {
+        let path = pending[idx].clone().into_owned();
         files.insert(
             path.clone(),
             ChangedFile {
@@ -152,6 +174,30 @@ fn append_untracked_files(
         );
     }
     Ok(files)
+}
+
+fn scan_untracked(
+    cwd: &Path,
+    pending: &[Cow<'_, str>],
+    next: &AtomicUsize,
+    shutdown: &CancellationToken,
+) -> Vec<(usize, u32)> {
+    let mut path_buf = PathBuf::new();
+    let mut read_buf = vec![0u8; 64 * 1024];
+    let mut local = Vec::new();
+    while !shutdown.is_cancelled() {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        let Some(rel) = pending.get(idx) else {
+            break;
+        };
+        path_buf.clear();
+        path_buf.push(cwd);
+        path_buf.push(rel.as_ref());
+        if let Ok(Some(added)) = count_lines_in_file(&path_buf, MAX_UNTRACKED_BYTES, &mut read_buf) {
+            local.push((idx, added));
+        }
+    }
+    local
 }
 
 #[cfg(windows)]
@@ -178,22 +224,18 @@ pub(crate) async fn file_diff(
     }
     #[cfg(windows)]
     {
-        let disk_rel = {
-            let cwd = cwd.to_path_buf();
-            let rel = rel_path.to_owned();
-            tokio::task::spawn_blocking(move || resolve_disk_relative_case(&cwd, &rel))
-                .await
-                .map_err(io::Error::other)?
-        };
-        let tried_disk = match disk_rel {
-            Some(disk_rel) if disk_rel != rel_path => {
-                if let SingleDiff::Output(text) = single_file_diff(git, cwd, &disk_rel, shutdown).await? {
-                    return Ok(text);
-                }
-                Some(disk_rel)
-            }
-            _ => None,
-        };
+        let disk_rel = tokio::task::spawn_blocking({
+            let (cwd, rel) = (cwd.to_path_buf(), rel_path.to_owned());
+            move || resolve_disk_relative_case(&cwd, &rel)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        let tried_disk = disk_rel.filter(|disk| disk != rel_path);
+        if let Some(disk_rel) = &tried_disk
+            && let SingleDiff::Output(text) = single_file_diff(git, cwd, disk_rel, shutdown).await?
+        {
+            return Ok(text);
+        }
         if let Some(matched) =
             resolve_tracked_diff_case(git, cwd, rel_path, tried_disk.as_deref(), shutdown).await?
             && let SingleDiff::Output(text) = single_file_diff(git, cwd, &matched, shutdown).await?
@@ -216,18 +258,12 @@ async fn single_file_diff(
     rel: &str,
     shutdown: &CancellationToken,
 ) -> io::Result<SingleDiff> {
-    let tail_args = ["--", rel];
+    let tail = ["--", rel];
     let (untracked_res, diff_res) = tokio::join!(
         ls_untracked(git, cwd, rel, shutdown),
-        run_git_diff_with_empty_tree_fallback(
-            git,
-            cwd,
-            DIFF_PATCH_ARGS,
-            &tail_args,
-            Some(MAX_PATCH_STDOUT_BYTES),
-            shutdown,
-        ),
+        run_git_diff(git, cwd, DIFF_PATCH_ARGS, &tail, Some(MAX_PATCH_STDOUT_BYTES), shutdown),
     );
+    // Check ls-files first: outside a repo, `git diff HEAD` can error with "Could not access 'HEAD'".
     let Some(untracked) = untracked_res? else {
         return Ok(SingleDiff::NotGitRepo);
     };
@@ -259,8 +295,7 @@ async fn resolve_tracked_diff_case(
     shutdown: &CancellationToken,
 ) -> io::Result<Option<String>> {
     let Some((names_out, _)) =
-        run_git_diff_with_empty_tree_fallback(git, cwd, &["--name-only", "-z"], &["--", "."], None, shutdown)
-            .await?
+        run_git_diff(git, cwd, &["--name-only", "-z"], &["--", "."], None, shutdown).await?
     else {
         return Ok(None);
     };
@@ -302,12 +337,13 @@ fn resolve_git_binary() -> Option<&'static Path> {
         return Some(path.as_path());
     }
     let exe = if cfg!(windows) { "git.exe" } else { "git" };
-    let mut path_hits = std::env::var_os("PATH")
+    let found = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(exe));
-    let found = path_hits.find(|p| is_executable_file(p)).or_else(find_git_fallback)?;
+        .map(|dir| dir.join(exe))
+        .find(|p| is_executable_file(p))
+        .or_else(find_git_fallback)?;
     let resolved = resolve_direct_git(found);
     Some(GIT_BINARY.get_or_init(|| resolved).as_path())
 }
@@ -332,10 +368,12 @@ fn find_git_fallback() -> Option<PathBuf> {
         .flat_map(|root| {
             let base = PathBuf::from(root);
             [
-                base.join("Git\\mingw64\\bin\\git.exe"),
-                base.join("Git\\cmd\\git.exe"),
-                base.join("Git\\bin\\git.exe"),
+                "Git\\mingw64\\bin\\git.exe",
+                "Git\\cmd\\git.exe",
+                "Git\\bin\\git.exe",
             ]
+            .into_iter()
+            .map(move |rel| base.join(rel))
         })
         .find(|p| p.is_file())
 }
@@ -398,13 +436,12 @@ async fn run_git(
         biased;
         () = shutdown.cancelled() => Err(cancelled_error()),
         result = tokio::time::timeout(GIT_COMMAND_TIMEOUT, collect_git_child(child, stdout_limit)) => {
-            match result {
-                Ok(inner) => inner,
-                Err(_) => Err(io::Error::new(
+            result.map_err(|_| {
+                io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("git 命令超时（超过 {} 秒）。", GIT_COMMAND_TIMEOUT.as_secs()),
-                )),
-            }
+                )
+            })?
         }
     }
 }
@@ -417,20 +454,15 @@ async fn collect_git_child(
     let child_stderr = child.stderr.take().expect("git stderr piped");
     let read_stdout = async {
         let mut buf = Vec::new();
-        let truncated = match stdout_limit {
-            Some(limit) => {
-                child_stdout.take((limit + 1) as u64).read_to_end(&mut buf).await?;
-                let truncated = buf.len() > limit;
-                if truncated {
-                    buf.truncate(limit);
-                }
-                truncated
-            }
-            None => {
-                child_stdout.read_to_end(&mut buf).await?;
-                drop(child_stdout);
-                false
-            }
+        let truncated = if let Some(limit) = stdout_limit {
+            child_stdout.take((limit + 1) as u64).read_to_end(&mut buf).await?;
+            let truncated = buf.len() > limit;
+            buf.truncate(limit);
+            truncated
+        } else {
+            child_stdout.read_to_end(&mut buf).await?;
+            drop(child_stdout);
+            false
         };
         Ok::<(Vec<u8>, bool), io::Error>((buf, truncated))
     };
@@ -445,9 +477,7 @@ async fn collect_git_child(
     let (stdout, truncated) = loop {
         tokio::select! {
             res = &mut read_stdout => break res?,
-            buf = &mut read_stderr, if stderr.is_none() => {
-                stderr = Some(buf);
-            }
+            buf = &mut read_stderr, if stderr.is_none() => stderr = Some(buf),
         }
     };
     if truncated {
@@ -477,53 +507,28 @@ async fn ls_untracked(
     if out.success {
         return Ok(Some(out.stdout));
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    match classify_diff_stderr(&stderr) {
-        Some(DiffAttempt::NotGitRepo) => Ok(None),
-        _ => Err(io::Error::other(format!("git ls-files 失败：{}", stderr.trim()))),
+    let (kind, error) = git_error("git ls-files", &out.stderr);
+    if matches!(kind, Some(DiffStderr::NotGitRepo)) {
+        Ok(None)
+    } else {
+        Err(error)
     }
 }
 
-fn classify_diff_stderr(stderr: &str) -> Option<DiffAttempt<()>> {
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("not a git repository") || lower.contains("must be run in a work tree") {
-        Some(DiffAttempt::NotGitRepo)
+fn git_error(label: &str, stderr: &[u8]) -> (Option<DiffStderr>, io::Error) {
+    let text = String::from_utf8_lossy(stderr);
+    let lower = text.to_ascii_lowercase();
+    let kind = if lower.contains("not a git repository") || lower.contains("must be run in a work tree") {
+        Some(DiffStderr::NotGitRepo)
     } else if lower.contains("bad revision 'head'") || lower.contains("ambiguous argument 'head'") {
-        Some(DiffAttempt::UnbornHead)
+        Some(DiffStderr::UnbornHead)
     } else {
         None
-    }
+    };
+    (kind, io::Error::other(format!("{label} 失败：{}", text.trim())))
 }
 
-async fn run_git_diff_with_base(
-    git: &Path,
-    cwd: &Path,
-    mode_args: &[&str],
-    base: &str,
-    tail_args: &[&str],
-    stdout_limit: Option<usize>,
-    shutdown: &CancellationToken,
-) -> io::Result<DiffAttempt<(Vec<u8>, bool)>> {
-    let args: Vec<&str> = DIFF_COMMON_ARGS
-        .iter()
-        .copied()
-        .chain(mode_args.iter().copied())
-        .chain([base])
-        .chain(tail_args.iter().copied())
-        .collect();
-    let out = run_git(git, cwd, &args, stdout_limit, shutdown).await?;
-    if out.success {
-        return Ok(DiffAttempt::Ok((out.stdout, out.truncated)));
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    match classify_diff_stderr(&stderr) {
-        Some(DiffAttempt::NotGitRepo) => Ok(DiffAttempt::NotGitRepo),
-        Some(DiffAttempt::UnbornHead) => Ok(DiffAttempt::UnbornHead),
-        _ => Err(io::Error::other(format!("git diff 失败：{}", stderr.trim()))),
-    }
-}
-
-async fn run_git_diff_with_empty_tree_fallback(
+async fn run_git_diff(
     git: &Path,
     cwd: &Path,
     mode_args: &[&str],
@@ -531,35 +536,50 @@ async fn run_git_diff_with_empty_tree_fallback(
     stdout_limit: Option<usize>,
     shutdown: &CancellationToken,
 ) -> io::Result<Option<(Vec<u8>, bool)>> {
-    match run_git_diff_with_base(git, cwd, mode_args, "HEAD", tail_args, stdout_limit, shutdown).await? {
-        DiffAttempt::Ok(out) => Ok(Some(out)),
-        DiffAttempt::NotGitRepo => Ok(None),
-        DiffAttempt::UnbornHead => {
-            match run_git_diff_with_base(
-                git,
-                cwd,
-                mode_args,
-                EMPTY_TREE_SHA1,
-                tail_args,
-                stdout_limit,
-                shutdown,
-            )
-            .await?
-            {
-                DiffAttempt::Ok(out) => Ok(Some(out)),
-                DiffAttempt::NotGitRepo => Ok(None),
-                DiffAttempt::UnbornHead => Ok(Some((Vec::new(), false))),
-            }
+    for base in ["HEAD", EMPTY_TREE_SHA1] {
+        let args: Vec<&str> = DIFF_COMMON_ARGS
+            .iter()
+            .copied()
+            .chain(mode_args.iter().copied())
+            .chain([base])
+            .chain(tail_args.iter().copied())
+            .collect();
+        let out = run_git(git, cwd, &args, stdout_limit, shutdown).await?;
+        if out.success {
+            return Ok(Some((out.stdout, out.truncated)));
+        }
+        let (kind, error) = git_error("git diff", &out.stderr);
+        match kind {
+            Some(DiffStderr::NotGitRepo) => return Ok(None),
+            Some(DiffStderr::UnbornHead) => {}
+            None => return Err(error),
         }
     }
+    Ok(Some((Vec::new(), false)))
 }
 
-fn count_lines_in_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<Option<u32>> {
+fn open_regular_file(path: &Path) -> io::Result<Option<(std::fs::File, u64)>> {
+    #[cfg(windows)]
+    let (file, meta) = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_NO_FOLLOW_FLAGS).open(path)?;
+        let meta = file.metadata()?;
+        (file, meta)
+    };
+    #[cfg(not(windows))]
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
         return Ok(None);
     }
-    let mut file = std::fs::File::open(path)?;
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path)?;
+    Ok(Some((file, meta.len())))
+}
+
+fn count_lines_in_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<Option<u32>> {
+    let Some((mut file, _)) = open_regular_file(path)? else {
+        return Ok(None);
+    };
     let mut remaining = limit;
     let mut total_bytes = 0usize;
     let mut newlines = 0usize;
@@ -585,17 +605,13 @@ fn count_lines_in_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<
 }
 
 fn read_regular_bounded(path: &Path, limit: usize) -> io::Result<Option<(Vec<u8>, bool)>> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
+    let Some((mut file, len)) = open_regular_file(path)? else {
         return Ok(None);
-    }
-    let mut file = std::fs::File::open(path)?;
-    let cap = usize::try_from(meta.len().min(limit as u64)).unwrap_or(limit).saturating_add(1);
+    };
+    let cap = usize::try_from(len.min(limit as u64)).unwrap_or(limit).saturating_add(1);
     let mut buf = Vec::with_capacity(cap);
     file.by_ref().take((limit + 1) as u64).read_to_end(&mut buf)?;
     let truncated = buf.len() > limit;
-    if truncated {
-        buf.truncate(limit);
-    }
+    buf.truncate(limit);
     Ok(Some((buf, truncated)))
 }

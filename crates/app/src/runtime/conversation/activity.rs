@@ -58,37 +58,18 @@ impl Activity {
                 if let Some(HistoryItem::Tool { result, .. }) =
                     self.items.iter_mut().rev().find(|item| item.id() == item_id)
                 {
-                    if let Some(protocol::ToolResult {
-                        output: existing_output,
-                        background_task_id,
-                        images,
-                        read_source,
-                        file_created,
-                        diff_stats,
-                        is_error,
-                        duration_ms,
-                    }) = result
-                    {
-                        existing_output.clone_from(output);
-                        *background_task_id = None;
-                        images.clear();
-                        *read_source = None;
-                        *file_created = None;
-                        *diff_stats = None;
-                        *is_error = false;
-                        *duration_ms = None;
-                    } else {
-                        *result = Some(protocol::ToolResult {
-                            output: output.clone(),
-                            background_task_id: None,
-                            images: Vec::new(),
-                            read_source: None,
-                            file_created: None,
-                            diff_stats: None,
-                            is_error: false,
-                            duration_ms: None,
-                        });
-                    }
+                    let mut reused = result.take().map_or_else(String::new, |prev| prev.output);
+                    reused.clone_from(output);
+                    *result = Some(protocol::ToolResult {
+                        output: reused,
+                        background_task_id: None,
+                        images: Vec::new(),
+                        read_source: None,
+                        file_created: None,
+                        diff_stats: None,
+                        is_error: false,
+                        duration_ms: None,
+                    });
                 }
             }
             TurnEvent::ContextLoaded { .. }
@@ -108,16 +89,11 @@ impl Activity {
         }
         turn.status = TurnStatus::Running;
         turn.stats = None;
-        if self.items.is_empty() {
-            for item in &mut turn.items {
-                if let HistoryItem::Tool { status, result: None, .. } = item {
-                    *status = ToolStatus::Pending;
-                }
-            }
-            return;
-        }
-        let active_by_id: HashMap<&str, usize> =
-            self.items.iter().enumerate().map(|(idx, item)| (item.id(), idx)).collect();
+        let active_by_id: HashMap<&str, usize> = if self.items.is_empty() {
+            HashMap::new()
+        } else {
+            self.items.iter().enumerate().map(|(idx, item)| (item.id(), idx)).collect()
+        };
         let mut matched = vec![false; self.items.len()];
         for saved in &mut turn.items {
             if let HistoryItem::Tool { status, result: None, .. } = saved {

@@ -36,13 +36,9 @@ impl HistoryProjector {
         if self.last_observed_entry_id.as_deref() == Some(entry_id) {
             return;
         }
-        match &mut self.last_observed_entry_id {
-            Some(id) => {
-                id.clear();
-                id.push_str(entry_id);
-            }
-            None => self.last_observed_entry_id = Some(entry_id.to_owned()),
-        }
+        let id = self.last_observed_entry_id.get_or_insert_with(String::new);
+        id.clear();
+        id.push_str(entry_id);
         accumulate_request_usage(&mut self.usage, observation);
         if let Some(turn) = self.turns.last_mut() {
             turn.stats = Some(self.usage.clone());

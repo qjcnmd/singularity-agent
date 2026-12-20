@@ -12,17 +12,11 @@ pub(super) const NO_CHANGES_MESSAGE: &str = "该文件当前无改动。";
 const TRUNCATED_MARKER: &str = "[Diff truncated]\n";
 
 pub(super) fn normalize_git_path(raw: &[u8]) -> Cow<'_, str> {
-    match std::str::from_utf8(raw) {
-        Ok(text) if !text.contains('\\') => Cow::Borrowed(text),
-        Ok(text) => Cow::Owned(text.replace('\\', "/")),
-        Err(_) => {
-            let lossy = String::from_utf8_lossy(raw);
-            if lossy.contains('\\') {
-                Cow::Owned(lossy.replace('\\', "/"))
-            } else {
-                lossy
-            }
-        }
+    let text = String::from_utf8_lossy(raw);
+    if memchr::memchr(b'\\', raw).is_none() {
+        text
+    } else {
+        Cow::Owned(text.replace('\\', "/"))
     }
 }
 
@@ -43,13 +37,10 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
                 continue;
             };
             let first_char = status_token[0];
-            let path_bytes = if matches!(first_char, b'R' | b'C') {
+            if matches!(first_char, b'R' | b'C') {
                 let _old = parts.next();
-                parts.next()
-            } else {
-                parts.next()
-            };
-            let Some(path_bytes) = path_bytes else { break };
+            }
+            let Some(path_bytes) = parts.next() else { break };
             let rel = normalize_git_path(path_bytes);
             if rel.is_empty() {
                 continue;
@@ -63,11 +54,11 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
             files.insert(path.clone(), ChangedFile { path, added: 0, deleted: 0, status });
             continue;
         }
-        let Some(first_tab) = chunk.iter().position(|&b| b == b'\t') else {
+        let Some(first_tab) = memchr::memchr(b'\t', chunk) else {
             continue;
         };
         let after_first = &chunk[first_tab + 1..];
-        let Some(second_tab) = after_first.iter().position(|&b| b == b'\t') else {
+        let Some(second_tab) = memchr::memchr(b'\t', after_first) else {
             continue;
         };
         let added = &chunk[..first_tab];
@@ -92,18 +83,10 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
 
 /// Returns `None` if a NUL byte is found, otherwise counts `\n` bytes.
 pub(super) fn scan_text_newlines(bytes: &[u8]) -> Option<usize> {
-    if bytes.contains(&0) {
+    if memchr::memchr(0, bytes).is_some() {
         return None;
     }
-    let mut newlines = 0usize;
-    for chunk in bytes.chunks(255) {
-        let mut count = 0u8;
-        for &b in chunk {
-            count += u8::from(b == b'\n');
-        }
-        newlines += usize::from(count);
-    }
-    Some(newlines)
+    Some(memchr::memchr_iter(b'\n', bytes).count())
 }
 
 pub(super) fn finalize_line_count(newlines: usize, total_bytes: usize, last_byte: u8) -> u32 {
@@ -129,9 +112,13 @@ pub(super) fn format_untracked_bytes(bytes: &[u8], truncated_file: bool) -> Stri
     let mut output = String::with_capacity(bytes.len().min(MAX_DIFF_BYTES) + 64);
     let _ = write!(output, "+{added} -0\n@@ -0,0 +1,{added} @@\n");
     let mut truncated = truncated_file;
-    for (index, raw_line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
-        let raw_line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
-        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    let mut start = 0;
+    let mut nl_iter = memchr::memchr_iter(b'\n', bytes);
+    let mut index = 0;
+    while start < bytes.len() {
+        let (end, next_start) = nl_iter.next().map_or((bytes.len(), bytes.len()), |nl| (nl, nl + 1));
+        let raw_line = bytes[start..end].strip_suffix(b"\r").unwrap_or(&bytes[start..end]);
+        start = next_start;
         if index >= MAX_DIFF_LINES || output.len() + raw_line.len() + 2 > MAX_DIFF_BYTES {
             truncated = true;
             break;
@@ -144,6 +131,7 @@ pub(super) fn format_untracked_bytes(bytes: &[u8], truncated_file: bool) -> Stri
         output.push('+');
         output.push_str(&line);
         output.push('\n');
+        index += 1;
     }
     if truncated {
         output.push_str(TRUNCATED_MARKER);
@@ -156,7 +144,7 @@ pub(crate) fn format_git_diff(raw: &str, truncated_stream: bool) -> String {
         return NO_CHANGES_MESSAGE.to_owned();
     }
     let body = if truncated_stream && !raw.ends_with('\n') {
-        raw.rfind('\n').map_or(raw, |idx| &raw[..=idx])
+        memchr::memrchr(b'\n', raw.as_bytes()).map_or(raw, |idx| &raw[..=idx])
     } else {
         raw
     };

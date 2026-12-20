@@ -76,15 +76,6 @@ impl SessionSlot {
         }
     }
 
-    fn into_session(self) -> Option<Arc<Conversation>> {
-        match self {
-            Self::Cached(entry) | Self::Deleting { prior: Some(entry) } => Some(entry.session),
-            Self::Opening(_) | Self::Creating { .. } | Self::Evicting(_) | Self::Deleting { prior: None } => {
-                None
-            }
-        }
-    }
-
     fn workspace_key(&self) -> Option<&WorkspaceKey> {
         match self {
             Self::Cached(entry) | Self::Deleting { prior: Some(entry) } => Some(&entry.workspace_key),
@@ -179,7 +170,7 @@ impl RegistryActor {
             tracing::error!(%error, "application publisher task failed");
         }
         stop_all(
-            actor.slots.into_values().filter_map(SessionSlot::into_session),
+            actor.slots.values().filter_map(SessionSlot::session).cloned(),
             "session shutdown task failed",
         )
         .await;
@@ -217,10 +208,7 @@ impl RegistryActor {
                 }
             }
             Some(JobKind::Open { session_id, sequence }) => {
-                if let hash_map::Entry::Occupied(entry) = self.slots.entry(session_id)
-                    && matches!(entry.get(), SessionSlot::Opening(open) if open.sequence == sequence)
-                    && let SessionSlot::Opening(open) = entry.remove()
-                {
+                if let Some((_, open)) = self.take_opening(session_id, sequence) {
                     reject_waiters(open.waiters, make_error);
                 }
             }
@@ -283,11 +271,7 @@ impl RegistryActor {
                     {
                         Some((id, entry.last_access))
                     }
-                    SessionSlot::Cached(_)
-                    | SessionSlot::Opening(_)
-                    | SessionSlot::Creating { .. }
-                    | SessionSlot::Evicting(_)
-                    | SessionSlot::Deleting { .. } => None,
+                    _ => None,
                 })
                 .min_by_key(|(_, last_access)| *last_access)
                 .map(|(id, _)| id.clone());
@@ -410,21 +394,25 @@ impl RegistryActor {
         );
     }
 
-    fn complete_open(&mut self, id: String, sequence: u64, result: Result<OpenOutcome, RpcError>) {
-        let (id, open) = match self.slots.entry(id) {
+    fn take_opening(&mut self, id: String, sequence: u64) -> Option<(String, Opening)> {
+        match self.slots.entry(id) {
             hash_map::Entry::Occupied(entry) if matches!(entry.get(), SessionSlot::Opening(open) if open.sequence == sequence) =>
             {
                 let (id, SessionSlot::Opening(open)) = entry.remove_entry() else {
                     unreachable!("open is current");
                 };
-                (id, open)
+                Some((id, open))
             }
-            hash_map::Entry::Occupied(_) | hash_map::Entry::Vacant(_) => {
-                if let Ok(OpenOutcome::Ready { session, .. }) = result {
-                    self.stop_detached(session);
-                }
-                return;
+            hash_map::Entry::Occupied(_) | hash_map::Entry::Vacant(_) => None,
+        }
+    }
+
+    fn complete_open(&mut self, id: String, sequence: u64, result: Result<OpenOutcome, RpcError>) {
+        let Some((id, open)) = self.take_opening(id, sequence) else {
+            if let Ok(OpenOutcome::Ready { session, .. }) = result {
+                self.stop_detached(session);
             }
+            return;
         };
         if self.shutting_down {
             if let Ok(OpenOutcome::Ready { session, .. }) = result {
@@ -548,27 +536,31 @@ impl RegistryActor {
     }
 
     pub(super) fn delete(&mut self, app: Arc<AppServer>, id: String, reply: Reply<()>) {
-        match self.slots.get(&id) {
-            Some(SessionSlot::Creating { .. } | SessionSlot::Evicting(_) | SessionSlot::Deleting { .. }) => {
-                let _ = reply.send(Err(session_busy()));
-                return;
-            }
-            Some(SessionSlot::Cached(entry)) if self.removing_workspaces.contains(&entry.workspace_key) => {
-                let _ = reply.send(Err(session_busy()));
-                return;
-            }
-            Some(SessionSlot::Cached(_) | SessionSlot::Opening(_)) | None => {}
-        }
-        let prior = match self.slots.remove(&id) {
-            Some(SessionSlot::Opening(open)) => {
-                reject_waiters(open.waiters, session_busy);
-                None
-            }
-            Some(SessionSlot::Cached(entry)) => Some(entry),
-            Some(SessionSlot::Creating { .. } | SessionSlot::Evicting(_) | SessionSlot::Deleting { .. }) => {
-                unreachable!("busy slots returned early")
-            }
-            None => None,
+        let prior = match self.slots.entry(id.clone()) {
+            hash_map::Entry::Vacant(_) => None,
+            hash_map::Entry::Occupied(entry) => match entry.get() {
+                SessionSlot::Creating { .. } | SessionSlot::Evicting(_) | SessionSlot::Deleting { .. } => {
+                    let _ = reply.send(Err(session_busy()));
+                    return;
+                }
+                SessionSlot::Cached(cached) if self.removing_workspaces.contains(&cached.workspace_key) => {
+                    let _ = reply.send(Err(session_busy()));
+                    return;
+                }
+                SessionSlot::Opening(_) => {
+                    let SessionSlot::Opening(open) = entry.remove() else {
+                        unreachable!()
+                    };
+                    reject_waiters(open.waiters, session_busy);
+                    None
+                }
+                SessionSlot::Cached(_) => {
+                    let SessionSlot::Cached(cached) = entry.remove() else {
+                        unreachable!()
+                    };
+                    Some(cached)
+                }
+            },
         };
         let session = prior.as_ref().map(|entry| Arc::clone(&entry.session));
         self.slots.insert(id.clone(), SessionSlot::Deleting { prior });
