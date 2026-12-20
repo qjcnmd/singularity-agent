@@ -27,6 +27,10 @@ use crate::theme::{
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, color_mix_srgb, hex,
 };
 
+use super::motion::{
+    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, apply_modal_enter, apply_slide_y_enter,
+    backdrop_alpha, fast_anim,
+};
 use super::settings_tabs::{
     confirm_dialog_view, discovered_models_dialog, instructions_section_view, mcp_editor_dialog,
     mcp_section_view, model_config_error_alert, model_editor_dialog, models_section_view, page_frame,
@@ -62,6 +66,17 @@ impl SettingsSection {
             Self::Instructions => "自定义指令",
             Self::Skills => "Skills",
             Self::Mcp => "MCP",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::Models => 1,
+            Self::WebSearch => 2,
+            Self::Instructions => 3,
+            Self::Skills => 4,
+            Self::Mcp => 5,
         }
     }
 
@@ -336,6 +351,12 @@ pub struct SettingsUi {
     pub instructions_saving: bool,
     pub instructions_saved: bool,
     pub instructions_error: Option<String>,
+    pub nav_slider: SlidingPill,
+    pub modal_enter: EnterAnim,
+    pub pane_enter: EnterAnim,
+    pub skill_detail_enter: EnterAnim,
+    pub instructions_enter: EnterAnim,
+    pub sub_dialog_enter: EnterAnim,
 }
 
 impl Default for SettingsUi {
@@ -370,11 +391,30 @@ impl Default for SettingsUi {
             instructions_saving: false,
             instructions_saved: false,
             instructions_error: None,
+            nav_slider: SlidingPill::new(DUR_SMOOTH),
+            modal_enter: EnterAnim::settled(DUR_SPRING),
+            pane_enter: EnterAnim::settled(DUR_SMOOTH),
+            skill_detail_enter: EnterAnim::settled(DUR_SMOOTH),
+            instructions_enter: EnterAnim::settled(DUR_FADE),
+            sub_dialog_enter: EnterAnim::settled(DUR_SPRING),
         }
     }
 }
 
 impl SettingsUi {
+    pub fn tick(&mut self, dt: f64, open: bool) -> bool {
+        if !open {
+            return false;
+        }
+        let mut active = self.nav_slider.tick(dt);
+        active |= self.modal_enter.tick(dt);
+        active |= self.pane_enter.tick(dt);
+        active |= self.skill_detail_enter.tick(dt);
+        active |= self.instructions_enter.tick(dt);
+        active |= self.sub_dialog_enter.tick(dt);
+        active
+    }
+
     pub fn sync_from_store(&mut self, store: &AppStore) {
         self.font_size_edit = TextEdit::new(format_font_size(store.prefs.message_font_size));
         if let Some(catalog) = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
@@ -585,6 +625,20 @@ pub fn settings_modal_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let busy = has_pending_model_mutation(store);
+    let slider_y = if ui.nav_slider.is_initialized() {
+        ui.nav_slider.current_y()
+    } else {
+        ui.active_section.index() as f32 * 34.0
+    };
+    let slider_pill = apply_shadows(
+        el().key("settings-nav-slider")
+            .absolute(0.0, slider_y)
+            .w_full()
+            .h(32.0)
+            .radius(RADIUS_MD)
+            .fill(tokens.selected),
+        &tokens.shadows.selected,
+    );
     let mut nav = col().w_full().gap(2.0);
     for section in SettingsSection::ALL {
         let selected = ui.active_section == section;
@@ -607,11 +661,12 @@ pub fn settings_modal_view<S: 'static>(
                 if selected { tokens.ink } else { tokens.ink_soft },
             ));
         nav = nav.child(if selected {
-            apply_shadows(item_el.fill(tokens.selected), &tokens.shadows.selected)
+            item_el
         } else {
             item_el.hover_fill(tokens.soft_fill)
         });
     }
+    let nav_stack = el().w_full().child(slider_pill).child(nav);
     let sidebar = col()
         .w(SETTINGS_SIDEBAR_WIDTH)
         .h_full()
@@ -621,28 +676,32 @@ pub fn settings_modal_view<S: 'static>(
         .pb(14.0)
         .gap(12.0)
         .child(el().pl(10.0).child(lbl("设置", 15.0, 600.0, 20.0, tokens.ink)))
-        .child(nav);
+        .child(nav_stack);
 
-    let pane_body = el().key(format!("settings-pane-{}", ui.active_section.label())).w_full().child(match ui
-        .active_section
-    {
-        SettingsSection::Appearance => {
-            appearance_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-        }
-        SettingsSection::Models => {
-            models_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-        }
-        SettingsSection::WebSearch => {
-            web_search_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-        }
-        SettingsSection::Instructions => {
-            instructions_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-        }
-        SettingsSection::Skills => {
-            skills_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-        }
-        SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
-    });
+    let pane_body = apply_slide_y_enter(
+        el().key(format!("settings-pane-{}", ui.active_section.label())).w_full().child(
+            match ui.active_section {
+                SettingsSection::Appearance => {
+                    appearance_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+                }
+                SettingsSection::Models => {
+                    models_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+                }
+                SettingsSection::WebSearch => {
+                    web_search_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+                }
+                SettingsSection::Instructions => {
+                    instructions_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+                }
+                SettingsSection::Skills => {
+                    skills_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+                }
+                SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
+            },
+        ),
+        ui.pane_enter.progress(),
+        6.0,
+    );
     let close_act = on_action.clone();
     let close_btn = el()
         .key("settings-close-btn")
@@ -689,11 +748,14 @@ pub fn settings_modal_view<S: 'static>(
         &tokens.shadows.floating,
     );
 
+    let modal_p = ui.modal_enter.progress();
+    let card = apply_modal_enter(card, modal_p);
+    let scrim_alpha = (71.0 * backdrop_alpha(modal_p)).round() as u8;
     let scrim_act = on_action.clone();
     let mut overlay = el()
         .key("settings-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgba_u8(20, 20, 30, 71))
+        .fill(Color::srgba_u8(20, 20, 30, scrim_alpha))
         .backdrop_blur(rune::BackdropBlur::new(3.0))
         .center()
         .modal(true, move |s: &mut S| {
@@ -703,10 +765,18 @@ pub fn settings_modal_view<S: 'static>(
         })
         .child(card);
 
+    let sub_p = ui.sub_dialog_enter.progress();
     if let Some(ref mf) = ui.model_editor {
         let proto = ui.provider_editor.as_ref().map_or(ProviderApiProtocol::Messages, |p| p.protocol);
-        overlay =
-            overlay.child(model_editor_dialog(mf, proto, tokens, kit, on_action.clone(), on_ui.clone()));
+        overlay = overlay.child(model_editor_dialog(
+            mf,
+            proto,
+            sub_p,
+            tokens,
+            kit,
+            on_action.clone(),
+            on_ui.clone(),
+        ));
     }
     if let Some(ref candidates) = ui.discovered_models {
         let existing = ui.provider_editor.as_ref().map_or(&[][..], |p| p.models.as_slice());
@@ -714,6 +784,7 @@ pub fn settings_modal_view<S: 'static>(
             candidates,
             &ui.discovered_picked,
             existing,
+            sub_p,
             tokens,
             kit,
             on_action.clone(),
@@ -724,6 +795,7 @@ pub fn settings_modal_view<S: 'static>(
             mcp_form,
             ui.mcp_busy,
             ui.mcp_error.as_deref(),
+            sub_p,
             tokens,
             kit,
             on_action.clone(),
@@ -741,6 +813,7 @@ pub fn settings_modal_view<S: 'static>(
             true,
             busy,
             err,
+            sub_p,
             tokens,
             move |s: &mut S| c_act(s, SettingsAction::CancelRemoveProvider),
             move |s: &mut S| ok_act(s, SettingsAction::ConfirmRemoveProvider),
@@ -755,6 +828,7 @@ pub fn settings_modal_view<S: 'static>(
             true,
             ui.mcp_busy,
             ui.mcp_error.as_deref(),
+            sub_p,
             tokens,
             move |s: &mut S| c_act(s, SettingsAction::CancelRemoveMcp),
             move |s: &mut S| ok_act(s, SettingsAction::ConfirmRemoveMcp),
@@ -812,6 +886,8 @@ fn appearance_section_view<S: 'static>(
                 .checked(selected)
                 .label(accent.label())
                 .help(accent.label())
+                .hover_scale(1.1)
+                .hover_motion(fast_anim(), fast_anim())
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut S| act(s, SettingsAction::SetAccent(accent))),
         );

@@ -248,13 +248,15 @@ fn accent_grad(tokens: &ThemeTokens) -> (Color, Color) {
     }
 }
 fn chevron_glyph(expanded: bool, size: f32, color: Color) -> El {
-    let slot = el().size(size, size).center();
-    let g = lucide(&CHEVRON_RIGHT, size, color);
-    if expanded {
-        slot.rotate(std::f32::consts::FRAC_PI_2).child(g)
-    } else {
-        slot.child(g)
-    }
+    el().size(size, size)
+        .center()
+        .rotate(if expanded {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
+        .rotate_motion(super::motion::panel_chevron_anim())
+        .child(lucide(&CHEVRON_RIGHT, size, color))
 }
 fn disclosure_toggle<S: 'static>(
     key: &'static str,
@@ -585,22 +587,21 @@ fn run_section<S: 'static>(
         ContextUsageTone::Danger => (hex("#ef8587"), hex("#df4b52")),
         ContextUsageTone::Normal => accent_grad(tokens),
     };
-    let mut meter = el()
+    let meter = el()
         .key("ctx-meter")
         .w(RAIL_INNER_W)
         .h(10.0)
         .radius(RADIUS_PILL)
         .clip_rounded(RADIUS_PILL)
         .fill(trough)
-        .border(0.5, trough);
-    if fill_w > 0.0 {
-        meter = meter.child(
-            el().h(10.0)
-                .w(fill_w)
+        .border(0.5, trough)
+        .child(
+            el().key("ctx-meter-fill")
+                .h(10.0)
+                .animated_width(fill_w, super::motion::bar_anim())
                 .radius(RADIUS_PILL)
                 .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ga), (1.0, gb)]),
         );
-    }
 
     let mut sec = col()
         .w_full()
@@ -948,7 +949,7 @@ fn todo_section<S: 'static>(
         0.0
     };
     let (ga, gb) = accent_grad(tokens);
-    let mut track = el()
+    let track = el()
         .key("tp-progress-track")
         .role("progressbar")
         .label("任务进度")
@@ -958,77 +959,76 @@ fn todo_section<S: 'static>(
         .clip_rounded(RADIUS_PILL)
         .fill(trough)
         .border(0.5, trough);
-    if fill_w > 0.0 {
-        let mut fill = el()
-            .w(fill_w)
-            .h(8.0)
-            .radius(RADIUS_PILL)
-            .clip_rounded(RADIUS_PILL)
-            .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ga), (1.0, gb)]);
-        if is_moving {
-            let sx = -72.0 + ((ui.time_sec % SHEEN_CYCLE_SEC) / SHEEN_CYCLE_SEC) * (RAIL_INNER_W + 110.0);
-            fill = fill.child(el().absolute(sx, 0.0).w(72.0).h(8.0).linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [
-                    (0.0, Color::TRANSPARENT),
-                    (0.5, Color::WHITE.alpha(0.42)),
-                    (1.0, Color::TRANSPARENT),
-                ],
-            ));
-        }
-        track = track.child(fill);
+    let mut fill = el()
+        .key("tp-progress-fill")
+        .animated_width(fill_w, super::motion::bar_anim())
+        .h(8.0)
+        .radius(RADIUS_PILL)
+        .clip_rounded(RADIUS_PILL)
+        .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ga), (1.0, gb)]);
+    if is_moving && fill_w > 0.0 {
+        let sx = -72.0 + ((ui.time_sec % SHEEN_CYCLE_SEC) / SHEEN_CYCLE_SEC) * (RAIL_INNER_W + 110.0);
+        fill = fill.child(el().absolute(sx, 0.0).w(72.0).h(8.0).linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [
+                (0.0, Color::TRANSPARENT),
+                (0.5, Color::WHITE.alpha(0.42)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        ));
     }
-    let mut sec = col().w_full().px(12.0).pt(9.0).pb(8.0).gap(7.0).child(head).child(track);
-    if ui.todo_open || !all_done {
-        let done_ink =
-            color_mix_srgb(tokens.ink_faint, Color::TRANSPARENT, if tokens.dark { 0.78 } else { 0.88 });
-        let mut list = col().w_full().pt(2.0).gap(1.0);
-        for item in todos {
-            let (done, active) =
-                (item.status == TodoStatus::Completed, item.status == TodoStatus::InProgress);
-            let fg = if active {
-                tokens.ink
-            } else if done {
-                done_ink
+    let track = track.child(fill);
+    let done_ink =
+        color_mix_srgb(tokens.ink_faint, Color::TRANSPARENT, if tokens.dark { 0.78 } else { 0.88 });
+    let mut list = col().w_full().pt(2.0).gap(1.0);
+    for item in todos {
+        let (done, active) = (item.status == TodoStatus::Completed, item.status == TodoStatus::InProgress);
+        let fg = if active {
+            tokens.ink
+        } else if done {
+            done_ink
+        } else {
+            tokens.ink_soft
+        };
+        // `TodoProgressPanel.tsx`: render checkmark only on completed rows (no hollow circles).
+        let slot = el()
+            .size(12.0, 12.0)
+            .center()
+            .children(done.then(|| todo_check_icon(10.5, tokens.panel_sage)));
+        let r = row().w_full().h(26.0).px(7.0).gap(6.0).radius(8.0).center_y().child(slot).child(
+            lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+        list = list.child(if active {
+            r.fill(if tokens.dark {
+                Color::WHITE.alpha(0.09)
             } else {
-                tokens.ink_soft
-            };
-            // `TodoProgressPanel.tsx`: render checkmark only on completed rows (no hollow circles).
-            let slot = el()
-                .size(12.0, 12.0)
-                .center()
-                .children(done.then(|| todo_check_icon(10.5, tokens.panel_sage)));
-            let r = row().w_full().h(26.0).px(7.0).gap(6.0).radius(8.0).center_y().child(slot).child(
-                lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-            list = list.child(if active {
-                r.fill(if tokens.dark {
-                    Color::WHITE.alpha(0.09)
+                Color::WHITE.alpha(0.96)
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 7.0,
+                spread: -2.0,
+                color: if tokens.dark {
+                    Color::BLACK.alpha(0.44)
                 } else {
-                    Color::WHITE.alpha(0.96)
-                })
-                .box_shadow(Shadow {
-                    x: 0.0,
-                    y: 2.0,
-                    blur: 7.0,
-                    spread: -2.0,
-                    color: if tokens.dark {
-                        Color::BLACK.alpha(0.44)
-                    } else {
-                        Color::srgba_u8(15, 23, 42, 30)
-                    },
-                    inset: false,
-                })
-            } else {
-                r
-            });
-        }
-        sec = sec.child(list);
+                    Color::srgba_u8(15, 23, 42, 30)
+                },
+                inset: false,
+            })
+        } else {
+            r
+        });
     }
-    sec
+    col().w_full().px(12.0).pt(9.0).pb(8.0).gap(7.0).child(head).child(track).child(
+        el().key("rail-todo-fold")
+            .w_full()
+            .animated_height_auto(ui.todo_open || !all_done, super::motion::todo_fold_anim())
+            .child(list),
+    )
 }
 
 fn background_tasks_section<S: 'static>(

@@ -9,6 +9,7 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use super::motion::{DUR_MENU, DUR_SMOOTH, EnterAnim, SlidingPill, apply_menu_enter, smooth_anim};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
@@ -39,7 +40,6 @@ pub enum SidebarContextMenu {
     },
 }
 
-#[derive(Default)]
 pub struct SidebarUi {
     pub search: TextEdit,
     pub hovered_workspace: Option<String>,
@@ -57,9 +57,85 @@ pub struct SidebarUi {
     anim_active: bool,
     time_sec: f64,
     last_collapsed: Option<bool>,
+    pub session_slider_ws: Option<String>,
+    pub session_slider: SlidingPill,
+    pub menu_enter: EnterAnim,
+}
+
+impl Default for SidebarUi {
+    fn default() -> Self {
+        Self {
+            search: TextEdit::default(),
+            hovered_workspace: None,
+            hovered_session: None,
+            expanded_workspaces: BTreeSet::new(),
+            context_menu: None,
+            resizing: false,
+            resize_start_width: 0.0,
+            now_epoch_secs: None,
+            anim_width: None,
+            anim_from: 0.0,
+            anim_target: 0.0,
+            anim_start: 0.0,
+            anim_active: false,
+            time_sec: 0.0,
+            last_collapsed: None,
+            session_slider_ws: None,
+            session_slider: SlidingPill::new(DUR_SMOOTH),
+            menu_enter: EnterAnim::settled(DUR_MENU),
+        }
+    }
 }
 
 impl SidebarUi {
+    pub fn sync_session_slider_from_store(&mut self, store: &AppStore) {
+        let mut found: Option<(String, usize)> = None;
+        if let Some(sid) = store.active_session_id() {
+            for ws in store.workspaces() {
+                let root = workspace_key(&ws.root);
+                let sessions = store.sessions_for_workspace(&root);
+                let show_all = self.expanded_workspaces.contains(&root);
+                let visible = if show_all {
+                    sessions
+                } else {
+                    &sessions[..sessions.len().min(VISIBLE_SESSION_LIMIT)]
+                };
+                if let Some(idx) = visible.iter().position(|s| s.thread_id == sid) {
+                    found = Some((root, idx));
+                    break;
+                }
+            }
+        }
+        match found {
+            Some((ws, idx)) => self.sync_session_slider(Some(&ws), Some(idx)),
+            None => self.sync_session_slider(None, None),
+        }
+    }
+
+    pub fn sync_session_slider(&mut self, active_ws: Option<&str>, active_idx: Option<usize>) {
+        match (active_ws, active_idx) {
+            (Some(ws), Some(idx)) => {
+                let y = 2.0 + idx as f32 * 34.0;
+                if self.session_slider_ws.as_deref() == Some(ws) && self.session_slider.is_initialized() {
+                    self.session_slider.move_to(y);
+                } else {
+                    self.session_slider_ws = Some(ws.to_owned());
+                    self.session_slider.snap(y);
+                }
+            }
+            _ => {
+                self.session_slider_ws = None;
+                self.session_slider.reset();
+            }
+        }
+    }
+
+    pub fn tick_effects(&mut self, dt_sec: f64) -> bool {
+        let mut active = self.session_slider.tick(dt_sec);
+        active |= self.menu_enter.tick(dt_sec);
+        active
+    }
+
     /// Smoothly animates sidebar width on collapse/expand toggles. Returns `false` at rest.
     pub fn tick(&mut self, dt_sec: f64, collapsed: bool, expanded_width: f32) -> bool {
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
@@ -422,8 +498,11 @@ pub fn sidebar_context_menu<S: 'static>(
     let left = (raw_x + 4.0).clamp(pad, (viewport_size.0 - menu_w - pad).max(pad));
     let top = (raw_y + 2.0).clamp(pad, (viewport_size.1 - est_h - pad).max(pad));
     let box_el = col().key("sidebar-context-menu").w(menu_w).padding(4.0).gap(2.0).radius(12.0);
-    let panel = apply_shadows(box_el.continuous_corners().fill(tokens.raised), &tokens.shadows.floating)
-        .children(entries);
+    let panel = apply_menu_enter(
+        apply_shadows(box_el.continuous_corners().fill(tokens.raised), &tokens.shadows.floating)
+            .children(entries),
+        ui.menu_enter.progress(),
+    );
     let bd = el().key("sidebar-context-menu-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     Some(
         bd.on_press(move |s: &mut S| on_action(s, SidebarAction::CloseContextMenu))
@@ -609,13 +688,15 @@ fn workspace_section<S: 'static>(
             tokens,
             on_action.clone(),
         ));
-        if !sessions.is_empty() && expanded {
+        if !sessions.is_empty() {
             let show_all = ui.expanded_workspaces.contains(&root);
             let visible = if show_all {
                 sessions
             } else {
                 &sessions[..sessions.len().min(VISIBLE_SESSION_LIMIT)]
             };
+            let slider_active = ui.session_slider_ws.as_deref() == Some(root.as_str())
+                && visible.iter().any(|s| store.active_session_id() == Some(s.thread_id.as_str()));
             let mut sc = col().w_full().py(2.0).gap(2.0);
             for session in visible {
                 let title = titles.get(&session.thread_id).map(String::as_str).unwrap_or(NEW_TASK_TITLE);
@@ -628,6 +709,7 @@ fn workspace_section<S: 'static>(
                     session,
                     title,
                     sel,
+                    slider_active,
                     live,
                     unread,
                     now_secs,
@@ -662,7 +744,27 @@ fn workspace_section<S: 'static>(
                     .child(lbl(&more_lbl, 12.0, 400.0, 16.0, tokens.ink_faint));
                 sc = sc.child(more_btn);
             }
-            group = group.child(sc);
+            let session_stack = if slider_active {
+                let pill = apply_shadows(
+                    el().key(format!("sidebar-session-slider-{ws_idx}"))
+                        .absolute(0.0, ui.session_slider.current_y())
+                        .w_full()
+                        .h(32.0)
+                        .radius(RADIUS_LG)
+                        .continuous_corners()
+                        .fill(tokens.selected),
+                    &tokens.shadows.selected,
+                );
+                el().w_full().child(pill).child(sc)
+            } else {
+                sc
+            };
+            group = group.child(
+                el().key(format!("ws-sessions-{ws_idx}"))
+                    .w_full()
+                    .animated_height_auto(expanded, smooth_anim())
+                    .child(session_stack),
+            );
         }
         list = list.child(group);
     }
@@ -768,6 +870,7 @@ fn session_row<S: 'static>(
     session: &ThreadSummary,
     title: &str,
     selected: bool,
+    slider_active: bool,
     live: Option<&LiveSessionState>,
     unread: bool,
     now_secs: i64,
@@ -796,13 +899,17 @@ fn session_row<S: 'static>(
     let (sp, pa) = (session.thread_id.clone(), on_action.clone());
     let (sm, tm, ma) = (session.thread_id.clone(), title.to_owned(), on_action.clone());
     let (sh, ha) = (session.thread_id.clone(), on_action);
-    let bg = if selected {
+    let bg = if selected && !slider_active {
         tokens.selected
     } else {
         Color::TRANSPARENT
     };
     let hover = if selected {
-        tokens.selected
+        if slider_active {
+            Color::TRANSPARENT
+        } else {
+            tokens.selected
+        }
     } else {
         tokens.soft_fill
     };
@@ -848,7 +955,7 @@ fn session_row<S: 'static>(
     if !rel.is_empty() {
         item = item.child(lbl(&rel, 11.0, 400.0, 14.0, tokens.ink_faint.alpha(0.85)));
     }
-    if selected {
+    if selected && !slider_active {
         apply_shadows(item.continuous_corners(), &tokens.shadows.selected)
     } else {
         item

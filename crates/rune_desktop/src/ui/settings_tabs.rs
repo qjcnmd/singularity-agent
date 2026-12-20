@@ -50,13 +50,16 @@ pub(crate) fn page_frame(title: &'static str, action: Option<El>, body: El, toke
 }
 
 fn chevron(expanded: bool, size: f32, color: Color) -> El {
-    let g = lucide(&CHEVRON_RIGHT, size, color);
-    let slot = el().size(size, size).center();
-    if expanded {
-        slot.rotate(std::f32::consts::FRAC_PI_2).child(g)
+    let angle = if expanded {
+        std::f32::consts::FRAC_PI_2
     } else {
-        slot.child(g)
-    }
+        0.0
+    };
+    el().size(size, size)
+        .center()
+        .rotate(angle)
+        .rotate_motion(super::motion::smooth_anim())
+        .child(lucide(&CHEVRON_RIGHT, size, color))
 }
 
 fn tab_pill<S: 'static>(
@@ -118,24 +121,29 @@ fn area_field<S: 'static>(
     )
 }
 
-fn dialog_shell_inner<S: 'static>(
+struct DialogConfig<'a> {
     key: &'static str,
     width: f32,
-    header_title: &str,
+    header_title: &'a str,
     show_close: bool,
+    enter_progress: f32,
+}
+
+fn dialog_shell_inner<S: 'static>(
+    cfg: DialogConfig<'_>,
     body: El,
     footer: Option<El>,
     tokens: &ThemeTokens,
     on_close: impl Fn(&mut S) + Clone + 'static,
 ) -> El {
     let mut header = row().w_full().px(22.0).pt(18.0).pb(10.0).gap(12.0).center_y().child(lbl(
-        header_title,
+        cfg.header_title,
         15.5,
         600.0,
         20.0,
         tokens.ink,
     ));
-    if show_close {
+    if cfg.show_close {
         header = header.child(el().grow(1.0)).child(
             el().role("button")
                 .label("关闭对话框")
@@ -148,7 +156,7 @@ fn dialog_shell_inner<S: 'static>(
                 .child(lucide(&X, 16.0, tokens.ink_soft)),
         );
     }
-    let mut card = col().w(width).max_h(560.0).child(header).child(body);
+    let mut card = col().w(cfg.width).max_h(560.0).child(header).child(body);
     if let Some(foot) = footer {
         card = card.child(foot);
     }
@@ -160,25 +168,41 @@ fn dialog_shell_inner<S: 'static>(
             .border(1.0, tokens.line),
         &tokens.shadows.floating,
     );
-    el().key(key)
+    let modal = super::motion::apply_modal_enter(modal, cfg.enter_progress);
+    let scrim_alpha = (71.0 * super::motion::backdrop_alpha(cfg.enter_progress)).round() as u8;
+    el().key(cfg.key)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgba_u8(20, 20, 30, 71))
+        .fill(Color::srgba_u8(20, 20, 30, scrim_alpha))
         .backdrop_blur(rune::BackdropBlur::new(3.0))
         .center()
         .modal(true, on_close)
         .child(modal)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dialog_shell<S: 'static>(
     key: &'static str,
     width: f32,
     header_title: &str,
+    enter_progress: f32,
     body: El,
     footer: Option<El>,
     tokens: &ThemeTokens,
     on_close: impl Fn(&mut S) + Clone + 'static,
 ) -> El {
-    dialog_shell_inner(key, width, header_title, true, body, footer, tokens, on_close)
+    dialog_shell_inner(
+        DialogConfig {
+            key,
+            width,
+            header_title,
+            show_close: true,
+            enter_progress,
+        },
+        body,
+        footer,
+        tokens,
+        on_close,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,6 +213,7 @@ pub fn confirm_dialog_view<S: 'static>(
     danger: bool,
     pending: bool,
     error: Option<&str>,
+    enter_progress: f32,
     tokens: &ThemeTokens,
     on_cancel: impl Fn(&mut S) + Clone + 'static,
     on_confirm: impl Fn(&mut S) + 'static,
@@ -227,7 +252,19 @@ pub fn confirm_dialog_view<S: 'static>(
         .child(el().grow(1.0))
         .child(cancel_btn)
         .child(confirm_btn);
-    dialog_shell_inner("confirm-dialog", 420.0, title, false, body, Some(footer), tokens, on_cancel)
+    dialog_shell_inner(
+        DialogConfig {
+            key: "confirm-dialog",
+            width: 420.0,
+            header_title: title,
+            show_close: false,
+            enter_progress,
+        },
+        body,
+        Some(footer),
+        tokens,
+        on_cancel,
+    )
 }
 
 pub fn protocol_picker_view<S: 'static>(
@@ -260,6 +297,7 @@ pub fn protocol_picker_view<S: 'static>(
                 } else {
                     std::f32::consts::FRAC_PI_2
                 })
+                .rotate_motion(super::motion::smooth_anim())
                 .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
         );
     if !open {
@@ -656,6 +694,7 @@ fn provider_editor_view<S: 'static>(
 pub(crate) fn model_editor_dialog<S: 'static>(
     form: &ModelFormState,
     protocol: ProviderApiProtocol,
+    enter_progress: f32,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -746,6 +785,7 @@ pub(crate) fn model_editor_dialog<S: 'static>(
         } else {
             "编辑模型"
         },
+        enter_progress,
         body,
         Some(footer),
         tokens,
@@ -757,6 +797,7 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
     candidates: &[String],
     picked: &BTreeSet<String>,
     existing: &[ModelConfigurationInput],
+    enter_progress: f32,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -800,6 +841,7 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
         "discovered-models-dialog",
         520.0,
         "选择可用模型",
+        enter_progress,
         list.max_h(340.0).scroll(ScrollSpec { stick_bottom: false }),
         Some(footer),
         tokens,
@@ -878,11 +920,11 @@ pub(crate) fn mcp_section_view<S: 'static>(
                 }));
         }
         let mut item = col().w_full().child(head);
-        if open {
-            match &state.connection {
-                McpConnectionState::Failed { error } => {
-                    let (rid, ract) = (srv.server_id.clone(), on_action.clone());
-                    item = item.child(hline(tokens.line)).child(
+        let detail_opt = match &state.connection {
+            McpConnectionState::Failed { error } => {
+                let (rid, ract) = (srv.server_id.clone(), on_action.clone());
+                Some(
+                    col().w_full().child(hline(tokens.line)).child(
                         col()
                             .w_full()
                             .px(14.0)
@@ -895,26 +937,35 @@ pub(crate) fn mcp_section_view<S: 'static>(
                                 tokens,
                                 move |s| ract(s, SettingsAction::ReconnectMcp(rid.clone())),
                             )),
-                    );
-                }
-                McpConnectionState::Connected { tools } if !tools.is_empty() => {
-                    let mut tl_el = col().w_full().px(14.0).py(6.0);
-                    for (idx, tool) in tools.iter().enumerate() {
-                        if idx > 0 {
-                            tl_el = tl_el.child(hline(tokens.line));
-                        }
-                        let mut t = col().w_full().py(7.0).gap(3.0).child(
+                    ),
+                )
+            }
+            McpConnectionState::Connected { tools } if !tools.is_empty() => {
+                let mut tl_el = col().w_full().px(14.0).py(6.0);
+                for (idx, tool) in tools.iter().enumerate() {
+                    if idx > 0 {
+                        tl_el = tl_el.child(hline(tokens.line));
+                    }
+                    let mut t =
+                        col().w_full().py(7.0).gap(3.0).child(
                             text(&tool.name).font(TextStyle::new(12.0, 500.0).mono()).color(tokens.ink),
                         );
-                        if !tool.description.is_empty() {
-                            t = t.child(lbl(&tool.description, 12.0, 400.0, 17.0, tokens.ink_soft).wrap());
-                        }
-                        tl_el = tl_el.child(t);
+                    if !tool.description.is_empty() {
+                        t = t.child(lbl(&tool.description, 12.0, 400.0, 17.0, tokens.ink_soft).wrap());
                     }
-                    item = item.child(hline(tokens.line)).child(tl_el);
+                    tl_el = tl_el.child(t);
                 }
-                _ => {}
+                Some(col().w_full().child(hline(tokens.line)).child(tl_el))
             }
+            _ => None,
+        };
+        if let Some(detail) = detail_opt {
+            item = item.child(
+                el().key(format!("mcp-body-{}", srv.server_id))
+                    .w_full()
+                    .animated_height_auto(open, super::motion::smooth_anim())
+                    .child(detail),
+            );
         }
         rows.push(item);
     }
@@ -944,10 +995,12 @@ pub(crate) fn mcp_section_view<S: 'static>(
     page_frame("MCP", None, content.child(settings_card(rows, tokens)), tokens)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mcp_editor_dialog<S: 'static>(
     form: &McpFormState,
     busy: bool,
     mutation_error: Option<&str>,
+    enter_progress: f32,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -1069,6 +1122,7 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
         "mcp-editor-dialog",
         520.0,
         if form.is_new { "添加 MCP" } else { "编辑 MCP" },
+        enter_progress,
         f.max_h(400.0).scroll(ScrollSpec { stick_bottom: false }),
         Some(footer),
         tokens,
@@ -1303,7 +1357,7 @@ fn skill_detail_view<S: 'static>(
     } else {
         page = page.child(lbl("读取中…", 12.5, 400.0, 17.0, tokens.ink_faint));
     }
-    page
+    super::motion::apply_slide_x_enter(page, ui.skill_detail_enter.progress(), 14.0)
 }
 
 pub(crate) fn instructions_section_view<S: 'static>(
@@ -1409,7 +1463,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
                 move |s| on_action(s, SettingsAction::SaveInstructions),
             )),
     );
-    let framed = apply_shadows(
+    let mut framed = apply_shadows(
         card.radius(14.0)
             .continuous_corners()
             .clip_rounded(14.0)
@@ -1417,5 +1471,8 @@ pub(crate) fn instructions_section_view<S: 'static>(
             .border(1.0, tokens.card_border),
         &tokens.shadows.card,
     );
+    if ui.instructions_enter.is_active() {
+        framed = framed.opacity(super::motion::ease_out(f64::from(ui.instructions_enter.progress())));
+    }
     page_frame("自定义指令", None, col().w_full().gap(12.0).child(tabs).child(framed), tokens)
 }

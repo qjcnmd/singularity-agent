@@ -70,11 +70,15 @@ pub(super) fn icon_btn<S: 'static>(
 }
 
 pub(super) fn expand_chevron(expanded: bool, size: f32, color: Color) -> El {
-    icons::chevron_right(size, color, 1.75).rotate(if expanded {
-        std::f32::consts::FRAC_PI_2
-    } else {
-        0.0
-    })
+    el().size(size, size)
+        .center()
+        .rotate(if expanded {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
+        .rotate_motion(super::motion::smooth_anim())
+        .child(icons::chevron_right(size, color, 1.75))
 }
 
 pub(super) fn step_tone_color(status: ToolStatus, tokens: &ThemeTokens) -> Color {

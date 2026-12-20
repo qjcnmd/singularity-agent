@@ -4,6 +4,7 @@
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
+use super::motion::{DUR_MENU, EnterAnim, apply_menu_enter};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
@@ -17,7 +18,7 @@ const RAIL_HEIGHT: f32 = 2.5;
 const MIN_NONZERO_FILL_WIDTH: f32 = 4.0;
 
 /// Ephemeral UI state owned by the host for the conversation header bar.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct HeaderUi {
     pub menu_open: bool,
     pub status_hovered: bool,
@@ -25,6 +26,25 @@ pub struct HeaderUi {
     pub show_more_button: bool,
     /// Optional compact drawer open state (shifts active status pill state).
     pub compact_drawer_open: bool,
+    pub menu_enter: EnterAnim,
+}
+
+impl Default for HeaderUi {
+    fn default() -> Self {
+        Self {
+            menu_open: false,
+            status_hovered: false,
+            show_more_button: false,
+            compact_drawer_open: false,
+            menu_enter: EnterAnim::settled(DUR_MENU),
+        }
+    }
+}
+
+impl HeaderUi {
+    pub fn tick(&mut self, dt_sec: f64) -> bool {
+        self.menu_enter.tick(dt_sec)
+    }
 }
 
 /// Every user interaction emitted by the conversation header and its actions menu.
@@ -210,23 +230,26 @@ pub fn header_actions_menu<S: 'static>(
         },
     );
 
-    let panel = apply_shadows(
-        col()
-            .key("header-actions-menu")
-            .w(menu_w)
-            .padding(4.0)
-            .gap(2.0)
-            .radius(12.0)
-            .continuous_corners()
-            .fill(tokens.raised),
-        &tokens.shadows.floating,
-    )
-    .child(status_item)
-    .child(files_item)
-    .child(compact_item)
-    .child(el().w_full().h(1.0).my(2.0).fill(tokens.line))
-    .child(theme_item)
-    .child(settings_item);
+    let panel = apply_menu_enter(
+        apply_shadows(
+            col()
+                .key("header-actions-menu")
+                .w(menu_w)
+                .padding(4.0)
+                .gap(2.0)
+                .radius(12.0)
+                .continuous_corners()
+                .fill(tokens.raised),
+            &tokens.shadows.floating,
+        )
+        .child(status_item)
+        .child(files_item)
+        .child(compact_item)
+        .child(el().w_full().h(1.0).my(2.0).fill(tokens.line))
+        .child(theme_item)
+        .child(settings_item),
+        ui.menu_enter.progress(),
+    );
 
     let dismiss = on_action;
     Some(

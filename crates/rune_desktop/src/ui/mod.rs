@@ -10,6 +10,7 @@ pub mod effort_slider;
 pub mod file_panel;
 pub mod header;
 pub mod model_picker;
+pub mod motion;
 pub mod right_rail;
 pub mod settings;
 pub mod settings_tabs;
@@ -75,6 +76,7 @@ pub struct DesktopApp {
     pub settings: SettingsUi,
     pub rename_dialog: Option<RenameDialogState>,
     pub delete_dialog: Option<DeleteDialogState>,
+    pub dialog_enter: motion::EnterAnim,
     pub last_draft_key: Option<String>,
     pub last_session_id: Option<String>,
     pub pending_copy: Option<String>,
@@ -117,6 +119,7 @@ impl DesktopApp {
             settings: SettingsUi::default(),
             rename_dialog: None,
             delete_dialog: None,
+            dialog_enter: motion::EnterAnim::settled(motion::DUR_SPRING),
             last_draft_key: None,
             last_session_id: None,
             pending_copy: None,
@@ -199,6 +202,9 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
         app.store.settings_modal.open = true;
+        app.settings.nav_slider.snap(app.settings.active_section.index() as f32 * 34.0);
+        app.settings.modal_enter.snap_settled();
+        app.settings.pane_enter.snap_settled();
         app.settings.sync_from_store(&app.store);
     }
     if let Some(open) = app.pending_scene_rail_open.take() {
@@ -277,10 +283,17 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         changed |= app.model_picker.tick(dt, sky, is_max);
     }
 
+    let file_panel_open = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+    app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
     changed |= app.right_rail.tick_for_store(&app.store, dt as f32);
     changed |= app.composer.tick_capsule(dt);
     changed |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
+    changed |= app.sidebar.tick_effects(dt);
+    changed |= app.header.tick(dt);
+    changed |= app.file_panel.tick(dt, file_panel_open);
+    changed |= app.settings.tick(dt, app.store.settings_modal.open);
+    changed |= app.dialog_enter.tick(dt);
     changed |= app.math.changed();
     changed
 }
@@ -392,14 +405,20 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .child(resize_el)
         .child(center_col);
 
-    if file_panel_visible {
-        shell = shell.child(file_panel_view(
-            &app.store,
-            &tokens,
-            &kit,
-            &app.file_panel,
-            dispatch::handle_file_panel,
-        ));
+    if app.file_panel.is_visible(file_panel_visible) {
+        let factor = app.file_panel.slide_factor(file_panel_visible);
+        let panel = file_panel_view(&app.store, &tokens, &kit, &app.file_panel, dispatch::handle_file_panel);
+        let drawer = if factor < 1.0 {
+            let panel_w = app.store.prefs.file_panel_width.max(0.0);
+            el().key("file-panel-slide-clip")
+                .w(panel_w * factor.max(0.0))
+                .h_full()
+                .clip_soft(0.0)
+                .child(panel.absolute(0.0, 0.0))
+        } else {
+            panel
+        };
+        shell = shell.child(drawer);
     }
 
     let mut root = el().key("root").w_full().h_full().fill(tokens.canvas).child(shell);
@@ -569,7 +588,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if let Some(dlg) = app.rename_dialog.as_ref() {
-        root = root.child(rename_session_dialog(dlg, &tokens));
+        root = root.child(rename_session_dialog(dlg, app.dialog_enter.progress(), &tokens));
     }
     if let Some(dlg) = app.delete_dialog.as_ref() {
         let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
@@ -580,6 +599,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             true,
             false,
             None,
+            app.dialog_enter.progress(),
             &tokens,
             |s: &mut DesktopApp| s.delete_dialog = None,
             |s: &mut DesktopApp| {
@@ -599,7 +619,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     root
 }
 
-fn rename_session_dialog(dlg: &RenameDialogState, tokens: &ThemeTokens) -> El {
+fn rename_session_dialog(dlg: &RenameDialogState, enter_progress: f32, tokens: &ThemeTokens) -> El {
     let input = text_input(&dlg.input, TextStyle::new(13.5, 400.0).lh(20.0))
         .key("rename-session-input")
         .w_full()
@@ -654,6 +674,7 @@ fn rename_session_dialog(dlg: &RenameDialogState, tokens: &ThemeTokens) -> El {
         "rename-session-dialog",
         380.0,
         "重命名会话",
+        enter_progress,
         body,
         None,
         tokens,

@@ -1059,15 +1059,16 @@ fn render_activity_group<S: 'static>(
         )
         .child(txt(summary.label, FONT_SIZE_BLOCK, 400.0, step_tone_color(summary.status, tokens)))
         .children(collapsible.then(|| expand_chevron(expanded, 13.0, tokens.step_faint)));
-    let mut group = col().key(group_key.to_owned()).w_full().gap(2.0).child(head);
-    if expanded || !collapsible {
-        let mut body = col().w_full().pl(16.0).gap(2.0);
-        for item in rows {
-            body = body.child(render_activity_row(item, cwd, user_home, tasks, tokens, kit, ui, cb));
-        }
-        group = group.child(body);
+    let mut body = col().w_full().pl(16.0).gap(2.0);
+    for item in rows {
+        body = body.child(render_activity_row(item, cwd, user_home, tasks, tokens, kit, ui, cb));
     }
-    group
+    col().key(group_key.to_owned()).w_full().gap(2.0).child(head).child(
+        el().key(format!("activity-body-{group_key}"))
+            .w_full()
+            .animated_height_auto(expanded || !collapsible, super::motion::smooth_anim())
+            .child(body),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1213,7 +1214,16 @@ fn disclosure_block<S: 'static>(
         .child(txt(title, FONT_SIZE_BLOCK, 400.0, tone))
         .children(preview.map(|p| txt(p, FONT_SIZE_BLOCK, 400.0, tokens.step_faint).max_lines(1)))
         .children(can_expand.then(|| expand_chevron(expanded, 12.5, tokens.step_faint)));
-    col().key(item_key.to_owned()).w_full().gap(2.0).child(toggle).children(body)
+    let mut block = col().key(item_key.to_owned()).w_full().gap(2.0).child(toggle);
+    if let Some(b) = body {
+        block = block.child(
+            el().key(format!("disc-body-{item_key}"))
+                .w_full()
+                .animated_height_auto(expanded, super::motion::smooth_anim())
+                .child(b),
+        );
+    }
+    block
 }
 
 fn render_thinking_row<S: 'static>(
@@ -1236,7 +1246,7 @@ fn render_thinking_row<S: 'static>(
             }
         })
         .filter(|s| !s.is_empty());
-    let body = (expanded && !trimmed.is_empty()).then(|| {
+    let body = (!trimmed.is_empty()).then(|| {
         el().px(10.0).py(4.0).child(
             text(trimmed.to_owned())
                 .font(TextStyle::new(FONT_SIZE_BLOCK, 400.0).lh(20.5))
@@ -1272,7 +1282,7 @@ fn render_compaction_row<S: 'static>(
 ) -> El {
     let can_expand = !content.is_empty() && content != title;
     let expanded = can_expand && ui.expanded_keys.contains(item_key);
-    let body = expanded.then(|| {
+    let body = can_expand.then(|| {
         el().px(10.0).py(6.0).child(
             Markdown::new(content)
                 .key(format!("compact-md-{item_key}"))

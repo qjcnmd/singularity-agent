@@ -376,11 +376,15 @@ fn index_chip(index: usize, tokens: &ThemeTokens) -> El {
 }
 
 fn chevron(expanded: bool, tokens: &ThemeTokens) -> El {
-    icons::chevron_right(12.0, tokens.ink_soft, 1.8).rotate(if expanded {
-        std::f32::consts::FRAC_PI_2
-    } else {
-        0.0
-    })
+    el().size(12.0, 12.0)
+        .center()
+        .rotate(if expanded {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
+        .rotate_motion(super::motion::smooth_anim())
+        .child(icons::chevron_right(12.0, tokens.ink_soft, 1.8))
 }
 
 /// Renders the floating selection pill (`批注` + `复制`) or active annotation editor popover.

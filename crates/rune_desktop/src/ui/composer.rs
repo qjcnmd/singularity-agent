@@ -238,7 +238,11 @@ fn chevron(up_or_down: bool, size: f32, color: Color) -> El {
     } else {
         std::f32::consts::FRAC_PI_2
     };
-    el().rotate(angle).child(icons::chevron_right(size, color, 1.8))
+    el().size(size, size)
+        .center()
+        .rotate(angle)
+        .rotate_motion(super::motion::capsule_chevron_anim())
+        .child(icons::chevron_right(size, color, 1.8))
 }
 
 fn circle_x<S: 'static>(
@@ -895,9 +899,6 @@ fn draft_annotations_tray<S: 'static>(
         .mb(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], tokens.line)
         .child(head);
-    if !expanded {
-        return tray;
-    }
 
     let mut list = col().w_full().max_h(168.0).pt(4.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for (idx, ann) in annotations.iter().enumerate() {
@@ -956,7 +957,12 @@ fn draft_annotations_tray<S: 'static>(
                 .child(rm),
         );
     }
-    tray.child(list)
+    tray.child(
+        el().key("composer-annotations-body")
+            .w_full()
+            .animated_height_auto(expanded, super::motion::smooth_anim())
+            .child(list),
+    )
 }
 
 fn draft_images_row<S: 'static>(
@@ -1182,6 +1188,7 @@ fn composer_toolbar<S: 'static>(
         SendMode::Busy => "正在处理",
         SendMode::Idle => store.submission_state().blocked_reason.unwrap_or("发送消息"),
     };
+    let core = el().size(30.0, 30.0).radius(15.0).fill(core_bg).center().child(core_icon);
     let send_btn = el()
         .key("composer-send-button")
         .size(32.0, 32.0)
@@ -1192,12 +1199,13 @@ fn composer_toolbar<S: 'static>(
         .role("button")
         .label(label)
         .help(label)
+        .press_scale(if on { 0.94 } else { 1.0 })
         .on_press(move |s: &mut S| match mode {
             SendMode::Send => on_action(s, ComposerAction::Submit),
             SendMode::Stop => on_action(s, ComposerAction::Abort),
             SendMode::Busy | SendMode::Idle => {}
         })
-        .child(el().size(30.0, 30.0).radius(15.0).fill(core_bg).center().child(core_icon));
+        .child(core);
 
     row()
         .w_full()

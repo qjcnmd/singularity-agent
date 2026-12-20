@@ -175,6 +175,9 @@ fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
     app.store.settings_modal.open = true;
     app.store.settings_modal.active_tab = section.to_store_tab();
     app.settings.active_section = section;
+    app.settings.nav_slider.snap(section.index() as f32 * 34.0);
+    app.settings.modal_enter.restart();
+    app.settings.pane_enter.restart();
     app.settings.sync_from_store(&app.store);
     fetch_settings_section(app, section);
 }
@@ -284,12 +287,14 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             ensure_data_loaded(app);
         }
         SidebarAction::RenameSession { session_id, current_title } => {
+            app.dialog_enter.restart();
             app.rename_dialog = Some(RenameDialogState {
                 session_id,
                 input: TextEdit::new(current_title),
             });
         }
         SidebarAction::DeleteSession { session_id, title } => {
+            app.dialog_enter.restart();
             app.delete_dialog = Some(DeleteDialogState { session_id, title });
         }
         SidebarAction::ToggleCollapse => {
@@ -308,9 +313,11 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
         SidebarAction::HoverWorkspace(ws) => app.sidebar.hovered_workspace = ws,
         SidebarAction::HoverSession(sid) => app.sidebar.hovered_session = sid,
         SidebarAction::OpenWorkspaceMenu { workspace_root, x, y } => {
+            app.sidebar.menu_enter.restart();
             app.sidebar.context_menu = Some(SidebarContextMenu::Workspace { workspace_root, x, y });
         }
         SidebarAction::OpenSessionMenu { session_id, title, x, y } => {
+            app.sidebar.menu_enter.restart();
             app.sidebar.context_menu = Some(SidebarContextMenu::Session { session_id, title, x, y });
         }
         SidebarAction::CloseContextMenu => app.sidebar.context_menu = None,
@@ -354,7 +361,12 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
         }
         HeaderAction::ToggleTheme => handle_sidebar(app, SidebarAction::ToggleTheme),
         HeaderAction::OpenSettings => open_settings_section(app, SettingsSection::Appearance),
-        HeaderAction::ToggleHeaderMenu => app.header.menu_open = !app.header.menu_open,
+        HeaderAction::ToggleHeaderMenu => {
+            app.header.menu_open = !app.header.menu_open;
+            if app.header.menu_open {
+                app.header.menu_enter.restart();
+            }
+        }
         HeaderAction::CloseHeaderMenu => app.header.menu_open = false,
         HeaderAction::HoverStatusPill(h) => app.header.status_hovered = h,
     }
@@ -859,7 +871,11 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
     match action {
         SettingsAction::Close => app.store.settings_modal.open = false,
         SettingsAction::SelectSection(section) => {
-            app.settings.active_section = section;
+            if app.settings.active_section != section {
+                app.settings.active_section = section;
+                app.settings.nav_slider.move_to(section.index() as f32 * 34.0);
+                app.settings.pane_enter.restart();
+            }
             app.store.settings_modal.active_tab = section.to_store_tab();
             fetch_settings_section(app, section);
         }
@@ -922,6 +938,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.protocol_picker_open = !app.settings.protocol_picker_open;
         }
         SettingsAction::DiscoverModels => {
+            app.settings.sub_dialog_enter.restart();
             if let (Some(form), Some(bridge)) = (app.settings.provider_editor.as_ref(), app.bridge.as_ref()) {
                 let key = {
                     let t = form.api_key.text.trim();
@@ -942,10 +959,12 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.discovered_picked.clear();
         }
         SettingsAction::OpenNewModel => {
+            app.settings.sub_dialog_enter.restart();
             app.settings.model_editor = Some(super::settings::ModelFormState::new_blank());
         }
         SettingsAction::EditModel(idx) => {
             if let Some(m) = app.settings.provider_editor.as_ref().and_then(|f| f.models.get(idx)).cloned() {
+                app.settings.sub_dialog_enter.restart();
                 app.settings.model_editor = Some(super::settings::ModelFormState::from_model(idx, &m));
             }
         }
@@ -1006,7 +1025,10 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 bridge.save_provider(provider, key);
             }
         }
-        SettingsAction::RequestRemoveProvider(p) => app.settings.provider_confirm_remove = Some(p),
+        SettingsAction::RequestRemoveProvider(p) => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.provider_confirm_remove = Some(p);
+        }
         SettingsAction::ConfirmRemoveProvider => {
             if let (Some(p), Some(bridge)) =
                 (app.settings.provider_confirm_remove.take(), app.bridge.as_ref())
@@ -1032,9 +1054,11 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::ToggleMcpServer(id) => app.settings.toggle_mcp_expanded(&id),
         SettingsAction::OpenNewMcp => {
+            app.settings.sub_dialog_enter.restart();
             app.settings.mcp_editor = Some(super::settings::McpFormState::new_blank());
         }
         SettingsAction::EditMcp(input) => {
+            app.settings.sub_dialog_enter.restart();
             app.settings.mcp_editor = Some(super::settings::McpFormState::from_server(&input));
         }
         SettingsAction::SetMcpTransportKind(kind) => {
@@ -1070,7 +1094,10 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::CloseMcpEditor => app.settings.mcp_editor = None,
-        SettingsAction::RequestRemoveMcp(s) => app.settings.mcp_confirm_remove = Some(s),
+        SettingsAction::RequestRemoveMcp(s) => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.mcp_confirm_remove = Some(s);
+        }
         SettingsAction::ConfirmRemoveMcp => {
             if let (Some(s), Some(bridge)) = (app.settings.mcp_confirm_remove.take(), app.bridge.as_ref()) {
                 bridge.mcp_remove(app.store.active_workspace().map(str::to_owned), s.server_id);
@@ -1092,6 +1119,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SelectSkill(skill) => {
+            app.settings.skill_detail_enter.restart();
             if let (Some(ws), Some(bridge)) =
                 (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
                 && !bridge.is_offline()
@@ -1118,6 +1146,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.instructions_saved = false;
             app.settings.instructions_error = None;
             app.settings.instructions_target = target.clone();
+            app.settings.instructions_enter.restart();
             sync_instruction_draft(app);
             if let Some(bridge) = app.bridge.as_ref()
                 && !bridge.is_offline()

@@ -261,6 +261,12 @@ fn ease_chosen_move(p: f64) -> f64 {
 
 /// Evaluates CSS `cubic-bezier(x1, y1, x2, y2)` y-value at progress `t` via bisection.
 pub(super) fn ease_cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
     let bez = |u: f64, a: f64, b: f64| {
         let inv = 1.0 - u;
         3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u

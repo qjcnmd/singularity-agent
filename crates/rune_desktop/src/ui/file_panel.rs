@@ -9,6 +9,7 @@ use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextStyle, col, el, rich_
 use rune_kit::syntax::{LineStatus, SyntaxSession, SyntaxTheme, lang_for_path};
 use rune_kit::{Kit, Markdown};
 
+use super::motion::{DUR_DRAWER, ease_drawer, smooth_anim};
 use crate::icons::{COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, X, file_type_icon_with_deleted, lucide};
 use crate::state::AppStore;
 use crate::state::workspace::{FileTab, path_extension, split_path_name_dir, workspace_key};
@@ -38,7 +39,7 @@ pub enum FilePanelAction {
 }
 
 /// Ephemeral UI state owned by the host for the multi-tab file and diff panel.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FilePanelUi {
     pub expanded_diff_files: BTreeSet<String>,
     pub markdown_source_tabs: BTreeSet<String>,
@@ -47,9 +48,88 @@ pub struct FilePanelUi {
     pub tab_errors: BTreeMap<String, String>,
     pub diff_errors: BTreeMap<String, String>,
     pub action_errors: BTreeMap<String, String>,
+    last_open: Option<bool>,
+    slide_from: f32,
+    slide_to: f32,
+    slide_elapsed: f64,
+    slide_active: bool,
+}
+
+impl Default for FilePanelUi {
+    fn default() -> Self {
+        Self {
+            expanded_diff_files: BTreeSet::new(),
+            markdown_source_tabs: BTreeSet::new(),
+            resizing: false,
+            loading_tabs: BTreeSet::new(),
+            tab_errors: BTreeMap::new(),
+            diff_errors: BTreeMap::new(),
+            action_errors: BTreeMap::new(),
+            last_open: None,
+            slide_from: 0.0,
+            slide_to: 0.0,
+            slide_elapsed: DUR_DRAWER,
+            slide_active: false,
+        }
+    }
 }
 
 impl FilePanelUi {
+    pub fn tick(&mut self, dt_sec: f64, open: bool) -> bool {
+        let target = if open { 1.0 } else { 0.0 };
+        match self.last_open {
+            None => {
+                self.last_open = Some(open);
+                self.slide_from = target;
+                self.slide_to = target;
+                self.slide_elapsed = DUR_DRAWER;
+                self.slide_active = false;
+                return false;
+            }
+            Some(prev) if prev != open => {
+                self.last_open = Some(open);
+                self.slide_from = self.current_factor();
+                self.slide_to = target;
+                self.slide_elapsed = 0.0;
+                self.slide_active = true;
+            }
+            Some(_) => {}
+        }
+        if !self.slide_active {
+            return false;
+        }
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        self.slide_elapsed = (self.slide_elapsed + dt).min(DUR_DRAWER);
+        if self.slide_elapsed >= DUR_DRAWER {
+            self.slide_active = false;
+        }
+        true
+    }
+
+    fn current_factor(&self) -> f32 {
+        if !self.slide_active {
+            return self.slide_to;
+        }
+        let p = (self.slide_elapsed / DUR_DRAWER).clamp(0.0, 1.0);
+        self.slide_from + (self.slide_to - self.slide_from) * ease_drawer(p)
+    }
+
+    pub fn slide_factor(&self, open: bool) -> f32 {
+        if self.last_open.is_none() {
+            if open { 1.0 } else { 0.0 }
+        } else {
+            self.current_factor()
+        }
+    }
+
+    pub fn is_visible(&self, open: bool) -> bool {
+        open || self.slide_active
+    }
+
     pub fn toggle_diff_file(&mut self, path: &str) {
         if !self.expanded_diff_files.remove(path) {
             self.expanded_diff_files.insert(path.to_owned());
@@ -565,8 +645,31 @@ fn changed_files_body<S: 'static>(
                 .child(path_row)
                 .child(stats),
         );
-        if is_open {
-            if let Some(d) = store.workspace_changes.cached_diff(cwd, &file.path, "") {
+        let cached = store.workspace_changes.cached_diff(cwd, &file.path, "");
+        let animate_cached = cached.is_some_and(|d| d.output.lines().count() <= 200);
+        if animate_cached && let Some(d) = cached {
+            let ca = on_action.clone();
+            let diff_el = edit_diff_view(
+                &d.path,
+                &d.output,
+                None,
+                true,
+                tokens,
+                kit,
+                None::<fn(&mut S)>,
+                Some(move |s: &mut S, txt| ca(s, FilePanelAction::CopyDiff(txt))),
+            );
+            card = card.child(
+                el().key(format!("diff-body-{}", file.path))
+                    .w_full()
+                    .animated_height_auto(is_open, smooth_anim())
+                    .child(diff_el),
+            );
+            if is_open {
+                card = card.my(2.0).radius(9.0).clip_rounded(9.0).border(1.0, tokens.line);
+            }
+        } else if is_open {
+            if let Some(d) = cached {
                 let ca = on_action.clone();
                 card = card.child(edit_diff_view(
                     &d.path,
