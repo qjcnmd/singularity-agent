@@ -463,30 +463,23 @@ impl SessionActor {
         {
             let _ = self.abort();
         }
-        self.lifecycle = match std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced) {
-            LifecyclePhase::Exiting(mut state) => {
-                state.replies.extend(reply);
-                LifecyclePhase::Exiting(state)
-            }
-            LifecyclePhase::Quiescing(mut state) => {
-                state.replies.extend(reply);
-                if exit {
-                    LifecyclePhase::Exiting(state)
-                } else {
-                    LifecyclePhase::Quiescing(state)
-                }
-            }
-            LifecyclePhase::Active | LifecyclePhase::Quiesced => {
-                let state = ShutdownState {
+        let (was_exiting, mut state) = match std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced)
+        {
+            LifecyclePhase::Exiting(state) => (true, state),
+            LifecyclePhase::Quiescing(state) => (false, state),
+            LifecyclePhase::Active | LifecyclePhase::Quiesced => (
+                false,
+                ShutdownState {
                     background: BackgroundShutdown::Pending,
-                    replies: reply.into_iter().collect(),
-                };
-                if exit {
-                    LifecyclePhase::Exiting(state)
-                } else {
-                    LifecyclePhase::Quiescing(state)
-                }
-            }
+                    replies: Vec::new(),
+                },
+            ),
+        };
+        state.replies.extend(reply);
+        self.lifecycle = if exit || was_exiting {
+            LifecyclePhase::Exiting(state)
+        } else {
+            LifecyclePhase::Quiescing(state)
         };
     }
 

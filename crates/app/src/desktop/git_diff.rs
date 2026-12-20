@@ -15,8 +15,8 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use self::parse::{
-    MAX_DIFF_BYTES, NO_CHANGES_MESSAGE, count_lines_in_bytes, format_git_diff, format_untracked_bytes,
-    parse_raw_numstat,
+    MAX_DIFF_BYTES, NO_CHANGES_MESSAGE, finalize_line_count, format_git_diff, format_untracked_bytes,
+    normalize_git_path, parse_raw_numstat, scan_text_newlines,
 };
 
 const NOT_GIT_REPO_MESSAGE: &str = "当前目录不是 Git 仓库。";
@@ -108,7 +108,11 @@ fn append_untracked_files(
     shutdown: &CancellationToken,
 ) -> io::Result<BTreeMap<String, ChangedFile>> {
     #[cfg(windows)]
-    let tracked_lower: HashSet<String> = files.keys().map(|key| key.to_lowercase()).collect();
+    let mut tracked_lower: Option<HashSet<String>> = None;
+    #[cfg(windows)]
+    let mut lower_buf = String::new();
+    let mut path_buf = PathBuf::new();
+    let mut read_buf = vec![0u8; 64 * 1024];
 
     for raw in untracked_out.split(|&b| b == 0) {
         if shutdown.is_cancelled() {
@@ -117,22 +121,30 @@ fn append_untracked_files(
         if raw.is_empty() {
             continue;
         }
-        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-        if rel.is_empty() || files.contains_key(&rel) {
+        let rel = normalize_git_path(raw);
+        if rel.is_empty() || files.contains_key(rel.as_ref()) {
             continue;
         }
         #[cfg(windows)]
-        if tracked_lower.contains(&rel.to_lowercase()) {
-            continue;
+        {
+            let lower_set =
+                tracked_lower.get_or_insert_with(|| files.keys().map(|key| key.to_lowercase()).collect());
+            lowercase_into(&mut lower_buf, &rel);
+            if lower_set.contains(lower_buf.as_str()) {
+                continue;
+            }
         }
-        let Ok(Some((bytes, _))) = read_regular_bounded(&cwd.join(&rel), MAX_UNTRACKED_BYTES) else {
+        path_buf.clear();
+        path_buf.push(cwd);
+        path_buf.push(rel.as_ref());
+        let Ok(Some(added)) = count_lines_in_file(&path_buf, MAX_UNTRACKED_BYTES, &mut read_buf) else {
             continue;
         };
-        let added = count_lines_in_bytes(&bytes);
+        let path = rel.into_owned();
         files.insert(
-            rel.clone(),
+            path.clone(),
             ChangedFile {
-                path: rel,
+                path,
                 added,
                 deleted: 0,
                 status: ChangedFileStatus::Added,
@@ -140,6 +152,12 @@ fn append_untracked_files(
         );
     }
     Ok(files)
+}
+
+#[cfg(windows)]
+fn lowercase_into(buf: &mut String, text: &str) {
+    buf.clear();
+    buf.extend(text.chars().flat_map(char::to_lowercase));
 }
 
 pub(crate) async fn file_diff(
@@ -247,16 +265,17 @@ async fn resolve_tracked_diff_case(
         return Ok(None);
     };
     let target = rel_path.to_lowercase();
+    let mut lower_buf = String::new();
     for raw in names_out.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
         }
-        let candidate = String::from_utf8_lossy(raw).replace('\\', "/");
-        if candidate != rel_path
-            && tried_disk != Some(candidate.as_str())
-            && candidate.to_lowercase() == target
-        {
-            return Ok(Some(candidate));
+        let candidate = normalize_git_path(raw);
+        if candidate != rel_path && tried_disk != Some(candidate.as_ref()) {
+            lowercase_into(&mut lower_buf, &candidate);
+            if lower_buf == target {
+                return Ok(Some(candidate.into_owned()));
+            }
         }
     }
     Ok(None)
@@ -535,13 +554,44 @@ async fn run_git_diff_with_empty_tree_fallback(
     }
 }
 
+fn count_lines_in_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<Option<u32>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut remaining = limit;
+    let mut total_bytes = 0usize;
+    let mut newlines = 0usize;
+    let mut last_byte = 0u8;
+    while remaining > 0 {
+        let max_read = buf.len().min(remaining);
+        let read = match file.read(&mut buf[..max_read]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = &buf[..read];
+        let Some(chunk_newlines) = scan_text_newlines(chunk) else {
+            return Ok(Some(0));
+        };
+        newlines += chunk_newlines;
+        total_bytes += read;
+        last_byte = chunk[read - 1];
+        remaining -= read;
+    }
+    Ok(Some(finalize_line_count(newlines, total_bytes, last_byte)))
+}
+
 fn read_regular_bounded(path: &Path, limit: usize) -> io::Result<Option<(Vec<u8>, bool)>> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
         return Ok(None);
     }
     let mut file = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
+    let cap = usize::try_from(meta.len().min(limit as u64)).unwrap_or(limit).saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
     file.by_ref().take((limit + 1) as u64).read_to_end(&mut buf)?;
     let truncated = buf.len() > limit;
     if truncated {

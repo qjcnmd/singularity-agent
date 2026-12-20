@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map},
     future::Future,
     path::Path,
     pin::Pin,
@@ -29,6 +29,7 @@ pub(super) enum WorkspaceCheck {
 const MAX_CACHED_SESSIONS: usize = 16;
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
 type OpenReply = Reply<(Arc<Conversation>, WorkspaceCheck)>;
+type OpenWaiter = (Arc<AppServer>, WorkspaceAccess, OpenReply);
 type Action = Box<dyn FnOnce(&mut RegistryActor) + Send>;
 type Publication = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) type StartedSession = (
@@ -43,17 +44,18 @@ pub(super) enum Command {
 
 struct Entry {
     session: Arc<Conversation>,
+    workspace_key: WorkspaceKey,
     last_access: u64,
 }
 
 struct Opening {
     sequence: u64,
-    waiters: Vec<(Arc<AppServer>, WorkspaceAccess, OpenReply)>,
+    waiters: Vec<OpenWaiter>,
 }
 
 struct Evicting {
     workspace_key: WorkspaceKey,
-    waiters: Vec<(Arc<AppServer>, WorkspaceAccess, OpenReply)>,
+    waiters: Vec<OpenWaiter>,
 }
 
 enum SessionSlot {
@@ -71,6 +73,25 @@ impl SessionSlot {
             Self::Opening(_) | Self::Creating { .. } | Self::Evicting(_) | Self::Deleting { prior: None } => {
                 None
             }
+        }
+    }
+
+    fn into_session(self) -> Option<Arc<Conversation>> {
+        match self {
+            Self::Cached(entry) | Self::Deleting { prior: Some(entry) } => Some(entry.session),
+            Self::Opening(_) | Self::Creating { .. } | Self::Evicting(_) | Self::Deleting { prior: None } => {
+                None
+            }
+        }
+    }
+
+    fn workspace_key(&self) -> Option<&WorkspaceKey> {
+        match self {
+            Self::Cached(entry) | Self::Deleting { prior: Some(entry) } => Some(&entry.workspace_key),
+            Self::Creating { workspace_key } | Self::Evicting(Evicting { workspace_key, .. }) => {
+                Some(workspace_key)
+            }
+            Self::Opening(_) | Self::Deleting { prior: None } => None,
         }
     }
 }
@@ -157,23 +178,11 @@ impl RegistryActor {
         if let Err(error) = publish.await {
             tracing::error!(%error, "application publisher task failed");
         }
-        let mut stops = JoinSet::new();
-        for slot in actor.slots.into_values() {
-            match slot {
-                SessionSlot::Cached(entry) | SessionSlot::Deleting { prior: Some(entry) } => {
-                    stops.spawn(stop(entry.session));
-                }
-                SessionSlot::Opening(_)
-                | SessionSlot::Creating { .. }
-                | SessionSlot::Evicting(_)
-                | SessionSlot::Deleting { prior: None } => {}
-            }
-        }
-        while let Some(result) = stops.join_next().await {
-            if let Err(error) = result {
-                tracing::error!(%error, "session shutdown task failed");
-            }
-        }
+        stop_all(
+            actor.slots.into_values().filter_map(SessionSlot::into_session),
+            "session shutdown task failed",
+        )
+        .await;
     }
 
     // Run I/O and cross-actor requests independently, then apply the result on the registry mailbox.
@@ -190,42 +199,40 @@ impl RegistryActor {
         self.job_kinds.insert(handle.id(), kind);
     }
 
+    fn worker_failure_error(&self) -> fn() -> RpcError {
+        if self.shutting_down {
+            stopping
+        } else {
+            worker_failed
+        }
+    }
+
     fn recover_job_failure(&mut self, kind: Option<JobKind>, error: &tokio::task::JoinError) {
         tracing::error!(%error, "registry worker task failed");
+        let make_error = self.worker_failure_error();
         match kind {
             Some(JobKind::Evict { session_id }) => {
                 if let Some(SessionSlot::Evicting(evicted)) = self.slots.remove(&session_id) {
-                    for (_, _, reply) in evicted.waiters {
-                        let _ = reply.send(Err(if self.shutting_down {
-                            stopping()
-                        } else {
-                            worker_failed()
-                        }));
-                    }
+                    reject_waiters(evicted.waiters, make_error);
                 }
             }
             Some(JobKind::Open { session_id, sequence }) => {
-                if matches!(self.slots.get(&session_id), Some(SessionSlot::Opening(open)) if open.sequence == sequence)
-                    && let Some(SessionSlot::Opening(open)) = self.slots.remove(&session_id)
+                if let hash_map::Entry::Occupied(entry) = self.slots.entry(session_id)
+                    && matches!(entry.get(), SessionSlot::Opening(open) if open.sequence == sequence)
+                    && let SessionSlot::Opening(open) = entry.remove()
                 {
-                    for (_, _, waiter) in open.waiters {
-                        let _ = waiter.send(Err(if self.shutting_down {
-                            stopping()
-                        } else {
-                            worker_failed()
-                        }));
-                    }
+                    reject_waiters(open.waiters, make_error);
                 }
             }
             Some(JobKind::Create { session_id }) => {
-                if matches!(self.slots.get(&session_id), Some(SessionSlot::Creating { .. })) {
-                    self.slots.remove(&session_id);
+                if let hash_map::Entry::Occupied(entry) = self.slots.entry(session_id)
+                    && matches!(entry.get(), SessionSlot::Creating { .. })
+                {
+                    entry.remove();
                 }
             }
             Some(JobKind::Delete { session_id }) => {
-                if let Some(SessionSlot::Deleting { prior }) = self.slots.remove(&session_id)
-                    && let Some(entry) = prior
-                {
+                if let Some(SessionSlot::Deleting { prior: Some(entry) }) = self.slots.remove(&session_id) {
                     self.slots.insert(session_id, SessionSlot::Cached(entry));
                 }
             }
@@ -254,16 +261,24 @@ impl RegistryActor {
     }
 
     fn insert(&mut self, session: Arc<Conversation>) -> Arc<Conversation> {
-        while self.cached_count() >= MAX_CACHED_SESSIONS {
+        let workspace_key = WorkspaceKey::from_path(Path::new(&session.cwd));
+        self.insert_with_key(session, workspace_key)
+    }
+
+    fn insert_with_key(
+        &mut self,
+        session: Arc<Conversation>,
+        workspace_key: WorkspaceKey,
+    ) -> Arc<Conversation> {
+        let mut cached = self.cached_count();
+        while cached >= MAX_CACHED_SESSIONS {
             let oldest = self
                 .slots
                 .iter()
                 .filter_map(|(id, slot)| match slot {
                     SessionSlot::Cached(entry)
                         if Arc::strong_count(&entry.session) == 1
-                            && !self
-                                .removing_workspaces
-                                .contains(&WorkspaceKey::from_path(Path::new(&entry.session.cwd)))
+                            && !self.removing_workspaces.contains(&entry.workspace_key)
                             && entry.session.can_evict() =>
                     {
                         Some((id, entry.last_access))
@@ -280,21 +295,21 @@ impl RegistryActor {
             let Some(SessionSlot::Cached(entry)) = self.slots.remove(&id) else {
                 unreachable!("selected session is cached");
             };
-            let ws_key = WorkspaceKey::from_path(Path::new(&entry.session.cwd));
+            cached -= 1;
             self.slots.insert(
                 id.clone(),
                 SessionSlot::Evicting(Evicting {
-                    workspace_key: ws_key,
+                    workspace_key: entry.workspace_key,
                     waiters: Vec::new(),
                 }),
             );
             let evict_id = id.clone();
             self.run_job(JobKind::Evict { session_id: evict_id }, stop(entry.session), move |actor, ()| {
                 if let Some(SessionSlot::Evicting(evicted)) = actor.slots.remove(&id) {
-                    for (app, access, reply) in evicted.waiters {
-                        if actor.shutting_down {
-                            let _ = reply.send(Err(stopping()));
-                        } else {
+                    if actor.shutting_down {
+                        reject_waiters(evicted.waiters, stopping);
+                    } else {
+                        for (app, access, reply) in evicted.waiters {
                             actor.open(app, id.clone(), access, reply);
                         }
                     }
@@ -304,7 +319,7 @@ impl RegistryActor {
         let id = session.thread_id.clone();
         let handle = Arc::clone(&session);
         let last_access = self.next_sequence();
-        self.slots.insert(id, SessionSlot::Cached(Entry { session, last_access }));
+        self.slots.insert(id, SessionSlot::Cached(Entry { session, workspace_key, last_access }));
         handle
     }
 
@@ -313,8 +328,7 @@ impl RegistryActor {
         match self.slots.get_mut(id) {
             Some(SessionSlot::Deleting { .. }) => Err(session_busy()),
             Some(SessionSlot::Cached(entry)) => {
-                if self.removing_workspaces.contains(&WorkspaceKey::from_path(Path::new(&entry.session.cwd)))
-                {
+                if self.removing_workspaces.contains(&entry.workspace_key) {
                     return Err(session_busy());
                 }
                 entry.last_access = access;
@@ -339,8 +353,7 @@ impl RegistryActor {
         let access = self.next_sequence();
         match self.slots.get_mut(&id) {
             Some(SessionSlot::Cached(entry)) => {
-                if self.removing_workspaces.contains(&WorkspaceKey::from_path(Path::new(&entry.session.cwd)))
-                {
+                if self.removing_workspaces.contains(&entry.workspace_key) {
                     let _ = reply.send(Err(session_busy()));
                 } else {
                     entry.last_access = access;
@@ -393,84 +406,86 @@ impl RegistryActor {
                 })
                 .await
             },
-            move |actor, result: Result<OpenOutcome, RpcError>| {
-                if !matches!(actor.slots.get(&id), Some(SessionSlot::Opening(open)) if open.sequence == sequence)
-                {
-                    if let Ok(OpenOutcome::Ready { session, .. }) = result {
-                        actor.run_job(JobKind::Stop, stop(session), |_, ()| {});
-                    }
-                    return;
-                }
-                let Some(SessionSlot::Opening(open)) = actor.slots.remove(&id) else {
+            move |actor, result| actor.complete_open(id, sequence, result),
+        );
+    }
+
+    fn complete_open(&mut self, id: String, sequence: u64, result: Result<OpenOutcome, RpcError>) {
+        let (id, open) = match self.slots.entry(id) {
+            hash_map::Entry::Occupied(entry) if matches!(entry.get(), SessionSlot::Opening(open) if open.sequence == sequence) =>
+            {
+                let (id, SessionSlot::Opening(open)) = entry.remove_entry() else {
                     unreachable!("open is current");
                 };
-                if actor.shutting_down {
-                    if let Ok(OpenOutcome::Ready { session, .. }) = result {
-                        actor.run_job(JobKind::Stop, stop(session), |_, ()| {});
+                (id, open)
+            }
+            hash_map::Entry::Occupied(_) | hash_map::Entry::Vacant(_) => {
+                if let Ok(OpenOutcome::Ready { session, .. }) = result {
+                    self.stop_detached(session);
+                }
+                return;
+            }
+        };
+        if self.shutting_down {
+            if let Ok(OpenOutcome::Ready { session, .. }) = result {
+                self.stop_detached(session);
+            }
+            reject_waiters(open.waiters, stopping);
+            return;
+        }
+        match result {
+            Ok(OpenOutcome::UnregisteredWorkspace) => {
+                for (waiter_app, waiter_access, waiter) in open.waiters {
+                    match waiter_access {
+                        WorkspaceAccess::RequireRegistered => {
+                            let _ = waiter.send(Err(unregistered_workspace()));
+                        }
+                        WorkspaceAccess::AllowDetached => {
+                            self.open(waiter_app, id.clone(), WorkspaceAccess::AllowDetached, waiter);
+                        }
                     }
-                    for (_, _, waiter) in open.waiters {
-                        let _ = waiter.send(Err(stopping()));
-                    }
+                }
+            }
+            Ok(OpenOutcome::Ready { session, registered }) => {
+                let ws_key = WorkspaceKey::from_path(Path::new(&session.cwd));
+                let removed = self.removing_workspaces.contains(&ws_key)
+                    || self.workspace_removals.get(&ws_key).is_some_and(|&at| at > sequence);
+                if removed {
+                    self.stop_detached(session);
+                    reject_waiters(open.waiters, session_busy);
                     return;
                 }
-                match result {
-                    Ok(OpenOutcome::UnregisteredWorkspace) => {
-                        for (waiter_app, waiter_access, waiter) in open.waiters {
-                            match waiter_access {
-                                WorkspaceAccess::RequireRegistered => {
-                                    let _ = waiter.send(Err(unregistered_workspace()));
-                                }
-                                WorkspaceAccess::AllowDetached => {
-                                    actor.open(waiter_app, id.clone(), WorkspaceAccess::AllowDetached, waiter);
-                                }
-                            }
-                        }
-                    }
-                    Ok(OpenOutcome::Ready { session, registered }) => {
-                        let ws_key = WorkspaceKey::from_path(Path::new(&session.cwd));
-                        let removed = actor.removing_workspaces.contains(&ws_key)
-                            || actor.workspace_removals.get(&ws_key).is_some_and(|&at| at > sequence);
-                        if removed {
-                            actor.run_job(JobKind::Stop, stop(session), |_, ()| {});
-                            for (_, _, waiter) in open.waiters {
-                                let _ = waiter.send(Err(session_busy()));
-                            }
-                            return;
-                        }
-                        if !registered
-                            && open
-                                .waiters
-                                .iter()
-                                .all(|(_, access, _)| *access == WorkspaceAccess::RequireRegistered)
-                        {
-                            actor.run_job(JobKind::Stop, stop(session), |_, ()| {});
-                            for (_, _, waiter) in open.waiters {
-                                let _ = waiter.send(Err(unregistered_workspace()));
-                            }
-                            return;
-                        }
-                        let session = actor.insert(session);
-                        for (_, waiter_access, waiter) in open.waiters {
-                            if waiter_access == WorkspaceAccess::RequireRegistered && !registered {
-                                let _ = waiter.send(Err(unregistered_workspace()));
-                            } else {
-                                let check = if registered {
-                                    WorkspaceCheck::Verified
-                                } else {
-                                    WorkspaceCheck::NeedsCheck
-                                };
-                                let _ = waiter.send(Ok((Arc::clone(&session), check)));
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        for (_, _, waiter) in open.waiters {
-                            let _ = waiter.send(Err(RpcError::new(&error.message)));
-                        }
+                if !registered
+                    && open.waiters.iter().all(|(_, access, _)| *access == WorkspaceAccess::RequireRegistered)
+                {
+                    self.stop_detached(session);
+                    reject_waiters(open.waiters, unregistered_workspace);
+                    return;
+                }
+                let session = self.insert_with_key(session, ws_key);
+                for (_, waiter_access, waiter) in open.waiters {
+                    if waiter_access == WorkspaceAccess::RequireRegistered && !registered {
+                        let _ = waiter.send(Err(unregistered_workspace()));
+                    } else {
+                        let check = if registered {
+                            WorkspaceCheck::Verified
+                        } else {
+                            WorkspaceCheck::NeedsCheck
+                        };
+                        let _ = waiter.send(Ok((Arc::clone(&session), check)));
                     }
                 }
-            },
-        );
+            }
+            Err(error) => {
+                for (_, _, waiter) in open.waiters {
+                    let _ = waiter.send(Err(RpcError::new(&error.message)));
+                }
+            }
+        }
+    }
+
+    fn stop_detached(&mut self, session: Arc<Conversation>) {
+        self.run_job(JobKind::Stop, stop(session), |_, ()| {});
     }
 
     pub(super) fn start(
@@ -517,7 +532,7 @@ impl RegistryActor {
                 actor.slots.remove(&id);
                 if actor.shutting_down {
                     if let Ok(session) = result {
-                        actor.run_job(JobKind::Stop, stop(session), |_, ()| {});
+                        actor.stop_detached(session);
                     }
                     let _ = reply.send(Err(stopping()));
                     return;
@@ -538,11 +553,7 @@ impl RegistryActor {
                 let _ = reply.send(Err(session_busy()));
                 return;
             }
-            Some(SessionSlot::Cached(entry))
-                if self
-                    .removing_workspaces
-                    .contains(&WorkspaceKey::from_path(Path::new(&entry.session.cwd))) =>
-            {
+            Some(SessionSlot::Cached(entry)) if self.removing_workspaces.contains(&entry.workspace_key) => {
                 let _ = reply.send(Err(session_busy()));
                 return;
             }
@@ -550,9 +561,7 @@ impl RegistryActor {
         }
         let prior = match self.slots.remove(&id) {
             Some(SessionSlot::Opening(open)) => {
-                for (_, _, waiter) in open.waiters {
-                    let _ = waiter.send(Err(session_busy()));
-                }
+                reject_waiters(open.waiters, session_busy);
                 None
             }
             Some(SessionSlot::Cached(entry)) => Some(entry),
@@ -588,13 +597,7 @@ impl RegistryActor {
             move |actor, result| {
                 let prior = match actor.slots.remove(&id) {
                     Some(SessionSlot::Deleting { prior }) => prior,
-                    Some(
-                        SessionSlot::Cached(_)
-                        | SessionSlot::Opening(_)
-                        | SessionSlot::Creating { .. }
-                        | SessionSlot::Evicting(_),
-                    )
-                    | None => None,
+                    _ => None,
                 };
                 match result {
                     Ok(()) => {
@@ -617,13 +620,11 @@ impl RegistryActor {
 
     pub(super) fn remove_workspace(&mut self, app: Arc<AppServer>, root: String, reply: Reply<()>) {
         let key = WorkspaceKey::from_path(Path::new(&root));
-        let busy = self.slots.values().any(|slot| match slot {
-            SessionSlot::Creating { workspace_key } => workspace_key == &key,
-            SessionSlot::Evicting(evicting) => evicting.workspace_key == key,
-            SessionSlot::Deleting { prior: Some(entry) } => {
-                WorkspaceKey::from_path(Path::new(&entry.session.cwd)) == key
-            }
-            SessionSlot::Cached(_) | SessionSlot::Opening(_) | SessionSlot::Deleting { prior: None } => false,
+        let busy = self.slots.values().any(|slot| {
+            !matches!(
+                slot,
+                SessionSlot::Cached(_) | SessionSlot::Opening(_) | SessionSlot::Deleting { prior: None }
+            ) && slot.workspace_key() == Some(&key)
         });
         if busy || !self.removing_workspaces.insert(key.clone()) {
             let _ = reply.send(Err(workspace_busy(&root)));
@@ -633,16 +634,8 @@ impl RegistryActor {
             .slots
             .values()
             .filter_map(|slot| match slot {
-                SessionSlot::Cached(entry)
-                    if WorkspaceKey::from_path(Path::new(&entry.session.cwd)) == key =>
-                {
-                    Some(Arc::clone(&entry.session))
-                }
-                SessionSlot::Cached(_)
-                | SessionSlot::Opening(_)
-                | SessionSlot::Creating { .. }
-                | SessionSlot::Evicting(_)
-                | SessionSlot::Deleting { .. } => None,
+                SessionSlot::Cached(entry) if entry.workspace_key == key => Some(Arc::clone(&entry.session)),
+                _ => None,
             })
             .collect();
         let removal = Arc::clone(&app);
@@ -663,15 +656,7 @@ impl RegistryActor {
                 }
                 .await;
                 if result.is_ok() {
-                    let mut stops = JoinSet::new();
-                    for session in marked {
-                        stops.spawn(stop(session));
-                    }
-                    while let Some(result) = stops.join_next().await {
-                        if let Err(error) = result {
-                            tracing::error!(%error, "removed session stop task failed");
-                        }
-                    }
+                    stop_all(marked, "removed session stop task failed").await;
                     removal.mcp.disconnect_directory(Path::new(&root)).await;
                 } else {
                     for session in marked {
@@ -686,14 +671,8 @@ impl RegistryActor {
                     Ok(()) => {
                         let commit_seq = actor.next_sequence();
                         actor.workspace_removals.insert(key.clone(), commit_seq);
-                        actor.slots.retain(|_, slot| match slot {
-                            SessionSlot::Cached(entry) => {
-                                WorkspaceKey::from_path(Path::new(&entry.session.cwd)) != key
-                            }
-                            SessionSlot::Opening(_)
-                            | SessionSlot::Creating { .. }
-                            | SessionSlot::Evicting(_)
-                            | SessionSlot::Deleting { .. } => true,
+                        actor.slots.retain(|_, slot| {
+                            !matches!(slot, SessionSlot::Cached(entry) if entry.workspace_key == key)
                         });
                         if actor.shutting_down {
                             let _ = reply.send(Ok(()));
@@ -715,6 +694,24 @@ impl RegistryActor {
             app.publish_app_snapshot(sessions).await;
             let _ = reply.send(Ok(value));
         });
+    }
+}
+
+fn reject_waiters(waiters: Vec<OpenWaiter>, make_error: fn() -> RpcError) {
+    for (_, _, waiter) in waiters {
+        let _ = waiter.send(Err(make_error()));
+    }
+}
+
+async fn stop_all(sessions: impl IntoIterator<Item = Arc<Conversation>>, label: &'static str) {
+    let mut stops = JoinSet::new();
+    for session in sessions {
+        stops.spawn(stop(session));
+    }
+    while let Some(result) = stops.join_next().await {
+        if let Err(error) = result {
+            tracing::error!(%error, "{label}");
+        }
     }
 }
 

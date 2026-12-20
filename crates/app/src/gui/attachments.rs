@@ -82,11 +82,13 @@ fn read_image(path: &Path) -> Result<Option<ImageUpload>, String> {
     let Some(mime) = agent::image_mime_for_extension(extension) else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
     let file = File::open(path).map_err(|error| error.to_string())?;
-    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_file() {
         return Ok(None);
     }
+    let cap = usize::try_from(meta.len().min(MAX_IMAGE_BYTES)).unwrap_or(0).saturating_add(1);
+    let mut bytes = Vec::with_capacity(cap);
     file.take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
