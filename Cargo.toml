@@ -6,6 +6,7 @@ members = [
     "crates/mcp",
     "crates/agent",
     "crates/app",
+    "crates/rune_desktop",
 ]
 resolver = "3"
 

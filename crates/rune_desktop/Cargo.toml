@@ -1,0 +1,18 @@
+[package]
+name = "rune_desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "singularity-rune"
+path = "src/main.rs"
+
+[dependencies]
+app = { path = "../app" }
+app_core = { path = "../core" }
+protocol = { path = "../protocol" }
+tokio.workspace = true
+rune = { git = "https://github.com/anomalyco/rune", rev = "17939aaf11856116cf272a9a8f00ad8990a4747c", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "17939aaf11856116cf272a9a8f00ad8990a4747c", default-features = false, features = ["markdown", "syntax", "mermaid", "math", "table", "menu"] }
