@@ -33,24 +33,15 @@ export function createRowOffsetCache(): RowOffsetCache {
       while (firstDiff < shared && items[firstDiff]?.key === prevKeys[firstDiff]) firstDiff += 1
       if (firstDiff === len && len === prevLen) return false
 
-      const nextKeys = prevKeys
-      if (firstDiff === prevLen) {
-        for (let i = firstDiff; i < len; i += 1) {
-          const key = items[i]?.key ?? ''
-          nextKeys.push(key)
-          cache.indices.set(key, i)
-        }
-      } else {
-        for (let i = firstDiff; i < prevLen; i += 1) {
-          const oldKey = prevKeys[i]
-          if (oldKey !== undefined) cache.indices.delete(oldKey)
-        }
-        nextKeys.length = len
-        for (let i = firstDiff; i < len; i += 1) {
-          const key = items[i]?.key ?? ''
-          nextKeys[i] = key
-          cache.indices.set(key, i)
-        }
+      for (let i = firstDiff; i < prevLen; i += 1) {
+        const oldKey = prevKeys[i]
+        if (oldKey !== undefined) cache.indices.delete(oldKey)
+      }
+      prevKeys.length = len
+      for (let i = firstDiff; i < len; i += 1) {
+        const key = items[i]?.key ?? ''
+        prevKeys[i] = key
+        cache.indices.set(key, i)
       }
       if (firstDiff < cache.dirtyFrom) cache.dirtyFrom = firstDiff
       if (cache.offsets.length > len + 1) cache.offsets.length = len + 1

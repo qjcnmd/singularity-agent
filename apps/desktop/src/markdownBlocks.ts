@@ -1,5 +1,23 @@
+const TAB = 9
+const CR = 13
+const SPACE = 32
+const DOLLAR = 36
+const RPAREN = 41
+const ASTERISK = 42
+const PLUS = 43
+const HYPHEN = 45
+const DOT = 46
+const DIGIT_0 = 48
+const DIGIT_9 = 57
+const COLON = 58
+const GT = 62
+const LBRACKET = 91
+const RBRACKET = 93
+const BACKTICK = 96
+const TILDE = 126
+
 function isSpaceOrTab(code: number): boolean {
-  return code === 32 || code === 9
+  return code === SPACE || code === TAB
 }
 
 function isBlankLine(text: string, start: number, end: number): boolean {
@@ -13,19 +31,19 @@ function isListItemLine(text: string, pos: number, end: number): boolean {
   if (pos >= end) return false
   const ch = text.charCodeAt(pos)
   let next = pos
-  if (ch === 45 || ch === 42 || ch === 43) {
+  if (ch === HYPHEN || ch === ASTERISK || ch === PLUS) {
     next = pos + 1
-  } else if (ch >= 48 && ch <= 57) {
+  } else if (ch >= DIGIT_0 && ch <= DIGIT_9) {
     let digits = 0
     while (next < end && digits < 9) {
       const code = text.charCodeAt(next)
-      if (code < 48 || code > 57) break
+      if (code < DIGIT_0 || code > DIGIT_9) break
       next += 1
       digits += 1
     }
     if (digits === 0 || next >= end) return false
     const marker = text.charCodeAt(next)
-    if (marker !== 46 && marker !== 41) return false
+    if (marker !== DOT && marker !== RPAREN) return false
     next += 1
   } else {
     return false
@@ -34,9 +52,13 @@ function isListItemLine(text: string, pos: number, end: number): boolean {
 }
 
 function isReferenceDef(text: string, pos: number, end: number): boolean {
-  if (pos >= end || text.charCodeAt(pos) !== 91) return false
-  const close = text.indexOf(']', pos + 1)
-  return close > pos + 1 && close + 1 < end && text.charCodeAt(close + 1) === 58
+  if (pos >= end || text.charCodeAt(pos) !== LBRACKET) return false
+  for (let i = pos + 1; i + 1 < end; i += 1) {
+    if (text.charCodeAt(i) === RBRACKET) {
+      return i > pos + 1 && text.charCodeAt(i + 1) === COLON
+    }
+  }
+  return false
 }
 
 function countRun(text: string, pos: number, end: number, charCode: number): number {
@@ -72,10 +94,10 @@ export function splitMarkdownBlocks(text: string): string[] {
     let lineEnd = text.indexOf('\n', pos)
     const nextPos = lineEnd === -1 ? len : lineEnd + 1
     if (lineEnd === -1) lineEnd = len
-    const contentEnd = lineEnd > pos && text.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd
+    const contentEnd = lineEnd > pos && text.charCodeAt(lineEnd - 1) === CR ? lineEnd - 1 : lineEnd
 
     let spaces = 0
-    while (spaces < 3 && pos + spaces < contentEnd && text.charCodeAt(pos + spaces) === 32) spaces += 1
+    while (spaces < 3 && pos + spaces < contentEnd && text.charCodeAt(pos + spaces) === SPACE) spaces += 1
     const firstPos = pos + spaces
     const firstCode = firstPos < contentEnd ? text.charCodeAt(firstPos) : -1
 
@@ -93,8 +115,8 @@ export function splitMarkdownBlocks(text: string): string[] {
     }
 
     if (mathFenceLen > 0) {
-      if (firstCode === 36) {
-        const count = countRun(text, firstPos, contentEnd, 36)
+      if (firstCode === DOLLAR) {
+        const count = countRun(text, firstPos, contentEnd, DOLLAR)
         if (count >= mathFenceLen && isBlankLine(text, firstPos + count, contentEnd)) {
           mathFenceLen = 0
         }
@@ -110,19 +132,19 @@ export function splitMarkdownBlocks(text: string): string[] {
       continue
     }
 
-    if (firstCode === 91 && isReferenceDef(text, firstPos, contentEnd)) return [text]
+    if (firstCode === LBRACKET && isReferenceDef(text, firstPos, contentEnd)) return [text]
 
     const c0 = text.charCodeAt(pos)
-    const indented = c0 === 9 || (c0 === 32 && pos + 1 < contentEnd && text.charCodeAt(pos + 1) === 32)
-    const indentedCode = c0 === 9 || (
-      c0 === 32
+    const indented = c0 === TAB || (c0 === SPACE && pos + 1 < contentEnd && text.charCodeAt(pos + 1) === SPACE)
+    const indentedCode = c0 === TAB || (
+      c0 === SPACE
       && pos + 3 < contentEnd
-      && text.charCodeAt(pos + 1) === 32
-      && text.charCodeAt(pos + 2) === 32
-      && text.charCodeAt(pos + 3) === 32
+      && text.charCodeAt(pos + 1) === SPACE
+      && text.charCodeAt(pos + 2) === SPACE
+      && text.charCodeAt(pos + 3) === SPACE
     )
     const isList = isListItemLine(text, firstPos, contentEnd)
-    const isQuote = firstCode === 62
+    const isQuote = firstCode === GT
 
     if (sawBlank) {
       const continuesList = inList && (indented || isList)
@@ -138,9 +160,9 @@ export function splitMarkdownBlocks(text: string): string[] {
       sawBlank = false
     }
 
-    if (firstCode === 96 || firstCode === 126) {
+    if (firstCode === BACKTICK || firstCode === TILDE) {
       const count = countRun(text, firstPos, contentEnd, firstCode)
-      if (count >= 3 && (firstCode === 126 || !hasChar(text, firstPos + count, contentEnd, 96))) {
+      if (count >= 3 && (firstCode === TILDE || !hasChar(text, firstPos + count, contentEnd, BACKTICK))) {
         fenceCode = firstCode
         fenceLen = count
         inList = false
@@ -152,9 +174,9 @@ export function splitMarkdownBlocks(text: string): string[] {
       }
     }
 
-    if (firstCode === 36) {
-      const count = countRun(text, firstPos, contentEnd, 36)
-      if (count >= 2 && !hasChar(text, firstPos + count, contentEnd, 36)) {
+    if (firstCode === DOLLAR) {
+      const count = countRun(text, firstPos, contentEnd, DOLLAR)
+      if (count >= 2 && !hasChar(text, firstPos + count, contentEnd, DOLLAR)) {
         mathFenceLen = count
         inList = false
         inBlockquote = false

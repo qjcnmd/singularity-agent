@@ -35,7 +35,8 @@ export function Conversation({ state, items }: Props) {
   const offsetCacheRef = useRef<RowOffsetCache | null>(null)
   offsetCacheRef.current ??= createRowOffsetCache()
   const offsetCache = offsetCacheRef.current
-  const marginCacheRef = useRef<WeakMap<HTMLElement, MarginCacheEntry>>(new WeakMap())
+  const marginCacheRef = useRef<WeakMap<HTMLElement, MarginCacheEntry> | null>(null)
+  marginCacheRef.current ??= new WeakMap()
   const settledSessionRef = useRef<string | null>(null)
   const heightsRef = useRef<Map<string, number>>(new Map())
   const seenKeysRef = useRef<Set<string>>(new Set())
@@ -109,13 +110,13 @@ export function Conversation({ state, items }: Props) {
   const measureRenderedRows = useCallback(() => {
     const doc = documentNode.current
     const node = viewport.current
-    if (!doc || !node || currentRows.current.items.length <= VIRTUAL_THRESHOLD) return
+    const marginCache = marginCacheRef.current
+    if (!doc || !node || !marginCache || currentRows.current.items.length <= VIRTUAL_THRESHOLD) return
     const { itemIndices } = currentRows.current
     const latest = appStore.viewportAnchor()
     const anchorIdx = latest.mode === 'anchored' ? (itemIndices.get(latest.anchorItemId) ?? -1) : -1
     const children = doc.children
     const childCount = children.length
-    const marginCache = marginCacheRef.current
     // Batch DOM geometry reads separately from the single scrollTop write at the end.
     const measurements: Array<{ key: string; measured: number }> = []
     const styleMisses: Array<{ child: HTMLElement; className: string; isFirst: boolean; slot: number }> = []

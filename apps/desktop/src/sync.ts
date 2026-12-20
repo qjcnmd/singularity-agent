@@ -127,16 +127,7 @@ function acceptBootstrap(state: SyncState, bootstrap: AppBootstrap): SyncState {
       sessionsByWorkspace,
     }
     : bootstrap
-  let summary: ThreadSummary | undefined
-  const targetId = state.session?.summary.threadId
-  if (targetId !== undefined) {
-    for (const key in mergedBootstrap.sessionsByWorkspace) {
-      const list = mergedBootstrap.sessionsByWorkspace[key]
-      if (!list) continue
-      const match = list.find(item => item.threadId === targetId)
-      if (match) { summary = match; break }
-    }
-  }
+  const summary = Object.values(mergedBootstrap.sessionsByWorkspace).flat().find(item => item.threadId === state.session?.summary.threadId)
   return {
     ...state,
     bootstrap: mergedBootstrap,
@@ -167,10 +158,6 @@ function acceptSummary(state: SyncState, summary: ThreadSummary, revision: numbe
   const workspaceRoot = workspaceKey(summary.cwd)
   if (!(workspaceRoot in bootstrap.sessionsByWorkspace)) return state
   const sessions = bootstrap.sessionsByWorkspace[workspaceRoot] ?? []
-  const nextSessions: ThreadSummary[] = [summary]
-  for (const item of sessions) {
-    if (item.threadId !== summary.threadId) nextSessions.push(item)
-  }
   return {
     ...state,
     summaryRevisions: { ...state.summaryRevisions, [summary.threadId]: revision },
@@ -179,7 +166,7 @@ function acceptSummary(state: SyncState, summary: ThreadSummary, revision: numbe
       ...bootstrap,
       sessionsByWorkspace: {
         ...bootstrap.sessionsByWorkspace,
-        [workspaceRoot]: sortSessions(nextSessions),
+        [workspaceRoot]: sortSessions([summary, ...sessions.filter(item => item.threadId !== summary.threadId)]),
       },
     },
   }
@@ -195,26 +182,12 @@ export function pruneStaleSelection(
   bootstrap: AppBootstrap,
   state: Pick<SyncState, 'liveSessions' | 'session'> & { selectedWorkspaceRoot: string | null; selectedSessionId: string | null },
 ) {
-  const workspaces = new Set<string>()
-  for (const workspace of bootstrap.workspaces) workspaces.add(workspaceKey(workspace.root))
-  const sessions = new Set<string>()
-  for (const key in bootstrap.sessionsByWorkspace) {
-    const list = bootstrap.sessionsByWorkspace[key]
-    if (!list) continue
-    for (const item of list) sessions.add(item.threadId)
-  }
-  let liveDirty = false
-  for (const id in state.liveSessions) {
-    if (!sessions.has(id)) { liveDirty = true; break }
-  }
-  let liveSessions = state.liveSessions
-  if (liveDirty) {
-    liveSessions = {}
-    for (const id in state.liveSessions) {
-      const value = state.liveSessions[id]
-      if (value !== undefined && sessions.has(id)) liveSessions[id] = value
-    }
-  }
+  const workspaces = new Set(bootstrap.workspaces.map(workspace => workspaceKey(workspace.root)))
+  const sessions = new Set(Object.values(bootstrap.sessionsByWorkspace).flat().map(session => session.threadId))
+  const liveEntries = Object.entries(state.liveSessions)
+  const liveSessions = liveEntries.every(([id]) => sessions.has(id))
+    ? state.liveSessions
+    : Object.fromEntries(liveEntries.filter(([id]) => sessions.has(id)))
   const session = state.session !== null && !sessions.has(state.session.summary.threadId) ? null : state.session
   const workspaceRemoved = state.selectedWorkspaceRoot !== null && !workspaces.has(state.selectedWorkspaceRoot)
   const sessionRemoved = state.selectedSessionId !== null && !sessions.has(state.selectedSessionId)
