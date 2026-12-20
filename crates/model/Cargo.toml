@@ -16,6 +16,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+memchr.workspace = true
 app_core = { path = "../core" }
 protocol = { path = "../protocol" }
 time.workspace = true

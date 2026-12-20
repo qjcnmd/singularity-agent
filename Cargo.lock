@@ -21,6 +21,7 @@ dependencies = [
  "ignore",
  "image",
  "mcp",
+ "memchr",
  "model",
  "process-wrap",
  "proptest",
@@ -103,6 +104,7 @@ dependencies = [
  "base64 0.22.1",
  "interprocess",
  "mcp",
+ "memchr",
  "model",
  "open",
  "protocol",
@@ -1481,6 +1483,18 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.1",
+]
 
 [[package]]
 name = "heck"
@@ -2261,6 +2275,7 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "app_core",
+ "memchr",
  "proptest",
  "protocol",
  "reqwest",
@@ -3134,6 +3149,7 @@ dependencies = [
  "bitflags",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]
