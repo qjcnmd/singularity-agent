@@ -125,15 +125,25 @@ fn write_atomically(
             .map_err(|error| format!("Could not create parent directory for {}: {error}", args.path))?;
     }
     let preserve_bom = existed && before.starts_with('\u{feff}') && !args.content.starts_with('\u{feff}');
-    let body = if existed && before.contains("\r\n") && !args.content.contains("\r\n") {
-        args.content.replace('\n', "\r\n")
+    let convert_crlf = existed && before.contains("\r\n") && !args.content.contains("\r\n");
+    let content: std::borrow::Cow<'_, str> = if !preserve_bom && !convert_crlf {
+        std::borrow::Cow::Borrowed(&args.content)
     } else {
-        args.content.clone()
-    };
-    let content = if preserve_bom {
-        format!("\u{feff}{body}")
-    } else {
-        body
+        let mut buf = String::with_capacity(args.content.len() + usize::from(preserve_bom) * 3);
+        if preserve_bom {
+            buf.push('\u{feff}');
+        }
+        if convert_crlf {
+            for (idx, line) in args.content.split('\n').enumerate() {
+                if idx > 0 {
+                    buf.push_str("\r\n");
+                }
+                buf.push_str(line);
+            }
+        } else {
+            buf.push_str(&args.content);
+        }
+        std::borrow::Cow::Owned(buf)
     };
     if signal.is_cancelled() {
         return Err(ABORTED_MESSAGE.into());
@@ -274,21 +284,10 @@ fn parse_nontrivial_ident(s: &str) -> Option<&str> {
     if ident.len() < 3 {
         return None;
     }
-    let lower = ident.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "main"
-            | "test"
-            | "tests"
-            | "init"
-            | "__init__"
-            | "index"
-            | "default"
-            | "run"
-            | "new"
-            | "setup"
-            | "app"
-    ) {
+    const IGNORED_IDENTS: &[&str] = &[
+        "main", "test", "tests", "init", "__init__", "index", "default", "run", "new", "setup", "app",
+    ];
+    if IGNORED_IDENTS.iter().any(|ignored| ident.eq_ignore_ascii_case(ignored)) {
         return None;
     }
     Some(ident)

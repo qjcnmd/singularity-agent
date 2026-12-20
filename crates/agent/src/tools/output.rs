@@ -257,13 +257,11 @@ impl CaptureState {
     }
 
     fn spill_path(&self) -> Option<String> {
-        self.spill
-            .as_ref()
-            .and_then(|spill| spill.as_ref().ok().map(|spill| spill.path.to_string_lossy().into_owned()))
+        self.spill.as_ref()?.as_ref().ok().map(|spill| spill.path.to_string_lossy().into_owned())
     }
 
     fn spill_error(&self) -> Option<String> {
-        self.spill.as_ref().and_then(|spill| spill.as_ref().err().map(ToString::to_string))
+        self.spill.as_ref()?.as_ref().err().map(ToString::to_string)
     }
 
     pub(super) fn model_snapshot(&self) -> crate::session::CommandOutputSnapshot {
@@ -314,67 +312,46 @@ impl CaptureState {
     }
 
     fn head_truncation(&self) -> Truncation {
-        if self.head_hit_byte_cap {
-            if let Some(last_nl) = self.head.rfind('\n') {
-                let complete = &self.head[..last_nl];
-                let remaining = COMMAND_HEAD_BYTES.saturating_sub(complete.len() + 1);
-                if remaining < MIN_PARTIAL_LINE_FILL_BYTES {
-                    let output_lines = complete.bytes().filter(|byte| *byte == b'\n').count() + 1;
-                    return Truncation {
-                        content: complete.to_string(),
-                        truncated_by: TruncatedBy::Bytes,
-                        output_lines,
-                        raw_lines: output_lines,
-                        raw_bytes: complete.len(),
-                        partial_line: false,
-                    };
-                }
-            }
-            let output_lines = count_lines(&self.head);
-            return Truncation {
-                content: self.head.clone(),
-                truncated_by: TruncatedBy::Bytes,
-                output_lines,
-                raw_lines: output_lines,
-                raw_bytes: self.head.len(),
-                partial_line: true,
-            };
+        if !self.head_hit_byte_cap {
+            return truncate_lines(&self.head, false, COMMAND_HEAD_LINES, COMMAND_HEAD_BYTES);
         }
-        truncate_lines(&self.head, false, COMMAND_HEAD_LINES, COMMAND_HEAD_BYTES)
+        if let Some(last_nl) = self.head.rfind('\n') {
+            let complete = &self.head[..last_nl];
+            if COMMAND_HEAD_BYTES.saturating_sub(complete.len() + 1) < MIN_PARTIAL_LINE_FILL_BYTES {
+                let output_lines = complete.bytes().filter(|byte| *byte == b'\n').count() + 1;
+                return Truncation {
+                    content: complete.to_string(),
+                    truncated_by: TruncatedBy::Bytes,
+                    output_lines,
+                    raw_lines: output_lines,
+                    raw_bytes: complete.len(),
+                    partial_line: false,
+                };
+            }
+        }
+        let output_lines = count_lines(&self.head);
+        Truncation {
+            content: self.head.clone(),
+            truncated_by: TruncatedBy::Bytes,
+            output_lines,
+            raw_lines: output_lines,
+            raw_bytes: self.head.len(),
+            partial_line: true,
+        }
     }
 
     fn model_head_truncation(&self) -> Truncation {
-        if self.head_hit_byte_cap {
-            if let Some(last_nl) = self.head.rfind('\n') {
-                let complete_folded = fold_command_lines(&self.head[..=last_nl]);
-                let complete_trunc = truncate_folded_lines(
-                    &complete_folded,
-                    false,
-                    COMMAND_MODEL_HEAD_LINES,
-                    COMMAND_MODEL_HEAD_BYTES,
-                );
-                let total_complete_lines: usize = complete_folded.iter().map(|line| line.raw_lines).sum();
-                let remaining = COMMAND_MODEL_HEAD_BYTES.saturating_sub(
-                    complete_trunc.content.len() + usize::from(!complete_trunc.content.is_empty()),
-                );
-                if last_nl + 1 == self.head.len()
-                    || complete_trunc.output_lines >= COMMAND_MODEL_HEAD_LINES
-                    || complete_trunc.raw_lines < total_complete_lines
-                    || remaining < MIN_PARTIAL_LINE_FILL_BYTES
-                {
-                    return complete_trunc;
-                }
-                let mut folded = complete_folded;
-                folded.extend(fold_command_lines(&self.head[last_nl + 1..]));
-                let mut trunc =
-                    truncate_folded_lines(&folded, false, COMMAND_MODEL_HEAD_LINES, COMMAND_MODEL_HEAD_BYTES);
-                trunc.partial_line = true;
-                return trunc;
-            }
-            let cut = self.head.floor_char_boundary(COMMAND_MODEL_HEAD_BYTES);
-            let content = self.head[..cut].to_string();
-            let len = content.len();
-            let lines = usize::from(len > 0);
+        if !self.head_hit_byte_cap {
+            return truncate_folded_lines(
+                &fold_command_lines(&self.head),
+                false,
+                COMMAND_MODEL_HEAD_LINES,
+                COMMAND_MODEL_HEAD_BYTES,
+            );
+        }
+        let Some(last_nl) = self.head.rfind('\n') else {
+            let content = self.head[..self.head.floor_char_boundary(COMMAND_MODEL_HEAD_BYTES)].to_string();
+            let (len, lines) = (content.len(), usize::from(!content.is_empty()));
             return Truncation {
                 content,
                 truncated_by: TruncatedBy::Bytes,
@@ -383,9 +360,25 @@ impl CaptureState {
                 raw_bytes: len,
                 partial_line: true,
             };
+        };
+        let mut folded = fold_command_lines(&self.head[..=last_nl]);
+        let complete_trunc =
+            truncate_folded_lines(&folded, false, COMMAND_MODEL_HEAD_LINES, COMMAND_MODEL_HEAD_BYTES);
+        let total_complete_lines: usize = folded.iter().map(|line| line.raw_lines).sum();
+        let remaining = COMMAND_MODEL_HEAD_BYTES
+            .saturating_sub(complete_trunc.content.len() + usize::from(!complete_trunc.content.is_empty()));
+        if last_nl + 1 == self.head.len()
+            || complete_trunc.output_lines >= COMMAND_MODEL_HEAD_LINES
+            || complete_trunc.raw_lines < total_complete_lines
+            || remaining < MIN_PARTIAL_LINE_FILL_BYTES
+        {
+            return complete_trunc;
         }
-        let folded = fold_command_lines(&self.head);
-        truncate_folded_lines(&folded, false, COMMAND_MODEL_HEAD_LINES, COMMAND_MODEL_HEAD_BYTES)
+        folded.extend(fold_command_lines(&self.head[last_nl + 1..]));
+        let mut trunc =
+            truncate_folded_lines(&folded, false, COMMAND_MODEL_HEAD_LINES, COMMAND_MODEL_HEAD_BYTES);
+        trunc.partial_line = true;
+        trunc
     }
 
     fn model_text(&self) -> (String, bool) {
@@ -464,35 +457,18 @@ struct Truncation {
     partial_line: bool,
 }
 
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes}B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1}KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
+pub(super) struct SizeDisplay(pub(super) u64, pub(super) &'static str);
 
-fn head_tail_marker(head: &Truncation, tail: &Truncation, total_bytes: u64, total_lines: usize) -> String {
-    let omitted_bytes =
-        total_bytes.saturating_sub(head.raw_bytes as u64).saturating_sub(tail.raw_bytes as u64);
-    let omitted_lines = total_lines.saturating_sub(head.raw_lines + tail.raw_lines);
-    if !head.partial_line && !tail.partial_line && omitted_lines > 0 {
-        let tail_start = total_lines.saturating_sub(tail.raw_lines) + 1;
-        format!(
-            "[... {omitted_lines} lines ({}) omitted; showing lines 1-{} and {tail_start}-{total_lines} of {total_lines} ...]",
-            format_size(omitted_bytes),
-            head.raw_lines,
-        )
-    } else {
-        format!(
-            "[... {} omitted; showing first {} and last {} of {} ({total_lines} lines) ...]",
-            format_size(omitted_bytes),
-            format_size(head.content.len() as u64),
-            format_size(tail.content.len() as u64),
-            format_size(total_bytes),
-        )
+impl std::fmt::Display for SizeDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (bytes, sep) = (self.0, self.1);
+        if bytes < 1024 {
+            write!(f, "{bytes}{sep}B")
+        } else if bytes < 1024 * 1024 {
+            write!(f, "{:.1}{sep}KB", bytes as f64 / 1024.0)
+        } else {
+            write!(f, "{:.1}{sep}MB", bytes as f64 / (1024.0 * 1024.0))
+        }
     }
 }
 
@@ -502,8 +478,33 @@ fn format_head_tail_parts(
     total_bytes: u64,
     total_lines: usize,
 ) -> String {
-    let marker = head_tail_marker(head, tail, total_bytes, total_lines);
-    format!("{}\n\n{marker}\n\n{}", head.content, tail.content)
+    let omitted_bytes =
+        total_bytes.saturating_sub(head.raw_bytes as u64).saturating_sub(tail.raw_bytes as u64);
+    let omitted_lines = total_lines.saturating_sub(head.raw_lines + tail.raw_lines);
+    let mut out = String::with_capacity(head.content.len() + tail.content.len() + 128);
+    if !head.partial_line && !tail.partial_line && omitted_lines > 0 {
+        let tail_start = total_lines.saturating_sub(tail.raw_lines) + 1;
+        let _ = write!(
+            out,
+            "{}\n\n[... {omitted_lines} lines ({}) omitted; showing lines 1-{} and {tail_start}-{total_lines} of {total_lines} ...]\n\n{}",
+            head.content,
+            SizeDisplay(omitted_bytes, ""),
+            head.raw_lines,
+            tail.content,
+        );
+    } else {
+        let _ = write!(
+            out,
+            "{}\n\n[... {} omitted; showing first {} and last {} of {} ({total_lines} lines) ...]\n\n{}",
+            head.content,
+            SizeDisplay(omitted_bytes, ""),
+            SizeDisplay(head.content.len() as u64, ""),
+            SizeDisplay(tail.content.len() as u64, ""),
+            SizeDisplay(total_bytes, ""),
+            tail.content,
+        );
+    }
+    out
 }
 
 pub(super) struct BoundedOutput {
@@ -541,185 +542,165 @@ fn count_lines(content: &str) -> usize {
     newlines + usize::from(!content.ends_with('\n'))
 }
 
-fn truncate_lines(content: &str, from_end: bool, max_lines: usize, max_bytes: usize) -> Truncation {
-    let mut lines = content.split_terminator('\n');
-    let mut output: Vec<Cow<'_, str>> = Vec::new();
-    let mut output_bytes = 0usize;
-    let mut truncated_by = TruncatedBy::Bytes;
-    let mut partial_line = false;
-    while let Some(line) = if from_end { lines.next_back() } else { lines.next() } {
-        if output.len() >= max_lines {
+fn slice_partial(line: &str, max_bytes: usize, from_end: bool) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    if from_end {
+        let start = line.ceil_char_boundary(line.len() - max_bytes);
+        &line[start..]
+    } else {
+        &line[..line.floor_char_boundary(max_bytes)]
+    }
+}
+
+fn join_lines(parts: &[&str], capacity: usize) -> String {
+    let mut content = String::with_capacity(capacity);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            content.push('\n');
+        }
+        content.push_str(part);
+    }
+    content
+}
+
+fn truncate_iter<'a>(
+    mut items: impl DoubleEndedIterator<Item = (&'a str, usize, usize)>,
+    from_end: bool,
+    max_lines: usize,
+    max_bytes: usize,
+    use_content_len: bool,
+) -> Truncation {
+    let mut parts: Vec<&'a str> = Vec::new();
+    let (mut output_bytes, mut raw_lines, mut raw_bytes) = (0usize, 0usize, 0usize);
+    let (mut truncated_by, mut partial_line) = (TruncatedBy::Bytes, false);
+    while let Some((text, item_lines, item_bytes)) = if from_end { items.next_back() } else { items.next() } {
+        if parts.len() >= max_lines {
             truncated_by = TruncatedBy::Lines;
             break;
         }
-        let sep = usize::from(!output.is_empty());
-        let line_bytes = line.len() + sep;
-        if output_bytes + line_bytes > max_bytes {
+        let sep = usize::from(!parts.is_empty());
+        if output_bytes + text.len() + sep > max_bytes {
             let avail = max_bytes.saturating_sub(output_bytes + sep);
-            if output.is_empty() || avail >= MIN_PARTIAL_LINE_FILL_BYTES {
-                let partial = if from_end {
-                    truncate_string_to_bytes_from_end(line, avail)
-                } else {
-                    line[..line.floor_char_boundary(avail)].to_string()
-                };
+            if parts.is_empty() || avail >= MIN_PARTIAL_LINE_FILL_BYTES {
+                let partial = slice_partial(text, avail, from_end);
                 if !partial.is_empty() {
-                    output.push(Cow::Owned(partial));
+                    parts.push(partial);
+                    output_bytes += partial.len() + sep;
+                    raw_lines += 1;
+                    raw_bytes += partial.len();
                     partial_line = true;
                 }
             }
             truncated_by = TruncatedBy::Bytes;
             break;
         }
-        output.push(Cow::Borrowed(line));
-        output_bytes += line_bytes;
+        parts.push(text);
+        output_bytes += text.len() + sep;
+        raw_lines += item_lines;
+        raw_bytes += item_bytes;
     }
     if from_end {
-        output.reverse();
+        parts.reverse();
     }
-    let content = output.join("\n");
-    let raw_bytes = content.len();
+    let output_lines = parts.len();
+    let content = join_lines(&parts, output_bytes);
     Truncation {
+        raw_lines: if use_content_len { output_lines } else { raw_lines },
+        raw_bytes: if use_content_len { content.len() } else { raw_bytes },
         content,
         truncated_by,
-        output_lines: output.len(),
-        raw_lines: output.len(),
-        raw_bytes,
+        output_lines,
         partial_line,
     }
 }
 
-fn truncate_string_to_bytes_from_end(line: &str, max_bytes: usize) -> String {
-    if line.len() <= max_bytes {
-        return line.to_string();
-    }
-    let start = line.ceil_char_boundary(line.len() - max_bytes);
-    line[start..].to_string()
+fn truncate_lines(content: &str, from_end: bool, max_lines: usize, max_bytes: usize) -> Truncation {
+    truncate_iter(
+        content.split_terminator('\n').map(|line| (line, 1, line.len())),
+        from_end,
+        max_lines,
+        max_bytes,
+        true,
+    )
 }
 
-struct FoldedLine {
-    text: String,
+struct FoldedLine<'a> {
+    text: Cow<'a, str>,
     raw_lines: usize,
     raw_bytes: usize,
 }
 
-fn fold_command_lines(raw: &str) -> Vec<FoldedLine> {
+fn flush_folded_run<'a>(out: &mut Vec<FoldedLine<'a>>, line: &'a str, run_len: usize, run_bytes: usize) {
+    if run_len >= MIN_REPEAT_COLLAPSE {
+        let first_bytes = (line.len() + 1).min(run_bytes);
+        out.push(FoldedLine {
+            text: Cow::Borrowed(line),
+            raw_lines: 1,
+            raw_bytes: first_bytes,
+        });
+        out.push(FoldedLine {
+            text: Cow::Owned(format!("... (repeated {run_len} times)")),
+            raw_lines: run_len - 1,
+            raw_bytes: run_bytes.saturating_sub(first_bytes),
+        });
+    } else {
+        let per_line = run_bytes / run_len.max(1);
+        for _ in 1..run_len {
+            out.push(FoldedLine {
+                text: Cow::Borrowed(line),
+                raw_lines: 1,
+                raw_bytes: per_line,
+            });
+        }
+        let last_bytes = run_bytes.saturating_sub(per_line * (run_len - 1));
+        out.push(FoldedLine {
+            text: Cow::Borrowed(line),
+            raw_lines: 1,
+            raw_bytes: last_bytes,
+        });
+    }
+}
+
+fn fold_command_lines<'a>(raw: &'a str) -> Vec<FoldedLine<'a>> {
     if raw.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<FoldedLine> = Vec::new();
-    let mut prev: Option<String> = None;
-    let mut run_len = 0usize;
-    let mut run_bytes = 0usize;
-
-    let flush_run =
-        |out: &mut Vec<FoldedLine>, prev: &mut Option<String>, run_len: &mut usize, run_bytes: &mut usize| {
-            if let Some(line) = prev.take() {
-                if *run_len >= MIN_REPEAT_COLLAPSE {
-                    let first_bytes = (line.len() + 1).min(*run_bytes);
-                    out.push(FoldedLine {
-                        text: line,
-                        raw_lines: 1,
-                        raw_bytes: first_bytes,
-                    });
-                    out.push(FoldedLine {
-                        text: format!("... (repeated {} times)", *run_len),
-                        raw_lines: *run_len - 1,
-                        raw_bytes: run_bytes.saturating_sub(first_bytes),
-                    });
-                } else {
-                    let per_line = (*run_bytes) / (*run_len).max(1);
-                    for _ in 1..*run_len {
-                        out.push(FoldedLine {
-                            text: line.clone(),
-                            raw_lines: 1,
-                            raw_bytes: per_line,
-                        });
-                    }
-                    let last_bytes = run_bytes.saturating_sub(per_line * (*run_len - 1));
-                    out.push(FoldedLine {
-                        text: line,
-                        raw_lines: 1,
-                        raw_bytes: last_bytes,
-                    });
-                }
-                *run_len = 0;
-                *run_bytes = 0;
-            }
-        };
-
+    let mut out = Vec::with_capacity((raw.len() / 64).min(512));
+    let (mut prev, mut run_len, mut run_bytes) = (None::<&'a str>, 0usize, 0usize);
     for raw_line in raw.split_inclusive('\n') {
-        let line_bytes = raw_line.len();
         let cleaned = raw_line.strip_suffix('\n').unwrap_or(raw_line).trim_end_matches([' ', '\t']);
-        if prev.as_deref() == Some(cleaned) {
+        if prev == Some(cleaned) {
             run_len += 1;
-            run_bytes += line_bytes;
+            run_bytes += raw_line.len();
         } else {
-            flush_run(&mut out, &mut prev, &mut run_len, &mut run_bytes);
-            prev = Some(cleaned.to_owned());
+            if let Some(line) = prev.replace(cleaned) {
+                flush_folded_run(&mut out, line, run_len, run_bytes);
+            }
             run_len = 1;
-            run_bytes = line_bytes;
+            run_bytes = raw_line.len();
         }
     }
-    flush_run(&mut out, &mut prev, &mut run_len, &mut run_bytes);
+    if let Some(line) = prev {
+        flush_folded_run(&mut out, line, run_len, run_bytes);
+    }
     out
 }
 
 fn truncate_folded_lines(
-    lines: &[FoldedLine],
+    lines: &[FoldedLine<'_>],
     from_end: bool,
     max_lines: usize,
     max_bytes: usize,
 ) -> Truncation {
-    let mut iter = lines.iter();
-    let mut output: Vec<Cow<'_, str>> = Vec::new();
-    let mut output_bytes = 0usize;
-    let mut raw_lines = 0usize;
-    let mut raw_bytes = 0usize;
-    let mut truncated_by = TruncatedBy::Bytes;
-    let mut partial_line = false;
-    while let Some(line) = if from_end { iter.next_back() } else { iter.next() } {
-        if output.len() >= max_lines {
-            truncated_by = TruncatedBy::Lines;
-            break;
-        }
-        let sep = usize::from(!output.is_empty());
-        let line_bytes = line.text.len() + sep;
-        if output_bytes + line_bytes > max_bytes {
-            let avail = max_bytes.saturating_sub(output_bytes + sep);
-            if output.is_empty() || avail >= MIN_PARTIAL_LINE_FILL_BYTES {
-                let partial = if from_end {
-                    truncate_string_to_bytes_from_end(&line.text, avail)
-                } else {
-                    line.text[..line.text.floor_char_boundary(avail)].to_string()
-                };
-                if !partial.is_empty() {
-                    let partial_len = partial.len();
-                    output.push(Cow::Owned(partial));
-                    raw_lines += 1;
-                    raw_bytes += partial_len;
-                    partial_line = true;
-                }
-            }
-            truncated_by = TruncatedBy::Bytes;
-            break;
-        }
-        output.push(Cow::Borrowed(&line.text));
-        output_bytes += line_bytes;
-        raw_lines += line.raw_lines;
-        raw_bytes += line.raw_bytes;
-    }
-    if from_end {
-        output.reverse();
-    }
-    let content = output.join("\n");
-    Truncation {
-        content,
-        truncated_by,
-        output_lines: output.len(),
-        raw_lines,
-        raw_bytes,
-        partial_line,
-    }
+    truncate_iter(
+        lines.iter().map(|line| (line.text.as_ref(), line.raw_lines, line.raw_bytes)),
+        from_end,
+        max_lines,
+        max_bytes,
+        false,
+    )
 }
 
 pub(super) fn spill_to_disk(content: &str, output_directory: &Path) -> SpillOutcome {
@@ -750,32 +731,40 @@ pub(super) fn format_head_bounded_with_spill(content: &str, output_directory: &P
         };
     }
     let spill = spill_outcome(SpillWriter::create(output_directory, content).as_ref());
-    let summary = if head.partial_line && head.output_lines <= 1 {
-        format!(
+    let mut display = String::with_capacity(head.content.len() + spill.note.len() + 144);
+    display.push_str(&head.content);
+    display.push_str("\n\n");
+    if head.partial_line && head.output_lines <= 1 {
+        let _ = write!(
+            display,
             "[Showing the first {} of output (line 1 of {total_lines}). Use read to inspect the full output.]",
-            format_size(head.content.len() as u64),
-        )
+            SizeDisplay(head.content.len() as u64, ""),
+        );
     } else if head.partial_line {
-        format!(
+        let _ = write!(
+            display,
             "[Showing the first {} of output (lines 1-{} of {total_lines}, last line truncated). Use read to inspect the full output.]",
-            format_size(head.content.len() as u64),
+            SizeDisplay(head.content.len() as u64, ""),
             head.output_lines,
-        )
+        );
     } else if head.truncated_by == TruncatedBy::Lines {
-        format!(
+        let _ = write!(
+            display,
             "[Showing lines 1-{} of {total_lines}. Use read with offset={} to inspect the rest.]",
             head.output_lines,
             head.output_lines + 1,
-        )
+        );
     } else {
-        format!(
+        let _ = write!(
+            display,
             "[Showing lines 1-{} of {total_lines} ({} limit). Use read with offset={} to inspect the rest.]",
             head.output_lines,
-            format_size(WEB_MAX_BYTES as u64),
+            SizeDisplay(WEB_MAX_BYTES as u64, ""),
             head.output_lines + 1,
-        )
-    };
-    let display = format!("{}\n\n{summary}\n\n{}", head.content, spill.note);
+        );
+    }
+    display.push_str("\n\n");
+    display.push_str(&spill.note);
     HeadBoundedOutput {
         display,
         spill_note: Some(spill.note),

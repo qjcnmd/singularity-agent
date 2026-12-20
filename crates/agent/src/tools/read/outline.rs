@@ -5,7 +5,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use super::super::registry::{ABORTED_MESSAGE, DEFAULT_MAX_BYTES, ToolDisplay, ToolExecution, error_result};
-use super::{count_remaining_lines, format_dir_file_size, read_line_bytes};
+use super::{count_remaining_lines, dir_file_size, format_numbered_lines, read_line_bytes};
 
 pub(super) const AUTO_OUTLINE_MIN_BYTES: u64 = 14 * 1024;
 const AUTO_OUTLINE_MIN_LINES: usize = 350;
@@ -69,23 +69,23 @@ fn scan_large_file(
     signal: &CancellationToken,
 ) -> Result<LargeFileScan, ToolExecution> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    let is_md = matches!(ext.to_ascii_lowercase().as_str(), "md" | "mdx" | "markdown");
-    let is_c_like = matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" | "cs"
-    );
+    let is_md = ["md", "mdx", "markdown"].iter().any(|candidate| ext.eq_ignore_ascii_case(candidate));
+    let is_c_like = ["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "java", "cs"]
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate));
     let (mut head_lines, mut head_bytes, mut head_capped) = (Vec::new(), 0usize, false);
     let (mut decl_entries, mut decl_bytes, mut total_decls, mut decl_capped) =
         (Vec::new(), 0usize, 0usize, false);
     let (mut in_fence, mut line_number, mut scanned_bytes, mut exact_lines) = (false, 0usize, 0usize, true);
+    let mut line_buf = Vec::new();
 
     loop {
         if signal.is_cancelled() {
             return Err(error_result(ABORTED_MESSAGE));
         }
         let mut line_reader = std::io::Read::take(&mut *reader, (DEFAULT_MAX_BYTES + 4) as u64);
-        let (line, hit_newline) = match read_line_bytes(&mut line_reader) {
-            Ok(Some(line)) => line,
+        let hit_newline = match read_line_bytes(&mut line_reader, &mut line_buf) {
+            Ok(Some(hit_newline)) => hit_newline,
             Ok(None) => break,
             Err(error) => return Err(error_result(format!("Could not read file: {path}. {error}"))),
         };
@@ -96,12 +96,12 @@ fn scan_large_file(
             scanned_bytes = scanned_bytes.saturating_add(skipped);
         }
         let slice = if line_number == 0 {
-            app_core::strip_utf8_bom_bytes(&line)
+            app_core::strip_utf8_bom_bytes(&line_buf)
         } else {
-            &line
+            &line_buf
         };
         line_number += 1;
-        scanned_bytes = scanned_bytes.saturating_add(line.len() + 1);
+        scanned_bytes = scanned_bytes.saturating_add(line_buf.len() + 1);
         let text = String::from_utf8_lossy(slice);
         if !head_capped {
             push_preview_head_line(&text, line_number, &mut head_lines, &mut head_bytes, &mut head_capped);
@@ -192,14 +192,9 @@ fn format_large_file_preview(
     });
     let shown = &scan.head_lines[..head_shown];
     let display_head = shown.join("\n");
-    let mut numbered_head = String::with_capacity(display_head.len() + head_shown * 6);
-    for (idx, line) in shown.iter().enumerate() {
-        if idx > 0 {
-            numbered_head.push('\n');
-        }
-        let _ = write!(numbered_head, "{}| {line}", idx + 1);
-    }
-    let size_str = format_dir_file_size(file_bytes);
+    let numbered_head =
+        format_numbered_lines(shown.iter().map(String::as_str), head_shown, 1, display_head.len());
+    let size_str = dir_file_size(file_bytes);
     let total_str = if scan.exact_lines {
         scan.line_number.to_string()
     } else {

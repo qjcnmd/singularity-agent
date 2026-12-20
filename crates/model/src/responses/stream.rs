@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -6,7 +7,8 @@ use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::error::{ProviderError, provider_embedded_error, provider_error_fields};
 use crate::provider::ProviderStreamEvent;
 use crate::transport::stream::{
-    SseStreamDecoder, embedded_stream_error, parse_sse_json_event, provider_stream_malformed_error,
+    OptStr, OptU64, SseStreamDecoder, embedded_stream_error, is_json_object_bytes,
+    json_parse_malformed_error, parse_sse_json_value, provider_stream_malformed_error,
     provider_stream_unterminated_error, read_sse_stream, stream_premature_eof_error,
 };
 use crate::types::{Message, ModelTurnOutcome};
@@ -37,6 +39,16 @@ struct ResponsesSseDecoder<'a> {
     on_event: &'a mut (dyn FnMut(ProviderStreamEvent) + Send),
 }
 
+#[derive(Deserialize)]
+struct ResponsesSseEvent<'a> {
+    #[serde(default, borrow, rename = "type")]
+    event_type: OptStr<'a>,
+    #[serde(default, borrow)]
+    delta: OptStr<'a>,
+    #[serde(default)]
+    summary_index: OptU64,
+}
+
 impl SseStreamDecoder for ResponsesSseDecoder<'_> {
     fn frame_malformed(reason: &'static str) -> ProviderError {
         provider_responses_stream_malformed_error(reason)
@@ -47,11 +59,20 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
     }
 
     fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
-        let (payload_type, mut payload) = parse_sse_json_event(data, MALFORMED_STREAM_MESSAGE)?;
+        if !is_json_object_bytes(data) {
+            let _ = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
+            return Err(provider_responses_stream_malformed_error("event_type_missing"));
+        }
+        let event: ResponsesSseEvent<'_> = serde_json::from_slice(data)
+            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?;
+        let payload_type = event
+            .event_type
+            .as_str()
+            .ok_or_else(|| provider_responses_stream_malformed_error("event_type_missing"))?;
         let completed = payload_type == "response.completed";
-        match payload_type.as_str() {
+        match payload_type {
             "response.function_call_arguments.delta" => {
-                if payload.get("delta").and_then(Value::as_str).is_some_and(|text| !text.is_empty()) {
+                if event.delta.as_str().is_some_and(|text| !text.is_empty()) {
                     (self.on_event)(ProviderStreamEvent::ToolCallDelta);
                 }
             }
@@ -59,7 +80,7 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 if !self.thinking.is_empty() {
                     self.pending_reasoning_separator = true;
                 }
-                if let Some(index) = payload.get("summary_index").and_then(Value::as_u64) {
+                if let Some(index) = event.summary_index.as_u64() {
                     self.last_summary_index = Some(index);
                 }
             }
@@ -67,14 +88,14 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
             | "response.refusal.delta"
             | "response.reasoning_summary_text.delta" => {
                 let reasoning = payload_type == "response.reasoning_summary_text.delta";
-                let delta = payload.get("delta").and_then(Value::as_str).ok_or_else(|| {
+                let delta = event.delta.as_str().ok_or_else(|| {
                     provider_responses_stream_malformed_error(if reasoning {
                         "reasoning_summary_delta_missing"
                     } else {
                         "output_text_delta_missing"
                     })
                 })?;
-                if reasoning && let Some(index) = payload.get("summary_index").and_then(Value::as_u64) {
+                if reasoning && let Some(index) = event.summary_index.as_u64() {
                     if self.last_summary_index.is_some_and(|prev| prev != index) && !self.thinking.is_empty()
                     {
                         self.pending_reasoning_separator = true;
@@ -107,6 +128,7 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 }
             }
             "response.completed" | "response.incomplete" => {
+                let mut payload = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
                 let response = payload
                     .get_mut("response")
                     .filter(|value| value.is_object())
@@ -121,6 +143,7 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 self.terminal_response = Some(response);
             }
             "error" => {
+                let payload = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
                 return Err(embedded_stream_error(
                     &payload,
                     "provider Responses stream returned an error",
@@ -128,6 +151,7 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 ));
             }
             "response.failed" => {
+                let payload = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
                 let fields = payload
                     .get("response")
                     .and_then(|response| response.get("error"))

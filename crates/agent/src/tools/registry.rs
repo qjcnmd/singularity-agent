@@ -139,32 +139,27 @@ impl ToolExecution {
         self
     }
 
-    pub(crate) fn with_read_source(mut self, source: protocol::ReadSource) -> Self {
+    fn with_outcome_meta(mut self, meta: ToolOutcomeMeta) -> Self {
         if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Read(source));
+            self.outcome = ToolOutcome::Ok(meta);
         }
         self
     }
 
-    pub(crate) fn with_diff_stats(mut self, diff_stats: protocol::DiffStats) -> Self {
-        if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Edited(diff_stats));
-        }
-        self
+    pub(crate) fn with_read_source(self, source: protocol::ReadSource) -> Self {
+        self.with_outcome_meta(ToolOutcomeMeta::Read(source))
     }
 
-    pub(crate) fn with_write_outcome(mut self, file_created: bool, diff_stats: protocol::DiffStats) -> Self {
-        if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, diff_stats });
-        }
-        self
+    pub(crate) fn with_diff_stats(self, diff_stats: protocol::DiffStats) -> Self {
+        self.with_outcome_meta(ToolOutcomeMeta::Edited(diff_stats))
     }
 
-    pub(crate) fn with_background_yield(mut self) -> Self {
-        if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(ToolOutcomeMeta::Background);
-        }
-        self
+    pub(crate) fn with_write_outcome(self, file_created: bool, diff_stats: protocol::DiffStats) -> Self {
+        self.with_outcome_meta(ToolOutcomeMeta::Written { file_created, diff_stats })
+    }
+
+    pub(crate) fn with_background_yield(self) -> Self {
+        self.with_outcome_meta(ToolOutcomeMeta::Background)
     }
 
     pub(crate) fn mark_error(&mut self) {
@@ -279,8 +274,7 @@ impl ToolConcurrency {
     }
 }
 
-fn normalized_path_key(cwd: &Path, raw: &str) -> String {
-    let joined = super::file_ops::resolve_tool_path(cwd, raw);
+fn normalized_joined_path_key(joined: &Path) -> String {
     if let Ok(canonical) = joined.canonicalize() {
         return app_core::workspace_key(&canonical);
     }
@@ -312,6 +306,10 @@ fn normalized_path_key(cwd: &Path, raw: &str) -> String {
         probe = parent;
     }
     app_core::workspace_key(&normalized)
+}
+
+fn normalized_path_key(cwd: &Path, raw: &str) -> String {
+    normalized_joined_path_key(&super::file_ops::resolve_tool_path(cwd, raw))
 }
 
 pub(crate) enum DispatchedTool {
@@ -355,10 +353,11 @@ impl WorkerTool {
     fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
         match self {
             Self::Read(args) => {
-                if super::file_ops::resolve_tool_path(cwd, &args.path).is_dir() {
+                let joined = super::file_ops::resolve_tool_path(cwd, &args.path);
+                if joined.is_dir() {
                     ToolConcurrency::WorkspaceRead
                 } else {
-                    ToolConcurrency::PathRead(normalized_path_key(cwd, &args.path))
+                    ToolConcurrency::PathRead(normalized_joined_path_key(&joined))
                 }
             }
             Self::Edit(args) => ToolConcurrency::PathWrite(normalized_path_key(cwd, &args.path)),

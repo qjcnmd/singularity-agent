@@ -124,9 +124,7 @@ fn convert(result: CallToolResult) -> McpToolResult {
             ContentBlock::Resource(content) => match content.resource {
                 ResourceContents::TextResourceContents { text: content, .. } => text.push(content),
                 ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } => match mime_type {
-                    Some(mime)
-                        if mime.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/")) =>
-                    {
+                    Some(mime) if mime.len() >= 6 && mime.as_bytes()[..6].eq_ignore_ascii_case(b"image/") => {
                         images.push(blob);
                     }
                     mime => {
@@ -158,12 +156,30 @@ fn convert(result: CallToolResult) -> McpToolResult {
             }
         }
     }
-    if let Some(content) = result.structured_content
-        && !text
-            .iter()
-            .any(|text| serde_json::from_str::<serde_json::Value>(text).ok().as_ref() == Some(&content))
-    {
-        text.push(serde_json::to_string(&content).expect("structured content is JSON"));
+    if let Some(content) = result.structured_content {
+        let matches_kind = |text: &str| {
+            let trimmed = text.trim_start();
+            let first = trimmed.as_bytes().first().copied();
+            match &content {
+                serde_json::Value::Object(_) => first == Some(b'{'),
+                serde_json::Value::Array(_) => first == Some(b'['),
+                serde_json::Value::String(_) => first == Some(b'"'),
+                serde_json::Value::Bool(_) => matches!(first, Some(b't' | b'f')),
+                serde_json::Value::Null => first == Some(b'n'),
+                serde_json::Value::Number(_) => first.is_some_and(|b| b.is_ascii_digit() || b == b'-'),
+            }
+        };
+        let serialized = serde_json::to_string(&content).expect("structured content is JSON");
+        let already_present = text.iter().any(|entry| {
+            if !matches_kind(entry) {
+                return false;
+            }
+            entry.trim() == serialized
+                || serde_json::from_str::<serde_json::Value>(entry).ok().as_ref() == Some(&content)
+        });
+        if !already_present {
+            text.push(serialized);
+        }
     }
     McpToolResult {
         content: text.join("\n\n"),

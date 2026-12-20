@@ -169,12 +169,14 @@ fn execute_reader(
         usize::try_from(limit).unwrap_or(DEFAULT_MAX_LINES).min(DEFAULT_MAX_LINES)
     });
     let mut state = ReadState {
-        selected: Vec::new(),
+        display_body: String::new(),
+        line_count: 0,
         selected_bytes: 0,
         selected_truncated: false,
         incomplete_line: false,
         total_lines: None,
     };
+    let mut line_buf = Vec::new();
     let mut line_number = 0usize;
     let mut unfinished_line = false;
     loop {
@@ -194,8 +196,8 @@ fn execute_reader(
             }
         }
         let mut line_reader = std::io::Read::take(&mut *reader, (DEFAULT_MAX_BYTES + 4) as u64);
-        let (line, hit_newline) = match read_line_bytes(&mut line_reader) {
-            Ok(Some(line)) => line,
+        let hit_newline = match read_line_bytes(&mut line_reader, &mut line_buf) {
+            Ok(Some(hit_newline)) => hit_newline,
             Ok(None) => break,
             Err(error) => {
                 return (error_result(format!("Could not read file: {path}. {error}")), None, None);
@@ -205,29 +207,35 @@ fn execute_reader(
             return (error_result(ABORTED_MESSAGE), None, None);
         }
         let line_slice = if line_number == 0 {
-            app_core::strip_utf8_bom_bytes(&line)
+            app_core::strip_utf8_bom_bytes(&line_buf)
         } else {
-            &line
+            &line_buf
         };
         line_number += 1;
         let text = String::from_utf8_lossy(line_slice);
         let prefix_len = line_number.ilog10() as usize + 3;
-        let next_bytes =
-            state.selected_bytes + prefix_len + text.len() + usize::from(!state.selected.is_empty());
+        let sep = usize::from(state.line_count > 0);
+        let next_bytes = state.selected_bytes + prefix_len + text.len() + sep;
         if next_bytes > DEFAULT_MAX_BYTES {
-            if state.selected.is_empty() {
+            if state.line_count == 0 {
                 let text_budget = DEFAULT_MAX_BYTES.saturating_sub(prefix_len);
                 let prefix = &text[..text.floor_char_boundary(text_budget)];
-                state.selected.push(format!("{prefix}…[truncated]"));
+                state.display_body.push_str(prefix);
+                state.display_body.push_str("…[truncated]");
+                state.line_count = 1;
                 state.incomplete_line = true;
             }
             unfinished_line = !hit_newline;
             state.selected_truncated = true;
             break;
         }
-        state.selected.push(text.into_owned());
+        if sep > 0 {
+            state.display_body.push('\n');
+        }
+        state.display_body.push_str(&text);
+        state.line_count += 1;
         state.selected_bytes = next_bytes;
-        if state.selected.len() >= user_line_limit {
+        if state.line_count >= user_line_limit {
             state.selected_truncated = match reader.fill_buf() {
                 Ok(remaining) => !remaining.is_empty(),
                 Err(error) => {
@@ -273,26 +281,25 @@ fn execute_reader(
         }
     }
 
-    let end_line_display = start_line_display + state.selected.len().saturating_sub(1);
-    let read_span = (!state.selected.is_empty()).then_some((start_line_display, end_line_display));
+    let end_line_display = start_line_display + state.line_count.saturating_sub(1);
+    let read_span = (state.line_count > 0).then_some((start_line_display, end_line_display));
     let full_text = (!state.selected_truncated
         && !state.incomplete_line
         && start_line_display == 1
         && state.selected_bytes <= MAX_SINGLE_SNAPSHOT_BYTES)
-        .then(|| state.selected.join("\n"));
-    let (llm_output, display_output) = render_read_output(start_line_display, &state);
-    let execution = ToolExecution::text(llm_output)
-        .with_read_source(read_source(start_line_display, &state))
-        .with_display(ToolDisplay {
-            output: display_output,
-            background_task_id: None,
-        });
+        .then(|| state.display_body.clone());
+    let source = read_source(start_line_display, &state);
+    let (llm_output, display_output) = render_read_output(start_line_display, state);
+    let execution = ToolExecution::text(llm_output).with_read_source(source).with_display(ToolDisplay {
+        output: display_output,
+        background_task_id: None,
+    });
     (execution, read_span, full_text)
 }
 
-fn read_line_bytes(reader: &mut impl BufRead) -> std::io::Result<Option<(Vec<u8>, bool)>> {
-    let mut bytes = Vec::new();
-    if reader.read_until(b'\n', &mut bytes)? == 0 {
+fn read_line_bytes(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    bytes.clear();
+    if reader.read_until(b'\n', bytes)? == 0 {
         return Ok(None);
     }
     let hit_newline = bytes.ends_with(b"\n");
@@ -302,7 +309,7 @@ fn read_line_bytes(reader: &mut impl BufRead) -> std::io::Result<Option<(Vec<u8>
             bytes.pop();
         }
     }
-    Ok(Some((bytes, hit_newline)))
+    Ok(Some(hit_newline))
 }
 
 fn count_remaining_lines(
@@ -338,30 +345,48 @@ fn count_remaining_lines(
 fn read_source(start_line_display: usize, state: &ReadState) -> protocol::ReadSource {
     protocol::ReadSource {
         start_line: start_line_display as u64,
-        line_count: state.selected.len() as u64,
+        line_count: state.line_count as u64,
     }
 }
 
 struct ReadState {
-    selected: Vec<String>,
+    display_body: String,
+    line_count: usize,
     selected_bytes: usize,
     selected_truncated: bool,
     incomplete_line: bool,
     total_lines: Option<(usize, bool)>,
 }
 
-fn render_read_output(start_line_display: usize, state: &ReadState) -> (String, String) {
-    let display_body = state.selected.join("\n");
-    let mut numbered_body = String::with_capacity(display_body.len() + state.selected.len() * 6);
-    for (index, line) in state.selected.iter().enumerate() {
-        if index > 0 {
-            numbered_body.push('\n');
-        }
-        let line_no = start_line_display + index;
-        let _ = write!(numbered_body, "{line_no}| {line}");
+fn format_numbered_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    line_count: usize,
+    start_line: usize,
+    body_len: usize,
+) -> String {
+    if line_count == 0 {
+        return String::new();
     }
-    if state.selected_truncated && !state.selected.is_empty() {
-        let end_line_display = start_line_display + (state.selected.len() - 1);
+    let mut numbered = String::with_capacity(body_len + line_count * 6);
+    for (index, line) in lines.enumerate() {
+        if index > 0 {
+            numbered.push('\n');
+        }
+        let _ = write!(numbered, "{}| {line}", start_line + index);
+    }
+    numbered
+}
+
+fn render_read_output(start_line_display: usize, state: ReadState) -> (String, String) {
+    let mut display_body = state.display_body;
+    let mut numbered_body = format_numbered_lines(
+        display_body.split('\n'),
+        state.line_count,
+        start_line_display,
+        display_body.len(),
+    );
+    if state.selected_truncated && state.line_count > 0 {
+        let end_line_display = start_line_display + (state.line_count - 1);
         let next_offset = end_line_display + 1;
         let footer = if state.incomplete_line {
             let total_hint = match state.total_lines {
@@ -389,21 +414,18 @@ fn render_read_output(start_line_display: usize, state: &ReadState) -> (String, 
                 ),
             }
         };
-        return (format!("{numbered_body}\n\n{footer}"), format!("{display_body}\n\n{footer}"));
+        numbered_body.push_str("\n\n");
+        numbered_body.push_str(&footer);
+        display_body.push_str("\n\n");
+        display_body.push_str(&footer);
     }
     (numbered_body, display_body)
 }
 
 const MAX_DIR_LIST_ENTRIES: usize = 200;
 
-fn format_dir_file_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
+fn dir_file_size(bytes: u64) -> super::output::SizeDisplay {
+    super::output::SizeDisplay(bytes, " ")
 }
 
 fn read_directory_listing(dir: &Path, display_path: &str) -> ToolExecution {
@@ -421,7 +443,11 @@ fn read_directory_listing(dir: &Path, display_path: &str) -> ToolExecution {
     }
     items.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+            .then_with(|| {
+                a.1.bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .cmp(b.1.bytes().map(|byte| byte.to_ascii_lowercase()))
+            })
             .then_with(|| a.1.cmp(&b.1))
     });
     let total = items.len();
@@ -431,15 +457,13 @@ fn read_directory_listing(dir: &Path, display_path: &str) -> ToolExecution {
         if is_dir {
             let _ = writeln!(out, "{name}/");
         } else {
-            let _ = writeln!(out, "{name}  ({})", format_dir_file_size(len));
+            let _ = writeln!(out, "{name}  ({})", dir_file_size(len));
         }
     }
     if total > shown {
         let _ = write!(out, "\n[Showing {shown}/{total} entries; use glob to filter.]");
     }
-    let trimmed = out.trim_end().to_owned();
-    ToolExecution::text(trimmed.clone()).with_display(ToolDisplay {
-        output: trimmed,
-        background_task_id: None,
-    })
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    ToolExecution::text(out.clone()).with_display(ToolDisplay { output: out, background_task_id: None })
 }

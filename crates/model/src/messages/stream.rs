@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -9,7 +10,8 @@ use crate::provider::{
     ProviderStreamEvent, finalize_provider_response, parse_tool_arguments, provider_response_validation_error,
 };
 use crate::transport::stream::{
-    SseStreamDecoder, embedded_stream_error, parse_sse_json_event, provider_stream_malformed_error,
+    OptObj, OptStr, OptU64, SseStreamDecoder, embedded_stream_error, is_json_object_bytes,
+    json_parse_malformed_error, parse_sse_json_value, provider_stream_malformed_error,
     provider_stream_unterminated_error, read_sse_stream, stream_premature_eof_error,
 };
 use crate::types::{
@@ -51,6 +53,54 @@ enum MessagesBlock {
     },
 }
 
+#[derive(Default, Deserialize)]
+struct UsagePatch {
+    #[serde(default)]
+    input_tokens: OptU64,
+    #[serde(default)]
+    cache_creation_input_tokens: OptU64,
+    #[serde(default)]
+    cache_read_input_tokens: OptU64,
+    #[serde(default)]
+    output_tokens: OptU64,
+}
+
+#[derive(Default, Deserialize)]
+struct MessageStartPatch {
+    #[serde(default)]
+    usage: OptObj<UsagePatch>,
+}
+
+#[derive(Default, Deserialize)]
+struct MessagesDelta<'a> {
+    #[serde(default, borrow, rename = "type")]
+    delta_type: OptStr<'a>,
+    #[serde(default, borrow)]
+    text: OptStr<'a>,
+    #[serde(default, borrow)]
+    thinking: OptStr<'a>,
+    #[serde(default, borrow)]
+    signature: OptStr<'a>,
+    #[serde(default, borrow)]
+    partial_json: OptStr<'a>,
+    #[serde(default, borrow)]
+    stop_reason: OptStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct MessagesSseEvent<'a> {
+    #[serde(default, borrow, rename = "type")]
+    event_type: OptStr<'a>,
+    #[serde(default)]
+    index: OptU64,
+    #[serde(default, borrow)]
+    delta: OptObj<MessagesDelta<'a>>,
+    #[serde(default)]
+    message: OptObj<MessageStartPatch>,
+    #[serde(default)]
+    usage: OptObj<UsagePatch>,
+}
+
 #[derive(Default)]
 struct MessagesUsageAccumulator {
     input_tokens: Option<u64>,
@@ -60,20 +110,20 @@ struct MessagesUsageAccumulator {
 }
 
 impl MessagesUsageAccumulator {
-    fn update(&mut self, usage: Option<&Value>) {
-        let Some(usage) = usage.and_then(Value::as_object) else {
+    fn update(&mut self, usage: Option<&UsagePatch>) {
+        let Some(usage) = usage else {
             return;
         };
-        if let Some(value) = usage.get("input_tokens").and_then(Value::as_u64) {
+        if let Some(value) = usage.input_tokens.as_u64() {
             self.input_tokens = Some(value);
         }
-        if let Some(value) = usage.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+        if let Some(value) = usage.cache_creation_input_tokens.as_u64() {
             self.cache_creation_input_tokens = Some(value);
         }
-        if let Some(value) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        if let Some(value) = usage.cache_read_input_tokens.as_u64() {
             self.cache_read_input_tokens = Some(value);
         }
-        if let Some(value) = usage.get("output_tokens").and_then(Value::as_u64) {
+        if let Some(value) = usage.output_tokens.as_u64() {
             self.output_tokens = Some(value);
         }
     }
@@ -114,28 +164,41 @@ impl SseStreamDecoder for MessagesSseDecoder<'_> {
     }
 
     fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
-        let (event_type, payload) = parse_sse_json_event(data, MALFORMED_STREAM_MESSAGE)?;
-        match event_type.as_str() {
+        if !is_json_object_bytes(data) {
+            let _ = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
+            return Err(provider_messages_stream_malformed_error("event_type_missing"));
+        }
+        let event: MessagesSseEvent<'_> = serde_json::from_slice(data)
+            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?;
+        let event_type = event
+            .event_type
+            .as_str()
+            .ok_or_else(|| provider_messages_stream_malformed_error("event_type_missing"))?;
+        match event_type {
             "message_start" => {
-                let message = payload
-                    .get("message")
-                    .and_then(Value::as_object)
+                let message = event
+                    .message
+                    .as_ref()
                     .ok_or_else(|| provider_messages_stream_malformed_error("message_start_missing"))?;
-                self.usage.update(message.get("usage"));
+                self.usage.update(message.usage.as_ref());
             }
-            "content_block_start" => self.handle_block_start(&payload)?,
-            "content_block_delta" => self.handle_block_delta(&payload)?,
+            "content_block_start" => {
+                let payload = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
+                self.handle_block_start(&payload)?;
+            }
+            "content_block_delta" => self.handle_block_delta(event.index.as_u64(), event.delta.as_ref())?,
             "content_block_stop" => {
-                let index = block_index(&payload)?;
+                let index = event
+                    .index
+                    .as_u64()
+                    .ok_or_else(|| provider_messages_stream_malformed_error("content_block_index_missing"))?;
                 if !self.blocks.contains_key(&index) {
                     return Err(provider_messages_stream_malformed_error("content_block_index_unknown"));
                 }
             }
             "message_delta" => {
-                self.usage.update(payload.get("usage"));
-                if let Some(reason) =
-                    payload.get("delta").and_then(|delta| delta.get("stop_reason")).and_then(Value::as_str)
-                {
+                self.usage.update(event.usage.as_ref());
+                if let Some(reason) = event.delta.as_ref().and_then(|d| d.stop_reason.as_str()) {
                     self.stop_reason = Some(reason.to_string());
                 }
             }
@@ -144,6 +207,7 @@ impl SseStreamDecoder for MessagesSseDecoder<'_> {
             }
             "ping" => {}
             "error" => {
+                let payload = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
                 return Err(embedded_stream_error(
                     &payload,
                     "provider Messages stream returned an error",
@@ -234,15 +298,18 @@ impl<'a> MessagesSseDecoder<'a> {
         Ok(())
     }
 
-    fn handle_block_delta(&mut self, payload: &Value) -> Result<(), ProviderError> {
-        let index = block_index(payload)?;
-        let delta = payload
-            .get("delta")
-            .and_then(Value::as_object)
-            .ok_or_else(|| provider_messages_stream_malformed_error("content_block_delta_missing"))?;
+    fn handle_block_delta(
+        &mut self,
+        index: Option<u64>,
+        delta: Option<&MessagesDelta<'_>>,
+    ) -> Result<(), ProviderError> {
+        let index =
+            index.ok_or_else(|| provider_messages_stream_malformed_error("content_block_index_missing"))?;
+        let delta =
+            delta.ok_or_else(|| provider_messages_stream_malformed_error("content_block_delta_missing"))?;
         let delta_type = delta
-            .get("type")
-            .and_then(Value::as_str)
+            .delta_type
+            .as_str()
             .ok_or_else(|| provider_messages_stream_malformed_error("content_block_delta_type_missing"))?;
         let block = self
             .blocks
@@ -251,8 +318,8 @@ impl<'a> MessagesSseDecoder<'a> {
         match (delta_type, block) {
             ("text_delta", MessagesBlock::Text { text }) => {
                 let chunk = delta
-                    .get("text")
-                    .and_then(Value::as_str)
+                    .text
+                    .as_str()
                     .ok_or_else(|| provider_messages_stream_malformed_error("text_delta_missing"))?;
                 if !chunk.is_empty() {
                     text.push_str(chunk);
@@ -261,8 +328,8 @@ impl<'a> MessagesSseDecoder<'a> {
             }
             ("thinking_delta", MessagesBlock::Thinking { thinking, .. }) => {
                 let chunk = delta
-                    .get("thinking")
-                    .and_then(Value::as_str)
+                    .thinking
+                    .as_str()
                     .ok_or_else(|| provider_messages_stream_malformed_error("thinking_delta_missing"))?;
                 if !chunk.is_empty() {
                     thinking.push_str(chunk);
@@ -271,15 +338,15 @@ impl<'a> MessagesSseDecoder<'a> {
             }
             ("signature_delta", MessagesBlock::Thinking { signature, .. }) => {
                 let chunk = delta
-                    .get("signature")
-                    .and_then(Value::as_str)
+                    .signature
+                    .as_str()
                     .ok_or_else(|| provider_messages_stream_malformed_error("signature_delta_missing"))?;
                 signature.push_str(chunk);
             }
             ("input_json_delta", MessagesBlock::ToolUse { partial_json, .. }) => {
                 let chunk = delta
-                    .get("partial_json")
-                    .and_then(Value::as_str)
+                    .partial_json
+                    .as_str()
                     .ok_or_else(|| provider_messages_stream_malformed_error("input_json_delta_missing"))?;
                 if !chunk.is_empty() {
                     partial_json.push_str(chunk);

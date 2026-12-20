@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::glob::{
     CompiledGlob, SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target,
-    walk_files,
+    push_bounded_line, walk_files,
 };
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 use protocol::BuiltinToolName;
@@ -29,18 +29,6 @@ const MAX_LINE_CHARS: usize = 240;
 const GREP_MAX_BYTES: usize = 20 * 1024;
 const MAX_COLLECT_FILES: usize = 10_000;
 const MAX_SUMMARY_FILES: usize = 8;
-
-fn push_grep_line(output: &mut String, line: &str) -> bool {
-    let extra = line.len() + usize::from(!output.is_empty());
-    if output.len() + extra > GREP_MAX_BYTES {
-        return false;
-    }
-    if !output.is_empty() {
-        output.push('\n');
-    }
-    output.push_str(line);
-    true
-}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,35 +174,57 @@ fn scan_target(
         let shown = args.path.as_deref().unwrap_or(".");
         return Err(error_result(format!("Path is neither a file nor a directory: {shown}")));
     }
+    struct LocalCollected<'a> {
+        shared: &'a Mutex<CollectedSearch>,
+        buf: CollectedSearch,
+    }
+    impl Drop for LocalCollected<'_> {
+        fn drop(&mut self) {
+            if self.buf.hits.is_empty() && self.buf.skipped_large == 0 && self.buf.read_errors == 0 {
+                return;
+            }
+            let mut collected = self.shared.lock().expect("grep results mutex poisoned");
+            collected.hits.append(&mut self.buf.hits);
+            collected.skipped_large += self.buf.skipped_large;
+            collected.read_errors += self.buf.read_errors;
+            if collected.first_read_error.is_none() {
+                collected.first_read_error = self.buf.first_read_error.take();
+            }
+        }
+    }
+
     let shared = Mutex::new(CollectedSearch::default());
     let matched_files = AtomicUsize::new(0);
     let stop_flag = AtomicBool::new(false);
     let (shared_ref, matched_ref, stop_ref) = (&shared, &matched_files, &stop_flag);
     walk_files(search_path, file_glob, opts.signal, stop_ref, || {
         let mut searcher = build_searcher(opts.context_lines);
+        let mut local = LocalCollected {
+            shared: shared_ref,
+            buf: CollectedSearch::default(),
+        };
         move |entry: &ignore::DirEntry| {
             match search_single_file(&mut searcher, opts, entry.path(), cwd) {
                 Ok(SingleFileSearch::Hit(hit)) => {
                     if !claim_slot(matched_ref, stop_ref, MAX_COLLECT_FILES) {
                         return WalkState::Quit;
                     }
-                    shared_ref.lock().expect("grep results mutex poisoned").hits.push(hit);
+                    local.buf.hits.push(hit);
                     if stop_ref.load(Ordering::Relaxed) {
                         return WalkState::Quit;
                     }
                 }
                 Ok(SingleFileSearch::NoMatch) => {}
                 Ok(SingleFileSearch::SkippedLarge) => {
-                    shared_ref.lock().expect("grep results mutex poisoned").skipped_large += 1;
+                    local.buf.skipped_large += 1;
                 }
                 Err(error) => {
                     if opts.signal.is_cancelled() {
                         return WalkState::Quit;
                     }
-                    let mut collected = shared_ref.lock().expect("grep results mutex poisoned");
-                    collected.read_errors += 1;
-                    if collected.first_read_error.is_none() {
-                        collected.first_read_error =
+                    local.buf.read_errors += 1;
+                    if local.buf.first_read_error.is_none() {
+                        local.buf.first_read_error =
                             Some((format_display_path(entry.path(), cwd), error.to_string()));
                     }
                 }
@@ -243,27 +253,25 @@ fn scan_single_target(
 ) -> Result<ScanOutcome, ToolExecution> {
     let mut searcher = build_searcher(opts.context_lines);
     let mut hits = Vec::new();
+    let shown = || {
+        args.path
+            .as_deref()
+            .map_or_else(|| Cow::Owned(format_display_path(search_path, cwd)), Cow::Borrowed)
+    };
     match search_single_file(&mut searcher, opts, search_path, cwd) {
         Ok(SingleFileSearch::Hit(hit)) => hits.push(hit),
         Ok(SingleFileSearch::NoMatch) => {}
         Ok(SingleFileSearch::SkippedLarge) => {
-            let shown = args
-                .path
-                .as_deref()
-                .map_or_else(|| Cow::Owned(format_display_path(search_path, cwd)), Cow::Borrowed);
             return Err(error_result(format!(
-                "Could not search file: {shown}. file exceeds 32 MiB search limit"
+                "Could not search file: {}. file exceeds 32 MiB search limit",
+                shown()
             )));
         }
         Err(error) => {
             if opts.signal.is_cancelled() {
                 return Err(error_result(ABORTED_MESSAGE));
             }
-            let shown = args
-                .path
-                .as_deref()
-                .map_or_else(|| Cow::Owned(format_display_path(search_path, cwd)), Cow::Borrowed);
-            return Err(error_result(format!("Could not search file: {shown}. {error}")));
+            return Err(error_result(format!("Could not search file: {}. {error}", shown())));
         }
     }
     Ok(ScanOutcome {
@@ -357,7 +365,7 @@ fn render_single_line_hit(
     mode: GrepOutputMode,
     rendered: &mut RenderedHits,
 ) -> bool {
-    if !push_grep_line(&mut rendered.output, line) {
+    if !push_bounded_line(&mut rendered.output, line, GREP_MAX_BYTES) {
         rendered.hit_byte_limit = true;
         push_remaining_files(&mut rendered.remaining_files, &file_hits[file_idx..], mode);
         return true;
@@ -375,7 +383,7 @@ fn render_content_hit(
 ) -> bool {
     let saved_len = rendered.output.len();
     let header = format!("{}:", hit.display);
-    if !push_grep_line(&mut rendered.output, &header) {
+    if !push_bounded_line(&mut rendered.output, &header, GREP_MAX_BYTES) {
         rendered.hit_byte_limit = true;
         rendered.remaining_files.push((
             hit.display.clone(),
@@ -393,14 +401,14 @@ fn render_content_hit(
             if !entry.is_after_context || remaining_after == 0 {
                 break;
             }
-            if !push_grep_line(&mut rendered.output, &entry.text) {
+            if !push_bounded_line(&mut rendered.output, &entry.text, GREP_MAX_BYTES) {
                 rendered.hit_byte_limit = true;
                 break;
             }
             remaining_after -= 1;
             continue;
         }
-        if !push_grep_line(&mut rendered.output, &entry.text) {
+        if !push_bounded_line(&mut rendered.output, &entry.text, GREP_MAX_BYTES) {
             rendered.hit_byte_limit = true;
             break;
         }
@@ -423,7 +431,8 @@ fn render_content_hit(
     if rendered.hit_byte_limit && emitted_in_file == 0 {
         rendered.output.truncate(saved_len);
     }
-    if rendered.hit_byte_limit || rendered.hit_match_limit {
+    let (hit_byte_limit, hit_match_limit) = (rendered.hit_byte_limit, rendered.hit_match_limit);
+    if hit_byte_limit || hit_match_limit {
         let unemitted = hit.match_count.saturating_sub(emitted_in_file);
         if unemitted > 0 || hit.hit_limit || hit.hit_byte_limit {
             rendered.remaining_files.push((
@@ -530,29 +539,30 @@ fn format_remaining_summary(remaining: &[(String, usize, bool)], mode: GrepOutpu
     if remaining.is_empty() {
         return String::new();
     }
-    let shown: Vec<String> = remaining
-        .iter()
-        .take(MAX_SUMMARY_FILES)
-        .map(|(path, count, more)| {
-            if mode == GrepOutputMode::FilesWithMatches {
-                path.clone()
-            } else if *more {
-                if *count > 0 {
-                    format!("{path} ({count}+)")
-                } else {
-                    format!("{path} (+)")
-                }
+    let mut out = String::from(" Remaining: ");
+    for (idx, (path, count, more)) in remaining.iter().take(MAX_SUMMARY_FILES).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        if mode == GrepOutputMode::FilesWithMatches {
+            out.push_str(path);
+        } else if *more {
+            if *count > 0 {
+                let _ = write!(out, "{path} ({count}+)");
             } else {
-                format!("{path} ({count})")
+                let _ = write!(out, "{path} (+)");
             }
-        })
-        .collect();
+        } else {
+            let _ = write!(out, "{path} ({count})");
+        }
+    }
     let extra = remaining.len().saturating_sub(MAX_SUMMARY_FILES);
     if extra > 0 {
-        format!(" Remaining: {}, +{extra} more files.", shown.join(", "))
+        let _ = write!(out, ", +{extra} more files.");
     } else {
-        format!(" Remaining: {}.", shown.join(", "))
+        out.push('.');
     }
+    out
 }
 
 #[derive(Default)]
@@ -678,7 +688,9 @@ impl Sink for FileSink<'_> {
         let start_line = mat.line_number().unwrap_or(0);
         for (offset, segment) in raw.split(|byte| *byte == b'\n').enumerate() {
             let line_no = start_line.saturating_add(offset as u64);
-            let formatted = format!("  {line_no}: {}", format_matched_line_bytes(segment, self.opts.matcher));
+            let mut formatted = String::with_capacity(segment.len().min(MAX_LINE_CHARS * 4) + 24);
+            let _ = write!(formatted, "  {line_no}: ");
+            write_line_bytes(&mut formatted, segment, Some(self.opts.matcher));
             if !self.push_entry(formatted, true, false) {
                 return Ok(false);
             }
@@ -700,7 +712,10 @@ impl Sink for FileSink<'_> {
         if self.hit_limit && (!is_after || self.remaining_after == 0) {
             return Ok(false);
         }
-        let formatted = format!("  {}- {}", ctx.line_number().unwrap_or(0), format_line_bytes(ctx.bytes()));
+        let bytes = ctx.bytes();
+        let mut formatted = String::with_capacity(bytes.len().min(MAX_LINE_CHARS * 4) + 24);
+        let _ = write!(formatted, "  {}- ", ctx.line_number().unwrap_or(0));
+        write_line_bytes(&mut formatted, bytes, None);
         if !self.push_entry(formatted, false, is_after) {
             return Ok(false);
         }
@@ -721,41 +736,65 @@ impl Sink for FileSink<'_> {
     }
 }
 
-fn format_matched_line_bytes<'a>(raw: &'a [u8], matcher: &grep_regex::RegexMatcher) -> Cow<'a, str> {
+fn char_count_and_slice(text: &str, start_c: usize, end_c: usize) -> (usize, usize, usize) {
+    let (mut start_b, mut end_b, mut count) = (0usize, text.len(), 0usize);
+    for (bi, _) in text.char_indices() {
+        if count == start_c {
+            start_b = bi;
+        }
+        if count == end_c {
+            end_b = bi;
+        }
+        count += 1;
+    }
+    (count, start_b, end_b)
+}
+
+fn write_line_bytes(out: &mut String, raw: &[u8], matcher: Option<&grep_regex::RegexMatcher>) {
     let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
     let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
     let text = String::from_utf8_lossy(stripped);
-    let char_count = text.chars().count();
-    if char_count <= MAX_LINE_CHARS {
-        return text;
+    if text.len() <= MAX_LINE_CHARS {
+        out.push_str(&text);
+        return;
     }
-    let match_char_mid =
-        grep_matcher::Matcher::find(matcher, text.as_bytes()).ok().flatten().map_or(0, |m| {
-            let start = text.floor_char_boundary(m.start().min(text.len()));
-            let end = text.floor_char_boundary(m.end().min(text.len()));
-            let start_c = text[..start].chars().count();
-            let end_c = text[..end].chars().count();
-            start_c.saturating_add(end_c) / 2
-        });
+    let Some(matcher) = matcher else {
+        let (char_count, _, byte_idx) = char_count_and_slice(&text, 0, MAX_LINE_CHARS);
+        if char_count <= MAX_LINE_CHARS {
+            out.push_str(&text);
+        } else {
+            let _ = write!(out, "{}... [clipped, {char_count} chars total]", &text[..byte_idx]);
+        }
+        return;
+    };
+    let match_bounds = grep_matcher::Matcher::find(matcher, text.as_bytes()).ok().flatten().map(|m| {
+        (
+            text.floor_char_boundary(m.start().min(text.len())),
+            text.floor_char_boundary(m.end().min(text.len())),
+        )
+    });
+    let (mut char_count, mut start_c_raw, mut end_c_raw) = (0usize, 0usize, 0usize);
+    for (bi, _) in text.char_indices() {
+        if let Some((ms, me)) = match_bounds {
+            if bi < ms {
+                start_c_raw += 1;
+            }
+            if bi < me {
+                end_c_raw += 1;
+            }
+        }
+        char_count += 1;
+    }
+    if char_count <= MAX_LINE_CHARS {
+        out.push_str(&text);
+        return;
+    }
+    let match_char_mid = match_bounds.map_or(0, |_| start_c_raw.saturating_add(end_c_raw) / 2);
     let start_c = match_char_mid
         .saturating_sub(MAX_LINE_CHARS / 2)
         .min(char_count.saturating_sub(MAX_LINE_CHARS));
     let end_c = (start_c + MAX_LINE_CHARS).min(char_count);
-    let start_b = text.char_indices().nth(start_c).map_or(0, |(b, _)| b);
-    let end_b = text.char_indices().nth(end_c).map_or(text.len(), |(b, _)| b);
-    let lead = if start_c > 0 { "..." } else { "" };
-    let trail = if end_c < char_count { "..." } else { "" };
-    Cow::Owned(format!("{lead}{}{trail} [clipped, {char_count} chars total]", &text[start_b..end_b]))
-}
-
-fn format_line_bytes(raw: &[u8]) -> Cow<'_, str> {
-    let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
-    let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
-    let text = String::from_utf8_lossy(stripped);
-    let char_count = text.chars().count();
-    if char_count <= MAX_LINE_CHARS {
-        return text;
-    }
-    let byte_idx = text.char_indices().nth(MAX_LINE_CHARS).map_or(text.len(), |(b, _)| b);
-    Cow::Owned(format!("{}... [clipped, {char_count} chars total]", &text[..byte_idx]))
+    let (_, start_b, end_b) = char_count_and_slice(&text, start_c, end_c);
+    let (lead, trail) = (if start_c > 0 { "..." } else { "" }, if end_c < char_count { "..." } else { "" });
+    let _ = write!(out, "{lead}{}{trail} [clipped, {char_count} chars total]", &text[start_b..end_b]);
 }

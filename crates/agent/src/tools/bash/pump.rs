@@ -69,13 +69,18 @@ impl Default for TerminalStripper {
 
 impl TerminalStripper {
     fn push_bytes(&mut self, bytes: &[u8], eof: bool) -> String {
+        if self.decoder.pending.is_empty()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return self.strip_terminal_str(text);
+        }
         let text = self.decoder.decode(bytes, eof);
-        self.strip_terminal(text)
+        self.strip_terminal_str(&text)
     }
 
-    fn strip_terminal(&mut self, text: String) -> String {
+    fn strip_terminal_str(&mut self, text: &str) -> String {
         if self.ground {
-            let mut previous = 0;
+            let mut previous = 0u8;
             let printable = text.bytes().all(|byte| {
                 // C0 controls other than tab/newline/CR, DEL, or a C1 control encoded as 0xC2 0x80..=0x9F.
                 let control = (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r'))
@@ -86,13 +91,16 @@ impl TerminalStripper {
             });
             if printable {
                 // In the ground state the parser prints every other character verbatim and drops carriage returns.
-                return if text.contains('\r') {
-                    text.replace('\r', "")
-                } else {
-                    text
-                };
+                if !text.as_bytes().contains(&b'\r') {
+                    return text.to_owned();
+                }
+                let mut out = String::with_capacity(text.len());
+                for segment in text.split('\r') {
+                    out.push_str(segment);
+                }
+                return out;
             }
-            self.ground = !text.contains('\x1b');
+            self.ground = !text.as_bytes().contains(&0x1B);
         }
         let mut plain = PlainText::default();
         self.terminal.advance(&mut plain, text.as_bytes());
