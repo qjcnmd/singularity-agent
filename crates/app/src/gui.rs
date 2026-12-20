@@ -1,4 +1,4 @@
-mod attachments;
+pub(crate) mod attachments;
 mod bridge;
 mod instance;
 #[cfg(test)]
@@ -340,38 +340,42 @@ fn windows_explorer_path() -> PathBuf {
     )
 }
 
+pub(crate) fn open_path_blocking(cwd: &str, path: &str) -> Result<(), String> {
+    let target = resolve_existing_windows_path(cwd, path)?;
+    let target_path = Path::new(&target);
+    if !target_path.is_dir()
+        && let Some(ext) = target_path.extension().and_then(std::ffi::OsStr::to_str)
+        && is_blocked_open_extension(ext)
+    {
+        return Err(format!(
+            "出于安全原因，禁止直接执行 .{ext} 文件；请改用内置文件预览或在资源管理器中定位：{target}"
+        ));
+    }
+    open::that_detached(&target).map_err(|error| format!("无法打开 {target}：{error}"))
+}
+
+pub(crate) fn reveal_path_blocking(cwd: &str, path: &str) -> Result<(), String> {
+    let target = resolve_existing_windows_path(cwd, path)?;
+    if target.contains('"') {
+        return Err(format!("路径包含不支持的引号：{target}"));
+    }
+    std::process::Command::new(windows_explorer_path())
+        .raw_arg(format!("/select,\"{target}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法在资源管理器中定位 {target}：{error}"))
+}
+
 #[tauri::command]
 async fn desktop_open_path(cwd: String, path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let target = resolve_existing_windows_path(&cwd, &path)?;
-        let target_path = Path::new(&target);
-        if !target_path.is_dir()
-            && let Some(ext) = target_path.extension().and_then(std::ffi::OsStr::to_str)
-            && is_blocked_open_extension(ext)
-        {
-            return Err(format!(
-                "出于安全原因，禁止直接执行 .{ext} 文件；请改用内置文件预览或在资源管理器中定位：{target}"
-            ));
-        }
-        open::that_detached(&target).map_err(|error| format!("无法打开 {target}：{error}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || open_path_blocking(&cwd, &path))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn desktop_reveal_path(cwd: String, path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let target = resolve_existing_windows_path(&cwd, &path)?;
-        if target.contains('"') {
-            return Err(format!("路径包含不支持的引号：{target}"));
-        }
-        std::process::Command::new(windows_explorer_path())
-            .raw_arg(format!("/select,\"{target}\""))
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("无法在资源管理器中定位 {target}：{error}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || reveal_path_blocking(&cwd, &path))
+        .await
+        .map_err(|error| error.to_string())?
 }

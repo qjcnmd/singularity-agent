@@ -75,7 +75,7 @@ pub(super) async fn desktop_read_attachment(
         .map_err(|error| error.to_string())?
 }
 
-fn read_image(path: &Path) -> Result<Option<ImageUpload>, String> {
+pub(crate) fn read_image(path: &Path) -> Result<Option<ImageUpload>, String> {
     let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
         return Ok(None);
     };
