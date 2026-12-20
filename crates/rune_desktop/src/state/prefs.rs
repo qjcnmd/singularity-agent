@@ -19,81 +19,7 @@ pub const DEFAULT_VIEWPORT_WIDTH: f32 = 1280.0;
 
 pub const PREFS_DEBOUNCE: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AccentId {
-    #[default]
-    Blue,
-    Purple,
-    Pink,
-    Red,
-    Orange,
-    Yellow,
-    Green,
-    Teal,
-    Slate,
-}
-
-impl AccentId {
-    pub const ALL: [Self; 9] = [
-        Self::Blue,
-        Self::Purple,
-        Self::Pink,
-        Self::Red,
-        Self::Orange,
-        Self::Yellow,
-        Self::Green,
-        Self::Teal,
-        Self::Slate,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Blue => "blue",
-            Self::Purple => "purple",
-            Self::Pink => "pink",
-            Self::Red => "red",
-            Self::Orange => "orange",
-            Self::Yellow => "yellow",
-            Self::Green => "green",
-            Self::Teal => "teal",
-            Self::Slate => "slate",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Blue => "海蓝",
-            Self::Purple => "靛紫",
-            Self::Pink => "樱粉",
-            Self::Red => "绯红",
-            Self::Orange => "暖橙",
-            Self::Yellow => "琥珀黄",
-            Self::Green => "翠绿",
-            Self::Teal => "青碧",
-            Self::Slate => "石墨灰",
-        }
-    }
-
-    pub fn from_id(value: &str) -> Option<Self> {
-        match value {
-            "blue" => Some(Self::Blue),
-            "purple" => Some(Self::Purple),
-            "pink" => Some(Self::Pink),
-            "red" => Some(Self::Red),
-            "orange" => Some(Self::Orange),
-            "yellow" => Some(Self::Yellow),
-            "green" => Some(Self::Green),
-            "teal" => Some(Self::Teal),
-            "slate" => Some(Self::Slate),
-            _ => None,
-        }
-    }
-
-    pub fn resolve(value: Option<&str>) -> Self {
-        value.and_then(Self::from_id).unwrap_or_default()
-    }
-}
+pub use crate::theme::AccentId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -464,7 +390,7 @@ mod tests {
             let encoded = serde_json::to_string(&accent).expect("serialize accent");
             let decoded: AccentId = serde_json::from_str(&encoded).expect("deserialize accent");
             assert_eq!(decoded, accent);
-            assert_eq!(AccentId::resolve(Some(accent.as_str())), accent);
+            assert_eq!(AccentId::resolve(Some(accent.id())), accent);
         }
         assert_eq!(AccentId::resolve(Some("unknown")), AccentId::Blue);
         assert_eq!(AccentId::resolve(None), AccentId::Blue);

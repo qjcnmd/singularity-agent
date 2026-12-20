@@ -40,7 +40,7 @@ pub const RADIUS_COMPOSER: f32 = 20.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
 pub const HEADER_HEIGHT: f32 = 48.0;
-pub const SIDEBAR_DEFAULT_WIDTH: f32 = 256.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 268.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub const CONVERSATION_MAX_WIDTH: f32 = 820.0;
 pub const INSPECTOR_WIDTH: f32 = 276.0;
@@ -67,7 +67,9 @@ pub const FONT_MONO_FAMILIES: [&str; 5] =
 // Accent palette (apps/desktop/src/bubbleColors.ts)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum AccentId {
     #[default]
@@ -165,6 +167,10 @@ impl AccentId {
 
     pub fn from_id(id: &str) -> Self {
         Self::ALL.into_iter().find(|a| a.id() == id).unwrap_or(Self::Blue)
+    }
+
+    pub fn resolve(value: Option<&str>) -> Self {
+        value.map(Self::from_id).unwrap_or_default()
     }
 
     pub const fn id(self) -> &'static str {
