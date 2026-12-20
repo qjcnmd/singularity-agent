@@ -211,7 +211,7 @@ export const RunPanelBody = memo(function RunPanelBody() {
           aria-valuemin={0}
           aria-valuemax={100}
         >
-          <i style={{ width: `${fill}%` }} />
+          <i style={{ width: `${fill}%`, minWidth: fill > 0 ? '10px' : undefined }} />
         </div>
       </div>
 
