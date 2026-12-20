@@ -32,21 +32,39 @@ const DUR_HOVER_MOVE: f64 = 0.15;
 const DUR_HOVER_ALPHA: f64 = 0.12;
 const DUR_CHOSEN_MOVE: f64 = 0.24;
 const DUR_CHECK_DRAW: f64 = 0.26;
+const DUR_POPOVER_OPEN_ALPHA: f64 = 0.145;
+const DUR_POPOVER_OPEN_TRANSFORM: f64 = 0.165;
+const DUR_POPOVER_CLOSE_ALPHA: f64 = 0.105;
+const DUR_POPOVER_CLOSE_TRANSFORM: f64 = 0.110;
+
+/// Animation lifecycle shared by floating popovers and overlay panels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopoverPhase {
+    #[default]
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
 
 /// Semantic actions emitted by [`model_picker_popover`] and [`model_picker_trigger_pill`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ModelPickerAction {
     SelectModel { provider_id: String, model_id: String },
     SetEffort(String),
     Close,
     ToggleEffort,
     OpenSettingsModels,
+    PopoverSize([f32; 2]),
 }
 
 /// Ephemeral UI & animation state owned by the host for [`model_picker_popover`].
 #[derive(Clone, Debug, Default)]
 pub struct ModelPickerUi {
     pub open: bool,
+    pub anim_phase: PopoverPhase,
+    anim_start: f64,
+    pub popover_size: Option<[f32; 2]>,
     pub hovered_model_index: Option<usize>,
     pub focused_model_index: Option<usize>,
     pub effort: EffortSliderState,
@@ -62,19 +80,65 @@ pub struct ModelPickerUi {
 }
 
 impl ModelPickerUi {
-    /// Opens or closes the popover, resetting ephemeral hover/drag state when closing.
+    pub fn is_visible(&self) -> bool {
+        self.anim_phase != PopoverPhase::Closed
+    }
+
+    /// Opens or closes the popover with CSS-matching open/close transitions.
     pub fn set_open(&mut self, open: bool) {
         if self.open == open {
             return;
         }
         self.open = open;
-        if !open {
+        self.anim_start = self.time_sec;
+        if open {
+            self.anim_phase = if self.reduced_motion {
+                PopoverPhase::Open
+            } else {
+                PopoverPhase::Opening
+            };
+        } else {
+            self.anim_phase = if self.reduced_motion || self.anim_phase == PopoverPhase::Closed {
+                PopoverPhase::Closed
+            } else {
+                PopoverPhase::Closing
+            };
             self.hovered_model_index = None;
             self.focused_model_index = None;
             self.hover_y.active = false;
             self.hover_alpha.snap(0.0);
             self.chosen_initialized = false;
             self.effort.cancel_drag();
+        }
+    }
+
+    /// Opens immediately at settled opacity (used for headless scene captures).
+    pub fn snap_open(&mut self) {
+        self.open = true;
+        self.anim_phase = PopoverPhase::Open;
+        self.anim_start = self.time_sec;
+    }
+
+    /// Returns `(opacity, dy_px, scale)` matching `model-picker.css`.
+    pub fn popover_motion(&self) -> (f32, f32, f32) {
+        let elapsed = (self.time_sec - self.anim_start).max(0.0);
+        match self.anim_phase {
+            PopoverPhase::Closed => (0.0, 4.0, 0.97),
+            PopoverPhase::Open => (1.0, 0.0, 1.0),
+            PopoverPhase::Opening => {
+                let pa = (elapsed / DUR_POPOVER_OPEN_ALPHA).clamp(0.0, 1.0);
+                let pt = (elapsed / DUR_POPOVER_OPEN_TRANSFORM).clamp(0.0, 1.0);
+                let ea = ease_cubic_bezier_y(0.16, 1.0, 0.3, 1.0, pa) as f32;
+                let et = ease_cubic_bezier_y(0.16, 1.0, 0.3, 1.0, pt) as f32;
+                (ea.clamp(0.0, 1.0), 4.0 * (1.0 - et), 0.97 + 0.03 * et)
+            }
+            PopoverPhase::Closing => {
+                let pa = (elapsed / DUR_POPOVER_CLOSE_ALPHA).clamp(0.0, 1.0);
+                let pt = (elapsed / DUR_POPOVER_CLOSE_TRANSFORM).clamp(0.0, 1.0);
+                let ea = ease_cubic_bezier_y(0.4, 0.0, 1.0, 1.0, pa) as f32;
+                let et = ease_cubic_bezier_y(0.4, 0.0, 1.0, 1.0, pt) as f32;
+                ((1.0 - ea).clamp(0.0, 1.0), 4.0 * et, 1.0 - 0.03 * et)
+            }
         }
     }
 
@@ -127,11 +191,11 @@ impl ModelPickerUi {
         }
     }
 
-    /// Advances popover pill animations and embedded [`EffortSliderState`].
+    /// Advances popover open/close, pill animations, and embedded [`EffortSliderState`].
     ///
     /// Returns `false` when closed or completely idle so Rune schedules zero unnecessary frames.
     pub fn tick(&mut self, dt_sec: f64, sky: ModelPickerSky, is_max_effort: bool) -> bool {
-        if !self.open {
+        if self.anim_phase == PopoverPhase::Closed {
             return false;
         }
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
@@ -143,11 +207,36 @@ impl ModelPickerUi {
         self.effort.reduced_motion = self.reduced_motion;
 
         if self.reduced_motion {
+            self.anim_phase = if self.open {
+                PopoverPhase::Open
+            } else {
+                PopoverPhase::Closed
+            };
             self.hover_y.snap(self.hover_y.target);
             self.hover_alpha.snap(self.hover_alpha.target);
             self.chosen_y.snap(self.chosen_y.target);
             self.check_anim_active = false;
             return false;
+        }
+
+        let elapsed = (self.time_sec - self.anim_start).max(0.0);
+        let mut pop_active = false;
+        match self.anim_phase {
+            PopoverPhase::Opening => {
+                if elapsed >= DUR_POPOVER_OPEN_TRANSFORM {
+                    self.anim_phase = PopoverPhase::Open;
+                } else {
+                    pop_active = true;
+                }
+            }
+            PopoverPhase::Closing => {
+                if elapsed >= DUR_POPOVER_CLOSE_TRANSFORM {
+                    self.anim_phase = PopoverPhase::Closed;
+                    return true;
+                }
+                pop_active = true;
+            }
+            PopoverPhase::Closed | PopoverPhase::Open => {}
         }
 
         let hm = self.hover_y.advance(self.time_sec, ease_hover_move);
@@ -156,8 +245,8 @@ impl ModelPickerUi {
         if self.check_anim_active && self.time_sec - self.check_anim_start >= DUR_CHECK_DRAW {
             self.check_anim_active = false;
         }
-        let effort_active = self.effort.tick(dt, true, sky, is_max_effort);
-        hm || ha || cm || self.check_anim_active || effort_active
+        let effort_active = self.effort.tick(dt, self.open, sky, is_max_effort);
+        pop_active || hm || ha || cm || self.check_anim_active || effort_active
     }
 }
 
@@ -170,7 +259,7 @@ fn ease_chosen_move(p: f64) -> f64 {
 }
 
 /// Evaluates CSS `cubic-bezier(x1, y1, x2, y2)` y-value at progress `t` via bisection.
-fn ease_cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+pub(super) fn ease_cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
     let bez = |u: f64, a: f64, b: f64| {
         let inv = 1.0 - u;
         3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u
@@ -545,7 +634,7 @@ pub fn model_picker_popover<S: 'static>(
     }
 
     let (ui_esc, ui_keys, ui_leave) = (ui_mut.clone(), ui_mut.clone(), ui_mut);
-    let (act_keys, act_esc) = (on_action.clone(), on_action);
+    let (act_keys, act_esc, act_layout) = (on_action.clone(), on_action.clone(), on_action);
     let key_rows: Vec<(String, String)> =
         flat_rows.into_iter().map(|r| (r.provider_id, r.model_id)).collect();
 
@@ -553,6 +642,9 @@ pub fn model_picker_popover<S: 'static>(
         .w(MODEL_PICKER_WIDTH)
         .role("dialog")
         .label("模型与推理强度")
+        .on_layout(move |s: &mut S, r| {
+            act_layout(s, ModelPickerAction::PopoverSize([r[2], r[3]]));
+        })
         .on_hover_change(move |s: &mut S, over, _tx| {
             if !over {
                 ui_leave(s).set_hover(None, None);

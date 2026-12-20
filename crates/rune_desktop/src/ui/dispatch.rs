@@ -60,6 +60,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     }
 
     refresh_composer_candidates(app);
+    sync_picker_effort(app, true);
 
     if app.store.settings_modal.open {
         app.settings.sync_from_store(&app.store);
@@ -283,6 +284,7 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
         }
         SidebarAction::ToggleCollapse => {
             app.store.toggle_sidebar(app.bridge.as_ref());
+            app.sidebar.tick(0.0, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
         }
         SidebarAction::ResizeWidth(w) => {
             app.store.set_sidebar_width(clamp_sidebar_width(w), now);
@@ -316,12 +318,16 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
 
 pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
     match action {
-        HeaderAction::ToggleSidebar => app.store.toggle_sidebar(app.bridge.as_ref()),
+        HeaderAction::ToggleSidebar => {
+            app.store.toggle_sidebar(app.bridge.as_ref());
+            app.sidebar.tick(0.0, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
+        }
         HeaderAction::ToggleStatusPanel | HeaderAction::ToggleRightRail => {
             app.store.prefs.background_open = !app.store.prefs.background_open;
             if app.store.prefs.background_open {
                 app.store.file_panel_hidden = true;
             }
+            sync_right_rail_open(app);
             app.store.schedule_prefs_save(Instant::now());
             ensure_data_loaded(app);
         }
@@ -353,6 +359,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             app.composer.suggestions_open = active_composer_trigger(&app.composer).is_some();
             app.composer.suggestion_index = 0;
             refresh_composer_candidates(app);
+            sync_picker_effort(app, true);
             if let Some(trig) = active_composer_trigger(&app.composer)
                 && trig.kind == InputTriggerKind::Skill
                 && let (Some(ws), Some(bridge)) =
@@ -474,22 +481,31 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             let next = !app.model_picker.open;
             app.model_picker.set_open(next);
             app.composer.model_picker_open = next;
+            if next {
+                app.composer.set_capsule_open(None);
+                sync_picker_effort(app, true);
+            }
         }
         ComposerAction::ToggleCapsulePopover(p) => {
-            app.composer.open_capsule = if app.composer.open_capsule == Some(p) {
+            let next = if app.composer.open_capsule == Some(p) {
                 None
             } else {
                 Some(p)
             };
+            app.composer.set_capsule_open(next);
+            if next.is_some() {
+                app.model_picker.set_open(false);
+                app.composer.model_picker_open = false;
+            }
         }
-        ComposerAction::CloseCapsulePopover => app.composer.open_capsule = None,
+        ComposerAction::CloseCapsulePopover => app.composer.set_capsule_open(None),
         ComposerAction::SelectWorkspace(root) => {
-            app.composer.open_capsule = None;
+            app.composer.set_capsule_open(None);
             app.store.new_task(Some(root), app.bridge.as_ref());
             sync_after_state_change(app);
         }
         ComposerAction::AddWorkspace => {
-            app.composer.open_capsule = None;
+            app.composer.set_capsule_open(None);
             handle_sidebar(app, SidebarAction::AddWorkspace);
         }
         ComposerAction::ToggleContextModule { module_id, enabled } => {
@@ -497,9 +513,34 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             if enabled {
                 disabled.retain(|id| id != &module_id);
             } else if !disabled.contains(&module_id) {
-                disabled.push(module_id);
+                disabled.push(module_id.clone());
             }
+            app.composer.record_capsule_toggle(&module_id);
             app.store.schedule_prefs_save(now);
+        }
+        ComposerAction::ModelTriggerLayout(rect) => {
+            if !rect_close(app.composer.model_trigger_rect, rect) {
+                app.composer.model_trigger_rect = Some(rect);
+            }
+        }
+        ComposerAction::CapsuleLayout { capsule, rect } => {
+            let prev = app.composer.capsule_rect(capsule);
+            if !rect_close(prev, rect) {
+                if let Some((_, slot)) = app.composer.capsule_rects.iter_mut().find(|(k, _)| *k == capsule) {
+                    *slot = rect;
+                } else {
+                    app.composer.capsule_rects.push((capsule, rect));
+                }
+            }
+        }
+        ComposerAction::CapsulePopoverSize(size) => {
+            let changed = app
+                .composer
+                .capsule_popover_size
+                .is_none_or(|p| (p[0] - size[0]).abs() > 0.5 || (p[1] - size[1]).abs() > 0.5);
+            if changed {
+                app.composer.capsule_popover_size = Some(size);
+            }
         }
     }
 }
@@ -638,6 +679,32 @@ pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
             app.composer.model_picker_open = false;
             open_settings_section(app, SettingsSection::Models);
         }
+        ModelPickerAction::PopoverSize(size) => {
+            let changed = app
+                .model_picker
+                .popover_size
+                .is_none_or(|p| (p[0] - size[0]).abs() > 0.5 || (p[1] - size[1]).abs() > 0.5);
+            if changed {
+                app.model_picker.popover_size = Some(size);
+            }
+        }
+    }
+}
+
+fn rect_close(prev: Option<[f32; 4]>, next: [f32; 4]) -> bool {
+    prev.is_some_and(|p| (0..4).all(|i| (p[i] - next[i]).abs() <= 0.5))
+}
+
+pub(super) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
+    let sel = app.current_selection();
+    let update = selected_model(app.model_catalog(), sel.as_ref()).map(|cur| {
+        let variants = crate::state::models::sort_reasoning_variants(cur.model.reasoning_variants.as_deref());
+        let idx = cur.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
+        (variants.len(), idx, cur.effort.map(str::to_owned))
+    });
+    if let Some((len, idx, label)) = update {
+        app.model_picker.effort.sync_target(len, idx, instant);
+        app.model_picker.effort.sync_label(label.as_deref());
     }
 }
 
@@ -651,18 +718,21 @@ fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
     } else if let Some(b) = app.bridge.as_ref() {
         b.save_prefs(app.store.prefs.to_json());
     }
-    if let Some(cur) = selected_model(app.model_catalog(), app.store.prefs.last_model_selection.as_ref()) {
-        let variants = crate::state::models::sort_reasoning_variants(cur.model.reasoning_variants.as_deref());
-        let idx = cur.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-        app.model_picker.effort.sync_target(idx, variants.len(), false);
-    }
+    sync_picker_effort(app, false);
     app.store.schedule_prefs_save(Instant::now());
+}
+
+pub(super) fn sync_right_rail_open(app: &mut DesktopApp) {
+    let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+    let should_open = app.store.prefs.background_open && !file_panel_visible;
+    app.right_rail.sync_open(should_open);
 }
 
 pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
     match action {
         RightRailAction::Close => {
             app.store.prefs.background_open = false;
+            sync_right_rail_open(app);
             app.store.schedule_prefs_save(Instant::now());
         }
         RightRailAction::ToggleContextBreakdown => {

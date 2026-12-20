@@ -22,6 +22,7 @@ use crate::theme::{
 const VISIBLE_SESSION_LIMIT: usize = 5;
 const RESIZE_HANDLE_HIT_WIDTH: f32 = 8.0;
 const SIDEBAR_WORDMARK: &str = "Singularity";
+const DUR_SIDEBAR_COLLAPSE: f64 = 0.24;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SidebarContextMenu {
@@ -49,6 +50,66 @@ pub struct SidebarUi {
     pub resize_start_width: f32,
     /// Optional Unix epoch seconds override for deterministic relative timestamps.
     pub now_epoch_secs: Option<i64>,
+    pub anim_width: Option<f32>,
+    anim_from: f32,
+    anim_target: f32,
+    anim_start: f64,
+    anim_active: bool,
+    time_sec: f64,
+    last_collapsed: Option<bool>,
+}
+
+impl SidebarUi {
+    /// Smoothly animates sidebar width on collapse/expand toggles. Returns `false` at rest.
+    pub fn tick(&mut self, dt_sec: f64, collapsed: bool, expanded_width: f32) -> bool {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        self.time_sec += dt;
+        let target = if collapsed {
+            0.0
+        } else {
+            clamp_sidebar_width(expanded_width)
+        };
+        match self.last_collapsed {
+            None => {
+                self.last_collapsed = Some(collapsed);
+                self.anim_width = Some(target);
+                self.anim_target = target;
+                self.anim_active = false;
+                return false;
+            }
+            Some(prev) if prev != collapsed => {
+                self.last_collapsed = Some(collapsed);
+                self.anim_from = self.anim_width.unwrap_or(if prev {
+                    0.0
+                } else {
+                    clamp_sidebar_width(expanded_width)
+                });
+                self.anim_target = target;
+                self.anim_start = self.time_sec;
+                self.anim_active = (self.anim_target - self.anim_from).abs() > 0.5;
+                if !self.anim_active {
+                    self.anim_width = Some(target);
+                }
+            }
+            Some(_) => {}
+        }
+        if !self.anim_active {
+            self.anim_width = Some(target);
+            return false;
+        }
+        let p = ((self.time_sec - self.anim_start) / DUR_SIDEBAR_COLLAPSE).clamp(0.0, 1.0);
+        let e = super::model_picker::ease_cubic_bezier_y(0.22, 1.0, 0.36, 1.0, p) as f32;
+        self.anim_width = Some(self.anim_from + (self.anim_target - self.anim_from) * e);
+        if p >= 1.0 {
+            self.anim_width = Some(self.anim_target);
+            self.anim_active = false;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -154,10 +215,24 @@ pub fn sidebar_view<S: 'static>(
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
     on_search_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
 ) -> El {
-    if store.prefs.sidebar_collapsed {
+    let full_width = clamp_sidebar_width(store.prefs.sidebar_width);
+    let shown_width = if ui.anim_active {
+        ui.anim_width
+            .unwrap_or(if store.prefs.sidebar_collapsed {
+                0.0
+            } else {
+                full_width
+            })
+            .max(0.0)
+    } else if store.prefs.sidebar_collapsed {
+        0.0
+    } else {
+        full_width
+    };
+    if store.prefs.sidebar_collapsed && !ui.anim_active {
         return el().key("sidebar-shell-collapsed").w(0.0).h_full();
     }
-    let width = clamp_sidebar_width(store.prefs.sidebar_width);
+    let width = full_width;
     let now_secs = ui.now_epoch_secs.unwrap_or_else(current_epoch_secs);
     let wordmark = text(SIDEBAR_WORDMARK)
         .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.3))
@@ -197,11 +272,20 @@ pub fn sidebar_view<S: 'static>(
         .child(middle)
         .child(sidebar_footer(tokens, on_action));
     let shell = col().key("sidebar-shell").w(width).min_w(SIDEBAR_WIDTH_MIN).h_full();
-    shell
+    let content = shell
         .fill(tokens.sidebar)
         .border_sides([0.0, 1.0, 0.0, 0.0], tokens.line)
         .child(topbar)
-        .child(body)
+        .child(body);
+    if ui.anim_active {
+        el().key("sidebar-shell-clip")
+            .w(shown_width)
+            .h_full()
+            .clip_soft(0.0)
+            .child(content.absolute(shown_width - width, 0.0))
+    } else {
+        content
+    }
 }
 
 /// Fixed expand toggle placed at `(left: 14, top: 10)` when the sidebar is collapsed.
@@ -224,7 +308,7 @@ pub fn sidebar_resize_handle<S: 'static>(
     ui: &SidebarUi,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    if store.prefs.sidebar_collapsed {
+    if store.prefs.sidebar_collapsed || ui.anim_active {
         return el().key("sidebar-resize-collapsed").w(0.0).h_full();
     }
     let start_w = if ui.resizing {
@@ -340,11 +424,7 @@ pub fn sidebar_context_menu<S: 'static>(
     let box_el = col().key("sidebar-context-menu").w(menu_w).padding(4.0).gap(2.0).radius(12.0);
     let panel = apply_shadows(box_el.continuous_corners().fill(tokens.raised), &tokens.shadows.floating)
         .children(entries);
-    let bd = el()
-        .key("sidebar-context-menu-backdrop")
-        .absolute(0.0, 0.0)
-        .w(viewport_size.0)
-        .h(viewport_size.1);
+    let bd = el().key("sidebar-context-menu-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     Some(
         bd.on_press(move |s: &mut S| on_action(s, SidebarAction::CloseContextMenu))
             .child(el().absolute(left, top).child(panel)),

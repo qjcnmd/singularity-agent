@@ -57,6 +57,7 @@ pub struct ConversationUi {
     pub question_custom_edit: TextEdit,
     pub copied_key: Option<String>,
     pub hovered_user_msg: Option<String>,
+    pub hovered_turn_key: Option<String>,
     pub away_from_latest: bool,
     pub scroll_to_latest_seq: u64,
 }
@@ -76,6 +77,7 @@ pub enum ConversationAction {
     SubmitEditMessage { message_id: String, text: String },
     Copied { key: String },
     HoverUserMessage(Option<String>),
+    HoverTurnKey(Option<String>),
     RetrySession,
     ReturnToLatest,
     SetAwayFromLatest(bool),
@@ -123,6 +125,7 @@ pub fn apply_conversation_action(
         }
         ConversationAction::Copied { key } => ui.copied_key = Some(key),
         ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
+        ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
         ConversationAction::ReturnToLatest => {
             ui.away_from_latest = false;
             ui.scroll_to_latest_seq += 1;
@@ -277,8 +280,10 @@ pub fn conversation_view<S: 'static>(
             );
         });
     for (idx, row_data) in timeline.iter().enumerate() {
+        let prev_key = idx.checked_sub(1).map(|i| timeline[i].key.as_str());
         doc = doc.child(render_timeline_row(
             row_data,
+            prev_key,
             idx == 0,
             store,
             cwd,
@@ -362,6 +367,7 @@ fn render_no_session<S: 'static>(store: &AppStore, tokens: &ThemeTokens, cb: &Co
 #[allow(clippy::too_many_arguments)]
 fn render_timeline_row<S: 'static>(
     row_data: &TimelineRow,
+    prev_key: Option<&str>,
     is_first: bool,
     store: &AppStore,
     cwd: &str,
@@ -379,18 +385,24 @@ fn render_timeline_row<S: 'static>(
     q_lens: &EditLens<S>,
 ) -> El {
     match &row_data.item {
-        TimelineItem::ActivityGroup { rows } => render_activity_group(
-            &row_data.key,
-            rows,
-            store.prefs.steps_default_expanded,
-            cwd,
-            user_home,
-            tasks,
-            tokens,
-            kit,
-            ui,
-            cb,
-        ),
+        TimelineItem::ActivityGroup { rows } => {
+            let (hk, cb_h) = (row_data.key.clone(), cb.clone());
+            render_activity_group(
+                &row_data.key,
+                rows,
+                store.prefs.steps_default_expanded,
+                cwd,
+                user_home,
+                tasks,
+                tokens,
+                kit,
+                ui,
+                cb,
+            )
+            .on_hover_change(move |s: &mut S, inside, _| {
+                cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
+            })
+        }
         TimelineItem::TurnChanges { edits } => {
             let ws_key = workspace_key(cwd);
             let has_git = store.workspace_changes.latest_changed_files(cwd).is_some_and(|l| !l.is_empty());
@@ -398,7 +410,8 @@ fn render_timeline_row<S: 'static>(
                 && store.file_tabs.active_tab().is_some_and(
                     |t| matches!(t, FileTab::Changes { cwd: tc, .. } if workspace_key(tc) == ws_key),
                 );
-            let (kt, cb_t, cb_c, cb_f) = (row_data.key.clone(), cb.clone(), cb.clone(), cb.clone());
+            let (kt, cb_t, cb_c, cb_f, hk, cb_h) =
+                (row_data.key.clone(), cb.clone(), cb.clone(), cb.clone(), row_data.key.clone(), cb.clone());
             turn_changes_card(
                 &row_data.key,
                 edits,
@@ -414,9 +427,26 @@ fn render_timeline_row<S: 'static>(
                 Rc::new(move |s: &mut S, path| cb_f(s, ConversationAction::OpenFile { path })),
             )
             .unwrap_or_else(el)
+            .on_hover_change(move |s: &mut S, inside, _| {
+                cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
+            })
         }
         TimelineItem::Stats { at } => {
-            el().key(row_data.key.clone()).child(txt(format_clock(at), 11.0, 400.0, tokens.ink_faint))
+            let hovered = ui.hovered_turn_key.as_deref() == Some(row_data.key.as_str())
+                || (prev_key.is_some() && ui.hovered_turn_key.as_deref() == prev_key);
+            let (hk, cb_h) = (row_data.key.clone(), cb.clone());
+            el().key(row_data.key.clone())
+                .w_full()
+                .h(0.0)
+                .on_hover_change(move |s: &mut S, inside, _| {
+                    cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
+                })
+                .child(el().absolute(0.0, -6.0).opacity(if hovered { 0.82 } else { 0.0 }).child(txt(
+                    format_clock(at),
+                    11.0,
+                    400.0,
+                    tokens.ink_faint,
+                )))
         }
         TimelineItem::Question { request } => {
             let origin = origin_control(Some(session_id), &request.item_id);
@@ -964,9 +994,20 @@ fn render_assistant_message<S: 'static>(
         content = content.child(chips);
     }
     if let Some(ts) = at {
-        content = content.child(txt(format_clock(ts), 11.0, 400.0, tokens.ink_faint.alpha(0.78)));
+        let hovered = ui.hovered_turn_key.as_deref() == Some(item_key);
+        content = content.child(el().w_full().h(0.0).child(
+            el().absolute(0.0, -4.0).opacity(if hovered { 0.82 } else { 0.0 }).child(txt(
+                format_clock(ts),
+                11.0,
+                400.0,
+                tokens.ink_faint,
+            )),
+        ));
     }
-    content
+    let (hk, cb_h) = (item_key.to_owned(), cb.clone());
+    content.on_hover_change(move |s: &mut S, inside, _| {
+        cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1256,6 +1297,15 @@ fn render_compaction_row<S: 'static>(
 }
 
 fn format_clock(iso: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
+        let local = dt.with_timezone(&chrono::Local);
+        let now = chrono::Local::now();
+        let clock = local.format("%H:%M:%S").to_string();
+        if local.date_naive() == now.date_naive() {
+            return clock;
+        }
+        return format!("{}/{} {clock}", local.format("%-m"), local.format("%-d"));
+    }
     iso.split_once('T').map_or_else(
         || iso.to_owned(),
         |(_, t)| t.trim_end_matches('Z').split('.').next().unwrap_or(t).to_owned(),

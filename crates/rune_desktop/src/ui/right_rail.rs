@@ -26,11 +26,16 @@ use crate::theme::{
     INSPECTOR_WIDTH, RADIUS_PILL, RADIUS_PORCELAIN, ThemeTokens, color_mix_srgb, hex, porcelain_card,
 };
 
+use super::model_picker::{PopoverPhase, ease_cubic_bezier_y};
+
 const FLOW_CYCLE_SEC: f32 = 4.8;
 const GLINT_CYCLE_SEC: f32 = 2.4;
 const SHEEN_CYCLE_SEC: f32 = 2.4;
 const PANEL_WRAP_SEC: f32 = 48.0;
 const RAIL_INNER_W: f32 = INSPECTOR_WIDTH - 24.0;
+const DUR_PANEL_OPEN_SCALE: f32 = 0.380;
+const DUR_PANEL_OPEN_ALPHA: f32 = 0.165;
+const DUR_PANEL_CLOSE: f32 = 0.165;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightRailAction {
@@ -62,6 +67,10 @@ pub struct RightRailUi {
     pub expanded_bg_tasks: BTreeSet<String>,
     pub context_error: Option<String>,
     pub time_sec: f32,
+    pub panel_phase: PopoverPhase,
+    pub panel_clock_sec: f32,
+    panel_anim_start: f32,
+    pub reduced_motion: bool,
 }
 
 impl Default for RightRailUi {
@@ -76,20 +85,101 @@ impl Default for RightRailUi {
             expanded_bg_tasks: BTreeSet::new(),
             context_error: None,
             time_sec: 0.0,
+            panel_phase: PopoverPhase::Closed,
+            panel_clock_sec: 0.0,
+            panel_anim_start: 0.0,
+            reduced_motion: false,
         }
     }
 }
 
 impl RightRailUi {
-    /// Advances animation clock while any background task runs. Returns `false` when idle.
+    pub fn is_visible(&self) -> bool {
+        self.panel_phase != PopoverPhase::Closed
+    }
+
+    /// Synchronizes panel open/close spring animation state with desired visibility.
+    pub fn sync_open(&mut self, should_open: bool) {
+        match (should_open, self.panel_phase) {
+            (true, PopoverPhase::Closed | PopoverPhase::Closing) => {
+                self.panel_anim_start = self.panel_clock_sec;
+                self.panel_phase = if self.reduced_motion {
+                    PopoverPhase::Open
+                } else {
+                    PopoverPhase::Opening
+                };
+            }
+            (false, PopoverPhase::Open | PopoverPhase::Opening) => {
+                self.panel_anim_start = self.panel_clock_sec;
+                self.panel_phase = if self.reduced_motion {
+                    PopoverPhase::Closed
+                } else {
+                    PopoverPhase::Closing
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens or closes immediately with no transition (used by scene startup).
+    pub fn snap_open(&mut self, open: bool) {
+        self.panel_phase = if open {
+            PopoverPhase::Open
+        } else {
+            PopoverPhase::Closed
+        };
+        self.panel_anim_start = self.panel_clock_sec;
+    }
+
+    /// Returns `(opacity, dx_px, dy_px, scale)` matching `background-tasks.css:44-49`.
+    pub fn panel_motion(&self) -> (f32, f32, f32, f32) {
+        let elapsed = (self.panel_clock_sec - self.panel_anim_start).max(0.0);
+        match self.panel_phase {
+            PopoverPhase::Closed => (0.0, 3.0, -5.0, 0.93),
+            PopoverPhase::Open => (1.0, 0.0, 0.0, 1.0),
+            PopoverPhase::Opening => {
+                let pa = f64::from((elapsed / DUR_PANEL_OPEN_ALPHA).clamp(0.0, 1.0));
+                let ps = f64::from((elapsed / DUR_PANEL_OPEN_SCALE).clamp(0.0, 1.0));
+                let ea = ease_cubic_bezier_y(0.22, 1.0, 0.36, 1.0, pa) as f32;
+                let es = ease_cubic_bezier_y(0.22, 1.14, 0.36, 1.0, ps) as f32;
+                (ea.clamp(0.0, 1.0), 4.0 * (1.0 - es), -6.0 * (1.0 - es), 0.92 + 0.08 * es)
+            }
+            PopoverPhase::Closing => {
+                let p = f64::from((elapsed / DUR_PANEL_CLOSE).clamp(0.0, 1.0));
+                let e = ease_cubic_bezier_y(0.4, 0.0, 1.0, 1.0, p) as f32;
+                ((1.0 - e).clamp(0.0, 1.0), 3.0 * e, -5.0 * e, 1.0 - 0.07 * e)
+            }
+        }
+    }
+
+    /// Advances open/close spring and background task clocks. Returns `false` when idle.
     pub fn tick(&mut self, dt_sec: f32, has_running_bg: bool) -> bool {
-        if !has_running_bg {
-            return false;
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let mut active = false;
+        if matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing) {
+            self.panel_clock_sec += dt;
+            let elapsed = (self.panel_clock_sec - self.panel_anim_start).max(0.0);
+            match self.panel_phase {
+                PopoverPhase::Opening if elapsed >= DUR_PANEL_OPEN_SCALE => {
+                    self.panel_phase = PopoverPhase::Open;
+                    active = true;
+                }
+                PopoverPhase::Closing if elapsed >= DUR_PANEL_CLOSE => {
+                    self.panel_phase = PopoverPhase::Closed;
+                    active = true;
+                }
+                _ => active = true,
+            }
         }
-        if dt_sec.is_finite() && dt_sec > 0.0 {
-            self.time_sec = (self.time_sec + dt_sec) % PANEL_WRAP_SEC;
+        if has_running_bg {
+            self.time_sec = (self.time_sec + dt) % PANEL_WRAP_SEC;
+            active = true;
         }
-        true
+        active
     }
 
     /// Convenience wrapper reading running background tasks directly from [`AppStore`].

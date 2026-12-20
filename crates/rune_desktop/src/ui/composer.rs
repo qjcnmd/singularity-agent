@@ -26,8 +26,15 @@ use crate::theme::{
     RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb, hex,
 };
 
+use super::model_picker::{PopoverPhase, ease_cubic_bezier_y};
+
 const CANDIDATE_ROW_HEIGHT: f32 = 33.0;
 const CANDIDATE_MAX_HEIGHT: f32 = 240.0;
+const DUR_CAPSULE_OPEN_ALPHA: f64 = 0.180;
+const DUR_CAPSULE_OPEN_TRANSFORM: f64 = 0.230;
+const DUR_CAPSULE_CLOSE_ALPHA: f64 = 0.120;
+const DUR_CAPSULE_CLOSE_TRANSFORM: f64 = 0.125;
+const DUR_CHECKBOX_SCALE: f64 = 0.180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapsulePopover {
@@ -41,7 +48,16 @@ pub struct ComposerUi {
     pub suggestion_index: usize,
     pub annotations_expanded: bool,
     pub open_capsule: Option<CapsulePopover>,
+    pub capsule_visible_kind: Option<CapsulePopover>,
+    pub capsule_anim_phase: PopoverPhase,
+    capsule_anim_start: f64,
+    pub capsule_time_sec: f64,
+    pub capsule_reduced_motion: bool,
+    pub capsule_rects: Vec<(CapsulePopover, [f32; 4])>,
+    pub capsule_popover_size: Option<[f32; 2]>,
+    pub capsule_toggle_anim: BTreeMap<String, f64>,
     pub model_picker_open: bool,
+    pub model_trigger_rect: Option<[f32; 4]>,
     pub skill_candidates: Vec<SkillMetadata>,
     pub file_candidates: Vec<String>,
     pub decoded_images: BTreeMap<String, Pixels>,
@@ -55,7 +71,16 @@ impl Default for ComposerUi {
             suggestion_index: 0,
             annotations_expanded: false,
             open_capsule: None,
+            capsule_visible_kind: None,
+            capsule_anim_phase: PopoverPhase::Closed,
+            capsule_anim_start: 0.0,
+            capsule_time_sec: 0.0,
+            capsule_reduced_motion: false,
+            capsule_rects: Vec::new(),
+            capsule_popover_size: None,
+            capsule_toggle_anim: BTreeMap::new(),
             model_picker_open: false,
+            model_trigger_rect: None,
             skill_candidates: Vec::new(),
             file_candidates: Vec::new(),
             decoded_images: BTreeMap::new(),
@@ -63,7 +88,119 @@ impl Default for ComposerUi {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl ComposerUi {
+    pub fn is_capsule_visible(&self) -> bool {
+        self.capsule_visible_kind.is_some() && self.capsule_anim_phase != PopoverPhase::Closed
+    }
+
+    pub fn set_capsule_open(&mut self, next: Option<CapsulePopover>) {
+        if self.open_capsule == next {
+            return;
+        }
+        self.open_capsule = next;
+        self.capsule_anim_start = self.capsule_time_sec;
+        match next {
+            Some(kind) => {
+                self.capsule_visible_kind = Some(kind);
+                self.capsule_popover_size = None;
+                self.capsule_anim_phase = if self.capsule_reduced_motion {
+                    PopoverPhase::Open
+                } else {
+                    PopoverPhase::Opening
+                };
+            }
+            None => {
+                if self.capsule_reduced_motion || self.capsule_anim_phase == PopoverPhase::Closed {
+                    self.capsule_anim_phase = PopoverPhase::Closed;
+                    self.capsule_visible_kind = None;
+                } else {
+                    self.capsule_anim_phase = PopoverPhase::Closing;
+                }
+            }
+        }
+    }
+
+    pub fn capsule_rect(&self, kind: CapsulePopover) -> Option<[f32; 4]> {
+        self.capsule_rects.iter().find(|(k, _)| *k == kind).map(|(_, r)| *r)
+    }
+
+    pub fn record_capsule_toggle(&mut self, module_id: &str) {
+        if !self.capsule_reduced_motion {
+            self.capsule_toggle_anim.insert(module_id.to_owned(), self.capsule_time_sec);
+        }
+    }
+
+    /// Returns `(opacity, dy_px, scale)` matching `composer.css:100-135`.
+    pub fn capsule_motion(&self) -> (f32, f32, f32) {
+        let elapsed = (self.capsule_time_sec - self.capsule_anim_start).max(0.0);
+        match self.capsule_anim_phase {
+            PopoverPhase::Closed => (0.0, 8.0, 0.94),
+            PopoverPhase::Open => (1.0, 0.0, 1.0),
+            PopoverPhase::Opening => {
+                let pa = (elapsed / DUR_CAPSULE_OPEN_ALPHA).clamp(0.0, 1.0);
+                let pt = (elapsed / DUR_CAPSULE_OPEN_TRANSFORM).clamp(0.0, 1.0);
+                let ea = ease_cubic_bezier_y(0.0, 0.0, 0.58, 1.0, pa) as f32;
+                let et = ease_cubic_bezier_y(0.22, 1.14, 0.36, 1.0, pt) as f32;
+                (ea.clamp(0.0, 1.0), 8.0 * (1.0 - et), 0.94 + 0.06 * et)
+            }
+            PopoverPhase::Closing => {
+                let pa = (elapsed / DUR_CAPSULE_CLOSE_ALPHA).clamp(0.0, 1.0);
+                let pt = (elapsed / DUR_CAPSULE_CLOSE_TRANSFORM).clamp(0.0, 1.0);
+                let ea = ease_cubic_bezier_y(0.32, 0.0, 0.67, 0.0, pa) as f32;
+                let et = ease_cubic_bezier_y(0.32, 0.0, 0.67, 0.0, pt) as f32;
+                ((1.0 - ea).clamp(0.0, 1.0), 8.0 * et, 1.0 - 0.06 * et)
+            }
+        }
+    }
+
+    pub fn checkbox_scale(&self, module_id: &str) -> f32 {
+        let Some(&start) = self.capsule_toggle_anim.get(module_id) else {
+            return 1.0;
+        };
+        let p = ((self.capsule_time_sec - start) / DUR_CHECKBOX_SCALE).clamp(0.0, 1.0);
+        let e = ease_cubic_bezier_y(0.16, 1.0, 0.3, 1.0, p) as f32;
+        0.6 + 0.4 * e
+    }
+
+    /// Advances capsule popover open/close and checkbox scale animations. Returns `false` at rest.
+    pub fn tick_capsule(&mut self, dt_sec: f64) -> bool {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let mut active = false;
+        let animating_pop = matches!(self.capsule_anim_phase, PopoverPhase::Opening | PopoverPhase::Closing);
+        let animating_checks = !self.capsule_toggle_anim.is_empty();
+        if !animating_pop && !animating_checks {
+            return false;
+        }
+        self.capsule_time_sec += dt;
+        if animating_pop {
+            let elapsed = (self.capsule_time_sec - self.capsule_anim_start).max(0.0);
+            match self.capsule_anim_phase {
+                PopoverPhase::Opening if elapsed >= DUR_CAPSULE_OPEN_TRANSFORM => {
+                    self.capsule_anim_phase = PopoverPhase::Open;
+                    active = true;
+                }
+                PopoverPhase::Closing if elapsed >= DUR_CAPSULE_CLOSE_TRANSFORM => {
+                    self.capsule_anim_phase = PopoverPhase::Closed;
+                    self.capsule_visible_kind = None;
+                    active = true;
+                }
+                _ => active = true,
+            }
+        }
+        if animating_checks {
+            let now = self.capsule_time_sec;
+            self.capsule_toggle_anim.retain(|_, &mut start| now - start < DUR_CHECKBOX_SCALE);
+            active = true;
+        }
+        active
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ComposerAction {
     DraftChanged,
     Submit,
@@ -86,6 +223,9 @@ pub enum ComposerAction {
     SelectWorkspace(String),
     AddWorkspace,
     ToggleContextModule { module_id: String, enabled: bool },
+    ModelTriggerLayout([f32; 4]),
+    CapsuleLayout { capsule: CapsulePopover, rect: [f32; 4] },
+    CapsulePopoverSize([f32; 2]),
 }
 
 fn lbl(content: &str, size: f32, weight: f32, lh: f32, color: Color) -> El {
@@ -272,21 +412,14 @@ pub fn composer_view<S: 'static>(
     if let Some((p, est_h)) = popup {
         anchor = anchor.child(el().absolute(0.0, -(est_h + 8.0)).w_full().child(p));
     }
-    let mut region = col()
+    let region = col()
         .key("composer-region")
         .w_full()
         .max_w(CONVERSATION_MAX_WIDTH)
         .px(24.0)
         .pb(16.0)
-        .children(session_id.is_none().then(|| context_capsules_bar(store, tokens, ui, on_action.clone())))
+        .children(session_id.is_none().then(|| context_capsules_bar(store, tokens, ui, on_action)))
         .child(anchor);
-    if let Some((pop, est_h)) = session_id
-        .is_none()
-        .then(|| build_capsule_popover(store, tokens, ui, on_action))
-        .flatten()
-    {
-        region = region.child(el().absolute(34.0, -(est_h + 12.0)).child(pop));
-    }
     row().w_full().center().child(region)
 }
 
@@ -496,7 +629,11 @@ fn context_capsules_bar<S: 'static>(
     let proj_name = sel_ws.map_or_else(|| "选择项目".to_owned(), workspace_name);
     let proj_open = ui.open_capsule == Some(CapsulePopover::Project);
     let pick_ws = on_action.clone();
+    let lay_ws = on_action.clone();
     let project = capsule_pill("composer-capsule-project", proj_open, "选择项目", tokens)
+        .on_layout(move |s: &mut S, rect| {
+            lay_ws(s, ComposerAction::CapsuleLayout { capsule: CapsulePopover::Project, rect });
+        })
         .on_press(move |s: &mut S| pick_ws(s, ComposerAction::ToggleCapsulePopover(CapsulePopover::Project)))
         .child(icons::folder(12.5, tokens.ink.alpha(0.7), 1.85))
         .child(lbl(&proj_name, 11.5, 400.0, 16.0, tokens.ink).single_line().max_w(150.0))
@@ -554,13 +691,17 @@ fn context_capsules_bar<S: 'static>(
             continue;
         }
         let enabled = members.iter().filter(|m| m.locked || !disabled.contains(m.id.as_str())).count();
-        let (open, tg, cnt) = (
+        let (open, tg, lay_g, cnt) = (
             ui.open_capsule == Some(CapsulePopover::Group(g)),
+            on_action.clone(),
             on_action.clone(),
             format!("{enabled}/{}", members.len()),
         );
         let pill =
             capsule_pill(&format!("composer-capsule-{title}"), open, &format!("{title} {cnt}"), tokens)
+                .on_layout(move |s: &mut S, rect| {
+                    lay_g(s, ComposerAction::CapsuleLayout { capsule: CapsulePopover::Group(g), rect });
+                })
                 .on_press(move |s: &mut S| {
                     tg(s, ComposerAction::ToggleCapsulePopover(CapsulePopover::Group(g)))
                 })
@@ -582,14 +723,19 @@ fn context_capsules_bar<S: 'static>(
     bar
 }
 
-fn build_capsule_popover<S: 'static>(
+/// Root-level floating popover for the active context capsule (anchored via `on_layout` in `ui/mod.rs`).
+pub fn capsule_popover_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     ui: &ComposerUi,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
-) -> Option<(El, f32)> {
+) -> Option<(CapsulePopover, El)> {
+    let kind = ui.capsule_visible_kind?;
+    if !ui.is_capsule_visible() {
+        return None;
+    }
     let mut rows = Vec::new();
-    match ui.open_capsule? {
+    match kind {
         CapsulePopover::Project => {
             for ws in store.workspaces() {
                 let (key, name) = (workspace_key(&ws.root), workspace_name(ws));
@@ -608,7 +754,7 @@ fn build_capsule_popover<S: 'static>(
                 }
                 rows.push(item);
             }
-            let (add, close) = (on_action.clone(), on_action);
+            let (add, close) = (on_action.clone(), on_action.clone());
             rows.push(
                 popover_row("capsule-ws-add", "添加项目", false, tokens)
                     .role("button")
@@ -641,12 +787,17 @@ fn build_capsule_popover<S: 'static>(
                 } else {
                     tokens.ink_on_accent
                 };
+                let fill_scale = if on && !locked {
+                    ui.checkbox_scale(&m.id)
+                } else {
+                    1.0
+                };
                 let cb = el()
                     .size(13.0, 13.0)
                     .radius(4.0)
-                    .fill(bg)
                     .border(if on || locked { 0.0 } else { 1.2 }, tokens.line_strong)
                     .center()
+                    .child(el().absolute(0.0, 0.0).size(13.0, 13.0).radius(4.0).fill(bg).scale(fill_scale))
                     .children(on.then(|| icons::ctx_check_icon(9.5, ic_col)));
                 let color = if locked {
                     tokens.ink_soft
@@ -672,7 +823,7 @@ fn build_capsule_popover<S: 'static>(
             }
         }
     }
-    let est_h = (rows.len() as f32 * 27.0 + 10.0).min(224.0);
+    let lay_pop = on_action;
     let shell = col()
         .key("composer-capsule-popover")
         .min_w(148.0)
@@ -683,9 +834,12 @@ fn build_capsule_popover<S: 'static>(
         .radius(12.0)
         .continuous_corners()
         .fill(tokens.raised)
+        .on_layout(move |s: &mut S, r| {
+            lay_pop(s, ComposerAction::CapsulePopoverSize([r[2], r[3]]));
+        })
         .scroll(ScrollSpec { stick_bottom: false })
         .children(rows);
-    Some((apply_shadows(shell, &tokens.shadows.floating), est_h))
+    Some((kind, apply_shadows(shell, &tokens.shadows.floating)))
 }
 
 fn draft_annotations_tray<S: 'static>(
@@ -945,6 +1099,7 @@ fn composer_toolbar<S: 'static>(
     let model_lbl = choice.as_ref().map_or("选择模型", |c| c.model.model_id.as_str());
     let trig_off = store.active_workspace().is_none();
     let picker_act = on_action.clone();
+    let picker_lay = on_action.clone();
     let mut picker = row()
         .key("model-picker-trigger")
         .h(26.0)
@@ -968,6 +1123,9 @@ fn composer_toolbar<S: 'static>(
         .role("button")
         .label("切换模型与推理强度")
         .center_y()
+        .on_layout(move |s: &mut S, rect| {
+            picker_lay(s, ComposerAction::ModelTriggerLayout(rect));
+        })
         .on_press(move |s: &mut S| {
             if !trig_off {
                 picker_act(s, ComposerAction::ToggleModelPicker);

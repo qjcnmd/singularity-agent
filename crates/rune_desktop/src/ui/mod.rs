@@ -78,7 +78,7 @@ pub struct DesktopApp {
     pub last_draft_key: Option<String>,
     pub last_session_id: Option<String>,
     pub pending_copy: Option<String>,
-    pub viewport_size: (f32, f32),
+    pub viewport_size: std::cell::Cell<(f32, f32)>,
     pub system_dark: bool,
     pub started_at: Instant,
     pub last_clock: Option<f64>,
@@ -120,7 +120,7 @@ impl DesktopApp {
             last_draft_key: None,
             last_session_id: None,
             pending_copy: None,
-            viewport_size: (DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT),
+            viewport_size: std::cell::Cell::new((DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT)),
             system_dark,
             started_at: Instant::now(),
             last_clock: None,
@@ -192,8 +192,9 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     }
     if app.pending_scene_picker_open {
         app.pending_scene_picker_open = false;
-        app.model_picker.set_open(true);
+        app.model_picker.snap_open();
         app.composer.model_picker_open = true;
+        dispatch::sync_picker_effort(app, true);
     }
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
@@ -202,6 +203,7 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     }
     if let Some(open) = app.pending_scene_rail_open.take() {
         app.store.prefs.background_open = open;
+        app.right_rail.snap_open(open);
     }
 }
 
@@ -237,13 +239,18 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    let live_w = app.viewport_size.get().0;
+    if (app.store.viewport_width() - live_w).abs() > 0.5 {
+        app.store.set_viewport_width(live_w);
+    }
+
     let dt = match app.last_clock {
         Some(prev) if clock_sec >= prev => (clock_sec - prev).min(0.25),
         _ => 0.0,
     };
     app.last_clock = Some(clock_sec);
 
-    if app.model_picker.open {
+    if app.model_picker.is_visible() {
         let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
         let (provider_id, model_id, row_y, is_max) = {
             let catalog = app.model_catalog();
@@ -263,11 +270,17 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
                 is_max,
             )
         };
+        if app.model_picker.open {
+            dispatch::sync_picker_effort(app, false);
+        }
         app.model_picker.sync_chosen(provider_id.as_deref(), model_id.as_deref(), row_y);
         changed |= app.model_picker.tick(dt, sky, is_max);
     }
 
+    dispatch::sync_right_rail_open(app);
     changed |= app.right_rail.tick_for_store(&app.store, dt as f32);
+    changed |= app.composer.tick_capsule(dt);
+    changed |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
     changed |= app.math.changed();
     changed
 }
@@ -290,7 +303,8 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.header.menu_open = false;
             return true;
         }
-        if app.composer.open_capsule.take().is_some() {
+        if app.composer.open_capsule.is_some() {
+            app.composer.set_capsule_open(None);
             return true;
         }
         if app.store.settings_modal.open {
@@ -315,9 +329,11 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let tokens = app.tokens();
     let kit: Kit = build_kit(app.is_dark(), &tokens);
+    let win_size = cx.window_size();
+    app.viewport_size.set(win_size);
     let selection_rects = cx.selection_rects();
     let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
-    let right_rail_visible = app.store.prefs.background_open && !file_panel_visible;
+    let right_rail_visible = app.right_rail.is_visible();
     if app.annotations.editor.is_none() {
         app.last_selection_rect.set(selection_rects.first().copied());
     }
@@ -362,9 +378,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .h_full()
         .fill(tokens.canvas)
         .child(header_el);
-    if right_rail_visible {
-        center_col = center_col.pr(crate::theme::INSPECTOR_WIDTH + 20.0);
-    }
     if is_empty_task {
         center_col = center_col.child(el().grow(1.0)).child(composer_el).child(el().grow(1.25));
     } else {
@@ -396,15 +409,54 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if right_rail_visible {
-        let rail = right_rail_view(&app.store, &tokens, &kit, &app.right_rail, dispatch::handle_right_rail);
+        let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
+        let rail = right_rail_view(&app.store, &tokens, &kit, &app.right_rail, dispatch::handle_right_rail)
+            .origin(1.0, 0.0)
+            .scale(scale)
+            .opacity(opacity);
+        // `background-tasks.css`: position: absolute; top: 52px; right: 16px (HEADER_HEIGHT + 4.0 == 52.0).
         root = root.child(
             el().key("right-rail-anchor")
-                .pin(None, Some(HEADER_HEIGHT + 8.0), Some(16.0), None)
+                .pin(None, Some(HEADER_HEIGHT + 4.0 + dy), Some(16.0 - dx), None)
                 .child(rail),
         );
     }
 
-    if app.model_picker.open {
+    if app.composer.is_capsule_visible()
+        && app.store.active_session_id().is_none()
+        && let Some((kind, pop)) =
+            composer::capsule_popover_view(&app.store, &tokens, &app.composer, dispatch::handle_composer)
+    {
+        let (opacity, dy, scale) = app.composer.capsule_motion();
+        let pop_w = app.composer.capsule_popover_size.map_or(168.0, |s| s[0]);
+        let (left, bottom) = if let Some(r) = app.composer.capsule_rect(kind) {
+            let centered = r[0] + r[2] * 0.5 - pop_w * 0.5;
+            let l = centered.clamp(8.0, (win_size.0 - pop_w - 8.0).max(8.0));
+            let b = (win_size.1 - r[1] + 8.0).max(8.0);
+            (l, b)
+        } else {
+            let sidebar_w = if app.store.prefs.sidebar_collapsed {
+                0.0
+            } else {
+                crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
+            };
+            (sidebar_w + 34.0, (win_size.1 * 0.5).max(120.0))
+        };
+        if app.composer.open_capsule.is_some() {
+            let bd = el()
+                .key("capsule-popover-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_press(|s: &mut DesktopApp| s.composer.set_capsule_open(None));
+            root = root.child(bd);
+        }
+        root = root.child(
+            el().key("capsule-popover-anchor")
+                .pin(Some(left), None, None, Some((bottom - dy).max(0.0)))
+                .child(pop.origin(0.5, 1.0).scale(scale).opacity(opacity)),
+        );
+    }
+
+    if app.model_picker.is_visible() {
         let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
         let catalog = app.model_catalog();
         let sel = app.current_selection();
@@ -415,6 +467,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 .as_ref()
                 .is_some_and(|s| s.runtime.phase != protocol::SessionPhase::Idle)
         });
+        let (opacity, dy, scale) = app.model_picker.popover_motion();
         let popover = model_picker_popover(
             catalog,
             sel.as_ref(),
@@ -424,30 +477,47 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             &app.model_picker,
             |s: &mut DesktopApp| &mut s.model_picker,
             dispatch::handle_model_picker,
-        );
-        let backdrop = el()
-            .key("model-picker-backdrop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .on_press(|s: &mut DesktopApp| {
-                s.model_picker.set_open(false);
-                s.composer.model_picker_open = false;
-            });
-        let sidebar_w = if app.store.prefs.sidebar_collapsed {
-            0.0
+        )
+        .origin(1.0, 1.0)
+        .scale(scale)
+        .opacity(opacity);
+        if app.model_picker.open {
+            let backdrop = el()
+                .key("model-picker-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_press(|s: &mut DesktopApp| {
+                    s.model_picker.set_open(false);
+                    s.composer.model_picker_open = false;
+                });
+            root = root.child(backdrop);
+        }
+        // `ModelPicker.tsx`: width = min(measured, innerWidth - 16);
+        // left = clamp(rect.right - width, 8, innerWidth - width - 8); bottom = innerHeight - rect.top + 8.
+        let pop_w = app.model_picker.popover_size.map_or(crate::theme::MODEL_PICKER_WIDTH, |s| s[0]);
+        let width = pop_w.min((win_size.0 - 16.0).max(0.0));
+        let (left, bottom) = if let Some(trig) = app.composer.model_trigger_rect {
+            let l = (trig[0] + trig[2] - width).clamp(8.0, (win_size.0 - width - 8.0).max(8.0));
+            let b = (win_size.1 - trig[1] + 8.0).max(8.0);
+            (l, b)
         } else {
-            crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
+            let sidebar_w = if app.store.prefs.sidebar_collapsed {
+                0.0
+            } else {
+                crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
+            };
+            let main_w = (win_size.0 - sidebar_w).max(400.0);
+            let composer_w = (main_w - 48.0).min(crate::theme::CONVERSATION_MAX_WIDTH);
+            let right = ((main_w - composer_w) * 0.5 + 14.0).max(8.0);
+            let b = if is_empty_task {
+                (win_size.1 * 0.42).max(112.0)
+            } else {
+                106.0
+            };
+            ((win_size.0 - right - width).max(8.0), b)
         };
-        let main_w = (app.viewport_size.0 - sidebar_w).max(400.0);
-        let composer_w = (main_w - 48.0).min(crate::theme::CONVERSATION_MAX_WIDTH);
-        let right_margin = ((main_w - composer_w) * 0.5 + 14.0).max(8.0);
-        let bottom_offset = if is_empty_task {
-            (app.viewport_size.1 * 0.42).max(112.0)
-        } else {
-            106.0
-        };
-        root = root.child(backdrop).child(
+        root = root.child(
             el().key("model-picker-anchor")
-                .pin(None, None, Some(right_margin), Some(bottom_offset))
+                .pin(Some(left), None, None, Some((bottom - dy).max(0.0)))
                 .child(popover),
         );
     }
@@ -465,13 +535,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(toolbar);
     }
 
-    if let Some(ctx_menu) =
-        sidebar_context_menu(&tokens, &app.sidebar, app.viewport_size, dispatch::handle_sidebar)
-    {
+    if let Some(ctx_menu) = sidebar_context_menu(&tokens, &app.sidebar, win_size, dispatch::handle_sidebar) {
         root = root.child(ctx_menu);
     }
     if let Some(h_menu) =
-        header_actions_menu(&app.store, &tokens, &app.header, app.viewport_size, dispatch::handle_header)
+        header_actions_menu(&app.store, &tokens, &app.header, win_size, dispatch::handle_header)
     {
         root = root.child(h_menu);
     }

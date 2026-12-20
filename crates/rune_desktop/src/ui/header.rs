@@ -231,9 +231,7 @@ pub fn header_actions_menu<S: 'static>(
     let dismiss = on_action;
     Some(
         el().key("header-menu-backdrop")
-            .absolute(0.0, 0.0)
-            .w(viewport_size.0)
-            .h(viewport_size.1)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .on_press(move |s: &mut S| dismiss(s, HeaderAction::CloseHeaderMenu))
             .child(el().absolute(left, top).child(panel)),
     )

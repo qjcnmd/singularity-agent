@@ -185,6 +185,16 @@ pub struct AppStore {
 }
 
 impl AppStore {
+    pub fn viewport_width(&self) -> f32 {
+        self.viewport_width
+    }
+
+    pub fn set_viewport_width(&mut self, width: f32) {
+        if width.is_finite() && width > 0.0 {
+            self.viewport_width = width;
+        }
+    }
+
     pub fn new(system_dark: bool, viewport_width: f32) -> Self {
         Self {
             prefs: PersistedView::load(None, system_dark, viewport_width),

@@ -34,6 +34,11 @@ fn on_quit(app: &mut DesktopApp, _tx: &mut Tx) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    #[cfg(not(windows))]
+    let _ = rune::set_app_icon(include_bytes!("../../../apps/desktop/resources/icon.png"));
+
     App::new(AppSpec {
         min_size: Some((MIN_WIN_WIDTH, MIN_WIN_HEIGHT)),
         families: (SANS_STACK, MONO_STACK),
