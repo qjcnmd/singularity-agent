@@ -373,7 +373,6 @@ fn strip_compaction_images(messages: &mut [Message]) {
 }
 
 pub(super) fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64) -> u64 {
-    let sum = |ms: &[Message]| -> u64 { ms.iter().map(message_token_estimate).sum() };
     let mut is_tool_output = Vec::with_capacity(messages.len());
     let mut preserved_headers: Vec<Vec<bool>> = Vec::with_capacity(messages.len());
     let mut call_tags: HashMap<String, (usize, String)> = HashMap::new();
@@ -434,7 +433,7 @@ pub(super) fn fold_oversized_messages(messages: &mut [Message], max_tokens: u64)
         }
     }
 
-    let mut current = sum(messages);
+    let mut current: u64 = messages.iter().map(message_token_estimate).sum();
     for tool_only in [true, false] {
         if current <= max_tokens {
             return current;

@@ -820,7 +820,7 @@ fn cleared_entry_message_reads_structured_display_and_ignores_adversarial_stdout
 
 #[test]
 fn session_store_image_data_round_trip() {
-    let (_tmp, store, sid_str, mut mgr) = open_test_session("image-data");
+    let (tmp, store, sid_str, mut mgr) = open_test_session("image-data");
 
     let mut png_bytes = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
@@ -837,21 +837,56 @@ fn session_store_image_data_round_trip() {
     .expect("upload image");
     image.save(&mgr.data().image_directory()).expect("save image");
     let image_id = image.attachment.id.clone();
+    // Duplicate image block in the same message exercises INSERT OR IGNORE on composite PK.
     mgr.append_message_with_id(
         "img_msg",
         Message::User {
-            content: vec![ContentBlock::text("see"), ContentBlock::Image(image.attachment)],
+            content: vec![
+                ContentBlock::text("see"),
+                ContentBlock::Image(image.attachment.clone()),
+                ContentBlock::Image(image.attachment.clone()),
+            ],
         },
         None,
         None,
     )
     .expect("append image message");
 
-    let loaded = store.image_data(&sid_str, &image_id).expect("read image_data");
-    assert_eq!(loaded, data_url);
+    assert_eq!(store.image_data(&sid_str, &image_id).expect("read image_data"), data_url);
     assert!(matches!(store.image_data(&sid_str, "missing-img"), Err(SessionError::InvalidSession(_))));
     assert!(matches!(
         store.image_data(&uuid::Uuid::now_v7().to_string(), &image_id),
         Err(SessionError::NotFound(_))
     ));
+
+    // Rewinding with the same attachment records a second entry_images row for the edited branch.
+    mgr.rewind_before_message(
+        "img_msg",
+        "turn_edit".into(),
+        RewindMessage {
+            message: Message::User {
+                content: vec![
+                    ContentBlock::text("edited"),
+                    ContentBlock::Image(image.attachment),
+                ],
+            },
+            display: None,
+            images: vec![],
+        },
+    )
+    .expect("rewind with same image");
+    let conn = rusqlite::Connection::open(tmp.0.join("home").join("singularity.db")).expect("open db");
+    conn.pragma_update(None, "foreign_keys", true).expect("enable fk");
+    let count =
+        |sql: &str, p: [&str; 2]| conn.query_row(sql, p, |r| r.get::<_, i64>(0)).expect("count entry_images");
+    let by_img = "SELECT COUNT(*) FROM entry_images WHERE session_id = ?1 AND image_id = ?2";
+    assert_eq!(count(by_img, [&sid_str, &image_id]), 2);
+    assert_eq!(store.image_data(&sid_str, &image_id).expect("read after rewind"), data_url);
+
+    // Deleting one entry cascades only that entry_images row; deleting the session cascades the rest.
+    conn.execute("DELETE FROM entries WHERE id = 'img_msg'", []).expect("delete entry");
+    assert_eq!(count(by_img, [&sid_str, &image_id]), 1);
+    drop(mgr);
+    store.delete(&sid_str).expect("delete session");
+    assert_eq!(count(by_img, [&sid_str, &image_id]), 0);
 }

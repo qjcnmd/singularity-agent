@@ -177,34 +177,17 @@ pub(crate) fn project_messages(entries: &[&SessionEntry], cleared: &HashSet<&str
             PairedEntry::Single(entry) => messages.push(model_message(entry, None, cleared)),
             PairedEntry::ToolBatch { assistant, assistant_message, results } => {
                 messages.push(model_message(assistant, None, cleared));
-                let unknown_result = |call: &ModelToolCall| Message::ToolResult {
-                    content: vec![ContentBlock::text(UNKNOWN_TOOL_OUTCOME)],
-                    tool_call_id: call.tool_call_id.clone(),
-                    is_error: true,
-                };
-                if results.len() <= INLINE_CALL_LIMIT {
-                    let mut used = [false; INLINE_CALL_LIMIT];
-                    for call in assistant_message.tool_calls() {
-                        let matched = results.iter().enumerate().rev().find_map(|(idx, r)| {
-                            (!used[idx] && r.tool_call_id == call.tool_call_id).then_some((idx, r.entry))
-                        });
-                        messages.push(match matched {
-                            Some((idx, entry)) => {
-                                used[idx] = true;
-                                model_message(entry, Some(call), cleared)
-                            }
-                            None => unknown_result(call),
-                        });
-                    }
-                } else {
-                    let mut by_call_id: HashMap<&str, &SessionEntry> =
-                        results.into_iter().map(|r| (r.tool_call_id, r.entry)).collect();
-                    for call in assistant_message.tool_calls() {
-                        messages.push(match by_call_id.remove(call.tool_call_id.as_str()) {
-                            Some(entry) => model_message(entry, Some(call), cleared),
-                            None => unknown_result(call),
-                        });
-                    }
+                let mut by_call_id: HashMap<&str, &SessionEntry> =
+                    results.into_iter().map(|r| (r.tool_call_id, r.entry)).collect();
+                for call in assistant_message.tool_calls() {
+                    messages.push(match by_call_id.remove(call.tool_call_id.as_str()) {
+                        Some(entry) => model_message(entry, Some(call), cleared),
+                        None => Message::ToolResult {
+                            content: vec![ContentBlock::text(UNKNOWN_TOOL_OUTCOME)],
+                            tool_call_id: call.tool_call_id.clone(),
+                            is_error: true,
+                        },
+                    });
                 }
             }
         }

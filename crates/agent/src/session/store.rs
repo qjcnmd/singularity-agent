@@ -14,21 +14,16 @@ use super::manager::{SessionData, SessionManager};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 const DATABASE_VERSION: u32 = 1;
-const OPEN_SESSION_SQL: &str = "SELECT id, cwd, created_at, updated_at, title, status, model_json, disabled_modules_json, active_leaf_id FROM sessions WHERE id = ?1";
-const LIST_THREADS_SQL: &str =
-    "SELECT id, cwd, created_at, updated_at, title, status FROM sessions ORDER BY updated_at DESC, id";
-const LINEAR_ENTRIES_SQL: &str =
-    "SELECT parent_id, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq";
-const ACTIVE_CHAIN_ENTRIES_SQL: &str =
-    "WITH RECURSIVE chain(id, parent_id, seq, payload_json, edit_origin_id) AS (
-     SELECT id, parent_id, seq, payload_json, edit_origin_id
-     FROM entries WHERE session_id = ?1 AND id = ?2
+const ACTIVE_CHAIN_ENTRIES_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id, payload_json) AS (
+     SELECT id, parent_id, seq, edit_origin_id, payload_json FROM entries WHERE session_id = ?1 AND id = ?2
      UNION ALL
-     SELECT e.id, e.parent_id, e.seq, e.payload_json, e.edit_origin_id
-     FROM chain JOIN entries e ON e.id = chain.parent_id
-     WHERE e.session_id = ?1
- )
- SELECT id, seq, edit_origin_id, payload_json FROM chain";
+     SELECT e.id, e.parent_id, e.seq, e.edit_origin_id, e.payload_json FROM chain JOIN entries e ON e.id = chain.parent_id WHERE e.session_id = ?1
+ ) SELECT id, seq, edit_origin_id, payload_json FROM chain";
+const ACTIVE_CHAIN_BRANCH_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id) AS (
+     SELECT id, parent_id, seq, edit_origin_id FROM entries WHERE session_id = ?1 AND id = ?2
+     UNION ALL
+     SELECT e.id, e.parent_id, e.seq, e.edit_origin_id FROM chain JOIN entries e ON e.id = chain.parent_id WHERE e.session_id = ?1
+ ) SELECT id, seq, edit_origin_id FROM chain";
 
 /// Opens and shares the workbench's SQLite database and session attachment location.
 #[derive(Debug, Clone)]
@@ -46,6 +41,7 @@ impl SessionStore {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
+        db.set_prepared_statement_cache_capacity(32);
         let txn = db.transaction()?;
         let version: u32 = txn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
@@ -86,33 +82,27 @@ impl SessionStore {
         };
         let mut db = self.lock();
         let txn = db.transaction()?;
-        txn.execute(
+        txn.prepare_cached(
             "INSERT INTO sessions (
                 id, cwd, root_key, created_at, updated_at, model_json, disabled_modules_json
              ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
-            params![
-                summary.thread_id,
-                summary.cwd,
-                workspace_key(&cwd),
-                timestamp,
-                serde_json::to_string(&selection)?,
-                serde_json::to_string(&disabled_modules)?,
-            ],
-        )?;
+        )?
+        .execute(params![
+            summary.thread_id,
+            summary.cwd,
+            workspace_key(&cwd),
+            timestamp,
+            serde_json::to_string(&selection)?,
+            serde_json::to_string(&disabled_modules)?,
+        ])?;
         let entries = vec![SessionEntry::Metadata {
             id: new_entry_id(),
             timestamp,
             metadata: SessionMetadata::ThreadSettings { selection: selection.clone() },
         }];
-        let mut leaf = None;
-        for entry in &entries {
-            insert_entry(&txn, &summary.thread_id, leaf, None, entry)?;
-            leaf = Some(entry.id());
-        }
-        txn.execute(
-            "UPDATE sessions SET active_leaf_id = ?2 WHERE id = ?1",
-            params![summary.thread_id, leaf],
-        )?;
+        insert_entry(&txn, &summary.thread_id, None, None, &entries[0])?;
+        txn.prepare_cached("UPDATE sessions SET active_leaf_id = ?2 WHERE id = ?1")?
+            .execute(params![summary.thread_id, entries[0].id()])?;
         txn.commit()?;
         let data = self.data(summary, entries, selection, disabled_modules, HashMap::new());
         Ok(SessionManager::new(self.clone(), data))
@@ -123,7 +113,11 @@ impl SessionStore {
         let mut db = self.lock();
         let txn = db.transaction()?;
         let (summary, model, disabled, leaf) = txn
-            .query_row(OPEN_SESSION_SQL, [id], |row| {
+            .prepare_cached(
+                "SELECT id, cwd, created_at, updated_at, title, status, model_json, disabled_modules_json, active_leaf_id
+                 FROM sessions WHERE id = ?1",
+            )?
+            .query_row([id], |row| {
                 Ok((
                     read_summary(row)?,
                     serde_json::from_str::<ModelSelection>(row.get_ref(6)?.as_str()?),
@@ -161,7 +155,9 @@ impl SessionStore {
 
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
         let db = self.lock();
-        let mut query = db.prepare(LIST_THREADS_SQL)?;
+        let mut query = db.prepare_cached(
+            "SELECT id, cwd, created_at, updated_at, title, status FROM sessions ORDER BY updated_at DESC, id",
+        )?;
         Ok(query.query_map([], read_summary)?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -206,47 +202,29 @@ impl SessionStore {
 
     pub fn image_data(&self, id: &str, image_id: &str) -> Result<String> {
         validate_id(id)?;
-        let image_id_json = serde_json::to_string(image_id)?;
         let db = self.lock();
-        // Pre-filter with C-level substring scans and parse only candidate rows in Rust (avoids json_each).
-        let attachment = {
-            let mut stmt = db.prepare(
-                "SELECT payload_json FROM entries
-                 WHERE session_id = ?1 AND kind = 'message'
-                    AND instr(payload_json, '\"image\"') > 0
-                    AND instr(payload_json, ?2) > 0",
-            )?;
-            let mut rows = stmt.query(params![id, image_id_json])?;
-            let mut found = None;
-            while let Some(row) = rows.next()? {
-                let entry: SessionEntry = serde_json::from_str(row_str(row, 0)?)?;
-                if let SessionEntry::Message { message, .. } = entry
-                    && let Some(att) = message.images().find(|att| att.id == image_id)
-                {
-                    found = Some(att.clone());
-                    break;
-                }
-            }
-            found
-        };
+        let attachment = db
+            .prepare_cached(
+                "SELECT attachment_json FROM entry_images WHERE session_id = ?1 AND image_id = ?2 LIMIT 1",
+            )?
+            .query_row(params![id, image_id], |row| Ok(serde_json::from_str(row_str(row, 0)?)))
+            .optional()?
+            .transpose()?;
         let attachment = match attachment {
             Some(attachment) => attachment,
-            None if !db.prepare("SELECT 1 FROM sessions WHERE id = ?1")?.exists([id])? => {
+            None if !db.prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?.exists([id])? => {
                 return Err(SessionError::NotFound(id.into()));
             }
             None => return Err(SessionError::InvalidSession("图片不在该任务历史中。".into())),
         };
         drop(db);
-        let image = crate::image::SavedImage {
-            directory: session_images_directory(&self.attachments, id),
-            attachment,
-        };
-        Ok(image.data_url()?)
+        let directory = session_images_directory(&self.attachments, id);
+        Ok(crate::image::SavedImage { directory, attachment }.data_url()?)
     }
 
     pub fn list_drafts(&self) -> Result<BTreeMap<String, Value>> {
         let db = self.lock();
-        let mut statement = db.prepare("SELECT session_key, payload_json FROM drafts")?;
+        let mut statement = db.prepare_cached("SELECT session_key, payload_json FROM drafts")?;
         statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?)))
@@ -259,12 +237,13 @@ impl SessionStore {
     }
 
     pub fn save_draft(&self, key: &str, draft: &Value) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO drafts(session_key, payload_json, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_key) DO UPDATE SET payload_json = excluded.payload_json,
-                                                   updated_at = excluded.updated_at",
-            params![key, serde_json::to_string(draft)?, now_iso()],
-        )?;
+        self.lock()
+            .prepare_cached(
+                "INSERT INTO drafts(session_key, payload_json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_key) DO UPDATE SET payload_json = excluded.payload_json,
+                                                       updated_at = excluded.updated_at",
+            )?
+            .execute(params![key, serde_json::to_string(draft)?, now_iso()])?;
         Ok(())
     }
 
@@ -272,7 +251,7 @@ impl SessionStore {
         let mut db = self.lock();
         let txn = db.transaction()?;
         {
-            let mut delete = txn.prepare("DELETE FROM drafts WHERE session_key = ?1")?;
+            let mut delete = txn.prepare_cached("DELETE FROM drafts WHERE session_key = ?1")?;
             for key in keys {
                 delete.execute([key])?;
             }
@@ -378,26 +357,20 @@ pub(super) const fn turn_status_str(status: TurnStatus) -> &'static str {
     }
 }
 
-fn parse_turn_status(raw: &str) -> Option<TurnStatus> {
-    Some(match raw {
-        "running" => TurnStatus::Running,
-        "completed" => TurnStatus::Completed,
-        "failed" => TurnStatus::Failed,
-        "stopped" => TurnStatus::Stopped,
-        "interrupted" => TurnStatus::Interrupted,
-        _ => return None,
-    })
-}
-
 fn read_summary(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
     let status = match row.get_ref(5)?.as_str_or_null()? {
-        Some(raw) => Some(parse_turn_status(raw).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
+        Some("running") => Some(TurnStatus::Running),
+        Some("completed") => Some(TurnStatus::Completed),
+        Some("failed") => Some(TurnStatus::Failed),
+        Some("stopped") => Some(TurnStatus::Stopped),
+        Some("interrupted") => Some(TurnStatus::Interrupted),
+        Some(raw) => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
                 5,
                 rusqlite::types::Type::Text,
                 format!("unknown turn status: {raw}").into(),
-            )
-        })?),
+            ));
+        }
         None => None,
     };
     Ok(ThreadSummary {
@@ -423,26 +396,41 @@ pub(super) fn insert_entry(
         SessionEntry::Metadata { .. } => "metadata",
         SessionEntry::Compaction { .. } => "compaction",
     };
-    let seq = txn.query_row(
-        "INSERT INTO entries(id, session_id, parent_id, edit_origin_id, timestamp, kind, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING seq",
-        params![
-            entry.id(),
-            session_id,
-            parent_id,
-            edit_origin_id,
-            entry.timestamp(),
-            kind,
-            serde_json::to_string(entry)?
-        ],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let seq = txn
+        .prepare_cached(
+            "INSERT INTO entries(id, session_id, parent_id, edit_origin_id, timestamp, kind, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING seq",
+        )?
+        .query_row(
+            params![
+                entry.id(),
+                session_id,
+                parent_id,
+                edit_origin_id,
+                entry.timestamp(),
+                kind,
+                serde_json::to_string(entry)?
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+    if let SessionEntry::Message { message, .. } = entry {
+        let mut images = message.images().peekable();
+        if images.peek().is_some() {
+            let mut stmt = txn.prepare_cached(
+                "INSERT OR IGNORE INTO entry_images(session_id, image_id, entry_id, attachment_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for image in images {
+                stmt.execute(params![session_id, image.id, entry.id(), serde_json::to_string(image)?])?;
+            }
+        }
+    }
     super::search::index_entry(txn, seq, session_id, entry)
 }
 
 fn query_edits_by_origin(txn: &Transaction<'_>, id: &str) -> Result<HashMap<String, Vec<(i64, String)>>> {
     let mut edits_by_origin = HashMap::<String, Vec<(i64, String)>>::new();
-    let mut edit_stmt = txn.prepare(
+    let mut edit_stmt = txn.prepare_cached(
         "SELECT id, edit_origin_id, seq
          FROM entries WHERE session_id = ?1 AND edit_origin_id IS NOT NULL",
     )?;
@@ -456,27 +444,24 @@ fn query_edits_by_origin(txn: &Transaction<'_>, id: &str) -> Result<HashMap<Stri
     Ok(edits_by_origin)
 }
 
-fn record_branch_entry(
+fn record_branch_row(
     txn: &Transaction<'_>,
     session_id: &str,
-    active_id: &str,
-    active_seq: i64,
-    origin_id: &str,
+    row: &Row<'_>,
     edits_by_origin: &mut HashMap<String, Vec<(i64, String)>>,
     branches: &mut HashMap<String, BranchInfo>,
 ) -> Result<()> {
+    let active_id = row_str(row, 0)?;
+    let origin_id = row_opt_str(row, 2)?.unwrap_or(active_id);
     let Some(mut family) = edits_by_origin.remove(origin_id) else {
         return Ok(());
     };
     let origin_seq = if origin_id == active_id {
-        Some(active_seq)
+        Some(row.get::<_, i64>(1)?)
     } else {
-        txn.query_row(
-            "SELECT seq FROM entries WHERE session_id = ?1 AND id = ?2",
-            params![session_id, origin_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
+        txn.prepare_cached("SELECT seq FROM entries WHERE session_id = ?1 AND id = ?2")?
+            .query_row(params![session_id, origin_id], |r| r.get::<_, i64>(0))
+            .optional()?
     };
     if let Some(origin_seq) = origin_seq {
         family.push((origin_seq, origin_id.to_owned()));
@@ -518,7 +503,9 @@ pub(super) fn load_entries_and_branches(
     let mut entries = Vec::new();
     if !has_edits {
         // Sequential scan over session_entries when unedited; verify the parent chain matches the CTE.
-        let mut linear = txn.prepare(LINEAR_ENTRIES_SQL)?;
+        let mut linear = txn.prepare_cached(
+            "SELECT parent_id, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq",
+        )?;
         let mut rows = linear.query([id])?;
         let mut is_linear = true;
         while let Some(row) = rows.next()? {
@@ -533,28 +520,12 @@ pub(super) fn load_entries_and_branches(
         }
         entries.clear();
     }
-    {
-        let mut statement = txn.prepare(ACTIVE_CHAIN_ENTRIES_SQL)?;
-        let mut rows = statement.query(params![id, leaf])?;
-        while let Some(row) = rows.next()? {
-            let entry: SessionEntry = serde_json::from_str(row_str(row, 3)?)?;
-            if has_edits {
-                let active_id = row_str(row, 0)?;
-                let origin_id = row_opt_str(row, 2)?.unwrap_or(active_id);
-                if edits_by_origin.contains_key(origin_id) {
-                    let active_seq: i64 = row.get(1)?;
-                    record_branch_entry(
-                        txn,
-                        id,
-                        active_id,
-                        active_seq,
-                        origin_id,
-                        &mut edits_by_origin,
-                        &mut branches,
-                    )?;
-                }
-            }
-            entries.push(entry);
+    let mut statement = txn.prepare_cached(ACTIVE_CHAIN_ENTRIES_SQL)?;
+    let mut rows = statement.query(params![id, leaf])?;
+    while let Some(row) = rows.next()? {
+        entries.push(serde_json::from_str(row_str(row, 3)?)?);
+        if has_edits {
+            record_branch_row(txn, id, row, &mut edits_by_origin, &mut branches)?;
         }
     }
     // Walking leaf -> parent_id visits rows in strictly descending seq order.
@@ -574,34 +545,11 @@ pub(super) fn branch_info(
     if edits_by_origin.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut active_stmt = txn.prepare(
-        "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id) AS (
-             SELECT id, parent_id, seq, edit_origin_id
-             FROM entries WHERE session_id = ?1 AND id = ?2
-             UNION ALL
-             SELECT e.id, e.parent_id, e.seq, e.edit_origin_id
-             FROM chain JOIN entries e ON e.id = chain.parent_id
-             WHERE e.session_id = ?1
-         )
-         SELECT id, seq, edit_origin_id FROM chain",
-    )?;
+    let mut active_stmt = txn.prepare_cached(ACTIVE_CHAIN_BRANCH_SQL)?;
     let mut branches = HashMap::new();
     let mut rows = active_stmt.query(params![id, leaf])?;
     while let Some(row) = rows.next()? {
-        let active_id = row_str(row, 0)?;
-        let origin_id = row_opt_str(row, 2)?.unwrap_or(active_id);
-        if edits_by_origin.contains_key(origin_id) {
-            let active_seq: i64 = row.get(1)?;
-            record_branch_entry(
-                txn,
-                id,
-                active_id,
-                active_seq,
-                origin_id,
-                &mut edits_by_origin,
-                &mut branches,
-            )?;
-        }
+        record_branch_row(txn, id, row, &mut edits_by_origin, &mut branches)?;
     }
     Ok(branches)
 }

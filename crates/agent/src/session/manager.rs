@@ -222,11 +222,11 @@ impl SessionManager {
         let saved = {
             let mut db = self.store.lock();
             let txn = db.transaction()?;
-            let origin_id: String = txn.query_row(
-                "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
-                params![target_id, self.data.session_id()],
-                |row| row.get(0),
-            )?;
+            let origin_id: String = txn
+                .prepare_cached(
+                    "SELECT coalesce(edit_origin_id, id) FROM entries WHERE id = ?1 AND session_id = ?2",
+                )?
+                .query_row(params![target_id, self.data.session_id()], |row| row.get(0))?;
             let mut leaf = kept.last().map(SessionEntry::id);
             for entry in &new_entries {
                 insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
@@ -260,7 +260,7 @@ impl SessionManager {
         let mut db = self.store.lock();
         let txn = db.transaction()?;
         let leaf: String = txn
-            .query_row(
+            .prepare_cached(
                 "WITH RECURSIVE descendants(id, seq) AS (
                  SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
                  UNION ALL
@@ -268,9 +268,8 @@ impl SessionManager {
                  JOIN entries e ON e.session_id = ?1 AND e.parent_id = d.id
              )
              SELECT id FROM descendants ORDER BY seq DESC LIMIT 1",
-                params![self.data.session_id(), entry_id],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))
             .optional()?
             .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
         if Some(leaf.as_str()) == self.data.leaf() {
@@ -485,12 +484,14 @@ fn update_session(
     next_leaf: Option<&str>,
 ) -> Result<()> {
     let status = summary.status.map(turn_status_str);
-    if txn.execute(
-        "UPDATE sessions
-         SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
-             active_leaf_id = ?6
-         WHERE id = ?1 AND active_leaf_id IS ?7",
-        params![
+    if txn
+        .prepare_cached(
+            "UPDATE sessions
+             SET updated_at = ?2, title = ?3, model_json = ?4, status = ?5,
+                 active_leaf_id = ?6
+             WHERE id = ?1 AND active_leaf_id IS ?7",
+        )?
+        .execute(params![
             summary.thread_id,
             summary.updated_at,
             summary.title,
@@ -498,8 +499,8 @@ fn update_session(
             status,
             next_leaf,
             previous_leaf,
-        ],
-    )? == 0
+        ])?
+        == 0
     {
         return Err(SessionError::InvalidSession("任务历史已变化，请重新打开任务。".into()));
     }

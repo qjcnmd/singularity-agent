@@ -5,7 +5,7 @@ use std::path::Path;
 use app_core::workspace_key;
 use model::{ContentBlock, Message};
 use protocol::SessionSearchHit;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Transaction, params};
 
 use super::format::{Result, SessionEntry, user_visible_text};
 use super::store::SessionStore;
@@ -60,31 +60,21 @@ impl SessionStore {
         } else {
             (SEARCH_INSTR_SQL, Cow::Borrowed(query.as_ref()))
         };
-        search(&db, sql, &pattern, root_key.as_deref(), &query)
+        let mut statement = db.prepare_cached(sql)?;
+        Ok(statement
+            .query_map(params![pattern, root_key.as_deref(), query], |row| {
+                let content = row.get_ref(4)?.as_str()?;
+                Ok(SessionSearchHit {
+                    session_id: row.get(0)?,
+                    workspace_root: row.get(1)?,
+                    title: row.get(2)?,
+                    entry_id: row.get(3)?,
+                    snippet: snippet(content, row.get::<_, u32>(5)? as usize),
+                    updated_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
-}
-
-fn search(
-    db: &Connection,
-    sql: &str,
-    pattern: &str,
-    root_key: Option<&str>,
-    query: &str,
-) -> Result<Vec<SessionSearchHit>> {
-    let mut statement = db.prepare(sql)?;
-    Ok(statement
-        .query_map(params![pattern, root_key, query], |row| {
-            let content = row.get_ref(4)?.as_str()?;
-            Ok(SessionSearchHit {
-                session_id: row.get(0)?,
-                workspace_root: row.get(1)?,
-                title: row.get(2)?,
-                entry_id: row.get(3)?,
-                snippet: snippet(content, row.get::<_, u32>(5)? as usize),
-                updated_at: row.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn fold(text: &str) -> Cow<'_, str> {
@@ -185,10 +175,10 @@ pub(super) fn index_entry(
     };
     let folded = fold(&content);
     let bigrams = extract_non_ascii_bigrams(&folded);
-    txn.execute(
+    txn.prepare_cached(
         "INSERT INTO search_docs(rowid, entry_id, session_id, content, content_folded, cjk_bigrams)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![seq, entry.id(), session_id, content, folded, bigrams],
-    )?;
+    )?
+    .execute(params![seq, entry.id(), session_id, content, folded, bigrams])?;
     Ok(())
 }
