@@ -400,6 +400,7 @@ impl AppStore {
         for event in bridge.poll() {
             changed |= self.apply_bridge_event(event, Some(bridge), now);
         }
+        changed |= self.flush_pending_delta();
         changed |= self.flush_due_timers(bridge, now);
         changed
     }

@@ -105,11 +105,20 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
                     let seq = app.store.workspace_changes.begin_request();
                     bridge.changed_files(cwd.clone(), String::new(), seq);
                 }
-                if let Some(path) = focus_path
-                    && app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none()
-                {
-                    let seq = app.store.workspace_changes.begin_request();
-                    bridge.file_diff(cwd, path, String::new(), seq);
+                let expand_target = focus_path.or_else(|| {
+                    app.store
+                        .workspace_changes
+                        .latest_changed_files(&cwd)
+                        .and_then(|files| files.first().map(|f| f.path.clone()))
+                });
+                if let Some(path) = expand_target {
+                    if app.file_panel.expanded_diff_files.is_empty() {
+                        app.file_panel.expanded_diff_files.insert(path.clone());
+                    }
+                    if app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none() {
+                        let seq = app.store.workspace_changes.begin_request();
+                        bridge.file_diff(cwd, path, String::new(), seq);
+                    }
                 }
             }
             FileTab::File { id, cwd, path, .. } => {
@@ -124,15 +133,16 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
         }
     }
 
-    if app.store.prefs.background_open
-        && let Some(ws) = app.store.active_workspace().map(str::to_owned)
-    {
-        if app.store.workspace_changes.latest_changed_files(&ws).is_none() {
-            let seq = app.store.workspace_changes.begin_request();
-            bridge.changed_files(ws.clone(), String::new(), seq);
+    if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
+        if (app.store.prefs.background_open || app.store.active_session_id().is_none())
+            && !app.store.context_preview.contains_key(&workspace_key(&ws))
+        {
+            bridge.context_preview(ws.clone());
         }
-        if !app.store.context_preview.contains_key(&workspace_key(&ws)) {
-            bridge.context_preview(ws);
+        if app.store.prefs.background_open && app.store.workspace_changes.latest_changed_files(&ws).is_none()
+        {
+            let seq = app.store.workspace_changes.begin_request();
+            bridge.changed_files(ws, String::new(), seq);
         }
     }
 }
@@ -547,16 +557,8 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 bridge.answer_question(sid, item_id, answers);
             }
         }
-        ConversationAction::Annotation(AnnotationsAction::CopySelection) => {
-            if let Some(sel) = app.annotations.selected_text.clone() {
-                app.pending_copy = Some(sel);
-            }
-            apply_annotations_action(
-                &mut app.store,
-                &mut app.annotations,
-                AnnotationsAction::CopySelection,
-                now,
-            );
+        ConversationAction::Annotation(ann) => {
+            handle_annotations(app, ann);
         }
         other => {
             apply_conversation_action(
@@ -573,10 +575,18 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
 
 pub fn handle_annotations(app: &mut DesktopApp, action: AnnotationsAction) {
     let now = Instant::now();
-    if matches!(action, AnnotationsAction::CopySelection)
-        && let Some(sel) = app.annotations.selected_text.clone()
-    {
-        app.pending_copy = Some(sel);
+    match &action {
+        AnnotationsAction::OpenCreate | AnnotationsAction::OpenEdit { .. } => {
+            if let Some(rect) = app.last_selection_rect.get() {
+                app.annotations.anchor_rect = Some(rect);
+            }
+        }
+        AnnotationsAction::CopySelection => {
+            if let Some(sel) = app.annotations.selected_text.clone() {
+                app.pending_copy = Some(sel);
+            }
+        }
+        _ => {}
     }
     apply_annotations_action(&mut app.store, &mut app.annotations, action, now);
 }

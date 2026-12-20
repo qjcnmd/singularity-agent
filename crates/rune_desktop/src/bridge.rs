@@ -575,10 +575,14 @@ impl Bridge {
         self.set_stage(ShutdownStage::StopAccepting);
         if let Some(backend) = &self.backend {
             self.set_stage(ShutdownStage::ServerShutdown);
-            backend.runtime.block_on(backend.server.shutdown());
+            let server = Arc::clone(&backend.server);
+            let _ = backend
+                .runtime
+                .block_on(tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown()));
             self.set_stage(ShutdownStage::DrainPump);
             let pump = backend.pump.lock().expect("bridge pump lock poisoned").take();
             if let Some(handle) = pump {
+                handle.abort();
                 let _ = backend.runtime.block_on(handle);
             }
         } else {
@@ -596,6 +600,9 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(backend) = self.backend.take() {
+            backend.runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        }
     }
 }
 

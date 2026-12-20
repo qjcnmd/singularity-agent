@@ -620,7 +620,7 @@ fn render_user_message<S: 'static>(
         stack = stack.child(row().w_full().child(el().grow(1.0)).child(editor));
     } else if has_content {
         let mut bubble = col()
-            .max_w(540.0)
+            .max_w(440.0)
             .px(16.0)
             .py(10.0)
             .gap(6.0)

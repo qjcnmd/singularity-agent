@@ -27,12 +27,10 @@ use crate::bridge::Bridge;
 use crate::icons;
 use crate::state::{AppStore, LoadStatus, ToastKind};
 use crate::theme::{
-    HEADER_HEIGHT, MODEL_PICKER_WIDTH, RADIUS_LG, RADIUS_MD, RADIUS_XL, ThemeTokens, apply_shadows,
-    build_kit, color_mix_srgb,
+    HEADER_HEIGHT, RADIUS_LG, RADIUS_MD, RADIUS_XL, ThemeTokens, apply_shadows, build_kit, color_mix_srgb,
 };
 
 const APP_TITLE: &str = "Singularity";
-const MODEL_PICKER_EST_HEIGHT: f32 = 260.0;
 
 use annotations::{AnnotationsUi, selection_toolbar_view};
 use composer::{ComposerUi, composer_view};
@@ -90,6 +88,7 @@ pub struct DesktopApp {
     pub pending_scene_settings_open: bool,
     pub pending_scene_dark: Option<bool>,
     pub pending_scene_rail_open: Option<bool>,
+    pub last_selection_rect: std::cell::Cell<Option<[f32; 4]>>,
     pub shutdown_done: bool,
 }
 
@@ -131,6 +130,7 @@ impl DesktopApp {
             pending_scene_settings_open: false,
             pending_scene_dark: None,
             pending_scene_rail_open: None,
+            last_selection_rect: std::cell::Cell::new(None),
             shutdown_done: false,
         }
     }
@@ -317,6 +317,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let kit: Kit = build_kit(app.is_dark(), &tokens);
     let selection_rects = cx.selection_rects();
     let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+    let right_rail_visible = app.store.prefs.background_open && !file_panel_visible;
+    if app.annotations.editor.is_none() {
+        app.last_selection_rect.set(selection_rects.first().copied());
+    }
 
     let sidebar_el = sidebar_view(
         &app.store,
@@ -350,15 +354,22 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         |s: &mut DesktopApp| &mut s.composer.input,
     );
 
-    let center_col = col()
+    let is_empty_task = app.store.active_session_id().is_none() && app.store.sync.session.is_none();
+    let mut center_col = col()
         .key("center-column")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .fill(tokens.canvas)
-        .child(header_el)
-        .child(conv_el)
-        .child(composer_el);
+        .child(header_el);
+    if right_rail_visible {
+        center_col = center_col.pr(crate::theme::INSPECTOR_WIDTH + 20.0);
+    }
+    if is_empty_task {
+        center_col = center_col.child(el().grow(1.0)).child(composer_el).child(el().grow(1.25));
+    } else {
+        center_col = center_col.child(conv_el).child(composer_el);
+    }
 
     let mut shell = row()
         .key("main-shell")
@@ -384,7 +395,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(sidebar_fixed_toggle(&tokens, dispatch::handle_sidebar));
     }
 
-    if app.store.prefs.background_open && !file_panel_visible {
+    if right_rail_visible {
         let rail = right_rail_view(&app.store, &tokens, &kit, &app.right_rail, dispatch::handle_right_rail);
         root = root.child(
             el().key("right-rail-anchor")
@@ -428,12 +439,17 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         };
         let main_w = (app.viewport_size.0 - sidebar_w).max(400.0);
         let composer_w = (main_w - 48.0).min(crate::theme::CONVERSATION_MAX_WIDTH);
-        let composer_right = sidebar_w + (main_w + composer_w) * 0.5;
-        let pop_x = (composer_right - MODEL_PICKER_WIDTH - 34.0).max(8.0);
-        let pop_y = (app.viewport_size.1 - 118.0 - MODEL_PICKER_EST_HEIGHT).max(HEADER_HEIGHT + 8.0);
-        root = root
-            .child(backdrop)
-            .child(el().key("model-picker-anchor").absolute(pop_x, pop_y).child(popover));
+        let right_margin = ((main_w - composer_w) * 0.5 + 14.0).max(8.0);
+        let bottom_offset = if is_empty_task {
+            (app.viewport_size.1 * 0.42).max(112.0)
+        } else {
+            106.0
+        };
+        root = root.child(backdrop).child(
+            el().key("model-picker-anchor")
+                .pin(None, None, Some(right_margin), Some(bottom_offset))
+                .child(popover),
+        );
     }
 
     if let Some(toolbar) = selection_toolbar_view(

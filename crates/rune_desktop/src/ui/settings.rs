@@ -692,8 +692,7 @@ pub fn settings_modal_view<S: 'static>(
     let scrim_act = on_action.clone();
     let mut overlay = el()
         .key("settings-overlay")
-        .w_full()
-        .h_full()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(tokens.backdrop_scrim)
         .center()
         .modal(true, move |s: &mut S| {

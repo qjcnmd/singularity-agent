@@ -26,7 +26,7 @@ const PILL_RADIUS: f32 = 9.0;
 const ROW_HEIGHT: f32 = 29.0;
 const ROW_GAP: f32 = 1.0;
 const GROUP_TITLE_HEIGHT: f32 = 19.0;
-const GROUP_DIVIDER_GAP: f32 = 13.0; // mt(7) + pt(5) + border(1)
+const GROUP_DIVIDER_GAP: f32 = 8.0;
 
 const DUR_HOVER_MOVE: f64 = 0.15;
 const DUR_HOVER_ALPHA: f64 = 0.12;
@@ -404,16 +404,7 @@ pub fn model_picker_popover<S: 'static>(
         let mut flat_idx = 0usize;
         for (gi, provider) in providers.iter().enumerate() {
             if gi > 0 {
-                rows_col = rows_col.child(
-                    el().w_full()
-                        .pt(7.0)
-                        .child(el().w_full().h(1.0).fill(color_mix_srgb(
-                            tokens.ink,
-                            Color::TRANSPARENT,
-                            0.06,
-                        )))
-                        .child(el().h(5.0)),
-                );
+                rows_col = rows_col.child(el().w_full().h(8.0));
             }
             if multiple_providers {
                 let heading = provider.display_name.as_deref().unwrap_or(&provider.provider_id);

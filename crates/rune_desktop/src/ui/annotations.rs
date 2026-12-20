@@ -58,6 +58,7 @@ pub struct AnnotationsUi {
     pub sent_expanded_keys: BTreeSet<String>,
     pub flash_annotation_id: Option<String>,
     pub jump_request: Option<AnnotationJumpTarget>,
+    pub anchor_rect: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +140,7 @@ pub fn apply_annotations_action(
             ui.comment = TextEdit::new(comment);
         }
         AnnotationsAction::SaveEditor => {
+            ui.anchor_rect = None;
             let Some(mode) = ui.editor.take() else { return };
             let comment = ui.comment.text.trim().to_owned();
             match mode {
@@ -168,12 +170,14 @@ pub fn apply_annotations_action(
             ui.comment = TextEdit::new("");
         }
         AnnotationsAction::DeleteEditing => {
+            ui.anchor_rect = None;
             if let Some(AnnotationEditorMode::Edit { annotation_id }) = ui.editor.take() {
                 store.remove_annotation(&annotation_id, now);
             }
             ui.comment = TextEdit::new("");
         }
         AnnotationsAction::CancelEditor => {
+            ui.anchor_rect = None;
             ui.editor = None;
             ui.comment = TextEdit::new("");
         }
@@ -395,7 +399,8 @@ pub fn selection_toolbar_view<S: 'static>(
     if let Some(mode) = ui.editor.as_ref() {
         let is_edit = matches!(mode, AnnotationEditorMode::Edit { .. });
         let est_h = if is_edit { 46.0 } else { 66.0 };
-        let (x, y) = anchor_coords(selection_rects.first(), POPOVER_EDITOR_WIDTH, est_h);
+        let anchor = ui.anchor_rect.as_ref().or_else(|| selection_rects.first());
+        let (x, y) = anchor_coords(anchor, POPOVER_EDITOR_WIDTH, est_h);
         let (cb_key, cb_esc) = (cb.clone(), cb.clone());
         let input = auto_grow(
             text_input(&ui.comment, TextStyle::new(13.5, 400.0).lh(20.0))

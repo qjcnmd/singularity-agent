@@ -53,7 +53,7 @@ impl Default for ComposerUi {
             input: TextEdit::default(),
             suggestions_open: true,
             suggestion_index: 0,
-            annotations_expanded: true,
+            annotations_expanded: false,
             open_capsule: None,
             model_picker_open: false,
             skill_candidates: Vec::new(),

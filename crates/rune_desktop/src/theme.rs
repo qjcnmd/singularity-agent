@@ -450,7 +450,7 @@ impl ThemeTokens {
             button_hover: pick("#dfdfe4", "#35353e"),
             surface_hover: pick_a(Color::BLACK.alpha(0.04), Color::WHITE.alpha(0.048)),
             selected: pick("#ffffff", "#232328"),
-            porcelain_bg: pick_a(Color::srgba_u8(252, 252, 253, 230), Color::srgba_u8(26, 27, 30, 224)),
+            porcelain_bg: pick_a(Color::srgba_u8(252, 252, 253, 245), Color::srgba_u8(26, 27, 30, 242)),
             ink: pick("#0d0d0d", "#f1f1f4"),
             message_ink,
             ink_soft: pick("#4c4e56", "#a1a1aa"),
