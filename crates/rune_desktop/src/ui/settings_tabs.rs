@@ -1315,21 +1315,27 @@ pub(crate) fn instructions_section_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let g_act = on_action.clone();
-    let mut tabs = row().px(2.0).py(2.0).radius(RADIUS_LG).fill(tokens.fill).gap(2.0).child(tab_pill(
-        "全局".into(),
-        ui.instructions_target.is_none(),
-        tokens,
-        move |s| g_act(s, SettingsAction::SelectInstructionsTarget(None)),
-    ));
+    let mut tabs =
+        row()
+            .self_start()
+            .px(2.0)
+            .py(2.0)
+            .radius(RADIUS_LG)
+            .fill(tokens.fill)
+            .gap(2.0)
+            .child(tab_pill("全局".into(), ui.instructions_target.is_none(), tokens, move |s| {
+                g_act(s, SettingsAction::SelectInstructionsTarget(None))
+            }));
     for ws in store.workspaces() {
         let key = workspace_key(&ws.root);
-        let active = ui.instructions_target.as_deref() == Some(key.as_str());
+        let raw_root = ws.root.clone();
+        let active = ui.instructions_target.as_deref().map(workspace_key).as_deref() == Some(key.as_str());
         let act = on_action.clone();
         tabs = tabs.child(tab_pill(workspace_name(ws), active, tokens, move |s| {
-            act(s, SettingsAction::SelectInstructionsTarget(Some(key.clone())))
+            act(s, SettingsAction::SelectInstructionsTarget(Some(raw_root.clone())))
         }));
     }
-    let lookup = ui.instructions_target.clone();
+    let lookup = ui.instructions_target.as_deref().map(workspace_key);
     let dkey = lookup.clone().unwrap_or_else(|| "global".into());
     let saved = store.instructions.get(&lookup);
     let fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
@@ -1339,10 +1345,14 @@ pub(crate) fn instructions_section_view<S: 'static>(
     let editor = TextArea::new(draft)
         .label("自定义指令内容")
         .plain()
-        .on_edit_opt(move |s: &mut S| Some(on_ui(s).instructions_drafts.entry(dkey_e.clone()).or_default()))
+        .return_inserts_newline(true)
+        .disabled(saved.is_none() || ui.instructions_loading)
+        .rows(20)
+        .max_height(340.0)
+        .scroll_bar(true)
+        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&dkey_e))
         .build(kit)
-        .w_full()
-        .h(340.0);
+        .w_full();
 
     let mut status = row().gap(6.0).center_y();
     if ui.instructions_saved {

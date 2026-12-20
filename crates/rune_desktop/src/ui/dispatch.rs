@@ -64,13 +64,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
 
     if app.store.settings_modal.open {
         app.settings.sync_from_store(&app.store);
-        let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if let Some(doc) = app.store.instructions.get(&inst_key) {
-            let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
-            app.settings.ensure_instruction_draft(&target_key, &doc.content);
-            app.settings.instructions_loading = false;
-            app.settings.instructions_saving = false;
-        }
+        sync_instruction_draft(app);
         if let Some(ws) = app.store.active_workspace()
             && app.store.skills.get(ws, Instant::now()).is_some()
         {
@@ -185,7 +179,20 @@ fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
     fetch_settings_section(app, section);
 }
 
+fn sync_instruction_draft(app: &mut DesktopApp) {
+    let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
+    if let Some(doc) = app.store.instructions.get(&inst_key) {
+        let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
+        app.settings.ensure_instruction_draft(&target_key, &doc.content);
+        app.settings.instructions_loading = false;
+        app.settings.instructions_saving = false;
+    }
+}
+
 fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
+    if section == SettingsSection::Instructions {
+        sync_instruction_draft(app);
+    }
     let Some(bridge) = app.bridge.as_ref() else {
         return;
     };
@@ -206,7 +213,10 @@ fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
         }
         SettingsSection::Instructions => {
             let target = app.settings.instructions_target.clone();
-            app.settings.instructions_loading = true;
+            let inst_key = target.as_deref().map(workspace_key);
+            if !app.store.instructions.contains_key(&inst_key) {
+                app.settings.instructions_loading = true;
+            }
             bridge.read_instructions(target);
         }
         SettingsSection::Appearance | SettingsSection::WebSearch => {}
@@ -1105,11 +1115,17 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SelectInstructionsTarget(target) => {
+            app.settings.instructions_saved = false;
+            app.settings.instructions_error = None;
             app.settings.instructions_target = target.clone();
+            sync_instruction_draft(app);
             if let Some(bridge) = app.bridge.as_ref()
                 && !bridge.is_offline()
             {
-                app.settings.instructions_loading = true;
+                let inst_key = target.as_deref().map(workspace_key);
+                if !app.store.instructions.contains_key(&inst_key) {
+                    app.settings.instructions_loading = true;
+                }
                 bridge.read_instructions(target);
             }
         }
