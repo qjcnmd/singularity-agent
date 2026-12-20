@@ -66,7 +66,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.settings.sync_from_store(&app.store);
         let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
         if let Some(doc) = app.store.instructions.get(&inst_key) {
-            let target_key = inst_key.unwrap_or_else(|| "__global__".to_owned());
+            let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
             app.settings.ensure_instruction_draft(&target_key, &doc.content);
             app.settings.instructions_loading = false;
             app.settings.instructions_saving = false;
@@ -777,6 +777,7 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
         }
         RightRailAction::ToggleTodoFold => app.right_rail.todo_open = !app.right_rail.todo_open,
         RightRailAction::ToggleBackgroundTask(id) => app.right_rail.toggle_bg_task(&id),
+        RightRailAction::HoverBackgroundTask(id) => app.right_rail.hovered_bg_task = id,
         RightRailAction::StopBackgroundTask(task_id) => {
             if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
                 bridge.stop_background_task(sid.to_owned(), task_id);
@@ -824,7 +825,6 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
                 bridge.file_diff(ws, path, String::new(), seq);
             }
         }
-        FilePanelAction::SetDiffViewMode(mode) => app.file_panel.diff_view_mode = mode,
         FilePanelAction::ToggleMarkdownSource(id) => app.file_panel.toggle_markdown_source(&id),
         FilePanelAction::CopyPath(p) | FilePanelAction::CopyDiff(p) => app.pending_copy = Some(p),
         FilePanelAction::RevealLocalPath { cwd, path } => {
@@ -1115,7 +1115,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::SaveInstructions => {
             let target = app.settings.instructions_target.clone();
-            let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "__global__".to_owned());
+            let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "global".to_owned());
             if let (Some(draft), Some(bridge)) =
                 (app.settings.instructions_drafts.get(&key), app.bridge.as_ref())
             {

@@ -18,13 +18,6 @@ const MAX_HIGHLIGHTED_BYTES: usize = 200_000;
 const DIFF_ROW_HEIGHT: f32 = 25.0;
 const CODE_ROW_HEIGHT: f32 = 20.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiffViewMode {
-    #[default]
-    Unified,
-    Split,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilePanelAction {
     SelectTab(String),
@@ -34,7 +27,6 @@ pub enum FilePanelAction {
     SetResizing(bool),
     RefreshChanges,
     ToggleDiffFile(String),
-    SetDiffViewMode(DiffViewMode),
     ToggleMarkdownSource(String),
     CopyPath(String),
     CopyDiff(String),
@@ -50,7 +42,6 @@ pub enum FilePanelAction {
 pub struct FilePanelUi {
     pub expanded_diff_files: BTreeSet<String>,
     pub markdown_source_tabs: BTreeSet<String>,
-    pub diff_view_mode: DiffViewMode,
     pub resizing: bool,
     pub loading_tabs: BTreeSet<String>,
     pub tab_errors: BTreeMap<String, String>,
@@ -440,52 +431,12 @@ fn toolbar_view<S: 'static>(
             let files = store.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]);
             let (added, deleted) =
                 (files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.deleted).sum());
-            let (act_u, act_sp, act_r) = (on_action.clone(), on_action.clone(), on_action);
-            let pill = |label: &'static str, on: bool, cb: Box<dyn Fn(&mut S)>| {
-                el().role("radio")
-                    .checked(on)
-                    .h(22.0)
-                    .px(8.0)
-                    .radius(5.0)
-                    .center()
-                    .cursor(Cursor::Pointer)
-                    .fill(if on { tokens.canvas } else { Color::TRANSPARENT })
-                    .on_press(cb)
-                    .child(lbl(
-                        label,
-                        11.5,
-                        if on { 500.0 } else { 400.0 },
-                        12.0,
-                        if on { tokens.ink } else { tokens.ink_soft },
-                    ))
-            };
-            bar.child(diff_counts_badge(added, deleted, false, tokens))
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .px(2.0)
-                        .py(2.0)
-                        .radius(7.0)
-                        .fill(tokens.surface_muted)
-                        .gap(2.0)
-                        .child(pill(
-                            "统一",
-                            ui.diff_view_mode == DiffViewMode::Unified,
-                            Box::new(move |s| {
-                                act_u(s, FilePanelAction::SetDiffViewMode(DiffViewMode::Unified))
-                            }),
-                        ))
-                        .child(pill(
-                            "分栏",
-                            ui.diff_view_mode == DiffViewMode::Split,
-                            Box::new(move |s| {
-                                act_sp(s, FilePanelAction::SetDiffViewMode(DiffViewMode::Split))
-                            }),
-                        )),
-                )
-                .child(small_icon_btn("刷新改动文件", &ROTATE_CW, 13.0, tokens, move |s| {
+            let act_r = on_action;
+            bar.child(diff_counts_badge(added, deleted, false, tokens)).child(el().grow(1.0)).child(
+                small_icon_btn("刷新改动文件", &ROTATE_CW, 13.0, tokens, move |s| {
                     act_r(s, FilePanelAction::RefreshChanges)
-                }))
+                }),
+            )
         }
         FileTab::File { id, path, cwd, .. } => {
             let doc = find_open_document(store, cwd, path);
@@ -622,7 +573,6 @@ fn changed_files_body<S: 'static>(
                     &d.output,
                     None,
                     true,
-                    ui.diff_view_mode,
                     tokens,
                     kit,
                     None::<fn(&mut S)>,
@@ -662,14 +612,13 @@ fn changed_files_body<S: 'static>(
     list
 }
 
-/// Renders a syntax-highlighted unified or split diff card matching `EditDiff.tsx`.
+/// Renders a syntax-highlighted unified diff card matching `EditDiff.tsx`.
 #[allow(clippy::too_many_arguments)]
 pub fn edit_diff_view<S: 'static>(
     path: &str,
     output: &str,
     diff_stats: Option<&DiffStats>,
     bare: bool,
-    mode: DiffViewMode,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_open_file: Option<impl Fn(&mut S) + 'static>,
@@ -714,10 +663,7 @@ pub fn edit_diff_view<S: 'static>(
             if idx > 0 {
                 body = body.child(hline(tokens.line).my(4.0));
             }
-            body = body.child(match mode {
-                DiffViewMode::Unified => render_unified_hunk(hunk, lang, &syn_theme, tokens),
-                DiffViewMode::Split => render_split_hunk(hunk, lang, &syn_theme, tokens),
-            });
+            body = body.child(render_unified_hunk(hunk, lang, &syn_theme, tokens));
         }
         card = card.child(body);
         if d.truncated {
@@ -803,116 +749,6 @@ fn render_unified_hunk(
         );
     }
     out
-}
-
-fn render_split_hunk(
-    hunk: &DiffHunk,
-    lang: Option<&str>,
-    syn_theme: &SyntaxTheme,
-    tokens: &ThemeTokens,
-) -> El {
-    let (mut old_src, mut new_src, mut old_idx, mut new_idx, mut oc, mut nc) =
-        (String::new(), String::new(), BTreeMap::new(), BTreeMap::new(), 0usize, 0usize);
-    for (idx, l) in hunk.lines.iter().enumerate() {
-        if matches!(l.kind, DiffLineKind::Deleted | DiffLineKind::Context) {
-            old_idx.insert(idx, oc);
-            old_src.push_str(&l.text);
-            old_src.push('\n');
-            oc += 1;
-        }
-        if matches!(l.kind, DiffLineKind::Added | DiffLineKind::Context) {
-            new_idx.insert(idx, nc);
-            new_src.push_str(&l.text);
-            new_src.push('\n');
-            nc += 1;
-        }
-    }
-    let (mut old_s, mut new_s) = (syntax_session(lang, &old_src), syntax_session(lang, &new_src));
-    let (mut pairs, mut i) = (Vec::new(), 0);
-    while i < hunk.lines.len() {
-        match hunk.lines[i].kind {
-            DiffLineKind::Context => {
-                pairs.push((Some(i), Some(i)));
-                i += 1;
-            }
-            DiffLineKind::Deleted => {
-                let d0 = i;
-                while i < hunk.lines.len() && hunk.lines[i].kind == DiffLineKind::Deleted {
-                    i += 1;
-                }
-                let a0 = i;
-                while i < hunk.lines.len() && hunk.lines[i].kind == DiffLineKind::Added {
-                    i += 1;
-                }
-                for k in 0..(a0 - d0).max(i - a0) {
-                    pairs.push(((k < a0 - d0).then_some(d0 + k), (k < i - a0).then_some(a0 + k)));
-                }
-            }
-            DiffLineKind::Added => {
-                pairs.push((None, Some(i)));
-                i += 1;
-            }
-        }
-    }
-    let mut out = col().w_full().min_w(0.0);
-    for (li, ri) in pairs {
-        let ls = li
-            .and_then(|x| old_idx.get(&x).copied())
-            .and_then(|o| old_s.as_mut().and_then(|s| s.line_spans(o, syn_theme, 0)));
-        let rs = ri
-            .and_then(|x| new_idx.get(&x).copied())
-            .and_then(|n| new_s.as_mut().and_then(|s| s.line_spans(n, syn_theme, 0)));
-        out = out.child(
-            row()
-                .w_full()
-                .min_h(DIFF_ROW_HEIGHT)
-                .child(split_cell(li.map(|x| &hunk.lines[x]), false, ls, tokens))
-                .child(el().w(1.0).h(DIFF_ROW_HEIGHT).fill(tokens.line))
-                .child(split_cell(ri.map(|x| &hunk.lines[x]), true, rs, tokens)),
-        );
-    }
-    out
-}
-
-fn split_cell(
-    line: Option<&DiffLine>,
-    right: bool,
-    spans: Option<(LineStatus, Vec<rune::Span>)>,
-    tokens: &ThemeTokens,
-) -> El {
-    let Some(l) = line else {
-        return el().grow(1.0).min_w(0.0).h(DIFF_ROW_HEIGHT).fill(tokens.fill_subtle);
-    };
-    let (bg, bar, nc, num) = match (right, l.kind) {
-        (false, DiffLineKind::Deleted) => {
-            (tokens.diff_deleted_bg, tokens.diff_deleted_bar, tokens.diff_deleted_ink, l.old_number)
-        }
-        (true, DiffLineKind::Added) => {
-            (tokens.diff_added_bg, tokens.diff_added_bar, tokens.diff_added_ink, l.new_number)
-        }
-        (false, _) => (tokens.canvas, Color::TRANSPARENT, tokens.ink_soft, l.old_number),
-        (true, _) => (tokens.canvas, Color::TRANSPARENT, tokens.ink_soft, l.new_number),
-    };
-    row()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(DIFF_ROW_HEIGHT)
-        .fill(bg)
-        .center_y()
-        .child(el().w(3.0).h(DIFF_ROW_HEIGHT).fill(bar))
-        .child(row().w(36.0).pr(6.0).child(el().grow(1.0)).child(lbl(
-            num.map(|n| n.to_string()).unwrap_or_default(),
-            11.5,
-            400.0,
-            DIFF_ROW_HEIGHT,
-            nc,
-        )))
-        .child(
-            highlighted_line(&l.text, spans, tokens.ink, 12.0, DIFF_ROW_HEIGHT)
-                .grow(1.0)
-                .min_w(0.0)
-                .pr(6.0),
-        )
 }
 
 fn highlighted_line(

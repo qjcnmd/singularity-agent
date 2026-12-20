@@ -693,7 +693,8 @@ pub fn settings_modal_view<S: 'static>(
     let mut overlay = el()
         .key("settings-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(tokens.backdrop_scrim)
+        .fill(Color::srgba_u8(20, 20, 30, 71))
+        .backdrop_blur(rune::BackdropBlur::new(3.0))
         .center()
         .modal(true, move |s: &mut S| {
             if !busy {
@@ -773,11 +774,7 @@ fn appearance_section_view<S: 'static>(
     let (a_th, a_sky, a_st) = (on_action.clone(), on_action.clone(), on_action.clone());
     let theme_row = segmented_row(
         "主题",
-        &[
-            (ThemeMode::Light, "浅色"),
-            (ThemeMode::Dark, "深色"),
-            (ThemeMode::System, "跟随系统"),
-        ],
+        &[(ThemeMode::Light, "浅色"), (ThemeMode::Dark, "深色")],
         store.prefs.theme,
         tokens,
         move |s: &mut S, mode| a_th(s, SettingsAction::SetTheme(mode)),

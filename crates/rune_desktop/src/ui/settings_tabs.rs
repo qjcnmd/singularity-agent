@@ -118,25 +118,25 @@ fn area_field<S: 'static>(
     )
 }
 
-pub fn dialog_shell<S: 'static>(
+fn dialog_shell_inner<S: 'static>(
     key: &'static str,
     width: f32,
     header_title: &str,
+    show_close: bool,
     body: El,
     footer: Option<El>,
     tokens: &ThemeTokens,
     on_close: impl Fn(&mut S) + Clone + 'static,
 ) -> El {
-    let header = row()
-        .w_full()
-        .px(22.0)
-        .pt(18.0)
-        .pb(10.0)
-        .gap(12.0)
-        .center_y()
-        .child(lbl(header_title, 15.5, 600.0, 20.0, tokens.ink))
-        .child(el().grow(1.0))
-        .child(
+    let mut header = row().w_full().px(22.0).pt(18.0).pb(10.0).gap(12.0).center_y().child(lbl(
+        header_title,
+        15.5,
+        600.0,
+        20.0,
+        tokens.ink,
+    ));
+    if show_close {
+        header = header.child(el().grow(1.0)).child(
             el().role("button")
                 .label("关闭对话框")
                 .size(28.0, 28.0)
@@ -147,6 +147,7 @@ pub fn dialog_shell<S: 'static>(
                 .on_press(on_close.clone())
                 .child(lucide(&X, 16.0, tokens.ink_soft)),
         );
+    }
     let mut card = col().w(width).max_h(560.0).child(header).child(body);
     if let Some(foot) = footer {
         card = card.child(foot);
@@ -160,13 +161,24 @@ pub fn dialog_shell<S: 'static>(
         &tokens.shadows.floating,
     );
     el().key(key)
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(tokens.backdrop_scrim)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::srgba_u8(20, 20, 30, 71))
+        .backdrop_blur(rune::BackdropBlur::new(3.0))
         .center()
         .modal(true, on_close)
         .child(modal)
+}
+
+pub fn dialog_shell<S: 'static>(
+    key: &'static str,
+    width: f32,
+    header_title: &str,
+    body: El,
+    footer: Option<El>,
+    tokens: &ThemeTokens,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+) -> El {
+    dialog_shell_inner(key, width, header_title, true, body, footer, tokens, on_close)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,15 +207,27 @@ pub fn confirm_dialog_view<S: 'static>(
     } else {
         primary_button(confirm_label, pending, tokens, on_confirm)
     };
+    let cancel_btn = el()
+        .role("button")
+        .label("取消")
+        .h(32.0)
+        .px(14.0)
+        .radius(RADIUS_MD)
+        .fill(tokens.surface_muted)
+        .center()
+        .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
+        .hover_fill(tokens.soft_fill_hover)
+        .on_press(on_cancel.clone())
+        .child(lbl("取消", 13.0, 400.0, 14.0, tokens.ink));
     let footer = row()
         .w_full()
         .px(20.0)
         .py(16.0)
         .gap(8.0)
         .child(el().grow(1.0))
-        .child(secondary_button("取消", pending, tokens, on_cancel.clone()))
+        .child(cancel_btn)
         .child(confirm_btn);
-    dialog_shell("confirm-dialog", 420.0, title, body, Some(footer), tokens, on_cancel)
+    dialog_shell_inner("confirm-dialog", 420.0, title, false, body, Some(footer), tokens, on_cancel)
 }
 
 pub fn protocol_picker_view<S: 'static>(

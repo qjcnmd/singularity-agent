@@ -572,9 +572,9 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(rename_session_dialog(dlg, &tokens));
     }
     if let Some(dlg) = app.delete_dialog.as_ref() {
-        let msg = format!("确定删除「{}」吗？此操作无法撤销。", dlg.title);
+        let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
         root = root.child(confirm_dialog_view(
-            "删除会话",
+            "删除任务",
             &msg,
             "删除",
             true,

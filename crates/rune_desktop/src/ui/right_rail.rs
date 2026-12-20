@@ -52,6 +52,7 @@ pub enum RightRailAction {
     OpenFileTab(String),
     ToggleTodoFold,
     ToggleBackgroundTask(String),
+    HoverBackgroundTask(Option<String>),
     StopBackgroundTask(String),
 }
 
@@ -65,6 +66,7 @@ pub struct RightRailUi {
     pub changes_open: bool,
     pub todo_open: bool,
     pub expanded_bg_tasks: BTreeSet<String>,
+    pub hovered_bg_task: Option<String>,
     pub context_error: Option<String>,
     pub time_sec: f32,
     pub panel_phase: PopoverPhase,
@@ -83,6 +85,7 @@ impl Default for RightRailUi {
             changes_open: false,
             todo_open: true,
             expanded_bg_tasks: BTreeSet::new(),
+            hovered_bg_task: None,
             context_error: None,
             time_sec: 0.0,
             panel_phase: PopoverPhase::Closed,
@@ -976,7 +979,7 @@ fn todo_section<S: 'static>(
         track = track.child(fill);
     }
     let mut sec = col().w_full().px(12.0).pt(9.0).pb(8.0).gap(7.0).child(head).child(track);
-    if ui.todo_open {
+    if ui.todo_open || !all_done {
         let done_ink =
             color_mix_srgb(tokens.ink_faint, Color::TRANSPARENT, if tokens.dark { 0.78 } else { 0.88 });
         let mut list = col().w_full().pt(2.0).gap(1.0);
@@ -990,13 +993,11 @@ fn todo_section<S: 'static>(
             } else {
                 tokens.ink_soft
             };
-            let slot = el().size(12.0, 12.0).center().child(if done {
-                todo_check_icon(10.5, tokens.panel_sage)
-            } else {
-                el().size(9.0, 9.0)
-                    .radius(4.5)
-                    .border(1.0, if active { tokens.accent } else { tokens.line_strong })
-            });
+            // `TodoProgressPanel.tsx`: render checkmark only on completed rows (no hollow circles).
+            let slot = el()
+                .size(12.0, 12.0)
+                .center()
+                .children(done.then(|| todo_check_icon(10.5, tokens.panel_sage)));
             let r = row().w_full().h(26.0).px(7.0).gap(6.0).radius(8.0).center_y().child(slot).child(
                 lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
                     .grow(1.0)
@@ -1095,8 +1096,16 @@ fn background_tasks_section<S: 'static>(
         let origin = origin_control(Some(session_id), &task.task_id);
         let pending = store.pending_actions.contains(&pending_key("session.stopBackgroundTask", &origin));
         let err = store.action_errors.get(&origin);
-        let (tid_t, tid_s, act_t, act_s) =
-            (task.task_id.clone(), task.task_id.clone(), on_action.clone(), on_action.clone());
+        let (tid_t, tid_s, tid_h, act_t, act_s, act_h) = (
+            task.task_id.clone(),
+            task.task_id.clone(),
+            task.task_id.clone(),
+            on_action.clone(),
+            on_action.clone(),
+            on_action.clone(),
+        );
+        let show_stop =
+            ui.hovered_bg_task.as_deref() == Some(task.task_id.as_str()) || pending || err.is_some();
 
         let stop_btn = el()
             .role("button")
@@ -1108,6 +1117,7 @@ fn background_tasks_section<S: 'static>(
             .size(22.0, 22.0)
             .radius(6.0)
             .center()
+            .opacity(if show_stop { 1.0 } else { 0.0 })
             .cursor(Cursor::Pointer)
             .hover_fill(color_mix_srgb(tokens.danger, Color::TRANSPARENT, 0.12))
             .on_press(move |s: &mut S| act_s(s, RightRailAction::StopBackgroundTask(tid_s.clone())))
@@ -1131,6 +1141,9 @@ fn background_tasks_section<S: 'static>(
                 .radius(8.0)
                 .center_y()
                 .hover_fill(hover)
+                .on_hover_change(move |s: &mut S, inside, _| {
+                    act_h(s, RightRailAction::HoverBackgroundTask(inside.then(|| tid_h.clone())));
+                })
                 .child(
                     row()
                         .role("button")
