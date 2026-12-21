@@ -15,10 +15,10 @@ use crate::state::annotations::DraftAnnotation;
 use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href};
 use crate::theme::{
     RADIUS_LG, RADIUS_MD, RADIUS_PORCELAIN, RADIUS_SM, ThemeTokens, apply_shadows, build_markdown_style,
-    color_mix_srgb,
 };
+use crate::ui::primitives::{MdCodeFrameColors, markdown_code_link_href, md_code_frame};
 
-use super::cards::{copy_button, icon_btn, mono_txt, txt};
+use super::cards::{icon_btn, mono_txt, txt};
 use super::tool_cards::{attached_images_view, file_chips_view};
 
 use super::activity::format_clock;
@@ -54,8 +54,8 @@ pub(super) fn render_assistant_message<S: 'static>(
     } else {
         Vec::new()
     };
-    let (code_tok, diag_tok, mid_c, mid_d) =
-        (tokens.clone(), tokens.clone(), message_id.to_owned(), message_id.to_owned());
+    let code_colors = MdCodeFrameColors::from_tokens(tokens);
+    let (diag_tok, mid_c, mid_d) = (tokens.clone(), message_id.to_owned(), message_id.to_owned());
     let (copied_c, shown_src, menu_key, hovered_code, cb_c, cb_d, cb_l) = (
         ui.copied_key.clone(),
         ui.mermaid_source_shown.clone(),
@@ -103,73 +103,49 @@ pub(super) fn render_assistant_message<S: 'static>(
             MarkdownLinkTarget::File(path) => cb_l(s, ConversationAction::OpenFile { path }),
             MarkdownLinkTarget::None => {}
         })
-        .code_link(tokens.accent_ink, |code| {
-            matches!(
-                classify_markdown_href(code),
-                MarkdownLinkTarget::External(_) | MarkdownLinkTarget::File(_)
-            )
-            .then(|| code.trim().to_owned())
-        })
+        .code_link(tokens.accent_ink, markdown_code_link_href)
         .code_frame_key((tokens.dark, tokens.message_font_size.to_bits(), copied_for_msg, hovered_for_msg))
         .code_frame(move |card, frame| {
             let cid = format!("copy-code-{mid_c}-{}", frame.index);
             let box_key = format!("code-{mid_c}-{}", frame.index);
-            let cb_cp = std::rc::Rc::clone(&cb_c);
-            let on_copied: super::cards::StrCb<S> =
-                Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
-            let copy_btn = copy_button(
-                cid.clone(),
-                frame.source.to_owned(),
-                "复制代码",
-                copied_c.as_deref() == Some(cid.as_str()),
-                &code_tok,
-                &on_copied,
-            );
-            if let Some(lang) = frame.language {
-                let head = row()
-                    .w_full()
-                    .pl(12.0)
-                    .pr(6.0)
-                    .py(4.0)
-                    .fill(color_mix_srgb(code_tok.fill_subtle, code_tok.canvas, 0.65))
-                    .border_sides([0.0, 0.0, 1.0, 0.0], code_tok.line)
-                    .center_y()
-                    .child(txt(lang, code_tok.meta_font_size, 400.0, code_tok.ink_faint))
-                    .child(el().grow(1.0))
-                    .child(copy_btn);
-                col()
-                    .key(box_key)
-                    .w_full()
-                    .min_w(0.0)
-                    .radius(RADIUS_LG)
-                    .continuous_corners()
-                    .clip_rounded(RADIUS_LG)
-                    .fill(code_tok.fill_subtle)
-                    .border(0.75, code_tok.line)
-                    .child(head)
-                    .child(el().w_full().min_w(0.0).scroll_x().child(card))
+            let is_copied = copied_c.as_deref() == Some(cid.as_str());
+            let (cb_cp, src, cid_p) = (std::rc::Rc::clone(&cb_c), frame.source.to_owned(), cid.clone());
+            let ic = if is_copied {
+                icons::check(13.5, code_colors.positive, 2.0)
             } else {
-                let show_float = hovered_code.as_deref() == Some(box_key.as_str())
-                    || copied_c.as_deref() == Some(cid.as_str());
-                let (bk_h, cb_h) = (box_key.clone(), std::rc::Rc::clone(&cb_c));
-                el().key(box_key)
-                    .w_full()
-                    .min_w(0.0)
-                    .radius(RADIUS_LG)
-                    .continuous_corners()
-                    .clip_rounded(RADIUS_LG)
-                    .fill(code_tok.fill_subtle)
-                    .border(0.75, code_tok.line)
-                    .on_hover_change(move |s: &mut S, over, _| {
-                        cb_h(s, ConversationAction::HoverCodeKey(over.then(|| bk_h.clone())));
-                    })
-                    .child(el().w_full().min_w(0.0).scroll_x().child(card))
-                    .child(
-                        el().pin(None, Some(6.0), Some(6.0), None)
-                            .opacity(if show_float { 1.0 } else { 0.0 })
-                            .opacity_motion(crate::ui::motion::fast_anim())
-                            .child(copy_btn),
-                    )
+                icons::copy(13.5, code_colors.ink_faint, 1.75)
+            };
+            let copy_btn = icon_btn(
+                cid,
+                24.0,
+                RADIUS_SM,
+                if is_copied { "已复制" } else { "复制代码" },
+                true,
+                ic,
+                Rc::new(move |s: &mut S, tx| {
+                    tx.copy(src.clone());
+                    cb_cp(s, ConversationAction::Copied { key: cid_p.clone() });
+                }),
+            );
+            let show_float = hovered_code.as_deref() == Some(box_key.as_str()) || is_copied;
+            let frame_el = md_code_frame(
+                Some(box_key.clone()),
+                frame.language,
+                card,
+                copy_btn,
+                code_colors,
+                true,
+                true,
+                true,
+                Some(if show_float { 1.0 } else { 0.0 }),
+            );
+            if frame.language.is_none() {
+                let cb_h = std::rc::Rc::clone(&cb_c);
+                frame_el.on_hover_change(move |s: &mut S, over, _| {
+                    cb_h(s, ConversationAction::HoverCodeKey(over.then(|| box_key.clone())));
+                })
+            } else {
+                frame_el
             }
         })
         .diagram_frame_key((tokens.dark, tokens.message_font_size.to_bits(), shown_src_for_msg, menu_for_msg))
@@ -233,6 +209,17 @@ pub(super) fn render_assistant_message<S: 'static>(
                 .child(el().w_full().min_w(0.0).scroll_x().child(card))
                 .child(tools);
             if menu_open {
+                let menu_row = |label: &'static str| {
+                    el().role("menuitem")
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .radius(RADIUS_SM)
+                        .hover_fill(diag_tok.soft_fill)
+                        .cursor(Cursor::Pointer)
+                        .center_y()
+                        .child(txt(label, 12.0, 400.0, diag_tok.ink))
+                };
                 let menu = apply_shadows(
                     col()
                         .w(108.0)
@@ -242,41 +229,16 @@ pub(super) fn render_assistant_message<S: 'static>(
                         .radius(RADIUS_MD)
                         .fill(diag_tok.raised)
                         .border(0.75, diag_tok.line)
-                        .child(
-                            el().role("menuitem")
-                                .w_full()
-                                .h(28.0)
-                                .px(8.0)
-                                .radius(RADIUS_SM)
-                                .hover_fill(diag_tok.soft_fill)
-                                .cursor(Cursor::Pointer)
-                                .center_y()
-                                .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                                    tx.copy(s_copy.clone());
-                                    cb_cp(s, ConversationAction::Copied { key: format!("mermaid-{fk_cp}") });
-                                    cb_cp(s, ConversationAction::ToggleMermaidMenu { key: fk_cp.clone() });
-                                })
-                                .child(txt("复制代码", 12.0, 400.0, diag_tok.ink)),
-                        )
-                        .child(
-                            el().role("menuitem")
-                                .w_full()
-                                .h(28.0)
-                                .px(8.0)
-                                .radius(RADIUS_SM)
-                                .hover_fill(diag_tok.soft_fill)
-                                .cursor(Cursor::Pointer)
-                                .center_y()
-                                .on_press(move |s: &mut S| {
-                                    cb_ts(s, ConversationAction::ToggleMermaidSource { key: fk_t.clone() });
-                                })
-                                .child(txt(
-                                    if show_src { "隐藏代码" } else { "查看代码" },
-                                    12.0,
-                                    400.0,
-                                    diag_tok.ink,
-                                )),
-                        ),
+                        .child(menu_row("复制代码").on_press(move |s: &mut S, tx: &mut rune::Tx| {
+                            tx.copy(s_copy.clone());
+                            cb_cp(s, ConversationAction::Copied { key: format!("mermaid-{fk_cp}") });
+                            cb_cp(s, ConversationAction::ToggleMermaidMenu { key: fk_cp.clone() });
+                        }))
+                        .child(menu_row(if show_src { "隐藏代码" } else { "查看代码" }).on_press(
+                            move |s: &mut S| {
+                                cb_ts(s, ConversationAction::ToggleMermaidSource { key: fk_t.clone() });
+                            },
+                        )),
                     &diag_tok.shadows.floating,
                 );
                 stage = stage.child(el().pin(None, Some(36.0), Some(6.0), None).child(menu));

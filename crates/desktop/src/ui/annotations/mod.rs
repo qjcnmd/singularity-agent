@@ -22,10 +22,10 @@ use crate::state::annotations::{
     AnnotationJumpTarget, DraftAnnotation, capture_text_annotation, resolve_annotation_char_range,
 };
 use crate::theme::ThemeTokens;
+use crate::ui::motion::{clear_expired_bool, clear_expired_opt, next_expiry_delay};
+use crate::ui::primitives::toggle_set;
 
-pub use editor::{
-    annotation_badges_view, draft_annotations_tray_view, selection_toolbar_view, sent_annotations_view,
-};
+pub use editor::{annotation_badges_view, selection_toolbar_view, sent_annotations_view};
 
 pub(super) const POPOVER_EDITOR_WIDTH: f32 = 360.0;
 pub(super) const TRIGGER_APPROX_WIDTH: f32 = 128.0;
@@ -69,31 +69,14 @@ pub struct AnnotationsUi {
 impl AnnotationsUi {
     /// Clears expired copy checkmark (1.2s) and highlight flash (1.5s) flags.
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        let mut changed = false;
-        if let Some(due) = self.copied_selection_expires_at
-            && clock_sec >= due
-        {
-            self.copied_selection = false;
-            self.copied_selection_expires_at = None;
-            changed = true;
-        }
-        if let Some(due) = self.flash_expires_at
-            && clock_sec >= due
-        {
-            self.flash_annotation_id = None;
-            self.flash_expires_at = None;
-            changed = true;
-        }
-        changed
+        let a =
+            clear_expired_bool(&mut self.copied_selection, &mut self.copied_selection_expires_at, clock_sec);
+        let b = clear_expired_opt(&mut self.flash_annotation_id, &mut self.flash_expires_at, clock_sec);
+        a || b
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        [self.copied_selection_expires_at, self.flash_expires_at]
-            .into_iter()
-            .flatten()
-            .map(|due| (due - clock_sec).max(0.0))
-            .reduce(f64::min)
-            .map(std::time::Duration::from_secs_f64)
+        next_expiry_delay(&[self.copied_selection_expires_at, self.flash_expires_at], clock_sec)
     }
 }
 
@@ -238,11 +221,7 @@ pub fn apply_annotations_action(
             }
         }
         AnnotationsAction::ToggleTray => ui.tray_expanded = !ui.tray_expanded,
-        AnnotationsAction::ToggleSentGroup { key } => {
-            if !ui.sent_expanded_keys.remove(&key) {
-                ui.sent_expanded_keys.insert(key);
-            }
-        }
+        AnnotationsAction::ToggleSentGroup { key } => toggle_set(&mut ui.sent_expanded_keys, &key),
         AnnotationsAction::JumpTo(target) => {
             if let AnnotationJumpTarget::Draft { annotation_id } = &target
                 && let Some(found) = store.active_annotations().iter().find(|a| &a.id == annotation_id)

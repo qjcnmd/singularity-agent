@@ -20,8 +20,9 @@ use crate::state::tool_catalog::{
     QuestionPromptItem, SpecialToolOutput, ToolSpec, first_line, get_tool_spec, parse_question_answers,
     parse_question_args, tool_argument, tool_summary, tool_tracks_live_tasks,
 };
-use crate::state::workspace::{display_path, path_base_name, workspace_relative_path};
+use crate::state::workspace::{display_path, workspace_relative_path};
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
+use crate::ui::primitives::file_chip;
 
 use super::cards::{
     BoolCb, DiffCopyCb, OpenImageCb, OptStrCb, PressCb, StrCb, command_output_view, diff_counts,
@@ -426,17 +427,8 @@ pub(super) fn file_chips_view(files: &[String], tokens: &ThemeTokens) -> Option<
     }
     let mut strip = row().gap(6.0).flex_wrap().center_y();
     for path in files {
-        strip = strip.child(
-            row()
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
-                .radius(12.0)
-                .fill(tokens.fill)
-                .center_y()
-                .child(icons::file_text(13.5, tokens.ink_soft, 1.7))
-                .child(txt(path_base_name(path), FONT_SIZE_BLOCK, 400.0, tokens.ink)),
-        );
+        strip =
+            strip.child(file_chip(path, 28.0, icons::file_text(13.5, tokens.ink_soft, 1.7), None, tokens));
     }
     Some(strip)
 }

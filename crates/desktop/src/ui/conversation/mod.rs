@@ -27,6 +27,8 @@ use super::annotations::{
     AnnotationsAction, AnnotationsUi, annotation_badges_view, apply_annotations_action,
     markdown_annotation_highlights, sent_annotations_view,
 };
+use super::motion::{clamp_dt_f32, clear_expired_opt, next_expiry_delay};
+use super::primitives::toggle_set;
 use crate::icons;
 use crate::state::timeline::{ActivityRowItem, TimelineItem};
 use crate::state::{AppStore, LoadStatus, QuestionDraft};
@@ -72,7 +74,6 @@ pub struct ConversationUi {
     pub question_enter: super::motion::EnterAnim,
     pub question_step_enter: super::motion::EnterAnim,
     pub last_question_step: Option<(String, usize)>,
-    pub last_scroll_offset: f32,
     pub pending_scroll_save: Option<(String, f32)>,
     pub pending_scroll_restore_y: Option<f32>,
 }
@@ -108,7 +109,6 @@ impl Default for ConversationUi {
             question_enter: super::motion::EnterAnim::settled(0.22),
             question_step_enter: super::motion::EnterAnim::settled(0.22),
             last_question_step: None,
-            last_scroll_offset: 0.0,
             pending_scroll_save: None,
             pending_scroll_restore_y: None,
         }
@@ -118,32 +118,17 @@ impl Default for ConversationUi {
 impl ConversationUi {
     /// Clears expired copy checkmark (1.2s) flag without continuous polling.
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        if let Some(due) = self.copied_expires_at
-            && clock_sec >= due
-        {
-            self.copied_key = None;
-            self.copied_expires_at = None;
-            return true;
-        }
-        false
+        clear_expired_opt(&mut self.copied_key, &mut self.copied_expires_at, clock_sec)
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        self.copied_expires_at
-            .map(|due| std::time::Duration::from_secs_f64((due - clock_sec).max(0.0)))
+        next_expiry_delay(&[self.copied_expires_at], clock_sec)
     }
 
     /// Advances typing dots / running shimmer and enter animations ONLY while active.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-    )]
     pub fn tick(&mut self, store: &AppStore, dt_sec: f32) -> bool {
-        let dt_f64 = if dt_sec.is_finite() && dt_sec > 0.0 {
-            f64::from(dt_sec.min(0.25))
-        } else {
-            0.0
-        };
+        let dt_f32 = clamp_dt_f32(dt_sec);
+        let dt_f64 = f64::from(dt_f32);
         let mut animating = false;
         animating |= self.session_fade.tick_with_reduced(dt_f64, self.reduced_motion);
         animating |= self.new_bubble_enter.tick_with_reduced(dt_f64, self.reduced_motion);
@@ -232,7 +217,7 @@ impl ConversationUi {
                 })
             });
         if active {
-            self.anim_time_sec = (self.anim_time_sec + dt_f64 as f32) % 60.0;
+            self.anim_time_sec = (self.anim_time_sec + dt_f32) % 60.0;
             animating = true;
         }
         animating
@@ -304,12 +289,6 @@ pub enum ConversationAction {
     Annotation(AnnotationsAction),
 }
 
-pub(super) fn toggle_set(set: &mut BTreeSet<String>, key: String) {
-    if !set.remove(&key) {
-        set.insert(key);
-    }
-}
-
 /// Applies pure local UI transitions for [`ConversationAction`].
 /// Host shell handles RPC actions (`OpenExternalUrl`, `SwitchBranch`, `SubmitEditMessage`,
 /// `RetrySession`, `Question(Submit)`).
@@ -321,11 +300,11 @@ pub fn apply_conversation_action(
     now: Instant,
 ) {
     match action {
-        ConversationAction::ToggleExpanded { key } => toggle_set(&mut ui.expanded_keys, key),
-        ConversationAction::ToggleActivityGroup { key } => toggle_set(&mut ui.toggled_activity_groups, key),
+        ConversationAction::ToggleExpanded { key } => toggle_set(&mut ui.expanded_keys, &key),
+        ConversationAction::ToggleActivityGroup { key } => toggle_set(&mut ui.toggled_activity_groups, &key),
         ConversationAction::ToggleMermaidSource { key } => {
             ui.mermaid_menu_key = None;
-            toggle_set(&mut ui.mermaid_source_shown, key);
+            toggle_set(&mut ui.mermaid_source_shown, &key);
         }
         ConversationAction::ToggleMermaidMenu { key } => {
             if ui.mermaid_menu_key.as_deref() == Some(key.as_str()) {
@@ -373,7 +352,6 @@ pub fn apply_conversation_action(
         }
         ConversationAction::SetAwayFromLatest(away) => ui.away_from_latest = away,
         ConversationAction::ScrollOffsetChanged { session_id, y } => {
-            ui.last_scroll_offset = y;
             ui.pending_scroll_save = Some((session_id, y));
         }
         ConversationAction::Question(event) => {

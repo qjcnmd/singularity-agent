@@ -12,6 +12,7 @@ pub mod header;
 pub mod model_picker;
 pub mod motion;
 mod overlays;
+pub(crate) mod primitives;
 pub mod right_rail;
 pub mod settings;
 pub mod sidebar;

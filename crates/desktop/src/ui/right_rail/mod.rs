@@ -12,7 +12,7 @@ use protocol::{ContextGroup, SessionPhase, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
-use crate::icons::{CHEVRON_RIGHT, compact_tick_icon, loader_circle, lucide};
+use crate::icons::{compact_tick_icon, loader_circle};
 use crate::state::copy::format_token_count;
 use crate::state::sync::selected_session_phase;
 use crate::state::timeline::session_metrics_items;
@@ -23,10 +23,12 @@ use crate::theme::{
     INSPECTOR_WIDTH, RADIUS_PILL, RADIUS_PORCELAIN, ThemeTokens, color_mix_srgb, porcelain_card,
 };
 
-use super::model_picker::{PopoverPhase, ease_cubic_bezier_y};
+use super::motion::{
+    PopoverAnim, PopoverSpec, clamp_dt_f32, clear_expired_opt, next_expiry_delay, panel_chevron_anim,
+};
+use super::primitives::{hline, lbl, rotating_chevron, toggle_set};
 
 use context::{changes_section, run_section};
-pub use tasks::todo_list_view;
 use tasks::{background_tasks_section, todo_section};
 
 pub(super) const FLOW_CYCLE_SEC: f32 = 4.8;
@@ -34,9 +36,22 @@ pub(super) const GLINT_CYCLE_SEC: f32 = 2.4;
 pub(super) const SHEEN_CYCLE_SEC: f32 = 2.4;
 pub(super) const PANEL_WRAP_SEC: f32 = 48.0;
 pub(super) const RAIL_INNER_W: f32 = INSPECTOR_WIDTH - 24.0;
-pub(super) const DUR_PANEL_OPEN_SCALE: f32 = 0.380;
-pub(super) const DUR_PANEL_OPEN_ALPHA: f32 = 0.165;
-pub(super) const DUR_PANEL_CLOSE: f32 = 0.165;
+const RIGHT_RAIL_POPOVER_SPEC: PopoverSpec = PopoverSpec {
+    open_alpha_dur: 0.165,
+    open_transform_dur: 0.380,
+    open_alpha_bezier: [0.22, 1.0, 0.36, 1.0],
+    open_transform_bezier: [0.22, 1.14, 0.36, 1.0],
+    open_dx: 4.0,
+    open_dy: -6.0,
+    open_scale: 0.92,
+    close_alpha_dur: 0.165,
+    close_transform_dur: 0.165,
+    close_alpha_bezier: [0.4, 0.0, 1.0, 1.0],
+    close_transform_bezier: [0.4, 0.0, 1.0, 1.0],
+    close_dx: 3.0,
+    close_dy: -5.0,
+    close_scale: 0.93,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightRailAction {
@@ -83,9 +98,7 @@ pub struct RightRailUi {
     pub hovered_bg_task: Option<String>,
     pub context_error: Option<String>,
     pub time_sec: f32,
-    pub panel_phase: PopoverPhase,
-    pub panel_clock_sec: f32,
-    panel_anim_start: f32,
+    panel_anim: PopoverAnim,
     pub reduced_motion: bool,
 }
 
@@ -110,9 +123,7 @@ impl Default for RightRailUi {
             hovered_bg_task: None,
             context_error: None,
             time_sec: 0.0,
-            panel_phase: PopoverPhase::Closed,
-            panel_clock_sec: 0.0,
-            panel_anim_start: 0.0,
+            panel_anim: PopoverAnim::default(),
             reduced_motion: false,
         }
     }
@@ -120,99 +131,35 @@ impl Default for RightRailUi {
 
 impl RightRailUi {
     pub fn is_visible(&self) -> bool {
-        self.panel_phase != PopoverPhase::Closed
+        self.panel_anim.is_visible()
     }
 
     /// Synchronizes panel open/close spring animation state with desired visibility.
     pub fn sync_open(&mut self, should_open: bool) {
-        match (should_open, self.panel_phase) {
-            (true, PopoverPhase::Closed | PopoverPhase::Closing) => {
-                self.panel_anim_start = self.panel_clock_sec;
-                self.panel_phase = if self.reduced_motion {
-                    PopoverPhase::Open
-                } else {
-                    PopoverPhase::Opening
-                };
-            }
-            (false, PopoverPhase::Open | PopoverPhase::Opening) => {
-                self.panel_anim_start = self.panel_clock_sec;
-                self.panel_phase = if self.reduced_motion {
-                    PopoverPhase::Closed
-                } else {
-                    PopoverPhase::Closing
-                };
-            }
-            _ => {}
+        let want_open = matches!(
+            self.panel_anim.phase(),
+            super::motion::PopoverPhase::Open | super::motion::PopoverPhase::Opening
+        );
+        if should_open != want_open {
+            self.panel_anim.set_open(should_open, self.reduced_motion);
         }
     }
 
     /// Opens or closes immediately with no transition (used by scene startup).
     pub fn snap_open(&mut self, open: bool) {
-        self.panel_phase = if open {
-            PopoverPhase::Open
-        } else {
-            PopoverPhase::Closed
-        };
-        self.panel_anim_start = self.panel_clock_sec;
+        self.panel_anim.snap(open);
     }
 
     /// Returns `(opacity, dx_px, dy_px, scale)` matching `background-tasks.css:44-49`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-    )]
     pub fn panel_motion(&self) -> (f32, f32, f32, f32) {
-        let elapsed = (self.panel_clock_sec - self.panel_anim_start).max(0.0);
-        match self.panel_phase {
-            PopoverPhase::Closed => (0.0, 3.0, -5.0, 0.93),
-            PopoverPhase::Open => (1.0, 0.0, 0.0, 1.0),
-            PopoverPhase::Opening => {
-                let pa = f64::from((elapsed / DUR_PANEL_OPEN_ALPHA).clamp(0.0, 1.0));
-                let ps = f64::from((elapsed / DUR_PANEL_OPEN_SCALE).clamp(0.0, 1.0));
-                let ea = ease_cubic_bezier_y(0.22, 1.0, 0.36, 1.0, pa) as f32;
-                let es = ease_cubic_bezier_y(0.22, 1.14, 0.36, 1.0, ps) as f32;
-                (ea.clamp(0.0, 1.0), 4.0 * (1.0 - es), -6.0 * (1.0 - es), 0.92 + 0.08 * es)
-            }
-            PopoverPhase::Closing => {
-                let p = f64::from((elapsed / DUR_PANEL_CLOSE).clamp(0.0, 1.0));
-                let e = ease_cubic_bezier_y(0.4, 0.0, 1.0, 1.0, p) as f32;
-                ((1.0 - e).clamp(0.0, 1.0), 3.0 * e, -5.0 * e, 1.0 - 0.07 * e)
-            }
-        }
+        self.panel_anim.motion(&RIGHT_RAIL_POPOVER_SPEC)
     }
 
     /// Advances open/close spring and background task clocks. Returns `false` when idle.
     pub fn tick(&mut self, dt_sec: f32, has_running_bg: bool) -> bool {
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.25)
-        } else {
-            0.0
-        };
-        let mut active = false;
-        if self.reduced_motion && matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing) {
-            self.panel_phase = match self.panel_phase {
-                PopoverPhase::Opening => PopoverPhase::Open,
-                PopoverPhase::Closing => PopoverPhase::Closed,
-                other => other,
-            };
-            return true;
-        }
-        if matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing) {
-            self.panel_clock_sec += dt;
-            let elapsed = (self.panel_clock_sec - self.panel_anim_start).max(0.0);
-            match self.panel_phase {
-                PopoverPhase::Opening if elapsed >= DUR_PANEL_OPEN_SCALE => {
-                    self.panel_phase = PopoverPhase::Open;
-                    active = true;
-                }
-                PopoverPhase::Closing if elapsed >= DUR_PANEL_CLOSE => {
-                    self.panel_phase = PopoverPhase::Closed;
-                    active = true;
-                }
-                _ => active = true,
-            }
-        }
-        if has_running_bg {
+        let dt = clamp_dt_f32(dt_sec);
+        let mut active = self.panel_anim.tick(f64::from(dt), &RIGHT_RAIL_POPOVER_SPEC, self.reduced_motion);
+        if has_running_bg && !self.reduced_motion {
             self.time_sec = (self.time_sec + dt) % PANEL_WRAP_SEC;
             active = true;
         }
@@ -221,11 +168,7 @@ impl RightRailUi {
 
     /// Convenience wrapper reading running background tasks and active todos directly from [`AppStore`].
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32) -> bool {
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.25)
-        } else {
-            0.0
-        };
+        let dt = clamp_dt_f32(dt_sec);
         let mut active = false;
         if self.compact_done_timer > 0.0 {
             self.compact_done_timer = (self.compact_done_timer - dt).max(0.0);
@@ -234,15 +177,17 @@ impl RightRailUi {
             }
             active = true;
         }
-        let open_anim = matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing);
-        let running_bg =
-            self.is_visible() && store.active_background_tasks().iter().any(|t| t.state.is_running());
+        // Gate todo cloning and continuous animations when the right rail is closed and settled.
+        if !self.is_visible() {
+            return active;
+        }
+        let open_anim = self.panel_anim.is_animating();
+        let running_bg = store.active_background_tasks().iter().any(|t| t.state.is_running());
         let phase = selected_session_phase(&store.sync, store.active_session_id());
-        let compacting = self.is_visible()
-            && (phase == SessionPhase::Compacting
-                || store
-                    .pending_actions
-                    .contains(&pending_key("session.compact", &origin_session(store.active_session_id()))));
+        let compacting = phase == SessionPhase::Compacting
+            || store
+                .pending_actions
+                .contains(&pending_key("session.compact", &origin_session(store.active_session_id())));
         active |= self.todo_pill.tick_with_reduced(f64::from(dt), self.reduced_motion);
         active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), self.reduced_motion);
         let todos = store.active_todos();
@@ -258,7 +203,6 @@ impl RightRailUi {
         }
         self.last_todos_all_done = all_done;
         let todos_moving = !self.reduced_motion
-            && self.is_visible()
             && !todos.is_empty()
             && !all_done
             && (todos.iter().any(|t| t.status == TodoStatus::InProgress) || phase == SessionPhase::Running);
@@ -267,14 +211,7 @@ impl RightRailUi {
     }
 
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        let mut changed = false;
-        if let Some(due) = self.copied_expires_at
-            && clock_sec >= due
-        {
-            self.copied_key = None;
-            self.copied_expires_at = None;
-            changed = true;
-        }
+        let mut changed = clear_expired_opt(&mut self.copied_key, &mut self.copied_expires_at, clock_sec);
         if let Some(due) = self.todo_auto_fold_at
             && clock_sec >= due
         {
@@ -288,12 +225,7 @@ impl RightRailUi {
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        [self.copied_expires_at, self.todo_auto_fold_at]
-            .into_iter()
-            .flatten()
-            .map(|due| (due - clock_sec).max(0.0))
-            .reduce(f64::min)
-            .map(std::time::Duration::from_secs_f64)
+        next_expiry_delay(&[self.copied_expires_at, self.todo_auto_fold_at], clock_sec)
     }
 
     pub fn reset_for_session(&mut self) {
@@ -323,18 +255,10 @@ impl RightRailUi {
     }
 
     pub fn toggle_bg_task(&mut self, task_id: &str) {
-        if !self.expanded_bg_tasks.remove(task_id) {
-            self.expanded_bg_tasks.insert(task_id.to_owned());
-        }
+        toggle_set(&mut self.expanded_bg_tasks, task_id);
     }
 }
 
-pub(super) fn lbl(s: impl Into<String>, size: f32, weight: f32, lh: f32, color: Color) -> El {
-    text(s.into()).font(TextStyle::new(size, weight).lh(lh)).color(color)
-}
-pub(super) fn hline(color: Color) -> El {
-    el().w_full().h(1.0).fill(color)
-}
 pub(super) fn trough_color(tokens: &ThemeTokens) -> Color {
     if tokens.dark {
         Color::WHITE.alpha(0.09)
@@ -353,15 +277,7 @@ pub(super) fn accent_grad(tokens: &ThemeTokens) -> (Color, Color) {
     }
 }
 pub(super) fn chevron_glyph(expanded: bool, size: f32, color: Color) -> El {
-    el().size(size, size)
-        .center()
-        .rotate(if expanded {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.0
-        })
-        .rotate_motion(super::motion::panel_chevron_anim())
-        .child(lucide(&CHEVRON_RIGHT, size, color))
+    rotating_chevron(expanded, size, color, 1.75, panel_chevron_anim())
 }
 pub(super) fn disclosure_toggle<S: 'static>(
     key: &'static str,
@@ -386,22 +302,6 @@ pub(super) fn format_approx_tokens(n: u64) -> String {
         format!("~{}", format_token_count(n).to_ascii_lowercase())
     } else {
         "—".into()
-    }
-}
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-)]
-pub(super) fn format_compact_diff(count: u32) -> String {
-    if count < 10_000 {
-        return count.to_string();
-    }
-    let k = f64::from(count) / 1000.0;
-    if k >= 100.0 {
-        format!("{}k", k.round() as u64)
-    } else {
-        let s = format!("{k:.1}");
-        format!("{}k", s.strip_suffix(".0").unwrap_or(&s))
     }
 }
 pub(super) fn resolve_inspector_cwd(store: &AppStore) -> Option<&str> {

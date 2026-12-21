@@ -77,4 +77,48 @@ fn timed_flag_sets_reports_remaining_and_expires() {
     assert!(!flag.clear_expired(6.19));
     assert!(flag.clear_expired(6.2));
     assert!(!flag.is_set());
+
+    flag.set_pending("armed");
+    assert!(flag.remaining(10.0).is_none());
+    flag.arm_if_unset(10.0, 1.5);
+    assert!(!flag.clear_expired(11.4));
+    assert!(flag.clear_expired(11.5));
+    assert!(!flag.is_set());
+}
+
+#[test]
+fn popover_anim_and_drawer_tween_settle_cleanly() {
+    let spec = super::PopoverSpec {
+        open_alpha_dur: 0.1,
+        open_transform_dur: 0.2,
+        open_alpha_bezier: [0.2, 1.0, 0.3, 1.0],
+        open_transform_bezier: [0.2, 1.0, 0.3, 1.0],
+        open_dx: 0.0,
+        open_dy: 8.0,
+        open_scale: 0.94,
+        close_alpha_dur: 0.1,
+        close_transform_dur: 0.1,
+        close_alpha_bezier: [0.4, 0.0, 1.0, 1.0],
+        close_transform_bezier: [0.4, 0.0, 1.0, 1.0],
+        close_dx: 0.0,
+        close_dy: 8.0,
+        close_scale: 0.94,
+    };
+    let mut pop = super::PopoverAnim::default();
+    assert!(!pop.is_visible());
+    pop.set_open(true, false);
+    assert!(pop.is_visible());
+    assert!(pop.tick(0.1, &spec, false));
+    assert!(pop.tick(0.15, &spec, false));
+    assert_eq!(pop.motion(&spec), (1.0, 0.0, 0.0, 1.0));
+    assert!(!pop.tick(0.016, &spec, false));
+
+    let mut drawer = super::DrawerTween::new(0.2, 0.0);
+    assert!(!drawer.tick(0.016, false, 0.0, false));
+    assert!(drawer.tick(0.1, true, 1.0, false));
+    let mid = drawer.current();
+    assert!(mid > 0.0 && mid < 1.0);
+    assert!(drawer.tick(0.2, true, 1.0, false));
+    assert_eq!(drawer.current(), 1.0);
+    assert!(!drawer.tick(0.016, true, 1.0, false));
 }

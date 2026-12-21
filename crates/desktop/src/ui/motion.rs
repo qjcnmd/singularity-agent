@@ -7,8 +7,6 @@ use std::time::Duration;
 
 use rune::{Anim, Color, Curve, Easing, El, Path, Shape};
 
-use super::model_picker::ease_cubic_bezier_y;
-
 pub const DUR_MENU: f64 = 0.09;
 pub const DUR_FAST: f64 = 0.14;
 pub const DUR_FADE: f64 = 0.18;
@@ -93,6 +91,46 @@ fn pop_lut() -> &'static SpringLut {
 fn smooth_lut() -> &'static SpringLut {
     static LUT: OnceLock<SpringLut> = OnceLock::new();
     LUT.get_or_init(|| build_spring_lut(SPRING_SMOOTH_PRESET.0, SPRING_SMOOTH_PRESET.1))
+}
+
+/// Clamps frame delta seconds to `0.0..=0.25` (treating NaN/negative values as `0.0`).
+#[inline]
+pub(crate) fn clamp_dt(dt_sec: f64) -> f64 {
+    if dt_sec.is_finite() && dt_sec > 0.0 {
+        dt_sec.min(0.25)
+    } else {
+        0.0
+    }
+}
+
+/// Clamps frame delta seconds (`f32`) to `0.0..=0.25`.
+#[inline]
+pub(crate) fn clamp_dt_f32(dt_sec: f32) -> f32 {
+    if dt_sec.is_finite() && dt_sec > 0.0 {
+        dt_sec.min(0.25)
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates CSS `cubic-bezier(x1, y1, x2, y2)` y-value at progress `t` via bisection.
+pub(crate) fn ease_cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bez = |u: f64, a: f64, b: f64| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if bez(mid, x1, x2) < t { lo = mid } else { hi = mid }
+    }
+    bez(0.5 * (lo + hi), y1, y2)
 }
 
 /// Critically-damped `--spring` (`damping: 1, response: 0.38`) matching `apps/desktop/src/motion.ts`.
@@ -216,28 +254,274 @@ pub fn draw_check_shape(progress: f32, size: f32, stroke_w: f32, color: Color) -
     Shape::new().stroke_path(&path, stroke_w, rune::shape::LineCap::Round, color)
 }
 
+/// Animation lifecycle shared by floating popovers and overlay panels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopoverPhase {
+    #[default]
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
+
+/// Per-popover open/close durations, cubic-bezier curves, and transform offsets.
+#[derive(Clone, Copy, Debug)]
+pub struct PopoverSpec {
+    pub open_alpha_dur: f64,
+    pub open_transform_dur: f64,
+    pub open_alpha_bezier: [f64; 4],
+    pub open_transform_bezier: [f64; 4],
+    pub open_dx: f32,
+    pub open_dy: f32,
+    pub open_scale: f32,
+    pub close_alpha_dur: f64,
+    pub close_transform_dur: f64,
+    pub close_alpha_bezier: [f64; 4],
+    pub close_transform_bezier: [f64; 4],
+    pub close_dx: f32,
+    pub close_dy: f32,
+    pub close_scale: f32,
+}
+
+/// Shared open/close animation controller for floating popovers and overlay panels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PopoverAnim {
+    phase: PopoverPhase,
+    elapsed: f64,
+}
+
+impl PopoverAnim {
+    pub fn phase(&self) -> PopoverPhase {
+        self.phase
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.phase != PopoverPhase::Closed
+    }
+
+    pub fn is_animating(&self) -> bool {
+        matches!(self.phase, PopoverPhase::Opening | PopoverPhase::Closing)
+    }
+
+    pub fn snap(&mut self, open: bool) {
+        self.phase = if open {
+            PopoverPhase::Open
+        } else {
+            PopoverPhase::Closed
+        };
+        self.elapsed = 0.0;
+    }
+
+    pub fn set_open(&mut self, open: bool, reduced_motion: bool) {
+        self.elapsed = 0.0;
+        self.phase = if open {
+            if reduced_motion {
+                PopoverPhase::Open
+            } else {
+                PopoverPhase::Opening
+            }
+        } else if reduced_motion || self.phase == PopoverPhase::Closed {
+            PopoverPhase::Closed
+        } else {
+            PopoverPhase::Closing
+        };
+    }
+
+    pub fn tick(&mut self, dt_sec: f64, spec: &PopoverSpec, reduced_motion: bool) -> bool {
+        if !self.is_animating() {
+            return false;
+        }
+        if reduced_motion {
+            self.phase = match self.phase {
+                PopoverPhase::Opening => PopoverPhase::Open,
+                PopoverPhase::Closing => PopoverPhase::Closed,
+                other => other,
+            };
+            self.elapsed = 0.0;
+            return true;
+        }
+        self.elapsed += clamp_dt(dt_sec);
+        match self.phase {
+            PopoverPhase::Opening if self.elapsed >= spec.open_transform_dur => {
+                self.phase = PopoverPhase::Open;
+            }
+            PopoverPhase::Closing if self.elapsed >= spec.close_transform_dur => {
+                self.phase = PopoverPhase::Closed;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Returns `(opacity, dx_px, dy_px, scale)`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
+    )]
+    pub fn motion(&self, spec: &PopoverSpec) -> (f32, f32, f32, f32) {
+        let bez = |b: [f64; 4], p: f64| ease_cubic_bezier_y(b[0], b[1], b[2], b[3], p) as f32;
+        match self.phase {
+            PopoverPhase::Closed => (0.0, spec.close_dx, spec.close_dy, spec.close_scale),
+            PopoverPhase::Open => (1.0, 0.0, 0.0, 1.0),
+            PopoverPhase::Opening => {
+                let pa = (self.elapsed / spec.open_alpha_dur).clamp(0.0, 1.0);
+                let pt = (self.elapsed / spec.open_transform_dur).clamp(0.0, 1.0);
+                let ea = bez(spec.open_alpha_bezier, pa);
+                let et = bez(spec.open_transform_bezier, pt);
+                (
+                    ea.clamp(0.0, 1.0),
+                    spec.open_dx * (1.0 - et),
+                    spec.open_dy * (1.0 - et),
+                    spec.open_scale + (1.0 - spec.open_scale) * et,
+                )
+            }
+            PopoverPhase::Closing => {
+                let pa = (self.elapsed / spec.close_alpha_dur).clamp(0.0, 1.0);
+                let pt = (self.elapsed / spec.close_transform_dur).clamp(0.0, 1.0);
+                let ea = bez(spec.close_alpha_bezier, pa);
+                let et = bez(spec.close_transform_bezier, pt);
+                (
+                    (1.0 - ea).clamp(0.0, 1.0),
+                    spec.close_dx * et,
+                    spec.close_dy * et,
+                    1.0 - (1.0 - spec.close_scale) * et,
+                )
+            }
+        }
+    }
+}
+
+/// Open/close drawer tween (`ease_drawer`) shared by sidebar collapse and file-panel slide.
+#[derive(Clone, Copy, Debug)]
+pub struct DrawerTween {
+    last_state: Option<bool>,
+    from: f32,
+    to: f32,
+    elapsed: f64,
+    duration: f64,
+    active: bool,
+    min_delta: f32,
+}
+
+impl DrawerTween {
+    pub fn new(duration: f64, min_delta: f32) -> Self {
+        Self {
+            last_state: None,
+            from: 0.0,
+            to: 0.0,
+            elapsed: duration,
+            duration,
+            active: false,
+            min_delta,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn current(&self) -> f32 {
+        if !self.active || self.duration <= 0.0 {
+            return self.to;
+        }
+        let p = (self.elapsed / self.duration).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * ease_drawer(p)
+    }
+
+    pub fn value_or(&self, fallback: f32) -> f32 {
+        if self.last_state.is_none() {
+            fallback
+        } else {
+            self.current()
+        }
+    }
+
+    pub fn tick(&mut self, dt_sec: f64, state: bool, target: f32, reduced_motion: bool) -> bool {
+        match self.last_state {
+            None => {
+                self.last_state = Some(state);
+                self.from = target;
+                self.to = target;
+                self.elapsed = self.duration;
+                self.active = false;
+                return false;
+            }
+            Some(prev) if prev != state => {
+                self.last_state = Some(state);
+                if reduced_motion {
+                    self.from = target;
+                    self.to = target;
+                    self.elapsed = self.duration;
+                    self.active = false;
+                    return true;
+                }
+                self.from = self.current();
+                self.to = target;
+                self.elapsed = 0.0;
+                self.active = (self.to - self.from).abs() > self.min_delta;
+                if !self.active {
+                    self.from = target;
+                    self.elapsed = self.duration;
+                }
+            }
+            Some(_) => {
+                if !self.active {
+                    self.from = target;
+                    self.to = target;
+                    return false;
+                }
+            }
+        }
+        if !self.active {
+            return false;
+        }
+        if reduced_motion {
+            self.from = self.to;
+            self.elapsed = self.duration;
+            self.active = false;
+            return true;
+        }
+        self.elapsed = (self.elapsed + clamp_dt(dt_sec)).min(self.duration);
+        if self.elapsed >= self.duration {
+            self.active = false;
+        }
+        true
+    }
+}
+
 /// Deadline-backed flag that auto-clears without continuous 60fps polling.
 #[derive(Debug, Clone)]
 pub struct TimedFlag<T> {
     value: Option<T>,
-    expires_at: f64,
+    expires_at: Option<f64>,
 }
 
 impl<T> Default for TimedFlag<T> {
     fn default() -> Self {
-        Self { value: None, expires_at: 0.0 }
+        Self { value: None, expires_at: None }
     }
 }
 
 impl<T> TimedFlag<T> {
     pub fn set(&mut self, value: T, now_clock: f64, duration_sec: f64) {
         self.value = Some(value);
-        self.expires_at = now_clock + duration_sec.max(0.0);
+        self.expires_at = Some(now_clock + duration_sec.max(0.0));
+    }
+
+    pub fn set_pending(&mut self, value: T) {
+        self.value = Some(value);
+        self.expires_at = None;
+    }
+
+    pub fn arm_if_unset(&mut self, now_clock: f64, duration_sec: f64) {
+        if self.value.is_some() && self.expires_at.is_none() {
+            self.expires_at = Some(now_clock + duration_sec.max(0.0));
+        }
     }
 
     pub fn clear(&mut self) {
         self.value = None;
-        self.expires_at = 0.0;
+        self.expires_at = None;
     }
 
     pub fn get(&self) -> Option<&T> {
@@ -249,8 +533,11 @@ impl<T> TimedFlag<T> {
     }
 
     pub fn clear_expired(&mut self, now_clock: f64) -> bool {
-        if self.value.is_some() && now_clock >= self.expires_at {
+        if let Some(due) = self.expires_at
+            && now_clock >= due
+        {
             self.value = None;
+            self.expires_at = None;
             return true;
         }
         false
@@ -258,9 +545,45 @@ impl<T> TimedFlag<T> {
 
     pub fn remaining(&self, now_clock: f64) -> Option<Duration> {
         self.value.as_ref()?;
-        let rem = (self.expires_at - now_clock).max(0.0);
-        Some(Duration::from_secs_f64(rem))
+        let due = self.expires_at?;
+        Some(Duration::from_secs_f64((due - now_clock).max(0.0)))
     }
+}
+
+pub(crate) fn clear_expired_opt<T>(
+    value: &mut Option<T>,
+    expires_at: &mut Option<f64>,
+    clock_sec: f64,
+) -> bool {
+    if let Some(due) = *expires_at
+        && clock_sec >= due
+    {
+        *value = None;
+        *expires_at = None;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn clear_expired_bool(flag: &mut bool, expires_at: &mut Option<f64>, clock_sec: f64) -> bool {
+    if let Some(due) = *expires_at
+        && clock_sec >= due
+    {
+        *flag = false;
+        *expires_at = None;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn next_expiry_delay(deadlines: &[Option<f64>], clock_sec: f64) -> Option<Duration> {
+    deadlines
+        .iter()
+        .copied()
+        .flatten()
+        .map(|due| (due - clock_sec).max(0.0))
+        .reduce(f64::min)
+        .map(Duration::from_secs_f64)
 }
 
 /// Vertically gliding selection pill mirroring `SelectionSlider.tsx`.
@@ -334,12 +657,7 @@ impl SlidingPill {
         if !self.initialized || self.elapsed >= self.duration {
             return false;
         }
-        let step = if dt.is_finite() && dt > 0.0 {
-            dt.min(0.25)
-        } else {
-            0.0
-        };
-        self.elapsed = (self.elapsed + step).min(self.duration);
+        self.elapsed = (self.elapsed + clamp_dt(dt)).min(self.duration);
         true
     }
 }
@@ -392,12 +710,7 @@ impl EnterAnim {
         if self.elapsed >= self.duration {
             return false;
         }
-        let step = if dt.is_finite() && dt > 0.0 {
-            dt.min(0.25)
-        } else {
-            0.0
-        };
-        self.elapsed = (self.elapsed + step).min(self.duration);
+        self.elapsed = (self.elapsed + clamp_dt(dt)).min(self.duration);
         true
     }
 }

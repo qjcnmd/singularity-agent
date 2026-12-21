@@ -12,7 +12,9 @@ use crate::state::copy::{CONTEXT_GROUP_ORDER, context_group_label, workspace_nam
 use crate::state::workspace::workspace_key;
 use crate::theme::{ThemeTokens, apply_shadows, color_mix_srgb};
 
-use super::{CapsulePopover, ComposerAction, ComposerUi, chevron, lbl};
+use crate::ui::primitives::lbl;
+
+use super::{CapsulePopover, ComposerAction, ComposerUi, chevron};
 
 pub(super) fn capsule_pill(key: &str, open: bool, label: &str, tokens: &ThemeTokens) -> El {
     let bg = if open {
@@ -190,7 +192,7 @@ pub fn capsule_popover_view<S: 'static>(
         CapsulePopover::Project => {
             for ws in store.workspaces() {
                 let (key, name) = (workspace_key(&ws.root), workspace_name(ws));
-                let active = store.active_workspace() == Some(key.as_str());
+                let active = store.active_workspace().is_some_and(|r| workspace_key(r) == key);
                 let (pick, close) = (on_action.clone(), on_action.clone());
                 let mut item = popover_row(&format!("capsule-ws-{key}"), &name, false, tokens)
                     .role("button")
@@ -278,6 +280,9 @@ pub fn capsule_popover_view<S: 'static>(
                     .child(cb)
                     .child(lbl(&m.label, 12.0, 400.0, 16.0, color).truncate().grow(1.0).min_w(0.0));
                 rows.push(item);
+            }
+            if rows.is_empty() {
+                return None;
             }
         }
     }

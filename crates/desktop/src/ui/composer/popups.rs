@@ -2,7 +2,6 @@
 //! `composer.css`, `annotations.css`, `images.css`).
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use protocol::{ImageUpload, SessionPhase, SkillCatalog, SkillMetadata};
 use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
@@ -13,17 +12,16 @@ use crate::state::annotations::DraftAnnotation;
 use crate::state::drafts::{InputTrigger, InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::models::selected_model;
 use crate::state::workspace::{path_base_name, split_path_name_dir};
-use crate::theme::{
-    FONT_SIZE_BLOCK, FONT_SIZE_META, RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows, hex,
-};
+use crate::theme::{FONT_SIZE_META, RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows, hex};
+use crate::ui::primitives::{file_chip, inline_error_retry_row, lbl, skills_cache_read_instant};
 
-use super::{CANDIDATE_ROW_HEIGHT, ComposerAction, ComposerUi, chevron, circle_x, lbl};
+use super::{CANDIDATE_ROW_HEIGHT, ComposerAction, ComposerUi, chevron, circle_x};
 
 pub(super) fn resolve_skill_fallback(store: &AppStore, ui: &ComposerUi) -> Option<SkillCatalog> {
     if !ui.skill_candidates.is_empty() {
         return None;
     }
-    store.skills.get(store.active_workspace()?, Instant::now()).cloned()
+    store.skills.get(store.active_workspace()?, skills_cache_read_instant()).cloned()
 }
 
 #[expect(
@@ -47,24 +45,17 @@ pub(super) fn build_candidate_popup<S: 'static>(
         InputTriggerKind::Skill => {
             if let Some(err) = skills_error {
                 let retry_act = on_action;
-                let content = row()
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        lbl(&format!("Skills 读取失败：{err}"), 12.0, 400.0, 16.0, tokens.danger_ink)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        el().role("button")
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut S| retry_act(s, ComposerAction::RetrySkills))
-                            .child(lbl("重试", 12.0, 500.0, 16.0, tokens.accent_ink)),
-                    );
+                let content = inline_error_retry_row(
+                    &format!("Skills 读取失败：{err}"),
+                    12.0,
+                    16.0,
+                    true,
+                    "重试",
+                    tokens,
+                    move |s: &mut S| retry_act(s, ComposerAction::RetrySkills),
+                )
+                .px(10.0)
+                .py(6.0);
                 let shell = col()
                     .w_full()
                     .padding(5.0)
@@ -296,7 +287,7 @@ pub(super) fn draft_annotations_tray<S: 'static>(
             .radius(RADIUS_PILL)
             .fill(tokens.accent_soft)
             .center()
-            .child(lbl(&format!("{}", idx + 1), 10.5, 600.0, 12.0, tokens.accent_ink));
+            .child(lbl(format!("{}", idx + 1), 10.5, 600.0, 12.0, tokens.accent_ink));
         let jump = row()
             .grow(1.0)
             .min_w(0.0)
@@ -360,9 +351,7 @@ pub(super) fn draft_images_row<S: 'static>(
         let preview = match decoded.get(&img.data_url) {
             Some(px) => base.pixels_fit(px, SurfaceFit::Fill),
             None => base.center().child(
-                lbl(&path_base_name(&img.name), 10.0, 400.0, 13.0, tokens.ink_faint)
-                    .truncate()
-                    .max_w(54.0),
+                lbl(path_base_name(&img.name), 10.0, 400.0, 13.0, tokens.ink_faint).truncate().max_w(54.0),
             ),
         };
         let (open_act, name_c, url_c) = (on_action.clone(), img.name.clone(), img.data_url.clone());
@@ -416,19 +405,9 @@ pub(super) fn file_chips_row<S: 'static>(
                 rm(s, ComposerAction::RemoveFile(idx));
             },
         );
-        let chip = row()
+        let chip = file_chip(path, 30.0, icons::file_type_icon(path, 14.0, tokens.dark), Some(x_btn), tokens)
             .key(format!("composer-file-{idx}"))
-            .h(30.0)
-            .max_w(240.0)
-            .pl(10.0)
-            .pr(6.0)
-            .gap(6.0)
-            .radius(12.0)
-            .fill(tokens.fill)
-            .center_y()
-            .child(icons::file_type_icon(path, 14.0, tokens.dark))
-            .child(lbl(&path_base_name(path), FONT_SIZE_BLOCK, 400.0, 18.0, tokens.ink).truncate().min_w(0.0))
-            .child(x_btn);
+            .max_w(240.0);
         r = r.child(chip);
     }
     r

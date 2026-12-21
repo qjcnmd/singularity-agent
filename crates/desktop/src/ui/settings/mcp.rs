@@ -12,10 +12,11 @@ use rune_kit::Kit;
 use crate::state::AppStore;
 use crate::state::workspace::workspace_key;
 use crate::theme::ThemeTokens;
+use crate::ui::primitives::{dialog_body_max_h, dialog_footer};
 
 use super::{
     McpFormState, McpTransportKind, SettingsAction, SettingsUi, field_col, hline, lbl, primary_button,
-    secondary_button, settings_card, text_btn,
+    secondary_button, settings_card, settings_error_retry, text_btn,
 };
 
 use super::widgets::{area_field, chevron, dialog_shell, input_field, page_frame, tab_pill};
@@ -102,12 +103,9 @@ pub(crate) fn mcp_section_view<S: 'static>(
                             .py(12.0)
                             .gap(10.0)
                             .child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere())
-                            .child(secondary_button(
-                                "重试连接",
-                                ui.mcp_busy || ui.mcp_loading,
-                                tokens,
-                                move |s| ract(s, SettingsAction::ReconnectMcp(rid.clone())),
-                            )),
+                            .child(secondary_button("重试连接", ui.mcp_busy, tokens, move |s| {
+                                ract(s, SettingsAction::ReconnectMcp(rid.clone()));
+                            })),
                     ),
                 )
             }
@@ -158,20 +156,9 @@ pub(crate) fn mcp_section_view<S: 'static>(
     );
     let mut content = col().w_full().gap(12.0);
     if let Some(ref err) = ui.mcp_error {
-        content = content.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
-                .child(
-                    text_btn("重新读取", tokens.accent_ink, tokens.soft_fill, false, move |s| {
-                        on_action(s, SettingsAction::RetryLoadMcp);
-                    })
-                    .shrink_by(0.0),
-                ),
-        );
+        content = content.child(settings_error_retry(err, "重新读取", tokens, move |s| {
+            on_action(s, SettingsAction::RetryLoadMcp);
+        }));
     }
     page_frame("MCP", None, content.child(settings_card(rows, tokens)), tokens)
 }
@@ -292,18 +279,14 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
     if let Some(err) = form.error.as_deref().or(mutation_error) {
         f = f.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
-    let form_max_h = (560.0_f32.min((viewport_size.1 - 48.0).max(240.0)) - 120.0).max(140.0);
+    let form_max_h = dialog_body_max_h(viewport_size.1);
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
-    let footer = row()
-        .w_full()
-        .px(20.0)
-        .py(16.0)
-        .gap(8.0)
-        .child(el().grow(1.0))
-        .child(secondary_button("取消", busy, tokens, move |s| ca(s, SettingsAction::CloseMcpEditor)))
-        .child(primary_button(if busy { "保存中…" } else { "保存" }, busy, tokens, move |s| {
+    let footer = dialog_footer(
+        secondary_button("取消", busy, tokens, move |s| ca(s, SettingsAction::CloseMcpEditor)),
+        primary_button(if busy { "保存中…" } else { "保存" }, busy, tokens, move |s| {
             ok(s, SettingsAction::SaveMcp);
-        }));
+        }),
+    );
     dialog_shell(
         "mcp-editor-dialog",
         520.0,

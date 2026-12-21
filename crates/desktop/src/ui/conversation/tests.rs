@@ -99,3 +99,19 @@ fn typing_breathe_frame_matches_keyframes_and_staggers() {
     let (d2, _) = typing_breathe_frame(0.35, 0.36);
     assert!((d0 - d1).abs() > 0.05 && (d1 - d2).abs() > 0.05);
 }
+
+#[test]
+fn thinking_tail_preview_matches_full_whitespace_collapse_tail() {
+    use super::activity::thinking_tail_preview;
+    for raw in [
+        "",
+        "hello   world\n\t你好  世界",
+        &format!("{}  tail_中文_marker", "alpha beta\n".repeat(120)),
+    ] {
+        let trimmed = raw.trim();
+        let expected_full = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expected: String =
+            expected_full.chars().skip(expected_full.chars().count().saturating_sub(400)).collect();
+        assert_eq!(thinking_tail_preview(trimmed, 400), expected);
+    }
+}

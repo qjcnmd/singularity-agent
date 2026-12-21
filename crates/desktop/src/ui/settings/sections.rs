@@ -8,7 +8,7 @@ use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
 use rune_kit::{Kit, TextInput};
 
-use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, X, lucide};
+use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, lucide};
 use crate::state::prefs::{
     AccentId, MESSAGE_FONT_SIZE_MAX, MESSAGE_FONT_SIZE_MIN, ModelPickerStyle, ThemeMode,
 };
@@ -17,22 +17,18 @@ use crate::theme::{
     RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, SETTINGS_MODAL_HEIGHT, SETTINGS_MODAL_WIDTH,
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
 };
+use crate::ui::primitives::{blurred_scrim, close_button, icon_button, vline};
 
 use super::mcp::{mcp_editor_dialog, mcp_section_view};
 use super::models::{discovered_models_dialog, model_editor_dialog, models_section_view};
 use super::skills_instructions::{instructions_section_view, skills_section_view};
 use super::widgets::{model_config_error_alert, page_frame};
 use super::{
-    SettingsAction, SettingsSection, SettingsUi, apply_modal_enter, apply_slide_y_enter, backdrop_alpha,
-    confirm_dialog_view, fast_anim, field_col, has_pending_model_mutation, lbl, primary_button,
-    settings_card, text_btn,
+    SettingsAction, SettingsSection, SettingsUi, apply_modal_enter, apply_slide_y_enter, confirm_dialog_view,
+    fast_anim, field_col, has_pending_model_mutation, lbl, primary_button, settings_card, text_btn,
 };
 
 /// Renders the centered Settings modal over a dimmed scrim, including nested confirmation/editor dialogs.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-)]
 pub fn settings_modal_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -128,23 +124,16 @@ pub fn settings_modal_view<S: 'static>(
         6.0,
     );
     let close_act = on_action.clone();
-    let close_btn = el()
-        .key("settings-close-btn")
-        .role("button")
-        .label("关闭设置")
-        .pin(None, Some(14.0), Some(16.0), None)
-        .size(30.0, 30.0)
-        .radius(RADIUS_SM)
-        .center()
-        .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
-        .hover_fill(tokens.soft_fill)
-        .opacity(if busy { 0.45 } else { 1.0 })
-        .on_press(move |s: &mut S| {
+    let close_btn =
+        close_button(30.0, 18.0, "关闭设置", tokens.ink_soft, tokens.soft_fill, move |s: &mut S| {
             if !busy {
                 close_act(s, SettingsAction::Close);
             }
         })
-        .child(lucide(&X, 18.0, tokens.ink_soft));
+        .key("settings-close-btn")
+        .pin(None, Some(14.0), Some(16.0), None)
+        .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
+        .opacity(if busy { 0.45 } else { 1.0 });
 
     let main = el()
         .grow(1.0)
@@ -168,27 +157,19 @@ pub fn settings_modal_view<S: 'static>(
             .clip_rounded(RADIUS_MODAL)
             .fill(tokens.canvas)
             .child(sidebar)
-            .child(el().w(1.0).h_full().fill(tokens.line))
+            .child(vline(tokens.line))
             .child(main),
         &tokens.shadows.floating,
     );
 
     let modal_p = ui.modal_enter.progress();
     let card = apply_modal_enter(card, modal_p);
-    let scrim_alpha = (71.0 * backdrop_alpha(modal_p)).round() as u8;
     let scrim_act = on_action.clone();
-    let mut overlay = el()
-        .key("settings-overlay")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgba_u8(20, 20, 30, scrim_alpha))
-        .backdrop_blur(rune::BackdropBlur::new(3.0))
-        .center()
-        .modal(true, move |s: &mut S| {
-            if !busy {
-                scrim_act(s, SettingsAction::Close);
-            }
-        })
-        .child(card);
+    let mut overlay = blurred_scrim("settings-overlay", modal_p, 3.0, card, move |s: &mut S| {
+        if !busy {
+            scrim_act(s, SettingsAction::Close);
+        }
+    });
 
     let sub_p = ui.sub_dialog_enter.progress();
     if let Some(ref mf) = ui.model_editor {
@@ -559,14 +540,16 @@ fn stepper_btn<S: 'static>(
     tokens: &ThemeTokens,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let b = el().role("button").label(label).size(26.0, 26.0).radius(RADIUS_SM).center().child(lucide(
-        ic,
-        13.0,
-        tokens.ink_soft,
-    ));
+    let icon_el = lucide(ic, 13.0, tokens.ink_soft);
     if disabled {
-        b.opacity(0.4)
+        el().role("button")
+            .label(label)
+            .size(26.0, 26.0)
+            .radius(RADIUS_SM)
+            .center()
+            .opacity(0.4)
+            .child(icon_el)
     } else {
-        b.cursor(Cursor::Pointer).hover_fill(tokens.soft_fill).on_press(on_press)
+        icon_button(26.0, RADIUS_SM, label, tokens.soft_fill, icon_el, on_press)
     }
 }

@@ -14,9 +14,10 @@ use std::f32::consts::PI;
 use rune::{Color, Cursor, Drag, El, Key, Phase, TextStyle, col, el, row, text};
 
 use crate::state::prefs::ModelPickerSky;
-use crate::theme::{ThemeTokens, color_mix_srgb, hex};
+use crate::theme::{ThemeTokens, color_mix_srgb, hex, shadow};
+use crate::ui::motion::clamp_dt;
 
-pub(super) use sky::{ScalarTween, shadow};
+pub(super) use sky::ScalarTween;
 use sky::{build_sky_scene, clamp01, knob_center_x, knob_el, tier_ratio};
 
 pub const EFFORT_TRACK_HEIGHT: f32 = 21.0;
@@ -129,11 +130,7 @@ impl EffortSliderState {
         if !open {
             return false;
         }
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.25)
-        } else {
-            0.0
-        };
+        let dt = clamp_dt(dt_sec);
         self.time_sec += dt;
 
         if self.reduced_motion {

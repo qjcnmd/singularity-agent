@@ -9,9 +9,10 @@ use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Kit, TextArea, TextInput};
 
-use crate::icons::{CHECK, CHEVRON_RIGHT, X, lucide};
+use crate::icons::{CHECK, lucide};
 use crate::state::models::{PROVIDER_PROTOCOL_LIST, provider_protocol_label};
-use crate::theme::{RADIUS_MD, RADIUS_MODAL, RADIUS_SM, ThemeTokens, apply_shadows};
+use crate::theme::{RADIUS_MD, RADIUS_MODAL, ThemeTokens, apply_shadows};
+use crate::ui::primitives::{blurred_scrim, close_button, dialog_footer, rotating_chevron, up_down_chevron};
 
 use super::{SettingsAction, danger_button, field_col, lbl, primary_button, secondary_button};
 
@@ -31,16 +32,7 @@ pub(crate) fn page_frame(title: &'static str, action: Option<El>, body: El, toke
 }
 
 pub(super) fn chevron(expanded: bool, size: f32, color: Color) -> El {
-    let angle = if expanded {
-        std::f32::consts::FRAC_PI_2
-    } else {
-        0.0
-    };
-    el().size(size, size)
-        .center()
-        .rotate(angle)
-        .rotate_motion(crate::ui::motion::smooth_anim())
-        .child(lucide(&CHEVRON_RIGHT, size, color))
+    rotating_chevron(expanded, size, color, 1.75, crate::ui::motion::smooth_anim())
 }
 
 pub(super) fn tab_pill<S: 'static>(
@@ -116,10 +108,6 @@ pub(super) struct DialogConfig<'a> {
     viewport_size: (f32, f32),
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-)]
 pub(super) fn dialog_shell_inner<S: 'static>(
     cfg: &DialogConfig<'_>,
     body: El,
@@ -140,16 +128,8 @@ pub(super) fn dialog_shell_inner<S: 'static>(
         .child(lbl(cfg.header_title, 15.5, 600.0, 20.0, tokens.ink).min_w(0.0).truncate());
     if cfg.show_close {
         header = header.child(el().grow(1.0)).child(
-            el().role("button")
-                .label("关闭对话框")
-                .size(28.0, 28.0)
-                .shrink_by(0.0)
-                .radius(RADIUS_SM)
-                .center()
-                .cursor(Cursor::Pointer)
-                .hover_fill(tokens.soft_fill)
-                .on_press(on_close.clone())
-                .child(lucide(&X, 16.0, tokens.ink_soft)),
+            close_button(28.0, 16.0, "关闭对话框", tokens.ink_soft, tokens.soft_fill, on_close.clone())
+                .shrink_by(0.0),
         );
     }
     let mut card = col().w(modal_w).max_h(modal_max_h).child(header).child(body);
@@ -165,14 +145,7 @@ pub(super) fn dialog_shell_inner<S: 'static>(
         &tokens.shadows.floating,
     );
     let modal = crate::ui::motion::apply_modal_enter(modal, cfg.enter_progress);
-    let scrim_alpha = (71.0 * crate::ui::motion::backdrop_alpha(cfg.enter_progress)).round() as u8;
-    el().key(cfg.key)
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgba_u8(20, 20, 30, scrim_alpha))
-        .backdrop_blur(rune::BackdropBlur::new(3.0))
-        .center()
-        .modal(true, on_close)
-        .child(modal)
+    blurred_scrim(cfg.key, cfg.enter_progress, 3.0, modal, on_close)
 }
 
 #[expect(
@@ -250,14 +223,7 @@ pub fn confirm_dialog_view<S: 'static>(
         .hover_fill(tokens.soft_fill_hover)
         .on_press(on_cancel.clone())
         .child(lbl("取消", 13.0, 400.0, 14.0, tokens.ink));
-    let footer = row()
-        .w_full()
-        .px(20.0)
-        .py(16.0)
-        .gap(8.0)
-        .child(el().grow(1.0))
-        .child(cancel_btn)
-        .child(confirm_btn);
+    let footer = dialog_footer(cancel_btn, confirm_btn);
     dialog_shell_inner(
         &DialogConfig {
             key: "confirm-dialog",
@@ -298,17 +264,7 @@ pub fn protocol_picker_view<S: 'static>(
         .on_press(on_toggle)
         .child(lbl(provider_protocol_label(value), 13.0, 400.0, 16.0, tokens.ink))
         .child(el().grow(1.0))
-        .child(
-            el().size(14.0, 14.0)
-                .center()
-                .rotate(if open {
-                    -std::f32::consts::FRAC_PI_2
-                } else {
-                    std::f32::consts::FRAC_PI_2
-                })
-                .rotate_motion(crate::ui::motion::smooth_anim())
-                .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
-        )
+        .child(up_down_chevron(open, 14.0, tokens.ink_faint, 1.75, crate::ui::motion::smooth_anim()))
 }
 
 #[expect(

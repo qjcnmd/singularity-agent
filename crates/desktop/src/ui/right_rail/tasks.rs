@@ -12,9 +12,11 @@ use crate::state::todos::{TodoItem, TodoStatus, todo_progress};
 use crate::state::{AppStore, origin_control, pending_key};
 use crate::theme::{RADIUS_PILL, ThemeTokens, color_mix_srgb};
 
+use crate::ui::primitives::{hline, lbl};
+
 use super::{
     FLOW_CYCLE_SEC, GLINT_CYCLE_SEC, RAIL_INNER_W, RightRailAction, RightRailUi, SHEEN_CYCLE_SEC,
-    accent_grad, chevron_glyph, hline, hover_tint, lbl, trough_color,
+    accent_grad, chevron_glyph, hover_tint, trough_color,
 };
 
 pub(super) fn todo_section<S: 'static>(
@@ -363,110 +365,78 @@ pub(super) fn background_tasks_section<S: 'static>(
                     ),
             );
         }
-        let plain = plain_command_output(&task.output);
-        let out_text = if plain.is_empty() {
-            format!("$ {}", task.command)
+        let expanded_body = if expanded {
+            let plain = plain_command_output(&task.output);
+            let out_text = if plain.is_empty() {
+                format!("$ {}", task.command)
+            } else {
+                format!("$ {}\n{plain}", task.command)
+            };
+            let copy_key = format!("bg-copy-{}", task.task_id);
+            let is_copied = ui.copied_key.as_deref() == Some(copy_key.as_str());
+            let (out_copy, act_cp) = (out_text.clone(), on_action.clone());
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(6.0)
+                .gap(4.0)
+                .child(hline(tokens.line))
+                .child(
+                    row().w_full().center_y().child(el().grow(1.0)).child(
+                        el().role("button")
+                            .size(22.0, 22.0)
+                            .radius(5.0)
+                            .hover_fill(tokens.soft_fill)
+                            .press_scale(0.94)
+                            .cursor(Cursor::Pointer)
+                            .center()
+                            .label(if is_copied { "已复制" } else { "复制输出" })
+                            .on_press(move |s: &mut S| {
+                                act_cp(
+                                    s,
+                                    RightRailAction::CopyTaskOutput {
+                                        key: copy_key.clone(),
+                                        text: out_copy.clone(),
+                                    },
+                                );
+                            })
+                            .child(if is_copied {
+                                crate::icons::check(12.0, tokens.positive, 2.0)
+                            } else {
+                                crate::icons::copy(12.0, tokens.ink_faint, 1.75)
+                            }),
+                    ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .py(4.0)
+                        .max_h(196.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .selection_group(true)
+                        .child(
+                            text(out_text)
+                                .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                                .color(tokens.ink_soft)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap_anywhere()
+                                .selectable(true),
+                        ),
+                )
         } else {
-            format!("$ {}\n{plain}", task.command)
+            el()
         };
-        let copy_key = format!("bg-copy-{}", task.task_id);
-        let is_copied = ui.copied_key.as_deref() == Some(copy_key.as_str());
-        let (out_copy, act_cp) = (out_text.clone(), on_action.clone());
         item = item.child(
             col()
                 .key(format!("bg-body-{}", task.task_id))
                 .w_full()
                 .min_w(0.0)
                 .animated_height_auto(expanded, crate::ui::motion::disclosure_anim())
-                .child(
-                    col()
-                        .w_full()
-                        .min_w(0.0)
-                        .px(6.0)
-                        .gap(4.0)
-                        .child(hline(tokens.line))
-                        .child(
-                            row().w_full().center_y().child(el().grow(1.0)).child(
-                                el().role("button")
-                                    .size(22.0, 22.0)
-                                    .radius(5.0)
-                                    .hover_fill(tokens.soft_fill)
-                                    .press_scale(0.94)
-                                    .cursor(Cursor::Pointer)
-                                    .center()
-                                    .label(if is_copied { "已复制" } else { "复制输出" })
-                                    .on_press(move |s: &mut S| {
-                                        act_cp(
-                                            s,
-                                            RightRailAction::CopyTaskOutput {
-                                                key: copy_key.clone(),
-                                                text: out_copy.clone(),
-                                            },
-                                        );
-                                    })
-                                    .child(if is_copied {
-                                        crate::icons::check(12.0, tokens.positive, 2.0)
-                                    } else {
-                                        crate::icons::copy(12.0, tokens.ink_faint, 1.75)
-                                    }),
-                            ),
-                        )
-                        .child(
-                            col()
-                                .w_full()
-                                .min_w(0.0)
-                                .py(4.0)
-                                .max_h(196.0)
-                                .scroll(ScrollSpec { stick_bottom: false })
-                                .selection_group(true)
-                                .child(
-                                    text(out_text)
-                                        .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
-                                        .color(tokens.ink_soft)
-                                        .w_full()
-                                        .min_w(0.0)
-                                        .wrap_anywhere()
-                                        .selectable(true),
-                                ),
-                        ),
-                ),
+                .child(expanded_body),
         );
         list = list.child(item);
     }
     col().w_full().px(12.0).py(9.0).gap(6.0).child(head).child(sky_rail).child(list)
-}
-
-/// Reusable plain checklist matching `TodoList.tsx`.
-pub fn todo_list_view(todos: &[TodoItem], tokens: &ThemeTokens) -> El {
-    if todos.is_empty() {
-        return el().px(8.0).py(6.0).child(lbl("暂无待办", 12.0, 400.0, 16.0, tokens.ink_faint));
-    }
-    let mut list = col().w_full().gap(2.0);
-    for item in todos {
-        let (done, active) = (item.status == TodoStatus::Completed, item.status == TodoStatus::InProgress);
-        let icon_el = el().size(15.0, 15.0).center().child(if done {
-            todo_check_icon(11.0, tokens.panel_sage)
-        } else {
-            el().size(11.0, 11.0)
-                .radius(5.5)
-                .border(1.25, if active { tokens.accent } else { tokens.ink_faint })
-        });
-        let fg = if active {
-            tokens.ink
-        } else if done {
-            tokens.ink_faint
-        } else {
-            tokens.ink_soft
-        };
-        let mut t = lbl(&item.content, 12.5, if active { 500.0 } else { 400.0 }, 18.5, fg)
-            .grow(1.0)
-            .min_w(0.0)
-            .wrap_anywhere();
-        if done {
-            t = t.strike(0, item.content.len(), Some(tokens.ink_faint.alpha(0.55)));
-        }
-        let r = row().w_full().px(7.0).py(5.0).gap(7.0).radius(8.0).center_y().child(icon_el).child(t);
-        list = list.child(if active { r.fill(tokens.soft_fill) } else { r });
-    }
-    list
 }

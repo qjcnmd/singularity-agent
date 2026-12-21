@@ -13,10 +13,11 @@ use crate::state::sync::{ContextUsageStats, ContextUsageTone, context_usage_stat
 use crate::state::workspace::{FileTab, split_path_name_dir};
 use crate::state::{AppStore, origin_session, pending_key};
 use crate::theme::{RADIUS_PILL, ThemeTokens, hex};
+use crate::ui::primitives::{changed_status_color, diff_counts_row, inline_error_retry_row, lbl};
 
 use super::{
     RAIL_INNER_W, RightRailAction, RightRailUi, accent_grad, capsule_button, chevron_glyph,
-    disclosure_toggle, format_approx_tokens, format_compact_diff, hover_tint, lbl, metric_cell, trough_color,
+    disclosure_toggle, format_approx_tokens, hover_tint, metric_cell, trough_color,
 };
 
 pub(super) fn run_section<S: 'static>(
@@ -179,19 +180,17 @@ pub(super) fn context_drawer<S: 'static>(
 ) -> El {
     let mut out = col().w_full().pt(4.0).gap(1.0);
     if let Some(err) = load_error {
-        return out.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(lbl(err, 11.0, 400.0, 15.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
-                .child(
-                    el().role("button")
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut S| on_action(s, RightRailAction::RetryContextLoad))
-                        .child(lbl("重试", 11.0, 500.0, 15.0, tokens.accent_ink)),
-                ),
-        );
+        return out.child(inline_error_retry_row(
+            err,
+            11.0,
+            15.0,
+            false,
+            "重试",
+            tokens,
+            move |s: &mut S| {
+                on_action(s, RightRailAction::RetryContextLoad);
+            },
+        ));
     }
     let enabled: Vec<&ContextModule> = modules.iter().filter(|m| m.enabled).collect();
     if enabled.is_empty() {
@@ -331,28 +330,11 @@ pub(super) fn changes_section<S: 'static>(
         tokens,
     ));
     if is_changes {
-        let mut diffs = row().gap(6.0).center_y();
-        if ta > 0 {
-            diffs = diffs.child(lbl(
-                format!("+{}", format_compact_diff(ta)),
-                16.0,
-                620.0,
-                20.0,
-                tokens.diff_added_ink,
-            ));
-        }
-        if td > 0 {
-            diffs = diffs.child(lbl(
-                format!("-{}", format_compact_diff(td)),
-                16.0,
-                620.0,
-                20.0,
-                tokens.diff_deleted_ink,
-            ));
-        }
-        if ta == 0 && td == 0 {
-            diffs = diffs.child(lbl("—", 16.0, 500.0, 20.0, tokens.ink_faint));
-        }
+        let diffs = if ta == 0 && td == 0 {
+            row().gap(6.0).center_y().child(lbl("—", 16.0, 500.0, 20.0, tokens.ink_faint))
+        } else {
+            diff_counts_row(ta, td, false, true, 16.0, 620.0, 20.0, 6.0, tokens)
+        };
         split = split.child(
             col()
                 .grow(1.0)
@@ -388,36 +370,16 @@ pub(super) fn changes_section<S: 'static>(
                     f.status == ChangedFileStatus::Deleted,
                 ))
                 .child(lbl(name, 11.5, 400.0, 15.0, tokens.ink_soft).grow(1.0).min_w(0.0).truncate());
-            if f.added > 0 {
-                item = item.child(lbl(
-                    format!("+{}", format_compact_diff(f.added)),
-                    11.0,
-                    450.0,
-                    12.0,
-                    tokens.diff_added_ink,
-                ));
-            }
-            if f.deleted > 0 {
-                item = item.child(lbl(
-                    format!("-{}", format_compact_diff(f.deleted)),
-                    11.0,
-                    450.0,
-                    12.0,
-                    tokens.diff_deleted_ink,
-                ));
-            }
-            if f.added == 0 && f.deleted == 0 {
-                let c = match f.status {
-                    ChangedFileStatus::Added => tokens.diff_added_ink,
-                    ChangedFileStatus::Deleted => tokens.diff_deleted_ink,
-                    ChangedFileStatus::Modified => tokens.ink_faint,
-                };
+            if f.added > 0 || f.deleted > 0 {
+                item = item
+                    .child(diff_counts_row(f.added, f.deleted, false, true, 11.0, 450.0, 12.0, 6.0, tokens));
+            } else {
                 item = item.child(lbl(
                     crate::ui::file_panel::changed_status_label(f.status),
                     10.5,
                     400.0,
                     12.0,
-                    c,
+                    changed_status_color(f.status, tokens),
                 ));
             }
             list = list.child(item);

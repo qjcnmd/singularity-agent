@@ -6,6 +6,8 @@
 
 use rune::{Color, El, Icon, TextStyle, el, icon, text};
 
+use crate::theme::hex;
+
 macro_rules! lucide_icon {
     ($const_name:ident, $fn_name:ident, $svg_name:expr, $body:expr) => {
         pub const $const_name: Icon = Icon::svg(
@@ -27,7 +29,7 @@ macro_rules! lucide_icon {
 
 /// Renders a static Lucide `Icon` at `size` points tinted with `color` and scaled stroke width.
 #[inline]
-pub fn render_lucide(ic: &'static Icon, size: f32, color: Color, stroke_width: f32) -> El {
+fn render_lucide(ic: &'static Icon, size: f32, color: Color, stroke_width: f32) -> El {
     let scale = if stroke_width.is_finite() && stroke_width > 0.0 {
         stroke_width / 2.0
     } else {
@@ -224,7 +226,6 @@ lucide_icon!(
     "sparkles",
     r#"<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>"#
 );
-lucide_icon!(SQUARE, square, "square", r#"<rect width="18" height="18" x="3" y="3" rx="2"/>"#);
 lucide_icon!(
     SQUARE_PEN,
     square_pen,
@@ -271,11 +272,6 @@ pub const TODO_CHECK: Icon = Icon::svg(
     r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.5l3.1 3 6.5-6.9"/></svg>"#,
 );
 
-pub const CTX_CHECK: Icon = Icon::svg(
-    "ctx-check",
-    r#"<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.2L5 8.5L9.5 3.6"/></svg>"#,
-);
-
 pub const STOP_SQUARE: Icon = Icon::svg(
     "stop-square",
     r#"<svg viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="2.5"/></svg>"#,
@@ -307,11 +303,6 @@ pub fn todo_check_icon(size: f32, color: Color) -> El {
 }
 
 #[inline]
-pub fn ctx_check_icon(size: f32, color: Color) -> El {
-    icon(&CTX_CHECK, size).color(color)
-}
-
-#[inline]
 pub fn stop_square_icon(size: f32, color: Color) -> El {
     icon(&STOP_SQUARE, size).color(color)
 }
@@ -319,10 +310,6 @@ pub fn stop_square_icon(size: f32, color: Color) -> El {
 // ---------------------------------------------------------------------------
 // File-type icon helper (apps/desktop/src/components/FileTypeIcon.tsx)
 // ---------------------------------------------------------------------------
-
-fn hex(s: &str) -> Color {
-    rune::color::hex(s).unwrap_or(Color::BLACK)
-}
 
 fn file_extension(path: &str) -> &str {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);

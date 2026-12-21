@@ -4,13 +4,14 @@
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
-use super::motion::{DUR_MENU, EnterAnim, apply_menu_enter};
+use super::motion::{DUR_MENU, EnterAnim, apply_menu_enter, clamp_dt};
+use super::primitives::{hline, menu_item, resolve_session_title};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{ContextUsageTone, context_usage_stats, running_task_count};
-use crate::state::workspace::{session_titles, workspace_key};
-use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb, hex};
+use crate::state::workspace::workspace_key;
+use crate::theme::{HEADER_HEIGHT, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb, hex};
 
 const RAIL_WIDTH: f32 = 24.0;
 const RAIL_HEIGHT: f32 = 2.0;
@@ -19,17 +20,9 @@ const MIN_NONZERO_FILL_WIDTH: f32 = 4.0;
 
 /// Ephemeral UI state owned by the host for the conversation header bar.
 #[derive(Clone, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat independent UI/persisted flags; nesting adds indirection"
-)]
 pub struct HeaderUi {
     pub menu_open: bool,
     pub status_hovered: bool,
-    /// Optional compact ellipsis button beside the status capsule (off by default to match reference video).
-    pub show_more_button: bool,
-    /// Optional compact drawer open state (shifts active status pill state).
-    pub compact_drawer_open: bool,
     pub menu_enter: EnterAnim,
     pub stream_time_sec: f32,
 }
@@ -39,8 +32,6 @@ impl Default for HeaderUi {
         Self {
             menu_open: false,
             status_hovered: false,
-            show_more_button: false,
-            compact_drawer_open: false,
             menu_enter: EnterAnim::settled(DUR_MENU),
             stream_time_sec: 0.0,
         }
@@ -55,12 +46,7 @@ impl HeaderUi {
     pub fn tick(&mut self, dt_sec: f64, is_running: bool) -> bool {
         let mut active = self.menu_enter.tick(dt_sec);
         if is_running {
-            let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-                (dt_sec as f32).min(0.25)
-            } else {
-                0.0
-            };
-            self.stream_time_sec = (self.stream_time_sec + dt) % 2.8;
+            self.stream_time_sec = (self.stream_time_sec + clamp_dt(dt_sec) as f32) % 2.8;
             active = true;
         }
         active
@@ -113,34 +99,15 @@ pub fn header_view<S: 'static>(
         h
     });
 
-    let file_panel_visible =
-        !store.file_tabs.tabs.is_empty() && !store.file_panel_hidden && !ui.compact_drawer_open;
-    let inspector_open = !file_panel_visible && !ui.compact_drawer_open && store.prefs.background_open;
-
-    let mut actions = row().gap(6.0).shrink_by(0.0).center_y();
-    if ui.show_more_button {
-        let toggle_menu = on_action.clone();
-        actions = actions.child(
-            el().key("header-menu-button")
-                .size(26.0, 26.0)
-                .radius(7.0)
-                .fill(if ui.menu_open {
-                    tokens.soft_fill_hover
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(tokens.surface_hover)
-                .cursor(Cursor::Pointer)
-                .focusable(true)
-                .role("button")
-                .label("更多操作")
-                .help("更多操作")
-                .center()
-                .on_press(move |s: &mut S| toggle_menu(s, HeaderAction::ToggleHeaderMenu))
-                .child(icons::ellipsis(15.0, tokens.ink_soft, 1.75)),
-        );
-    }
-    actions = actions.child(status_capsule_pill(store, tokens, ui, inspector_open, on_action));
+    let file_panel_visible = !store.file_tabs.tabs.is_empty() && !store.file_panel_hidden;
+    let inspector_open = !file_panel_visible && store.prefs.background_open;
+    let actions = row().gap(6.0).shrink_by(0.0).center_y().child(status_capsule_pill(
+        store,
+        tokens,
+        ui,
+        inspector_open,
+        on_action,
+    ));
 
     row()
         .key("conversation-header")
@@ -178,10 +145,11 @@ pub fn header_actions_menu<S: 'static>(
     } else {
         "展开状态面板"
     };
-    let status_item = menu_row(
+    let status_item = menu_item(
         "header-menu-status",
         status_label,
-        icons::layers(13.5, tokens.ink_soft, 1.7),
+        Some(icons::layers(13.5, tokens.ink_soft, 1.7)),
+        false,
         tokens,
         move |s: &mut S| {
             close_a(s, HeaderAction::CloseHeaderMenu);
@@ -191,10 +159,11 @@ pub fn header_actions_menu<S: 'static>(
 
     let close_b = on_action.clone();
     let act_b = on_action.clone();
-    let files_item = menu_row(
+    let files_item = menu_item(
         "header-menu-files",
         "文件与改动",
-        icons::file_text(13.5, tokens.ink_soft, 1.7),
+        Some(icons::file_text(13.5, tokens.ink_soft, 1.7)),
+        false,
         tokens,
         move |s: &mut S| {
             close_b(s, HeaderAction::CloseHeaderMenu);
@@ -204,10 +173,11 @@ pub fn header_actions_menu<S: 'static>(
 
     let close_c = on_action.clone();
     let act_c = on_action.clone();
-    let compact_item = menu_row(
+    let compact_item = menu_item(
         "header-menu-compact",
         "压缩上下文",
-        icons::fold_vertical(13.5, tokens.ink_soft, 1.7),
+        Some(icons::fold_vertical(13.5, tokens.ink_soft, 1.7)),
+        false,
         tokens,
         move |s: &mut S| {
             close_c(s, HeaderAction::CloseHeaderMenu);
@@ -222,14 +192,15 @@ pub fn header_actions_menu<S: 'static>(
     } else {
         "切换到深色外观"
     };
-    let theme_item = menu_row(
+    let theme_item = menu_item(
         "header-menu-theme",
         theme_label,
-        if tokens.dark {
+        Some(if tokens.dark {
             icons::sun(13.5, tokens.ink_soft, 1.7)
         } else {
             icons::moon(13.5, tokens.ink_soft, 1.7)
-        },
+        }),
+        false,
         tokens,
         move |s: &mut S| {
             close_d(s, HeaderAction::CloseHeaderMenu);
@@ -239,10 +210,11 @@ pub fn header_actions_menu<S: 'static>(
 
     let close_e = on_action.clone();
     let act_e = on_action.clone();
-    let settings_item = menu_row(
+    let settings_item = menu_item(
         "header-menu-settings",
         "设置",
-        icons::settings(13.5, tokens.ink_soft, 1.7),
+        Some(icons::settings(13.5, tokens.ink_soft, 1.7)),
+        false,
         tokens,
         move |s: &mut S| {
             close_e(s, HeaderAction::CloseHeaderMenu);
@@ -265,7 +237,7 @@ pub fn header_actions_menu<S: 'static>(
         .child(status_item)
         .child(files_item)
         .child(compact_item)
-        .child(el().w_full().h(1.0).my(2.0).fill(tokens.line))
+        .child(hline(tokens.line).my(2.0))
         .child(theme_item)
         .child(settings_item),
         ui.menu_enter.progress(),
@@ -398,45 +370,24 @@ fn status_capsule_pill<S: 'static>(
         .child(rail)
 }
 
-fn menu_row<S: 'static>(
-    key: &'static str,
-    label: &'static str,
-    icon_el: El,
-    tokens: &ThemeTokens,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(30.0)
-        .px(10.0)
-        .gap(8.0)
-        .radius(RADIUS_MD)
-        .fill(Color::TRANSPARENT)
-        .hover_fill(tokens.surface_hover)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .role("menuitem")
-        .label(label)
-        .center_y()
-        .on_press(on_press)
-        .child(icon_el)
-        .child(text(label).font(TextStyle::new(13.0, 400.0).lh(18.0)).color(tokens.ink))
-}
-
 fn resolve_header_title(store: &AppStore) -> Option<(String, Option<String>)> {
     let session_id = store.active_session_id()?;
     let ws_root = store.active_workspace();
     let sessions = ws_root.map_or(&[][..], |root| store.sessions_for_workspace(root));
-    let summary = sessions
-        .iter()
-        .find(|s| s.thread_id == session_id)
-        .or_else(|| store.sync.session.as_ref().map(|s| &s.summary))?;
-
-    let title = session_titles(sessions)
-        .get(&summary.thread_id)
-        .cloned()
-        .or_else(|| summary.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned))?;
+    let in_sessions = sessions.iter().find(|s| s.thread_id == session_id);
+    let title = match in_sessions {
+        Some(summary) => resolve_session_title(sessions, summary),
+        None => store
+            .sync
+            .session
+            .as_ref()?
+            .summary
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())?
+            .to_owned(),
+    };
 
     let ws_label = ws_root.and_then(|root| {
         store

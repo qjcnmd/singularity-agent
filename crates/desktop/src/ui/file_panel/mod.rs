@@ -9,14 +9,16 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{ChangedFile, ChangedFileStatus, TextDocument};
-use rune::{Color, Cursor, Drag, El, Key, Phase, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, El, Key, ScrollSpec, col, el, row};
 use rune_kit::Kit;
 use rune_kit::syntax::SyntaxSession;
 
-use super::motion::{DUR_DRAWER, disclosure_anim, ease_drawer};
-use crate::icons::{
-    CHECK, COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, X, file_type_icon_with_deleted, lucide,
+use super::motion::{DUR_DRAWER, DrawerTween, clear_expired_opt, disclosure_anim, next_expiry_delay};
+use super::primitives::{
+    ResizeHandleSpec, changed_status_color, close_button, diff_counts_row, dispatch_resize_drag, hline,
+    icon_button, inline_error_retry_row, lbl, resize_handle, toggle_set, vline,
 };
+use crate::icons::{CHECK, COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, file_type_icon_with_deleted, lucide};
 use crate::state::AppStore;
 use crate::state::workspace::{FileTab, normalize_path, path_extension, split_path_name_dir, workspace_key};
 use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens};
@@ -69,11 +71,7 @@ pub struct FilePanelUi {
     pub copied_key: Option<String>,
     pub copied_expires_at: Option<f64>,
     pub reduced_motion: bool,
-    last_open: Option<bool>,
-    slide_from: f32,
-    slide_to: f32,
-    slide_elapsed: f64,
-    slide_active: bool,
+    drawer: DrawerTween,
 }
 
 impl Default for FilePanelUi {
@@ -91,89 +89,29 @@ impl Default for FilePanelUi {
             copied_key: None,
             copied_expires_at: None,
             reduced_motion: false,
-            last_open: None,
-            slide_from: 0.0,
-            slide_to: 0.0,
-            slide_elapsed: DUR_DRAWER,
-            slide_active: false,
+            drawer: DrawerTween::new(DUR_DRAWER, 0.0),
         }
     }
 }
 
 impl FilePanelUi {
     pub fn tick(&mut self, dt_sec: f64, open: bool) -> bool {
-        let target = if open { 1.0 } else { 0.0 };
-        match self.last_open {
-            None => {
-                self.last_open = Some(open);
-                self.slide_from = target;
-                self.slide_to = target;
-                self.slide_elapsed = DUR_DRAWER;
-                self.slide_active = false;
-                return false;
-            }
-            Some(prev) if prev != open => {
-                self.last_open = Some(open);
-                self.slide_from = self.current_factor();
-                self.slide_to = target;
-                self.slide_elapsed = 0.0;
-                self.slide_active = true;
-            }
-            Some(_) => {}
-        }
-        if !self.slide_active {
-            return false;
-        }
-        if self.reduced_motion {
-            self.slide_from = self.slide_to;
-            self.slide_elapsed = DUR_DRAWER;
-            self.slide_active = false;
-            return true;
-        }
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.25)
-        } else {
-            0.0
-        };
-        self.slide_elapsed = (self.slide_elapsed + dt).min(DUR_DRAWER);
-        if self.slide_elapsed >= DUR_DRAWER {
-            self.slide_active = false;
-        }
-        true
-    }
-
-    fn current_factor(&self) -> f32 {
-        if !self.slide_active {
-            return self.slide_to;
-        }
-        let p = (self.slide_elapsed / DUR_DRAWER).clamp(0.0, 1.0);
-        self.slide_from + (self.slide_to - self.slide_from) * ease_drawer(p)
+        self.drawer.tick(dt_sec, open, if open { 1.0 } else { 0.0 }, self.reduced_motion)
     }
 
     pub fn slide_factor(&self, open: bool) -> f32 {
-        if self.last_open.is_none() {
-            if open { 1.0 } else { 0.0 }
-        } else {
-            self.current_factor()
-        }
+        self.drawer.value_or(if open { 1.0 } else { 0.0 })
     }
 
     pub fn is_visible(&self, open: bool) -> bool {
-        open || self.slide_active
+        open || self.drawer.is_active()
     }
 
     pub fn toggle_diff_file(&mut self, path: &str) {
-        if !self.expanded_diff_files.remove(path) {
-            self.expanded_diff_files.insert(path.to_owned());
-        }
+        toggle_set(&mut self.expanded_diff_files, path);
     }
     pub fn toggle_markdown_source(&mut self, tab_id: &str) {
-        if !self.markdown_source_tabs.remove(tab_id) {
-            self.markdown_source_tabs.insert(tab_id.to_owned());
-        }
-    }
-    pub fn expand_focus_path(&mut self, path: &str) {
-        self.expanded_diff_files.insert(path.to_owned());
+        toggle_set(&mut self.markdown_source_tabs, tab_id);
     }
     pub fn prune_tabs(&mut self, open_ids: &BTreeSet<String>) {
         self.markdown_source_tabs.retain(|id| open_ids.contains(id));
@@ -182,27 +120,13 @@ impl FilePanelUi {
         self.action_errors.retain(|id, _| open_ids.contains(id));
     }
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        if let Some(due) = self.copied_expires_at
-            && clock_sec >= due
-        {
-            self.copied_key = None;
-            self.copied_expires_at = None;
-            return true;
-        }
-        false
+        clear_expired_opt(&mut self.copied_key, &mut self.copied_expires_at, clock_sec)
     }
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        self.copied_expires_at
-            .map(|due| std::time::Duration::from_secs_f64((due - clock_sec).max(0.0)))
+        next_expiry_delay(&[self.copied_expires_at], clock_sec)
     }
 }
 
-pub(super) fn lbl(s: impl Into<String>, size: f32, weight: f32, lh: f32, color: Color) -> El {
-    text(s.into()).font(TextStyle::new(size, weight).lh(lh)).color(color)
-}
-pub(super) fn hline(color: Color) -> El {
-    el().w_full().h(1.0).fill(color)
-}
 pub(super) fn syntax_session(lang: Option<&str>, src: &str) -> Option<SyntaxSession> {
     (src.len() <= MAX_HIGHLIGHTED_BYTES && lang.is_some()).then(|| {
         let mut s = SyntaxSession::new(lang, src);
@@ -224,14 +148,7 @@ pub fn changed_status_label(status: ChangedFileStatus) -> &'static str {
     }
 }
 pub fn diff_counts_badge(added: u32, deleted: u32, show_zero: bool, tokens: &ThemeTokens) -> El {
-    let mut r = row().gap(5.0).center_y();
-    if show_zero || added > 0 {
-        r = r.child(lbl(format!("+{added}"), 12.0, 500.0, 14.0, tokens.diff_added_ink));
-    }
-    if show_zero || deleted > 0 {
-        r = r.child(lbl(format!("-{deleted}"), 12.0, 500.0, 14.0, tokens.diff_deleted_ink));
-    }
-    r
+    diff_counts_row(added, deleted, show_zero, false, 12.0, 500.0, 14.0, 5.0, tokens)
 }
 pub(super) fn small_icon_btn_color<S: 'static>(
     label: &'static str,
@@ -241,18 +158,10 @@ pub(super) fn small_icon_btn_color<S: 'static>(
     tokens: &ThemeTokens,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    el().role("button")
-        .label(label)
+    icon_button(26.0, RADIUS_SM, label, tokens.soft_fill, lucide(ic, size, color), on_press)
         .help(label)
-        .size(26.0, 26.0)
-        .radius(RADIUS_SM)
-        .center()
-        .cursor(Cursor::Pointer)
-        .hover_fill(tokens.soft_fill)
         .press_fill(tokens.soft_fill_hover)
         .press_scale(0.94)
-        .on_press(on_press)
-        .child(lucide(ic, size, color))
 }
 pub(super) fn small_icon_btn<S: 'static>(
     label: &'static str,
@@ -297,18 +206,11 @@ pub fn file_panel_view<S: 'static>(
         el().px(16.0).py(16.0).child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint))
     } else if let Some(err) = ui.tab_errors.get(active.id()) {
         let (tid, act) = (active.id().to_owned(), on_action.clone());
-        row()
-            .px(16.0)
-            .py(16.0)
-            .gap(8.0)
-            .center_y()
-            .child(lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
-            .child(
-                el().role("button")
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut S| act(s, FilePanelAction::RetryTab(tid.clone())))
-                    .child(lbl("重试", 12.0, 500.0, 16.0, tokens.accent_ink)),
-            )
+        inline_error_retry_row(err, 12.0, 16.0, false, "重试", tokens, move |s: &mut S| {
+            act(s, FilePanelAction::RetryTab(tid.clone()));
+        })
+        .px(16.0)
+        .py(16.0)
     } else {
         match active {
             FileTab::Changes { cwd, .. } => match store.workspace_changes.latest_changed_files(cwd) {
@@ -344,35 +246,18 @@ pub fn file_panel_view<S: 'static>(
     } else {
         panel_width
     };
-    let bar_color = if ui.resizing {
-        tokens.accent
-    } else {
-        crate::theme::color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.45)
-    };
-    let resize_bar = el()
-        .w(if ui.resizing { 3.0 } else { 2.0 })
-        .h_full()
-        .my(8.0)
-        .radius(2.0)
-        .fill(if ui.resizing {
-            bar_color
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(bar_color);
-    let drag_act = on_action.clone();
-    let key_act = on_action.clone();
-    let resize = el()
-        .key("file-panel-resize")
-        .absolute(0.0, 0.0)
-        .w(6.0)
-        .h_full()
-        .cursor(Cursor::ResizeEw)
-        .focusable(true)
-        .role("separator")
-        .label("调整文件栏宽度")
-        .center()
-        .on_key(move |s: &mut S, ev, _tx| match ev.key {
+    let (drag_act, key_act) = (on_action.clone(), on_action.clone());
+    let resize = resize_handle(
+        ResizeHandleSpec {
+            key: "file-panel-resize",
+            label: "调整文件栏宽度",
+            hit_width: 6.0,
+            offset_x: 0.0,
+            cursor: Cursor::ResizeEw,
+            resizing: ui.resizing,
+        },
+        tokens,
+        move |s: &mut S, key| match key {
             Key::Left => {
                 key_act(s, FilePanelAction::ResizeWidth(panel_width + 24.0));
                 true
@@ -382,13 +267,19 @@ pub fn file_panel_view<S: 'static>(
                 true
             }
             _ => false,
-        })
-        .on_drag(move |s: &mut S, d: &mut Drag, _tx| match d.phase {
-            Phase::Down => drag_act(s, FilePanelAction::SetResizing(true)),
-            Phase::Move => drag_act(s, FilePanelAction::ResizeWidth(start_w - d.dx)),
-            Phase::Up => drag_act(s, FilePanelAction::SetResizing(false)),
-        })
-        .child(resize_bar);
+        },
+        move |s: &mut S, d| {
+            dispatch_resize_drag(
+                s,
+                d,
+                start_w,
+                true,
+                |w| w,
+                |s, r| drag_act(s, FilePanelAction::SetResizing(r)),
+                |s, w| drag_act(s, FilePanelAction::ResizeWidth(w)),
+            );
+        },
+    );
     let panel = col()
         .grow(1.0)
         .min_w(0.0)
@@ -404,7 +295,7 @@ pub fn file_panel_view<S: 'static>(
         .fill(tokens.canvas)
         .role("complementary")
         .label("文件")
-        .child(row().w_full().h_full().child(el().w(1.0).h_full().fill(tokens.line)).child(panel))
+        .child(row().w_full().h_full().child(vline(tokens.line)).child(panel))
         .child(resize)
 }
 
@@ -458,18 +349,12 @@ pub(super) fn tab_bar_view<S: 'static>(
                 )
                 .truncate(),
             );
-        let close = el()
-            .role("button")
-            .label("关闭标签")
-            .size(20.0, 20.0)
+        let close =
+            close_button(20.0, 13.0, "关闭标签", tokens.ink_faint, tokens.surface_hover, move |s| {
+                act_c(s, FilePanelAction::CloseTab(tid_c.clone()));
+            })
             .shrink_by(0.0)
-            .mr(4.0)
-            .radius(RADIUS_SM)
-            .center()
-            .cursor(Cursor::Pointer)
-            .hover_fill(tokens.surface_hover)
-            .on_press(move |s: &mut S| act_c(s, FilePanelAction::CloseTab(tid_c.clone())))
-            .child(lucide(&X, 13.0, tokens.ink_faint));
+            .mr(4.0);
         tabs = tabs.child(
             row()
                 .key(format!("file-tab-{}", tab.id()))
@@ -498,16 +383,10 @@ pub(super) fn tab_bar_view<S: 'static>(
         .fill(tokens.canvas)
         .child(tabs)
         .child(
-            el().key("file-panel-close")
-                .role("button")
-                .label("收起文件栏")
-                .size(28.0, 28.0)
-                .radius(RADIUS_SM)
-                .center()
-                .cursor(Cursor::Pointer)
-                .hover_fill(tokens.soft_fill)
-                .on_press(move |s: &mut S| on_action(s, FilePanelAction::HidePanel))
-                .child(lucide(&X, 15.0, tokens.ink_soft)),
+            close_button(28.0, 15.0, "收起文件栏", tokens.ink_soft, tokens.soft_fill, move |s| {
+                on_action(s, FilePanelAction::HidePanel);
+            })
+            .key("file-panel-close"),
         )
 }
 
@@ -644,12 +523,13 @@ pub(super) fn changed_files_body<S: 'static>(
         let stats = if file.added > 0 || file.deleted > 0 {
             diff_counts_badge(file.added, file.deleted, false, tokens)
         } else {
-            let c = match file.status {
-                ChangedFileStatus::Added => tokens.diff_added_ink,
-                ChangedFileStatus::Deleted => tokens.diff_deleted_ink,
-                ChangedFileStatus::Modified => tokens.ink_faint,
-            };
-            lbl(changed_status_label(file.status), 11.0, 400.0, 14.0, c)
+            lbl(
+                changed_status_label(file.status),
+                11.0,
+                400.0,
+                14.0,
+                changed_status_color(file.status, tokens),
+            )
         };
         let mut card = col().w_full().min_w(0.0).child(
             row()
@@ -711,25 +591,11 @@ pub(super) fn changed_files_body<S: 'static>(
             } else if let Some(err) = ui.diff_errors.get(&file.path) {
                 let (rc, rp, ra) = (cwd.to_owned(), file.path.clone(), on_action.clone());
                 card = card.child(
-                    row()
-                        .px(16.0)
-                        .py(10.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap_anywhere(),
-                        )
-                        .child(
-                            el().role("button")
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut S| {
-                                    ra(s, FilePanelAction::RetryDiff { cwd: rc.clone(), path: rp.clone() });
-                                })
-                                .child(lbl("重试", 12.0, 500.0, 16.0, tokens.accent_ink)),
-                        ),
+                    inline_error_retry_row(err, 12.0, 16.0, false, "重试", tokens, move |s: &mut S| {
+                        ra(s, FilePanelAction::RetryDiff { cwd: rc.clone(), path: rp.clone() });
+                    })
+                    .px(16.0)
+                    .py(10.0),
                 );
             } else {
                 card = card.child(el().px(16.0).py(10.0).child(lbl(

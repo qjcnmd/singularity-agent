@@ -18,7 +18,7 @@ use protocol::{
     McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderApiProtocol, RedactedProvider,
     SkillMetadata,
 };
-use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, text};
+use rune::{Color, Cursor, El, TextEdit, col, el};
 
 use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
@@ -28,8 +28,10 @@ use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_s
 
 use super::motion::{
     DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, apply_modal_enter, apply_slide_y_enter,
-    backdrop_alpha, fast_anim,
+    clamp_dt, clear_expired_bool, fast_anim, next_expiry_delay,
 };
+use super::primitives::toggle_set;
+pub(crate) use super::primitives::{hline, lbl};
 
 pub use sections::settings_modal_view;
 pub use widgets::{confirm_dialog_view, dialog_shell, protocol_picker_view};
@@ -74,16 +76,6 @@ impl SettingsSection {
             Self::Instructions => 3,
             Self::Skills => 4,
             Self::Mcp => 5,
-        }
-    }
-
-    pub const fn from_store_tab(tab: SettingsTab) -> Self {
-        match tab {
-            SettingsTab::General => Self::Appearance,
-            SettingsTab::Providers => Self::Models,
-            SettingsTab::Mcp => Self::Mcp,
-            SettingsTab::Skills => Self::Skills,
-            SettingsTab::Instructions => Self::Instructions,
         }
     }
 
@@ -342,7 +334,6 @@ pub struct SettingsUi {
     pub mcp_expanded_id: Option<String>,
     pub mcp_editor: Option<McpFormState>,
     pub mcp_confirm_remove: Option<McpServerInput>,
-    pub mcp_loading: bool,
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
@@ -394,7 +385,6 @@ impl Default for SettingsUi {
             mcp_expanded_id: None,
             mcp_editor: None,
             mcp_confirm_remove: None,
-            mcp_loading: false,
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
@@ -444,24 +434,14 @@ impl SettingsUi {
         active |= self.instructions_enter.tick_with_reduced(dt, rm);
         active |= self.sub_dialog_enter.tick_with_reduced(dt, rm);
         if self.instructions_saved_timer > 0.0 {
-            let step = if dt.is_finite() && dt > 0.0 {
-                dt.min(0.25)
-            } else {
-                0.0
-            };
-            self.instructions_saved_timer = (self.instructions_saved_timer - step).max(0.0);
+            self.instructions_saved_timer = (self.instructions_saved_timer - clamp_dt(dt)).max(0.0);
             if self.instructions_saved_timer == 0.0 {
                 self.instructions_saved = false;
             }
             active = true;
         }
         if self.skill_loading && !rm {
-            let step = if dt.is_finite() && dt > 0.0 {
-                (dt as f32).min(0.25)
-            } else {
-                0.0
-            };
-            self.skill_spin_sec = (self.skill_spin_sec + step) % 0.8;
+            self.skill_spin_sec = (self.skill_spin_sec + clamp_dt(dt) as f32) % 0.8;
             active = true;
         } else {
             self.skill_spin_sec = 0.0;
@@ -470,23 +450,11 @@ impl SettingsUi {
     }
 
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        if let Some(due) = self.web_search_saved_expires_at
-            && clock_sec >= due
-        {
-            self.web_search_saved = false;
-            self.web_search_saved_expires_at = None;
-            return true;
-        }
-        false
+        clear_expired_bool(&mut self.web_search_saved, &mut self.web_search_saved_expires_at, clock_sec)
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        [self.web_search_saved_expires_at, self.mcp_poll_next_at]
-            .into_iter()
-            .flatten()
-            .map(|due| (due - clock_sec).max(0.0))
-            .reduce(f64::min)
-            .map(std::time::Duration::from_secs_f64)
+        next_expiry_delay(&[self.web_search_saved_expires_at, self.mcp_poll_next_at], clock_sec)
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
@@ -518,9 +486,7 @@ impl SettingsUi {
     }
 
     pub fn toggle_discovered(&mut self, model_id: &str) {
-        if !self.discovered_picked.remove(model_id) {
-            self.discovered_picked.insert(model_id.to_owned());
-        }
+        toggle_set(&mut self.discovered_picked, model_id);
     }
 
     pub fn adopt_discovered(&mut self) {
@@ -562,12 +528,6 @@ pub(crate) fn format_model_summary(m: &ModelConfigurationInput) -> String {
 }
 
 // Shared compact primitives reused by `settings_tabs.rs`.
-pub(crate) fn lbl(s: impl Into<String>, size: f32, weight: f32, lh: f32, color: Color) -> El {
-    text(s.into()).font(TextStyle::new(size, weight).lh(lh)).color(color)
-}
-pub(crate) fn hline(color: Color) -> El {
-    el().w_full().h(1.0).fill(color)
-}
 pub(crate) fn field_col(label: &'static str, control: El, tokens: &ThemeTokens) -> El {
     col()
         .w_full()
@@ -596,6 +556,20 @@ pub(crate) fn text_btn<S: 'static>(
     } else {
         el_btn.cursor(Cursor::Pointer).hover_fill(hover).on_press(on_press)
     }
+}
+pub(crate) fn settings_error_retry<S: 'static>(
+    error: &str,
+    retry_label: &'static str,
+    tokens: &ThemeTokens,
+    on_retry: impl Fn(&mut S) + 'static,
+) -> El {
+    rune::row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
+        .child(text_btn(retry_label, tokens.accent_ink, tokens.soft_fill, false, on_retry).shrink_by(0.0))
 }
 pub(crate) fn settings_card(rows: Vec<El>, tokens: &ThemeTokens) -> El {
     let mut card = col().w_full();

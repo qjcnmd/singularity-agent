@@ -11,12 +11,13 @@ use protocol::{ModelConfigurationInput, ProviderApiProtocol, RedactedProvider};
 use rune::{Cursor, El, ScrollSpec, col, el, row};
 use rune_kit::{Checkbox, Kit};
 
-use crate::icons::{PLUS, TRASH_2, X, lucide};
+use crate::icons::{PLUS, TRASH_2, lucide};
 use crate::state::models::{
     provider_protocol_label, provider_supports_thinking_toggle, reasoning_options_for,
 };
 use crate::state::{AppStore, origin_save_provider};
 use crate::theme::{RADIUS_PILL, RADIUS_SM, ThemeTokens};
+use crate::ui::primitives::{close_button, dialog_body_max_h, dialog_footer, icon_button};
 
 use super::{
     ModelFormState, ProviderFormState, SettingsAction, SettingsUi, field_col, format_model_summary, hline,
@@ -157,17 +158,14 @@ pub(super) fn provider_row_view<S: 'static>(
     )));
     if expanded {
         let (rm, rm_act) = (p.clone(), on_action.clone());
-        head = head.child(
-            el().role("button")
-                .label("删除提供方")
-                .size(28.0, 28.0)
-                .radius(RADIUS_SM)
-                .center()
-                .cursor(Cursor::Pointer)
-                .hover_fill(tokens.danger_soft)
-                .on_press(move |s: &mut S| rm_act(s, SettingsAction::RequestRemoveProvider(rm.clone())))
-                .child(lucide(&TRASH_2, 14.5, tokens.danger)),
-        );
+        head = head.child(icon_button(
+            28.0,
+            RADIUS_SM,
+            "删除提供方",
+            tokens.danger_soft,
+            lucide(&TRASH_2, 14.5, tokens.danger),
+            move |s: &mut S| rm_act(s, SettingsAction::RequestRemoveProvider(rm.clone())),
+        ));
     }
     let body = if expanded && let Some(ref form) = ui.provider_editor {
         provider_editor_view(form, store, tokens, kit, ui, on_action, on_ui)
@@ -302,21 +300,21 @@ pub(super) fn provider_editor_view<S: 'static>(
                         e_act(s, SettingsAction::EditModel(idx));
                     }))
                     .child(
-                        el().role("button")
-                            .label("删除模型")
-                            .size(26.0, 26.0)
-                            .shrink_by(0.0)
-                            .radius(RADIUS_SM)
-                            .center()
-                            .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
-                            .opacity(if busy { 0.45 } else { 1.0 })
-                            .hover_fill(tokens.danger_soft)
-                            .on_press(move |s: &mut S| {
+                        close_button(
+                            26.0,
+                            14.0,
+                            "删除模型",
+                            tokens.danger,
+                            tokens.danger_soft,
+                            move |s: &mut S| {
                                 if !busy {
                                     r_act(s, SettingsAction::RemoveModel(idx));
                                 }
-                            })
-                            .child(lucide(&X, 14.0, tokens.danger)),
+                            },
+                        )
+                        .shrink_by(0.0)
+                        .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
+                        .opacity(if busy { 0.45 } else { 1.0 }),
                     ),
             );
             if !provider_supports_thinking_toggle(form.protocol)
@@ -463,20 +461,12 @@ pub(crate) fn model_editor_dialog<S: 'static>(
     if let Some(ref err) = form.error {
         body = body.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
-    let body_max_h = (560.0_f32.min((viewport_size.1 - 48.0).max(240.0)) - 120.0).max(140.0);
+    let body_max_h = dialog_body_max_h(viewport_size.1);
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
-    let footer = row()
-        .w_full()
-        .px(20.0)
-        .py(16.0)
-        .gap(8.0)
-        .child(el().grow(1.0))
-        .child(secondary_button("取消", false, tokens, move |s| {
-            ca(s, SettingsAction::CloseModelEditor);
-        }))
-        .child(primary_button("确定", !can_save, tokens, move |s| {
-            ok(s, SettingsAction::ConfirmModelEditor);
-        }));
+    let footer = dialog_footer(
+        secondary_button("取消", false, tokens, move |s| ca(s, SettingsAction::CloseModelEditor)),
+        primary_button("确定", !can_save, tokens, move |s| ok(s, SettingsAction::ConfirmModelEditor)),
+    );
     dialog_shell(
         "model-editor-dialog",
         520.0,
@@ -531,20 +521,14 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
         }
         list = list.child(r);
     }
-    let list_max_h = (560.0_f32.min((viewport_size.1 - 48.0).max(240.0)) - 120.0).max(140.0);
+    let list_max_h = dialog_body_max_h(viewport_size.1);
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
-    let footer = row()
-        .w_full()
-        .px(20.0)
-        .py(16.0)
-        .gap(8.0)
-        .child(el().grow(1.0))
-        .child(secondary_button("取消", false, tokens, move |s| {
-            ca(s, SettingsAction::CloseDiscoveredModels);
-        }))
-        .child(primary_button("添加模型", picked.is_empty(), tokens, move |s| {
+    let footer = dialog_footer(
+        secondary_button("取消", false, tokens, move |s| ca(s, SettingsAction::CloseDiscoveredModels)),
+        primary_button("添加模型", picked.is_empty(), tokens, move |s| {
             ok(s, SettingsAction::AdoptDiscoveredModels);
-        }));
+        }),
+    );
     dialog_shell(
         "discovered-models-dialog",
         520.0,

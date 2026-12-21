@@ -16,6 +16,7 @@ use crate::state::AppStore;
 use crate::theme::{
     FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_MODAL, ThemeTokens, apply_shadows, build_markdown_style,
 };
+use crate::ui::primitives::icon_button;
 
 pub const MIN_SCALE: f32 = 0.2;
 pub const MAX_SCALE: f32 = 8.0;
@@ -212,26 +213,29 @@ fn control_btn<S: 'static>(
     on_action: &DiagramCb<S>,
 ) -> El {
     let (cb_h, cb_p) = (std::rc::Rc::clone(on_action), std::rc::Rc::clone(on_action));
-    el().key(key)
-        .size(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE)
-        .radius(RADIUS_LG - 3.0)
-        .continuous_corners()
-        .fill(if hovered {
+    icon_button(
+        TOOLBAR_BUTTON_SIZE,
+        RADIUS_LG - 3.0,
+        label,
+        if hovered {
             tokens.soft_fill
         } else {
             Color::TRANSPARENT
-        })
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .role("button")
-        .label(label)
-        .help(label)
-        .center()
-        .on_hover_change(move |s: &mut S, inside: bool, _| {
-            cb_h(s, DiagramViewerAction::HoverControl(inside.then_some(control)));
-        })
-        .on_press(move |s: &mut S| cb_p(s, action.clone()))
-        .child(icon_el)
+        },
+        icon_el,
+        move |s: &mut S| cb_p(s, action.clone()),
+    )
+    .key(key)
+    .continuous_corners()
+    .fill(if hovered {
+        tokens.soft_fill
+    } else {
+        Color::TRANSPARENT
+    })
+    .help(label)
+    .on_hover_change(move |s: &mut S, inside: bool, _| {
+        cb_h(s, DiagramViewerAction::HoverControl(inside.then_some(control)));
+    })
 }
 
 /// Renders the Mermaid diagram lightbox overlay when `ui.open` is `true`.

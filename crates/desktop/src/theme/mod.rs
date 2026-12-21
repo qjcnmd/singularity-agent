@@ -25,12 +25,9 @@ pub const SPRING_DISCLOSURE: Spring = Spring::new(0.192, 0.0);
 pub const DUR_FAST: f32 = 0.14;
 pub const DUR_SMOOTH: f32 = 0.22;
 pub const DUR_SPRING: f32 = 0.24;
-pub const DUR_TOOLTIP: f32 = 0.12;
 
 /// `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`.
 pub const EASE_OUT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
-/// `--panel-ease: cubic-bezier(0.22, 1, 0.36, 1)`.
-pub const EASE_PANEL: Easing = Easing::cubic(0.22, 1.0, 0.36, 1.0);
 
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_MD: f32 = 8.0;
@@ -43,8 +40,6 @@ pub const RADIUS_COMPOSER: f32 = 20.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
 pub const HEADER_HEIGHT: f32 = 48.0;
-pub const SIDEBAR_DEFAULT_WIDTH: f32 = 268.0;
-pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub const CONVERSATION_MAX_WIDTH: f32 = 820.0;
 pub const INSPECTOR_WIDTH: f32 = 276.0;
 pub const MODEL_PICKER_WIDTH: f32 = 244.0;
@@ -55,16 +50,6 @@ pub const SETTINGS_SIDEBAR_WIDTH: f32 = 184.0;
 pub const FONT_SIZE_MESSAGE: f32 = 14.0;
 pub const FONT_SIZE_BLOCK: f32 = 13.0;
 pub const FONT_SIZE_META: f32 = 12.0;
-
-pub const FONT_SANS_FAMILIES: [&str; 5] = [
-    "Segoe UI Variable",
-    "Segoe UI",
-    "Noto Sans SC",
-    "Microsoft YaHei UI",
-    "sans-serif",
-];
-pub const FONT_MONO_FAMILIES: [&str; 5] =
-    ["Cascadia Mono", "Cascadia Code", "Consolas", "Menlo", "monospace"];
 
 // ---------------------------------------------------------------------------
 // Accent palette (apps/desktop/src/bubbleColors.ts)
@@ -166,12 +151,8 @@ impl AccentId {
         &ACCENT_SPECS[self as usize]
     }
 
-    pub fn from_id(id: &str) -> Self {
-        Self::ALL.into_iter().find(|a| a.id() == id).unwrap_or(Self::Blue)
-    }
-
     pub fn resolve(value: Option<&str>) -> Self {
-        value.map(Self::from_id).unwrap_or_default()
+        value.and_then(|id| Self::ALL.into_iter().find(|a| a.id() == id)).unwrap_or_default()
     }
 
     pub const fn id(self) -> &'static str {
@@ -235,26 +216,16 @@ pub fn color_mix_srgb(a: Color, b: Color, weight_a: f32) -> Color {
     }
 }
 
+pub const fn shadow(y: f32, blur: f32, spread: f32, color: Color, inset: bool) -> Shadow {
+    Shadow { x: 0.0, y, blur, spread, color, inset }
+}
+
 const fn sh(y: f32, blur: f32, spread: f32, color: Color) -> Shadow {
-    Shadow {
-        x: 0.0,
-        y,
-        blur,
-        spread,
-        color,
-        inset: false,
-    }
+    shadow(y, blur, spread, color, false)
 }
 
 const fn inset_sh(y: f32, spread: f32, color: Color) -> Shadow {
-    Shadow {
-        x: 0.0,
-        y,
-        blur: 0.0,
-        spread,
-        color,
-        inset: true,
-    }
+    shadow(y, 0.0, spread, color, true)
 }
 
 /// Applies CSS-ordered box-shadow layers (first layer paints on top, reversing for Rune's
@@ -423,8 +394,6 @@ pub struct ThemeTokens {
     // Glass & overlay chrome
     pub glass_bg: Color,
     pub glass_border: Color,
-    pub glass_highlight: Color,
-    pub glass_inner_ring: Color,
     pub glass_hover: Color,
     pub mermaid_line: Color,
     pub backdrop_scrim: Color,
@@ -509,8 +478,6 @@ impl ThemeTokens {
             annotation_flash_bg: Color::TRANSPARENT,
             glass_bg: pick_a(Color::WHITE.alpha(0.73), Color::srgba_u8(28, 30, 40, 184)),
             glass_border: pick_a(Color::srgba_u8(15, 23, 42, 23), Color::BLACK.alpha(0.40)),
-            glass_highlight: pick_a(Color::WHITE.alpha(0.90), Color::WHITE.alpha(0.16)),
-            glass_inner_ring: pick_a(Color::WHITE.alpha(0.48), Color::WHITE.alpha(0.07)),
             glass_hover: pick_a(Color::srgba_u8(15, 23, 42, 11), Color::WHITE.alpha(0.065)),
             mermaid_line: pick("#8e8e93", "#98989d"),
             backdrop_scrim: Color::srgba_u8(20, 20, 30, 71),

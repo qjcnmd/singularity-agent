@@ -9,10 +9,10 @@ use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 
 use rune::shape::{Gradient, LineCap, Path};
-use rune::{Color, El, Shadow, Shape, el};
+use rune::{Color, El, Shape, el};
 
 use crate::state::prefs::ModelPickerSky;
-use crate::theme::{apply_shadows, hex};
+use crate::theme::{apply_shadows, hex, shadow};
 
 use super::{
     DUR_FAR, DUR_NEAR, DUR_STARS_FAR, DUR_STARS_NEAR, DUR_TWINKLE, EFFORT_SLIDER_HEIGHT, EFFORT_TRACK_HEIGHT,
@@ -75,10 +75,6 @@ pub(super) fn star_field<const N: usize>(
         size: if i % sm == 0 { sb } else { ss },
         delay: -(i as f64 * ds),
     })
-}
-
-pub(crate) const fn shadow(y: f32, blur: f32, spread: f32, color: Color, inset: bool) -> Shadow {
-    Shadow { x: 0.0, y, blur, spread, color, inset }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

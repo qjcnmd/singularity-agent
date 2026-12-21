@@ -7,12 +7,13 @@ use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
 
 use crate::icons;
 use crate::state::AppStore;
-use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
+use crate::state::copy::workspace_name;
 use crate::state::sync::{LiveSessionState, session_state_badge};
-use crate::state::workspace::{session_titles, workspace_key};
+use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_LG, RADIUS_MD, ThemeTokens, apply_shadows};
+use crate::ui::primitives::{lbl, resolve_session_title};
 
-use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, lbl, nav_row, smooth_anim};
+use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row, smooth_anim};
 
 pub(super) fn workspace_section<S: 'static>(
     store: &AppStore,
@@ -53,7 +54,6 @@ pub(super) fn workspace_section<S: 'static>(
     for (ws_idx, workspace) in store.workspaces().iter().enumerate() {
         let root = workspace_key(&workspace.root);
         let sessions = store.sessions_for_workspace(&root);
-        let titles = session_titles(sessions);
         let expanded = !store.prefs.sidebar_view.collapsed.iter().any(|k| k == &root);
         let ws_selected = store.prefs.selected_workspace_root.as_deref() == Some(root.as_str())
             && store.active_session_id().is_none();
@@ -79,7 +79,7 @@ pub(super) fn workspace_section<S: 'static>(
                 && visible.iter().any(|s| store.active_session_id() == Some(s.thread_id.as_str()));
             let mut sc = col().w_full().py(2.0).gap(2.0);
             for session in visible {
-                let title = titles.get(&session.thread_id).map(String::as_str).unwrap_or(NEW_TASK_TITLE);
+                let title = resolve_session_title(sessions, session);
                 let sel = store.active_session_id() == Some(session.thread_id.as_str());
                 let (live, unread) = (
                     store.sync.live_sessions.get(&session.thread_id),
@@ -87,7 +87,7 @@ pub(super) fn workspace_section<S: 'static>(
                 );
                 sc = sc.child(session_row(
                     session,
-                    title,
+                    &title,
                     sel,
                     slider_active,
                     live,
@@ -400,39 +400,6 @@ pub(super) fn sidebar_footer<S: 'static>(
         .child(theme_btn)
 }
 
-pub(super) fn menu_item<S: 'static>(
-    key: &'static str,
-    label: &'static str,
-    icon_el: El,
-    danger: bool,
-    tokens: &ThemeTokens,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let hover = if danger {
-        tokens.danger_soft
-    } else {
-        tokens.surface_hover
-    };
-    let color = if danger { tokens.danger } else { tokens.ink };
-    row()
-        .key(key)
-        .w_full()
-        .h(30.0)
-        .px(10.0)
-        .gap(8.0)
-        .radius(RADIUS_MD)
-        .fill(Color::TRANSPARENT)
-        .hover_fill(hover)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .role("menuitem")
-        .label(label)
-        .center_y()
-        .on_press(on_press)
-        .child(icon_el)
-        .child(lbl(label, 13.0, 400.0, 18.0, color))
-}
-
 pub(crate) fn current_epoch_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -450,9 +417,10 @@ pub(super) fn relative_time(iso: &str, now_secs: i64) -> String {
         format!("{}小时", elapsed / 3_600)
     } else if elapsed < 7 * 86_400 {
         format!("{}天", elapsed / 86_400)
+    } else if let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(then_secs) {
+        format!("{}月{}日", u8::from(dt.month()), dt.day())
     } else {
-        let (_, m, d) = civil_from_days(then_secs.div_euclid(86_400));
-        format!("{m}月{d}日")
+        String::new()
     }
 }
 
@@ -462,35 +430,13 @@ pub(super) fn parse_iso8601_utc(s: &str) -> Option<i64> {
     }
     let (date_part, rest) = s.trim().split_once('T')?;
     let mut di = date_part.split('-');
-    let (y, m, d): (i64, u32, u32) =
+    let (y, m, d): (i32, u8, u8) =
         (di.next()?.parse().ok()?, di.next()?.parse().ok()?, di.next()?.parse().ok()?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
+    let date = time::Date::from_calendar_date(y, time::Month::try_from(m).ok()?, d).ok()?;
     let tcore = rest.trim_end_matches('Z').split(['+', '-']).next().unwrap_or("");
     let mut ti = tcore.split('.').next().unwrap_or(tcore).split(':');
-    let (h, min, sec): (i64, i64, i64) =
+    let (h, min, sec): (u8, u8, u8) =
         (ti.next()?.parse().ok()?, ti.next()?.parse().ok()?, ti.next().unwrap_or("0").parse().ok()?);
-    Some(days_from_civil(y, m, d) * 86_400 + h * 3_600 + min * 60 + sec)
-}
-
-pub(super) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let (m, d) = (u64::from(month), u64::from(day));
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468
-}
-
-pub(super) fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
-    (yoe as i64 + era * 400 + i64::from(m <= 2), m, d)
+    let t = time::Time::from_hms(h, min, sec).ok()?;
+    Some(date.with_time(t).assume_utc().unix_timestamp())
 }

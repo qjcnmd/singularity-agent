@@ -8,17 +8,15 @@ use std::rc::Rc;
 
 use protocol::MessageAnnotation;
 use rune::{
-    Color, Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow, col, el, row, text,
-    text_input,
+    Color, Cursor, El, Key, KeyEvent, TextEdit, TextStyle, Tx, auto_grow, col, el, row, text, text_input,
 };
 use rune_kit::{Kit, math};
 
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::annotations::{AnnotationJumpTarget, DraftAnnotation};
-use crate::theme::{
-    FONT_SIZE_META, RADIUS_LG, RADIUS_MD, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb,
-};
+use crate::theme::{FONT_SIZE_META, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::ui::primitives::rotating_chevron;
 
 use super::{
     AnnCb, AnnotationEditorMode, AnnotationsAction, AnnotationsUi, POPOVER_EDITOR_WIDTH, POPOVER_SAFE_TOP,
@@ -102,15 +100,7 @@ pub(super) fn index_chip(index: usize, tokens: &ThemeTokens) -> El {
 }
 
 pub(super) fn chevron(expanded: bool, tokens: &ThemeTokens) -> El {
-    el().size(12.0, 12.0)
-        .center()
-        .rotate(if expanded {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.0
-        })
-        .rotate_motion(crate::ui::motion::smooth_anim())
-        .child(icons::chevron_right(12.0, tokens.ink_soft, 1.8))
+    rotating_chevron(expanded, 12.0, tokens.ink_soft, 1.8, crate::ui::motion::smooth_anim())
 }
 
 /// Renders the floating selection pill (`批注` + `复制`) or active annotation editor popover.
@@ -370,118 +360,6 @@ pub fn annotation_badges_view<S: 'static>(
         );
     }
     Some(strip)
-}
-
-/// Renders the expandable draft annotations tray matching `DraftAnnotationsTray`.
-pub fn draft_annotations_tray_view<S: 'static>(
-    annotations: &[DraftAnnotation],
-    tokens: &ThemeTokens,
-    ui: &AnnotationsUi,
-    on_action: impl Fn(&mut S, AnnotationsAction) + Clone + 'static,
-) -> Option<El> {
-    if annotations.is_empty() {
-        return None;
-    }
-    let cb: AnnCb<S> = Rc::new(on_action);
-    let (cb_t, cb_c) = (std::rc::Rc::clone(&cb), std::rc::Rc::clone(&cb));
-    let head = row()
-        .w_full()
-        .h(26.0)
-        .center_y()
-        .child(
-            row_btn("draft-annotations-toggle", format!("共 {} 条批注", annotations.len()), 26.0, RADIUS_MD)
-                .px(8.0)
-                .gap(6.0)
-                .on_press(move |s: &mut S| cb_t(s, AnnotationsAction::ToggleTray))
-                .child(icons::message_square_text(13.0, tokens.ink_soft, 1.8))
-                .child(
-                    text(format!("{} 条批注", annotations.len()))
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(tokens.ink_soft),
-                )
-                .child(chevron(ui.tray_expanded, tokens)),
-        )
-        .child(el().grow(1.0))
-        .child(
-            pill_btn("draft-annotations-clear", "清空全部批注", 24.0, RADIUS_MD - 1.0)
-                .px(8.0)
-                .on_press(move |s: &mut S| cb_c(s, AnnotationsAction::ClearDrafts))
-                .child(text("清空").font(TextStyle::new(12.0, 400.0)).color(tokens.ink_faint)),
-        );
-    let mut root = col()
-        .w_full()
-        .pb(6.0)
-        .gap(4.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], tokens.line)
-        .child(head);
-    if ui.tray_expanded {
-        let mut list = col().w_full().gap(2.0);
-        for (idx, item) in annotations.iter().enumerate() {
-            let (id_j, id_r, cb_j, cb_r) =
-                (item.id.clone(), item.id.clone(), std::rc::Rc::clone(&cb), std::rc::Rc::clone(&cb));
-            list = list.child(
-                row()
-                    .key(format!("draft-annotation-{}", item.id))
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .radius(RADIUS_LG)
-                    .center_y()
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .px(8.0)
-                            .py(6.0)
-                            .gap(8.0)
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut S| {
-                                cb_j(
-                                    s,
-                                    AnnotationsAction::JumpTo(AnnotationJumpTarget::Draft {
-                                        annotation_id: id_j.clone(),
-                                    }),
-                                );
-                            })
-                            .child(index_chip(idx + 1, tokens))
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(2.0)
-                                    .child(
-                                        text(format!("“{}”", item.quote))
-                                            .font(TextStyle::new(12.0, 400.0).lh(17.0))
-                                            .color(tokens.ink_soft)
-                                            .truncate(),
-                                    )
-                                    .children((!item.comment.trim().is_empty()).then(|| {
-                                        text(item.comment.clone())
-                                            .font(TextStyle::new(12.5, 400.0).lh(17.5))
-                                            .color(tokens.ink)
-                                            .truncate()
-                                    })),
-                            ),
-                    )
-                    .child(
-                        pill_btn(
-                            format!("draft-annotation-remove-{}", item.id),
-                            format!("移除第 {} 条批注", idx + 1),
-                            24.0,
-                            RADIUS_PILL,
-                        )
-                        .w(24.0)
-                        .shrink_by(0.0)
-                        .on_press(move |s: &mut S| {
-                            cb_r(s, AnnotationsAction::RemoveDraft { annotation_id: id_r.clone() });
-                        })
-                        .child(icons::x(12.0, tokens.ink_faint, 1.8)),
-                    ),
-            );
-        }
-        root = root.child(list.max_h(168.0).scroll(ScrollSpec { stick_bottom: false }));
-    }
-    Some(root)
 }
 
 /// Renders the right-aligned sent annotations pill above a user message bubble.

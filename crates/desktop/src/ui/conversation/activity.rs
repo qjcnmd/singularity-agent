@@ -410,6 +410,33 @@ pub(super) fn disclosure_block<S: 'static>(
     block
 }
 
+/// O(1) tail-scan collapsing whitespace runs to single spaces over the last `max_chars` characters.
+pub(super) fn thinking_tail_preview(trimmed: &str, max_chars: usize) -> String {
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut rev_chars = Vec::with_capacity(max_chars.min(trimmed.len()));
+    let mut in_ws = false;
+    for ch in trimmed.chars().rev() {
+        if ch.is_whitespace() {
+            if !in_ws && !rev_chars.is_empty() {
+                rev_chars.push(' ');
+                in_ws = true;
+                if rev_chars.len() >= max_chars {
+                    break;
+                }
+            }
+        } else {
+            in_ws = false;
+            rev_chars.push(ch);
+            if rev_chars.len() >= max_chars {
+                break;
+            }
+        }
+    }
+    rev_chars.into_iter().rev().collect()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
@@ -429,23 +456,26 @@ pub(super) fn render_thinking_row<S: 'static>(
     let preview = (!expanded)
         .then(|| {
             if running {
-                let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-                collapsed.chars().skip(collapsed.chars().count().saturating_sub(400)).collect::<String>()
+                thinking_tail_preview(trimmed, 400)
             } else {
                 trimmed.lines().next().unwrap_or("").to_owned()
             }
         })
         .filter(|s| !s.is_empty());
     let body = (!trimmed.is_empty()).then(|| {
-        col().w_full().min_w(0.0).px(10.0).py(4.0).child(
-            text(trimmed.to_owned())
-                .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
-                .color(tokens.ink_soft)
-                .w_full()
-                .min_w(0.0)
-                .wrap_anywhere()
-                .selectable(true),
-        )
+        if expanded {
+            col().w_full().min_w(0.0).px(10.0).py(4.0).child(
+                text(trimmed.to_owned())
+                    .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
+                    .color(tokens.ink_soft)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .selectable(true),
+            )
+        } else {
+            el()
+        }
     });
     disclosure_block(
         DisclosureArgs {
@@ -489,13 +519,17 @@ pub(super) fn render_compaction_row<S: 'static>(
     let can_expand = !content.is_empty() && content != title;
     let expanded = can_expand && ui.expanded_keys.contains(item_key);
     let body = can_expand.then(|| {
-        col().w_full().min_w(0.0).px(10.0).py(6.0).child(
-            Markdown::new(content)
-                .key(format!("compact-md-{item_key}"))
-                .style(build_markdown_style(kit, tokens))
-                .selectable(true)
-                .build(kit),
-        )
+        if expanded {
+            col().w_full().min_w(0.0).px(10.0).py(6.0).child(
+                Markdown::new(content)
+                    .key(format!("compact-md-{item_key}"))
+                    .style(build_markdown_style(kit, tokens))
+                    .selectable(true)
+                    .build(kit),
+            )
+        } else {
+            el()
+        }
     });
     disclosure_block(
         DisclosureArgs {

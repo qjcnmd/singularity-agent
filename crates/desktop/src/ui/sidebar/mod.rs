@@ -6,11 +6,14 @@ use std::collections::BTreeSet;
 
 use protocol::{SessionSearchHit, Workspace};
 use rune::{
-    Color, Cursor, El, InputMode, Key, Phase, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input,
+    Color, Cursor, El, InputMode, Key, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input,
 };
 use rune_kit::Kit;
 
-use super::motion::{DUR_MENU, DUR_SMOOTH, EnterAnim, SlidingPill, apply_menu_enter, smooth_anim};
+use super::motion::{
+    DUR_MENU, DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, apply_menu_enter, clamp_dt, smooth_anim,
+};
+use super::primitives::{ResizeHandleSpec, dispatch_resize_drag, icon_button, lbl, menu_item, resize_handle};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
@@ -19,7 +22,7 @@ use crate::state::workspace::workspace_key;
 use crate::theme::{HEADER_HEIGHT, RADIUS_LG, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 pub(super) use rows::current_epoch_secs;
-use rows::{menu_item, sidebar_footer, workspace_section};
+use rows::{sidebar_footer, workspace_section};
 
 pub(super) const VISIBLE_SESSION_LIMIT: usize = 5;
 pub(super) const RESIZE_HANDLE_HIT_WIDTH: f32 = 8.0;
@@ -51,13 +54,7 @@ pub struct SidebarUi {
     pub resize_start_width: f32,
     /// Optional Unix epoch seconds override for deterministic relative timestamps.
     pub now_epoch_secs: Option<i64>,
-    pub anim_width: Option<f32>,
-    anim_from: f32,
-    anim_target: f32,
-    anim_start: f64,
-    anim_active: bool,
-    time_sec: f64,
-    last_collapsed: Option<bool>,
+    drawer: DrawerTween,
     pub session_slider_ws: Option<String>,
     pub session_slider: SlidingPill,
     pub menu_enter: EnterAnim,
@@ -77,13 +74,7 @@ impl Default for SidebarUi {
             resizing: false,
             resize_start_width: 0.0,
             now_epoch_secs: None,
-            anim_width: None,
-            anim_from: 0.0,
-            anim_target: 0.0,
-            anim_start: 0.0,
-            anim_active: false,
-            time_sec: 0.0,
-            last_collapsed: None,
+            drawer: DrawerTween::new(DUR_SIDEBAR_COLLAPSE, 0.5),
             session_slider_ws: None,
             session_slider: SlidingPill::new(DUR_SMOOTH),
             menu_enter: EnterAnim::settled(DUR_MENU),
@@ -145,81 +136,24 @@ impl SidebarUi {
         let mut active = self.session_slider.tick_with_reduced(dt_sec, self.reduced_motion);
         active |= self.menu_enter.tick_with_reduced(dt_sec, self.reduced_motion);
         if has_running_session && !self.reduced_motion {
-            let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-                (dt_sec as f32).min(0.25)
-            } else {
-                0.0
-            };
-            self.breathe_time_sec = (self.breathe_time_sec + dt) % 1.6;
+            self.breathe_time_sec = (self.breathe_time_sec + clamp_dt(dt_sec) as f32) % 1.6;
             active = true;
         }
         active
     }
 
     pub fn is_animating(&self) -> bool {
-        self.anim_active
+        self.drawer.is_active()
     }
 
     /// Smoothly animates sidebar width on collapse/expand toggles. Returns `false` at rest.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-    )]
     pub fn tick(&mut self, dt_sec: f64, collapsed: bool, expanded_width: f32) -> bool {
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.25)
-        } else {
-            0.0
-        };
-        self.time_sec += dt;
         let target = if collapsed {
             0.0
         } else {
             clamp_sidebar_width(expanded_width)
         };
-        match self.last_collapsed {
-            None => {
-                self.last_collapsed = Some(collapsed);
-                self.anim_width = Some(target);
-                self.anim_target = target;
-                self.anim_active = false;
-                return false;
-            }
-            Some(prev) if prev != collapsed => {
-                self.last_collapsed = Some(collapsed);
-                if self.reduced_motion {
-                    self.anim_from = target;
-                    self.anim_target = target;
-                    self.anim_width = Some(target);
-                    self.anim_active = false;
-                    return true;
-                }
-                self.anim_from = self.anim_width.unwrap_or(if prev {
-                    0.0
-                } else {
-                    clamp_sidebar_width(expanded_width)
-                });
-                self.anim_target = target;
-                self.anim_start = self.time_sec;
-                self.anim_active = (self.anim_target - self.anim_from).abs() > 0.5;
-                if !self.anim_active {
-                    self.anim_width = Some(target);
-                }
-            }
-            Some(_) => {}
-        }
-        if !self.anim_active {
-            self.anim_width = Some(target);
-            return false;
-        }
-        let p = ((self.time_sec - self.anim_start) / DUR_SIDEBAR_COLLAPSE).clamp(0.0, 1.0);
-        let e = super::model_picker::ease_cubic_bezier_y(0.22, 1.0, 0.36, 1.0, p) as f32;
-        self.anim_width = Some(self.anim_from + (self.anim_target - self.anim_from) * e);
-        if p >= 1.0 {
-            self.anim_width = Some(self.anim_target);
-            self.anim_active = false;
-        }
-        true
+        self.drawer.tick(dt_sec, collapsed, target, self.reduced_motion)
     }
 }
 
@@ -268,10 +202,6 @@ pub enum SidebarAction {
     ToggleTheme,
 }
 
-pub(super) fn lbl(content: &str, size: f32, weight: f32, lh: f32, color: Color) -> El {
-    text(content).font(TextStyle::new(size, weight).lh(lh)).color(color)
-}
-
 pub(super) fn nav_row(key: &str, h: f32, label: &str, hover_bg: Color, press_bg: Color) -> El {
     let base = row().key(key).w_full().h(h).px(10.0).gap(9.0).radius(RADIUS_LG);
     base.center_y()
@@ -293,17 +223,10 @@ pub(super) fn icon_btn<S: 'static>(
     icon_el: El,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let base = el().key(key).size(size, size).radius(radius).fill(Color::TRANSPARENT);
-    base.hover_fill(tokens.surface_hover)
-        .press_fill(tokens.soft_fill_hover)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .role("button")
-        .label(label)
+    icon_button(size, radius, label, tokens.surface_hover, icon_el, on_press)
+        .key(key)
         .help(label)
-        .center()
-        .on_press(on_press)
-        .child(icon_el)
+        .press_fill(tokens.soft_fill_hover)
 }
 
 pub(super) fn sidebar_toggle_btn<S: 'static>(
@@ -327,20 +250,18 @@ pub fn sidebar_view<S: 'static>(
     on_search_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
 ) -> El {
     let full_width = clamp_sidebar_width(store.prefs.sidebar_width);
-    let shown_width = if ui.anim_active {
-        ui.anim_width
-            .unwrap_or(if store.prefs.sidebar_collapsed {
-                0.0
-            } else {
-                full_width
-            })
-            .max(0.0)
-    } else if store.prefs.sidebar_collapsed {
+    let animating = ui.drawer.is_active();
+    let fallback_w = if store.prefs.sidebar_collapsed {
         0.0
     } else {
         full_width
     };
-    if store.prefs.sidebar_collapsed && !ui.anim_active {
+    let shown_width = if animating {
+        ui.drawer.value_or(fallback_w).max(0.0)
+    } else {
+        fallback_w
+    };
+    if store.prefs.sidebar_collapsed && !animating {
         return el().key("sidebar-shell-collapsed").w(0.0).h_full();
     }
     let width = full_width;
@@ -388,7 +309,7 @@ pub fn sidebar_view<S: 'static>(
         .border_sides([0.0, 1.0, 0.0, 0.0], tokens.line)
         .child(topbar)
         .child(body);
-    if ui.anim_active {
+    if animating {
         el().key("sidebar-shell-clip")
             .w(shown_width)
             .h_full()
@@ -419,7 +340,7 @@ pub fn sidebar_resize_handle<S: 'static>(
     ui: &SidebarUi,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    if store.prefs.sidebar_collapsed || ui.anim_active {
+    if store.prefs.sidebar_collapsed || ui.drawer.is_active() {
         return el().key("sidebar-resize-collapsed").w(0.0).h_full();
     }
     let start_w = if ui.resizing {
@@ -427,53 +348,40 @@ pub fn sidebar_resize_handle<S: 'static>(
     } else {
         clamp_sidebar_width(store.prefs.sidebar_width)
     };
-    let bar_color = if ui.resizing {
-        tokens.accent
-    } else {
-        color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.45)
-    };
-    let bar = el()
-        .w(if ui.resizing { 3.0 } else { 2.0 })
-        .h_full()
-        .my(8.0)
-        .radius(2.0)
-        .fill(if ui.resizing {
-            bar_color
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(bar_color);
     let key_act = on_action.clone();
-    let handle = el()
-        .key("sidebar-resize-handle")
-        .w(RESIZE_HANDLE_HIT_WIDTH)
-        .h_full()
-        .absolute(-RESIZE_HANDLE_HIT_WIDTH * 0.5, 0.0)
-        .cursor(Cursor::ResizeColumn)
-        .focusable(true)
-        .role("separator")
-        .label("调整侧栏宽度")
-        .on_key(move |s: &mut S, ev, _tx| match ev.key {
-            rune::Key::Left => {
+    let handle = resize_handle(
+        ResizeHandleSpec {
+            key: "sidebar-resize-handle",
+            label: "调整侧栏宽度",
+            hit_width: RESIZE_HANDLE_HIT_WIDTH,
+            offset_x: -RESIZE_HANDLE_HIT_WIDTH * 0.5,
+            cursor: Cursor::ResizeColumn,
+            resizing: ui.resizing,
+        },
+        tokens,
+        move |s: &mut S, key| match key {
+            Key::Left => {
                 key_act(s, SidebarAction::ResizeWidth(clamp_sidebar_width(start_w - 20.0)));
                 true
             }
-            rune::Key::Right => {
+            Key::Right => {
                 key_act(s, SidebarAction::ResizeWidth(clamp_sidebar_width(start_w + 20.0)));
                 true
             }
             _ => false,
-        })
-        .center()
-        .on_drag(move |s: &mut S, drag, _tx| match drag.phase {
-            Phase::Down => {
-                drag.data = start_w;
-                on_action(s, SidebarAction::SetResizing(true));
-            }
-            Phase::Move => on_action(s, SidebarAction::ResizeWidth(clamp_sidebar_width(drag.data + drag.dx))),
-            Phase::Up => on_action(s, SidebarAction::SetResizing(false)),
-        })
-        .child(bar);
+        },
+        move |s: &mut S, drag| {
+            dispatch_resize_drag(
+                s,
+                drag,
+                start_w,
+                false,
+                clamp_sidebar_width,
+                |s, r| on_action(s, SidebarAction::SetResizing(r)),
+                |s, w| on_action(s, SidebarAction::ResizeWidth(w)),
+            );
+        },
+    );
     el().key("sidebar-resize-slot").w(0.0).h_full().child(handle)
 }
 
@@ -492,7 +400,7 @@ pub fn sidebar_context_menu<S: 'static>(
             let rm = menu_item(
                 "sidebar-menu-remove-workspace",
                 "移除项目",
-                icons::trash_2(13.0, tokens.danger, 1.7),
+                Some(icons::trash_2(13.0, tokens.danger, 1.7)),
                 true,
                 tokens,
                 move |s| {
@@ -507,7 +415,7 @@ pub fn sidebar_context_menu<S: 'static>(
             let rename = menu_item(
                 "sidebar-menu-rename-session",
                 "重命名",
-                icons::pencil(13.0, tokens.ink_soft, 1.7),
+                Some(icons::pencil(13.0, tokens.ink_soft, 1.7)),
                 false,
                 tokens,
                 move |s| {
@@ -525,7 +433,7 @@ pub fn sidebar_context_menu<S: 'static>(
             let delete = menu_item(
                 "sidebar-menu-delete-session",
                 "删除任务",
-                icons::trash_2(13.0, tokens.danger, 1.7),
+                Some(icons::trash_2(13.0, tokens.danger, 1.7)),
                 true,
                 tokens,
                 move |s| {
@@ -586,18 +494,15 @@ pub(super) fn search_input_row<S: 'static>(
             false
         });
     let clear_btn = has_query.then(|| {
-        el().key("sidebar-search-clear")
-            .size(20.0, 20.0)
-            .radius(RADIUS_SM)
-            .fill(Color::TRANSPARENT)
-            .hover_fill(tokens.soft_fill_hover)
-            .cursor(Cursor::Pointer)
-            .focusable(true)
-            .role("button")
-            .label("清除搜索")
-            .center()
-            .on_press(move |s: &mut S| on_action(s, SidebarAction::ClearSearch))
-            .child(icons::x(13.0, tokens.ink_soft, 1.8))
+        icon_button(
+            20.0,
+            RADIUS_SM,
+            "清除搜索",
+            tokens.soft_fill_hover,
+            icons::x(13.0, tokens.ink_soft, 1.8),
+            move |s: &mut S| on_action(s, SidebarAction::ClearSearch),
+        )
+        .key("sidebar-search-clear")
     });
     let ring = color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.65);
     let box_el = row().key("sidebar-search").w_full().h(32.0).pl(10.0).pr(7.0).gap(7.0).radius(9.0);

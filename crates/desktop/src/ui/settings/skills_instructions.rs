@@ -14,8 +14,11 @@ use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::ui::primitives::skills_cache_read_instant;
 
-use super::{SettingsAction, SettingsUi, hline, lbl, primary_button, settings_card, text_btn};
+use super::{
+    SettingsAction, SettingsUi, hline, lbl, primary_button, settings_card, settings_error_retry, text_btn,
+};
 
 use super::widgets::{page_frame, tab_pill};
 use crate::ui::file_panel::{code_view, markdown_document_view};
@@ -35,7 +38,7 @@ pub(crate) fn skills_section_view<S: 'static>(
     if let Some(ref skill) = ui.selected_skill {
         return skill_detail_view(skill, root.as_deref(), store, tokens, kit, ui, on_action);
     }
-    let catalog = root.as_deref().and_then(|r| store.skills.get(r, std::time::Instant::now()));
+    let catalog = root.as_deref().and_then(|r| store.skills.get(r, skills_cache_read_instant()));
     let skill_loading = ui.skill_loading;
     let r_act = on_action.clone();
     let refresh_btn = el()
@@ -253,20 +256,9 @@ pub(super) fn skill_detail_view<S: 'static>(
         };
         page = page.child(el().w_full().min_w(0.0).scroll_x().child(body));
     } else if let Some(ref err) = ui.skill_error {
-        page = page.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).grow(1.0).min_w(0.0).wrap_anywhere())
-                .child(
-                    text_btn("重试", tokens.accent_ink, tokens.soft_fill, false, move |s| {
-                        on_action(s, SettingsAction::RetrySkillDetail);
-                    })
-                    .shrink_by(0.0),
-                ),
-        );
+        page = page.child(settings_error_retry(err, "重试", tokens, move |s| {
+            on_action(s, SettingsAction::RetrySkillDetail);
+        }));
     } else {
         page = page.child(lbl("读取中…", 12.5, 400.0, 17.0, tokens.ink_faint));
     }

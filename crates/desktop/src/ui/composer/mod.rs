@@ -9,12 +9,11 @@ use std::path::PathBuf;
 
 use protocol::{ContextGroup, SessionPhase, SkillMetadata};
 use rune::{
-    ClipboardContent, Color, Cursor, El, EnterKeyHint, Key, Pixels, TextEdit, TextStyle, auto_grow, col, el,
-    row, text, text_input,
+    ClipboardContent, Color, El, EnterKeyHint, Key, Pixels, TextEdit, TextStyle, auto_grow, col, el, row,
+    text_input,
 };
 use rune_kit::Kit;
 
-use crate::icons;
 use crate::state::AppStore;
 use crate::state::drafts::{InputTrigger, input_trigger};
 use crate::state::sync::selected_session_phase;
@@ -23,7 +22,8 @@ use crate::theme::{
     CONVERSATION_MAX_WIDTH, FONT_SIZE_MESSAGE, RADIUS_COMPOSER, ThemeTokens, apply_shadows, color_mix_srgb,
 };
 
-use super::model_picker::{PopoverPhase, ease_cubic_bezier_y};
+use super::motion::{PopoverAnim, PopoverSpec, clamp_dt, ease_cubic_bezier_y};
+use super::primitives::{icon_button, up_down_chevron};
 
 pub use capsules::capsule_popover_view;
 use capsules::context_capsules_bar;
@@ -34,11 +34,23 @@ use popups::{
 
 pub(super) const CANDIDATE_ROW_HEIGHT: f32 = 33.0;
 pub(super) const CANDIDATE_MAX_HEIGHT: f32 = 240.0;
-pub(super) const DUR_CAPSULE_OPEN_ALPHA: f64 = 0.180;
-pub(super) const DUR_CAPSULE_OPEN_TRANSFORM: f64 = 0.230;
-pub(super) const DUR_CAPSULE_CLOSE_ALPHA: f64 = 0.120;
-pub(super) const DUR_CAPSULE_CLOSE_TRANSFORM: f64 = 0.125;
 pub(super) const DUR_CHECKBOX_SCALE: f64 = 0.180;
+const CAPSULE_POPOVER_SPEC: PopoverSpec = PopoverSpec {
+    open_alpha_dur: 0.180,
+    open_transform_dur: 0.230,
+    open_alpha_bezier: [0.0, 0.0, 0.58, 1.0],
+    open_transform_bezier: [0.22, 1.14, 0.36, 1.0],
+    open_dx: 0.0,
+    open_dy: 8.0,
+    open_scale: 0.94,
+    close_alpha_dur: 0.120,
+    close_transform_dur: 0.125,
+    close_alpha_bezier: [0.32, 0.0, 0.67, 0.0],
+    close_transform_bezier: [0.32, 0.0, 0.67, 0.0],
+    close_dx: 0.0,
+    close_dy: 8.0,
+    close_scale: 0.94,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapsulePopover {
@@ -57,8 +69,7 @@ pub struct ComposerUi {
     pub annotations_expanded: bool,
     pub open_capsule: Option<CapsulePopover>,
     pub capsule_visible_kind: Option<CapsulePopover>,
-    pub capsule_anim_phase: PopoverPhase,
-    capsule_anim_start: f64,
+    capsule_anim: PopoverAnim,
     pub capsule_time_sec: f64,
     pub capsule_reduced_motion: bool,
     pub capsule_rects: Vec<(CapsulePopover, [f32; 4])>,
@@ -72,7 +83,6 @@ pub struct ComposerUi {
     pub busy_spin_sec: f32,
     pub drop_hovered: bool,
     pub popup_enter: super::motion::EnterAnim,
-    pub popup_was_shown: bool,
     pub pending_focus_input: bool,
 }
 
@@ -85,8 +95,7 @@ impl Default for ComposerUi {
             annotations_expanded: false,
             open_capsule: None,
             capsule_visible_kind: None,
-            capsule_anim_phase: PopoverPhase::Closed,
-            capsule_anim_start: 0.0,
+            capsule_anim: PopoverAnim::default(),
             capsule_time_sec: 0.0,
             capsule_reduced_motion: false,
             capsule_rects: Vec::new(),
@@ -100,7 +109,6 @@ impl Default for ComposerUi {
             busy_spin_sec: 0.0,
             drop_hovered: false,
             popup_enter: super::motion::EnterAnim::settled(super::motion::DUR_FADE),
-            popup_was_shown: false,
             pending_focus_input: false,
         }
     }
@@ -108,7 +116,7 @@ impl Default for ComposerUi {
 
 impl ComposerUi {
     pub fn is_capsule_visible(&self) -> bool {
-        self.capsule_visible_kind.is_some() && self.capsule_anim_phase != PopoverPhase::Closed
+        self.capsule_visible_kind.is_some() && self.capsule_anim.is_visible()
     }
 
     pub fn set_capsule_open(&mut self, next: Option<CapsulePopover>) {
@@ -116,25 +124,27 @@ impl ComposerUi {
             return;
         }
         self.open_capsule = next;
-        self.capsule_anim_start = self.capsule_time_sec;
         match next {
             Some(kind) => {
                 self.capsule_visible_kind = Some(kind);
                 self.capsule_popover_size = None;
-                self.capsule_anim_phase = if self.capsule_reduced_motion {
-                    PopoverPhase::Open
-                } else {
-                    PopoverPhase::Opening
-                };
+                self.capsule_anim.set_open(true, self.capsule_reduced_motion);
             }
             None => {
-                if self.capsule_reduced_motion || self.capsule_anim_phase == PopoverPhase::Closed {
-                    self.capsule_anim_phase = PopoverPhase::Closed;
+                self.capsule_anim.set_open(false, self.capsule_reduced_motion);
+                if !self.capsule_anim.is_visible() {
                     self.capsule_visible_kind = None;
-                } else {
-                    self.capsule_anim_phase = PopoverPhase::Closing;
                 }
             }
+        }
+    }
+
+    /// Closes an open `Group` popover if the latest context preview dropped all modules in that group.
+    pub fn close_empty_group_popover(&mut self, store: &AppStore) {
+        if let Some(CapsulePopover::Group(g)) = self.open_capsule
+            && !store.active_context_modules().iter().any(|m| m.group == g)
+        {
+            self.set_capsule_open(None);
         }
     }
 
@@ -149,30 +159,9 @@ impl ComposerUi {
     }
 
     /// Returns `(opacity, dy_px, scale)` matching `composer.css:100-135`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-    )]
     pub fn capsule_motion(&self) -> (f32, f32, f32) {
-        let elapsed = (self.capsule_time_sec - self.capsule_anim_start).max(0.0);
-        match self.capsule_anim_phase {
-            PopoverPhase::Closed => (0.0, 8.0, 0.94),
-            PopoverPhase::Open => (1.0, 0.0, 1.0),
-            PopoverPhase::Opening => {
-                let pa = (elapsed / DUR_CAPSULE_OPEN_ALPHA).clamp(0.0, 1.0);
-                let pt = (elapsed / DUR_CAPSULE_OPEN_TRANSFORM).clamp(0.0, 1.0);
-                let ea = ease_cubic_bezier_y(0.0, 0.0, 0.58, 1.0, pa) as f32;
-                let et = ease_cubic_bezier_y(0.22, 1.14, 0.36, 1.0, pt) as f32;
-                (ea.clamp(0.0, 1.0), 8.0 * (1.0 - et), 0.94 + 0.06 * et)
-            }
-            PopoverPhase::Closing => {
-                let pa = (elapsed / DUR_CAPSULE_CLOSE_ALPHA).clamp(0.0, 1.0);
-                let pt = (elapsed / DUR_CAPSULE_CLOSE_TRANSFORM).clamp(0.0, 1.0);
-                let ea = ease_cubic_bezier_y(0.32, 0.0, 0.67, 0.0, pa) as f32;
-                let et = ease_cubic_bezier_y(0.32, 0.0, 0.67, 0.0, pt) as f32;
-                ((1.0 - ea).clamp(0.0, 1.0), 8.0 * et, 1.0 - 0.06 * et)
-            }
-        }
+        let (opacity, _, dy, scale) = self.capsule_anim.motion(&CAPSULE_POPOVER_SPEC);
+        (opacity, dy, scale)
     }
 
     #[expect(
@@ -202,62 +191,29 @@ impl ComposerUi {
         if !is_busy || self.capsule_reduced_motion {
             return false;
         }
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            (dt_sec as f32).min(0.25)
-        } else {
-            0.0
-        };
-        self.busy_spin_sec = (self.busy_spin_sec + dt) % 0.75;
+        self.busy_spin_sec = (self.busy_spin_sec + clamp_dt(dt_sec) as f32) % 0.75;
         true
     }
 
     /// Advances capsule popover open/close, popup enter, and checkbox scale animations.
     pub fn tick_capsule(&mut self, dt_sec: f64) -> bool {
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.25)
-        } else {
-            0.0
-        };
+        let dt = clamp_dt(dt_sec);
         let mut active = self.popup_enter.tick_with_reduced(dt, self.capsule_reduced_motion);
-        let animating_pop = matches!(self.capsule_anim_phase, PopoverPhase::Opening | PopoverPhase::Closing);
+        let pop_active = self.capsule_anim.tick(dt, &CAPSULE_POPOVER_SPEC, self.capsule_reduced_motion);
+        if pop_active && !self.capsule_anim.is_visible() {
+            self.capsule_visible_kind = None;
+        }
+        active |= pop_active;
         let animating_checks = !self.capsule_toggle_anim.is_empty();
-        if !animating_pop && !animating_checks {
-            return active;
-        }
-        if self.capsule_reduced_motion {
-            if animating_pop {
-                match self.capsule_anim_phase {
-                    PopoverPhase::Opening => self.capsule_anim_phase = PopoverPhase::Open,
-                    PopoverPhase::Closing => {
-                        self.capsule_anim_phase = PopoverPhase::Closed;
-                        self.capsule_visible_kind = None;
-                    }
-                    _ => {}
-                }
-            }
-            self.capsule_toggle_anim.clear();
-            return true;
-        }
-        self.capsule_time_sec += dt;
-        if animating_pop {
-            let elapsed = (self.capsule_time_sec - self.capsule_anim_start).max(0.0);
-            match self.capsule_anim_phase {
-                PopoverPhase::Opening if elapsed >= DUR_CAPSULE_OPEN_TRANSFORM => {
-                    self.capsule_anim_phase = PopoverPhase::Open;
-                    active = true;
-                }
-                PopoverPhase::Closing if elapsed >= DUR_CAPSULE_CLOSE_TRANSFORM => {
-                    self.capsule_anim_phase = PopoverPhase::Closed;
-                    self.capsule_visible_kind = None;
-                    active = true;
-                }
-                _ => active = true,
-            }
-        }
         if animating_checks {
-            let now = self.capsule_time_sec;
-            self.capsule_toggle_anim
-                .retain(|_, &mut (start, _)| now - start < DUR_CHECKBOX_SCALE + 0.05);
+            if self.capsule_reduced_motion {
+                self.capsule_toggle_anim.clear();
+            } else {
+                self.capsule_time_sec += dt;
+                let now = self.capsule_time_sec;
+                self.capsule_toggle_anim
+                    .retain(|_, &mut (start, _)| now - start < DUR_CHECKBOX_SCALE + 0.05);
+            }
             active = true;
         }
         active
@@ -298,21 +254,8 @@ pub enum ComposerAction {
     CapsulePopoverSize([f32; 2]),
 }
 
-pub(super) fn lbl(content: &str, size: f32, weight: f32, lh: f32, color: Color) -> El {
-    text(content).font(TextStyle::new(size, weight).lh(lh)).color(color)
-}
-
 pub(super) fn chevron(up_or_down: bool, size: f32, color: Color) -> El {
-    let angle = if up_or_down {
-        -std::f32::consts::FRAC_PI_2
-    } else {
-        std::f32::consts::FRAC_PI_2
-    };
-    el().size(size, size)
-        .center()
-        .rotate(angle)
-        .rotate_motion(super::motion::capsule_chevron_anim())
-        .child(icons::chevron_right(size, color, 1.8))
+    up_down_chevron(up_or_down, size, color, 1.8, super::motion::capsule_chevron_anim())
 }
 
 pub(super) fn circle_x<S: 'static>(
@@ -324,18 +267,7 @@ pub(super) fn circle_x<S: 'static>(
     label: &str,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    el().key(key)
-        .size(size, size)
-        .radius(size * 0.5)
-        .fill(bg)
-        .hover_fill(hover)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .role("button")
-        .label(label)
-        .center()
-        .on_press(on_press)
-        .child(icon_el)
+    icon_button(size, size * 0.5, label, hover, icon_el, on_press).key(key).fill(bg)
 }
 
 pub fn insert_trigger_candidate(edit: &mut TextEdit, start: usize, end: usize, replacement: &str) {
@@ -411,6 +343,7 @@ pub fn composer_view<S: 'static>(
             })
         })
         .flatten();
+    let has_popup = popup.is_some();
     let has_cands = popup.as_ref().is_some_and(|(_, _, count)| *count > 0);
 
     let ring_base = if tokens.dark {
@@ -465,7 +398,14 @@ pub fn composer_view<S: 'static>(
             }
         })
         .on_input_key(move |s: &mut S, ev, _tx| {
-            if !has_cands || edit_for_key(s).preedit().is_some() {
+            if edit_for_key(s).preedit().is_some() {
+                return false;
+            }
+            if ev.key == Key::Escape && has_popup {
+                on_key(s, ComposerAction::DismissSuggestions);
+                return true;
+            }
+            if !has_cands {
                 return false;
             }
             match ev.key {
@@ -479,10 +419,6 @@ pub fn composer_view<S: 'static>(
                 }
                 Key::Tab => {
                     on_key(s, ComposerAction::AcceptActiveSuggestion);
-                    true
-                }
-                Key::Escape => {
-                    on_key(s, ComposerAction::DismissSuggestions);
                     true
                 }
                 Key::Enter if !ev.mods.shift && !ev.mods.alt => {

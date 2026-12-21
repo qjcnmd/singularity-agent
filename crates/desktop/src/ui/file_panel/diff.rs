@@ -5,20 +5,23 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::rc::Rc;
 
 use protocol::DiffStats;
-use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, rich_shared, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, TextStr, TextStyle, col, el, rich_shared, row, text};
 use rune_kit::syntax::{SyntaxTheme, lang_for_path};
 use rune_kit::{Kit, Markdown};
 
-use crate::icons::{CHECK, COPY};
-use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href, split_path_name_dir};
+use crate::icons::{CHECK, COPY, lucide};
+use crate::state::workspace::split_path_name_dir;
 use crate::theme::{RADIUS_SM, ThemeTokens, build_markdown_style, build_syntax_theme};
+use crate::ui::primitives::{
+    MdCodeFrameColors, hline, icon_button, lbl, markdown_code_link_href, md_code_frame,
+};
 
 use super::{
     CODE_ROW_HEIGHT, DIFF_ROW_HEIGHT, FilePanelAction, MAX_CODE_HIGHLIGHT_CACHE, MAX_DIFF_HIGHLIGHT_CACHE,
-    diff_counts_badge, hline, lbl, small_icon_btn_color, syntax_session,
+    diff_counts_badge, small_icon_btn_color, syntax_session,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +34,6 @@ pub enum DiffLineKind {
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub number: u32,
-    pub old_number: Option<u32>,
-    pub new_number: Option<u32>,
     pub text: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,8 +76,6 @@ pub fn parse_edit_diff(output: &str, diff_stats: Option<&DiffStats>) -> Option<P
                 hunk.lines.push(DiffLine {
                     kind: DiffLineKind::Added,
                     number: new_line,
-                    old_number: None,
-                    new_number: Some(new_line),
                     text: rest.to_owned(),
                 });
                 new_line += 1;
@@ -84,8 +83,6 @@ pub fn parse_edit_diff(output: &str, diff_stats: Option<&DiffStats>) -> Option<P
                 hunk.lines.push(DiffLine {
                     kind: DiffLineKind::Deleted,
                     number: old_line,
-                    old_number: Some(old_line),
-                    new_number: None,
                     text: rest.to_owned(),
                 });
                 old_line += 1;
@@ -94,8 +91,6 @@ pub fn parse_edit_diff(output: &str, diff_stats: Option<&DiffStats>) -> Option<P
                 hunk.lines.push(DiffLine {
                     kind: DiffLineKind::Context,
                     number: new_line,
-                    old_number: Some(old_line),
-                    new_number: Some(new_line),
                     text: rest.to_owned(),
                 });
                 old_line += 1;
@@ -120,9 +115,10 @@ pub(super) fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
 
 pub(super) struct CachedDiffLine {
     pub(super) kind: DiffLineKind,
-    number: u32,
-    text: String,
-    spans: Arc<[rune::Span]>,
+    number: TextStr,
+    display: TextStr,
+    is_empty: bool,
+    spans: Rc<[rune::Span]>,
 }
 
 pub(super) struct CachedHighlightedDiff {
@@ -134,47 +130,74 @@ pub(super) struct CachedHighlightedDiff {
 }
 
 pub(super) struct LruCache<K, V> {
-    map: BTreeMap<K, V>,
-    order: Vec<K>,
+    map: BTreeMap<K, (u64, V)>,
+    clock: u64,
     cap: usize,
 }
 
 impl<K: Ord + Clone, V: Clone> LruCache<K, V> {
     fn new(cap: usize) -> Self {
-        Self {
-            map: BTreeMap::new(),
-            order: Vec::new(),
-            cap,
-        }
+        Self { map: BTreeMap::new(), clock: 0, cap }
     }
 
-    fn get(&self, key: &K) -> Option<V> {
-        self.map.get(key).cloned()
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let stamp = self.next_stamp();
+        let entry = self.map.get_mut(key)?;
+        entry.0 = stamp;
+        Some(entry.1.clone())
     }
 
     fn insert(&mut self, key: K, val: V) {
-        if !self.map.contains_key(&key) {
-            if self.order.len() >= self.cap
-                && let Some(oldest) = self.order.first().cloned()
-            {
-                self.order.remove(0);
-                self.map.remove(&oldest);
-            }
-            self.order.push(key.clone());
+        let stamp = self.next_stamp();
+        if let Some(entry) = self.map.get_mut(&key) {
+            *entry = (stamp, val);
+            return;
         }
-        self.map.insert(key, val);
+        if self.map.len() >= self.cap
+            && let Some(lru_key) = self.map.iter().min_by_key(|(_, (s, _))| *s).map(|(k, _)| k.clone())
+        {
+            self.map.remove(&lru_key);
+        }
+        self.map.insert(key, (stamp, val));
     }
+}
+
+pub(super) struct CachedCodeLine {
+    number: TextStr,
+    display: TextStr,
+    is_empty: bool,
+    spans: Rc<[rune::Span]>,
 }
 
 pub(super) type DiffCacheKey = (String, bool, u64);
 pub(super) type CodeCacheKey = (String, bool, u64);
-pub(super) type CachedCodeLines = Arc<Vec<(String, Arc<[rune::Span]>)>>;
+pub(super) type CachedCodeLines = Rc<[CachedCodeLine]>;
 
 thread_local! {
-    static DIFF_CACHE: RefCell<LruCache<DiffCacheKey, Option<Arc<CachedHighlightedDiff>>>> =
+    static DIFF_CACHE: RefCell<LruCache<DiffCacheKey, Option<Rc<CachedHighlightedDiff>>>> =
         RefCell::new(LruCache::new(MAX_DIFF_HIGHLIGHT_CACHE));
     static CODE_CACHE: RefCell<LruCache<CodeCacheKey, CachedCodeLines>> =
         RefCell::new(LruCache::new(MAX_CODE_HIGHLIGHT_CACHE));
+}
+
+fn empty_spans() -> Rc<[rune::Span]> {
+    thread_local! {
+        static EMPTY: Rc<[rune::Span]> = Rc::from([]);
+    }
+    EMPTY.with(Rc::clone)
+}
+
+fn cached_display(s: &str) -> (TextStr, bool) {
+    if s.is_empty() {
+        (TextStr::from_static(" "), true)
+    } else {
+        (TextStr::from_shared(Rc::from(s)), false)
+    }
 }
 
 pub(super) fn hash_bytes(bytes: &[u8], stats: Option<&DiffStats>) -> u64 {
@@ -192,15 +215,15 @@ pub(super) fn cached_highlight_diff(
     diff_stats: Option<&DiffStats>,
     dark: bool,
     kit: &Kit,
-) -> Option<Arc<CachedHighlightedDiff>> {
+) -> Option<Rc<CachedHighlightedDiff>> {
     let key = (path.to_owned(), dark, hash_bytes(output.as_bytes(), diff_stats));
-    if let Some(hit) = DIFF_CACHE.with(|c| c.borrow().get(&key)) {
+    if let Some(hit) = DIFF_CACHE.with(|c| c.borrow_mut().get(&key)) {
         return hit;
     }
     let built = parse_edit_diff(output, diff_stats).map(|parsed| {
         let (lang, syn_theme) = (lang_for_path(path), build_syntax_theme(kit, dark));
-        let hunks = parsed.hunks.into_iter().map(|hunk| highlight_hunk(&hunk, lang, &syn_theme)).collect();
-        Arc::new(CachedHighlightedDiff {
+        let hunks = highlight_hunks(&parsed.hunks, lang, &syn_theme);
+        Rc::new(CachedHighlightedDiff {
             added: parsed.added,
             deleted: parsed.deleted,
             truncated: parsed.truncated,
@@ -212,55 +235,71 @@ pub(super) fn cached_highlight_diff(
     built
 }
 
-pub(super) fn highlight_hunk(
-    hunk: &DiffHunk,
+pub(super) fn highlight_hunks(
+    hunks: &[DiffHunk],
     lang: Option<&str>,
     syn_theme: &SyntaxTheme,
-) -> Vec<CachedDiffLine> {
-    let (mut old_src, mut new_src, mut maps, mut oi, mut ni) =
-        (String::new(), String::new(), Vec::with_capacity(hunk.lines.len()), 0usize, 0usize);
-    for l in &hunk.lines {
-        match l.kind {
-            DiffLineKind::Deleted => {
-                maps.push((true, oi));
-                old_src.push_str(&l.text);
-                old_src.push('\n');
-                oi += 1;
-            }
-            // Feed context lines into both old and new grammars so deleted lines keep surrounding state.
-            DiffLineKind::Context => {
-                maps.push((false, ni));
-                old_src.push_str(&l.text);
-                old_src.push('\n');
-                new_src.push_str(&l.text);
-                new_src.push('\n');
-                oi += 1;
-                ni += 1;
-            }
-            DiffLineKind::Added => {
-                maps.push((false, ni));
-                new_src.push_str(&l.text);
-                new_src.push('\n');
-                ni += 1;
+) -> Vec<Vec<CachedDiffLine>> {
+    let total_lines: usize = hunks.iter().map(|h| h.lines.len()).sum();
+    let mut old_src = String::new();
+    let mut new_src = String::new();
+    let mut maps: Vec<(bool, usize)> = Vec::with_capacity(total_lines);
+    let (mut oi, mut ni, mut has_deleted, mut has_new) = (0usize, 0usize, false, false);
+    for hunk in hunks {
+        for l in &hunk.lines {
+            match l.kind {
+                DiffLineKind::Deleted => {
+                    has_deleted = true;
+                    maps.push((true, oi));
+                    old_src.push_str(&l.text);
+                    old_src.push('\n');
+                    oi += 1;
+                }
+                // Feed context lines into both old and new grammars so deleted lines keep surrounding state.
+                DiffLineKind::Context => {
+                    has_new = true;
+                    maps.push((false, ni));
+                    old_src.push_str(&l.text);
+                    old_src.push('\n');
+                    new_src.push_str(&l.text);
+                    new_src.push('\n');
+                    oi += 1;
+                    ni += 1;
+                }
+                DiffLineKind::Added => {
+                    has_new = true;
+                    maps.push((false, ni));
+                    new_src.push_str(&l.text);
+                    new_src.push('\n');
+                    ni += 1;
+                }
             }
         }
     }
-    let (mut old_s, mut new_s) = (syntax_session(lang, &old_src), syntax_session(lang, &new_src));
-    hunk.lines
+    let mut old_s = has_deleted.then(|| syntax_session(lang, &old_src)).flatten();
+    let mut new_s = has_new.then(|| syntax_session(lang, &new_src)).flatten();
+    let empty = empty_spans();
+    let mut cursor = 0usize;
+    hunks
         .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let (is_old, li) = maps[i];
-            let spans = if is_old { old_s.as_mut() } else { new_s.as_mut() }
-                .and_then(|s| s.line_spans(li, syn_theme, 0))
-                .map(|(_, v)| Arc::from(v))
-                .unwrap_or_else(|| Arc::from(&[][..]));
-            CachedDiffLine {
-                kind: line.kind,
-                number: line.number,
-                text: line.text.clone(),
-                spans,
+        .map(|hunk| {
+            let mut out = Vec::with_capacity(hunk.lines.len());
+            for line in &hunk.lines {
+                let (is_old, li) = maps[cursor];
+                cursor += 1;
+                let spans = if is_old { old_s.as_mut() } else { new_s.as_mut() }
+                    .and_then(|s| s.line_spans(li, syn_theme, 0))
+                    .map_or_else(|| Rc::clone(&empty), |(_, v)| Rc::from(v));
+                let (display, is_empty) = cached_display(&line.text);
+                out.push(CachedDiffLine {
+                    kind: line.kind,
+                    number: TextStr::from_args(format_args!("{}", line.number)),
+                    display,
+                    is_empty,
+                    spans,
+                });
             }
+            out
         })
         .collect()
 }
@@ -272,28 +311,34 @@ pub(super) fn cached_highlight_code(
     kit: &Kit,
 ) -> CachedCodeLines {
     let key = (path_or_lang.to_owned(), dark, hash_bytes(code.as_bytes(), None));
-    if let Some(hit) = CODE_CACHE.with(|c| c.borrow().get(&key)) {
+    if let Some(hit) = CODE_CACHE.with(|c| c.borrow_mut().get(&key)) {
         return hit;
     }
     let normalized = code.replace("\r\n", "\n");
     let lang = lang_for_path(path_or_lang).or(Some(path_or_lang)).filter(|l| !l.is_empty());
     let syn_theme = build_syntax_theme(kit, dark);
     let mut session = syntax_session(lang, &normalized);
-    let lines: Vec<(String, Arc<[rune::Span]>)> = normalized
+    let empty = empty_spans();
+    let lines: Vec<CachedCodeLine> = normalized
         .split('\n')
         .enumerate()
         .map(|(idx, line)| {
             let spans = session
                 .as_mut()
                 .and_then(|s| s.line_spans(idx, &syn_theme, 0))
-                .map(|(_, v)| Arc::from(v))
-                .unwrap_or_else(|| Arc::from(&[][..]));
-            (line.to_owned(), spans)
+                .map_or_else(|| Rc::clone(&empty), |(_, v)| Rc::from(v));
+            let (display, is_empty) = cached_display(line);
+            CachedCodeLine {
+                number: TextStr::from_args(format_args!("{}", idx + 1)),
+                display,
+                is_empty,
+                spans,
+            }
         })
         .collect();
-    let arc = Arc::new(lines);
-    CODE_CACHE.with(|c| c.borrow_mut().insert(key, std::sync::Arc::clone(&arc)));
-    arc
+    let rc: CachedCodeLines = Rc::from(lines);
+    CODE_CACHE.with(|c| c.borrow_mut().insert(key, Rc::clone(&rc)));
+    rc
 }
 
 /// Renders a syntax-highlighted unified diff card matching `EditDiff.tsx` & `edit-diff.css`.
@@ -414,8 +459,9 @@ pub fn edit_diff_view<S: 'static>(
 pub(super) fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
     // Fixed non-selectable left gutter + horizontally scrollable selectable code column keeps
     // line numbers and diff accent bars pinned on horizontal scroll (matching `position: sticky`).
-    let mut gutter = col().w(56.0).shrink_by(0.0);
-    let mut code_col = col().min_w_frac(1.0);
+    let mut gutter_rows = Vec::with_capacity(lines.len());
+    let mut code_rows = Vec::with_capacity(lines.len());
+    let style = TextStyle::new(tokens.block_font_size, 400.0).lh(DIFF_ROW_HEIGHT);
     for line in lines {
         let (bg, bar, nc) = match line.kind {
             DiffLineKind::Added => (tokens.diff_added_bg, tokens.diff_added_bar, tokens.diff_added_ink),
@@ -424,104 +470,88 @@ pub(super) fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens
             }
             DiffLineKind::Context => (Color::TRANSPARENT, Color::TRANSPARENT, tokens.ink_soft),
         };
-        gutter = gutter.child(
-            row()
-                .w(56.0)
-                .h(DIFF_ROW_HEIGHT)
-                .fill(bg)
-                .center_y()
-                .child(el().w(4.0).h(DIFF_ROW_HEIGHT).fill(bar))
-                .child(row().w(52.0).pr(12.0).child(el().grow(1.0)).child(lbl(
-                    line.number.to_string(),
-                    tokens.block_font_size,
-                    400.0,
-                    DIFF_ROW_HEIGHT,
-                    nc,
-                ))),
-        );
-        code_col = code_col.child(row().w_full().h(DIFF_ROW_HEIGHT).fill(bg).pr(16.0).center_y().child(
-            highlighted_line_sans(
-                &line.text,
-                &line.spans,
-                tokens.ink,
-                tokens.block_font_size,
-                DIFF_ROW_HEIGHT,
-            ),
+        let mut g = row()
+            .w(56.0)
+            .h(DIFF_ROW_HEIGHT)
+            .pr(12.0)
+            .center_y()
+            .justify_end()
+            .child(text(&line.number).font(style).color(nc));
+        let mut c = row().w_full().h(DIFF_ROW_HEIGHT).pr(16.0).center_y().child(highlighted_line(
+            &line.display,
+            line.is_empty,
+            &line.spans,
+            tokens.ink,
+            style,
         ));
+        if bg != Color::TRANSPARENT {
+            g = g.fill(bg);
+            c = c.fill(bg);
+        }
+        if bar != Color::TRANSPARENT {
+            g = g.border_sides([0.0, 0.0, 0.0, 4.0], bar);
+        }
+        gutter_rows.push(g);
+        code_rows.push(c);
     }
-    row()
-        .w_full()
-        .min_w(0.0)
-        .child(gutter)
-        .child(col().grow(1.0).min_w(0.0).scroll_x().selection_group(true).child(code_col))
+    row().w_full().min_w(0.0).child(col().w(56.0).shrink_by(0.0).children(gutter_rows)).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .scroll_x()
+            .selection_group(true)
+            .child(col().min_w_frac(1.0).children(code_rows)),
+    )
 }
 
-pub(super) fn highlighted_line_sans(
-    content: &str,
-    spans: &[rune::Span],
+fn highlighted_line(
+    display: &TextStr,
+    is_empty: bool,
+    spans: &Rc<[rune::Span]>,
     default_color: Color,
-    font_size: f32,
-    line_height: f32,
+    style: TextStyle,
 ) -> El {
-    let display = if content.is_empty() { " " } else { content };
-    let style = TextStyle::new(font_size, 400.0).lh(line_height);
-    if spans.is_empty() || content.is_empty() {
-        text(display).font(style).color(default_color).selectable(true)
+    let el = if spans.is_empty() || is_empty {
+        text(display)
     } else {
-        rich_shared(display, spans.to_vec().into())
-            .font(style)
-            .color(default_color)
-            .selectable(true)
-    }
-}
-
-pub(super) fn highlighted_line_mono(
-    content: &str,
-    spans: &[rune::Span],
-    default_color: Color,
-    font_size: f32,
-    line_height: f32,
-) -> El {
-    let display = if content.is_empty() { " " } else { content };
-    let style = TextStyle::new(font_size, 400.0).mono().lh(line_height);
-    if spans.is_empty() || content.is_empty() {
-        text(display).font(style).color(default_color).selectable(true)
-    } else {
-        rich_shared(display, spans.to_vec().into())
-            .font(style)
-            .color(default_color)
-            .selectable(true)
-    }
+        rich_shared(display, Rc::clone(spans))
+    };
+    el.font(style).color(default_color).selectable(true)
 }
 
 /// Syntax-highlighted code viewer matching `DocumentView.tsx::CodeView`.
 pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, kit: &Kit) -> El {
     let lines = cached_highlight_code(code, path_or_lang, tokens.dark, kit);
-    let mut gutter = col().w(48.0).shrink_by(0.0);
-    let mut code_col = col().min_w_frac(1.0);
-    for (idx, (line, spans)) in lines.iter().enumerate() {
-        gutter = gutter.child(
-            row().w(48.0).h(CODE_ROW_HEIGHT).pr(12.0).center_y().child(el().grow(1.0)).child(
-                text((idx + 1).to_string())
-                    .font(TextStyle::new(12.0, 400.0).mono().lh(CODE_ROW_HEIGHT))
-                    .color(tokens.ink_faint),
-            ),
+    let mut gutter_rows = Vec::with_capacity(lines.len());
+    let mut code_rows = Vec::with_capacity(lines.len());
+    let num_style = TextStyle::new(12.0, 400.0).mono().lh(CODE_ROW_HEIGHT);
+    let code_style = TextStyle::new(12.5, 400.0).mono().lh(CODE_ROW_HEIGHT);
+    for line in lines.iter() {
+        gutter_rows.push(
+            row()
+                .w(48.0)
+                .h(CODE_ROW_HEIGHT)
+                .pr(12.0)
+                .center_y()
+                .justify_end()
+                .child(text(&line.number).font(num_style).color(tokens.ink_faint)),
         );
-        code_col = code_col.child(
-            row().w_full().h(CODE_ROW_HEIGHT).pr(16.0).center_y().child(highlighted_line_mono(
-                line,
-                spans,
-                tokens.ink,
-                12.5,
-                CODE_ROW_HEIGHT,
-            )),
-        );
+        code_rows.push(row().w_full().h(CODE_ROW_HEIGHT).pr(16.0).center_y().child(highlighted_line(
+            &line.display,
+            line.is_empty,
+            &line.spans,
+            tokens.ink,
+            code_style,
+        )));
     }
-    row()
-        .w_full()
-        .min_w(0.0)
-        .child(gutter)
-        .child(col().grow(1.0).min_w(0.0).scroll_x().selection_group(true).child(code_col))
+    row().w_full().min_w(0.0).child(col().w(48.0).shrink_by(0.0).children(gutter_rows)).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .scroll_x()
+            .selection_group(true)
+            .child(col().min_w_frac(1.0).children(code_rows)),
+    )
 }
 
 /// Renders Markdown file content (with optional YAML frontmatter hiding/fencing).
@@ -541,62 +571,41 @@ pub fn markdown_document_view_interactive<S: 'static>(
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
     copied_key: Option<&str>,
 ) -> El {
-    let (tok_c, act_l, act_c, act_d) = (tokens.clone(), on_action.clone(), on_action.clone(), on_action);
+    let colors = MdCodeFrameColors::from_tokens(tokens);
+    let (act_l, act_c, act_d) = (on_action.clone(), on_action.clone(), on_action);
     let copied = copied_key.map(str::to_owned);
     Markdown::new(transform_frontmatter(content, hide_frontmatter))
         .selectable(true)
         .scroll_wide(true)
         .on_link_key(0u8)
         .on_link(move |s: &mut S, url: &str| act_l(s, FilePanelAction::OpenMarkdownLink(url.to_owned())))
-        .code_link(tokens.accent_ink, |code| {
-            matches!(
-                classify_markdown_href(code),
-                MarkdownLinkTarget::External(_) | MarkdownLinkTarget::File(_)
-            )
-            .then(|| code.trim().to_owned())
-        })
+        .code_link(tokens.accent_ink, markdown_code_link_href)
         .code_frame_key((tokens.dark, copied.clone()))
         .code_frame(move |card, frame| {
             let ck = format!("fp-md-code-{}", frame.index);
             let is_copied = copied.as_deref() == Some(ck.as_str());
             let (src, act) = (frame.source.to_owned(), act_c.clone());
-            let copy_btn = small_icon_btn_color(
-                if is_copied { "已复制" } else { "复制代码" },
-                if is_copied { &CHECK } else { &COPY },
-                13.0,
-                if is_copied {
-                    tok_c.positive
-                } else {
-                    tok_c.ink_faint
-                },
-                &tok_c,
+            let label = if is_copied { "已复制" } else { "复制代码" };
+            let copy_btn = icon_button(
+                26.0,
+                RADIUS_SM,
+                label,
+                colors.soft_fill,
+                lucide(
+                    if is_copied { &CHECK } else { &COPY },
+                    13.0,
+                    if is_copied {
+                        colors.positive
+                    } else {
+                        colors.ink_faint
+                    },
+                ),
                 move |s| act(s, FilePanelAction::CopyDiff { key: ck.clone(), text: src.clone() }),
-            );
-            let mut box_el = col()
-                .w_full()
-                .radius(10.0)
-                .clip_rounded(10.0)
-                .fill(tok_c.fill_subtle)
-                .border(0.75, tok_c.line);
-            if let Some(lang) = frame.language {
-                box_el = box_el
-                    .child(
-                        row()
-                            .w_full()
-                            .pl(12.0)
-                            .pr(6.0)
-                            .py(4.0)
-                            .border_sides([0.0, 0.0, 1.0, 0.0], tok_c.line)
-                            .center_y()
-                            .child(lbl(lang, tok_c.meta_font_size, 400.0, 16.0, tok_c.ink_faint))
-                            .child(el().grow(1.0))
-                            .child(copy_btn),
-                    )
-                    .child(card);
-            } else {
-                box_el = box_el.child(card).child(el().pin(None, Some(6.0), Some(6.0), None).child(copy_btn));
-            }
-            box_el
+            )
+            .help(label)
+            .press_fill(colors.soft_fill_hover)
+            .press_scale(0.94);
+            md_code_frame(None, frame.language, card, copy_btn, colors, false, false, false, None)
         })
         .diagram_frame(move |card, frame| {
             let (src, act) = (frame.source.to_owned(), act_d.clone());

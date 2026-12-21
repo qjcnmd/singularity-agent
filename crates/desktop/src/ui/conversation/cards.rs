@@ -18,6 +18,8 @@ use crate::state::todos::{TodoItem, TodoStatus};
 use crate::state::tool_catalog::ToolIconKind;
 use crate::state::workspace::{normalize_path, split_path_name_dir, workspace_relative_path};
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens};
+pub(super) use crate::ui::primitives::txt;
+use crate::ui::primitives::{diff_counts_row, rotating_chevron};
 
 pub(super) type PressCb<S> = Rc<dyn Fn(&mut S)>;
 pub(super) type StrCb<S> = Rc<dyn Fn(&mut S, String)>;
@@ -30,10 +32,6 @@ pub(super) type EditLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TextEdit>;
 use super::question::QuestionCardEvent;
 
 pub(super) type QuestionCb<S> = Rc<dyn Fn(&mut S, QuestionCardEvent)>;
-
-pub(super) fn txt(content: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
-    text(content.into()).font(TextStyle::new(size, weight)).color(color)
-}
 
 pub(super) fn mono_txt(content: impl Into<String>, size: f32, lh: f32, color: Color) -> El {
     text(content.into()).font(TextStyle::new(size, 400.0).mono().lh(lh)).color(color)
@@ -66,15 +64,7 @@ pub(super) fn icon_btn<S: 'static>(
 }
 
 pub(super) fn expand_chevron(expanded: bool, size: f32, color: Color) -> El {
-    el().size(size, size)
-        .center()
-        .rotate(if expanded {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.0
-        })
-        .rotate_motion(crate::ui::motion::smooth_anim())
-        .child(icons::chevron_right(size, color, 1.75))
+    rotating_chevron(expanded, size, color, 1.75, crate::ui::motion::smooth_anim())
 }
 
 pub(super) fn step_tone_color(status: ToolStatus, tokens: &ThemeTokens) -> Color {
@@ -219,14 +209,7 @@ pub(super) fn diff_counts(added: u32, deleted: u32, show_zero: bool, tokens: &Th
     if !show_zero && added == 0 && deleted == 0 {
         return None;
     }
-    let mut r = row().gap(5.0).center_y();
-    if show_zero || added > 0 {
-        r = r.child(txt(format!("+{added}"), 12.5, 500.0, tokens.diff_added_ink));
-    }
-    if show_zero || deleted > 0 {
-        r = r.child(txt(format!("-{deleted}"), 12.5, 500.0, tokens.diff_deleted_ink));
-    }
-    Some(r)
+    Some(diff_counts_row(added, deleted, show_zero, false, 12.5, 500.0, 15.0, 5.0, tokens))
 }
 
 pub(super) fn command_output_view<S: 'static>(
@@ -310,7 +293,10 @@ pub(super) fn summarize_turn_files(edits: &[TurnFileEdit], cwd: &str) -> Vec<Sum
         let rel = workspace_relative_path(&edit.path, cwd);
         let in_workspace = rel.is_some();
         let rel_path = rel.unwrap_or_else(|| normalize_path(&edit.path));
+        #[cfg(windows)]
         let key = rel_path.to_lowercase();
+        #[cfg(not(windows))]
+        let key = rel_path.clone();
         if let Some(existing) = by_key.get_mut(&key) {
             existing.added += edit.added;
             existing.deleted += edit.deleted;
