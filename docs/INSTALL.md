@@ -5,7 +5,7 @@
 ## 安装发布包
 
 ### 系统要求
-- **桌面端**：Windows 10 / 11 (x86-64)，需要 Microsoft Edge WebView2 Evergreen Runtime（系统缺少时安装 [微软提供的 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download)）。
+- **桌面端**：Windows 10 / 11 (x86-64)，原生 GPU 渲染运行，无需 WebView2 或 Node.js。
 - **无头 CLI（`singularity`）**：Windows 10 / 11 或 Linux (x86-64)。
 - **必备工具**：Windows 需安装 [Git for Windows](https://git-scm.com/download/win)（会自动探测 `ProgramFiles\Git` 下的 `bash.exe`，也可放在 `PATH` 中）；Linux 需具备系统 `bash` 与 `git`。
 - **可选依赖**：根据被开发项目的需要，安装对应语言工具链（如 Node.js、Python、Rust、`ripgrep` 等）
@@ -153,7 +153,6 @@ description: 审查代码改动并生成专业建议
 | `config.json` | 模型提供方配置、API Key、模型元数据、默认模型选择与联网搜索配置（`web_search`） |
 | `mcp.json` | MCP 服务器列表、环境变量与请求头 |
 | `singularity.db` | 已登记项目、全部会话分支与搜索索引、草稿和界面偏好。运行中 SQLite 可在旁边生成 WAL 和共享内存文件 |
-| `webview/` | 仅桌面端：此数据目录对应的 WebView2 用户数据 |
 | `sessions/images/<id>/` | 各任务中发送或读取的图片文件 |
 | `sessions/outputs/<id>/` | 各任务的完整超长工具输出 |
 | `logs/singularity.log` | 后端结构化诊断日志（单文件 5 MiB 自动滚动保留 3 份，可用 `SINGULARITY_LOG` / `RUST_LOG` 调整级别） |

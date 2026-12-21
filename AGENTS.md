@@ -1,6 +1,6 @@
 # Singularity 仓库指令
 
-Windows 本地单用户桌面端 + Windows/Linux 无头服务 AI 编程工作台（Rust `crates/` + Tauri v2 / React `apps/desktop/`；所有 `crates/` 改动须通过 Linux CI 编译与测试）。
+Windows 本地单用户原生桌面端 + Windows/Linux 无头服务 AI 编程工作台（纯 Rust 工作区 `crates/`；桌面端为 `crates/desktop` / `singularity-desktop`，无头服务为 `crates/app` / `singularity`；所有 `crates/` 改动须通过 Linux CI 编译与测试）。
 
 ## 面向 AI 代理的长期维护
 

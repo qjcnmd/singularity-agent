@@ -25,7 +25,7 @@ allow = [
     "ISC",
     "LGPL-2.1-or-later",
     "MIT",
-    "MPL-2.0",
+    "OFL-1.1",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
@@ -36,5 +36,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/anomalyco/rune"]
 unused-allowed-source = "deny"

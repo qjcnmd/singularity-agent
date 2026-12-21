@@ -23,8 +23,8 @@ description: Singularity 独立实机验收。用隔离环境和真实模型验�
 桌面端在待测工作树根目录运行以下命令。先用 `status` 确认同一工作树的隔离环境可用，保持各进程的临时目录配置一致。
 
 1. `pwsh -File scripts/qa-env.ps1 -Action prepare` 准备隔离配置和示例 Git 项目。后台运行 `pwsh -File scripts/qa-env.ps1 -Action launch`，等到 `QA_READY`。
-2. 用 `pwsh -File scripts/qa-env.ps1 -Action status` 获取实际端口、会话名、`qaRoot`、`qaHome`、`qaWs`。在 `qaRoot` 下用 `playwright-cli -s=$sessionName attach --cdp="http://127.0.0.1:$port"` 连接 WebView2。后续命令沿用会话名，用 `--raw snapshot` 发现当前控件。可通过桌面 RPC `workspace.add` 登记示例目录（参数 `root` 取 `qaWs`）。
-3. 经真实界面完成任务，核对模型回复、工具结果或错误详情，检查控制台和 `qaHome/logs/singularity.log`。
-4. 成功或失败均先保留必要的脱敏证据，再清理本次环境。断开本次 Playwright 会话，返回工作树根目录运行 `pwsh -File scripts/qa-env.ps1 -Action cleanup`，确认隔离进程、状态文件和临时目录已清理。
+2. 用 `pwsh -File scripts/qa-env.ps1 -Action status` 获取实际 `pid`、`qaRoot`、`qaHome`、`qaWs`。直接操作隔离启动的原生桌面窗口（或对 headless/tooling 构建做无头帧检查与交互测试）。
+3. 经真实界面完成任务，核对模型回复、工具结果或错误详情，检查 `qaHome/logs/singularity.log`。
+4. 成功或失败均先保留必要的脱敏证据，再清理本次环境。返回工作树根目录运行 `pwsh -File scripts/qa-env.ps1 -Action cleanup`，确认隔离进程、状态文件和临时目录已清理。
 
 发现异常先对照用户目标与[已确认的取舍](../../../docs/decisions.md)核验假设的预期本身是否正确（能够复现某种行为，不代表测试预期一定正确），并确认触发条件、真实用户暴露度及是否存在数据丢失或安全风险。报告实际版本、已测路径、异常的复现步骤与预期差异、未测项和清理结果。修复后重走触发路径。

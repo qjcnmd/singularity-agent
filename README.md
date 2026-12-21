@@ -1,6 +1,6 @@
 ## 快速开始
 
-* **桌面端（Windows）**：需要 Windows 10 / 11 x86-64（系统自带 Evergreen WebView2）和 [Git for Windows](https://git-scm.com/install/windows)（自动探测 `ProgramFiles\Git` 下的 Bash）。
+* **桌面端（Windows）**：需要 Windows 10 / 11 x86-64 和 [Git for Windows](https://git-scm.com/install/windows)（自动探测 `ProgramFiles\Git` 下的 Bash）。原生 GPU 渲染单文件运行，无需 WebView2 或 Node.js。
 * **无头 CLI（Windows & Linux）**：`singularity` 二进制通过 stdio JSON-RPC 提供完整后端能力（Linux 使用系统 `bash`），源码构建见[开发指南](docs/development.md)。
 
 桌面端使用步骤：
@@ -14,8 +14,9 @@
 
 ## 仓库结构
 
-* **后端工作区（`crates/`）**：6 个 Rust crate 按单向依赖分层 `app → agent → {model, mcp} → {app_core, protocol}`，同时产出 Windows 桌面壳与 Windows/Linux 无头入口。
-* **桌面前端（`apps/desktop/`）**：React 桌面工作台界面、Tauri IPC 桥接与 Playwright WebView2 CDP 端到端冒烟套件。
+* **纯 Rust 工作区（`crates/`）**：7 个 crate 按单向依赖分层 `desktop → app → agent → {model, mcp} → {app_core, protocol}`（`desktop` 亦可直接复用 `app_core` 与 `protocol` 类型）。
+  * `crates/desktop/`：基于 Rune 的原生桌面客户端（`singularity-desktop`），进程内直连 `EmbeddedServer`。
+  * `crates/app/`：应用服务、状态协调与 Windows/Linux 无头 stdio JSON-RPC 入口（`singularity`）。
 * 详细模块职责、状态所有权与核心状态机见[架构说明](docs/architecture.md)。
 
 ## 文档

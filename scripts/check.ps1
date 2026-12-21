@@ -2,18 +2,14 @@
 .SYNOPSIS
     Run local quality checks aligned with .github/workflows/ci.yml.
 .PARAMETER Scope
-    Check scope: rust, protocol, desktop, size, arch, or all (default: all).
-.PARAMETER SkipE2E
-    Skip the desktop WebView2 Playwright smoke test in desktop/all scopes.
+    Check scope: rust, desktop, size, arch, or all (default: all).
 .PARAMETER Check
-    Run in read-only mode without modifying working-tree files (cargo fmt --check, export_types --check).
+    Run in read-only mode without modifying working-tree files (cargo fmt --check).
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('rust', 'protocol', 'desktop', 'size', 'arch', 'all')]
+    [ValidateSet('rust', 'desktop', 'size', 'arch', 'all')]
     [string]$Scope = 'all',
-
-    [switch]$SkipE2E,
 
     [switch]$Check
 )
@@ -40,24 +36,18 @@ function Invoke-Step {
 function Test-ProdSourcePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
-    if ($p -match '(^|/)(tests|e2e|node_modules|dist)(/|$)') { return $false }
+    if ($p -match '(^|/)(tests|target)(/|$)') { return $false }
     ($p -match '^crates/[^/]+/src/.+\.rs$' -and -not (Test-RustModuleTestFile $p)) -or
-        ($p -eq 'crates/app/build.rs') -or
-        ($p -eq 'crates/protocol/examples/export_types.rs') -or
-        ($p -match '^apps/desktop/src/.+\.(ts|tsx)$' -and $p -ne 'apps/desktop/src/protocol.generated.ts') -or
-        ($p -eq 'apps/desktop/vite.config.ts') -or
-        ($p -match '^apps/desktop/scripts/.+\.mjs$') -or
-        ($p -match '^apps/desktop/src/styles/.+\.css$') -or
+        ($p -eq 'crates/desktop/build.rs') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 
 function Test-TestSourcePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
-    if ($p -match '(^|/)(node_modules|dist)(/|$)') { return $false }
+    if ($p -match '(^|/)target(/|$)') { return $false }
     ($p -match '^crates/[^/]+/src/' -and (Test-RustModuleTestFile $p)) -or
-        ($p -match '^crates/[^/]+/tests/.+\.rs$') -or
-        ($p -match '^apps/desktop/e2e/.+\.(mjs|js|ts)$')
+        ($p -match '^crates/[^/]+/tests/.+\.rs$')
 }
 
 function Test-WorkflowPath([string]$RelPath) {
@@ -72,14 +62,13 @@ function Test-WorkflowPath([string]$RelPath) {
 function Test-BusinessPath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
-    $p -match '^(crates|apps/desktop)/'
+    $p -match '^crates/'
 }
 
 function Test-DepOrCiPath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
     ($p -match '(^|/)Cargo\.(toml|lock)$') -or
-        ($p -match '^apps/desktop/package(-lock)?\.json$') -or
         ($p -match '^\.github/workflows/.+')
 }
 
@@ -88,11 +77,11 @@ function Test-HighRiskPath([string]$RelPath) {
     $p = $RelPath.Replace('\', '/')
     (Test-DepOrCiPath $p) -or
         ($p -match '^crates/protocol/') -or
-        ($p -match '^crates/app/src/((gui|desktop|runtime)(/|\.rs$)|startup\.rs$)') -or
+        ($p -match '^crates/app/src/((local_ops|embedded|desktop|runtime)(/|\.rs$)|startup\.rs$)') -or
         ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
         ($p -match '^crates/agent/src/tools/bash/') -or
         ($p -match '^crates/mcp/src/') -or
-        ($p -match '^apps/desktop/(src/(desktopBridge|sessionStore|appStore|sync|rpcClient)|vite\.config)\.ts$') -or
+        ($p -match '^crates/desktop/src/(bridge|state/(mod|sync|events)|ui/dispatch)/') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 
@@ -163,7 +152,7 @@ function Invoke-SizeCheck {
     $batchFileWarnCount = 20
     $batchNetWarnLines = 500
 
-    $roots = @(@('crates', 'apps/desktop/src', 'apps/desktop/vite.config.ts', 'apps/desktop/scripts', 'scripts') | Where-Object { Test-Path -LiteralPath $_ })
+    $roots = @(@('crates', 'scripts') | Where-Object { Test-Path -LiteralPath $_ })
     $files = @(Get-ChildItem -Path $roots -Recurse -File | ForEach-Object {
         $rel = Get-RepoRelativePath $repoRoot $_.FullName
         if (Test-ProdSourcePath $rel) {
@@ -175,7 +164,7 @@ function Invoke-SizeCheck {
     $largestText = if ($largest) { "$($largest.Path): $($largest.Lines)/$maxLines" } else { 'none' }
     Write-Host "  Production source: $($files.Count) files, $totalLines lines (largest: $largestText)"
 
-    $testRoots = @(@('crates', 'apps/desktop/e2e') | Where-Object { Test-Path -LiteralPath $_ })
+    $testRoots = @(@('crates') | Where-Object { Test-Path -LiteralPath $_ })
     $testFiles = @(if ($testRoots.Count -gt 0) {
         Get-ChildItem -Path $testRoots -Recurse -File | ForEach-Object {
             $rel = Get-RepoRelativePath $repoRoot $_.FullName
@@ -306,6 +295,7 @@ function Invoke-WorkspaceDagCheck {
         mcp      = @('app_core', 'protocol')
         agent    = @('app_core', 'protocol', 'model', 'mcp')
         app      = @('app_core', 'protocol', 'model', 'mcp', 'agent')
+        desktop  = @('app', 'app_core', 'protocol')
     }
     $raw = (& cargo metadata --locked --no-deps --format-version 1) -join "`n"
     if ($LASTEXITCODE -ne 0) {
@@ -340,33 +330,10 @@ function Invoke-WorkspaceDagCheck {
     }
     if ($violations.Count -gt 0) {
         foreach ($v in $violations) { Write-Host "  $v" -ForegroundColor Red }
-        Write-Host "  FIX FOR AGENT: Respect workspace DAG (app -> agent -> {model, mcp} -> {app_core, protocol}) across normal, dev, and build dependencies; move shared types to protocol or app_core." -ForegroundColor Yellow
+        Write-Host "  FIX FOR AGENT: Respect workspace DAG (desktop -> app -> agent -> {model, mcp} -> {app_core, protocol}) across normal, dev, and build dependencies; move shared types to protocol or app_core." -ForegroundColor Yellow
         throw "Workspace crate-DAG check failed ($($violations.Count) violation(s))."
     }
     Write-Host "  Workspace crate DAG verified ($($workspaceNames.Count) crates)"
-}
-
-function Invoke-IdentityParityCheck {
-    $rsText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates/core/src/identity.rs')).Replace("`r`n", "`n")
-    $tsText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/src/identity.ts')).Replace("`r`n", "`n")
-    $pairs = @(
-        @{ Rust = 'APP_NAME'; Ts = 'APP_NAME' }
-    )
-    $issues = [System.Collections.Generic.List[string]]::new()
-    foreach ($pair in $pairs) {
-        $rsMatch = [regex]::Match($rsText, "(?m)^\s*pub\s+const\s+$([regex]::Escape($pair.Rust))\s*:\s*&str\s*=\s*`"([^`"\r\n]*)`"\s*;")
-        $tsMatch = [regex]::Match($tsText, "(?m)^\s*export\s+const\s+$([regex]::Escape($pair.Ts))(?:\s*:\s*\w+)?\s*=\s*(['`"])([^'`"\r\n]*)\1\s*;?\s*$")
-        if (-not $rsMatch.Success) { $issues.Add("missing Rust constant $($pair.Rust) in crates/core/src/identity.rs") }
-        if (-not $tsMatch.Success) { $issues.Add("missing TypeScript constant $($pair.Ts) in apps/desktop/src/identity.ts") }
-        if ($rsMatch.Success -and $tsMatch.Success -and ($rsMatch.Groups[1].Value -cne $tsMatch.Groups[2].Value)) {
-            $issues.Add("identity mismatch: Rust $($pair.Rust)='$($rsMatch.Groups[1].Value)' != TS $($pair.Ts)='$($tsMatch.Groups[2].Value)'")
-        }
-    }
-    if ($issues.Count -gt 0) {
-        foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
-        throw "Cross-language identity parity check failed ($($issues.Count) issue(s))."
-    }
-    Write-Host "  Cross-language identity constants verified ($($pairs.Count) pairs)"
 }
 
 function ConvertTo-GfmHeadingSlug([string]$Heading) {
@@ -413,7 +380,7 @@ function Invoke-DocMapParityCheck {
     $archRefCount = 0
     $archSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     for ($i = 0; $i -lt $archLines.Length; $i++) {
-        foreach ($m in [regex]::Matches($archLines[$i], '(?:crates|apps/desktop|scripts|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+')) {
+        foreach ($m in [regex]::Matches($archLines[$i], '(?:crates|scripts|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+')) {
             $rel = $m.Value
             if ($archSeen.Add($rel)) { $archRefCount++ }
             if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $rel) -PathType Leaf)) {
@@ -489,25 +456,6 @@ function Invoke-VersionAndSchemaPinCheck {
         $issues.Add("Cargo.toml [workspace.package].version must stay pinned at '0.1.0' (found '$found')")
     }
 
-    $pkg = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'apps/desktop/package.json')) | ConvertFrom-Json
-    if ([string]$pkg.version -cne '0.1.0') {
-        $issues.Add("apps/desktop/package.json version must stay pinned at '0.1.0' (found '$($pkg.version)')")
-    }
-    foreach ($depName in @('katex', 'mermaid')) {
-        $ver = [string]$pkg.dependencies.$depName
-        if (-not $ver -or $ver -match '^[\^~*<>]') {
-            $issues.Add("apps/desktop/package.json dependencies.$depName must be an exact pinned version without range prefix (found '$ver')")
-        }
-    }
-    if ([string]$pkg.overrides.katex -cne '$katex') {
-        $issues.Add("apps/desktop/package.json overrides.katex must equal '`$katex' so markdown plugin shares exact KaTeX version")
-    }
-
-    $tauri = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates/app/tauri.conf.json')) | ConvertFrom-Json
-    if ([string]$tauri.version -cne '0.1.0') {
-        $issues.Add("crates/app/tauri.conf.json version must stay pinned at '0.1.0' (found '$($tauri.version)')")
-    }
-
     $storeText = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates/agent/src/session/store.rs')).Replace("`r`n", "`n")
     $dbMatch = [regex]::Match($storeText, '(?m)^\s*const\s+DATABASE_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;')
     if (-not $dbMatch.Success -or $dbMatch.Groups[1].Value -cne '1') {
@@ -519,7 +467,7 @@ function Invoke-VersionAndSchemaPinCheck {
         foreach ($issue in $issues) { Write-Host "  $issue" -ForegroundColor Red }
         throw "Version/schema pin check failed ($($issues.Count) issue(s))."
     }
-    Write-Host "  Version (0.1.0), SQLite schema (v1), and KaTeX/Mermaid exact pins verified"
+    Write-Host "  Version (0.1.0) and SQLite schema (v1) pins verified"
 }
 
 function Get-LineNumberAt([string]$Text, [int]$Index) {
@@ -554,88 +502,40 @@ try {
         }
     }
 
-    if ($Scope -in @('arch', 'rust', 'all')) {
+    if ($Scope -in @('arch', 'rust', 'desktop', 'all')) {
         Invoke-Step 'Verify Rust workspace crate DAG' {
             Invoke-WorkspaceDagCheck
         }
         Invoke-Step 'Verify no inline tests in production Rust sources' {
             Invoke-RustInlineTestGuardCheck
         }
-    }
-
-    if ($Scope -in @('arch', 'protocol', 'desktop', 'all')) {
-        Invoke-Step 'Verify Rust/TypeScript identity constant parity' {
-            Invoke-IdentityParityCheck
-        }
-        Invoke-Step 'Verify Tauri command parity (gui.rs / desktopBridge.ts / vite.config.ts)' {
-            Invoke-TauriCommandParityCheck
-        }
-    }
-
-    if ($Scope -in @('arch', 'rust', 'desktop', 'all')) {
         Invoke-Step 'Verify architecture map and doc links' {
             Invoke-DocMapParityCheck
         }
-        Invoke-Step 'Verify version, SQLite schema, and KaTeX/Mermaid pins' {
+        Invoke-Step 'Verify version and SQLite schema pins' {
             Invoke-VersionAndSchemaPinCheck
         }
     }
 
-    if ($Scope -in @('arch', 'desktop', 'all')) {
-        Invoke-Step 'Verify frontend bare imports are direct dependencies' {
-            Invoke-DesktopDirectDepsCheck
-        }
-    }
-
-    if ($Scope -in @('protocol', 'all')) {
+    if ($Scope -eq 'desktop') {
         if ($Check) {
-            Invoke-Step 'Verify TypeScript protocol bindings are up to date' {
-                cargo run -p protocol --features typescript --example export_types --locked -- --check
+            Invoke-Step 'Check Rust desktop formatting' {
+                cargo fmt -p desktop -- --check
             }
         } else {
-            $generatedPath = Join-Path $repoRoot 'apps/desktop/src/protocol.generated.ts'
-            $before = if (Test-Path -LiteralPath $generatedPath) {
-                [System.IO.File]::ReadAllText($generatedPath).Replace("`r`n", "`n")
-            } else {
-                $null
-            }
-            Invoke-Step 'Export TypeScript protocol bindings' {
-                cargo run -p protocol --features typescript --example export_types --locked
-            }
-            Invoke-Step 'Verify protocol.generated.ts has no drift' {
-                $after = if (Test-Path -LiteralPath $generatedPath) {
-                    [System.IO.File]::ReadAllText($generatedPath).Replace("`r`n", "`n")
-                } else {
-                    $null
-                }
-                if ($before -cne $after) {
-                    throw 'apps/desktop/src/protocol.generated.ts drifted from crates/protocol and was updated; re-run after reviewing or updating callers.'
-                }
+            Invoke-Step 'Format Rust desktop crate' {
+                cargo fmt -p desktop
             }
         }
-    }
-
-    if ($Scope -in @('desktop', 'all')) {
-        Invoke-Step 'Lint desktop sources' {
-            npm --prefix apps/desktop run lint
+        Invoke-Step 'Clippy desktop crate (CI flags)' {
+            cargo clippy -p desktop --all-targets --all-features --locked --no-deps -- -D warnings
         }
         Invoke-Step 'Run desktop unit tests' {
-            npm --prefix apps/desktop run test:unit
-        }
-        Invoke-Step 'Build desktop assets (strict TypeScript + Vite)' {
-            npm --prefix apps/desktop run build
+            cargo test -p desktop --locked
         }
     }
 
     if ($Scope -in @('rust', 'all')) {
-        if ($IsWindows -and $Scope -eq 'rust' -and -not (Test-Path -LiteralPath (Join-Path $repoRoot 'apps/desktop/dist/index.html') -PathType Leaf)) {
-            throw "apps/desktop/dist/index.html is missing; run 'npm --prefix apps/desktop run build' before -Scope rust."
-        }
-        if ($Scope -eq 'rust') {
-            Invoke-Step 'Verify protocol.generated.ts has no drift' {
-                cargo run -p protocol --features typescript --example export_types --locked -- --check
-            }
-        }
         if ($Check) {
             Invoke-Step 'Check Rust workspace formatting' {
                 cargo fmt --all -- --check
@@ -663,12 +563,9 @@ try {
         }
     }
 
-    if ($IsWindows -and $Scope -in @('desktop', 'all') -and -not $SkipE2E) {
-        Invoke-Step 'Build Tauri desktop binary' {
-            cargo build -p app --bin singularity-desktop --locked
-        }
-        Invoke-Step 'Run desktop E2E smoke suite' {
-            npm --prefix apps/desktop run test:e2e
+    if ($IsWindows -and $Scope -in @('desktop', 'all')) {
+        Invoke-Step 'Build native desktop binary' {
+            cargo build -p desktop --bin singularity-desktop --locked
         }
     }
 

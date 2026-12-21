@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Manage an isolated SINGULARITY_HOME + WebView2 CDP environment for wf-qa exploratory testing.
+    Manage an isolated SINGULARITY_HOME environment for wf-qa exploratory testing of the native desktop client.
 .PARAMETER Action
-    prepare : verify build freshness, clean prior worktree QA process, create temp home/workspace Git fixture, copy config.json, pick free CDP port, write state JSON.
-    launch  : start singularity-desktop.exe (run with IsDaemon: true), retry CDP port bind up to 2 times on TOCTOU failure, wait for CDP ready, then Wait-Process.
+    prepare : verify build freshness, clean prior worktree QA process, create temp home/workspace Git fixture, copy config.json, write state JSON.
+    launch  : start singularity-desktop.exe (run with IsDaemon: true), wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
     status  : print current worktree QA state JSON and process liveness without modifying state.
     cleanup : terminate lingering desktop process, retry-delete temp dir (up to 12s), and remove state JSON.
 .PARAMETER StateFile
@@ -40,16 +40,6 @@ if (-not $StateFile) {
 
 function Write-Utf8File([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, $utf8NoBom)
-}
-
-function Get-FreeTcpPort {
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-    $listener.Start()
-    try {
-        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-    } finally {
-        $listener.Stop()
-    }
 }
 
 function Get-NewestFileUtc([string]$BaseDir, [scriptblock]$Filter = { $true }) {
@@ -89,16 +79,6 @@ function Remove-QaDirWithRetry([string]$DirPath) {
 }
 
 function Invoke-Prepare {
-    $distIndex = Join-Path $repoRoot 'apps/desktop/dist/index.html'
-    if (-not (Test-Path -LiteralPath $distIndex -PathType Leaf)) {
-        throw "apps/desktop/dist/index.html is missing; run 'npm --prefix apps/desktop run build' first."
-    }
-    $distTimeUtc = (Get-Item -LiteralPath $distIndex).LastWriteTimeUtc
-    $newestFrontend = Get-NewestFileUtc (Join-Path $repoRoot 'apps/desktop/src')
-    if ($null -ne $newestFrontend -and $newestFrontend.LastWriteTimeUtc -gt $distTimeUtc) {
-        throw "apps/desktop/dist/index.html is stale (older than $($newestFrontend.FullName)); run 'npm --prefix apps/desktop run build' first."
-    }
-
     Push-Location $repoRoot
     try {
         $metaRaw = (& cargo metadata --no-deps --locked --format-version 1) -join "`n"
@@ -109,20 +89,17 @@ function Invoke-Prepare {
     }
     $exe = Join-Path $targetDir 'debug\singularity-desktop.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        throw "Desktop debug binary missing: $exe; run 'cargo build -p app --bin singularity-desktop --locked' first."
+        throw "Desktop debug binary missing: $exe; run 'cargo build -p desktop --bin singularity-desktop --locked' first."
     }
     $exeTimeUtc = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
     $newestCrate = Get-NewestFileUtc (Join-Path $repoRoot 'crates') {
         param($f)
         $rel = $f.FullName.Replace('\', '/')
         if ($rel -match '/(tests|gen|examples)/' -or (Test-RustModuleTestFile $f.Name) -or $rel -match '/crates/app/src/main\.rs$') { return $false }
-        $f.Extension -eq '.rs' -or $f.Name -in @('Cargo.toml', 'tauri.conf.json')
+        $f.Extension -eq '.rs' -or $f.Name -eq 'Cargo.toml'
     }
     if ($null -ne $newestCrate -and $newestCrate.LastWriteTimeUtc -gt $exeTimeUtc) {
-        throw "Desktop debug binary is stale ($exe is older than $($newestCrate.FullName)); run 'cargo build -p app --bin singularity-desktop --locked' first."
-    }
-    if ($distTimeUtc -gt $exeTimeUtc) {
-        throw "Desktop debug binary is stale ($exe is older than $distIndex); run 'cargo build -p app --bin singularity-desktop --locked' first."
+        throw "Desktop debug binary is stale ($exe is older than $($newestCrate.FullName)); run 'cargo build -p desktop --bin singularity-desktop --locked' first."
     }
 
     if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
@@ -186,7 +163,6 @@ export function clampPercent(value) {
         id          = $id
         sessionName = $defaultSessionName
         stateFile   = $StateFile
-        port        = Get-FreeTcpPort
         exe         = $exe
         qaRoot      = $qaRoot
         qaHome      = $qaHome
@@ -206,54 +182,35 @@ function Invoke-Launch {
     $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
     Stop-QaDesktopProcess $state.pid
 
-    $maxAttempts = 3
-    $proc = $null
-    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-        if ($attempt -gt 1) {
-            $state.port = Get-FreeTcpPort
-        }
-        $env:SINGULARITY_HOME = [string]$state.qaHome
-        $env:SINGULARITY_CDP_PORT = [string]$state.port
+    $env:SINGULARITY_HOME = [string]$state.qaHome
+    $proc = Start-Process -FilePath ([string]$state.exe) -PassThru
+    $state.pid = $proc.Id
+    Write-Utf8File $StateFile ($state | ConvertTo-Json -Depth 4)
 
-        $proc = Start-Process -FilePath ([string]$state.exe) -PassThru
-        $state.pid = $proc.Id
-        Write-Utf8File $StateFile ($state | ConvertTo-Json -Depth 4)
-
-        $cdpUrl = "http://127.0.0.1:$($state.port)/json/list"
-        $deadline = (Get-Date).AddSeconds(30)
-        $ready = $false
-        $failReason = "Timed out waiting for WebView2 CDP at $cdpUrl."
-        while ((Get-Date) -lt $deadline) {
-            if ($proc.HasExited) {
-                $failReason = "singularity-desktop.exe exited early with code $($proc.ExitCode)."
-                break
-            }
-            try {
-                $resp = Invoke-RestMethod -Uri $cdpUrl -TimeoutSec 2
-                if (@($resp) | Where-Object { $_.url -like 'https://tauri.localhost/*' }) {
-                    $ready = $true
-                    break
-                }
-            } catch {
-                # WebView2 CDP not listening yet
-            }
-            Start-Sleep -Milliseconds 250
+    $logPath = Join-Path ([string]$state.qaHome) 'logs\singularity.log'
+    $deadline = (Get-Date).AddSeconds(20)
+    $ready = $false
+    $failReason = "Timed out waiting for [desktop-ready] in $logPath."
+    while ((Get-Date) -lt $deadline) {
+        if ($proc.HasExited) {
+            $failReason = "singularity-desktop.exe exited early with code $($proc.ExitCode)."
+            break
         }
-        if ($ready) {
-            Write-Host "QA_READY sessionName=$sessionName port=$($state.port) pid=$($proc.Id) qaRoot=$($state.qaRoot)"
-            Wait-Process -Id $proc.Id
-            return
+        if ((Test-Path -LiteralPath $logPath -PathType Leaf) -and (Select-String -LiteralPath $logPath -SimpleMatch '[desktop-ready]' -Quiet)) {
+            $ready = $true
+            break
         }
+        Start-Sleep -Milliseconds 150
+    }
+    if (-not $ready) {
         if (-not $proc.HasExited) {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
         }
-        if ($attempt -lt $maxAttempts) {
-            Write-Warning "Desktop CDP launch attempt $attempt/$maxAttempts failed on port $($state.port) ($failReason); retrying with a fresh port..."
-        } else {
-            throw $failReason
-        }
+        throw $failReason
     }
+    Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot)"
+    Wait-Process -Id $proc.Id
 }
 
 function Invoke-Status {
@@ -279,7 +236,6 @@ function Invoke-Status {
         stateFile   = $StateFile
         exists      = $true
         running     = $running
-        port        = $state.port
         pid         = $state.pid
         qaRoot      = $state.qaRoot
         qaHome      = $state.qaHome
@@ -299,16 +255,6 @@ function Invoke-Cleanup {
     $qaRoot = [string]$state.qaRoot
     Remove-QaDirWithRetry $qaRoot
     Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
-
-    Push-Location $repoRoot
-    try {
-        $leftover = @(& git status -s 2>$null | Where-Object { $_ -match '\.playwright-cli' })
-        if ($leftover.Count -gt 0) {
-            Write-Warning "Found .playwright-cli residue in repo: $($leftover -join '; ')"
-        }
-    } finally {
-        Pop-Location
-    }
     Write-Host "QA_CLEANED sessionName=$sessionName qaRoot_exists=$(Test-Path -LiteralPath $qaRoot) state_exists=$(Test-Path -LiteralPath $StateFile)"
 }
 
