@@ -221,6 +221,7 @@ impl Agent {
                 let context = crate::tools::ToolContext {
                     cwd: cwd.clone(),
                     output_directory: output_directory.clone(),
+                    output_budget: crate::tools::OutputBudget::Model,
                     signal: signal.clone(),
                     bash_tasks: Arc::clone(&self.requests.handles.bash_tasks),
                     file_reads: Arc::clone(&self.requests.handles.file_reads),

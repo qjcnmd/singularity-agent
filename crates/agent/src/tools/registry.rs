@@ -25,6 +25,7 @@ use super::write;
 
 pub(crate) const DEFAULT_MAX_LINES: usize = 2000;
 pub(crate) const DEFAULT_MAX_BYTES: usize = 50 * 1024;
+pub(crate) const SANDBOX_INNER_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const COMMAND_MAX_LINES: usize = 1000;
 pub(crate) const COMMAND_MAX_BYTES: usize = 24 * 1024;
 pub(crate) const COMMAND_MODEL_MAX_LINES: usize = 1000;
@@ -246,10 +247,17 @@ impl ToolExecution {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputBudget {
+    Model,
+    Sandbox { max_bytes: usize },
+}
+
 #[derive(Clone)]
 pub(crate) struct ToolContext {
     pub cwd: std::path::PathBuf,
     pub output_directory: std::path::PathBuf,
+    pub output_budget: OutputBudget,
     pub signal: CancellationToken,
     pub bash_tasks: Arc<bash::BashTasks>,
     pub file_reads: Arc<super::FileReadTracker>,
@@ -336,7 +344,7 @@ pub(crate) enum WorkerTool {
     Skill(skill::SkillArgs, Arc<SkillCatalog>),
     Todo(todo::TodoArgs),
     Bash(bash::BashCommand),
-    CodeExec(code_exec::CodeExecArgs, Arc<ToolRegistrySnapshot>),
+    CodeExec(code_exec::ValidatedCodeExecArgs, Arc<ToolRegistrySnapshot>),
     McpSchema(Vec<McpTool>),
     Mcp(McpTool, serde_json::Map<String, Value>),
     WebSearch(web::WebSearchArgs, Arc<model::WebSearchAccess>),
@@ -394,6 +402,7 @@ impl WorkerTool {
         let ToolContext {
             cwd,
             output_directory,
+            output_budget,
             signal,
             bash_tasks,
             file_reads,
@@ -403,21 +412,32 @@ impl WorkerTool {
             Self::Write(args) => return Box::pin(write::execute(args, cwd, file_reads, signal)).await,
             Self::Todo(args) => return todo::execute(&args),
             Self::Mcp(tool, args) => {
-                return Box::pin(mcp::execute(tool, args, output_directory, &signal)).await;
+                return Box::pin(mcp::execute(tool, args, output_directory, output_budget, &signal)).await;
             }
             Self::WebSearch(args, access) => {
-                return Box::pin(web::execute_search(args, access, output_directory, &signal)).await;
+                return Box::pin(web::execute_search(args, access, output_directory, output_budget, &signal))
+                    .await;
             }
             Self::WebFetch(args, access) => {
-                return Box::pin(web::execute_fetch(args, access, output_directory, &signal)).await;
+                return Box::pin(web::execute_fetch(args, access, output_directory, output_budget, &signal))
+                    .await;
             }
             Self::Bash(args) => {
-                return Box::pin(bash_tasks.execute(args, cwd, output_directory, signal, on_update)).await;
+                return Box::pin(bash_tasks.execute(
+                    args,
+                    cwd,
+                    output_directory,
+                    output_budget,
+                    signal,
+                    on_update,
+                ))
+                .await;
             }
             Self::CodeExec(args, registry) => {
                 let inner_ctx = ToolContext {
                     cwd,
                     output_directory,
+                    output_budget,
                     signal,
                     bash_tasks,
                     file_reads,
@@ -431,11 +451,11 @@ impl WorkerTool {
             Self::McpSchema(tools) => BlockingTool::McpSchema(tools),
         };
         tokio::task::spawn_blocking(move || match blocking {
-            BlockingTool::Read(args) => read::execute(&args, &cwd, &file_reads, &signal),
-            BlockingTool::Grep(args) => grep::execute(&args, &cwd, &signal),
-            BlockingTool::Glob(args) => glob::execute(&args, &cwd, &signal),
+            BlockingTool::Read(args) => read::execute(&args, &cwd, &file_reads, output_budget, &signal),
+            BlockingTool::Grep(args) => grep::execute(&args, &cwd, output_budget, &signal),
+            BlockingTool::Glob(args) => glob::execute(&args, &cwd, output_budget, &signal),
             BlockingTool::Skill(args, catalog) => skill::execute(&args, &catalog),
-            BlockingTool::McpSchema(tools) => mcp::execute_schema(&tools, &output_directory),
+            BlockingTool::McpSchema(tools) => mcp::execute_schema(&tools, &output_directory, output_budget),
         })
         .await
         .expect("tool worker completes while the runtime is running")

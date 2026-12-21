@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::session::{
     BackgroundTask, LedgerRecord, MessageDisplay, SessionData, SessionEntry, SessionError, new_entry_id,
 };
-use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution, error_result};
+use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolDisplay, ToolExecution, error_result};
 use model::{ContentBlock, Message};
 
 use super::exec::{Outcome, Process, ProcessEvent};
@@ -299,6 +299,7 @@ impl BashTasks {
         command: BashCommand,
         cwd: PathBuf,
         output_directory: PathBuf,
+        output_budget: OutputBudget,
         signal: CancellationToken,
         mut on_update: impl FnMut(String) -> F + Send,
     ) -> ToolExecution {
@@ -321,14 +322,16 @@ impl BashTasks {
             BashCommand::StopTask { task_id } => return self.tool_stop(&task_id).await,
             BashCommand::Run(run) => run,
         };
-        let yield_ms = run.yield_time_ms;
-        let mut process = match Process::spawn(&run, &cwd, &output_directory).await {
+        let yield_ms = match output_budget {
+            OutputBudget::Model => Some(run.yield_time_ms.unwrap_or(super::spec::DEFAULT_WAIT_MS)),
+            OutputBudget::Sandbox { .. } => run.yield_time_ms,
+        };
+        let mut process = match Process::spawn(&run, &cwd, &output_directory, output_budget).await {
             Ok(process) => process,
             Err(error) => return error_result(error),
         };
-        if yield_ms > 0 {
-            let yield_at = tokio::time::sleep(Duration::from_millis(yield_ms));
-            tokio::pin!(yield_at);
+        if yield_ms != Some(0) {
+            let mut yield_at = yield_ms.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
             loop {
                 tokio::select! {
                     biased;
@@ -336,13 +339,19 @@ impl BashTasks {
                         ProcessEvent::Progress(display) => on_update(display).await,
                         ProcessEvent::Finished(outcome) => return process.finish(outcome).await.0,
                     },
-                    () = &mut yield_at => break,
+                    () = async {
+                        match yield_at.as_mut() {
+                            Some(sleep) => sleep.as_mut().await,
+                            None => std::future::pending().await,
+                        }
+                    } => break,
                 }
             }
         }
         if signal.is_cancelled() {
             return process.finish(Outcome::Stopped).await.0;
         }
+        process.discard_sandbox_raw();
         process.persist_output();
         let description = run.effective_description();
         let command = run.command;
@@ -403,7 +412,7 @@ impl BashTasks {
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
         result.append_content("\n\nRunning in the background; completion arrives via <background-task>. End your turn or continue independent work, and use task_action=\"output\" only if you need live output now.");
-        let result = if yield_ms > 0 {
+        let result = if yield_ms.is_some_and(|ms| ms > 0) {
             result.with_background_yield()
         } else {
             result

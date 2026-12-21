@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::registry::ToolDisplay;
+use super::registry::{OutputBudget, ToolDisplay};
 use super::{ToolExecution, error_result};
 use protocol::BuiltinToolName;
 
@@ -134,18 +134,14 @@ pub(crate) fn search_spec() -> model::ToolDefinition {
                 },
                 "count": {
                     "type": "integer",
-                    "minimum": MIN_SEARCH_COUNT,
-                    "maximum": MAX_SEARCH_COUNT,
-                    "default": 10,
-                    "description": "Result count"
+                    "description": "Result count (1-50, default 10)"
                 },
                 "original_question": {
                     "type": "string",
                     "description": "Optional original user question (<=512 chars)"
                 }
             },
-            "required": ["query"],
-            "additionalProperties": false
+            "required": ["query"]
         }),
     }
 }
@@ -162,8 +158,7 @@ pub(crate) fn fetch_spec() -> model::ToolDefinition {
                     "description": "http:// or https:// URL"
                 }
             },
-            "required": ["url"],
-            "additionalProperties": false
+            "required": ["url"]
         }),
     }
 }
@@ -172,6 +167,7 @@ pub(super) async fn execute_search(
     args: WebSearchArgs,
     access: Arc<WebSearchAccess>,
     output_directory: PathBuf,
+    output_budget: OutputBudget,
     signal: &CancellationToken,
 ) -> ToolExecution {
     if signal.is_cancelled() {
@@ -189,13 +185,14 @@ pub(super) async fn execute_search(
         Err(error) => return error_result(error.to_string()),
     };
     let formatted = format_search_results(&args.query, &response.results);
-    bound_output(formatted, output_directory, WEB_SEARCH_MODEL_MAX_BYTES).await
+    bound_output(formatted, output_directory, output_budget, WEB_SEARCH_MODEL_MAX_BYTES).await
 }
 
 pub(super) async fn execute_fetch(
     args: WebFetchArgs,
     access: Arc<WebSearchAccess>,
     output_directory: PathBuf,
+    output_budget: OutputBudget,
     signal: &CancellationToken,
 ) -> ToolExecution {
     if signal.is_cancelled() {
@@ -208,7 +205,7 @@ pub(super) async fn execute_fetch(
         Err(error) => return error_result(error.to_string()),
     };
     let formatted = format_fetch_result(&args.url, &response);
-    bound_output(formatted, output_directory, WEB_FETCH_MODEL_MAX_BYTES).await
+    bound_output(formatted, output_directory, output_budget, WEB_FETCH_MODEL_MAX_BYTES).await
 }
 
 fn cap_web_model_output(
@@ -240,7 +237,29 @@ fn cap_web_model_output(
     (out, spill_path)
 }
 
-async fn bound_output(content: String, output_directory: PathBuf, max_model_bytes: usize) -> ToolExecution {
+async fn bound_output(
+    content: String,
+    output_directory: PathBuf,
+    output_budget: OutputBudget,
+    max_model_bytes: usize,
+) -> ToolExecution {
+    if let OutputBudget::Sandbox { max_bytes } = output_budget {
+        if content.len() <= max_bytes {
+            return ToolExecution::text(content);
+        }
+        let len = content.len();
+        let spill =
+            tokio::task::spawn_blocking(move || super::output::spill_to_disk(&content, &output_directory))
+                .await
+                .expect("web output spill completes while the runtime is running");
+        return ToolExecution::error(format!(
+            "Web output exceeded sandbox limit ({}; {} total).\n{}",
+            super::output::SizeDisplay(max_bytes as u64, ""),
+            super::output::SizeDisplay(len as u64, ""),
+            spill.note
+        ))
+        .with_spill_path(spill.path);
+    }
     let (model_text, bounded_display, spill_path) = tokio::task::spawn_blocking(move || {
         let bounded = super::output::format_head_bounded_with_spill(&content, &output_directory);
         let (model_text, spill_path) =

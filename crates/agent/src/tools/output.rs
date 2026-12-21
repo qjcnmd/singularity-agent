@@ -1,20 +1,20 @@
+mod spill;
+
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use memchr::{memchr, memchr_iter, memrchr};
-use uuid::Uuid;
 
-use crate::shared::FULL_OUTPUT_PREFIX;
+use self::spill::{SpillWriter, exceeds_spill_limit, spill_note_from_result, spill_outcome};
+pub(super) use self::spill::{format_spill_note, spill_to_disk};
 use crate::tools::registry::{
-    COMMAND_MAX_BYTES, COMMAND_MAX_LINES, COMMAND_MODEL_MAX_BYTES, COMMAND_MODEL_MAX_LINES, WEB_MAX_BYTES,
-    WEB_MAX_LINES,
+    COMMAND_MAX_BYTES, COMMAND_MAX_LINES, COMMAND_MODEL_MAX_BYTES, COMMAND_MODEL_MAX_LINES, OutputBudget,
+    WEB_MAX_BYTES, WEB_MAX_LINES,
 };
-
-const FULL_OUTPUT_ERROR_PREFIX: &str = "Full output could not be saved: ";
 
 const COMMAND_HEAD_LINES: usize = COMMAND_MAX_LINES / 2;
 const COMMAND_TAIL_LINES: usize = COMMAND_MAX_LINES - COMMAND_HEAD_LINES;
@@ -27,81 +27,51 @@ const COMMAND_MODEL_TAIL_BYTES: usize = COMMAND_MODEL_MAX_BYTES - COMMAND_MODEL_
 const MIN_REPEAT_COLLAPSE: usize = 3;
 const MIN_PARTIAL_LINE_FILL_BYTES: usize = 512;
 const INTERNAL_TAIL_MAX_BYTES: usize = COMMAND_MAX_BYTES * 2;
-const MAX_SPILL_BYTES: usize = 50 * 1024 * 1024;
-const SPILL_TRUNCATED_MARKER: &str = "\n[Full output truncated at 50 MiB disk limit]\n";
 
-pub(super) fn format_spill_note(path: Option<&str>, error: Option<&str>) -> Option<String> {
-    if let Some(error) = error {
-        Some(format!("{FULL_OUTPUT_ERROR_PREFIX}{error}"))
-    } else {
-        path.map(|path| format!("{FULL_OUTPUT_PREFIX}{path}"))
-    }
+pub(super) enum SandboxCapture {
+    Ok(String),
+    Overflowed { total_bytes: usize, max_bytes: usize },
 }
 
-pub(super) struct SpillOutcome {
-    pub(super) note: String,
-    pub(super) path: Option<String>,
+struct SandboxRawCapture {
+    buf: String,
+    max_bytes: usize,
+    overflowed: bool,
 }
 
-fn spill_outcome(result: Result<&SpillWriter, &io::Error>) -> SpillOutcome {
-    SpillOutcome {
-        note: spill_note_from_result(result),
-        path: result.ok().map(|spill| spill.path.to_string_lossy().into_owned()),
-    }
-}
-
-fn spill_note_from_result(result: Result<&SpillWriter, &io::Error>) -> String {
-    match result {
-        Ok(spill) if spill.truncated => format!(
-            "[Full output truncated at 50 MiB disk limit]\n{FULL_OUTPUT_PREFIX}{}",
-            spill.path.display()
-        ),
-        Ok(spill) => format!("{FULL_OUTPUT_PREFIX}{}", spill.path.display()),
-        Err(error) => format!("{FULL_OUTPUT_ERROR_PREFIX}{error}"),
-    }
-}
-
-struct SpillWriter {
-    path: PathBuf,
-    file: io::BufWriter<std::fs::File>,
-    written: usize,
-    truncated: bool,
-}
-
-impl SpillWriter {
-    fn create(root: &Path, initial: &str) -> io::Result<Self> {
-        std::fs::create_dir_all(root)?;
-        let path = root.join(format!("{}.log", Uuid::new_v4()));
-        let file = io::BufWriter::with_capacity(16 * 1024, std::fs::File::create_new(&path)?);
-        let mut writer = Self { path, file, written: 0, truncated: false };
-        writer.write_bounded(initial)?;
-        writer.flush()?;
-        Ok(writer)
-    }
-
-    fn write_bounded(&mut self, text: &str) -> io::Result<()> {
-        if self.truncated || text.is_empty() {
-            return Ok(());
+impl SandboxRawCapture {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: String::new(),
+            max_bytes,
+            overflowed: false,
         }
-        let remaining = MAX_SPILL_BYTES.saturating_sub(self.written);
-        if text.len() <= remaining {
-            self.file.write_all(text.as_bytes())?;
-            self.written += text.len();
-            return Ok(());
-        }
-        let end = text.floor_char_boundary(remaining);
-        if end > 0 {
-            self.file.write_all(&text.as_bytes()[..end])?;
-            self.written += end;
-        }
-        self.file.write_all(SPILL_TRUNCATED_MARKER.as_bytes())?;
-        self.file.flush()?;
-        self.truncated = true;
-        Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+    fn ingest(&mut self, text: &str) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        if self.buf.len().saturating_add(text.len()) > self.max_bytes {
+            self.overflowed = true;
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+            return true;
+        }
+        self.buf.push_str(text);
+        false
+    }
+
+    fn will_overflow(&self, text: &str) -> bool {
+        !self.overflowed && self.buf.len().saturating_add(text.len()) > self.max_bytes
+    }
+
+    fn finish(self, total_bytes: usize) -> SandboxCapture {
+        if self.overflowed {
+            SandboxCapture::Overflowed { total_bytes, max_bytes: self.max_bytes }
+        } else {
+            SandboxCapture::Ok(self.buf)
+        }
     }
 }
 
@@ -116,6 +86,7 @@ pub(crate) struct CaptureState {
     completed_lines: usize,
     spill: Option<io::Result<SpillWriter>>,
     last_progress: Option<(Instant, usize)>,
+    sandbox: Option<SandboxRawCapture>,
 }
 
 impl CaptureState {
@@ -133,7 +104,20 @@ impl CaptureState {
         }
     }
 
+    pub(super) fn discard_sandbox_raw(&mut self) {
+        self.sandbox = None;
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(directory: PathBuf) -> Self {
+        Self::new_for_budget(directory, OutputBudget::Model)
+    }
+
+    pub(crate) fn new_for_budget(directory: PathBuf, budget: OutputBudget) -> Self {
+        let sandbox = match budget {
+            OutputBudget::Model => None,
+            OutputBudget::Sandbox { max_bytes } => Some(SandboxRawCapture::new(max_bytes)),
+        };
         Self {
             directory,
             head: String::new(),
@@ -145,6 +129,7 @@ impl CaptureState {
             completed_lines: 0,
             spill: None,
             last_progress: None,
+            sandbox,
         }
     }
 
@@ -162,10 +147,13 @@ impl CaptureState {
             Some(Ok(spill)) => {
                 return !spill.truncated
                     && (spill.file.buffer().len() + text.len() >= spill.file.capacity()
-                        || spill.written.saturating_add(text.len()) > MAX_SPILL_BYTES);
+                        || exceeds_spill_limit(spill.written, text.len()));
             }
             Some(Err(_)) => return false,
             None => {}
+        }
+        if self.sandbox.as_ref().is_some_and(|s| s.will_overflow(text)) {
+            return true;
         }
         if self.total_bytes.saturating_add(text.len()) > COMMAND_MAX_BYTES {
             return true;
@@ -232,13 +220,14 @@ impl CaptureState {
                 self.head_hit_byte_cap = hit_byte_cap;
             }
         }
+        let sandbox_overflowed = self.sandbox.as_mut().is_some_and(|s| s.ingest(text));
         if let Some(Ok(spill)) = &mut self.spill
             && let Err(error) = spill.write_bounded(text)
         {
             self.spill = Some(Err(error));
         }
         self.tail.push_str(text);
-        if self.spill.is_none() && self.is_truncated() {
+        if self.spill.is_none() && (self.is_truncated() || sandbox_overflowed) {
             self.spill = Some(SpillWriter::create(&self.directory, &self.tail));
         }
         // Trimming only past twice the limit keeps the retained suffix at least the limit while amortizing the copy.
@@ -298,12 +287,14 @@ impl CaptureState {
             file_error,
             incomplete,
         };
+        let sandbox_raw = self.sandbox.take().map(|s| s.finish(self.total_bytes));
         FinishedCapture {
             display_content,
             display_spill_note,
             model_content,
             model_spill_note,
             model_snapshot,
+            sandbox_raw,
         }
     }
 
@@ -416,6 +407,7 @@ pub(super) struct FinishedCapture {
     pub(super) model_content: String,
     pub(super) model_spill_note: Option<String>,
     pub(super) model_snapshot: crate::session::CommandOutputSnapshot,
+    pub(super) sandbox_raw: Option<SandboxCapture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,10 +684,6 @@ fn truncate_folded_lines(
         max_bytes,
         false,
     )
-}
-
-pub(super) fn spill_to_disk(content: &str, output_directory: &Path) -> SpillOutcome {
-    spill_outcome(SpillWriter::create(output_directory, content).as_ref())
 }
 
 pub(super) struct HeadBoundedOutput {

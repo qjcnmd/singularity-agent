@@ -82,10 +82,11 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
         BashCommand::Run(RunCommand {
             command: "echo bash_done".into(),
             timeout_ms: None,
-            yield_time_ms: 0,
+            yield_time_ms: Some(0),
         }),
         ws.clone(),
         out_dir.clone(),
+        crate::tools::OutputBudget::Model,
         CancellationToken::new(),
         |_| async {},
     ))
@@ -112,10 +113,11 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
         BashCommand::Run(RunCommand {
             command: "sleep 30".into(),
             timeout_ms: None,
-            yield_time_ms: 0,
+            yield_time_ms: Some(0),
         }),
         ws.clone(),
         out_dir.clone(),
+        crate::tools::OutputBudget::Model,
         CancellationToken::new(),
         |_| async {},
     ))
@@ -165,10 +167,11 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
         BashCommand::Run(RunCommand {
             command: "yes 0123456789abcdef0123456789abcdef | head -n 1000".into(),
             timeout_ms: None,
-            yield_time_ms: 10_000,
+            yield_time_ms: Some(10_000),
         }),
         ws,
         out_dir,
+        crate::tools::OutputBudget::Model,
         CancellationToken::new(),
         |_| async {},
     ))
@@ -188,9 +191,11 @@ async fn run_cmd(
     let run = RunCommand {
         command,
         timeout_ms: timeout_ms.and_then(NonZeroU64::new),
-        yield_time_ms: 30_000,
+        yield_time_ms: Some(30_000),
     };
-    let mut process = Process::spawn(&run, cwd, spill_dir).await.expect("spawn bash");
+    let mut process = Process::spawn(&run, cwd, spill_dir, crate::tools::OutputBudget::Model)
+        .await
+        .expect("spawn bash");
     let outcome = loop {
         if let ProcessEvent::Finished(outcome) = process.next(&cancel).await {
             break outcome;

@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::registry::{ABORTED_MESSAGE, DEFAULT_MAX_BYTES, ToolExecution, default_max_kb, error_result};
+use super::registry::{
+    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, OutputBudget, ToolExecution, default_max_kb, error_result,
+};
 use protocol::BuiltinToolName;
 
 const DEFAULT_GLOB_LIMIT: usize = 100;
@@ -262,17 +264,26 @@ pub(super) fn push_bounded_line(output: &mut String, line: &str, max_bytes: usiz
     true
 }
 
-pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -> ToolExecution {
+pub(crate) fn execute(
+    args: &GlobArgs,
+    cwd: &Path,
+    output_budget: OutputBudget,
+    signal: &CancellationToken,
+) -> ToolExecution {
     if signal.is_cancelled() {
         return error_result(ABORTED_MESSAGE);
     }
+    let (max_bytes, default_limit, max_limit) = match output_budget {
+        OutputBudget::Model => (DEFAULT_MAX_BYTES, DEFAULT_GLOB_LIMIT, MAX_GLOB_LIMIT),
+        OutputBudget::Sandbox { max_bytes } => (max_bytes, MAX_COLLECT_MATCHES, MAX_COLLECT_MATCHES),
+    };
     let compiled = match compile_glob(&args.pattern) {
         Ok(compiled) => compiled,
         Err(error) => return error,
     };
-    let limit = args.limit.map_or(DEFAULT_GLOB_LIMIT, |value| {
-        usize::try_from(value).unwrap_or(MAX_GLOB_LIMIT).clamp(1, MAX_GLOB_LIMIT)
-    });
+    let limit = args
+        .limit
+        .map_or(default_limit, |value| usize::try_from(value).unwrap_or(max_limit).clamp(1, max_limit));
     let (search_root, metadata) = match inspect_search_target(args.path.as_deref(), cwd) {
         Ok(SearchTarget::Skip) => return ToolExecution::text("No files found."),
         Ok(SearchTarget::Ready(path, metadata)) => (path, metadata),
@@ -347,7 +358,7 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
     let mut truncated_by_bytes = false;
 
     for (_, path) in &matches {
-        if !push_bounded_line(&mut output, path, DEFAULT_MAX_BYTES) {
+        if !push_bounded_line(&mut output, path, max_bytes) {
             truncated_by_bytes = true;
             break;
         }
@@ -357,8 +368,8 @@ pub(crate) fn execute(args: &GlobArgs, cwd: &Path, signal: &CancellationToken) -
     if truncated_by_bytes {
         let _ = write!(
             output,
-            "\n\n[Output truncated at {}KB (showing {shown} of {total_found} matches). Narrow the path or pattern.]",
-            default_max_kb()
+            "\n\n[Output truncated at {} (showing {shown} of {total_found} matches). Narrow the path or pattern.]",
+            super::output::SizeDisplay(max_bytes as u64, "")
         );
     } else if hit_collect_cap {
         let _ = write!(

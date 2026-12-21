@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::registry::OutputBudget;
 use super::{ToolExecution, error_result};
 use crate::image::InputImage;
 use protocol::BuiltinToolName;
@@ -36,13 +37,11 @@ pub(crate) fn schema_spec() -> model::ToolDefinition {
                 "server": { "type": "string", "description": "MCP server ID" },
                 "tools": {
                     "type": "array",
-                    "minItems": 1,
                     "items": { "type": "string" },
                     "description": "Tool names on that server"
                 }
             },
-            "required": ["server", "tools"],
-            "additionalProperties": false
+            "required": ["server", "tools"]
         }),
     }
 }
@@ -58,8 +57,7 @@ pub(crate) fn call_spec() -> model::ToolDefinition {
                 "tool": { "type": "string", "description": "Tool name" },
                 "arguments": { "type": "object", "description": "JSON arguments matching the tool schema" }
             },
-            "required": ["server", "tool"],
-            "additionalProperties": false
+            "required": ["server", "tool"]
         }),
     }
 }
@@ -236,7 +234,11 @@ pub(super) fn format_schema_section(name: &str, description: &str, schema: &Map<
     format!("Tool: {name}\nDescription: {description}\nInput schema:\n{schema}")
 }
 
-pub(crate) fn execute_schema(tools: &[McpTool], output_directory: &std::path::Path) -> ToolExecution {
+pub(crate) fn execute_schema(
+    tools: &[McpTool],
+    output_directory: &std::path::Path,
+    output_budget: OutputBudget,
+) -> ToolExecution {
     let mut joined = String::new();
     for (idx, tool) in tools.iter().enumerate() {
         if idx > 0 {
@@ -248,14 +250,33 @@ pub(crate) fn execute_schema(tools: &[McpTool], output_directory: &std::path::Pa
             tool.parameters_schema.as_ref(),
         ));
     }
-    let bounded = super::output::format_head_bounded_with_spill(&joined, output_directory);
-    ToolExecution::text(bounded.display).with_spill_path(bounded.spill_path)
+    match output_budget {
+        OutputBudget::Model => {
+            let bounded = super::output::format_head_bounded_with_spill(&joined, output_directory);
+            ToolExecution::text(bounded.display).with_spill_path(bounded.spill_path)
+        }
+        OutputBudget::Sandbox { max_bytes } => {
+            if joined.len() <= max_bytes {
+                ToolExecution::text(joined)
+            } else {
+                let spill = super::output::spill_to_disk(&joined, output_directory);
+                ToolExecution::error(format!(
+                    "MCP schema output exceeded sandbox limit ({}; {} total).\n{}",
+                    super::output::SizeDisplay(max_bytes as u64, ""),
+                    super::output::SizeDisplay(joined.len() as u64, ""),
+                    spill.note
+                ))
+                .with_spill_path(spill.path)
+            }
+        }
+    }
 }
 
 pub(super) async fn execute(
     tool: McpTool,
     args: Map<String, Value>,
     output_directory: std::path::PathBuf,
+    output_budget: OutputBudget,
     signal: &CancellationToken,
 ) -> ToolExecution {
     if signal.is_cancelled() {
@@ -283,9 +304,28 @@ pub(super) async fn execute(
             }
             Err(error) => error_result(error.to_string()),
         };
-        let bounded = super::output::format_head_tail_bounded(execution.content(), &output_directory);
-        execution.replace_content(bounded.content);
-        execution.set_spill_path(bounded.spill_path);
+        match output_budget {
+            OutputBudget::Model => {
+                let bounded = super::output::format_head_tail_bounded(execution.content(), &output_directory);
+                execution.replace_content(bounded.content);
+                execution.set_spill_path(bounded.spill_path);
+            }
+            OutputBudget::Sandbox { max_bytes } => {
+                let len = execution.content().len();
+                if len > max_bytes {
+                    let spill = super::output::spill_to_disk(execution.content(), &output_directory);
+                    execution.replace_content(format!(
+                        "MCP tool '{}' output exceeded sandbox limit ({}; {} total).\n{}",
+                        tool.name,
+                        super::output::SizeDisplay(max_bytes as u64, ""),
+                        super::output::SizeDisplay(len as u64, ""),
+                        spill.note
+                    ));
+                    execution.set_spill_path(spill.path);
+                    execution.mark_error();
+                }
+            }
+        }
         execution
     })
     .await
