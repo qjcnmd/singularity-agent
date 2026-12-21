@@ -5,13 +5,12 @@ use std::f32::consts::FRAC_PI_2;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use protocol::{ChangedFileStatus, ThreadSummary};
+use protocol::ChangedFileStatus;
 use rune::{
     Anim, BackdropBlur, Color, Cursor, Drag, El, IntoTextStr, Key, Phase, TextStyle, col, el, row, text,
 };
 
 use crate::icons;
-use crate::state::copy::NEW_TASK_TITLE;
 use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href, path_base_name};
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
@@ -43,24 +42,6 @@ pub(crate) fn toggle_set(set: &mut BTreeSet<String>, key: &str) {
 pub(crate) fn skills_cache_read_instant() -> Instant {
     static START: OnceLock<Instant> = OnceLock::new();
     *START.get_or_init(Instant::now)
-}
-
-/// Resolves one session's display title matching `session_titles` without allocating a `BTreeMap`.
-pub(crate) fn resolve_session_title(sessions: &[ThreadSummary], summary: &ThreadSummary) -> String {
-    if let Some(trimmed) = summary.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        return trimmed.to_owned();
-    }
-    let key = (summary.created_at.as_str(), summary.thread_id.as_str());
-    let (mut total, mut rank) = (0usize, 0usize);
-    for s in sessions.iter().filter(|s| s.title.as_deref().is_none_or(|t| t.trim().is_empty())) {
-        total += 1;
-        rank += usize::from((s.created_at.as_str(), s.thread_id.as_str()) < key);
-    }
-    if total > 1 {
-        format!("{NEW_TASK_TITLE} {}", rank + 1)
-    } else {
-        NEW_TASK_TITLE.to_owned()
-    }
 }
 
 pub(crate) fn icon_button<S: 'static>(

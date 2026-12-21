@@ -52,7 +52,6 @@ pub struct EffortSliderState {
     pub dragging: bool,
     pub hovered: bool,
     pub kbd_focus: bool,
-    pub reduced_motion: bool,
     pub time_sec: f64,
     drift_time_sec: f64,
     grab_shift: f32,
@@ -70,7 +69,7 @@ impl EffortSliderState {
     fn set_ratio_target(&mut self, target: f32, from: f32, instant: bool) {
         let dur = (0.175 + f64::from((target - from).abs()) * 0.145).clamp(0.170, 0.320);
         self.ratio_tween.value = from;
-        self.ratio_tween.animate_to(target, self.time_sec, dur, instant || self.reduced_motion);
+        self.ratio_tween.animate_to(target, self.time_sec, dur, instant);
         self.visual_ratio = self.ratio_tween.value;
     }
 
@@ -89,25 +88,24 @@ impl EffortSliderState {
     }
 
     /// Triggers the `effort-appear` header text transition when the active tier label changes.
-    pub fn sync_label(&mut self, label: Option<&str>) {
+    pub fn sync_label(&mut self, label: Option<&str>, rm: bool) {
         if self.last_label.as_deref() == label {
             return;
         }
         let had_prev = self.last_label.is_some();
         self.last_label = label.map(str::to_owned);
-        self.label_anim_start =
-            (had_prev && label.is_some() && !self.reduced_motion).then_some(self.time_sec);
+        self.label_anim_start = (had_prev && label.is_some() && !rm).then_some(self.time_sec);
     }
 
     /// Cancels an active pointer gesture without committing.
-    pub fn cancel_drag(&mut self) {
+    pub fn cancel_drag(&mut self, rm: bool) {
         self.dragging = false;
         self.preview_ratio = None;
         self.grab_shift = 0.0;
-        self.update_scale_target(false);
+        self.update_scale_target(false, rm);
     }
 
-    fn update_scale_target(&mut self, disabled: bool) {
+    fn update_scale_target(&mut self, disabled: bool, rm: bool) {
         let next = if disabled {
             0.0
         } else if self.preview_ratio.is_some() {
@@ -118,22 +116,21 @@ impl EffortSliderState {
             0.0
         };
         if (next - self.scale_delta_tween.target).abs() >= 0.001 {
-            self.scale_delta_tween
-                .animate_to(next, self.time_sec, DUR_KNOB_SCALE, self.reduced_motion);
+            self.scale_delta_tween.animate_to(next, self.time_sec, DUR_KNOB_SCALE, rm);
         }
     }
 
     /// Advances active animations and continuous sky drift.
     ///
     /// Returns `true` when another frame should be scheduled, or `false` when idle (0 CPU).
-    pub fn tick(&mut self, dt_sec: f64, open: bool, sky: ModelPickerSky, is_max: bool) -> bool {
+    pub fn tick(&mut self, dt_sec: f64, open: bool, sky: ModelPickerSky, is_max: bool, rm: bool) -> bool {
         if !open {
             return false;
         }
         let dt = clamp_dt(dt_sec);
         self.time_sec += dt;
 
-        if self.reduced_motion {
+        if rm {
             self.visual_ratio = self.preview_ratio.unwrap_or(self.ratio_tween.target);
             self.ratio_tween.snap(self.visual_ratio);
             self.scale_delta_tween.snap(self.scale_delta_tween.target);
@@ -203,6 +200,7 @@ impl EffortSliderState {
         variants_len: usize,
         selected_index: usize,
         disabled: bool,
+        rm: bool,
     ) -> Option<usize> {
         if disabled || variants_len <= 1 {
             return None;
@@ -230,7 +228,7 @@ impl EffortSliderState {
                 self.preview_ratio = Some(preview);
                 self.visual_ratio = preview;
                 self.dragging = false;
-                self.update_scale_target(false);
+                self.update_scale_target(false, rm);
                 None
             }
             Phase::Move => {
@@ -255,13 +253,13 @@ impl EffortSliderState {
                     (clamped != selected_index.min(last_index)).then_some(clamped)
                 };
                 let visual_now = self.visual_ratio;
-                self.cancel_drag();
+                self.cancel_drag(rm);
                 self.visual_ratio = visual_now;
                 if let Some(target_idx) = next_idx {
                     self.initialized = true;
-                    self.set_ratio_target(target_idx as f32 / last_index as f32, visual_now, false);
+                    self.set_ratio_target(target_idx as f32 / last_index as f32, visual_now, rm);
                 } else {
-                    self.sync_target(variants_len, selected_index, false);
+                    self.sync_target(variants_len, selected_index, rm);
                 }
                 next_idx
             }
@@ -285,6 +283,7 @@ pub fn effort_slider<S: 'static>(
     sky: ModelPickerSky,
     tokens: &ThemeTokens,
     ui: &EffortSliderState,
+    reduced_motion: bool,
     ui_mut: impl Fn(&mut S) -> &mut EffortSliderState + Clone + 'static,
     on_commit: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
@@ -395,10 +394,12 @@ pub fn effort_slider<S: 'static>(
         .on_hover_change(move |s: &mut S, over, _tx| {
             let st = ui_hover(s);
             st.hovered = over;
-            st.update_scale_target(is_disabled);
+            st.update_scale_target(is_disabled, reduced_motion);
         })
         .on_drag(move |s: &mut S, drag, _tx| {
-            if let Some(idx) = ui_drag(s).handle_drag(drag, variants_len, safe_selected, is_disabled) {
+            if let Some(idx) =
+                ui_drag(s).handle_drag(drag, variants_len, safe_selected, is_disabled, reduced_motion)
+            {
                 commit_drag(s, idx);
             }
         })
@@ -409,8 +410,8 @@ pub fn effort_slider<S: 'static>(
             let st = ui_key(s);
             let next = match &ev.key {
                 Key::Escape if st.dragging || st.preview_ratio.is_some() => {
-                    st.cancel_drag();
-                    st.sync_target(variants_len, safe_selected, false);
+                    st.cancel_drag(reduced_motion);
+                    st.sync_target(variants_len, safe_selected, reduced_motion);
                     return true;
                 }
                 Key::Left | Key::Down => safe_selected.saturating_sub(1),
@@ -421,7 +422,7 @@ pub fn effort_slider<S: 'static>(
             };
             st.kbd_focus = true;
             if next != safe_selected {
-                st.sync_target(variants_len, next, false);
+                st.sync_target(variants_len, next, reduced_motion);
                 commit_key(s, next);
             }
             true

@@ -28,8 +28,8 @@ use super::primitives::{icon_button, up_down_chevron};
 pub use capsules::capsule_popover_view;
 use capsules::context_capsules_bar;
 use popups::{
-    build_candidate_popup, clamp_char_boundary, composer_toolbar, draft_annotations_tray, draft_images_row,
-    file_chips_row, resolve_skill_fallback,
+    SendMode, build_candidate_popup, clamp_char_boundary, composer_toolbar, draft_annotations_tray,
+    draft_images_row, file_chips_row, resolve_skill_fallback,
 };
 
 pub(super) const CANDIDATE_ROW_HEIGHT: f32 = 33.0;
@@ -71,11 +71,9 @@ pub struct ComposerUi {
     pub capsule_visible_kind: Option<CapsulePopover>,
     capsule_anim: PopoverAnim,
     pub capsule_time_sec: f64,
-    pub capsule_reduced_motion: bool,
     pub capsule_rects: Vec<(CapsulePopover, [f32; 4])>,
     pub capsule_popover_size: Option<[f32; 2]>,
     pub capsule_toggle_anim: BTreeMap<String, (f64, bool)>,
-    pub model_picker_open: bool,
     pub model_trigger_rect: Option<[f32; 4]>,
     pub skill_candidates: Vec<SkillMetadata>,
     pub file_candidates: Vec<String>,
@@ -97,11 +95,9 @@ impl Default for ComposerUi {
             capsule_visible_kind: None,
             capsule_anim: PopoverAnim::default(),
             capsule_time_sec: 0.0,
-            capsule_reduced_motion: false,
             capsule_rects: Vec::new(),
             capsule_popover_size: None,
             capsule_toggle_anim: BTreeMap::new(),
-            model_picker_open: false,
             model_trigger_rect: None,
             skill_candidates: Vec::new(),
             file_candidates: Vec::new(),
@@ -119,7 +115,7 @@ impl ComposerUi {
         self.capsule_visible_kind.is_some() && self.capsule_anim.is_visible()
     }
 
-    pub fn set_capsule_open(&mut self, next: Option<CapsulePopover>) {
+    pub fn set_capsule_open(&mut self, next: Option<CapsulePopover>, rm: bool) {
         if self.open_capsule == next {
             return;
         }
@@ -128,10 +124,10 @@ impl ComposerUi {
             Some(kind) => {
                 self.capsule_visible_kind = Some(kind);
                 self.capsule_popover_size = None;
-                self.capsule_anim.set_open(true, self.capsule_reduced_motion);
+                self.capsule_anim.set_open(true, rm);
             }
             None => {
-                self.capsule_anim.set_open(false, self.capsule_reduced_motion);
+                self.capsule_anim.set_open(false, rm);
                 if !self.capsule_anim.is_visible() {
                     self.capsule_visible_kind = None;
                 }
@@ -140,11 +136,11 @@ impl ComposerUi {
     }
 
     /// Closes an open `Group` popover if the latest context preview dropped all modules in that group.
-    pub fn close_empty_group_popover(&mut self, store: &AppStore) {
+    pub fn close_empty_group_popover(&mut self, store: &AppStore, rm: bool) {
         if let Some(CapsulePopover::Group(g)) = self.open_capsule
             && !store.active_context_modules().iter().any(|m| m.group == g)
         {
-            self.set_capsule_open(None);
+            self.set_capsule_open(None, rm);
         }
     }
 
@@ -152,8 +148,8 @@ impl ComposerUi {
         self.capsule_rects.iter().find(|(k, _)| *k == kind).map(|(_, r)| *r)
     }
 
-    pub fn record_capsule_toggle(&mut self, module_id: &str, now_on: bool) {
-        if !self.capsule_reduced_motion {
+    pub fn record_capsule_toggle(&mut self, module_id: &str, now_on: bool, rm: bool) {
+        if !rm {
             self.capsule_toggle_anim.insert(module_id.to_owned(), (self.capsule_time_sec, now_on));
         }
     }
@@ -187,8 +183,8 @@ impl ComposerUi {
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
     )]
-    pub fn tick_busy(&mut self, dt_sec: f64, is_busy: bool) -> bool {
-        if !is_busy || self.capsule_reduced_motion {
+    pub fn tick_busy(&mut self, dt_sec: f64, is_busy: bool, rm: bool) -> bool {
+        if !is_busy || rm {
             return false;
         }
         self.busy_spin_sec = (self.busy_spin_sec + clamp_dt(dt_sec) as f32) % 0.75;
@@ -196,17 +192,17 @@ impl ComposerUi {
     }
 
     /// Advances capsule popover open/close, popup enter, and checkbox scale animations.
-    pub fn tick_capsule(&mut self, dt_sec: f64) -> bool {
+    pub fn tick_capsule(&mut self, dt_sec: f64, rm: bool) -> bool {
         let dt = clamp_dt(dt_sec);
-        let mut active = self.popup_enter.tick_with_reduced(dt, self.capsule_reduced_motion);
-        let pop_active = self.capsule_anim.tick(dt, &CAPSULE_POPOVER_SPEC, self.capsule_reduced_motion);
+        let mut active = self.popup_enter.tick_with_reduced(dt, rm);
+        let pop_active = self.capsule_anim.tick(dt, &CAPSULE_POPOVER_SPEC, rm);
         if pop_active && !self.capsule_anim.is_visible() {
             self.capsule_visible_kind = None;
         }
         active |= pop_active;
         let animating_checks = !self.capsule_toggle_anim.is_empty();
         if animating_checks {
-            if self.capsule_reduced_motion {
+            if rm {
                 self.capsule_toggle_anim.clear();
             } else {
                 self.capsule_time_sec += dt;
@@ -287,11 +283,16 @@ pub fn active_composer_trigger(ui: &ComposerUi) -> Option<InputTrigger> {
 }
 
 /// Renders the bottom composer region (context capsules, candidate popup, and 20pt rounded card).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat view builder parameters; single-use props struct adds boilerplate"
+)]
 pub fn composer_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     _kit: &Kit,
     ui: &ComposerUi,
+    model_picker_open: bool,
     win_size: (f32, f32),
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
     on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
@@ -434,14 +435,22 @@ pub fn composer_view<S: 'static>(
             }
         });
 
+    let mode = if !shows_stop && can_send {
+        SendMode::Send
+    } else if matches!(phase, SessionPhase::Compacting | SessionPhase::Stopping) {
+        SendMode::Busy
+    } else if shows_stop {
+        SendMode::Stop
+    } else {
+        SendMode::Idle
+    };
     let tb = composer_toolbar(
         store,
         tokens,
         ui,
         input_disabled || pending_q,
-        shows_stop,
-        phase,
-        can_send,
+        model_picker_open,
+        mode,
         on_action.clone(),
     );
     let (on_drop, on_drop_h) = (on_action.clone(), on_action.clone());

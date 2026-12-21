@@ -16,16 +16,11 @@ use super::{
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
     let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
     let should_open = app.store.prefs.background_open && !file_panel_visible;
-    app.right_rail.sync_open(should_open);
+    app.right_rail.sync_open(should_open, app.reduced_motion.get());
 }
 
 pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
     match action {
-        RightRailAction::Close => {
-            app.store.prefs.background_open = false;
-            sync_right_rail_open(app);
-            app.store.schedule_prefs_save(Instant::now());
-        }
         RightRailAction::ToggleContextBreakdown => {
             app.right_rail.context_open = !app.right_rail.context_open;
         }
@@ -43,7 +38,6 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
                 bridge.compact_session(sid.to_owned());
             }
         }
-        RightRailAction::CancelCompact => app.right_rail.compact_confirming = false,
         RightRailAction::RetryContextLoad => ensure_data_loaded(app),
         RightRailAction::ToggleChangesList => {
             app.right_rail.changes_open = !app.right_rail.changes_open;
@@ -99,8 +93,7 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
         }
         RightRailAction::CopyTaskOutput { key, text } => {
             app.pending_copy = Some(text);
-            app.right_rail.copied_key = Some(key);
-            app.right_rail.copied_expires_at = None;
+            app.right_rail.copied_key.set_pending(key);
         }
     }
 }
@@ -115,7 +108,7 @@ pub(crate) fn active_changes_cwd(app: &DesktopApp) -> Option<String> {
 fn request_diff(app: &mut DesktopApp, cwd: String, path: String) {
     let key = (workspace_key(&cwd), normalize_path(&path));
     if app.bridge.is_none()
-        || app.store.workspace_changes.cached_diff(&cwd, &path, "").is_some()
+        || app.store.workspace_changes.cached_diff(&cwd, &path).is_some()
         || app.inflight_diffs.contains(&key)
     {
         return;
@@ -230,13 +223,11 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         FilePanelAction::ToggleMarkdownSource(id) => app.file_panel.toggle_markdown_source(&id),
         FilePanelAction::CopyPath(p) => {
             app.pending_copy = Some(p);
-            app.file_panel.copied_key = Some("fp-copy-path".to_owned());
-            app.file_panel.copied_expires_at = None;
+            app.file_panel.copied_key.set_pending("fp-copy-path".to_owned());
         }
         FilePanelAction::CopyDiff { key, text } => {
             app.pending_copy = Some(text);
-            app.file_panel.copied_key = Some(key);
-            app.file_panel.copied_expires_at = None;
+            app.file_panel.copied_key.set_pending(key);
         }
         FilePanelAction::OpenMarkdownLink(url) => match crate::state::workspace::classify_markdown_href(&url)
         {
@@ -281,10 +272,6 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             app.diff_errors.remove(&key);
             app.inflight_diffs.remove(&key);
             request_diff(app, cwd, path);
-        }
-        FilePanelAction::OpenFileFromDiff { cwd, path } => {
-            app.store.open_file_tab(&path, &cwd, None);
-            ensure_data_loaded(app);
         }
     }
 }

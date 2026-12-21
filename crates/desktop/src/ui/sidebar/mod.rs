@@ -59,8 +59,6 @@ pub struct SidebarUi {
     pub session_slider: SlidingPill,
     pub menu_enter: EnterAnim,
     pub breathe_time_sec: f32,
-    pub reduced_motion: bool,
-    pub relative_time_tick: u64,
 }
 
 impl Default for SidebarUi {
@@ -79,8 +77,6 @@ impl Default for SidebarUi {
             session_slider: SlidingPill::new(DUR_SMOOTH),
             menu_enter: EnterAnim::settled(DUR_MENU),
             breathe_time_sec: 0.0,
-            reduced_motion: false,
-            relative_time_tick: 0,
         }
     }
 }
@@ -132,10 +128,10 @@ impl SidebarUi {
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
     )]
-    pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool) -> bool {
-        let mut active = self.session_slider.tick_with_reduced(dt_sec, self.reduced_motion);
-        active |= self.menu_enter.tick_with_reduced(dt_sec, self.reduced_motion);
-        if has_running_session && !self.reduced_motion {
+    pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool, rm: bool) -> bool {
+        let mut active = self.session_slider.tick_with_reduced(dt_sec, rm);
+        active |= self.menu_enter.tick_with_reduced(dt_sec, rm);
+        if has_running_session && !rm {
             self.breathe_time_sec = (self.breathe_time_sec + clamp_dt(dt_sec) as f32) % 1.6;
             active = true;
         }
@@ -147,13 +143,13 @@ impl SidebarUi {
     }
 
     /// Smoothly animates sidebar width on collapse/expand toggles. Returns `false` at rest.
-    pub fn tick(&mut self, dt_sec: f64, collapsed: bool, expanded_width: f32) -> bool {
+    pub fn tick(&mut self, dt_sec: f64, collapsed: bool, expanded_width: f32, rm: bool) -> bool {
         let target = if collapsed {
             0.0
         } else {
             clamp_sidebar_width(expanded_width)
         };
-        self.drawer.tick(dt_sec, collapsed, target, self.reduced_motion)
+        self.drawer.tick(dt_sec, collapsed, target, rm)
     }
 }
 

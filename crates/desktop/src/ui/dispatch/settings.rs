@@ -24,7 +24,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
     match action {
         SettingsAction::Close => {
             app.settings.protocol_picker_open = false;
-            app.store.settings_modal.open = false;
+            app.store.settings_modal_open = false;
             refresh_context_preview(app);
             ensure_data_loaded(app);
         }
@@ -34,7 +34,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 app.settings.nav_slider.move_to(section.index() as f32 * 34.0);
                 app.settings.pane_enter.restart();
             }
-            app.store.settings_modal.active_tab = section.to_store_tab();
             fetch_settings_section(app, section);
         }
         SettingsAction::SetTheme(theme) => app.store.set_theme(theme, app.bridge.as_ref()),
@@ -448,6 +447,5 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 }
             }
         }
-        SettingsAction::RetryInstructions => fetch_settings_section(app, SettingsSection::Instructions),
     }
 }

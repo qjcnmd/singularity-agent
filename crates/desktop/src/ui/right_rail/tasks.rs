@@ -373,7 +373,7 @@ pub(super) fn background_tasks_section<S: 'static>(
                 format!("$ {}\n{plain}", task.command)
             };
             let copy_key = format!("bg-copy-{}", task.task_id);
-            let is_copied = ui.copied_key.as_deref() == Some(copy_key.as_str());
+            let is_copied = ui.copied_key.get().map(String::as_str) == Some(copy_key.as_str());
             let (out_copy, act_cp) = (out_text.clone(), on_action.clone());
             col()
                 .w_full()

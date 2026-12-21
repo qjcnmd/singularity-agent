@@ -5,12 +5,12 @@ use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
 use super::motion::{DUR_MENU, EnterAnim, apply_menu_enter, clamp_dt};
-use super::primitives::{hline, menu_item, resolve_session_title};
+use super::primitives::{hline, menu_item};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{ContextUsageTone, context_usage_stats, running_task_count};
-use crate::state::workspace::workspace_key;
+use crate::state::workspace::{resolve_session_title, workspace_key};
 use crate::theme::{HEADER_HEIGHT, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb, hex};
 
 const RAIL_WIDTH: f32 = 24.0;
@@ -56,9 +56,7 @@ impl HeaderUi {
 /// Every user interaction emitted by the conversation header and its actions menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderAction {
-    ToggleSidebar,
     ToggleStatusPanel,
-    ToggleRightRail,
     OpenRightRailFiles,
     CompactContext,
     ToggleTheme,

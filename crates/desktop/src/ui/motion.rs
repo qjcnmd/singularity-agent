@@ -550,32 +550,6 @@ impl<T> TimedFlag<T> {
     }
 }
 
-pub(crate) fn clear_expired_opt<T>(
-    value: &mut Option<T>,
-    expires_at: &mut Option<f64>,
-    clock_sec: f64,
-) -> bool {
-    if let Some(due) = *expires_at
-        && clock_sec >= due
-    {
-        *value = None;
-        *expires_at = None;
-        return true;
-    }
-    false
-}
-
-pub(crate) fn clear_expired_bool(flag: &mut bool, expires_at: &mut Option<f64>, clock_sec: f64) -> bool {
-    if let Some(due) = *expires_at
-        && clock_sec >= due
-    {
-        *flag = false;
-        *expires_at = None;
-        return true;
-    }
-    false
-}
-
 pub(crate) fn next_expiry_delay(deadlines: &[Option<f64>], clock_sec: f64) -> Option<Duration> {
     deadlines
         .iter()

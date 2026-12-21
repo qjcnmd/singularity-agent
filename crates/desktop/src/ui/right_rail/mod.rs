@@ -24,7 +24,7 @@ use crate::theme::{
 };
 
 use super::motion::{
-    PopoverAnim, PopoverSpec, clamp_dt_f32, clear_expired_opt, next_expiry_delay, panel_chevron_anim,
+    PopoverAnim, PopoverSpec, TimedFlag, clamp_dt_f32, next_expiry_delay, panel_chevron_anim,
 };
 use super::primitives::{hline, lbl, rotating_chevron, toggle_set};
 
@@ -55,12 +55,10 @@ const RIGHT_RAIL_POPOVER_SPEC: PopoverSpec = PopoverSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightRailAction {
-    Close,
     ToggleContextBreakdown,
     ToggleContextGroup(ContextGroup),
     CompactClick,
     ConfirmCompact,
-    CancelCompact,
     RetryContextLoad,
     ToggleChangesList,
     OpenAllChanges,
@@ -92,14 +90,12 @@ pub struct RightRailUi {
     pub todo_auto_fold_at: Option<f64>,
     pub last_todos_all_done: bool,
     pub done_tag_enter: super::motion::EnterAnim,
-    pub copied_key: Option<String>,
-    pub copied_expires_at: Option<f64>,
+    pub copied_key: TimedFlag<String>,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub context_error: Option<String>,
     pub time_sec: f32,
     panel_anim: PopoverAnim,
-    pub reduced_motion: bool,
 }
 
 impl Default for RightRailUi {
@@ -117,14 +113,12 @@ impl Default for RightRailUi {
             todo_auto_fold_at: None,
             last_todos_all_done: false,
             done_tag_enter: super::motion::EnterAnim::settled(super::motion::DUR_FADE),
-            copied_key: None,
-            copied_expires_at: None,
+            copied_key: TimedFlag::default(),
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             context_error: None,
             time_sec: 0.0,
             panel_anim: PopoverAnim::default(),
-            reduced_motion: false,
         }
     }
 }
@@ -135,13 +129,13 @@ impl RightRailUi {
     }
 
     /// Synchronizes panel open/close spring animation state with desired visibility.
-    pub fn sync_open(&mut self, should_open: bool) {
+    pub fn sync_open(&mut self, should_open: bool, rm: bool) {
         let want_open = matches!(
             self.panel_anim.phase(),
             super::motion::PopoverPhase::Open | super::motion::PopoverPhase::Opening
         );
         if should_open != want_open {
-            self.panel_anim.set_open(should_open, self.reduced_motion);
+            self.panel_anim.set_open(should_open, rm);
         }
     }
 
@@ -156,10 +150,10 @@ impl RightRailUi {
     }
 
     /// Advances open/close spring and background task clocks. Returns `false` when idle.
-    pub fn tick(&mut self, dt_sec: f32, has_running_bg: bool) -> bool {
+    pub fn tick(&mut self, dt_sec: f32, has_running_bg: bool, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
-        let mut active = self.panel_anim.tick(f64::from(dt), &RIGHT_RAIL_POPOVER_SPEC, self.reduced_motion);
-        if has_running_bg && !self.reduced_motion {
+        let mut active = self.panel_anim.tick(f64::from(dt), &RIGHT_RAIL_POPOVER_SPEC, rm);
+        if has_running_bg && !rm {
             self.time_sec = (self.time_sec + dt) % PANEL_WRAP_SEC;
             active = true;
         }
@@ -167,7 +161,7 @@ impl RightRailUi {
     }
 
     /// Convenience wrapper reading running background tasks and active todos directly from [`AppStore`].
-    pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32) -> bool {
+    pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
         let mut active = false;
         if self.compact_done_timer > 0.0 {
@@ -188,8 +182,8 @@ impl RightRailUi {
             || store
                 .pending_actions
                 .contains(&pending_key("session.compact", &origin_session(store.active_session_id())));
-        active |= self.todo_pill.tick_with_reduced(f64::from(dt), self.reduced_motion);
-        active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), self.reduced_motion);
+        active |= self.todo_pill.tick_with_reduced(f64::from(dt), rm);
+        active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), rm);
         let todos = store.active_todos();
         if let Some(active_idx) = todos.iter().position(|t| t.status == TodoStatus::InProgress) {
             self.todo_pill.move_to(active_idx as f32 * 27.0);
@@ -197,21 +191,21 @@ impl RightRailUi {
             self.todo_pill.reset();
         }
         let all_done = !todos.is_empty() && todos.iter().all(|t| t.status == TodoStatus::Completed);
-        if all_done && !self.last_todos_all_done && !self.reduced_motion {
+        if all_done && !self.last_todos_all_done && !rm {
             self.done_tag_enter.restart();
             active = true;
         }
         self.last_todos_all_done = all_done;
-        let todos_moving = !self.reduced_motion
+        let todos_moving = !rm
             && !todos.is_empty()
             && !all_done
             && (todos.iter().any(|t| t.status == TodoStatus::InProgress) || phase == SessionPhase::Running);
-        active |= self.tick(dt, !self.reduced_motion && (running_bg || todos_moving || compacting));
+        active |= self.tick(dt, !rm && (running_bg || todos_moving || compacting), rm);
         active || open_anim
     }
 
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        let mut changed = clear_expired_opt(&mut self.copied_key, &mut self.copied_expires_at, clock_sec);
+        let mut changed = self.copied_key.clear_expired(clock_sec);
         if let Some(due) = self.todo_auto_fold_at
             && clock_sec >= due
         {
@@ -225,7 +219,13 @@ impl RightRailUi {
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        next_expiry_delay(&[self.copied_expires_at, self.todo_auto_fold_at], clock_sec)
+        [
+            self.copied_key.remaining(clock_sec),
+            next_expiry_delay(&[self.todo_auto_fold_at], clock_sec),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn reset_for_session(&mut self) {

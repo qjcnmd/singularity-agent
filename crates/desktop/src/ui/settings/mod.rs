@@ -23,12 +23,12 @@ use rune::{Color, Cursor, El, TextEdit, col, el};
 use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
 use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
-use crate::state::{AppStore, SettingsTab, origin_save_provider, pending_key};
+use crate::state::{AppStore, origin_save_provider, pending_key};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 use super::motion::{
-    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, apply_modal_enter, apply_slide_y_enter,
-    clamp_dt, clear_expired_bool, fast_anim, next_expiry_delay,
+    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, TimedFlag, apply_modal_enter,
+    apply_slide_y_enter, clamp_dt, fast_anim, next_expiry_delay,
 };
 use super::primitives::toggle_set;
 pub(crate) use super::primitives::{hline, lbl};
@@ -76,16 +76,6 @@ impl SettingsSection {
             Self::Instructions => 3,
             Self::Skills => 4,
             Self::Mcp => 5,
-        }
-    }
-
-    pub const fn to_store_tab(self) -> SettingsTab {
-        match self {
-            Self::Appearance | Self::WebSearch => SettingsTab::General,
-            Self::Models => SettingsTab::Providers,
-            Self::Mcp => SettingsTab::Mcp,
-            Self::Skills => SettingsTab::Skills,
-            Self::Instructions => SettingsTab::Instructions,
         }
     }
 }
@@ -306,7 +296,6 @@ pub enum SettingsAction {
     RetrySkillDetail,
     SelectInstructionsTarget(Option<String>),
     SaveInstructions,
-    RetryInstructions,
 }
 
 /// Ephemeral UI state owned by the host for the Settings modal and nested editors/dialogs.
@@ -322,8 +311,7 @@ pub struct SettingsUi {
     pub web_search_url: TextEdit,
     pub web_search_key: TextEdit,
     pub web_search_clear_key: bool,
-    pub web_search_saved: bool,
-    pub web_search_saved_expires_at: Option<f64>,
+    pub web_search_saved: TimedFlag<()>,
     pub provider_editor: Option<ProviderFormState>,
     pub provider_confirm_remove: Option<RedactedProvider>,
     pub model_editor: Option<ModelFormState>,
@@ -341,7 +329,6 @@ pub struct SettingsUi {
     pub last_provider_removed_seq: u64,
     pub last_web_search_saved_seq: u64,
     pub last_mcp_saved_seq: u64,
-    pub reduced_motion: bool,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -373,8 +360,7 @@ impl Default for SettingsUi {
             web_search_url: TextEdit::new(""),
             web_search_key: TextEdit::new(""),
             web_search_clear_key: false,
-            web_search_saved: false,
-            web_search_saved_expires_at: None,
+            web_search_saved: TimedFlag::default(),
             provider_editor: None,
             provider_confirm_remove: None,
             model_editor: None,
@@ -392,7 +378,6 @@ impl Default for SettingsUi {
             last_provider_removed_seq: 0,
             last_web_search_saved_seq: 0,
             last_mcp_saved_seq: 0,
-            reduced_motion: false,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -422,11 +407,10 @@ impl SettingsUi {
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
     )]
-    pub fn tick(&mut self, dt: f64, open: bool) -> bool {
+    pub fn tick(&mut self, dt: f64, open: bool, rm: bool) -> bool {
         if !open {
             return false;
         }
-        let rm = self.reduced_motion;
         let mut active = self.nav_slider.tick_with_reduced(dt, rm);
         active |= self.modal_enter.tick_with_reduced(dt, rm);
         active |= self.pane_enter.tick_with_reduced(dt, rm);
@@ -450,11 +434,17 @@ impl SettingsUi {
     }
 
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        clear_expired_bool(&mut self.web_search_saved, &mut self.web_search_saved_expires_at, clock_sec)
+        self.web_search_saved.clear_expired(clock_sec)
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        next_expiry_delay(&[self.web_search_saved_expires_at, self.mcp_poll_next_at], clock_sec)
+        [
+            self.web_search_saved.remaining(clock_sec),
+            next_expiry_delay(&[self.mcp_poll_next_at], clock_sec),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {

@@ -1,12 +1,13 @@
 use std::ops::Deref;
 
-use protocol::{RpcError, SessionTextParams, StreamEnvelope};
+use protocol::StreamEnvelope;
 use tokio::sync::mpsc;
 
 pub use crate::desktop::AppServer;
 #[cfg(windows)]
 pub use crate::local_ops::{open_local_path, read_attachment_image, reveal_local_path};
 use crate::startup;
+pub use agent::image::{decode_base64, encode_base64};
 
 /// In-process typed backend facade for native frontends (zero JSON-RPC serialization overhead).
 pub struct EmbeddedServer {
@@ -34,14 +35,6 @@ impl EmbeddedServer {
 
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<StreamEnvelope>> {
         self.events.take()
-    }
-
-    pub async fn session_image_read(&self, session_id: &str, image_id: &str) -> Result<String, RpcError> {
-        self.server.image_data(session_id, image_id).await
-    }
-
-    pub async fn submit_session(&self, params: SessionTextParams) -> Result<(), RpcError> {
-        self.server.submit(params).await
     }
 }
 

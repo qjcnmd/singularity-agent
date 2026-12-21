@@ -257,7 +257,7 @@ pub fn selection_toolbar_view<S: 'static>(
             tx.copy(copy_payload.clone());
             cb_copy(s, AnnotationsAction::CopySelection);
         })
-        .child(if ui.copied_selection {
+        .child(if ui.copied_selection.is_set() {
             icons::check(13.0, tokens.positive, 2.0)
         } else {
             icons::copy(13.0, tokens.ink_soft, 1.8)

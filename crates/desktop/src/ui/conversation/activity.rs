@@ -8,13 +8,15 @@ use std::rc::Rc;
 
 use protocol::{HistoryItem, TurnStatus, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, Pixels, TextStyle, col, el, row, text};
-use rune_kit::{Kit, Markdown};
+use rune_kit::Markdown;
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::syntax::SyntaxTheme;
 
 use crate::icons;
 use crate::state::activity::summarize_activity;
 use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED};
 use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus, compaction_result_text};
-use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, build_markdown_style};
+use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens};
 
 use super::cards::{
     activity_group_icon, expand_chevron, running_shimmer_text, step_tone_color, turn_tone_color, txt,
@@ -37,7 +39,9 @@ pub(super) fn render_activity_group<S: 'static>(
     session_id: &str,
     tasks: &[VisibleBackgroundTask],
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
+    syn_theme: &SyntaxTheme,
+    reduced_motion: bool,
     ui: &ConversationUi,
     session_images: &BTreeMap<String, Pixels>,
     cb: &ConvCb<S>,
@@ -51,7 +55,9 @@ pub(super) fn render_activity_group<S: 'static>(
             session_id,
             tasks,
             tokens,
-            kit,
+            md_style,
+            syn_theme,
+            reduced_motion,
             ui,
             session_images,
             cb,
@@ -121,7 +127,9 @@ pub(super) fn render_activity_group<S: 'static>(
                 session_id,
                 tasks,
                 tokens,
-                kit,
+                md_style,
+                syn_theme,
+                reduced_motion,
                 ui,
                 session_images,
                 cb,
@@ -155,14 +163,16 @@ pub(super) fn render_activity_row<S: 'static>(
     session_id: &str,
     tasks: &[VisibleBackgroundTask],
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
+    syn_theme: &SyntaxTheme,
+    reduced_motion: bool,
     ui: &ConversationUi,
     session_images: &BTreeMap<String, Pixels>,
     cb: &ConvCb<S>,
 ) -> El {
     let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
-        ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec, ui.reduced_motion),
+        ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec, reduced_motion),
         ActivityRowItem::Terminal { status, text: msg, at } => {
             let is_failed = *status == TerminalStatus::Failed;
             row()
@@ -214,7 +224,7 @@ pub(super) fn render_activity_row<S: 'static>(
                 in_group,
                 step_hovered,
                 tokens,
-                kit,
+                md_style,
                 ui,
                 cb,
             ),
@@ -232,7 +242,7 @@ pub(super) fn render_activity_row<S: 'static>(
                     in_group,
                     step_hovered,
                     tokens,
-                    kit,
+                    md_style,
                     ui,
                     cb,
                 )
@@ -271,11 +281,11 @@ pub(super) fn render_activity_row<S: 'static>(
                     in_group,
                     step_hovered,
                     ui.anim_time_sec,
-                    ui.copied_key.as_deref(),
+                    ui.copied_key.get().map(String::as_str),
                     session_id,
                     session_images,
                     tokens,
-                    kit,
+                    syn_theme,
                     Rc::new(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() })),
                     Rc::new(move |s: &mut S, over| {
                         cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())));
@@ -512,7 +522,7 @@ pub(super) fn render_compaction_row<S: 'static>(
     in_group: bool,
     hovered: bool,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
     ui: &ConversationUi,
     cb: &ConvCb<S>,
 ) -> El {
@@ -523,9 +533,8 @@ pub(super) fn render_compaction_row<S: 'static>(
             col().w_full().min_w(0.0).px(10.0).py(6.0).child(
                 Markdown::new(content)
                     .key(format!("compact-md-{item_key}"))
-                    .style(build_markdown_style(kit, tokens))
                     .selectable(true)
-                    .build(kit),
+                    .render(md_style),
             )
         } else {
             el()
@@ -556,7 +565,7 @@ pub(super) fn render_compaction_row<S: 'static>(
 
 pub(super) fn format_clock(iso: &str) -> String {
     if let Ok(dt) = time::OffsetDateTime::parse(iso, &time::format_description::well_known::Rfc3339) {
-        let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let now = time::OffsetDateTime::now_utc().to_offset(crate::state::local_utc_offset());
         let local = dt.to_offset(now.offset());
         let clock = format!("{:02}:{:02}:{:02}", local.hour(), local.minute(), local.second());
         if local.date() == now.date() {

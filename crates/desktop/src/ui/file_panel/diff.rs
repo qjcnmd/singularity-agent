@@ -9,12 +9,13 @@ use std::rc::Rc;
 
 use protocol::DiffStats;
 use rune::{Color, Cursor, El, ScrollSpec, TextStr, TextStyle, col, el, rich_shared, row, text};
+use rune_kit::Markdown;
+use rune_kit::markdown::MarkdownStyle;
 use rune_kit::syntax::{SyntaxTheme, lang_for_path};
-use rune_kit::{Kit, Markdown};
 
 use crate::icons::{CHECK, COPY, lucide};
 use crate::state::workspace::split_path_name_dir;
-use crate::theme::{RADIUS_SM, ThemeTokens, build_markdown_style, build_syntax_theme};
+use crate::theme::{RADIUS_SM, ThemeTokens};
 use crate::ui::primitives::{
     MdCodeFrameColors, hline, icon_button, lbl, markdown_code_link_href, md_code_frame,
 };
@@ -214,15 +215,15 @@ pub(super) fn cached_highlight_diff(
     output: &str,
     diff_stats: Option<&DiffStats>,
     dark: bool,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
 ) -> Option<Rc<CachedHighlightedDiff>> {
     let key = (path.to_owned(), dark, hash_bytes(output.as_bytes(), diff_stats));
     if let Some(hit) = DIFF_CACHE.with(|c| c.borrow_mut().get(&key)) {
         return hit;
     }
     let built = parse_edit_diff(output, diff_stats).map(|parsed| {
-        let (lang, syn_theme) = (lang_for_path(path), build_syntax_theme(kit, dark));
-        let hunks = highlight_hunks(&parsed.hunks, lang, &syn_theme);
+        let lang = lang_for_path(path);
+        let hunks = highlight_hunks(&parsed.hunks, lang, syn_theme);
         Rc::new(CachedHighlightedDiff {
             added: parsed.added,
             deleted: parsed.deleted,
@@ -308,7 +309,7 @@ pub(super) fn cached_highlight_code(
     code: &str,
     path_or_lang: &str,
     dark: bool,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
 ) -> CachedCodeLines {
     let key = (path_or_lang.to_owned(), dark, hash_bytes(code.as_bytes(), None));
     if let Some(hit) = CODE_CACHE.with(|c| c.borrow_mut().get(&key)) {
@@ -316,7 +317,6 @@ pub(super) fn cached_highlight_code(
     }
     let normalized = code.replace("\r\n", "\n");
     let lang = lang_for_path(path_or_lang).or(Some(path_or_lang)).filter(|l| !l.is_empty());
-    let syn_theme = build_syntax_theme(kit, dark);
     let mut session = syntax_session(lang, &normalized);
     let empty = empty_spans();
     let lines: Vec<CachedCodeLine> = normalized
@@ -325,7 +325,7 @@ pub(super) fn cached_highlight_code(
         .map(|(idx, line)| {
             let spans = session
                 .as_mut()
-                .and_then(|s| s.line_spans(idx, &syn_theme, 0))
+                .and_then(|s| s.line_spans(idx, syn_theme, 0))
                 .map_or_else(|| Rc::clone(&empty), |(_, v)| Rc::from(v));
             let (display, is_empty) = cached_display(line);
             CachedCodeLine {
@@ -354,11 +354,11 @@ pub fn edit_diff_view<S: 'static>(
     embedded: bool,
     copied: bool,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
     on_open_file: Option<impl Fn(&mut S) + 'static>,
     on_copy: Option<impl Fn(&mut S, String) + 'static>,
 ) -> El {
-    let cached = cached_highlight_diff(path, output, diff_stats, tokens.dark, kit);
+    let cached = cached_highlight_diff(path, output, diff_stats, tokens.dark, syn_theme);
     let (filename, _) = split_path_name_dir(path);
     let mut card = col().w_full().min_w(0.0);
     if !bare {
@@ -520,8 +520,8 @@ fn highlighted_line(
 }
 
 /// Syntax-highlighted code viewer matching `DocumentView.tsx::CodeView`.
-pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, kit: &Kit) -> El {
-    let lines = cached_highlight_code(code, path_or_lang, tokens.dark, kit);
+pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, syn_theme: &SyntaxTheme) -> El {
+    let lines = cached_highlight_code(code, path_or_lang, tokens.dark, syn_theme);
     let mut gutter_rows = Vec::with_capacity(lines.len());
     let mut code_rows = Vec::with_capacity(lines.len());
     let num_style = TextStyle::new(12.0, 400.0).mono().lh(CODE_ROW_HEIGHT);
@@ -555,11 +555,11 @@ pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, kit: &Kit
 }
 
 /// Renders Markdown file content (with optional YAML frontmatter hiding/fencing).
-pub fn markdown_document_view(content: &str, hide_frontmatter: bool, tokens: &ThemeTokens, kit: &Kit) -> El {
+pub fn markdown_document_view(content: &str, hide_frontmatter: bool, md_style: &MarkdownStyle) -> El {
     Markdown::new(transform_frontmatter(content, hide_frontmatter))
         .selectable(true)
         .scroll_wide(true)
-        .render(&build_markdown_style(kit, tokens))
+        .render(md_style)
 }
 
 /// Interactive Markdown document view with links, copyable code blocks, and zoomable diagrams.
@@ -567,7 +567,7 @@ pub fn markdown_document_view_interactive<S: 'static>(
     content: &str,
     hide_frontmatter: bool,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
     copied_key: Option<&str>,
 ) -> El {
@@ -614,7 +614,7 @@ pub fn markdown_document_view_interactive<S: 'static>(
                 .on_press(move |s: &mut S| act(s, FilePanelAction::OpenDiagram(src.clone())))
                 .child(el().w_full().min_w(0.0).scroll_x().child(card))
         })
-        .render(&build_markdown_style(kit, tokens))
+        .render(md_style)
 }
 
 pub(super) fn transform_frontmatter(content: &str, hide: bool) -> String {

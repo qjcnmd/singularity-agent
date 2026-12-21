@@ -21,13 +21,15 @@ use protocol::{
     TurnStatus, UserQuestionAnswer,
 };
 use rune::{Cursor, El, Pixels, ScrollPos, ScrollSpec, TextEdit, col, el, row};
-use rune_kit::{Kit, math};
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::math;
+use rune_kit::syntax::SyntaxTheme;
 
 use super::annotations::{
     AnnotationsAction, AnnotationsUi, annotation_badges_view, apply_annotations_action,
     markdown_annotation_highlights, sent_annotations_view,
 };
-use super::motion::{clamp_dt_f32, clear_expired_opt, next_expiry_delay};
+use super::motion::{TimedFlag, clamp_dt_f32};
 use super::primitives::toggle_set;
 use crate::icons;
 use crate::state::timeline::{ActivityRowItem, TimelineItem};
@@ -57,17 +59,18 @@ pub struct ConversationUi {
     pub inline_edit_error: Option<String>,
     pub pending_focus_key: Option<String>,
     pub question_custom_edit: TextEdit,
-    pub copied_key: Option<String>,
-    pub copied_expires_at: Option<f64>,
+    pub copied_key: TimedFlag<String>,
     pub hovered_user_msg: Option<String>,
     pub hovered_turn_key: Option<String>,
     pub hovered_step_key: Option<String>,
     pub anim_time_sec: f32,
-    pub reduced_motion: bool,
     pub away_from_latest: bool,
     pub scroll_to_latest_seq: u64,
     pub seen_session_id: Option<String>,
     pub seen_timeline_keys: BTreeSet<String>,
+    seen_timeline_revision: Option<u64>,
+    seen_running_tasks: usize,
+    cached_has_running_activity: bool,
     pub session_fade: super::motion::EnterAnim,
     pub new_bubble_key: Option<String>,
     pub new_bubble_enter: super::motion::EnterAnim,
@@ -92,17 +95,18 @@ impl Default for ConversationUi {
             inline_edit_error: None,
             pending_focus_key: None,
             question_custom_edit: TextEdit::default(),
-            copied_key: None,
-            copied_expires_at: None,
+            copied_key: TimedFlag::default(),
             hovered_user_msg: None,
             hovered_turn_key: None,
             hovered_step_key: None,
             anim_time_sec: 0.0,
-            reduced_motion: false,
             away_from_latest: false,
             scroll_to_latest_seq: 0,
             seen_session_id: None,
             seen_timeline_keys: BTreeSet::new(),
+            seen_timeline_revision: None,
+            seen_running_tasks: 0,
+            cached_has_running_activity: false,
             session_fade: super::motion::EnterAnim::settled(super::motion::DUR_BACKDROP),
             new_bubble_key: None,
             new_bubble_enter: super::motion::EnterAnim::settled(0.34),
@@ -118,42 +122,44 @@ impl Default for ConversationUi {
 impl ConversationUi {
     /// Clears expired copy checkmark (1.2s) flag without continuous polling.
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        clear_expired_opt(&mut self.copied_key, &mut self.copied_expires_at, clock_sec)
+        self.copied_key.clear_expired(clock_sec)
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        next_expiry_delay(&[self.copied_expires_at], clock_sec)
+        self.copied_key.remaining(clock_sec)
     }
 
     /// Advances typing dots / running shimmer and enter animations ONLY while active.
-    pub fn tick(&mut self, store: &AppStore, dt_sec: f32) -> bool {
+    pub fn tick(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt_f32 = clamp_dt_f32(dt_sec);
         let dt_f64 = f64::from(dt_f32);
         let mut animating = false;
-        animating |= self.session_fade.tick_with_reduced(dt_f64, self.reduced_motion);
-        animating |= self.new_bubble_enter.tick_with_reduced(dt_f64, self.reduced_motion);
-        animating |= self.question_enter.tick_with_reduced(dt_f64, self.reduced_motion);
-        animating |= self.question_step_enter.tick_with_reduced(dt_f64, self.reduced_motion);
+        animating |= self.session_fade.tick_with_reduced(dt_f64, rm);
+        animating |= self.new_bubble_enter.tick_with_reduced(dt_f64, rm);
+        animating |= self.question_enter.tick_with_reduced(dt_f64, rm);
+        animating |= self.question_step_enter.tick_with_reduced(dt_f64, rm);
 
-        // Track newly appearing sessions, user bubbles, and question cards/steps.
-        let sid = store.active_session_id().map(str::to_owned);
-        let timeline = store.active_timeline();
-        if self.seen_session_id != sid {
-            self.seen_session_id = sid;
+        // Track newly appearing sessions, user bubbles, and question cards/steps only on revision changes.
+        let active_sid = store.active_session_id();
+        let timeline_rev = store.timeline_revision();
+        let session_changed = self.seen_session_id.as_deref() != active_sid;
+        let rev_changed = self.seen_timeline_revision != Some(timeline_rev);
+        if session_changed {
+            self.seen_session_id = active_sid.map(str::to_owned);
             self.seen_timeline_keys.clear();
-            for r in &timeline {
+            for r in store.active_timeline() {
                 self.seen_timeline_keys.insert(r.key.clone());
             }
             self.new_bubble_key = None;
             self.new_bubble_enter.snap_settled();
             self.last_question_step = None;
-            if !self.reduced_motion {
+            if !rm {
                 self.session_fade.restart();
                 animating = true;
             }
-        } else {
-            for r in &timeline {
-                if self.seen_timeline_keys.insert(r.key.clone()) && !self.reduced_motion {
+        } else if rev_changed {
+            for r in store.active_timeline() {
+                if self.seen_timeline_keys.insert(r.key.clone()) && !rm {
                     match &r.item {
                         TimelineItem::History(h)
                             if matches!(
@@ -186,7 +192,7 @@ impl ConversationUi {
             if self.last_question_step.as_ref() != Some(&cur) {
                 let same_q = self.last_question_step.as_ref().is_some_and(|(id, _)| id == &cur.0);
                 self.last_question_step = Some(cur);
-                if same_q && !self.reduced_motion {
+                if same_q && !rm {
                     self.question_step_enter.restart();
                     animating = true;
                 }
@@ -196,8 +202,11 @@ impl ConversationUi {
         }
 
         let tasks = store.active_background_tasks();
-        let active = !self.reduced_motion
-            && timeline.iter().any(|row| {
+        let running_tasks = tasks.iter().filter(|t| t.state.is_running()).count();
+        if session_changed || rev_changed || running_tasks != self.seen_running_tasks {
+            self.seen_timeline_revision = Some(timeline_rev);
+            self.seen_running_tasks = running_tasks;
+            self.cached_has_running_activity = store.active_timeline().iter().any(|row| {
                 let TimelineItem::ActivityGroup { rows } = &row.item else {
                     return false;
                 };
@@ -216,7 +225,8 @@ impl ConversationUi {
                     ActivityRowItem::Terminal { .. } => false,
                 })
             });
-        if active {
+        }
+        if !rm && self.cached_has_running_activity {
             self.anim_time_sec = (self.anim_time_sec + dt_f32) % 60.0;
             animating = true;
         }
@@ -342,7 +352,7 @@ pub fn apply_conversation_action(
             ui.inline_edit_error = None;
             ui.pending_focus_key = None;
         }
-        ConversationAction::Copied { key } => ui.copied_key = Some(key),
+        ConversationAction::Copied { key } => ui.copied_key.set_pending(key),
         ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
         ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
         ConversationAction::HoverStep(key) => ui.hovered_step_key = key,
@@ -505,7 +515,9 @@ pub fn apply_question_event(
 pub fn conversation_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
+    syn_theme: &SyntaxTheme,
+    reduced_motion: bool,
     _math: &math::Client,
     ui: &ConversationUi,
     annotations_ui: &AnnotationsUi,
@@ -556,7 +568,9 @@ pub fn conversation_view<S: 'static>(
             annotations,
             can_edit,
             tokens,
-            kit,
+            md_style,
+            syn_theme,
+            reduced_motion,
             ui,
             annotations_ui,
             session_images,

@@ -109,7 +109,12 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
         }
         SidebarAction::ToggleCollapse => {
             app.store.toggle_sidebar(app.bridge.as_ref());
-            app.sidebar.tick(0.0, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
+            app.sidebar.tick(
+                0.0,
+                app.store.prefs.sidebar_collapsed,
+                app.store.prefs.sidebar_width,
+                app.reduced_motion.get(),
+            );
         }
         SidebarAction::ResizeWidth(w) => {
             app.store.set_sidebar_width(clamp_sidebar_width(w), now);
@@ -145,11 +150,7 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
 
 pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
     match action {
-        HeaderAction::ToggleSidebar => {
-            app.store.toggle_sidebar(app.bridge.as_ref());
-            app.sidebar.tick(0.0, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
-        }
-        HeaderAction::ToggleStatusPanel | HeaderAction::ToggleRightRail => {
+        HeaderAction::ToggleStatusPanel => {
             let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
             if file_panel_visible {
                 app.store.file_panel_hidden = true;

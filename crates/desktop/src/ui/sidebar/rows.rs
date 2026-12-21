@@ -9,9 +9,9 @@ use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{LiveSessionState, session_state_badge};
-use crate::state::workspace::workspace_key;
+use crate::state::workspace::{resolve_session_title, workspace_key};
 use crate::theme::{RADIUS_LG, RADIUS_MD, ThemeTokens, apply_shadows};
-use crate::ui::primitives::{lbl, resolve_session_title};
+use crate::ui::primitives::lbl;
 
 use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row, smooth_anim};
 

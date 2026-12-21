@@ -23,6 +23,6 @@ fn sync_target_single_or_empty_defaults_to_full() {
 #[test]
 fn effort_slider_stops_ticking_when_closed_even_at_night_max() {
     let mut s = EffortSliderState::default();
-    assert!(!s.tick(0.016, false, ModelPickerSky::Night, true));
-    assert!(s.tick(0.016, true, ModelPickerSky::Night, true));
+    assert!(!s.tick(0.016, false, ModelPickerSky::Night, true, false));
+    assert!(s.tick(0.016, true, ModelPickerSky::Night, true, false));
 }

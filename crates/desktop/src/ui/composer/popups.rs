@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use protocol::{ImageUpload, SessionPhase, SkillCatalog, SkillMetadata};
+use protocol::{ImageUpload, SkillCatalog, SkillMetadata};
 use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
 
 use crate::icons;
@@ -413,18 +413,13 @@ pub(super) fn file_chips_row<S: 'static>(
     r
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub(super) fn composer_toolbar<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     ui: &ComposerUi,
     attach_off: bool,
-    shows_stop: bool,
-    phase: SessionPhase,
-    can_send: bool,
+    model_picker_open: bool,
+    mode: SendMode,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
 ) -> El {
     let attach_act = on_action.clone();
@@ -483,7 +478,7 @@ pub(super) fn composer_toolbar<S: 'static>(
         .px(8.0)
         .gap(5.0)
         .radius(RADIUS_PILL)
-        .fill(if ui.model_picker_open {
+        .fill(if model_picker_open {
             tokens.fill
         } else {
             Color::TRANSPARENT
@@ -526,15 +521,6 @@ pub(super) fn composer_toolbar<S: 'static>(
         picker = picker.child(lbl(eff, 12.5, 400.0, 16.0, tokens.ink_faint).shrink_by(0.0));
     }
 
-    let mode = if !shows_stop && can_send {
-        SendMode::Send
-    } else if matches!(phase, SessionPhase::Compacting | SessionPhase::Stopping) {
-        SendMode::Busy
-    } else if shows_stop {
-        SendMode::Stop
-    } else {
-        SendMode::Idle
-    };
     let (core_bg, core_icon) = match mode {
         SendMode::Send => (tokens.accent, icons::arrow_up(16.0, tokens.ink_on_accent, 2.2)),
         SendMode::Stop => (tokens.ink, icons::stop_square_icon(10.0, tokens.canvas)),

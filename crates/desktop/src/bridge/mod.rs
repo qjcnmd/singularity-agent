@@ -448,10 +448,10 @@ impl Bridge {
         add_workspace(root: String) -> WorkspaceAdded { root } => |s| s.add_workspace(root.clone());
         remove_workspace(root: String) -> WorkspaceRemoved { root } => |s| s.remove_workspace(&root);
         start_session(params: SessionStartParams, selection_request: u64) -> SessionStarted { selection_request } => |s| s.start_session(params);
-        submit_session(params: SessionTextParams) where { session_id = Some(params.session_id.clone()) } -> SessionSubmitted { session_id } => |s| s.submit_session(params);
+        submit_session(params: SessionTextParams) where { session_id = Some(params.session_id.clone()) } -> SessionSubmitted { session_id } => |s| s.submit(params);
         rewind_session(params: SessionRewindParams) where { session_id = params.session_id.clone() } -> SessionRewound { session_id } => |s| s.rewind_session(params);
         save_provider(provider: ProviderConfigurationInput, api_key: Option<String>) where { provider_id = provider.provider_id.clone() } -> ProviderSaved { provider_id } => |s| s.save_provider(provider, api_key);
-        session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.session_image_read(&session_id, &image_id);
+        session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.image_data(&session_id, &image_id);
         rename_session(session_id: String, name: String) -> SessionRenamed { session_id } => |s| s.rename_session(&session_id, &name);
         delete_session(session_id: String) -> SessionDeleted { session_id } => |s| s.delete_session(&session_id);
         answer_question(session_id: String, item_id: String, answers: Vec<UserQuestionAnswer>) -> QuestionAnswered { session_id, item_id } => |s| s.answer_question(&session_id, &item_id, answers);

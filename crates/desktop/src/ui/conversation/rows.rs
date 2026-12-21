@@ -11,7 +11,8 @@ use protocol::{
     TurnStatus, VisibleBackgroundTask,
 };
 use rune::{Cursor, El, Key, KeyEvent, Pixels, TextStyle, auto_grow, col, el, row, text, text_input};
-use rune_kit::Kit;
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::syntax::SyntaxTheme;
 
 use crate::icons;
 use crate::state::annotations::DraftAnnotation;
@@ -47,7 +48,9 @@ pub(super) fn render_timeline_row<S: 'static>(
     annotations: &[DraftAnnotation],
     can_edit: bool,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
+    syn_theme: &SyntaxTheme,
+    reduced_motion: bool,
     ui: &ConversationUi,
     annotations_ui: &AnnotationsUi,
     session_images: &BTreeMap<String, Pixels>,
@@ -67,7 +70,9 @@ pub(super) fn render_timeline_row<S: 'static>(
                 session_id,
                 tasks,
                 tokens,
-                kit,
+                md_style,
+                syn_theme,
+                reduced_motion,
                 ui,
                 session_images,
                 cb,
@@ -215,7 +220,8 @@ pub(super) fn render_timeline_row<S: 'static>(
                     annotations,
                     session_id,
                     tokens,
-                    kit,
+                    md_style,
+                    reduced_motion,
                     ui,
                     annotations_ui,
                     session_images,
@@ -466,7 +472,7 @@ pub(super) fn render_user_message<S: 'static>(
                     cid.clone(),
                     body_text.to_owned(),
                     "复制",
-                    ui.copied_key.as_deref() == Some(cid.as_str()),
+                    ui.copied_key.get().map(String::as_str) == Some(cid.as_str()),
                     tokens,
                     &on_copied,
                 ));

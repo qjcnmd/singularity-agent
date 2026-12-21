@@ -37,12 +37,11 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     if app.pending_scene_picker_open {
         app.pending_scene_picker_open = false;
         app.model_picker.snap_open();
-        app.composer.model_picker_open = true;
         dispatch::sync_picker_effort(app, true);
     }
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
-        app.store.settings_modal.open = true;
+        app.store.settings_modal_open = true;
         app.settings.nav_slider.snap(app.settings.active_section.index() as f32 * 34.0);
         app.settings.modal_enter.snap_settled();
         app.settings.pane_enter.snap_settled();
@@ -71,14 +70,6 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     }
 
     let rm = app.reduced_motion.get();
-    app.model_picker.reduced_motion = rm;
-    app.model_picker.effort.reduced_motion = rm;
-    app.composer.capsule_reduced_motion = rm;
-    app.right_rail.reduced_motion = rm;
-    app.settings.reduced_motion = rm;
-    app.sidebar.reduced_motion = rm;
-    app.file_panel.reduced_motion = rm;
-    app.conversation.reduced_motion = rm;
 
     if let Some(text_to_copy) = app.pending_copy.take() {
         tx.copy(text_to_copy);
@@ -184,8 +175,9 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
             cur.as_ref().map(|c| c.provider.provider_id.as_str()),
             cur.as_ref().map(|c| c.model.model_id.as_str()),
             row_y,
+            rm,
         );
-        animating |= app.model_picker.tick(dt, sky, is_max);
+        animating |= app.model_picker.tick(dt, sky, is_max, rm);
     }
 
     if app.model_picker.open && app.model_picker.pending_scroll_selected {
@@ -197,31 +189,19 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    if app.conversation.copied_key.is_some() && app.conversation.copied_expires_at.is_none() {
-        app.conversation.copied_expires_at = Some(clock_sec + 1.2);
-    }
-    if app.file_panel.copied_key.is_some() && app.file_panel.copied_expires_at.is_none() {
-        app.file_panel.copied_expires_at = Some(clock_sec + 1.2);
-    }
-    if app.right_rail.copied_key.is_some() && app.right_rail.copied_expires_at.is_none() {
-        app.right_rail.copied_expires_at = Some(clock_sec + 1.2);
-    }
-    if app.annotations.copied_selection && app.annotations.copied_selection_expires_at.is_none() {
-        app.annotations.copied_selection_expires_at = Some(clock_sec + 1.2);
-    }
-    if app.annotations.flash_annotation_id.is_some() && app.annotations.flash_expires_at.is_none() {
-        app.annotations.flash_expires_at = Some(clock_sec + 1.5);
-    }
-    if app.settings.web_search_saved && app.settings.web_search_saved_expires_at.is_none() {
-        app.settings.web_search_saved_expires_at = Some(clock_sec + 2.4);
-    }
+    app.conversation.copied_key.arm_if_unset(clock_sec, 1.2);
+    app.file_panel.copied_key.arm_if_unset(clock_sec, 1.2);
+    app.right_rail.copied_key.arm_if_unset(clock_sec, 1.2);
+    app.annotations.copied_selection.arm_if_unset(clock_sec, 1.2);
+    app.annotations.flash_annotation_id.arm_if_unset(clock_sec, 1.5);
+    app.settings.web_search_saved.arm_if_unset(clock_sec, 2.4);
 
     let file_panel_open = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
     app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
-    animating |= app.conversation.tick(&app.store, dt as f32);
+    animating |= app.conversation.tick(&app.store, dt as f32, rm);
     let prev_all_done = app.right_rail.last_todos_all_done;
-    animating |= app.right_rail.tick_for_store(&app.store, dt as f32);
+    animating |= app.right_rail.tick_for_store(&app.store, dt as f32, rm);
     if !prev_all_done && app.right_rail.last_todos_all_done && app.right_rail.todo_open {
         app.right_rail.todo_auto_fold_at = Some(clock_sec + 0.30);
     }
@@ -229,19 +209,19 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         crate::state::sync::selected_session_phase(&app.store.sync, app.store.active_session_id()),
         protocol::SessionPhase::Compacting | protocol::SessionPhase::Stopping
     );
-    animating |= app.composer.tick_capsule(dt);
-    animating |= app.composer.tick_busy(dt, composer_busy);
-    animating |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
+    animating |= app.composer.tick_capsule(dt, rm);
+    animating |= app.composer.tick_busy(dt, composer_busy, rm);
+    animating |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width, rm);
     let sidebar_visible = !app.store.prefs.sidebar_collapsed || app.sidebar.is_animating();
     let any_running_session = sidebar_visible
         && app.store.sync.live_sessions.values().any(|l| l.phase != protocol::SessionPhase::Idle);
-    animating |= app.sidebar.tick_effects(dt, any_running_session);
+    animating |= app.sidebar.tick_effects(dt, any_running_session, rm);
     let header_running =
         crate::state::sync::running_task_count(&app.store.sync.live_sessions, app.store.active_session_id())
             > 0;
     animating |= app.header.tick(dt, header_running);
-    animating |= app.file_panel.tick(dt, file_panel_open);
-    animating |= app.settings.tick(dt, app.store.settings_modal.open);
+    animating |= app.file_panel.tick(dt, file_panel_open, rm);
+    animating |= app.settings.tick(dt, app.store.settings_modal_open, rm);
     animating |= app.diagram_viewer.tick(dt);
     let newest_toast = app.store.toasts.last().map_or(0, |t| t.id);
     if newest_toast != app.last_toast_id {
@@ -268,7 +248,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     }
 
     let mcp_connecting =
-        app.store.settings_modal.open && app.settings.active_section == settings::SettingsSection::Mcp && {
+        app.store.settings_modal_open && app.settings.active_section == settings::SettingsSection::Mcp && {
             let ws_key = app.store.active_workspace().map(crate::state::workspace::workspace_key);
             app.store
                 .mcp_servers
@@ -301,7 +281,6 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         } else if clock_sec >= app.next_relative_time_at {
             app.next_relative_time_at = clock_sec + 60.0;
             app.sidebar.now_epoch_secs = Some(sidebar::current_epoch_secs());
-            app.sidebar.relative_time_tick = app.sidebar.relative_time_tick.wrapping_add(1);
             changed = true;
         }
     } else {
@@ -359,8 +338,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
         if app.model_picker.open {
-            app.model_picker.set_open(false);
-            app.composer.model_picker_open = false;
+            app.model_picker.set_open(false, app.reduced_motion.get());
             return true;
         }
         if app.sidebar.context_menu.take().is_some() || app.header.menu_open {
@@ -368,10 +346,10 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
         if app.composer.open_capsule.is_some() {
-            app.composer.set_capsule_open(None);
+            app.composer.set_capsule_open(None, app.reduced_motion.get());
             return true;
         }
-        if app.store.settings_modal.open {
+        if app.store.settings_modal_open {
             dispatch::handle_settings(app, settings::SettingsAction::Close);
             return true;
         }

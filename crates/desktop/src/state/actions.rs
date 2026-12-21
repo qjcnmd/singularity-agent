@@ -288,7 +288,7 @@ impl AppStore {
             self.file_panel_hidden = false;
             self.prefs.right_rail_open = true;
             self.prefs.right_rail_tab = RightRailTab::Files;
-            self.settings_modal.open = false;
+            self.settings_modal_open = false;
         }
     }
 
@@ -297,7 +297,7 @@ impl AppStore {
         self.file_panel_hidden = false;
         self.prefs.right_rail_open = true;
         self.prefs.right_rail_tab = RightRailTab::Files;
-        self.settings_modal.open = false;
+        self.settings_modal_open = false;
     }
 
     pub fn push_toast(&mut self, kind: ToastKind, message: impl Into<String>) {

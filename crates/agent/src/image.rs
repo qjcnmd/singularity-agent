@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -159,6 +160,19 @@ impl InputImage {
         std::fs::create_dir_all(directory)?;
         std::fs::write(directory.join(&self.attachment.id), &self.bytes)
     }
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Cow<'_, [u8]> = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        Cow::Owned(input.bytes().filter(|b| !b.is_ascii_whitespace()).collect())
+    } else {
+        Cow::Borrowed(input.as_bytes())
+    };
+    STANDARD.decode(bytes.as_ref()).map_err(|_| "Base64 内容无效".to_owned())
 }
 
 pub fn data_url(mime: &str, bytes: &[u8]) -> String {

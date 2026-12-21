@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use protocol::{
-    ContextGroup, HistoryItem, HistoryMessageRole, ImageUpload, RpcError, SessionFailure, SessionOperation,
-    SessionPhase, SkillReference, StreamEnvelope, StreamEvent, ThreadTurn, ToolResult, ToolStatus,
-    TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus,
+    AppBootstrap, ContextGroup, ContextModule, HistoryItem, HistoryMessageRole, ImageUpload, ModelSelection,
+    RedactedModelCatalog, RedactedWebSearchConfig, RpcError, SessionFailure, SessionOperation, SessionPhase,
+    SessionReadResult, SessionRuntime, SessionStatus, SkillCatalog, SkillMetadata, SkillReference,
+    StreamEnvelope, StreamEvent, ThreadHistory, ThreadSummary, ThreadTurn, ToolResult, ToolStatus,
+    TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus, Workspace,
 };
 use rune::Waker;
 use serde_json::json;
@@ -16,26 +19,107 @@ use crate::state::drafts::{
     Draft, DraftStore, DraftWrite, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
     filter_file_candidates, filter_skill_candidates, input_trigger, tokenize_skill_message,
 };
-use crate::state::fixture::{self, FIXTURE_SESSION_ID, FIXTURE_WORKSPACE_ROOT};
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{LiveSessionState, accept_session_read};
 use crate::state::todos::{TodoProgress, latest_todos, todo_progress, todo_summary};
 use crate::state::workspace::workspace_key;
 use crate::state::{
-    AppStore, TimelineItem, build_timeline, origin_session, summarize_activity,
+    AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity,
     timeline::plain_command_output,
 };
+
+const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
+const TEST_SESSION_ID: &str = "test-session-1";
+
+fn test_summary() -> ThreadSummary {
+    ThreadSummary {
+        thread_id: TEST_SESSION_ID.into(),
+        cwd: TEST_WORKSPACE_ROOT.into(),
+        created_at: "2026-12-20T08:00:00Z".into(),
+        updated_at: "2026-12-20T08:30:00Z".into(),
+        title: Some("测试会话".into()),
+        status: Some(TurnStatus::Completed),
+    }
+}
+
+fn test_bootstrap() -> AppBootstrap {
+    let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
+    AppBootstrap {
+        drafts: Some(BTreeMap::new()),
+        ui_prefs: Some(json!({
+            "selectedWorkspaceRoot": ws_key,
+            "selectedSessionId": TEST_SESSION_ID
+        })),
+        user_home: None,
+        session_states: BTreeMap::from([(
+            TEST_SESSION_ID.into(),
+            SessionStatus { phase: SessionPhase::Idle, failure: None },
+        )]),
+        revision: 1,
+        workspaces: vec![Workspace { root: TEST_WORKSPACE_ROOT.into() }],
+        sessions_by_workspace: BTreeMap::from([(ws_key, vec![test_summary()])]),
+        model_catalog: RedactedModelCatalog {
+            error: None,
+            default_selection: None,
+            providers: Vec::new(),
+            web_search: RedactedWebSearchConfig {
+                base_url: String::new(),
+                credential_configured: false,
+            },
+        },
+    }
+}
+
+fn test_session_read() -> SessionReadResult {
+    SessionReadResult {
+        revision: 1,
+        history: ThreadHistory {
+            summary: test_summary(),
+            turns: Vec::new(),
+        },
+        runtime: SessionRuntime {
+            phase: SessionPhase::Idle,
+            failure: None,
+            selection: ModelSelection {
+                provider: "demo".into(),
+                model: "m1".into(),
+                reasoning: None,
+            },
+            context_usage: None,
+            model_usage: None,
+            pending_question: None,
+            pending_messages: Vec::new(),
+        },
+        context: Some(vec![ContextModule {
+            id: "mcp:demo".into(),
+            label: "demo".into(),
+            group: ContextGroup::Mcp,
+            tokens: 0,
+            locked: false,
+            enabled: true,
+            detail: String::new(),
+        }]),
+        background_tasks: Vec::new(),
+    }
+}
+
+fn seed_test_store(store: &mut AppStore) {
+    store.apply_bootstrap_result(test_bootstrap());
+    store.apply_session_read_ok(test_session_read());
+    store.bootstrap_load = LoadStatus::Idle;
+    store.session_load = LoadStatus::Idle;
+}
 
 #[test]
 fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(Instant::now());
+    seed_test_store(&mut store);
     let start_rev = store.sync.revision;
 
     assert!(store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 1,
         event: StreamEvent::TurnEvent {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
                 turn_id: Some("turn-2".into()),
                 phase: SessionPhase::Running,
@@ -48,7 +132,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
     store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 2,
         event: StreamEvent::TurnEvent {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
                 turn_id: Some("turn-2".into()),
                 phase: SessionPhase::Running,
@@ -63,7 +147,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
     store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 3,
         event: StreamEvent::TurnEvent {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
                 turn_id: Some("turn-2".into()),
                 phase: SessionPhase::Running,
@@ -97,7 +181,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
     assert!(!store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 10,
         event: StreamEvent::TurnEvent {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
                 turn_id: Some("turn-2".into()),
                 phase: SessionPhase::Running,
@@ -241,7 +325,25 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
 
 #[test]
 fn skill_and_file_input_candidate_filtering_and_tokenizer() {
-    let catalog = fixture::offline_skills();
+    let catalog = SkillCatalog {
+        skills: vec![
+            SkillMetadata {
+                name: "rust-conventions".into(),
+                description: "Rust style rules".into(),
+                path: ".agents/skills/rust-conventions/SKILL.md".into(),
+                user_invocable: true,
+                disable_model_invocation: false,
+            },
+            SkillMetadata {
+                name: "wf-qa".into(),
+                description: "QA checklist".into(),
+                path: ".agents/skills/wf-qa/SKILL.md".into(),
+                user_invocable: true,
+                disable_model_invocation: false,
+            },
+        ],
+        diagnostics: Vec::new(),
+    };
     let skill_hits = filter_skill_candidates(&catalog, "rust");
     assert_eq!(skill_hits.len(), 1);
     assert_eq!(skill_hits[0].name, "rust-conventions");
@@ -277,7 +379,7 @@ fn skill_and_file_input_candidate_filtering_and_tokenizer() {
 #[test]
 fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn() {
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(Instant::now());
+    seed_test_store(&mut store);
     let mcp_tokens: u64 = store
         .active_context_modules()
         .iter()
@@ -290,7 +392,7 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
     store.apply_stream_frame(StreamEnvelope {
         revision: rev + 1,
         event: StreamEvent::TurnEvent {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
                 turn_id: Some("turn-fail".into()),
                 phase: SessionPhase::Running,
@@ -311,7 +413,7 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
     store.apply_stream_frame(StreamEnvelope {
         revision: rev + 2,
         event: StreamEvent::SessionSettled {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: settled_runtime,
             summary,
         },
@@ -323,7 +425,7 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
 fn annotation_add_edit_resolve_and_remove_through_store() {
     let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(now);
+    seed_test_store(&mut store);
     let ann = capture_text_annotation("a1", "第一句 中文批注 第二句", 4, 8).expect("capture annotation");
     let id = ann.id.clone();
     store.add_annotation(ann, now);
@@ -340,7 +442,7 @@ fn annotation_add_edit_resolve_and_remove_through_store() {
 fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(now);
+    seed_test_store(&mut store);
 
     let draft_a = Draft { text: "msg A".into(), ..Draft::default() };
     let draft_b = Draft { text: "msg B".into(), ..Draft::default() };
@@ -377,7 +479,7 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
 
     // Syncing composer restores empty input when restore_draft_seq advances (P1 #1).
     let mut app = crate::ui::DesktopApp::new();
-    app.store.load_offline_fixture(now);
+    seed_test_store(&mut app.store);
     app.last_draft_key = app.store.draft_key().map(str::to_owned);
     app.composer.input = rune::TextEdit::new("");
     let origin_cur = origin_session(app.store.active_session_id());
@@ -408,11 +510,11 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
 fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(now);
+    seed_test_store(&mut store);
     store.latest_read_id = Some(42);
 
     // Bootstrap arrives with empty workspaces, pruning selected_session_id (P1 #3).
-    let mut empty_boot = fixture::offline_bootstrap();
+    let mut empty_boot = test_bootstrap();
     empty_boot.revision += 5;
     empty_boot.workspaces.clear();
     empty_boot.sessions_by_workspace.clear();
@@ -424,17 +526,16 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     let next_rev = store.sync.revision + 1;
     assert!(store.apply_stream_frame(StreamEnvelope {
         revision: next_rev,
-        event: StreamEvent::AppChanged { payload: fixture::offline_bootstrap() },
+        event: StreamEvent::AppChanged { payload: test_bootstrap() },
     }));
     assert_eq!(store.sync.revision, next_rev);
 }
 
 #[test]
 fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
-    let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(now);
-    let read = fixture::offline_session_read();
+    seed_test_store(&mut store);
+    let read = test_session_read();
     let sid = read.history.summary.thread_id.clone();
 
     // Simulate select_session clearing state.session while live_sessions already has a newer revision (P1 #4).
@@ -459,14 +560,12 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
 fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(now);
-    let ws_key = workspace_key(FIXTURE_WORKSPACE_ROOT);
+    seed_test_store(&mut store);
+    let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.prefs.sidebar_view.collapsed.push(ws_key.clone());
-    store
-        .drafts
-        .set(FIXTURE_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
+    store.drafts.set(TEST_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
     store.prefs.viewport_anchors.insert(
-        FIXTURE_SESSION_ID.into(),
+        TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
             anchor_item_id: "__scroll__".into(),
             offset: 120.0,
@@ -474,7 +573,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     );
 
     // AppChanged drops the workspace BEFORE WorkspaceRemoved arrives (P1 #9).
-    let mut next_boot = fixture::offline_bootstrap();
+    let mut next_boot = test_bootstrap();
     next_boot.revision += 2;
     next_boot.workspaces.clear();
     next_boot.sessions_by_workspace.clear();
@@ -485,39 +584,34 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
 
     store.apply_bridge_event(
         BridgeEvent::WorkspaceRemoved {
-            root: FIXTURE_WORKSPACE_ROOT.into(),
+            root: TEST_WORKSPACE_ROOT.into(),
             result: Ok(()),
         },
         None,
         now,
     );
     assert!(!store.prefs.sidebar_view.collapsed.contains(&ws_key));
-    assert!(!store.drafts.get(FIXTURE_SESSION_ID).is_non_empty());
-    assert!(!store.prefs.viewport_anchors.contains_key(FIXTURE_SESSION_ID));
+    assert!(!store.drafts.get(TEST_SESSION_ID).is_non_empty());
+    assert!(!store.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));
 }
 
 #[test]
-fn active_timeline_ref_matches_build_timeline_and_updates_revision() {
-    let now = Instant::now();
+fn active_timeline_matches_build_timeline_and_updates_revision() {
     let mut store = AppStore::new(false, 1280.0);
-    assert!(store.active_timeline_ref().is_empty());
+    assert!(store.active_timeline().is_empty());
 
-    store.load_offline_fixture(now);
+    seed_test_store(&mut store);
     let rev_loaded = store.timeline_revision();
     assert!(rev_loaded > 0);
     let session = store.sync.session.as_ref().unwrap();
-    assert_eq!(
-        store.active_timeline_ref(),
-        build_timeline(&session.facts, Some(&session.runtime)).as_slice()
-    );
-    assert_eq!(store.active_timeline(), store.active_timeline_ref());
+    assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
 
     // Stream delta updates cached timeline and bumps revision.
     let start_rev = store.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 1,
         event: StreamEvent::TurnEvent {
-            session_id: FIXTURE_SESSION_ID.into(),
+            session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
                 turn_id: Some("t-cache".into()),
                 phase: SessionPhase::Running,
@@ -529,14 +623,11 @@ fn active_timeline_ref_matches_build_timeline_and_updates_revision() {
     });
     assert!(store.timeline_revision() > rev_loaded);
     let session = store.sync.session.as_ref().unwrap();
-    assert_eq!(
-        store.active_timeline_ref(),
-        build_timeline(&session.facts, Some(&session.runtime)).as_slice()
-    );
+    assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
 
     // Switching to new task clears cached timeline.
-    store.new_task(Some(FIXTURE_WORKSPACE_ROOT.into()), None);
-    assert!(store.active_timeline_ref().is_empty());
+    store.new_task(Some(TEST_WORKSPACE_ROOT.into()), None);
+    assert!(store.active_timeline().is_empty());
 }
 
 #[test]

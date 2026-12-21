@@ -228,35 +228,35 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::DismissSuggestions => app.composer.suggestions_open = false,
         ComposerAction::ToggleModelPicker => {
+            let rm = app.reduced_motion.get();
             let next = !app.model_picker.open;
-            app.model_picker.set_open(next);
-            app.composer.model_picker_open = next;
+            app.model_picker.set_open(next, rm);
             if next {
-                app.composer.set_capsule_open(None);
+                app.composer.set_capsule_open(None, rm);
                 sync_picker_effort(app, true);
             }
         }
         ComposerAction::ToggleCapsulePopover(p) => {
+            let rm = app.reduced_motion.get();
             let next = if app.composer.open_capsule == Some(p) {
                 None
             } else {
                 Some(p)
             };
-            app.composer.set_capsule_open(next);
+            app.composer.set_capsule_open(next, rm);
             if next.is_some() {
-                app.model_picker.set_open(false);
-                app.composer.model_picker_open = false;
+                app.model_picker.set_open(false, rm);
             }
         }
-        ComposerAction::CloseCapsulePopover => app.composer.set_capsule_open(None),
+        ComposerAction::CloseCapsulePopover => app.composer.set_capsule_open(None, app.reduced_motion.get()),
         ComposerAction::SelectWorkspace(root) => {
-            app.composer.set_capsule_open(None);
+            app.composer.set_capsule_open(None, app.reduced_motion.get());
             app.store.new_task(Some(root), app.bridge.as_ref());
             sync_after_state_change(app);
             ensure_data_loaded(app);
         }
         ComposerAction::AddWorkspace => {
-            app.composer.set_capsule_open(None);
+            app.composer.set_capsule_open(None, app.reduced_motion.get());
             handle_sidebar(app, SidebarAction::AddWorkspace);
         }
         ComposerAction::ToggleContextModule { module_id, enabled } => {
@@ -266,7 +266,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             } else if !disabled.contains(&module_id) {
                 disabled.push(module_id.clone());
             }
-            app.composer.record_capsule_toggle(&module_id, enabled);
+            app.composer.record_capsule_toggle(&module_id, enabled, app.reduced_motion.get());
             app.store.schedule_prefs_save(now);
         }
         ComposerAction::ModelTriggerLayout(rect) => {
@@ -331,8 +331,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
         }
         ConversationAction::CopyDiffText { key, text } => {
             app.pending_copy = Some(text);
-            app.conversation.copied_key = Some(key);
-            app.conversation.copied_expires_at = None;
+            app.conversation.copied_key.set_pending(key);
         }
         ConversationAction::OpenExternalUrl { url } => {
             app.pending_open_urls.push(url);
@@ -486,12 +485,10 @@ pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
             }
         }
         ModelPickerAction::Close => {
-            app.model_picker.set_open(false);
-            app.composer.model_picker_open = false;
+            app.model_picker.set_open(false, app.reduced_motion.get());
         }
         ModelPickerAction::OpenSettingsModels => {
-            app.model_picker.set_open(false);
-            app.composer.model_picker_open = false;
+            app.model_picker.set_open(false, app.reduced_motion.get());
             open_settings_section(app, SettingsSection::Models);
         }
         ModelPickerAction::PopoverSize(size) => {
@@ -518,8 +515,9 @@ pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
         (variants.len(), idx, cur.effort.map(str::to_owned))
     });
     if let Some((len, idx, label)) = update {
-        app.model_picker.effort.sync_target(len, idx, instant);
-        app.model_picker.effort.sync_label(label.as_deref());
+        let rm = app.reduced_motion.get();
+        app.model_picker.effort.sync_target(len, idx, instant || rm);
+        app.model_picker.effort.sync_label(label.as_deref(), rm);
     }
 }
 

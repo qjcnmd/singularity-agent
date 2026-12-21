@@ -5,8 +5,6 @@ pub mod copy;
 pub mod drafts;
 mod events;
 pub mod execution;
-#[cfg(test)]
-pub mod fixture;
 pub mod models;
 pub mod prefs;
 pub mod sync;
@@ -90,22 +88,6 @@ pub struct QuestionDraft {
     pub answers: Vec<UserQuestionAnswer>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    General,
-    Providers,
-    Mcp,
-    Skills,
-    Instructions,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SettingsModalState {
-    pub open: bool,
-    pub active_tab: SettingsTab,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -163,6 +145,10 @@ pub fn pending_key(method: &str, origin: &str) -> String {
 }
 
 /// Complete single-source-of-truth frontend state store for the native Rune desktop app.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat independent UI/sync flags on store root"
+)]
 pub struct AppStore {
     pub prefs: PersistedView,
     pub sync: SyncState,
@@ -173,7 +159,7 @@ pub struct AppStore {
     pub unread_sessions: BTreeSet<String>,
     pub pending_actions: BTreeSet<String>,
     pub action_errors: BTreeMap<String, String>,
-    pub settings_modal: SettingsModalState,
+    pub settings_modal_open: bool,
     pub file_tabs: FileTabState,
     pub file_panel_hidden: bool,
     pub workspace_changes: WorkspaceChangesCache,
@@ -252,7 +238,7 @@ impl AppStore {
             unread_sessions: BTreeSet::new(),
             pending_actions: BTreeSet::new(),
             action_errors: BTreeMap::new(),
-            settings_modal: SettingsModalState::default(),
+            settings_modal_open: false,
             file_tabs: FileTabState::default(),
             file_panel_hidden: false,
             workspace_changes: WorkspaceChangesCache::default(),
@@ -310,21 +296,6 @@ impl AppStore {
         }
     }
 
-    #[cfg(test)]
-    pub fn load_offline_fixture(&mut self, now: Instant) {
-        self.apply_bootstrap_result(fixture::offline_bootstrap());
-        let ws = fixture::FIXTURE_WORKSPACE_ROOT;
-        self.context_preview.insert(workspace_key(ws), fixture::offline_context_modules());
-        self.mcp_servers.insert(None, fixture::offline_mcp_servers());
-        self.skills.insert(ws, fixture::offline_skills(), now);
-        self.instructions.insert(Some(workspace_key(ws)), fixture::offline_instructions());
-        let seq = self.workspace_changes.begin_request();
-        self.workspace_changes.store_changed_files(ws, seq, fixture::offline_changed_files());
-        self.apply_session_read_ok(fixture::offline_session_read());
-        self.bootstrap_load = LoadStatus::Idle;
-        self.session_load = LoadStatus::Idle;
-    }
-
     pub fn workspaces(&self) -> &[Workspace] {
         self.sync.bootstrap.as_ref().map_or(&[], |b| b.workspaces.as_slice())
     }
@@ -368,16 +339,12 @@ impl AppStore {
         &[]
     }
 
-    pub fn active_timeline_ref(&self) -> &[TimelineRow] {
+    pub fn active_timeline(&self) -> &[TimelineRow] {
         &self.cached_timeline
     }
 
     pub fn timeline_revision(&self) -> u64 {
         self.timeline_revision
-    }
-
-    pub fn active_timeline(&self) -> Vec<TimelineRow> {
-        self.cached_timeline.clone()
     }
 
     pub(super) fn refresh_timeline_cache(&mut self) {

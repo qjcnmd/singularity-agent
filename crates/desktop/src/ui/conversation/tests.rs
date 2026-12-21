@@ -1,34 +1,71 @@
 use super::{ConversationUi, QuestionCardEvent, apply_question_event};
 use crate::state::AppStore;
-use protocol::{PendingQuestion, UserQuestion, UserQuestionOption};
+use protocol::{
+    ModelSelection, PendingQuestion, SessionPhase, SessionReadResult, SessionRuntime, ThreadHistory,
+    ThreadSummary, UserQuestion, UserQuestionOption,
+};
 use rune::TextEdit;
-use std::time::Instant;
+
+fn seed_session(store: &mut AppStore, pending_question: Option<PendingQuestion>) {
+    store.prefs.selected_session_id = Some("s-q".into());
+    store.apply_session_read_ok(SessionReadResult {
+        revision: 1,
+        history: ThreadHistory {
+            summary: ThreadSummary {
+                thread_id: "s-q".into(),
+                cwd: "C:/demo".into(),
+                created_at: "2026-12-20T08:00:00Z".into(),
+                updated_at: "2026-12-20T08:00:00Z".into(),
+                title: Some("Q".into()),
+                status: None,
+            },
+            turns: Vec::new(),
+        },
+        runtime: SessionRuntime {
+            phase: SessionPhase::Idle,
+            failure: None,
+            selection: ModelSelection {
+                provider: "demo".into(),
+                model: "m1".into(),
+                reasoning: None,
+            },
+            context_usage: None,
+            model_usage: None,
+            pending_question,
+            pending_messages: Vec::new(),
+        },
+        context: None,
+        background_tasks: Vec::new(),
+    });
+}
 
 #[test]
 fn apply_question_event_handles_multistep_custom_prev_next_skip_and_submit() {
     let mut store = AppStore::new(false, 1280.0);
-    store.load_offline_fixture(Instant::now());
     let item_id = "q-test-1".to_owned();
-    store.sync.session.as_mut().expect("fixture session").runtime.pending_question = Some(PendingQuestion {
-        item_id: item_id.clone(),
-        questions: vec![
-            UserQuestion {
-                id: "q1".into(),
-                question: "First?".into(),
-                options: vec![
-                    UserQuestionOption { label: "A".into(), description: None },
-                    UserQuestionOption { label: "B".into(), description: None },
-                ],
-                multi_select: true,
-            },
-            UserQuestion {
-                id: "q2".into(),
-                question: "Second?".into(),
-                options: vec![UserQuestionOption { label: "X".into(), description: None }],
-                multi_select: false,
-            },
-        ],
-    });
+    seed_session(
+        &mut store,
+        Some(PendingQuestion {
+            item_id: item_id.clone(),
+            questions: vec![
+                UserQuestion {
+                    id: "q1".into(),
+                    question: "First?".into(),
+                    options: vec![
+                        UserQuestionOption { label: "A".into(), description: None },
+                        UserQuestionOption { label: "B".into(), description: None },
+                    ],
+                    multi_select: true,
+                },
+                UserQuestion {
+                    id: "q2".into(),
+                    question: "Second?".into(),
+                    options: vec![UserQuestionOption { label: "X".into(), description: None }],
+                    multi_select: false,
+                },
+            ],
+        }),
+    );
     let mut ui = ConversationUi::default();
 
     // Multi-select toggles A on then moves next.
@@ -114,4 +151,18 @@ fn thinking_tail_preview_matches_full_whitespace_collapse_tail() {
             expected_full.chars().skip(expected_full.chars().count().saturating_sub(400)).collect();
         assert_eq!(thinking_tail_preview(trimmed, 400), expected);
     }
+}
+
+#[test]
+fn conversation_tick_tracks_timeline_revision_and_stops_when_settled() {
+    let mut store = AppStore::new(false, 1280.0);
+    seed_session(&mut store, None);
+    let mut ui = ConversationUi::default();
+
+    // First tick records session + revision and starts fade (with rm=false).
+    assert!(ui.tick(&store, 0.016, false));
+    assert_eq!(ui.seen_timeline_revision, Some(store.timeline_revision()));
+    // Snapping under reduced_motion repaints once to settled opacity, then stays idle (false).
+    assert!(ui.tick(&store, 0.016, true));
+    assert!(!ui.tick(&store, 0.016, false));
 }

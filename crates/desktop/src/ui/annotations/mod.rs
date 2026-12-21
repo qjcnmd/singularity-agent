@@ -22,7 +22,7 @@ use crate::state::annotations::{
     AnnotationJumpTarget, DraftAnnotation, capture_text_annotation, resolve_annotation_char_range,
 };
 use crate::theme::ThemeTokens;
-use crate::ui::motion::{clear_expired_bool, clear_expired_opt, next_expiry_delay};
+use crate::ui::motion::TimedFlag;
 use crate::ui::primitives::toggle_set;
 
 pub use editor::{annotation_badges_view, selection_toolbar_view, sent_annotations_view};
@@ -56,12 +56,10 @@ pub struct AnnotationsUi {
     pub editor: Option<AnnotationEditorMode>,
     pub comment: TextEdit,
     pub hovered_badge_id: Option<String>,
-    pub copied_selection: bool,
-    pub copied_selection_expires_at: Option<f64>,
+    pub copied_selection: TimedFlag<()>,
     pub tray_expanded: bool,
     pub sent_expanded_keys: BTreeSet<String>,
-    pub flash_annotation_id: Option<String>,
-    pub flash_expires_at: Option<f64>,
+    pub flash_annotation_id: TimedFlag<String>,
     pub jump_request: Option<AnnotationJumpTarget>,
     pub anchor_rect: Option<[f32; 4]>,
 }
@@ -69,14 +67,19 @@ pub struct AnnotationsUi {
 impl AnnotationsUi {
     /// Clears expired copy checkmark (1.2s) and highlight flash (1.5s) flags.
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        let a =
-            clear_expired_bool(&mut self.copied_selection, &mut self.copied_selection_expires_at, clock_sec);
-        let b = clear_expired_opt(&mut self.flash_annotation_id, &mut self.flash_expires_at, clock_sec);
+        let a = self.copied_selection.clear_expired(clock_sec);
+        let b = self.flash_annotation_id.clear_expired(clock_sec);
         a || b
     }
 
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        next_expiry_delay(&[self.copied_selection_expires_at, self.flash_expires_at], clock_sec)
+        [
+            self.copied_selection.remaining(clock_sec),
+            self.flash_annotation_id.remaining(clock_sec),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -120,14 +123,12 @@ pub fn apply_annotations_action(
             if cleaned.is_some() {
                 ui.selected_message_id = message_id;
                 ui.selected_text = cleaned;
-                ui.copied_selection = false;
-                ui.copied_selection_expires_at = None;
+                ui.copied_selection.clear();
             } else if ui.editor.is_none() && (message_id.is_none() || ui.selected_message_id == message_id) {
                 // Keep the captured quote alive while the annotation editor is open.
                 ui.selected_message_id = None;
                 ui.selected_text = None;
-                ui.copied_selection = false;
-                ui.copied_selection_expires_at = None;
+                ui.copied_selection.clear();
             }
         }
         AnnotationsAction::OpenCreate => {
@@ -155,7 +156,7 @@ pub fn apply_annotations_action(
             });
             ui.comment = TextEdit::new("");
         }
-        AnnotationsAction::CopySelection => ui.copied_selection = true,
+        AnnotationsAction::CopySelection => ui.copied_selection.set_pending(()),
         AnnotationsAction::OpenEdit { annotation_id, comment } => {
             ui.editor = Some(AnnotationEditorMode::Edit { annotation_id });
             ui.comment = TextEdit::new(comment);
@@ -228,7 +229,7 @@ pub fn apply_annotations_action(
             {
                 ui.editor = Some(AnnotationEditorMode::Edit { annotation_id: found.id.clone() });
                 ui.comment = TextEdit::new(found.comment.clone());
-                ui.flash_annotation_id = Some(found.id.clone());
+                ui.flash_annotation_id.set_pending(found.id.clone());
             }
             ui.jump_request = Some(target);
         }
@@ -450,7 +451,7 @@ pub fn markdown_annotation_highlights(
                     .then(|| source.find(trimmed).map(|s| s..s + trimmed.len()))
                     .flatten()
             })?;
-            let bg = if ui.flash_annotation_id.as_deref() == Some(a.id.as_str()) {
+            let bg = if ui.flash_annotation_id.get().map(String::as_str) == Some(a.id.as_str()) {
                 tokens.annotation_flash_bg
             } else if active_edit == Some(a.id.as_str())
                 || ui.hovered_badge_id.as_deref() == Some(a.id.as_str())

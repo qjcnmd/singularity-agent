@@ -6,6 +6,8 @@
 
 use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, lucide};
@@ -29,10 +31,16 @@ use super::{
 };
 
 /// Renders the centered Settings modal over a dimmed scrim, including nested confirmation/editor dialogs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat view builder parameters; single-use props struct adds boilerplate"
+)]
 pub fn settings_modal_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     kit: &Kit,
+    syn_theme: &SyntaxTheme,
+    md_style: &MarkdownStyle,
     ui: &SettingsUi,
     viewport_size: (f32, f32),
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -114,9 +122,16 @@ pub fn settings_modal_view<S: 'static>(
                 SettingsSection::Instructions => {
                     instructions_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
                 }
-                SettingsSection::Skills => {
-                    skills_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-                }
+                SettingsSection::Skills => skills_section_view(
+                    store,
+                    tokens,
+                    kit,
+                    syn_theme,
+                    md_style,
+                    ui,
+                    on_action.clone(),
+                    on_ui.clone(),
+                ),
                 SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
             },
         ),
@@ -441,7 +456,7 @@ fn web_search_section_view<S: 'static>(
         form = form.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let mut saved_el = row().gap(6.0).center_y();
-    if ui.web_search_saved {
+    if ui.web_search_saved.is_set() {
         saved_el = saved_el.child(lucide(&CIRCLE_CHECK, 14.0, tokens.positive)).child(lbl(
             "已保存",
             12.5,

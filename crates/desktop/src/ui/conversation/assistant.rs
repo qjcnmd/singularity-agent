@@ -8,14 +8,13 @@ use std::rc::Rc;
 
 use protocol::{ImageAttachment, TurnStatus};
 use rune::{Cursor, El, Pixels, col, el, row};
-use rune_kit::{Kit, Markdown};
+use rune_kit::Markdown;
+use rune_kit::markdown::MarkdownStyle;
 
 use crate::icons;
 use crate::state::annotations::DraftAnnotation;
 use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href};
-use crate::theme::{
-    RADIUS_LG, RADIUS_MD, RADIUS_PORCELAIN, RADIUS_SM, ThemeTokens, apply_shadows, build_markdown_style,
-};
+use crate::theme::{RADIUS_LG, RADIUS_MD, RADIUS_PORCELAIN, RADIUS_SM, ThemeTokens, apply_shadows};
 use crate::ui::primitives::{MdCodeFrameColors, markdown_code_link_href, md_code_frame};
 
 use super::cards::{icon_btn, mono_txt, txt};
@@ -42,7 +41,8 @@ pub(super) fn render_assistant_message<S: 'static>(
     annotations: &[DraftAnnotation],
     session_id: &str,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
+    reduced_motion: bool,
     ui: &ConversationUi,
     annotations_ui: &AnnotationsUi,
     session_images: &BTreeMap<String, Pixels>,
@@ -57,7 +57,7 @@ pub(super) fn render_assistant_message<S: 'static>(
     let code_colors = MdCodeFrameColors::from_tokens(tokens);
     let (diag_tok, mid_c, mid_d) = (tokens.clone(), message_id.to_owned(), message_id.to_owned());
     let (copied_c, shown_src, menu_key, hovered_code, cb_c, cb_d, cb_l) = (
-        ui.copied_key.clone(),
+        ui.copied_key.get().cloned(),
         ui.mermaid_source_shown.clone(),
         ui.mermaid_menu_key.clone(),
         ui.hovered_code_key.clone(),
@@ -68,7 +68,8 @@ pub(super) fn render_assistant_message<S: 'static>(
     let code_prefix = format!("copy-code-{message_id}-");
     let copied_for_msg = ui
         .copied_key
-        .as_deref()
+        .get()
+        .map(String::as_str)
         .filter(|k| k.starts_with(code_prefix.as_str()))
         .map(str::to_owned);
     let hovered_for_msg = ui
@@ -91,11 +92,10 @@ pub(super) fn render_assistant_message<S: 'static>(
 
     let md = Markdown::new(body_text)
         .key(format!("md-{message_id}"))
-        .style(build_markdown_style(kit, tokens))
         .selectable(true)
         .scroll_wide(true)
         .streaming(streaming)
-        .streaming_motion(streaming && !ui.reduced_motion)
+        .streaming_motion(streaming && !reduced_motion)
         .highlights(highlights)
         .on_link_key(0u8)
         .on_link(move |s: &mut S, url: &str| match classify_markdown_href(url) {
@@ -263,7 +263,7 @@ pub(super) fn render_assistant_message<S: 'static>(
             }
             wrap
         })
-        .build(kit);
+        .render(md_style);
 
     let mut content = col().key(item_key.to_owned()).w_full().min_w(0.0).gap(8.0);
     let cb_a = std::rc::Rc::clone(cb);

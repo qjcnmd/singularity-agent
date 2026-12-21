@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use protocol::{ImageAttachment, ReadSource, ToolResult, ToolStatus, VisibleBackgroundTask};
 use rune::{Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
-use rune_kit::Kit;
+use rune_kit::syntax::SyntaxTheme;
 use serde_json::Value;
 
 use crate::icons;
@@ -50,7 +50,7 @@ pub(super) fn tool_card_view<S: 'static>(
     session_id: &str,
     session_images: &BTreeMap<String, Pixels>,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
     on_toggle: PressCb<S>,
     on_hover: BoolCb<S>,
     on_open_file: StrCb<S>,
@@ -187,7 +187,7 @@ pub(super) fn tool_card_view<S: 'static>(
             cwd,
             copied_key,
             tokens,
-            kit,
+            syn_theme,
             on_open_file,
             on_open_changes,
             on_copied,
@@ -242,7 +242,7 @@ pub(super) fn render_tool_output<S: 'static>(
     cwd: &str,
     copied_key: Option<&str>,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
     on_open_file: StrCb<S>,
     on_open_changes: OptStrCb<S>,
     on_copied: &StrCb<S>,
@@ -279,7 +279,7 @@ pub(super) fn render_tool_output<S: 'static>(
             true,
             copied_key == Some(copy_id.as_str()),
             tokens,
-            kit,
+            syn_theme,
             Some(move |s: &mut S| match rel.as_ref() {
                 Some(r) => on_open_changes(s, Some(r.clone())),
                 None => on_open_file(s, raw_fp.clone()),

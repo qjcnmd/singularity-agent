@@ -9,13 +9,12 @@ use rune::{
     BackdropBlur, Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, WheelEvent, col,
     el, row, text,
 };
-use rune_kit::{Kit, math, mermaid};
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::{math, mermaid};
 
 use crate::icons;
 use crate::state::AppStore;
-use crate::theme::{
-    FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_MODAL, ThemeTokens, apply_shadows, build_markdown_style,
-};
+use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_MODAL, ThemeTokens, apply_shadows};
 use crate::ui::primitives::icon_button;
 
 pub const MIN_SCALE: f32 = 0.2;
@@ -246,7 +245,7 @@ fn control_btn<S: 'static>(
 pub fn diagram_viewer_view<S: 'static>(
     _store: &AppStore,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    md_style: &MarkdownStyle,
     _math: &math::Client,
     ui: &DiagramViewerUi,
     viewport_size: (f32, f32),
@@ -259,8 +258,7 @@ pub fn diagram_viewer_view<S: 'static>(
     let stage_w = (viewport_size.0 - 48.0).clamp(320.0, 1100.0);
     let max_stage_h = (viewport_size.1 - 64.0).clamp(STAGE_MIN_H, 760.0);
     let cb: DiagramCb<S> = Rc::new(on_action);
-    let md_style = build_markdown_style(kit, tokens);
-    let (fit_scale, stage_h, stage_content) = match mermaid::drawing(&ui.source, &md_style, stage_w) {
+    let (fit_scale, stage_h, stage_content) = match mermaid::drawing(&ui.source, md_style, stage_w) {
         Some(drawing) => {
             let [cw, ch] = [drawing.size[0].max(1.0), drawing.size[1].max(1.0)];
             let (fit_scale, fitted_h) = compute_fit([cw, ch], stage_w, max_stage_h);

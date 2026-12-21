@@ -55,7 +55,7 @@ fn store_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_s
         output: "+1 -0\n@@ -1,0 +1,1 @@\n+# hi\n".into(),
     };
     assert!(cache.store_diff("C:/repo", "readme.md", diff_seq, sample.clone()));
-    assert!(cache.cached_diff("C:/repo", "readme.md", "").is_some());
+    assert!(cache.cached_diff("C:/repo", "readme.md").is_some());
 
     // Newer per-path diff accepted; older out-of-order diff for the same path rejected.
     let newer_seq = cache.begin_request();
@@ -66,7 +66,7 @@ fn store_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_s
     };
     assert!(cache.store_diff("C:/repo", "readme.md", newer_seq, newer));
     assert!(!cache.store_diff("C:/repo", "readme.md", older_seq, sample.clone()));
-    assert!(cache.cached_diff("C:/repo", "readme.md", "").unwrap().output.contains("# newer"));
+    assert!(cache.cached_diff("C:/repo", "readme.md").unwrap().output.contains("# newer"));
 
     let stale_seq = cache.begin_request();
     cache.clear(Some("C:/repo"));
@@ -106,4 +106,31 @@ fn open_file_normalizes_and_deduplicates_windows_and_posix_paths() {
         }
         other => panic!("expected File tab, got {other:?}"),
     }
+}
+
+#[test]
+fn resolve_session_title_handles_named_single_and_multiple_untitled() {
+    let mk = |id: &str, created: &str, title: Option<&str>| ThreadSummary {
+        thread_id: id.into(),
+        cwd: "C:/repo".into(),
+        created_at: created.into(),
+        updated_at: created.into(),
+        title: title.map(str::to_owned),
+        status: None,
+    };
+    let single = [
+        mk("s1", "2026-01-01T00:00:00Z", None),
+        mk("s2", "2026-01-02T00:00:00Z", Some("  Fix  ")),
+    ];
+    assert_eq!(resolve_session_title(&single, &single[0]), NEW_TASK_TITLE);
+    assert_eq!(resolve_session_title(&single, &single[1]), "Fix");
+
+    let multi = [
+        mk("s-b", "2026-01-02T00:00:00Z", Some("   ")),
+        mk("s-a", "2026-01-01T00:00:00Z", None),
+        mk("s-c", "2026-01-01T00:00:00Z", None),
+    ];
+    assert_eq!(resolve_session_title(&multi, &multi[1]), format!("{NEW_TASK_TITLE} 1"));
+    assert_eq!(resolve_session_title(&multi, &multi[2]), format!("{NEW_TASK_TITLE} 2"));
+    assert_eq!(resolve_session_title(&multi, &multi[0]), format!("{NEW_TASK_TITLE} 3"));
 }

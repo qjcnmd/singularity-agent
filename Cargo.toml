@@ -123,6 +123,70 @@ codegen-units = 16
 incremental = true
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
+
+[profile.release.package.rmcp]
+opt-level = "s"
+
+[profile.release.package.rusqlite]
+opt-level = "s"
+
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"
+
+[profile.release.package.reqwest]
+opt-level = "s"
+
+[profile.release.package.rustls]
+opt-level = "s"
+
+[profile.release.package.hyper]
+opt-level = "s"
+
+[profile.release.package.hyper-util]
+opt-level = "s"
+
+[profile.release.package.rquickjs-core]
+opt-level = "s"
+
+[profile.release.package.rquickjs-sys]
+opt-level = "s"
+
+[profile.release.package.wasmi]
+opt-level = "s"
+
+[profile.release.package.wasmparser]
+opt-level = "s"
+
+[profile.release.package.rune-highlights]
+opt-level = "s"
+
+[profile.release.package.rune-headless]
+opt-level = "s"
+
+[profile.release.package.rune-devtools]
+opt-level = "s"
+
+[profile.release.package.rune-a11y]
+opt-level = "s"
+
+[profile.release.package.rune-cpu-boot]
+opt-level = "s"
+
+[profile.release.package.rune-wgsl]
+opt-level = "s"
+
+[profile.release.package.rune-shell]
+opt-level = "s"
+
+[profile.release.package.serde_json]
+opt-level = "s"
+
+[profile.release.package.regex-automata]
+opt-level = "s"
+
+[profile.release.package.regex-syntax]
+opt-level = "s"

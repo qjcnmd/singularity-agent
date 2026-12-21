@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use protocol::{ModelSelection, RedactedModelCatalog};
-use rune::{Color, Cx, El, Pixels, TextEdit, Tx, col, el, row};
+use rune::{Cx, El, Pixels, TextEdit, Tx, col, el, row};
 use rune_kit::{Kit, math};
 
 use crate::bridge::Bridge;
@@ -286,10 +286,13 @@ pub use events::{on_key, poll, setup};
 use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toasts};
 
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
-    app.reduced_motion.set(cx.system_reduced_motion());
+    let reduced_motion = cx.system_reduced_motion();
+    app.reduced_motion.set(reduced_motion);
     let theme = app.cached_theme();
     let tokens = &theme.tokens;
     let kit = &theme.kit;
+    let syn_theme = &theme.syntax_theme;
+    let md_style = &theme.markdown_style;
     let win_size = cx.window_size();
     app.viewport_size.set(win_size);
     let selection_rects = cx.selection_rects();
@@ -313,7 +316,9 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let conv_el = conversation_view(
         &app.store,
         tokens,
-        kit,
+        md_style,
+        syn_theme,
+        reduced_motion,
         &app.math,
         &app.conversation,
         &app.annotations,
@@ -328,6 +333,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         tokens,
         kit,
         &app.composer,
+        app.model_picker.open,
         win_size,
         dispatch::handle_composer,
         |s: &mut DesktopApp| &mut s.composer.input,
@@ -369,7 +375,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         let panel = file_panel_view(
             &app.store,
             tokens,
-            kit,
+            syn_theme,
+            md_style,
             &app.file_panel,
             clamped_fp_w,
             dispatch::handle_file_panel,
@@ -385,7 +392,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             root = root.child(
                 el().key("file-panel-backdrop")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .fill(Color::BLACK.alpha(if app.is_dark() { 0.48 } else { 0.16 }))
+                    .fill(tokens.sidebar_scrim)
                     .on_press(|s: &mut DesktopApp| s.store.file_panel_hidden = true),
             );
         }
@@ -476,7 +483,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     if let Some(target) = hit {
                         dispatch::handle_composer(s, composer::ComposerAction::ToggleCapsulePopover(target));
                     } else {
-                        s.composer.set_capsule_open(None);
+                        s.composer.set_capsule_open(None, s.reduced_motion.get());
                     }
                 });
             root = root.child(bd);
@@ -507,6 +514,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             sky,
             tokens,
             &app.model_picker,
+            reduced_motion,
             |s: &mut DesktopApp| &mut s.model_picker,
             dispatch::handle_model_picker,
         )
@@ -518,8 +526,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 .key("model-picker-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .on_press(|s: &mut DesktopApp| {
-                    s.model_picker.set_open(false);
-                    s.composer.model_picker_open = false;
+                    s.model_picker.set_open(false, s.reduced_motion.get());
                 });
             root = root.child(backdrop);
         }
@@ -580,7 +587,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(lightbox) = diagram_viewer_view(
         &app.store,
         tokens,
-        kit,
+        md_style,
         &app.math,
         &app.diagram_viewer,
         win_size,
@@ -590,11 +597,13 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(lightbox);
     }
 
-    if app.store.settings_modal.open {
+    if app.store.settings_modal_open {
         let modal = settings_modal_view(
             &app.store,
             tokens,
             kit,
+            syn_theme,
+            md_style,
             &app.settings,
             win_size,
             dispatch::handle_settings,

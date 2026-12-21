@@ -58,15 +58,13 @@ fn main() {
             }),
             ("picker", |s: &mut DesktopApp| {
                 s.pending_scene_picker_open = true;
-                s.model_picker.set_open(true);
-                s.composer.model_picker_open = true;
+                s.model_picker.set_open(true, false);
             }),
             ("picker-dark", |s: &mut DesktopApp| {
                 s.pending_scene_dark = Some(true);
                 s.store.prefs.theme = ThemeMode::Dark;
                 s.pending_scene_picker_open = true;
-                s.model_picker.set_open(true);
-                s.composer.model_picker_open = true;
+                s.model_picker.set_open(true, false);
             }),
             ("rail", |s: &mut DesktopApp| {
                 s.pending_scene_rail_open = Some(true);
@@ -74,7 +72,7 @@ fn main() {
             }),
             ("settings", |s: &mut DesktopApp| {
                 s.pending_scene_settings_open = true;
-                s.store.settings_modal.open = true;
+                s.store.settings_modal_open = true;
             }),
         ],
         setup: Some(setup),

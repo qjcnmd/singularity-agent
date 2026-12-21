@@ -7,6 +7,8 @@
 
 use protocol::SkillMetadata;
 use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, row, text};
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextArea, TextInput};
 
 use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, CIRCLE_CHECK, REFRESH_CW, SEARCH, lucide};
@@ -23,10 +25,16 @@ use super::{
 use super::widgets::{page_frame, tab_pill};
 use crate::ui::file_panel::{code_view, markdown_document_view};
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat view builder parameters; single-use props struct adds boilerplate"
+)]
 pub(crate) fn skills_section_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     kit: &Kit,
+    syn_theme: &SyntaxTheme,
+    md_style: &MarkdownStyle,
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
@@ -36,7 +44,7 @@ pub(crate) fn skills_section_view<S: 'static>(
         .map(str::to_owned)
         .or_else(|| store.workspaces().first().map(|w| w.root.clone()));
     if let Some(ref skill) = ui.selected_skill {
-        return skill_detail_view(skill, root.as_deref(), store, tokens, kit, ui, on_action);
+        return skill_detail_view(skill, root.as_deref(), store, tokens, syn_theme, md_style, ui, on_action);
     }
     let catalog = root.as_deref().and_then(|r| store.skills.get(r, skills_cache_read_instant()));
     let skill_loading = ui.skill_loading;
@@ -190,12 +198,17 @@ pub(crate) fn skills_section_view<S: 'static>(
     page_frame("Skills", Some(refresh_btn), content, tokens)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat view builder parameters; single-use props struct adds boilerplate"
+)]
 pub(super) fn skill_detail_view<S: 'static>(
     skill: &SkillMetadata,
     root: Option<&str>,
     store: &AppStore,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
+    md_style: &MarkdownStyle,
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
@@ -250,9 +263,9 @@ pub(super) fn skill_detail_view<S: 'static>(
     );
     if let Some(d) = doc {
         let body = if ui.skill_show_source {
-            code_view(&d.content, "markdown", tokens, kit)
+            code_view(&d.content, "markdown", tokens, syn_theme)
         } else {
-            markdown_document_view(&d.content, true, tokens, kit)
+            markdown_document_view(&d.content, true, md_style)
         };
         page = page.child(el().w_full().min_w(0.0).scroll_x().child(body));
     } else if let Some(ref err) = ui.skill_error {

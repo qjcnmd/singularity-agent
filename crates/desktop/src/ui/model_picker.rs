@@ -76,7 +76,6 @@ pub struct ModelPickerUi {
     pub focused_model_index: Option<usize>,
     pub effort: EffortSliderState,
     pub time_sec: f64,
-    pub reduced_motion: bool,
     pub pending_scroll_selected: bool,
     hover_y: ScalarTween,
     hover_alpha: ScalarTween,
@@ -93,12 +92,12 @@ impl ModelPickerUi {
     }
 
     /// Opens or closes the popover with CSS-matching open/close transitions.
-    pub fn set_open(&mut self, open: bool) {
+    pub fn set_open(&mut self, open: bool, rm: bool) {
         if self.open == open {
             return;
         }
         self.open = open;
-        self.popover_anim.set_open(open, self.reduced_motion);
+        self.popover_anim.set_open(open, rm);
         if open {
             self.pending_scroll_selected = true;
         } else {
@@ -108,7 +107,7 @@ impl ModelPickerUi {
             self.hover_y.active = false;
             self.hover_alpha.snap(0.0);
             self.chosen_initialized = false;
-            self.effort.cancel_drag();
+            self.effort.cancel_drag(rm);
         }
     }
 
@@ -124,30 +123,36 @@ impl ModelPickerUi {
         (opacity, dy, scale)
     }
 
-    fn set_hover(&mut self, index: Option<usize>, y: Option<f32>) {
+    fn set_hover(&mut self, index: Option<usize>, y: Option<f32>, rm: bool) {
         self.hovered_model_index = index;
         match y {
             Some(target_y) => {
-                if self.hover_alpha.value <= 0.01 || self.reduced_motion {
+                if self.hover_alpha.value <= 0.01 || rm {
                     self.hover_y.snap(target_y);
                 } else if (target_y - self.hover_y.target).abs() > 0.25 {
                     self.hover_y.animate_to(target_y, self.time_sec, DUR_HOVER_MOVE, false);
                 }
                 if (1.0 - self.hover_alpha.target).abs() > 0.01 {
-                    self.hover_alpha.animate_to(1.0, self.time_sec, DUR_HOVER_ALPHA, self.reduced_motion);
+                    self.hover_alpha.animate_to(1.0, self.time_sec, DUR_HOVER_ALPHA, rm);
                 }
             }
             None => {
                 self.hover_y.active = false;
                 if self.hover_alpha.target > 0.01 {
-                    self.hover_alpha.animate_to(0.0, self.time_sec, DUR_HOVER_ALPHA, self.reduced_motion);
+                    self.hover_alpha.animate_to(0.0, self.time_sec, DUR_HOVER_ALPHA, rm);
                 }
             }
         }
     }
 
     /// Synchronizes the sliding celestial-echo selection pill with the active model choice.
-    pub fn sync_chosen(&mut self, provider_id: Option<&str>, model_id: Option<&str>, row_y: Option<f32>) {
+    pub fn sync_chosen(
+        &mut self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        row_y: Option<f32>,
+        rm: bool,
+    ) {
         let next_key = match (provider_id, model_id) {
             (Some(p), Some(m)) => Some((p.to_owned(), m.to_owned())),
             _ => None,
@@ -158,7 +163,7 @@ impl ModelPickerUi {
             self.chosen_y.active = false;
             return;
         };
-        if !self.chosen_initialized || self.reduced_motion {
+        if !self.chosen_initialized || rm {
             self.chosen_initialized = true;
             self.chosen_key = next_key;
             self.chosen_y.snap(target_y);
@@ -176,15 +181,14 @@ impl ModelPickerUi {
     /// Advances popover open/close, pill animations, and embedded [`EffortSliderState`].
     ///
     /// Returns `false` when closed or completely idle so Rune schedules zero unnecessary frames.
-    pub fn tick(&mut self, dt_sec: f64, sky: ModelPickerSky, is_max_effort: bool) -> bool {
+    pub fn tick(&mut self, dt_sec: f64, sky: ModelPickerSky, is_max_effort: bool, rm: bool) -> bool {
         if !self.popover_anim.is_visible() {
             return false;
         }
         let dt = clamp_dt(dt_sec);
         self.time_sec += dt;
-        self.effort.reduced_motion = self.reduced_motion;
 
-        if self.reduced_motion {
+        if rm {
             self.popover_anim.snap(self.open);
             self.hover_y.snap(self.hover_y.target);
             self.hover_alpha.snap(self.hover_alpha.target);
@@ -204,7 +208,7 @@ impl ModelPickerUi {
         if self.check_anim_active && self.time_sec - self.check_anim_start >= DUR_CHECK_DRAW {
             self.check_anim_active = false;
         }
-        let effort_active = self.effort.tick(dt, self.open, sky, is_max_effort);
+        let effort_active = self.effort.tick(dt, self.open, sky, is_max_effort, false);
         pop_active || hm || ha || cm || self.check_anim_active || effort_active
     }
 }
@@ -328,6 +332,7 @@ pub fn model_picker_popover<S: 'static>(
     sky: ModelPickerSky,
     tokens: &ThemeTokens,
     ui: &ModelPickerUi,
+    reduced_motion: bool,
     ui_mut: impl Fn(&mut S) -> &mut ModelPickerUi + Clone + 'static,
     on_action: impl Fn(&mut S, ModelPickerAction) + Clone + 'static,
 ) -> El {
@@ -460,9 +465,9 @@ pub fn model_picker_popover<S: 'static>(
                     .on_hover_change(move |s: &mut S, over, _tx| {
                         let st = ui_hover(s);
                         if over {
-                            st.set_hover(Some(row_idx), Some(row_y));
+                            st.set_hover(Some(row_idx), Some(row_y), reduced_motion);
                         } else if st.hovered_model_index == Some(row_idx) {
-                            st.set_hover(None, None);
+                            st.set_hover(None, None, reduced_motion);
                         }
                     })
                     .on_press(move |s: &mut S| {
@@ -531,6 +536,7 @@ pub fn model_picker_popover<S: 'static>(
             sky,
             tokens,
             &ui.effort,
+            reduced_motion,
             move |s: &mut S| &mut ui_effort(s).effort,
             move |s: &mut S, idx| {
                 if let Some(variant) = on_commit_variants.get(idx) {
@@ -571,13 +577,13 @@ pub fn model_picker_popover<S: 'static>(
         })
         .on_hover_change(move |s: &mut S, over, _tx| {
             if !over {
-                ui_leave(s).set_hover(None, None);
+                ui_leave(s).set_hover(None, None, reduced_motion);
             }
         })
         .on_escape(move |s: &mut S, _tx| {
             let st = ui_esc(s);
             if st.effort.dragging || st.effort.preview_ratio.is_some() {
-                st.effort.cancel_drag();
+                st.effort.cancel_drag(reduced_motion);
             } else {
                 act_esc(s, ModelPickerAction::Close);
             }
@@ -587,7 +593,7 @@ pub fn model_picker_popover<S: 'static>(
             match &ev.key {
                 Key::Escape => {
                     if st.effort.dragging || st.effort.preview_ratio.is_some() {
-                        st.effort.cancel_drag();
+                        st.effort.cancel_drag(reduced_motion);
                     } else {
                         act_keys(s, ModelPickerAction::Close);
                     }

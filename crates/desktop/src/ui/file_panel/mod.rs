@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{ChangedFile, ChangedFileStatus, TextDocument};
 use rune::{Color, Cursor, El, Key, ScrollSpec, col, el, row};
-use rune_kit::Kit;
-use rune_kit::syntax::SyntaxSession;
+use rune_kit::markdown::MarkdownStyle;
+use rune_kit::syntax::{SyntaxSession, SyntaxTheme};
 
-use super::motion::{DUR_DRAWER, DrawerTween, clear_expired_opt, disclosure_anim, next_expiry_delay};
+use super::motion::{DUR_DRAWER, DrawerTween, TimedFlag, disclosure_anim};
 use super::primitives::{
     ResizeHandleSpec, changed_status_color, close_button, diff_counts_row, dispatch_resize_drag, hline,
     icon_button, inline_error_retry_row, lbl, resize_handle, toggle_set, vline,
@@ -53,7 +53,6 @@ pub enum FilePanelAction {
     OpenLocalPath { cwd: String, path: String },
     RetryTab(String),
     RetryDiff { cwd: String, path: String },
-    OpenFileFromDiff { cwd: String, path: String },
 }
 
 /// Ephemeral UI state owned by the host for the multi-tab file and diff panel.
@@ -68,9 +67,7 @@ pub struct FilePanelUi {
     pub tab_errors: BTreeMap<String, String>,
     pub diff_errors: BTreeMap<String, String>,
     pub action_errors: BTreeMap<String, String>,
-    pub copied_key: Option<String>,
-    pub copied_expires_at: Option<f64>,
-    pub reduced_motion: bool,
+    pub copied_key: TimedFlag<String>,
     drawer: DrawerTween,
 }
 
@@ -86,17 +83,15 @@ impl Default for FilePanelUi {
             tab_errors: BTreeMap::new(),
             diff_errors: BTreeMap::new(),
             action_errors: BTreeMap::new(),
-            copied_key: None,
-            copied_expires_at: None,
-            reduced_motion: false,
+            copied_key: TimedFlag::default(),
             drawer: DrawerTween::new(DUR_DRAWER, 0.0),
         }
     }
 }
 
 impl FilePanelUi {
-    pub fn tick(&mut self, dt_sec: f64, open: bool) -> bool {
-        self.drawer.tick(dt_sec, open, if open { 1.0 } else { 0.0 }, self.reduced_motion)
+    pub fn tick(&mut self, dt_sec: f64, open: bool, rm: bool) -> bool {
+        self.drawer.tick(dt_sec, open, if open { 1.0 } else { 0.0 }, rm)
     }
 
     pub fn slide_factor(&self, open: bool) -> f32 {
@@ -120,10 +115,10 @@ impl FilePanelUi {
         self.action_errors.retain(|id, _| open_ids.contains(id));
     }
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        clear_expired_opt(&mut self.copied_key, &mut self.copied_expires_at, clock_sec)
+        self.copied_key.clear_expired(clock_sec)
     }
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        next_expiry_delay(&[self.copied_expires_at], clock_sec)
+        self.copied_key.remaining(clock_sec)
     }
 }
 
@@ -184,7 +179,8 @@ pub(super) fn find_open_document<'a>(store: &'a AppStore, cwd: &str, path: &str)
 pub fn file_panel_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
+    md_style: &MarkdownStyle,
     ui: &FilePanelUi,
     panel_width: f32,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
@@ -215,7 +211,9 @@ pub fn file_panel_view<S: 'static>(
         match active {
             FileTab::Changes { cwd, .. } => match store.workspace_changes.latest_changed_files(cwd) {
                 None => el().px(16.0).py(16.0).child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint)),
-                Some(files) => changed_files_body(cwd, files, store, tokens, kit, ui, on_action.clone()),
+                Some(files) => {
+                    changed_files_body(cwd, files, store, tokens, syn_theme, ui, on_action.clone())
+                }
             },
             FileTab::File { id, path, cwd, .. } => match find_open_document(store, cwd, path) {
                 Some(doc) if is_markdown(path) && !ui.markdown_source_tabs.contains(id) => {
@@ -223,12 +221,14 @@ pub fn file_panel_view<S: 'static>(
                         &doc.content,
                         false,
                         tokens,
-                        kit,
+                        md_style,
                         on_action.clone(),
-                        ui.copied_key.as_deref(),
+                        ui.copied_key.get().map(String::as_str),
                     ))
                 }
-                Some(doc) => el().w_full().pt(4.0).pb(24.0).child(code_view(&doc.content, path, tokens, kit)),
+                Some(doc) => {
+                    el().w_full().pt(4.0).pb(24.0).child(code_view(&doc.content, path, tokens, syn_theme))
+                }
                 None => el().px(16.0).py(16.0).child(lbl(
                     "尚未加载文件内容。",
                     12.0,
@@ -432,7 +432,7 @@ pub(super) fn toolbar_view<S: 'static>(
             let (cp, rc, rp, oc, op) =
                 (shown_path.to_owned(), cwd.clone(), path.clone(), cwd.clone(), path.clone());
             let (act_cp, act_r, act_o) = (on_action.clone(), on_action.clone(), on_action);
-            let path_copied = ui.copied_key.as_deref() == Some("fp-copy-path");
+            let path_copied = ui.copied_key.get().map(String::as_str) == Some("fp-copy-path");
             actions = actions
                 .child(small_icon_btn_color(
                     if path_copied { "已复制" } else { "复制路径" },
@@ -496,7 +496,7 @@ pub(super) fn changed_files_body<S: 'static>(
     files: &[ChangedFile],
     store: &AppStore,
     tokens: &ThemeTokens,
-    kit: &Kit,
+    syn_theme: &SyntaxTheme,
     ui: &FilePanelUi,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
@@ -561,12 +561,12 @@ pub(super) fn changed_files_body<S: 'static>(
                 .child(path_row)
                 .child(stats),
         );
-        let cached = store.workspace_changes.cached_diff(cwd, &file.path, "");
+        let cached = store.workspace_changes.cached_diff(cwd, &file.path);
         if is_open {
             if let Some(d) = cached {
                 let ca = on_action.clone();
                 let copy_key = format!("fp-diff-{}", file.path);
-                let is_copied = ui.copied_key.as_deref() == Some(copy_key.as_str());
+                let is_copied = ui.copied_key.get().map(String::as_str) == Some(copy_key.as_str());
                 card = card.child(
                     col()
                         .key(format!("diff-body-{}", file.path))
@@ -581,7 +581,7 @@ pub(super) fn changed_files_body<S: 'static>(
                             false,
                             is_copied,
                             tokens,
-                            kit,
+                            syn_theme,
                             None::<fn(&mut S)>,
                             Some(move |s: &mut S, txt| {
                                 ca(s, FilePanelAction::CopyDiff { key: copy_key.clone(), text: txt });

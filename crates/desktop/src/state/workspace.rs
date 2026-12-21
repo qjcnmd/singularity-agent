@@ -486,12 +486,7 @@ impl WorkspaceChangesCache {
         self.latest_files.get(&workspace_key(workspace_root)).map(Vec::as_slice)
     }
 
-    pub fn cached_diff(
-        &self,
-        workspace_root: &str,
-        path: &str,
-        _version: &str,
-    ) -> Option<&SessionFileDiffResult> {
+    pub fn cached_diff(&self, workspace_root: &str, path: &str) -> Option<&SessionFileDiffResult> {
         let key = format!("{}\0{}", workspace_key(workspace_root), normalize_path(path));
         let result = self.diffs.get(&key)?;
         touch_lru(&mut self.diffs_order.borrow_mut(), &key);
@@ -536,35 +531,22 @@ fn remove_prefixed<V>(map: &mut BTreeMap<String, V>, order: &mut Vec<String>, pr
     order.retain(|k| !k.starts_with(prefix));
 }
 
-pub fn session_titles(sessions: &[ThreadSummary]) -> BTreeMap<String, String> {
-    let mut untitled: Vec<&ThreadSummary> = sessions
-        .iter()
-        .filter(|s| s.title.as_deref().is_none_or(|t| t.trim().is_empty()))
-        .collect();
-    untitled.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.thread_id.cmp(&b.thread_id)));
-    let untitled_len = untitled.len();
-    let order: BTreeMap<&str, usize> =
-        untitled.into_iter().enumerate().map(|(idx, s)| (s.thread_id.as_str(), idx)).collect();
-
-    let mut result = BTreeMap::new();
-    for session in sessions {
-        let title = session
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let idx = order.get(session.thread_id.as_str()).copied().unwrap_or(0);
-                if untitled_len > 1 {
-                    format!("{NEW_TASK_TITLE} {}", idx + 1)
-                } else {
-                    NEW_TASK_TITLE.to_owned()
-                }
-            });
-        result.insert(session.thread_id.clone(), title);
+/// Resolves one session's display title without allocating a `BTreeMap`.
+pub fn resolve_session_title(sessions: &[ThreadSummary], summary: &ThreadSummary) -> String {
+    if let Some(trimmed) = summary.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        return trimmed.to_owned();
     }
-    result
+    let key = (summary.created_at.as_str(), summary.thread_id.as_str());
+    let (mut total, mut rank) = (0usize, 0usize);
+    for s in sessions.iter().filter(|s| s.title.as_deref().is_none_or(|t| t.trim().is_empty())) {
+        total += 1;
+        rank += usize::from((s.created_at.as_str(), s.thread_id.as_str()) < key);
+    }
+    if total > 1 {
+        format!("{NEW_TASK_TITLE} {}", rank + 1)
+    } else {
+        NEW_TASK_TITLE.to_owned()
+    }
 }
 
 #[cfg(test)]

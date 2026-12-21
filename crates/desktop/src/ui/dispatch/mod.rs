@@ -257,9 +257,10 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     }
 
     refresh_composer_candidates(app);
+    app.composer.close_empty_group_popover(&app.store, app.reduced_motion.get());
     sync_picker_effort(app, true);
 
-    if app.store.settings_modal.open {
+    if app.store.settings_modal_open {
         app.settings.sync_from_store(&app.store);
         sync_instruction_draft(app);
         if let Some(ws) = settings_workspace(app) {
@@ -316,8 +317,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     }
     if app.store.web_search_saved_seq > app.settings.last_web_search_saved_seq {
         app.settings.last_web_search_saved_seq = app.store.web_search_saved_seq;
-        app.settings.web_search_saved = true;
-        app.settings.web_search_saved_expires_at = None;
+        app.settings.web_search_saved.set_pending(());
         app.settings.web_search_key = TextEdit::new("");
         app.settings.web_search_clear_key = false;
         needs_context_refresh = true;
@@ -583,7 +583,7 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
                     app.file_panel.expanded_diff_files.insert(path.clone());
                 }
                 let diff_key = (ws_key, norm_path);
-                if app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none()
+                if app.store.workspace_changes.cached_diff(&cwd, &path).is_none()
                     && !app.inflight_diffs.contains(&diff_key)
                     && !app.diff_errors.contains_key(&diff_key)
                 {
@@ -684,8 +684,7 @@ pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {
 }
 
 pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
-    app.store.settings_modal.open = true;
-    app.store.settings_modal.active_tab = section.to_store_tab();
+    app.store.settings_modal_open = true;
     app.settings.active_section = section;
     app.settings.nav_slider.snap(section.index() as f32 * 34.0);
     app.settings.modal_enter.restart();
