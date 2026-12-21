@@ -60,21 +60,21 @@ pub(super) fn image_lightbox_view(
 }
 
 pub(super) fn submit_rename_dialog(s: &mut DesktopApp) {
-    if s.pending_rename_sid.is_some() {
-        return;
-    }
-    let Some(d) = s.rename_dialog.as_ref() else {
+    let Some(d) = s.rename_dialog.as_mut() else {
         return;
     };
+    if d.pending {
+        return;
+    }
     let name = d.input.text.trim().to_owned();
     if name.is_empty() {
-        s.rename_dialog_error = Some("标题不能为空。".to_owned());
+        d.error = Some("标题不能为空。".to_owned());
         return;
     }
     let sid = d.session_id.clone();
     if let Some(bridge) = s.bridge.as_ref() {
-        s.pending_rename_sid = Some(sid.clone());
-        s.rename_dialog_error = None;
+        d.pending = true;
+        d.error = None;
         s.store.begin_pending("session.rename", &crate::state::origin_rename_session(&sid));
         bridge.rename_session(sid, name);
     }
@@ -82,12 +82,11 @@ pub(super) fn submit_rename_dialog(s: &mut DesktopApp) {
 
 pub(super) fn rename_session_dialog(
     dlg: &RenameDialogState,
-    pending: bool,
-    error: Option<&str>,
     enter_progress: f32,
     viewport_size: (f32, f32),
     tokens: &ThemeTokens,
 ) -> El {
+    let pending = dlg.pending;
     let input = text_input(&dlg.input, TextStyle::new(13.5, 400.0).lh(20.0))
         .key("rename-session-input")
         .w_full()
@@ -99,7 +98,7 @@ pub(super) fn rename_session_dialog(
         .color(tokens.ink)
         .label("新标题")
         .placeholder("输入新标题", tokens.ink_faint)
-        .on_edit(|s: &mut DesktopApp| &mut s.rename_dialog.as_mut().expect("rename dialog open").input)
+        .on_edit_opt(|s: &mut DesktopApp| s.rename_dialog.as_mut().map(|d| &mut d.input))
         .on_key(|s: &mut DesktopApp, ev, _tx| {
             if ev.key == Key::Enter
                 && !ev.mods.shift
@@ -111,7 +110,7 @@ pub(super) fn rename_session_dialog(
             false
         });
     let mut body = col().w_full().gap(10.0).child(input);
-    if let Some(err) = error {
+    if let Some(err) = dlg.error.as_deref() {
         body = body.child(text(err).font(TextStyle::new(12.5, 400.0).lh(17.0)).color(tokens.danger_ink));
     }
     body = body.child(
@@ -127,11 +126,7 @@ pub(super) fn rename_session_dialog(
                     .border(1.0, tokens.line)
                     .center()
                     .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
-                    .on_press(|s: &mut DesktopApp| {
-                        s.rename_dialog = None;
-                        s.pending_rename_sid = None;
-                        s.rename_dialog_error = None;
-                    })
+                    .on_press(|s: &mut DesktopApp| s.rename_dialog = None)
                     .child(text("取消").font(TextStyle::new(12.5, 500.0)).color(tokens.ink_soft)),
             )
             .child(
@@ -160,11 +155,7 @@ pub(super) fn rename_session_dialog(
         body,
         None,
         tokens,
-        |s: &mut DesktopApp| {
-            s.rename_dialog = None;
-            s.pending_rename_sid = None;
-            s.rename_dialog_error = None;
-        },
+        |s: &mut DesktopApp| s.rename_dialog = None,
     )
 }
 

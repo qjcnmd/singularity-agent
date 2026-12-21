@@ -1,18 +1,17 @@
 use std::time::Instant;
 
-use protocol::{
-    ImageUpload, MessageAnnotation, MessageInput, SessionRewindParams, SessionStartParams, SessionTextParams,
-};
+use protocol::{MessageAnnotation, MessageInput, SessionRewindParams, SessionStartParams, SessionTextParams};
 
 use crate::bridge::Bridge;
-use crate::state::annotations::DraftAnnotation;
-use crate::state::annotations::active_message_annotations;
+use crate::state::annotations::{DraftAnnotation, active_message_annotations};
 use crate::state::copy::{SELECT_MODEL_FIRST, UNKNOWN_ERROR_MESSAGE};
+use crate::state::drafts::Draft;
 use crate::state::events::dispatch_draft_write;
 use crate::state::prefs::{
     AccentId, ModelPickerStyle, RightRailTab, ThemeMode, ViewportAnchor, clamp_file_panel_width,
     clamp_sidebar_width, normalize_message_font_size,
 };
+use crate::state::workspace::workspace_key;
 use crate::state::{AppStore, LoadStatus, ToastKind, ToastMessage, origin_rewind, origin_session};
 
 impl AppStore {
@@ -40,6 +39,7 @@ impl AppStore {
         self.prefs.selected_workspace_root = Some(workspace_root);
         self.prefs.selected_session_id = Some(session_id.to_owned());
         self.sync.session = None;
+        self.clear_timeline_cache();
         self.session_load = LoadStatus::Loading;
         self.unread_sessions.remove(session_id);
         if ws_changed {
@@ -60,11 +60,16 @@ impl AppStore {
         self.prefs.selected_workspace_root = Some(root.clone());
         self.prefs.selected_session_id = None;
         self.sync.session = None;
+        self.clear_timeline_cache();
         self.session_load = LoadStatus::Idle;
         if ws_changed {
             self.file_panel_hidden = true;
         }
-        self.prefs.sidebar_view.collapsed.retain(|id| id != &root);
+        let root_key = workspace_key(&root);
+        self.prefs
+            .sidebar_view
+            .collapsed
+            .retain(|id| id != &root && workspace_key(id) != root_key);
         if let Some(b) = bridge {
             self.save_prefs_now(b);
             b.set_focused_session(None, Some(self.next_focus_seq()));
@@ -92,12 +97,12 @@ impl AppStore {
         if let Some(write) = self.drafts.clear_if_unchanged(&key, &draft, now) {
             dispatch_draft_write(bridge, write);
         }
-        self.in_flight_submit = Some((key, draft.clone()));
+        self.in_flight_submits.insert(origin.clone(), (key, draft.clone()));
         match session_id {
             None => {
                 let Some(selection) = selection else {
                     self.finish_pending("session.submit", &origin);
-                    self.restore_failed_submit(now);
+                    self.restore_failed_submit(&origin, now);
                     self.report_error(SELECT_MODEL_FIRST, origin);
                     return false;
                 };
@@ -129,61 +134,60 @@ impl AppStore {
         true
     }
 
-    pub fn set_draft_text(&mut self, text: String, now: Instant) {
+    fn edit_draft(&mut self, now: Instant, f: impl FnOnce(&mut Draft) -> bool) {
         if let Some(key) = self.draft_key().map(str::to_owned) {
             let mut draft = self.drafts.get(&key).clone();
-            draft.text = text;
-            self.drafts.set(&key, draft, now);
+            if f(&mut draft) {
+                self.drafts.set(&key, draft, now);
+            }
         }
     }
 
-    pub fn add_draft_image(&mut self, image: ImageUpload, now: Instant) {
-        if let Some(key) = self.draft_key().map(str::to_owned) {
-            let mut draft = self.drafts.get(&key).clone();
-            draft.images.push(image);
-            self.drafts.set(&key, draft, now);
-        }
+    pub fn set_draft_text(&mut self, text: String, now: Instant) {
+        self.edit_draft(now, |draft| {
+            if draft.text == text {
+                return false;
+            }
+            draft.text = text;
+            true
+        });
     }
 
     pub fn add_annotation(&mut self, annotation: DraftAnnotation, now: Instant) {
-        if self.prefs.selected_session_id.is_some()
-            && let Some(key) = self.draft_key().map(str::to_owned)
-        {
-            let mut draft = self.drafts.get(&key).clone();
-            draft.annotations.push(annotation);
-            self.drafts.set(&key, draft, now);
+        if self.prefs.selected_session_id.is_some() {
+            self.edit_draft(now, |draft| {
+                draft.annotations.push(annotation);
+                true
+            });
         }
     }
 
     pub fn update_annotation(&mut self, id: &str, comment: String, now: Instant) {
-        if let Some(key) = self.draft_key().map(str::to_owned) {
-            let mut draft = self.drafts.get(&key).clone();
-            if let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) {
-                item.comment = comment;
-                self.drafts.set(&key, draft, now);
-            }
-        }
+        self.edit_draft(now, |draft| {
+            let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) else {
+                return false;
+            };
+            item.comment = comment;
+            true
+        });
     }
 
     pub fn set_annotation_resolved(&mut self, id: &str, resolved: bool, now: Instant) {
-        if let Some(key) = self.draft_key().map(str::to_owned) {
-            let mut draft = self.drafts.get(&key).clone();
-            if let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) {
-                item.resolved = resolved;
-                self.drafts.set(&key, draft, now);
-            }
-        }
+        self.edit_draft(now, |draft| {
+            let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) else {
+                return false;
+            };
+            item.resolved = resolved;
+            true
+        });
     }
 
     pub fn remove_annotation(&mut self, id: &str, now: Instant) {
-        if let Some(key) = self.draft_key().map(str::to_owned) {
-            let mut draft = self.drafts.get(&key).clone();
+        self.edit_draft(now, |draft| {
             let before = draft.annotations.len();
             draft.annotations.retain(|a| a.id != id);
-            if draft.annotations.len() != before {
-                self.drafts.set(&key, draft, now);
-            }
-        }
+            draft.annotations.len() != before
+        });
     }
 
     pub fn rewind_session(&mut self, params: SessionRewindParams, bridge: &Bridge) -> bool {
@@ -260,19 +264,10 @@ impl AppStore {
         }
     }
 
-    pub fn set_right_rail(&mut self, open: bool, tab: RightRailTab, bridge: Option<&Bridge>) {
-        self.prefs.right_rail_open = open;
-        self.prefs.right_rail_tab = tab;
-        if let Some(b) = bridge {
-            self.save_prefs_now(b);
-        }
-    }
-
     pub fn set_viewport_anchor(&mut self, anchor: ViewportAnchor, now: Instant) {
         let Some(id) = self.prefs.selected_session_id.clone() else {
             return;
         };
-        self.anchor_revision += 1;
         if self.prefs.viewport_anchors.get(&id).is_some_and(|prev| *prev == anchor) {
             return;
         }
@@ -322,14 +317,85 @@ impl AppStore {
         } else {
             msg
         };
-        self.action_errors.insert(origin.clone(), display);
-        self.action_error_origin = Some(origin);
+        self.action_errors.insert(origin, display);
     }
 
-    pub fn clear_error(&mut self, origin: &str) {
-        self.action_errors.remove(origin);
-        if self.action_error_origin.as_deref() == Some(origin) {
-            self.action_error_origin = None;
+    fn next_rpc_seq(&mut self) -> u64 {
+        self.rpc_seq += 1;
+        self.rpc_seq
+    }
+
+    pub fn begin_context_preview(&mut self, workspace_root: &str) -> u64 {
+        let seq = self.next_rpc_seq();
+        self.context_preview_req_seq.insert(workspace_key(workspace_root), seq);
+        seq
+    }
+
+    pub fn refresh_context_preview(&mut self, bridge: Option<&Bridge>) {
+        let Some(ws) = self.active_workspace().map(str::to_owned) else {
+            self.context_preview.clear();
+            self.context_preview_errors.clear();
+            return;
+        };
+        let ws_key = workspace_key(&ws);
+        self.context_preview.retain(|k, _| k == &ws_key);
+        self.context_preview_errors.remove(&ws_key);
+        let seq = self.begin_context_preview(&ws);
+        if let Some(b) = bridge {
+            b.context_preview(ws, seq);
         }
+    }
+
+    pub fn begin_discover_models(&mut self) -> u64 {
+        let seq = self.next_rpc_seq();
+        self.discover_models_req_seq = seq;
+        seq
+    }
+
+    pub fn begin_save_instructions(&mut self) -> u64 {
+        let seq = self.next_rpc_seq();
+        self.instructions_save_req_seq = seq;
+        seq
+    }
+
+    pub fn record_workspace_removal(&mut self, root: &str) {
+        let key = workspace_key(root);
+        let ids: Vec<String> =
+            self.sessions_for_workspace(root).iter().map(|s| s.thread_id.clone()).collect();
+        if !ids.is_empty() {
+            self.record_removed_ws_sessions(key, ids);
+        }
+    }
+
+    pub(super) fn record_removed_ws_sessions(&mut self, key: String, ids: Vec<String>) {
+        if self.recently_removed_ws_sessions.len() >= crate::state::MAX_REMOVED_WS_SNAPSHOTS
+            && !self.recently_removed_ws_sessions.contains_key(&key)
+            && let Some(oldest) = self.recently_removed_ws_sessions.keys().next().cloned()
+        {
+            self.recently_removed_ws_sessions.remove(&oldest);
+        }
+        self.recently_removed_ws_sessions.insert(key, ids);
+    }
+
+    pub(super) fn insert_session_image(&mut self, session_id: String, image_id: String, data_url: String) {
+        let key = (session_id, image_id);
+        if let Some(pos) = self.session_images_order.iter().position(|k| k == &key) {
+            self.session_images_order.remove(pos);
+        } else if self.session_images.len() >= crate::state::MAX_SESSION_IMAGE_ENTRIES
+            && !self.session_images_order.is_empty()
+        {
+            let oldest = self.session_images_order.remove(0);
+            self.session_images.remove(&oldest);
+        }
+        self.session_images_order.push(key.clone());
+        self.session_images.insert(key, data_url);
+    }
+
+    pub fn prune_session_caches(&mut self, session_id: &str) {
+        self.session_images.retain(|(sid, _), _| sid != session_id);
+        self.session_images_order.retain(|(sid, _)| sid != session_id);
+        self.failed_session_images.retain(|(sid, _)| sid != session_id);
+        self.pending_session_image_reads.retain(|(sid, _)| sid != session_id);
+        self.session_context_requested.remove(session_id);
     }
 }

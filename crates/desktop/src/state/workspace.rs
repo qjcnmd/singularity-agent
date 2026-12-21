@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{ChangedFile, SessionFileDiffResult, ThreadSummary};
@@ -5,7 +6,6 @@ use protocol::{ChangedFile, SessionFileDiffResult, ThreadSummary};
 use crate::state::copy::{CHANGED_FILES_TAB_TITLE, NEW_TASK_TITLE};
 
 const MAX_DIFF_CACHE_ENTRIES: usize = 80;
-const MAX_CHANGED_FILES_CACHE_ENTRIES: usize = 20;
 
 pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
@@ -13,6 +13,51 @@ pub fn normalize_path(path: &str) -> String {
 
 pub fn workspace_key(root: &str) -> String {
     app_core::workspace_key(std::path::Path::new(root))
+}
+
+/// Strips `prefix` from `path` on a `/` component boundary.
+/// Case-insensitive per path component on Windows (safe for Unicode case-folding length changes);
+/// case-sensitive on Unix to avoid colliding distinct paths.
+fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        let rest = path.strip_prefix(prefix)?;
+        if rest.is_empty() || rest.starts_with('/') {
+            Some(rest)
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut pos = 0usize;
+        let mut first = true;
+        for pref_seg in prefix.split('/') {
+            if !first {
+                if !path.get(pos..)?.starts_with('/') {
+                    return None;
+                }
+                pos += 1;
+            }
+            first = false;
+            let rem = path.get(pos..)?;
+            let seg_len = rem.find('/').unwrap_or(rem.len());
+            let path_seg = rem.get(..seg_len)?;
+            if path_seg.to_lowercase() != pref_seg.to_lowercase() {
+                return None;
+            }
+            pos += seg_len;
+        }
+        let rest = path.get(pos..)?;
+        if rest.is_empty() || rest.starts_with('/') {
+            Some(rest)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn workspace_relative_path(path: &str, cwd: &str) -> Option<String> {
@@ -26,12 +71,8 @@ pub fn workspace_relative_path(path: &str, cwd: &str) -> Option<String> {
     }
     let is_abs = has_windows_drive_prefix(&normalized) || normalized.starts_with('/');
     if is_abs {
-        let prefix = format!("{}/", root.to_lowercase());
-        if !normalized.to_lowercase().starts_with(&prefix) {
-            return None;
-        }
-        let byte_start = prefix.len();
-        normalized = normalized.get(byte_start..)?.to_owned();
+        let rest = strip_path_prefix(&normalized, &root)?;
+        normalized = rest.strip_prefix('/')?.to_owned();
     }
     if normalized.is_empty()
         || normalized == ".."
@@ -76,23 +117,20 @@ pub fn path_extension(path: &str) -> String {
 
 pub fn display_path(path: &str, cwd: &str, user_home: Option<&str>) -> String {
     let normalized = normalize_path(path);
-    let normalized_lower = normalized.to_lowercase();
-    let root = normalize_path(cwd).trim_end_matches('/').to_lowercase();
-    let root_prefix = format!("{root}/");
-    if !root.is_empty() && normalized_lower.starts_with(&root_prefix) {
-        return normalized.get(root_prefix.len()..).unwrap_or(path).to_owned();
+    let root = normalize_path(cwd).trim_end_matches('/').to_owned();
+    if let Some(rest) = strip_path_prefix(&normalized, &root)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        return rel.to_owned();
     }
     if let Some(home_raw) = user_home {
         let home = normalize_path(home_raw).trim_end_matches('/').to_owned();
-        let home_lower = home.to_lowercase();
-        if !home.is_empty() {
-            if normalized_lower == home_lower {
-                return "~".to_owned();
-            }
-            let home_prefix = format!("{home_lower}/");
-            if normalized_lower.starts_with(&home_prefix) {
-                return format!("~{}", normalized.get(home.len()..).unwrap_or(""));
-            }
+        if let Some(rest) = strip_path_prefix(&normalized, &home) {
+            return if rest.is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~{rest}")
+            };
         }
     }
     path.to_owned()
@@ -213,7 +251,14 @@ pub fn resolve_tab_id(path: &str, cwd: &str, user_home: Option<&str>) -> Option<
     } else {
         format!("{}/{}", normalize_path(cwd).trim_end_matches('/'), target)
     };
-    Some(format!("file:{}", abs.to_lowercase()))
+    #[cfg(windows)]
+    {
+        Some(format!("file:{}", abs.to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(format!("file:{abs}"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,14 +268,12 @@ pub enum FileTab {
         path: String,
         cwd: String,
         title: String,
-        opened: u64,
     },
     Changes {
         id: String,
         cwd: String,
         title: String,
         focus_path: Option<String>,
-        opened: u64,
     },
 }
 
@@ -276,7 +319,6 @@ impl FileTabState {
             path: norm_path,
             cwd: normalize_path(cwd),
             title: label,
-            opened: 0,
         });
         true
     }
@@ -288,7 +330,6 @@ impl FileTabState {
             cwd: cwd.to_owned(),
             title: CHANGED_FILES_TAB_TITLE.to_owned(),
             focus_path,
-            opened: 0,
         });
     }
 
@@ -323,17 +364,10 @@ impl FileTabState {
     fn upsert(&mut self, tab: FileTab) {
         let tab_id = tab.id().to_owned();
         if let Some(existing) = self.tabs.iter_mut().find(|item| item.id() == tab_id) {
-            match (existing, tab) {
-                (
-                    FileTab::Changes { focus_path, opened, .. },
-                    FileTab::Changes { focus_path: next_focus, .. },
-                ) => {
-                    *focus_path = next_focus;
-                    *opened += 1;
-                }
-                (FileTab::File { opened, .. }, _) | (FileTab::Changes { opened, .. }, _) => {
-                    *opened += 1;
-                }
+            if let (FileTab::Changes { focus_path, .. }, FileTab::Changes { focus_path: next_focus, .. }) =
+                (existing, tab)
+            {
+                *focus_path = next_focus;
             }
         } else {
             self.tabs.push(tab);
@@ -367,7 +401,7 @@ impl FileTabState {
     }
 }
 
-/// Bounded cache for workspace changed files and file diffs with monotonic clear-seq guards.
+/// Bounded LRU cache for workspace changed files and file diffs with monotonic seq guards.
 #[derive(Debug, Default)]
 pub struct WorkspaceChangesCache {
     next_seq: u64,
@@ -375,10 +409,9 @@ pub struct WorkspaceChangesCache {
     cleared_seq: BTreeMap<String, u64>,
     latest_seq: BTreeMap<String, u64>,
     latest_files: BTreeMap<String, Vec<ChangedFile>>,
-    files_by_version: BTreeMap<String, Vec<ChangedFile>>,
-    files_order: Vec<String>,
+    latest_diff_seq: BTreeMap<String, u64>,
     diffs: BTreeMap<String, SessionFileDiffResult>,
-    diffs_order: Vec<String>,
+    diffs_order: RefCell<Vec<String>>,
 }
 
 impl WorkspaceChangesCache {
@@ -395,10 +428,9 @@ impl WorkspaceChangesCache {
                 self.cleared_seq.clear();
                 self.latest_seq.clear();
                 self.latest_files.clear();
-                self.files_by_version.clear();
-                self.files_order.clear();
+                self.latest_diff_seq.clear();
                 self.diffs.clear();
-                self.diffs_order.clear();
+                self.diffs_order.borrow_mut().clear();
             }
             Some(root) => {
                 let ws_key = workspace_key(root);
@@ -406,33 +438,19 @@ impl WorkspaceChangesCache {
                 self.latest_files.remove(&ws_key);
                 self.cleared_seq.insert(ws_key.clone(), clear_seq);
                 self.latest_seq.insert(ws_key, clear_seq);
-                remove_prefixed(&mut self.files_by_version, &mut self.files_order, &prefix);
-                remove_prefixed(&mut self.diffs, &mut self.diffs_order, &prefix);
+                self.latest_diff_seq.retain(|k, _| !k.starts_with(&prefix));
+                remove_prefixed(&mut self.diffs, &mut self.diffs_order.borrow_mut(), &prefix);
             }
         }
     }
 
-    pub fn store_changed_files(
-        &mut self,
-        workspace_root: &str,
-        version: &str,
-        seq: u64,
-        files: Vec<ChangedFile>,
-    ) -> bool {
+    pub fn store_changed_files(&mut self, workspace_root: &str, seq: u64, files: Vec<ChangedFile>) -> bool {
         let ws_key = workspace_key(workspace_root);
         let floor = self.cleared_all_seq.max(self.latest_seq.get(&ws_key).copied().unwrap_or(0));
         if seq <= floor {
             return false;
         }
         self.latest_seq.insert(ws_key.clone(), seq);
-        let key = format!("{ws_key}\0{version}");
-        insert_bounded(
-            &mut self.files_by_version,
-            &mut self.files_order,
-            key,
-            files.clone(),
-            MAX_CHANGED_FILES_CACHE_ENTRIES,
-        );
         self.latest_files.insert(ws_key, files);
         true
     }
@@ -441,17 +459,26 @@ impl WorkspaceChangesCache {
         &mut self,
         workspace_root: &str,
         path: &str,
-        version: &str,
         seq: u64,
         diff: SessionFileDiffResult,
     ) -> bool {
         let ws_key = workspace_key(workspace_root);
-        let floor = self.cleared_all_seq.max(self.cleared_seq.get(&ws_key).copied().unwrap_or(0));
+        let key = format!("{ws_key}\0{}", normalize_path(path));
+        let floor = self
+            .cleared_all_seq
+            .max(self.cleared_seq.get(&ws_key).copied().unwrap_or(0))
+            .max(self.latest_diff_seq.get(&key).copied().unwrap_or(0));
         if seq <= floor {
             return false;
         }
-        let key = format!("{ws_key}\0{}\0{version}", normalize_path(path));
-        insert_bounded(&mut self.diffs, &mut self.diffs_order, key, diff, MAX_DIFF_CACHE_ENTRIES);
+        self.latest_diff_seq.insert(key.clone(), seq);
+        insert_bounded(
+            &mut self.diffs,
+            &mut self.diffs_order.borrow_mut(),
+            key,
+            diff,
+            MAX_DIFF_CACHE_ENTRIES,
+        );
         true
     }
 
@@ -459,19 +486,31 @@ impl WorkspaceChangesCache {
         self.latest_files.get(&workspace_key(workspace_root)).map(Vec::as_slice)
     }
 
-    pub fn cached_changed_files(&self, workspace_root: &str, version: &str) -> Option<&[ChangedFile]> {
-        let key = format!("{}\0{version}", workspace_key(workspace_root));
-        self.files_by_version.get(&key).map(Vec::as_slice)
-    }
-
     pub fn cached_diff(
         &self,
         workspace_root: &str,
         path: &str,
-        version: &str,
+        _version: &str,
     ) -> Option<&SessionFileDiffResult> {
-        let key = format!("{}\0{}\0{version}", workspace_key(workspace_root), normalize_path(path));
-        self.diffs.get(&key)
+        let key = format!("{}\0{}", workspace_key(workspace_root), normalize_path(path));
+        let result = self.diffs.get(&key)?;
+        touch_lru(&mut self.diffs_order.borrow_mut(), &key);
+        Some(result)
+    }
+
+    pub fn has_cached_diff_by_key(&self, ws_key: &str, norm_path: &str) -> bool {
+        let key = format!("{ws_key}\0{norm_path}");
+        self.diffs.contains_key(&key)
+    }
+}
+
+fn touch_lru(order: &mut Vec<String>, key: &str) {
+    if order.last().is_some_and(|last| last == key) {
+        return;
+    }
+    if let Some(pos) = order.iter().position(|k| k == key) {
+        let item = order.remove(pos);
+        order.push(item);
     }
 }
 
@@ -482,13 +521,13 @@ fn insert_bounded<V>(
     value: V,
     limit: usize,
 ) {
-    if !map.contains_key(&key) {
-        if map.len() >= limit && !order.is_empty() {
-            let oldest = order.remove(0);
-            map.remove(&oldest);
-        }
-        order.push(key.clone());
+    if let Some(pos) = order.iter().position(|k| k == &key) {
+        order.remove(pos);
+    } else if map.len() >= limit && !order.is_empty() {
+        let oldest = order.remove(0);
+        map.remove(&oldest);
     }
+    order.push(key.clone());
     map.insert(key, value);
 }
 

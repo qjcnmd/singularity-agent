@@ -5,10 +5,9 @@ use std::time::Instant;
 use protocol::{McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderConfigurationInput};
 use rune::TextEdit;
 
-use crate::state::SettingsTab;
 use crate::state::models::parse_capacity;
 use crate::state::workspace::{normalize_path, workspace_key};
-use crate::state::{ORIGIN_WEB_SEARCH, origin_remove_provider, origin_save_provider};
+use crate::state::{ORIGIN_WEB_SEARCH, origin_remove_provider, origin_save_mcp, origin_save_provider};
 
 use super::DesktopApp;
 
@@ -65,10 +64,12 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::OpenNewProvider => {
+            app.store.begin_discover_models();
             app.settings.protocol_picker_open = false;
             app.settings.provider_editor = Some(crate::ui::settings::ProviderFormState::new_blank());
         }
         SettingsAction::ToggleProvider(id) => {
+            app.store.begin_discover_models();
             app.settings.protocol_picker_open = false;
             if app
                 .settings
@@ -87,6 +88,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::CloseProviderEditor => {
+            app.store.begin_discover_models();
             app.settings.protocol_picker_open = false;
             app.settings.provider_editor = None;
         }
@@ -105,19 +107,20 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::DiscoverModels => {
-            if let (Some(form), Some(bridge)) = (app.settings.provider_editor.as_mut(), app.bridge.as_ref()) {
+            if let Some(form) = app.settings.provider_editor.as_mut() {
                 form.fetching = true;
                 form.failure = None;
+                let provider_id = form.provider_id.text.trim().to_owned();
+                let protocol = form.protocol;
+                let base_url = form.base_url.text.trim().to_owned();
                 let key = {
                     let t = form.api_key.text.trim();
                     (!t.is_empty()).then(|| t.to_owned())
                 };
-                bridge.discover_models(
-                    form.provider_id.text.trim().to_owned(),
-                    form.protocol,
-                    form.base_url.text.trim().to_owned(),
-                    key,
-                );
+                let seq = app.store.begin_discover_models();
+                if let Some(bridge) = app.bridge.as_ref() {
+                    bridge.discover_models(provider_id, protocol, base_url, key, seq);
+                }
             }
         }
         SettingsAction::ToggleDiscoveredModel(id) => app.settings.toggle_discovered(&id),
@@ -355,6 +358,10 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     }
                 };
                 app.settings.mcp_error = None;
+                let origin = origin_save_mcp(&sid);
+                if !app.store.begin_pending("mcp.save", &origin) {
+                    return;
+                }
                 let server = McpServerInput {
                     server_id: sid,
                     transport,
@@ -393,9 +400,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::SelectSkill(skill) => {
             app.settings.skill_detail_enter.restart();
-            if let (Some(ws), Some(bridge)) = (settings_workspace(app), app.bridge.as_ref())
-                && !bridge.is_offline()
-            {
+            if let (Some(ws), Some(bridge)) = (settings_workspace(app), app.bridge.as_ref()) {
                 bridge.read_text_file(ws, normalize_path(&skill.path));
             }
             app.settings.selected_skill = Some(skill);
@@ -407,7 +412,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::RetrySkillDetail => {
             if let (Some(skill), Some(ws), Some(bridge)) =
                 (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
-                && !bridge.is_offline()
             {
                 let key = format!("{}\0{}", workspace_key(&ws), normalize_path(&skill.path));
                 app.store.failed_file_tabs.remove(&key);
@@ -415,14 +419,13 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SelectInstructionsTarget(target) => {
+            app.settings.instructions_saving = false;
             app.settings.instructions_saved = false;
             app.settings.instructions_error = None;
             app.settings.instructions_target = target.clone();
             app.settings.instructions_enter.restart();
             sync_instruction_draft(app);
-            if let Some(bridge) = app.bridge.as_ref()
-                && !bridge.is_offline()
-            {
+            if let Some(bridge) = app.bridge.as_ref() {
                 let inst_key = target.as_deref().map(workspace_key);
                 if !app.store.instructions.contains_key(&inst_key) {
                     app.settings.instructions_loading = true;
@@ -433,16 +436,18 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::SaveInstructions => {
             let target = app.settings.instructions_target.clone();
             let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "global".to_owned());
-            if let (Some(draft), Some(bridge)) =
-                (app.settings.instructions_drafts.get(&key), app.bridge.as_ref())
+            if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.text.clone())
+                && app.bridge.is_some()
             {
                 app.settings.instructions_saving = true;
                 app.settings.instructions_saved = false;
                 app.settings.instructions_saved_timer = 0.0;
-                bridge.save_instructions(target, draft.text.clone());
+                let seq = app.store.begin_save_instructions();
+                if let Some(bridge) = app.bridge.as_ref() {
+                    bridge.save_instructions(target, content, seq);
+                }
             }
         }
         SettingsAction::RetryInstructions => fetch_settings_section(app, SettingsSection::Instructions),
     }
-    let _ = SettingsTab::General;
 }

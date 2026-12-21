@@ -9,15 +9,19 @@ use crate::state::annotations::AnnotationJumpTarget;
 use crate::state::drafts::{InputTriggerKind, input_trigger};
 use crate::state::models::selected_model;
 use crate::state::workspace::workspace_key;
+use crate::state::{ORIGIN_ATTACHMENTS, origin_session};
 
-use super::DesktopApp;
+use super::{DesktopApp, image_content_hash};
 
 use super::{
     AnnotationsAction, ComposerAction, ConversationAction, DiagramViewerAction, ModelPickerAction,
     QuestionCardEvent, SettingsSection, SidebarAction, active_composer_trigger, apply_annotations_action,
     apply_conversation_action, apply_diagram_action, ensure_data_loaded, handle_sidebar,
-    insert_trigger_candidate, open_settings_section, refresh_composer_candidates, sync_after_state_change,
+    insert_trigger_candidate, open_settings_section, refresh_composer_candidates,
+    sync_active_draft_thumbnails, sync_after_state_change,
 };
+
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[expect(
     clippy::cognitive_complexity,
@@ -37,7 +41,6 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 && trig.kind == InputTriggerKind::Skill
                 && let (Some(ws), Some(bridge)) =
                     (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
-                && !bridge.is_offline()
                 && app.store.skills.get(&ws, now).is_none()
             {
                 bridge.list_skills(ws, false);
@@ -52,6 +55,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 app.composer.input = TextEdit::new("");
                 app.composer.suggestions_open = false;
                 app.composer.suggestion_index = 0;
+                sync_active_draft_thumbnails(app);
             }
         }
         ComposerAction::Abort => {
@@ -60,48 +64,58 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::Attach => {
-            if let Some(bridge) = app.bridge.as_ref() {
-                bridge.pick_files();
+            if let (Some(key), Some(bridge)) = (app.store.draft_key().map(str::to_owned), app.bridge.as_ref())
+            {
+                bridge.pick_files(key);
             }
         }
         ComposerAction::DropFiles(paths) => {
-            if let Some(bridge) = app.bridge.as_ref() {
+            if let (Some(key), Some(bridge)) = (app.store.draft_key().map(str::to_owned), app.bridge.as_ref())
+            {
                 for p in paths {
-                    bridge.read_attachment_image_async(p);
+                    bridge.read_attachment_image_async(key.clone(), p);
                 }
             }
         }
         ComposerAction::PasteImagePng { png, width: _, height: _ } => {
+            let Some(key) = app.store.draft_key().map(str::to_owned) else {
+                return;
+            };
+            if png.len() > MAX_IMAGE_BYTES {
+                app.store.report_error("图片大小不能超过 20 MB。", ORIGIN_ATTACHMENTS.to_owned());
+                return;
+            }
             let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));
             let upload = ImageUpload {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url: data_url.clone(),
             };
-            if let Some(key) = app.store.draft_key().map(str::to_owned) {
-                let mut draft = app.store.drafts.get(&key).clone();
-                draft.images.push(upload);
-                app.store.drafts.set(&key, draft, now);
-            }
+            let mut draft = app.store.drafts.get(&key).clone();
+            draft.images.push(upload);
+            app.store.drafts.set(&key, draft, now);
             if let Some(bridge) = app.bridge.as_ref() {
-                let dk = format!("draft:{data_url}");
-                app.pending_decode_keys.insert(dk.clone());
-                bridge.decode_data_url_image_async(dk, data_url, 256);
+                let hash = image_content_hash(&data_url);
+                let dk = format!("draft-thumb:{hash:016x}");
+                if app.pending_decode_keys.insert(dk.clone()) {
+                    bridge.decode_data_url_image_async(dk, data_url, 256);
+                }
             }
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
         ComposerAction::OpenImage { name, data_url } => {
-            let pixels = app.composer.decoded_images.get(&data_url).cloned();
-            if pixels.is_none()
+            let hash = image_content_hash(&data_url);
+            let full_key = format!("draft-full:{hash:016x}");
+            let full_pixels = app.lightbox_pixels.get(&full_key).cloned();
+            if full_pixels.is_none()
                 && let Some(bridge) = app.bridge.as_ref()
+                && app.pending_decode_keys.insert(full_key.clone())
             {
-                let dk = format!("draft:{data_url}");
-                if app.pending_decode_keys.insert(dk.clone()) {
-                    bridge.decode_data_url_image_async(dk, data_url.clone(), 1600);
-                }
+                bridge.decode_data_url_image_async(full_key.clone(), data_url.clone(), 1600);
             }
+            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(&data_url).cloned());
             app.dialog_enter.restart();
             app.image_lightbox = Some(super::ImageLightboxState {
-                key: data_url,
+                key: full_key,
                 name,
                 dimensions: None,
                 pixels,
@@ -116,11 +130,12 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::RetryContextPreview => {
-            if let (Some(ws), Some(bridge)) =
-                (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
-            {
+            if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
                 app.store.context_preview_errors.remove(&workspace_key(&ws));
-                bridge.context_preview(ws);
+                let seq = app.store.begin_context_preview(&ws);
+                if let Some(bridge) = app.bridge.as_ref() {
+                    bridge.context_preview(ws, seq);
+                }
             }
         }
         ComposerAction::RemoveImage(idx) => {
@@ -129,6 +144,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 if idx < draft.images.len() {
                     draft.images.remove(idx);
                     app.store.drafts.set(&key, draft, now);
+                    sync_active_draft_thumbnails(app);
                 }
             }
         }
@@ -288,23 +304,26 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
         }
         ConversationAction::OpenImage { session_id, image } => {
             let sess_key = format!("{session_id}\0{}", image.id);
-            let pixels = app.session_images_pixels.get(&sess_key).cloned();
-            if pixels.is_none()
-                && let Some(bridge) = app.bridge.as_ref()
-            {
-                if let Some(data_url) = app.store.session_images.get(&(session_id.clone(), image.id.clone()))
-                {
-                    let dk = format!("sess:{sess_key}");
-                    if app.pending_decode_keys.insert(dk.clone()) {
-                        bridge.decode_data_url_image_async(dk, data_url.clone(), 1600);
+            let full_key = format!("sess-full:{sess_key}");
+            let full_pixels = app.lightbox_pixels.get(&full_key).cloned();
+            if full_pixels.is_none() {
+                let img_key = (session_id.clone(), image.id.clone());
+                if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
+                    if app.pending_decode_keys.insert(full_key.clone())
+                        && let Some(bridge) = app.bridge.as_ref()
+                    {
+                        bridge.decode_data_url_image_async(full_key.clone(), data_url, 1600);
                     }
-                } else {
+                } else if app.store.pending_session_image_reads.insert(img_key)
+                    && let Some(bridge) = app.bridge.as_ref()
+                {
                     bridge.session_image_read(session_id, image.id.clone());
                 }
             }
+            let pixels = full_pixels.or_else(|| app.session_images_pixels.get(&sess_key).cloned());
             app.dialog_enter.restart();
             app.image_lightbox = Some(super::ImageLightboxState {
-                key: sess_key,
+                key: full_key,
                 name: image.name,
                 dimensions: Some((image.width, image.height)),
                 pixels,
@@ -505,15 +524,18 @@ pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
 }
 
 fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
-    app.store.prefs.last_model_selection = Some(selection.clone());
-    if let (Some(sid), Some(bridge)) = (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
-    {
-        if !bridge.is_offline() {
+    if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
+        let origin = origin_session(Some(&sid));
+        if app.store.begin_pending("session.updateSettings", &origin)
+            && let Some(bridge) = app.bridge.as_ref()
+        {
             bridge.update_session_settings(sid, selection);
         }
-    } else if let Some(b) = app.bridge.as_ref() {
-        b.save_prefs(app.store.prefs.to_json());
+    } else {
+        app.store.prefs.last_model_selection = Some(selection);
+        if let Some(bridge) = app.bridge.as_ref() {
+            app.store.save_prefs_now(bridge);
+        }
     }
     sync_picker_effort(app, false);
-    app.store.schedule_prefs_save(Instant::now());
 }

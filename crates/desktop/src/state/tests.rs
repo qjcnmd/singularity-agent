@@ -10,18 +10,20 @@ use protocol::{
 use rune::Waker;
 use serde_json::json;
 
-use crate::bridge::{
-    Bridge, BridgeQueue, STREAM_CONTROL_RESERVE, STREAM_QUEUE_CAPACITY, ShutdownStage, run_shutdown_sequence,
-};
+use crate::bridge::{BridgeEvent, BridgeQueue, STREAM_CONTROL_RESERVE, STREAM_QUEUE_CAPACITY};
 use crate::state::annotations::{DraftAnnotation, capture_text_annotation};
 use crate::state::drafts::{
     Draft, DraftStore, DraftWrite, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
     filter_file_candidates, filter_skill_candidates, input_trigger, tokenize_skill_message,
 };
-use crate::state::fixture::{self, FIXTURE_SESSION_ID};
+use crate::state::fixture::{self, FIXTURE_SESSION_ID, FIXTURE_WORKSPACE_ROOT};
+use crate::state::prefs::ViewportAnchor;
+use crate::state::sync::{LiveSessionState, accept_session_read};
 use crate::state::todos::{TodoProgress, latest_todos, todo_progress, todo_summary};
+use crate::state::workspace::workspace_key;
 use crate::state::{
-    AppStore, TimelineItem, build_timeline, summarize_activity, timeline::plain_command_output,
+    AppStore, TimelineItem, build_timeline, origin_session, summarize_activity,
+    timeline::plain_command_output,
 };
 
 #[test]
@@ -335,32 +337,206 @@ fn annotation_add_edit_resolve_and_remove_through_store() {
 }
 
 #[test]
-fn offline_bridge_shuts_down_in_strict_order() {
-    let bridge = Bridge::offline(None);
-    assert!(bridge.is_offline());
-    assert_eq!(bridge.shutdown_stage(), ShutdownStage::Running);
-    bridge.shutdown();
-    assert_eq!(bridge.shutdown_stage(), ShutdownStage::Done);
-    bridge.shutdown();
-    assert_eq!(bridge.shutdown_stage(), ShutdownStage::Done);
+fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
+    let now = Instant::now();
+    let mut store = AppStore::new(false, 1280.0);
+    store.load_offline_fixture(now);
 
-    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (o1, o2, o3) = (Arc::clone(&observed), Arc::clone(&observed), Arc::clone(&observed));
-    let stages = run_shutdown_sequence(
-        move || o1.lock().unwrap().push("stop"),
-        move || o2.lock().unwrap().push("server"),
-        move || o3.lock().unwrap().push("pump"),
+    let draft_a = Draft { text: "msg A".into(), ..Draft::default() };
+    let draft_b = Draft { text: "msg B".into(), ..Draft::default() };
+    let origin_a = origin_session(Some("s-a"));
+    let origin_b = origin_session(Some("s-b"));
+
+    // Simulate concurrent in-flight submits for two sessions (P1 #2).
+    store.in_flight_submits.insert(origin_a, ("s-a".into(), draft_a));
+    store.in_flight_submits.insert(origin_b.clone(), ("s-b".into(), draft_b));
+
+    // Session A succeeds: must NOT clear Session B's in-flight slot.
+    store.apply_bridge_event(
+        BridgeEvent::SessionSubmitted {
+            session_id: Some("s-a".into()),
+            result: Ok(()),
+        },
+        None,
+        now,
     );
-    assert_eq!(*observed.lock().unwrap(), vec!["stop", "server", "pump"]);
+    assert!(store.in_flight_submits.contains_key(&origin_b));
+
+    // Session B fails: restores B's draft and bumps restore_draft_seq (P1 #1).
+    let seq_before = store.restore_draft_seq;
+    store.apply_bridge_event(
+        BridgeEvent::SessionSubmitted {
+            session_id: Some("s-b".into()),
+            result: Err(RpcError::new("network error")),
+        },
+        None,
+        now,
+    );
+    assert_eq!(store.drafts.get("s-b").text, "msg B");
+    assert_eq!(store.restore_draft_seq, seq_before + 1);
+
+    // Syncing composer restores empty input when restore_draft_seq advances (P1 #1).
+    let mut app = crate::ui::DesktopApp::new();
+    app.store.load_offline_fixture(now);
+    app.last_draft_key = app.store.draft_key().map(str::to_owned);
+    app.composer.input = rune::TextEdit::new("");
+    let origin_cur = origin_session(app.store.active_session_id());
+    let key_cur = app.store.draft_key().unwrap().to_owned();
+    app.store.in_flight_submits.insert(
+        origin_cur,
+        (
+            key_cur,
+            Draft {
+                text: "restored prompt".into(),
+                ..Draft::default()
+            },
+        ),
+    );
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionSubmitted {
+            session_id: app.store.active_session_id().map(str::to_owned),
+            result: Err(RpcError::new("boom")),
+        },
+        None,
+        now,
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert_eq!(app.composer.input.text, "restored prompt");
+}
+
+#[test]
+fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
+    let now = Instant::now();
+    let mut store = AppStore::new(false, 1280.0);
+    store.load_offline_fixture(now);
+    store.latest_read_id = Some(42);
+
+    // Bootstrap arrives with empty workspaces, pruning selected_session_id (P1 #3).
+    let mut empty_boot = fixture::offline_bootstrap();
+    empty_boot.revision += 5;
+    empty_boot.workspaces.clear();
+    empty_boot.sessions_by_workspace.clear();
+    store.apply_bridge_event(BridgeEvent::Bootstrap { result: Ok(empty_boot) }, None, now);
+    assert_eq!(store.latest_read_id, None);
+    assert_eq!(store.active_session_id(), None);
+
+    // Stream frames must not remain frozen behind a leaked latest_read_id.
+    let next_rev = store.sync.revision + 1;
+    assert!(store.apply_stream_frame(StreamEnvelope {
+        revision: next_rev,
+        event: StreamEvent::AppChanged { payload: fixture::offline_bootstrap() },
+    }));
+    assert_eq!(store.sync.revision, next_rev);
+}
+
+#[test]
+fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
+    let now = Instant::now();
+    let mut store = AppStore::new(false, 1280.0);
+    store.load_offline_fixture(now);
+    let read = fixture::offline_session_read();
+    let sid = read.history.summary.thread_id.clone();
+
+    // Simulate select_session clearing state.session while live_sessions already has a newer revision (P1 #4).
+    store.sync.session = None;
+    store.sync.live_sessions.insert(
+        sid.clone(),
+        LiveSessionState {
+            phase: SessionPhase::Running,
+            failure: None,
+            background_tasks: Vec::new(),
+            revision: read.revision + 10,
+        },
+    );
+    assert!(accept_session_read(&mut store.sync, read.clone()));
+    assert!(store.sync.session.is_some());
+    let live = store.sync.live_sessions.get(&sid).expect("live session");
+    assert_eq!(live.revision, read.revision + 10);
+    assert_eq!(live.phase, SessionPhase::Running);
+}
+
+#[test]
+fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
+    let now = Instant::now();
+    let mut store = AppStore::new(false, 1280.0);
+    store.load_offline_fixture(now);
+    let ws_key = workspace_key(FIXTURE_WORKSPACE_ROOT);
+    store.prefs.sidebar_view.collapsed.push(ws_key.clone());
+    store
+        .drafts
+        .set(FIXTURE_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
+    store.prefs.viewport_anchors.insert(
+        FIXTURE_SESSION_ID.into(),
+        ViewportAnchor::Anchored {
+            anchor_item_id: "__scroll__".into(),
+            offset: 120.0,
+        },
+    );
+
+    // AppChanged drops the workspace BEFORE WorkspaceRemoved arrives (P1 #9).
+    let mut next_boot = fixture::offline_bootstrap();
+    next_boot.revision += 2;
+    next_boot.workspaces.clear();
+    next_boot.sessions_by_workspace.clear();
+    assert!(store.apply_stream_frame(StreamEnvelope {
+        revision: next_boot.revision,
+        event: StreamEvent::AppChanged { payload: next_boot },
+    }));
+
+    store.apply_bridge_event(
+        BridgeEvent::WorkspaceRemoved {
+            root: FIXTURE_WORKSPACE_ROOT.into(),
+            result: Ok(()),
+        },
+        None,
+        now,
+    );
+    assert!(!store.prefs.sidebar_view.collapsed.contains(&ws_key));
+    assert!(!store.drafts.get(FIXTURE_SESSION_ID).is_non_empty());
+    assert!(!store.prefs.viewport_anchors.contains_key(FIXTURE_SESSION_ID));
+}
+
+#[test]
+fn active_timeline_ref_matches_build_timeline_and_updates_revision() {
+    let now = Instant::now();
+    let mut store = AppStore::new(false, 1280.0);
+    assert!(store.active_timeline_ref().is_empty());
+
+    store.load_offline_fixture(now);
+    let rev_loaded = store.timeline_revision();
+    assert!(rev_loaded > 0);
+    let session = store.sync.session.as_ref().unwrap();
     assert_eq!(
-        stages,
-        vec![
-            ShutdownStage::StopAccepting,
-            ShutdownStage::ServerShutdown,
-            ShutdownStage::DrainPump,
-            ShutdownStage::Done,
-        ]
+        store.active_timeline_ref(),
+        build_timeline(&session.facts, Some(&session.runtime)).as_slice()
     );
+    assert_eq!(store.active_timeline(), store.active_timeline_ref());
+
+    // Stream delta updates cached timeline and bumps revision.
+    let start_rev = store.sync.revision;
+    store.apply_stream_frame(StreamEnvelope {
+        revision: start_rev + 1,
+        event: StreamEvent::TurnEvent {
+            session_id: FIXTURE_SESSION_ID.into(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t-cache".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TurnStarted {
+                    started_at: "2026-12-20T09:00:00Z".into(),
+                },
+            }),
+        },
+    });
+    assert!(store.timeline_revision() > rev_loaded);
+    let session = store.sync.session.as_ref().unwrap();
+    assert_eq!(
+        store.active_timeline_ref(),
+        build_timeline(&session.facts, Some(&session.runtime)).as_slice()
+    );
+
+    // Switching to new task clears cached timeline.
+    store.new_task(Some(FIXTURE_WORKSPACE_ROOT.into()), None);
+    assert!(store.active_timeline_ref().is_empty());
 }
 
 #[test]

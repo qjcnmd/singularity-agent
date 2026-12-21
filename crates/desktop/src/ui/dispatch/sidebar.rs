@@ -7,7 +7,7 @@ use rune::TextEdit;
 use crate::state::prefs::clamp_sidebar_width;
 use crate::state::workspace::workspace_key;
 
-use super::{DeleteDialogState, DesktopApp, RenameDialogState};
+use super::{DeleteDialogState, DesktopApp, RemoveWorkspaceDialogState, RenameDialogState};
 
 use super::{
     HeaderAction, SettingsSection, SidebarAction, SidebarContextMenu, ensure_data_loaded,
@@ -57,7 +57,11 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             let key = workspace_key(&root);
             if let Some(ws) = app.store.workspaces().iter().find(|w| workspace_key(&w.root) == key).cloned() {
                 app.dialog_enter.restart();
-                app.remove_workspace_dialog = Some(ws);
+                app.remove_workspace_dialog = Some(RemoveWorkspaceDialogState {
+                    workspace: ws,
+                    pending: false,
+                    error: None,
+                });
             }
         }
         SidebarAction::ToggleWorkspace(root) => {
@@ -90,11 +94,18 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             app.rename_dialog = Some(RenameDialogState {
                 session_id,
                 input: TextEdit::new(current_title),
+                pending: false,
+                error: None,
             });
         }
         SidebarAction::DeleteSession { session_id, title } => {
             app.dialog_enter.restart();
-            app.delete_dialog = Some(DeleteDialogState { session_id, title });
+            app.delete_dialog = Some(DeleteDialogState {
+                session_id,
+                title,
+                pending: false,
+                error: None,
+            });
         }
         SidebarAction::ToggleCollapse => {
             app.store.toggle_sidebar(app.bridge.as_ref());

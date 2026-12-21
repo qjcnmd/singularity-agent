@@ -14,14 +14,9 @@ use super::sidebar;
 
 pub fn setup(app: &mut DesktopApp, wake: Waker) {
     app.math.set_waker(std::sync::Arc::clone(&wake));
-    match Bridge::from_env(true, Some(wake)) {
+    match Bridge::start(true, Some(wake)) {
         Ok(bridge) => {
-            if bridge.is_offline() {
-                app.store.load_offline_fixture(Instant::now());
-                dispatch::sync_after_state_change(app);
-            } else {
-                bridge.bootstrap();
-            }
+            bridge.bootstrap();
             app.bridge = Some(bridge);
         }
         Err(err) => {
@@ -172,28 +167,24 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     let mut animating = false;
     if app.model_picker.is_visible() {
         let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
-        let (provider_id, model_id, row_y, is_max) = {
-            let catalog = app.model_catalog();
-            let sel = app.current_selection();
-            let cur = crate::state::models::selected_model(catalog, sel.as_ref());
-            let row_y = selected_model_row_y(catalog, sel.as_ref());
-            let is_max = cur.as_ref().is_some_and(|c| {
-                let variants =
-                    crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
-                let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-                app.model_picker.effort.is_max(variants.len(), selected_idx)
-            });
-            (
-                cur.as_ref().map(|c| c.provider.provider_id.clone()),
-                cur.as_ref().map(|c| c.model.model_id.clone()),
-                row_y,
-                is_max,
-            )
-        };
         if app.model_picker.open {
             dispatch::sync_picker_effort(app, false);
         }
-        app.model_picker.sync_chosen(provider_id.as_deref(), model_id.as_deref(), row_y);
+        let sel = app.store.model_selection();
+        let catalog = app.store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        let cur = crate::state::models::selected_model(catalog, sel.as_ref());
+        let row_y = selected_model_row_y(catalog, sel.as_ref());
+        let is_max = cur.as_ref().is_some_and(|c| {
+            let variants =
+                crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
+            let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
+            app.model_picker.effort.is_max(variants.len(), selected_idx)
+        });
+        app.model_picker.sync_chosen(
+            cur.as_ref().map(|c| c.provider.provider_id.as_str()),
+            cur.as_ref().map(|c| c.model.model_id.as_str()),
+            row_y,
+        );
         animating |= app.model_picker.tick(dt, sky, is_max);
     }
 
@@ -241,8 +232,9 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     animating |= app.composer.tick_capsule(dt);
     animating |= app.composer.tick_busy(dt, composer_busy);
     animating |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width);
-    let any_running_session =
-        app.store.sync.live_sessions.values().any(|l| l.phase != protocol::SessionPhase::Idle);
+    let sidebar_visible = !app.store.prefs.sidebar_collapsed || app.sidebar.is_animating();
+    let any_running_session = sidebar_visible
+        && app.store.sync.live_sessions.values().any(|l| l.phase != protocol::SessionPhase::Idle);
     animating |= app.sidebar.tick_effects(dt, any_running_session);
     let header_running =
         crate::state::sync::running_task_count(&app.store.sync.live_sessions, app.store.active_session_id())
@@ -271,7 +263,6 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         && clock_sec >= *due
         && let Some((q, _)) = app.pending_search_query.take()
         && let Some(bridge) = app.bridge.as_ref()
-        && !bridge.is_offline()
     {
         bridge.search_sessions(q, None);
     }
@@ -289,9 +280,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         let due = app.settings.mcp_poll_next_at.get_or_insert(clock_sec + 1.0);
         if clock_sec >= *due {
             *due = clock_sec + 1.0;
-            if let Some(bridge) = app.bridge.as_ref()
-                && !bridge.is_offline()
-            {
+            if let Some(bridge) = app.bridge.as_ref() {
                 bridge.mcp_list(app.store.active_workspace().map(str::to_owned));
             }
         }
@@ -299,11 +288,13 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         app.settings.mcp_poll_next_at = None;
     }
 
-    let has_sessions = app
-        .store
-        .workspaces()
-        .iter()
-        .any(|w| !app.store.sessions_for_workspace(&w.root).is_empty());
+    let has_sessions = sidebar_visible
+        && app
+            .store
+            .sync
+            .bootstrap
+            .as_ref()
+            .is_some_and(|b| b.sessions_by_workspace.values().any(|list| !list.is_empty()));
     if has_sessions {
         if app.next_relative_time_at <= 0.0 {
             app.next_relative_time_at = clock_sec + 60.0;
@@ -357,19 +348,10 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.settings.protocol_picker_open = false;
             return true;
         }
-        if app.rename_dialog.take().is_some() {
-            app.pending_rename_sid = None;
-            app.rename_dialog_error = None;
-            return true;
-        }
-        if app.delete_dialog.take().is_some() {
-            app.pending_delete_sid = None;
-            app.delete_dialog_error = None;
-            return true;
-        }
-        if app.remove_workspace_dialog.take().is_some() {
-            app.pending_remove_ws = None;
-            app.remove_ws_dialog_error = None;
+        if app.rename_dialog.take().is_some()
+            || app.delete_dialog.take().is_some()
+            || app.remove_workspace_dialog.take().is_some()
+        {
             return true;
         }
         if app.diagram_viewer.open {

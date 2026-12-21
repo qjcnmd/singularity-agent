@@ -1,16 +1,18 @@
+use std::collections::BTreeSet;
 use std::time::Instant;
 
-use protocol::StreamEvent;
+use protocol::{HistoryItem, SessionReadResult, StreamEvent};
 
 use crate::bridge::{Bridge, BridgeEvent};
 use crate::state::copy::READ_MODELS_ERROR_MESSAGE;
 use crate::state::drafts::DraftWrite;
-use crate::state::sync::{accept_model_catalog, accept_session_start};
+use crate::state::prefs::ViewportAnchor;
+use crate::state::sync::{accept_model_catalog, accept_session_read, accept_session_start};
 use crate::state::workspace::{self, workspace_key};
 use crate::state::{
     AppStore, LoadStatus, ORIGIN_ATTACHMENTS, ORIGIN_DIRECTORY_PICKER, ORIGIN_WEB_SEARCH, ToastKind,
     origin_control, origin_delete_session, origin_remove_provider, origin_remove_workspace,
-    origin_rename_session, origin_rewind, origin_save_provider, origin_session,
+    origin_rename_session, origin_rewind, origin_save_mcp, origin_save_provider, origin_session,
 };
 
 pub(super) fn dispatch_draft_write(bridge: &Bridge, write: DraftWrite) {
@@ -38,7 +40,7 @@ impl AppStore {
                 }
                 self.apply_stream_frame(frame)
             }
-            BridgeEvent::Bootstrap(result) => {
+            BridgeEvent::Bootstrap { result } => {
                 self.resyncing = false;
                 match result {
                     Ok(bootstrap) => {
@@ -50,7 +52,9 @@ impl AppStore {
                                 self.session_load = LoadStatus::Loading;
                             }
                         } else {
+                            self.latest_read_id = None;
                             self.sync.session = None;
+                            self.clear_timeline_cache();
                             self.session_load = LoadStatus::Idle;
                             if let Some(b) = bridge {
                                 b.set_focused_session(None, Some(self.next_focus_seq()));
@@ -64,12 +68,13 @@ impl AppStore {
                 true
             }
             BridgeEvent::SessionStarted { selection_request, result } => {
-                self.finish_pending("session.submit", &origin_session(None));
+                let origin = origin_session(None);
+                self.finish_pending("session.submit", &origin);
                 match result {
                     Ok(started) => {
                         let new_id = started.summary.thread_id.clone();
                         accept_session_start(&mut self.sync, started);
-                        self.in_flight_submit = None;
+                        self.in_flight_submits.remove(&origin);
                         if selection_request == self.selection_request
                             && let Some(b) = bridge
                         {
@@ -77,16 +82,21 @@ impl AppStore {
                         }
                     }
                     Err(err) => {
-                        self.restore_failed_submit(now);
-                        self.report_error(err.message, origin_session(None));
+                        self.restore_failed_submit(&origin, now);
+                        self.report_error(err.message, origin);
                     }
                 }
                 true
             }
             BridgeEvent::SessionRead { request_id, session_id, result } => {
-                if self.latest_read_id != Some(request_id)
-                    || self.prefs.selected_session_id.as_deref() != Some(session_id.as_str())
-                {
+                if self.latest_read_id != Some(request_id) {
+                    return false;
+                }
+                if self.prefs.selected_session_id.as_deref() != Some(session_id.as_str()) {
+                    if self.prefs.selected_session_id.is_none() {
+                        self.latest_read_id = None;
+                        self.flush_queued_frames();
+                    }
                     return false;
                 }
                 self.latest_read_id = None;
@@ -98,6 +108,7 @@ impl AppStore {
                     }
                     Err(err) => {
                         self.sync.session = None;
+                        self.clear_timeline_cache();
                         self.session_load = LoadStatus::Error(err.message);
                     }
                 }
@@ -108,9 +119,11 @@ impl AppStore {
                 let origin = origin_session(session_id.as_deref());
                 self.finish_pending("session.submit", &origin);
                 match result {
-                    Ok(()) => self.in_flight_submit = None,
+                    Ok(()) => {
+                        self.in_flight_submits.remove(&origin);
+                    }
                     Err(err) => {
-                        self.restore_failed_submit(now);
+                        self.restore_failed_submit(&origin, now);
                         self.report_error(err.message, origin);
                     }
                 }
@@ -131,6 +144,7 @@ impl AppStore {
                     Ok(()) => {
                         self.prefs.viewport_anchors.remove(&session_id);
                         self.question_drafts.remove(&session_id);
+                        self.prune_session_caches(&session_id);
                         let write = self.drafts.remove(vec![session_id]);
                         if let Some(b) = bridge {
                             dispatch_draft_write(b, write);
@@ -192,50 +206,62 @@ impl AppStore {
             BridgeEvent::WorkspaceRemoved { root, result } => {
                 let origin = origin_remove_workspace(&root);
                 self.finish_pending("workspace.remove", &origin);
+                let key = workspace_key(&root);
                 match result {
                     Ok(()) => {
-                        let key = workspace_key(&root);
-                        let removed_ids: Vec<String> = self
+                        let mut removed_ids: Vec<String> = self
                             .sync
                             .bootstrap
                             .as_ref()
                             .and_then(|b| b.sessions_by_workspace.get(&key))
                             .map(|list| list.iter().map(|s| s.thread_id.clone()).collect())
                             .unwrap_or_default();
+                        if let Some(snap) = self.recently_removed_ws_sessions.remove(&key) {
+                            for id in snap {
+                                if !removed_ids.contains(&id) {
+                                    removed_ids.push(id);
+                                }
+                            }
+                        }
                         self.workspace_changes.clear(Some(&root));
                         self.skills.invalidate(Some(&root));
                         self.file_tabs.close_workspace_changes(&root);
+                        let doc_prefix = format!("{key}\0");
+                        self.open_documents.retain(|k, _| !k.starts_with(&doc_prefix));
+                        self.failed_file_tabs.retain(|k, _| !k.starts_with(&doc_prefix));
+                        self.context_preview.remove(&key);
+                        self.context_preview_errors.remove(&key);
+                        self.context_preview_req_seq.remove(&key);
+                        self.changes_version_by_ws.remove(&key);
                         for id in &removed_ids {
                             self.prefs.viewport_anchors.remove(id);
                             self.question_drafts.remove(id);
+                            self.prune_session_caches(id);
                         }
-                        self.prefs.sidebar_view.collapsed.retain(|id| id != &root);
+                        self.prefs.sidebar_view.collapsed.retain(|id| id != &key && workspace_key(id) != key);
                         let write = self.drafts.remove(removed_ids);
                         if let Some(b) = bridge {
                             dispatch_draft_write(b, write);
                             self.save_prefs_now(b);
                         }
                     }
-                    Err(err) => self.report_error(err.message, origin),
+                    Err(err) => {
+                        self.recently_removed_ws_sessions.remove(&key);
+                        self.report_error(err.message, origin);
+                    }
                 }
                 true
             }
-            BridgeEvent::ChangedFilesLoaded { workspace_root, version, seq, result } => {
+            BridgeEvent::ChangedFilesLoaded { workspace_root, seq, result } => {
                 if let Ok(files) = result {
-                    self.workspace_changes.store_changed_files(&workspace_root, &version, seq, files);
+                    self.workspace_changes.store_changed_files(&workspace_root, seq, files);
                 }
                 true
             }
-            BridgeEvent::FileDiffLoaded {
-                workspace_root,
-                path,
-                version,
-                seq,
-                result,
-            } => {
+            BridgeEvent::FileDiffLoaded { workspace_root, path, seq, result } => {
                 match result {
                     Ok(diff) => {
-                        self.workspace_changes.store_diff(&workspace_root, &path, &version, seq, diff);
+                        self.workspace_changes.store_diff(&workspace_root, &path, seq, diff);
                     }
                     Err(err) => {
                         self.failed_diffs.push((workspace_root, path, err.message.clone()));
@@ -291,8 +317,11 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::ContextPreviewLoaded { workspace_root, result } => {
+            BridgeEvent::ContextPreviewLoaded { workspace_root, seq, result } => {
                 let key = workspace_key(&workspace_root);
+                if self.context_preview_req_seq.get(&key).is_some_and(|&expected| seq < expected) {
+                    return false;
+                }
                 match result {
                     Ok(modules) => {
                         self.context_preview_errors.remove(&key);
@@ -355,8 +384,7 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::McpListed { workspace_root, result }
-            | BridgeEvent::McpRemoved { workspace_root, result } => {
+            BridgeEvent::McpListed { workspace_root, result } => {
                 match result {
                     Ok(servers) => {
                         self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
@@ -365,7 +393,18 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::McpSaved { workspace_root, result } => {
+            BridgeEvent::McpRemoved { workspace_root, result } => {
+                match result {
+                    Ok(servers) => {
+                        self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
+                        self.refresh_context_preview(bridge);
+                    }
+                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                }
+                true
+            }
+            BridgeEvent::McpSaved { workspace_root, server_id, result } => {
+                self.finish_pending("mcp.save", &origin_save_mcp(&server_id));
                 match result {
                     Ok(servers) => {
                         self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
@@ -385,6 +424,7 @@ impl AppStore {
                         } else {
                             list.push(updated);
                         }
+                        self.refresh_context_preview(bridge);
                     }
                     Err(err) => self.push_toast(ToastKind::Error, err.message),
                 }
@@ -396,6 +436,7 @@ impl AppStore {
                     Ok(catalog) => {
                         self.skills_errors.remove(&key);
                         self.skills.insert(&workspace_root, catalog, now);
+                        self.refresh_context_preview(bridge);
                     }
                     Err(err) => {
                         self.skills_errors.insert(key, err.message.clone());
@@ -418,12 +459,16 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::InstructionsSaved { workspace_root, result } => {
+            BridgeEvent::InstructionsSaved { workspace_root, seq, result } => {
+                if seq < self.instructions_save_req_seq {
+                    return false;
+                }
                 let key = workspace_root.map(|r| workspace_key(&r));
                 match result {
                     Ok(doc) => {
                         self.instructions_errors.remove(&key);
-                        self.instructions.insert(key, doc);
+                        self.instructions.insert(key.clone(), doc);
+                        self.instructions_saved_target = Some(key);
                         self.instructions_saved_seq += 1;
                     }
                     Err(err) => {
@@ -447,17 +492,21 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::SessionImageRead { session_id, image_id, result } => match result {
-                Ok(data_url) => {
-                    self.failed_session_images.remove(&(session_id.clone(), image_id.clone()));
-                    self.session_images.insert((session_id, image_id), data_url);
-                    true
+            BridgeEvent::SessionImageRead { session_id, image_id, result } => {
+                let key = (session_id.clone(), image_id.clone());
+                self.pending_session_image_reads.remove(&key);
+                match result {
+                    Ok(data_url) => {
+                        self.failed_session_images.remove(&key);
+                        self.insert_session_image(session_id, image_id, data_url);
+                        true
+                    }
+                    Err(_) => {
+                        self.failed_session_images.insert(key);
+                        true
+                    }
                 }
-                Err(_) => {
-                    self.failed_session_images.insert((session_id, image_id));
-                    true
-                }
-            },
+            }
             BridgeEvent::ImageDecoded { key, result } => match result {
                 Ok((w, h, rgba)) => {
                     self.decoded_image_queue.push((key, w, h, rgba));
@@ -473,32 +522,28 @@ impl AppStore {
                 true
             }
             BridgeEvent::DirectoryPicked(None) => false,
-            BridgeEvent::FilesPicked(paths) => {
+            BridgeEvent::FilesPicked { draft_key, paths } => {
                 if let Some(b) = bridge {
                     for path in paths {
-                        b.read_attachment_image_async(path);
+                        b.read_attachment_image_async(draft_key.clone(), path);
                     }
                 }
                 false
             }
-            BridgeEvent::AttachmentRead { path, result } => match result {
+            BridgeEvent::AttachmentRead { draft_key, path, result } => match result {
                 Ok(Some(image)) => {
-                    if let Some(key) = self.draft_key().map(str::to_owned) {
-                        let mut draft = self.drafts.get(&key).clone();
-                        draft.images.push(image);
-                        self.drafts.set(&key, draft, now);
-                    }
+                    let mut draft = self.drafts.get(&draft_key).clone();
+                    draft.images.push(image);
+                    self.drafts.set(&draft_key, draft, now);
                     true
                 }
                 Ok(None) => {
                     let norm = workspace::normalize_path(&path.to_string_lossy());
-                    if !norm.is_empty()
-                        && let Some(key) = self.draft_key().map(str::to_owned)
-                    {
-                        let mut draft = self.drafts.get(&key).clone();
+                    if !norm.is_empty() {
+                        let mut draft = self.drafts.get(&draft_key).clone();
                         if !draft.files.contains(&norm) {
                             draft.files.push(norm);
-                            self.drafts.set(&key, draft, now);
+                            self.drafts.set(&draft_key, draft, now);
                         }
                         true
                     } else {
@@ -518,24 +563,76 @@ impl AppStore {
                     false
                 }
             }
-            BridgeEvent::ModelsDiscovered { result, .. } => {
+            BridgeEvent::ModelsDiscovered { provider_id, seq, result } => {
+                if seq < self.discover_models_req_seq {
+                    return false;
+                }
                 match result {
                     Ok(models) => {
                         self.discovered_models_error = None;
-                        self.discovered_models = Some(models);
+                        self.discovered_models = Some((provider_id, models));
                     }
                     Err(err) => {
-                        self.discovered_models_error = Some(err.message.clone());
+                        self.discovered_models_error = Some((provider_id, err.message.clone()));
                         self.push_toast(ToastKind::Error, err.message);
                     }
                 }
                 true
             }
-            // Draft/prefs storage errors degrade silently per docs/decisions.md.
-            BridgeEvent::DraftSaved { .. }
-            | BridgeEvent::DraftsRemoved { .. }
-            | BridgeEvent::PrefsSaved { .. }
-            | BridgeEvent::SessionContextInspected { .. } => false,
+        }
+    }
+
+    pub(super) fn apply_rewound_session(
+        &mut self,
+        result: SessionReadResult,
+        now: Instant,
+        bridge: Option<&Bridge>,
+    ) {
+        let id = result.history.summary.thread_id.clone();
+        self.pending_delta = None;
+        if self.prefs.selected_session_id.as_deref() != Some(id.as_str()) {
+            self.prefs.viewport_anchors.remove(&id);
+            return;
+        }
+        if accept_session_read(&mut self.sync, result) {
+            self.refresh_timeline_cache();
+            if let Some(session) = self.sync.session.as_ref() {
+                let valid_ids: BTreeSet<String> = session
+                    .facts
+                    .iter()
+                    .flat_map(|t| t.items.iter())
+                    .filter_map(|item| match item {
+                        HistoryItem::Message { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut draft = self.drafts.get(&id).clone();
+                let before = draft.annotations.len();
+                draft.annotations.retain(|a| valid_ids.contains(&a.message_id));
+                if draft.annotations.len() != before {
+                    self.drafts.set(&id, draft, now);
+                }
+            }
+            self.set_viewport_anchor(ViewportAnchor::Following, now);
+        } else if let Some(b) = bridge {
+            self.latest_read_id = Some(b.read_session(id, Some(self.next_focus_seq())));
+        }
+    }
+
+    pub(super) fn restore_failed_submit(&mut self, origin: &str, now: Instant) {
+        if let Some((key, draft)) = self.in_flight_submits.remove(origin)
+            && !self.drafts.get(&key).has_content()
+        {
+            self.drafts.set(&key, draft, now);
+            self.restore_draft_seq += 1;
+        }
+    }
+
+    pub(super) fn retain_question_draft(&mut self, session_id: &str, item_id: Option<&str>) {
+        if let Some(existing) = self.question_drafts.get(session_id)
+            && Some(existing.item_id.as_str()) != item_id
+        {
+            self.question_drafts.remove(session_id);
         }
     }
 }

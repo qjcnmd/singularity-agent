@@ -171,43 +171,17 @@ impl PersistedView {
             return fallback;
         };
 
-        let theme = match obj.get("theme").and_then(Value::as_str) {
-            Some("light") => ThemeMode::Light,
-            Some("dark") => ThemeMode::Dark,
-            Some("system") => ThemeMode::System,
-            _ => fallback.theme,
-        };
-        let model_picker_style = match obj.get("modelPickerStyle").and_then(Value::as_str) {
-            Some("auto") => ModelPickerStyle::Auto,
-            Some("day") => ModelPickerStyle::Day,
-            Some("night") => ModelPickerStyle::Night,
-            _ => fallback.model_picker_style,
-        };
         let message_font_size = obj
             .get("messageFontSize")
             .and_then(Value::as_f64)
             .map_or(fallback.message_font_size, |v| normalize_message_font_size(v as f32));
-        let accent_color = AccentId::resolve(obj.get("accentColor").and_then(Value::as_str));
-        let selected_workspace_root = match obj.get("selectedWorkspaceRoot") {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Null) => None,
-            _ => fallback.selected_workspace_root,
-        };
-        let selected_session_id = match obj.get("selectedSessionId") {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Null) => None,
-            _ => fallback.selected_session_id,
-        };
-        let last_model_selection = obj.get("lastModelSelection").and_then(parse_model_selection);
         let disabled_modules = obj
             .get("disabledModules")
             .and_then(Value::as_array)
             .map(|items| {
                 let mut seen = Vec::new();
-                for item in items {
-                    if let Some(s) = item.as_str()
-                        && !seen.iter().any(|existing: &String| existing == s)
-                    {
+                for s in items.iter().filter_map(Value::as_str) {
+                    if !seen.iter().any(|existing: &String| existing == s) {
                         seen.push(s.to_owned());
                     }
                 }
@@ -224,8 +198,6 @@ impl PersistedView {
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
             .map_or(fallback.file_panel_width, |v| clamp_file_panel_width(v as f32, viewport_width));
-        let sidebar_collapsed =
-            obj.get("sidebarCollapsed").and_then(Value::as_bool).unwrap_or(fallback.sidebar_collapsed);
         let sidebar_view = obj
             .get("sidebarView")
             .and_then(Value::as_object)
@@ -235,41 +207,33 @@ impl PersistedView {
                 collapsed: items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             })
             .unwrap_or(fallback.sidebar_view);
-        let right_rail_open =
-            obj.get("rightRailOpen").and_then(Value::as_bool).unwrap_or(fallback.right_rail_open);
-        let right_rail_tab = match obj.get("rightRailTab").and_then(Value::as_str) {
-            Some("files") => RightRailTab::Files,
-            Some("status") => RightRailTab::Status,
-            _ => fallback.right_rail_tab,
-        };
-        let background_open =
-            obj.get("backgroundOpen").and_then(Value::as_bool).unwrap_or(fallback.background_open);
-        let steps_default_expanded = obj
-            .get("stepsDefaultExpanded")
-            .and_then(Value::as_bool)
-            .unwrap_or(fallback.steps_default_expanded);
         let viewport_anchors = obj
             .get("viewportAnchors")
-            .map(parse_viewport_anchors)
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(sid, entry)| parse_viewport_anchor(entry).map(|a| (sid.clone(), a)))
+                    .collect()
+            })
             .unwrap_or(fallback.viewport_anchors);
 
         Self {
-            theme,
-            model_picker_style,
+            theme: field_or(obj, "theme", fallback.theme),
+            model_picker_style: field_or(obj, "modelPickerStyle", fallback.model_picker_style),
             message_font_size,
-            accent_color,
-            selected_workspace_root,
-            selected_session_id,
-            last_model_selection,
+            accent_color: field_or(obj, "accentColor", fallback.accent_color),
+            selected_workspace_root: field_or(obj, "selectedWorkspaceRoot", fallback.selected_workspace_root),
+            selected_session_id: field_or(obj, "selectedSessionId", fallback.selected_session_id),
+            last_model_selection: field_or(obj, "lastModelSelection", fallback.last_model_selection),
             disabled_modules,
             sidebar_width,
             file_panel_width,
-            sidebar_collapsed,
+            sidebar_collapsed: field_or(obj, "sidebarCollapsed", fallback.sidebar_collapsed),
             sidebar_view,
-            right_rail_open,
-            right_rail_tab,
-            background_open,
-            steps_default_expanded,
+            right_rail_open: field_or(obj, "rightRailOpen", fallback.right_rail_open),
+            right_rail_tab: field_or(obj, "rightRailTab", fallback.right_rail_tab),
+            background_open: field_or(obj, "backgroundOpen", fallback.background_open),
+            steps_default_expanded: field_or(obj, "stepsDefaultExpanded", fallback.steps_default_expanded),
             viewport_anchors,
         }
     }
@@ -309,47 +273,33 @@ pub fn clamp_file_panel_width(value: f32, viewport_width: f32) -> f32 {
     }
 }
 
-fn parse_model_selection(value: &Value) -> Option<ModelSelection> {
-    let obj = value.as_object()?;
-    let provider = obj.get("provider")?.as_str()?.to_owned();
-    let model = obj.get("model")?.as_str()?.to_owned();
-    let reasoning = obj.get("reasoning").and_then(Value::as_str).map(str::to_owned);
-    Some(ModelSelection { provider, model, reasoning })
+fn field_or<T: serde::de::DeserializeOwned>(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    default: T,
+) -> T {
+    obj.get(key)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or(default)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", rename_all_fields = "camelCase")]
+enum RawViewportAnchor {
+    Following,
+    Anchored { anchor_item_id: String, offset: f64 },
 }
 
 fn parse_viewport_anchor(value: &Value) -> Option<ViewportAnchor> {
-    let obj = value.as_object()?;
-    match obj.get("mode")?.as_str()? {
-        "following" => Some(ViewportAnchor::Following),
-        "anchored" => {
-            let anchor_item_id = obj.get("anchorItemId")?.as_str()?;
-            if anchor_item_id.is_empty() {
-                return None;
-            }
-            let offset = obj.get("offset")?.as_f64()?;
-            if !offset.is_finite() {
-                return None;
-            }
-            Some(ViewportAnchor::Anchored {
-                anchor_item_id: anchor_item_id.to_owned(),
-                offset,
-            })
+    match serde_json::from_value::<RawViewportAnchor>(value.clone()).ok()? {
+        RawViewportAnchor::Following => Some(ViewportAnchor::Following),
+        RawViewportAnchor::Anchored { anchor_item_id, offset }
+            if !anchor_item_id.is_empty() && offset.is_finite() =>
+        {
+            Some(ViewportAnchor::Anchored { anchor_item_id, offset })
         }
-        _ => None,
+        RawViewportAnchor::Anchored { .. } => None,
     }
-}
-
-fn parse_viewport_anchors(value: &Value) -> BTreeMap<String, ViewportAnchor> {
-    let Some(obj) = value.as_object() else {
-        return BTreeMap::new();
-    };
-    let mut result = BTreeMap::new();
-    for (session_id, entry) in obj {
-        if let Some(anchor) = parse_viewport_anchor(entry) {
-            result.insert(session_id.clone(), anchor);
-        }
-    }
-    result
 }
 
 /// Deterministic `Instant`-driven debounce state machine for `app.savePrefs`.
@@ -369,10 +319,6 @@ impl PrefsDebouncer {
 
     pub fn is_pending(&self) -> bool {
         self.due_at.is_some()
-    }
-
-    pub fn next_due(&self) -> Option<Instant> {
-        self.due_at
     }
 
     pub fn poll_due(&mut self, now: Instant) -> bool {

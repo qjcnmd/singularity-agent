@@ -38,27 +38,11 @@ impl Draft {
     }
 
     pub fn from_json(value: &Value) -> Option<Self> {
-        let obj = value.as_object()?;
-        let text = obj.get("text")?.as_str()?.to_owned();
-        let images_raw = obj.get("images")?.as_array()?;
-        let files_raw = obj.get("files")?.as_array()?;
-        let annotations_raw = obj.get("annotations")?.as_array()?;
-
-        let mut images = Vec::with_capacity(images_raw.len());
-        for img in images_raw {
-            let parsed: ImageUpload = serde_json::from_value(img.clone()).ok()?;
-            decode_data_url(&parsed.data_url).ok()?;
-            images.push(parsed);
+        let draft: Self = serde_json::from_value(value.clone()).ok()?;
+        for img in &draft.images {
+            decode_data_url(&img.data_url).ok()?;
         }
-        let mut files = Vec::with_capacity(files_raw.len());
-        for f in files_raw {
-            files.push(f.as_str()?.to_owned());
-        }
-        let mut annotations = Vec::with_capacity(annotations_raw.len());
-        for ann in annotations_raw {
-            annotations.push(serde_json::from_value(ann.clone()).ok()?);
-        }
-        Some(Self { text, images, files, annotations })
+        Some(draft)
     }
 }
 
@@ -176,10 +160,6 @@ impl DraftStore {
 
     pub fn has_pending_save(&self, session_key: &str) -> bool {
         self.pending_saves.contains_key(session_key)
-    }
-
-    pub fn next_due(&self) -> Option<Instant> {
-        self.pending_saves.values().copied().min()
     }
 
     fn build_write(&self, session_key: &str) -> DraftWrite {
@@ -548,87 +528,10 @@ impl SkillCandidateCache {
     }
 }
 
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
-    format!("data:{mime};base64,{}", base64_encode(bytes))
+    format!("data:{mime};base64,{}", crate::bridge::encode_base64(bytes))
 }
 
 pub fn decode_data_url(data_url: &str) -> Result<(String, Vec<u8>), String> {
-    let rest = data_url.strip_prefix("data:").ok_or_else(|| "草稿图片格式无效。".to_owned())?;
-    let (mime, payload) = rest.split_once(";base64,").ok_or_else(|| "草稿图片格式无效。".to_owned())?;
-    if mime.is_empty() {
-        return Err("草稿图片格式无效。".to_owned());
-    }
-    let bytes = base64_decode(payload)?;
-    Ok((mime.to_owned(), bytes))
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(*chunk.first().unwrap_or(&0));
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64_TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn base64_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let raw: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !raw.len().is_multiple_of(4) {
-        return Err("草稿图片格式无效。".to_owned());
-    }
-    let mut out = Vec::with_capacity((raw.len() / 4) * 3);
-    for chunk in raw.as_chunks::<4>().0 {
-        let a = base64_value(chunk[0]).ok_or_else(|| "草稿图片格式无效。".to_owned())?;
-        let b = base64_value(chunk[1]).ok_or_else(|| "草稿图片格式无效。".to_owned())?;
-        let c_pad = chunk[2] == b'=';
-        let d_pad = chunk[3] == b'=';
-        let c = if c_pad {
-            0
-        } else {
-            base64_value(chunk[2]).ok_or_else(|| "草稿图片格式无效。".to_owned())?
-        };
-        let d = if d_pad {
-            0
-        } else {
-            base64_value(chunk[3]).ok_or_else(|| "草稿图片格式无效。".to_owned())?
-        };
-        out.push((a << 2) | (b >> 4));
-        if !c_pad {
-            out.push((b << 4) | (c >> 2));
-        }
-        if !d_pad {
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
+    crate::bridge::decode_data_url(data_url).map_err(|_| "草稿图片格式无效。".to_owned())
 }

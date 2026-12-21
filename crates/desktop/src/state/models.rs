@@ -1,7 +1,4 @@
-use protocol::{
-    ModelConfigurationInput, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog,
-    RedactedProvider,
-};
+use protocol::{ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog, RedactedProvider};
 
 use crate::state::copy::{CAPACITY_INVALID_ERROR, CAPACITY_ORDER_ERROR};
 
@@ -126,15 +123,6 @@ pub const fn provider_supports_thinking_toggle(protocol: ProviderApiProtocol) ->
 
 pub const PROVIDER_PROTOCOL_LIST: [ProviderApiProtocol; 2] =
     [ProviderApiProtocol::Messages, ProviderApiProtocol::Responses];
-
-pub fn blank_model() -> ModelConfigurationInput {
-    ModelConfigurationInput {
-        model_id: String::new(),
-        max_context_tokens: None,
-        max_output_tokens: None,
-        reasoning_variants: None,
-    }
-}
 
 pub fn reasoning_options_for(variants: Option<&[String]>, protocol: ProviderApiProtocol) -> Vec<String> {
     let supports_toggle = provider_supports_thinking_toggle(protocol);

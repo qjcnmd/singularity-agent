@@ -64,8 +64,6 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "17939aaf11856116c
     "syntax",
     "mermaid",
     "math",
-    "table",
-    "menu",
 ] }
 
 [target.'cfg(windows)'.dependencies]

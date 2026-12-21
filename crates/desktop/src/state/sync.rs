@@ -328,21 +328,25 @@ pub fn accept_session_read(state: &mut SyncState, source: SessionReadResult) -> 
     let phase = view.runtime.phase;
     let failure = view.runtime.failure.clone();
     state.session = Some(view);
-    state.live_sessions.insert(
-        id,
-        LiveSessionState {
-            phase,
-            failure,
-            background_tasks,
-            revision,
-        },
-    );
+    if revision >= prev_rev {
+        state.live_sessions.insert(
+            id,
+            LiveSessionState {
+                phase,
+                failure,
+                background_tasks,
+                revision,
+            },
+        );
+    }
     true
 }
 
 pub struct StreamReduceOutcome {
     pub accepted: bool,
-    pub is_progress: bool,
+    pub timeline_dirty: bool,
+    pub bootstrap_changed: bool,
+    pub live_phase_change: Option<(String, Option<SessionPhase>, SessionPhase)>,
     pub bootstrap_failed: Option<protocol::RpcError>,
     pub retained_question_for: Option<(String, Option<String>)>,
 }
@@ -350,7 +354,9 @@ pub struct StreamReduceOutcome {
 pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamReduceOutcome {
     let mut outcome = StreamReduceOutcome {
         accepted: false,
-        is_progress: false,
+        timeline_dirty: false,
+        bootstrap_changed: false,
+        live_phase_change: None,
         bootstrap_failed: None,
         retained_question_for: None,
     };
@@ -364,7 +370,7 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
         StreamEvent::Ready => {}
         StreamEvent::AppReadFailed { error } => outcome.bootstrap_failed = Some(error),
         StreamEvent::AppChanged { payload } => {
-            accept_bootstrap(state, payload);
+            outcome.bootstrap_changed = accept_bootstrap(state, payload);
         }
         StreamEvent::SessionSummaryChanged { summary } => {
             accept_summary(state, summary, frame.revision);
@@ -373,6 +379,7 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
             let phase = payload.phase;
             let failure = payload.failure.clone();
             let pending_q = payload.pending_question.as_ref().map(|q| q.item_id.clone());
+            let prev_phase = state.live_sessions.get(&session_id).map(|l| l.phase);
             let applied = accept_live_session(
                 state,
                 &session_id,
@@ -385,17 +392,23 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                     event: None,
                 },
             );
-            if applied && state.session.as_ref().is_none_or(|s| s.summary.thread_id != session_id) {
-                outcome.retained_question_for = Some((session_id, pending_q));
+            if applied {
+                outcome.live_phase_change = Some((session_id.clone(), prev_phase, phase));
+                if state.session.as_ref().is_some_and(|s| s.summary.thread_id == session_id) {
+                    outcome.timeline_dirty = true;
+                } else {
+                    outcome.retained_question_for = Some((session_id, pending_q));
+                }
             }
         }
         StreamEvent::TurnEvent { session_id, payload } => {
             let envelope = *payload;
-            outcome.is_progress =
-                matches!(envelope.event, TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. });
+            let is_context_only =
+                matches!(envelope.event, TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated);
+            let prev_phase = state.live_sessions.get(&session_id).map(|l| l.phase);
             let failure = state.live_sessions.get(&session_id).and_then(|l| l.failure.clone());
             let phase = envelope.phase;
-            accept_live_session(
+            let applied = accept_live_session(
                 state,
                 &session_id,
                 frame.revision,
@@ -407,11 +420,19 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                     event: Some(envelope),
                 },
             );
+            if applied {
+                outcome.live_phase_change = Some((session_id.clone(), prev_phase, phase));
+                if !is_context_only
+                    && state.session.as_ref().is_some_and(|s| s.summary.thread_id == session_id)
+                {
+                    outcome.timeline_dirty = true;
+                }
+            }
         }
         StreamEvent::BackgroundTaskUpdated { session_id, payload } => {
             let update = *payload;
-            outcome.is_progress = update.task.state.is_running();
             let prev = state.live_sessions.get(&session_id);
+            let prev_phase = prev.map(|l| l.phase);
             let failure = prev.and_then(|l| l.failure.clone());
             let mut tasks = prev.map(|l| l.background_tasks.clone()).unwrap_or_default();
             if let Some(existing) = tasks.iter_mut().find(|t| t.task_id == update.task.task_id) {
@@ -419,24 +440,34 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
             } else {
                 tasks.push(update.task);
             }
-            accept_live_session(
+            let next_phase = update.phase;
+            let applied = accept_live_session(
                 state,
                 &session_id,
                 frame.revision,
                 LiveSessionUpdate {
-                    phase: update.phase,
+                    phase: next_phase,
                     failure,
                     full_runtime: None,
                     background_tasks: Some(tasks),
                     event: None,
                 },
             );
+            if applied {
+                outcome.live_phase_change = Some((session_id.clone(), prev_phase, next_phase));
+                if prev_phase != Some(next_phase)
+                    && state.session.as_ref().is_some_and(|s| s.summary.thread_id == session_id)
+                {
+                    outcome.timeline_dirty = true;
+                }
+            }
         }
         StreamEvent::SessionSettled { session_id, payload, summary } => {
             let phase = payload.phase;
             let failure = payload.failure.clone();
             let is_turn_failure = failure.as_ref().is_some_and(|f| f.source == SessionOperation::Turn);
             let pending_q = payload.pending_question.as_ref().map(|q| q.item_id.clone());
+            let prev_phase = state.live_sessions.get(&session_id).map(|l| l.phase);
             let applied = accept_live_session(
                 state,
                 &session_id,
@@ -452,15 +483,18 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
             if !applied {
                 return outcome;
             }
-            if is_turn_failure
-                && let Some(selected) = state.session.as_mut()
+            outcome.live_phase_change = Some((session_id.clone(), prev_phase, phase));
+            if let Some(selected) = state.session.as_mut()
                 && selected.summary.thread_id == session_id
-                && let Some(last_turn) = selected.facts.last_mut()
-                && last_turn.status == TurnStatus::Running
             {
-                finish_turn(last_turn, TurnStatus::Failed);
-            }
-            if state.session.as_ref().is_none_or(|s| s.summary.thread_id != session_id) {
+                if is_turn_failure
+                    && let Some(last_turn) = selected.facts.last_mut()
+                    && last_turn.status == TurnStatus::Running
+                {
+                    finish_turn(last_turn, TurnStatus::Failed);
+                }
+                outcome.timeline_dirty = true;
+            } else {
                 outcome.retained_question_for = Some((session_id, pending_q));
             }
             accept_summary(state, summary, frame.revision);
@@ -499,17 +533,33 @@ pub fn prune_stale_selection(
     dropped
 }
 
-pub fn reduce_unread(
+pub fn reduce_unread_single(
     unread: &mut BTreeSet<String>,
-    previous: &BTreeMap<String, LiveSessionState>,
+    session_id: &str,
+    prev_phase: Option<SessionPhase>,
+    next_phase: SessionPhase,
+    selected: Option<&str>,
+) {
+    if next_phase != SessionPhase::Idle {
+        unread.remove(session_id);
+    } else if prev_phase.is_some_and(|phase| phase != SessionPhase::Idle) && selected != Some(session_id) {
+        unread.insert(session_id.to_owned());
+    }
+    if let Some(sel) = selected {
+        unread.remove(sel);
+    }
+}
+
+pub fn reduce_unread_phases(
+    unread: &mut BTreeSet<String>,
+    previous: &BTreeMap<String, SessionPhase>,
     next: &BTreeMap<String, LiveSessionState>,
     selected: Option<&str>,
 ) {
     for (id, current) in next {
         if current.phase != SessionPhase::Idle {
             unread.remove(id);
-        } else if let Some(prev) = previous.get(id)
-            && prev.phase != SessionPhase::Idle
+        } else if previous.get(id).is_some_and(|&phase| phase != SessionPhase::Idle)
             && selected != Some(id.as_str())
         {
             unread.insert(id.clone());
@@ -538,13 +588,6 @@ pub fn running_task_count(
         .iter()
         .filter(|task| task.state.is_running())
         .count()
-}
-
-pub fn has_running_background_task(
-    live_sessions: &BTreeMap<String, LiveSessionState>,
-    session_id: Option<&str>,
-) -> bool {
-    running_task_count(live_sessions, session_id) > 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

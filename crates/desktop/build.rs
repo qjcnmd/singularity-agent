@@ -8,7 +8,9 @@ fn main() {
     let ico_str = ico_path.to_string_lossy();
     let ico_clean = ico_str.strip_prefix(r"\\?\").unwrap_or(&ico_str).replace('\\', "/");
     std::fs::write(&rc_path, format!("1 ICON \"{ico_clean}\"\n")).expect("write icon.rc");
-    let _ = embed_resource::compile(&rc_path, embed_resource::NONE);
+    embed_resource::compile(&rc_path, embed_resource::NONE)
+        .manifest_required()
+        .expect("embed icon.rc");
 }
 
 #[cfg(not(windows))]

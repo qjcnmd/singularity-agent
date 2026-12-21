@@ -31,22 +31,11 @@ pub fn parse_question_args(args: &Value) -> Vec<QuestionPromptItem> {
 }
 
 pub fn parse_question_answers(output: &str) -> Option<Vec<UserQuestionAnswer>> {
-    let parsed: Value = serde_json::from_str(output).ok()?;
-    let raw = parsed.as_object()?.get("answers")?.as_array()?;
-    let mut answers = Vec::with_capacity(raw.len());
-    for entry in raw {
-        let obj = entry.as_object()?;
-        let id = obj.get("id")?.as_str()?.to_owned();
-        let selected_raw = obj.get("selected")?.as_array()?;
-        let mut selected = Vec::with_capacity(selected_raw.len());
-        for item in selected_raw {
-            selected.push(item.as_str()?.to_owned());
-        }
-        let text = obj.get("text")?.as_str()?.to_owned();
-        let skipped = obj.get("skipped")?.as_bool()?;
-        answers.push(UserQuestionAnswer { id, selected, text, skipped });
+    #[derive(serde::Deserialize)]
+    struct AnswersPayload {
+        answers: Vec<UserQuestionAnswer>,
     }
-    Some(answers)
+    serde_json::from_str::<AnswersPayload>(output).ok().map(|payload| payload.answers)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,10 +88,6 @@ pub struct ToolSpec {
 
 pub fn first_line(text: &str) -> String {
     text.lines().next().map_or_else(String::new, |l| l.trim().to_owned())
-}
-
-pub fn as_record(value: &Value) -> Option<&Map<String, Value>> {
-    value.as_object()
 }
 
 fn text_field(input: &Map<String, Value>, field: &str) -> Option<String> {

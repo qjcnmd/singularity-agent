@@ -49,11 +49,21 @@ pub const MIN_WIN_HEIGHT: f32 = 540.0;
 pub struct RenameDialogState {
     pub session_id: String,
     pub input: TextEdit,
+    pub pending: bool,
+    pub error: Option<String>,
 }
 
 pub struct DeleteDialogState {
     pub session_id: String,
     pub title: String,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
+pub struct RemoveWorkspaceDialogState {
+    pub workspace: protocol::Workspace,
+    pub pending: bool,
+    pub error: Option<String>,
 }
 
 pub struct ImageLightboxState {
@@ -61,6 +71,30 @@ pub struct ImageLightboxState {
     pub name: String,
     pub dimensions: Option<(u32, u32)>,
     pub pixels: Option<Pixels>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThemeCacheKey {
+    dark: bool,
+    accent: crate::theme::AccentId,
+    font_size_bits: u32,
+}
+
+pub struct CachedTheme {
+    pub tokens: ThemeTokens,
+    pub kit: Kit,
+    pub syntax_theme: rune_kit::syntax::SyntaxTheme,
+    pub markdown_style: rune_kit::markdown::MarkdownStyle,
+}
+
+/// Stable 64-bit FNV-1a content hash for compact image cache keys (avoids keying maps on 27 MB data URLs).
+pub fn image_content_hash(data_url: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (data_url.len() as u64);
+    for &b in data_url.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[expect(
@@ -83,18 +117,13 @@ pub struct DesktopApp {
     pub settings: SettingsUi,
     pub rename_dialog: Option<RenameDialogState>,
     pub delete_dialog: Option<DeleteDialogState>,
-    pub remove_workspace_dialog: Option<protocol::Workspace>,
+    pub remove_workspace_dialog: Option<RemoveWorkspaceDialogState>,
     pub image_lightbox: Option<ImageLightboxState>,
-    pub pending_rename_sid: Option<String>,
-    pub pending_delete_sid: Option<String>,
-    pub pending_remove_ws: Option<String>,
-    pub rename_dialog_error: Option<String>,
-    pub delete_dialog_error: Option<String>,
-    pub remove_ws_dialog_error: Option<String>,
     pub dialog_enter: motion::EnterAnim,
     pub toast_enter: motion::EnterAnim,
     pub last_toast_id: u64,
     pub last_draft_key: Option<String>,
+    pub last_restore_draft_seq: u64,
     pub last_session_id: Option<String>,
     pub last_scroll_to_latest_seq: u64,
     pub last_rewind_ok_seq: u64,
@@ -102,7 +131,16 @@ pub struct DesktopApp {
     pub pending_open_urls: Vec<String>,
     pub pending_branch_switch: Option<(String, String)>,
     pub pending_search_query: Option<(String, f64)>,
+    pub inflight_diffs: BTreeSet<(String, String)>,
+    pub diff_errors: BTreeMap<(String, String), String>,
+    pub expanded_diff_files_by_ws: BTreeMap<String, BTreeSet<String>>,
+    pub last_changes_ws_key: Option<String>,
     pub session_images_pixels: BTreeMap<String, Pixels>,
+    pub session_images_pixels_order: Vec<String>,
+    pub draft_thumb_pixels: BTreeMap<u64, Pixels>,
+    pub draft_thumb_pixels_order: Vec<u64>,
+    pub lightbox_pixels: BTreeMap<String, Pixels>,
+    pub lightbox_pixels_order: Vec<String>,
     pub pending_decode_keys: BTreeSet<String>,
     pub next_relative_time_at: f64,
     pub reduced_motion: std::cell::Cell<bool>,
@@ -118,6 +156,7 @@ pub struct DesktopApp {
     pub pending_scene_rail_open: Option<bool>,
     pub last_selection_rect: std::cell::Cell<Option<[f32; 4]>>,
     pub shutdown_done: bool,
+    cached_theme: std::cell::RefCell<Option<(ThemeCacheKey, CachedTheme)>>,
 }
 
 impl Default for DesktopApp {
@@ -147,16 +186,11 @@ impl DesktopApp {
             delete_dialog: None,
             remove_workspace_dialog: None,
             image_lightbox: None,
-            pending_rename_sid: None,
-            pending_delete_sid: None,
-            pending_remove_ws: None,
-            rename_dialog_error: None,
-            delete_dialog_error: None,
-            remove_ws_dialog_error: None,
             dialog_enter: motion::EnterAnim::settled(motion::DUR_SPRING),
             toast_enter: motion::EnterAnim::settled(motion::DUR_FADE),
             last_toast_id: 0,
             last_draft_key: None,
+            last_restore_draft_seq: 0,
             last_session_id: None,
             last_scroll_to_latest_seq: 0,
             last_rewind_ok_seq: 0,
@@ -164,7 +198,16 @@ impl DesktopApp {
             pending_open_urls: Vec::new(),
             pending_branch_switch: None,
             pending_search_query: None,
+            inflight_diffs: BTreeSet::new(),
+            diff_errors: BTreeMap::new(),
+            expanded_diff_files_by_ws: BTreeMap::new(),
+            last_changes_ws_key: None,
             session_images_pixels: BTreeMap::new(),
+            session_images_pixels_order: Vec::new(),
+            draft_thumb_pixels: BTreeMap::new(),
+            draft_thumb_pixels_order: Vec::new(),
+            lightbox_pixels: BTreeMap::new(),
+            lightbox_pixels_order: Vec::new(),
             pending_decode_keys: BTreeSet::new(),
             next_relative_time_at: 0.0,
             reduced_motion: std::cell::Cell::new(false),
@@ -180,6 +223,7 @@ impl DesktopApp {
             pending_scene_rail_open: None,
             last_selection_rect: std::cell::Cell::new(None),
             shutdown_done: false,
+            cached_theme: std::cell::RefCell::new(None),
         }
     }
 
@@ -187,12 +231,34 @@ impl DesktopApp {
         self.store.prefs.theme.is_dark(self.system_dark)
     }
 
+    pub fn cached_theme(&self) -> std::cell::Ref<'_, CachedTheme> {
+        let key = ThemeCacheKey {
+            dark: self.is_dark(),
+            accent: self.store.prefs.accent_color,
+            font_size_bits: self.store.prefs.message_font_size.to_bits(),
+        };
+        let needs_rebuild = self.cached_theme.borrow().as_ref().is_none_or(|(k, _)| *k != key);
+        if needs_rebuild {
+            let tokens =
+                ThemeTokens::with_font_size(key.dark, key.accent, self.store.prefs.message_font_size);
+            let kit = build_kit(key.dark, &tokens);
+            let syntax_theme = crate::theme::build_syntax_theme(&kit, key.dark);
+            let markdown_style = crate::theme::build_markdown_style(&kit, &tokens);
+            *self.cached_theme.borrow_mut() = Some((
+                key,
+                CachedTheme {
+                    tokens,
+                    kit,
+                    syntax_theme,
+                    markdown_style,
+                },
+            ));
+        }
+        std::cell::Ref::map(self.cached_theme.borrow(), |opt| &opt.as_ref().expect("theme cached").1)
+    }
+
     pub fn tokens(&self) -> ThemeTokens {
-        ThemeTokens::with_font_size(
-            self.is_dark(),
-            self.store.prefs.accent_color,
-            self.store.prefs.message_font_size,
-        )
+        self.cached_theme().tokens.clone()
     }
 
     pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
@@ -220,8 +286,9 @@ use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toa
 
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     app.reduced_motion.set(cx.system_reduced_motion());
-    let tokens = app.tokens();
-    let kit: Kit = build_kit(app.is_dark(), &tokens);
+    let theme = app.cached_theme();
+    let tokens = &theme.tokens;
+    let kit = &theme.kit;
     let win_size = cx.window_size();
     app.viewport_size.set(win_size);
     let selection_rects = cx.selection_rects();
@@ -233,19 +300,19 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     let sidebar_el = sidebar_view(
         &app.store,
-        &tokens,
-        &kit,
+        tokens,
+        kit,
         &app.sidebar,
         dispatch::handle_sidebar,
         |s: &mut DesktopApp| &mut s.sidebar.search,
     );
-    let resize_el = sidebar_resize_handle(&app.store, &tokens, &app.sidebar, dispatch::handle_sidebar);
+    let resize_el = sidebar_resize_handle(&app.store, tokens, &app.sidebar, dispatch::handle_sidebar);
 
-    let header_el = header_view(&app.store, &tokens, &kit, &app.header, dispatch::handle_header);
+    let header_el = header_view(&app.store, tokens, kit, &app.header, dispatch::handle_header);
     let conv_el = conversation_view(
         &app.store,
-        &tokens,
-        &kit,
+        tokens,
+        kit,
         &app.math,
         &app.conversation,
         &app.annotations,
@@ -257,8 +324,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     );
     let composer_el = composer_view(
         &app.store,
-        &tokens,
-        &kit,
+        tokens,
+        kit,
         &app.composer,
         win_size,
         dispatch::handle_composer,
@@ -300,8 +367,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         let factor = app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
         let panel = file_panel_view(
             &app.store,
-            &tokens,
-            &kit,
+            tokens,
+            kit,
             &app.file_panel,
             clamped_fp_w,
             dispatch::handle_file_panel,
@@ -329,7 +396,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if app.store.prefs.sidebar_collapsed && !app.sidebar.is_animating() {
-        root = root.child(sidebar_fixed_toggle(&tokens, dispatch::handle_sidebar));
+        root = root.child(sidebar_fixed_toggle(tokens, dispatch::handle_sidebar));
     }
 
     if right_rail_visible {
@@ -353,8 +420,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         let rail_max_h = (win_size.1 - 68.0).max(200.0);
         let rail = right_rail_view(
             &app.store,
-            &tokens,
-            &kit,
+            tokens,
+            kit,
             &app.right_rail,
             rail_max_w,
             rail_max_h,
@@ -374,7 +441,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if app.composer.is_capsule_visible()
         && app.store.active_session_id().is_none()
         && let Some((kind, pop)) =
-            composer::capsule_popover_view(&app.store, &tokens, &app.composer, dispatch::handle_composer)
+            composer::capsule_popover_view(&app.store, tokens, &app.composer, dispatch::handle_composer)
     {
         let (opacity, dy, scale) = app.composer.capsule_motion();
         let pop_w = app.composer.capsule_popover_size.map_or(116.0, |s| s[0]);
@@ -437,7 +504,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             sel.as_ref(),
             disabled,
             sky,
-            &tokens,
+            tokens,
             &app.model_picker,
             |s: &mut DesktopApp| &mut s.model_picker,
             dispatch::handle_model_picker,
@@ -488,8 +555,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     if let Some(toolbar) = selection_toolbar_view(
         &app.store,
-        &tokens,
-        &kit,
+        tokens,
+        kit,
         &app.math,
         &app.annotations,
         win_size,
@@ -500,19 +567,19 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(toolbar);
     }
 
-    if let Some(ctx_menu) = sidebar_context_menu(&tokens, &app.sidebar, win_size, dispatch::handle_sidebar) {
+    if let Some(ctx_menu) = sidebar_context_menu(tokens, &app.sidebar, win_size, dispatch::handle_sidebar) {
         root = root.child(ctx_menu);
     }
     if let Some(h_menu) =
-        header_actions_menu(&app.store, &tokens, &app.header, win_size, dispatch::handle_header)
+        header_actions_menu(&app.store, tokens, &app.header, win_size, dispatch::handle_header)
     {
         root = root.child(h_menu);
     }
 
     if let Some(lightbox) = diagram_viewer_view(
         &app.store,
-        &tokens,
-        &kit,
+        tokens,
+        kit,
         &app.math,
         &app.diagram_viewer,
         win_size,
@@ -525,8 +592,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if app.store.settings_modal.open {
         let modal = settings_modal_view(
             &app.store,
-            &tokens,
-            &kit,
+            tokens,
+            kit,
             &app.settings,
             win_size,
             dispatch::handle_settings,
@@ -536,79 +603,64 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if let Some(lb) = app.image_lightbox.as_ref() {
-        root = root.child(image_lightbox_view(lb, app.dialog_enter.progress(), win_size, &tokens));
+        root = root.child(image_lightbox_view(lb, app.dialog_enter.progress(), win_size, tokens));
     }
 
     if let Some(dlg) = app.rename_dialog.as_ref() {
-        let pending = app.pending_rename_sid.as_deref() == Some(dlg.session_id.as_str());
-        root = root.child(rename_session_dialog(
-            dlg,
-            pending,
-            app.rename_dialog_error.as_deref(),
-            app.dialog_enter.progress(),
-            win_size,
-            &tokens,
-        ));
+        root = root.child(rename_session_dialog(dlg, app.dialog_enter.progress(), win_size, tokens));
     }
     if let Some(dlg) = app.delete_dialog.as_ref() {
-        let pending = app.pending_delete_sid.as_deref() == Some(dlg.session_id.as_str());
         let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
         root = root.child(confirm_dialog_view(
             "删除任务",
             &msg,
             "删除",
             true,
-            pending,
-            app.delete_dialog_error.as_deref(),
+            dlg.pending,
+            dlg.error.as_deref(),
             app.dialog_enter.progress(),
             win_size,
-            &tokens,
+            tokens,
+            |s: &mut DesktopApp| s.delete_dialog = None,
             |s: &mut DesktopApp| {
-                s.delete_dialog = None;
-                s.pending_delete_sid = None;
-                s.delete_dialog_error = None;
-            },
-            |s: &mut DesktopApp| {
-                if let Some(d) = s.delete_dialog.as_ref()
-                    && s.pending_delete_sid.is_none()
+                if let Some(d) = s.delete_dialog.as_mut()
+                    && !d.pending
                     && let Some(bridge) = s.bridge.as_ref()
                 {
                     let sid = d.session_id.clone();
-                    s.pending_delete_sid = Some(sid.clone());
-                    s.delete_dialog_error = None;
+                    d.pending = true;
+                    d.error = None;
                     s.store.begin_pending("session.delete", &crate::state::origin_delete_session(&sid));
                     bridge.delete_session(sid);
                 }
             },
         ));
     }
-    if let Some(ws) = app.remove_workspace_dialog.as_ref() {
-        let pending = app.pending_remove_ws.as_deref() == Some(ws.root.as_str());
-        let msg =
-            format!("从列表中移除项目“{}”？磁盘文件不会被删除。", crate::state::copy::workspace_name(ws));
+    if let Some(dlg) = app.remove_workspace_dialog.as_ref() {
+        let msg = format!(
+            "从列表中移除项目“{}”？磁盘文件不会被删除。",
+            crate::state::copy::workspace_name(&dlg.workspace)
+        );
         root = root.child(confirm_dialog_view(
             "移除项目",
             &msg,
             "移除",
             true,
-            pending,
-            app.remove_ws_dialog_error.as_deref(),
+            dlg.pending,
+            dlg.error.as_deref(),
             app.dialog_enter.progress(),
             win_size,
-            &tokens,
+            tokens,
+            |s: &mut DesktopApp| s.remove_workspace_dialog = None,
             |s: &mut DesktopApp| {
-                s.remove_workspace_dialog = None;
-                s.pending_remove_ws = None;
-                s.remove_ws_dialog_error = None;
-            },
-            |s: &mut DesktopApp| {
-                if let Some(w) = s.remove_workspace_dialog.as_ref()
-                    && s.pending_remove_ws.is_none()
+                if let Some(d) = s.remove_workspace_dialog.as_mut()
+                    && !d.pending
                     && let Some(bridge) = s.bridge.as_ref()
                 {
-                    let root = w.root.clone();
-                    s.pending_remove_ws = Some(root.clone());
-                    s.remove_ws_dialog_error = None;
+                    let root = d.workspace.root.clone();
+                    d.pending = true;
+                    d.error = None;
+                    s.store.record_workspace_removal(&root);
                     s.store.begin_pending("workspace.remove", &crate::state::origin_remove_workspace(&root));
                     bridge.remove_workspace(root);
                 }
@@ -616,7 +668,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         ));
     }
 
-    for overlay in status_banner_and_toasts(app, &tokens) {
+    for overlay in status_banner_and_toasts(app, tokens) {
         root = root.child(overlay);
     }
 

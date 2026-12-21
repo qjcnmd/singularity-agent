@@ -31,7 +31,6 @@ fn changes_cache_respects_clear_seq_and_bounds() {
     cache.clear(Some("C:/repo"));
     assert!(!cache.store_changed_files(
         ws_alt,
-        "v1",
         stale,
         vec![ChangedFile {
             path: "a.rs".into(),
@@ -41,26 +40,56 @@ fn changes_cache_respects_clear_seq_and_bounds() {
         }],
     ));
     let fresh = cache.begin_request();
-    assert!(cache.store_changed_files(ws_alt, "v1", fresh, Vec::new()));
+    assert!(cache.store_changed_files(ws_alt, fresh, Vec::new()));
     assert!(cache.latest_changed_files("C:/repo").is_some());
 }
 
 #[test]
-fn store_diff_survives_newer_changed_files_seq_but_respects_clear() {
+fn store_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_seq() {
     let mut cache = WorkspaceChangesCache::default();
     let diff_seq = cache.begin_request();
     let files_seq = cache.begin_request();
-    assert!(cache.store_changed_files("C:/repo", "", files_seq, Vec::new()));
+    assert!(cache.store_changed_files("C:/repo", files_seq, Vec::new()));
     let sample = SessionFileDiffResult {
         path: "readme.md".into(),
         output: "+1 -0\n@@ -1,0 +1,1 @@\n+# hi\n".into(),
     };
-    assert!(cache.store_diff("C:/repo", "readme.md", "", diff_seq, sample.clone()));
+    assert!(cache.store_diff("C:/repo", "readme.md", diff_seq, sample.clone()));
     assert!(cache.cached_diff("C:/repo", "readme.md", "").is_some());
+
+    // Newer per-path diff accepted; older out-of-order diff for the same path rejected.
+    let newer_seq = cache.begin_request();
+    let older_seq = diff_seq;
+    let newer = SessionFileDiffResult {
+        path: "readme.md".into(),
+        output: "+2 -0\n@@ -1,0 +1,2 @@\n+# newer\n".into(),
+    };
+    assert!(cache.store_diff("C:/repo", "readme.md", newer_seq, newer));
+    assert!(!cache.store_diff("C:/repo", "readme.md", older_seq, sample.clone()));
+    assert!(cache.cached_diff("C:/repo", "readme.md", "").unwrap().output.contains("# newer"));
 
     let stale_seq = cache.begin_request();
     cache.clear(Some("C:/repo"));
-    assert!(!cache.store_diff("C:/repo", "readme.md", "", stale_seq, sample));
+    assert!(!cache.store_diff("C:/repo", "readme.md", stale_seq, sample));
+}
+
+#[test]
+fn unicode_case_folding_paths_and_platform_case_sensitivity() {
+    // Turkish dotted capital 'İ' (2 bytes) lowercases to "i\u{307}" (3 bytes); must not slice mid-char.
+    assert_eq!(workspace_relative_path("C:/İ/src/lib.rs", "C:/İ"), Some("src/lib.rs".into()));
+    assert_eq!(display_path("C:/İ/src/lib.rs", "C:/İ", None), "src/lib.rs");
+    assert_eq!(display_path("C:/Users/İ/proj/a.rs", "C:/other", Some("C:/Users/İ")), "~/proj/a.rs");
+    assert_eq!(display_path("C:/Users/İ", "C:/other", Some("C:/Users/İ")), "~");
+    // Boundary check: C:/repo-extra must NOT match C:/repo.
+    assert_eq!(workspace_relative_path("C:/repo-extra/a.rs", "C:/repo"), None);
+
+    let id_upper = resolve_tab_id("/tmp/README.md", "/tmp", None);
+    let id_lower = resolve_tab_id("/tmp/readme.md", "/tmp", None);
+    if cfg!(windows) {
+        assert_eq!(id_upper, id_lower);
+    } else {
+        assert_ne!(id_upper, id_lower);
+    }
 }
 
 #[test]

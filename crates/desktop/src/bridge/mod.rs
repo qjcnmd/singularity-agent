@@ -21,8 +21,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub use decode::{
-    decode_base64, decode_data_url_bytes, encode_base64, open_local_path, read_attachment_image,
-    reveal_local_path,
+    decode_base64, decode_data_url, decode_data_url_bytes, encode_base64, open_local_path,
+    read_attachment_image, reveal_local_path,
 };
 use decode::{pick_directory_blocking, pick_files_blocking};
 
@@ -30,20 +30,12 @@ pub const STREAM_QUEUE_CAPACITY: usize = 4096;
 pub const STREAM_CONTROL_RESERVE: usize = 1024;
 const STREAM_TELEMETRY_LIMIT: usize = STREAM_QUEUE_CAPACITY - STREAM_CONTROL_RESERVE;
 
-/// Explicit lifecycle phases enforcing `StopAccepting -> ServerShutdown -> DrainPump -> Done`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShutdownStage {
-    Running,
-    StopAccepting,
-    ServerShutdown,
-    DrainPump,
-    Done,
-}
-
 #[derive(Debug)]
 pub enum BridgeEvent {
     Stream(StreamEnvelope),
-    Bootstrap(Result<AppBootstrap, RpcError>),
+    Bootstrap {
+        result: Result<AppBootstrap, RpcError>,
+    },
     WorkspaceAdded {
         root: String,
         result: Result<Workspace, RpcError>,
@@ -98,14 +90,12 @@ pub enum BridgeEvent {
     },
     ChangedFilesLoaded {
         workspace_root: String,
-        version: String,
         seq: u64,
         result: Result<Vec<ChangedFile>, RpcError>,
     },
     FileDiffLoaded {
         workspace_root: String,
         path: String,
-        version: String,
         seq: u64,
         result: Result<SessionFileDiffResult, RpcError>,
     },
@@ -121,28 +111,14 @@ pub enum BridgeEvent {
         session_id: String,
         result: Result<SessionReadResult, RpcError>,
     },
-    SessionContextInspected {
-        session_id: String,
-        result: Result<(), RpcError>,
-    },
     ContextPreviewLoaded {
         workspace_root: String,
+        seq: u64,
         result: Result<Vec<ContextModule>, RpcError>,
     },
     BackgroundTaskStopped {
         session_id: String,
         task_id: String,
-        result: Result<(), RpcError>,
-    },
-    DraftSaved {
-        session_key: String,
-        result: Result<(), RpcError>,
-    },
-    DraftsRemoved {
-        session_keys: Vec<String>,
-        result: Result<(), RpcError>,
-    },
-    PrefsSaved {
         result: Result<(), RpcError>,
     },
     ModelsRead {
@@ -161,6 +137,7 @@ pub enum BridgeEvent {
     },
     ModelsDiscovered {
         provider_id: String,
+        seq: u64,
         result: Result<Vec<String>, RpcError>,
     },
     McpListed {
@@ -169,6 +146,7 @@ pub enum BridgeEvent {
     },
     McpSaved {
         workspace_root: Option<String>,
+        server_id: String,
         result: Result<Vec<McpServerState>, RpcError>,
     },
     McpRemoved {
@@ -190,6 +168,7 @@ pub enum BridgeEvent {
     },
     InstructionsSaved {
         workspace_root: Option<String>,
+        seq: u64,
         result: Result<TextDocument, RpcError>,
     },
     TextFileRead {
@@ -198,8 +177,12 @@ pub enum BridgeEvent {
         result: Result<TextDocument, RpcError>,
     },
     DirectoryPicked(Option<String>),
-    FilesPicked(Vec<PathBuf>),
+    FilesPicked {
+        draft_key: String,
+        paths: Vec<PathBuf>,
+    },
     AttachmentRead {
+        draft_key: String,
         path: PathBuf,
         result: Result<Option<ImageUpload>, String>,
     },
@@ -315,10 +298,13 @@ fn is_high_frequency_frame(envelope: &StreamEnvelope) -> bool {
 
 macro_rules! rpc_methods {
     ($(
-        $method:ident($($arg:ident : $ty:ty),* $(,)?) -> $event:ident { $($field:ident),* $(,)? } => |$server:ident| $call:expr;
+        $method:ident($($arg:ident : $ty:ty),* $(,)?)
+        $(where { $($bind:ident = $init:expr),* $(,)? })?
+        -> $event:ident { $($field:ident),* $(,)? } => |$server:ident| $call:expr;
     )*) => {
         $(
             pub fn $method(&self, $($arg: $ty),*) {
+                $($(let $bind = $init;)*)?
                 self.spawn_rpc(move |$server| async move {
                     let result = $call.await;
                     BridgeEvent::$event { $($field,)* result }
@@ -328,18 +314,13 @@ macro_rules! rpc_methods {
     };
 }
 
-struct LiveBackend {
-    runtime: Runtime,
-    server: Arc<app::EmbeddedServer>,
-    pump: Mutex<Option<JoinHandle<()>>>,
-}
-
 /// Non-blocking typed facade over `app::EmbeddedServer` feeding the Rune render loop.
 pub struct Bridge {
-    backend: Option<LiveBackend>,
+    runtime: Option<Runtime>,
+    server: Arc<app::EmbeddedServer>,
+    pump: Mutex<Option<JoinHandle<()>>>,
     queue: BridgeQueue,
     shutting_down: AtomicBool,
-    shutdown_stage: Mutex<ShutdownStage>,
     next_request_id: AtomicU64,
 }
 
@@ -350,7 +331,11 @@ impl Bridge {
     ///
     /// Returns Tokio runtime, lock, directory, or SQLite initialization failures.
     pub fn start(interactive_ui: bool, waker: Option<Waker>) -> Result<Self, String> {
-        let runtime = Runtime::new().map_err(|error| error.to_string())?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
         let mut server = {
             // Required so MCP initialization inside EmbeddedServer::start sees an active reactor.
             let _enter = runtime.enter();
@@ -361,43 +346,13 @@ impl Bridge {
         let queue = BridgeQueue::new(waker);
         let pump = events.map(|rx| spawn_event_pump(&runtime, rx, queue.clone()));
         Ok(Self {
-            backend: Some(LiveBackend { runtime, server, pump: Mutex::new(pump) }),
+            runtime: Some(runtime),
+            server,
+            pump: Mutex::new(pump),
             queue,
             shutting_down: AtomicBool::new(false),
-            shutdown_stage: Mutex::new(ShutdownStage::Running),
             next_request_id: AtomicU64::new(1),
         })
-    }
-
-    /// Explicit offline bridge used only for UI/unit tests when requested.
-    pub fn offline(waker: Option<Waker>) -> Self {
-        Self {
-            backend: None,
-            queue: BridgeQueue::new(waker),
-            shutting_down: AtomicBool::new(false),
-            shutdown_stage: Mutex::new(ShutdownStage::Running),
-            next_request_id: AtomicU64::new(1),
-        }
-    }
-
-    /// Uses offline mode ONLY when `SINGULARITY_HOME` is unset AND `SINGULARITY_OFFLINE_FIXTURE=1`.
-    /// If `SINGULARITY_HOME` is set (or offline flag is absent), errors are propagated directly.
-    pub fn from_env(interactive_ui: bool, waker: Option<Waker>) -> Result<Self, String> {
-        let home_set = std::env::var_os("SINGULARITY_HOME").is_some();
-        let offline_requested = std::env::var("SINGULARITY_OFFLINE_FIXTURE").is_ok_and(|value| value == "1");
-        if !home_set && offline_requested {
-            Ok(Self::offline(waker))
-        } else {
-            Self::start(interactive_ui, waker)
-        }
-    }
-
-    pub fn is_offline(&self) -> bool {
-        self.backend.is_none()
-    }
-
-    pub fn shutdown_stage(&self) -> ShutdownStage {
-        *self.shutdown_stage.lock().expect("bridge shutdown stage lock poisoned")
     }
 
     pub fn queue(&self) -> &BridgeQueue {
@@ -414,10 +369,8 @@ impl Bridge {
     }
 
     pub fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
-        if let Some(backend) = &self.backend
-            && !self.shutting_down.load(Ordering::Acquire)
-        {
-            backend.server.set_focused_session(session_id, focus_seq);
+        if !self.shutting_down.load(Ordering::Acquire) {
+            self.server.set_focused_session(session_id, focus_seq);
         }
     }
 
@@ -429,39 +382,31 @@ impl Bridge {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let Some(backend) = &self.backend else {
+        let Some(runtime) = &self.runtime else {
             return;
         };
-        let server = Arc::clone(&backend.server);
+        let server = Arc::clone(&self.server);
         let queue = self.queue.clone();
-        backend.runtime.spawn(async move {
+        runtime.spawn(async move {
             let event = map_event(server).await;
             queue.push_event(event);
         });
     }
 
-    pub fn bootstrap(&self) {
-        self.spawn_rpc(|s| async move { BridgeEvent::Bootstrap(s.bootstrap().await) });
-    }
-
-    pub fn add_workspace(&self, root: String) {
-        self.spawn_rpc(move |s| async move {
-            let result = s.add_workspace(root.clone()).await;
-            BridgeEvent::WorkspaceAdded { root, result }
-        });
-    }
-
-    pub fn remove_workspace(&self, root: String) {
-        self.spawn_rpc(move |s| async move {
-            let result = s.remove_workspace(&root).await;
-            BridgeEvent::WorkspaceRemoved { root, result }
-        });
-    }
-
-    pub fn start_session(&self, params: SessionStartParams, selection_request: u64) {
-        self.spawn_rpc(move |s| async move {
-            let result = s.start_session(params).await;
-            BridgeEvent::SessionStarted { selection_request, result }
+    fn spawn_fire_and_forget<F, Fut>(&self, task: F)
+    where
+        F: FnOnce(Arc<app::EmbeddedServer>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let server = Arc::clone(&self.server);
+        runtime.spawn(async move {
+            task(server).await;
         });
     }
 
@@ -474,31 +419,38 @@ impl Bridge {
         request_id
     }
 
-    pub fn submit_session(&self, params: SessionTextParams) {
-        let session_id = Some(params.session_id.clone());
-        self.spawn_rpc(move |s| async move {
-            let result = s.submit_session(params).await;
-            BridgeEvent::SessionSubmitted { session_id, result }
+    pub fn inspect_session_context(&self, session_id: String) {
+        self.spawn_fire_and_forget(move |s| async move {
+            let _ = s.inspect_session_context(&session_id).await;
         });
     }
 
-    pub fn rewind_session(&self, params: SessionRewindParams) {
-        let session_id = params.session_id.clone();
-        self.spawn_rpc(move |s| async move {
-            let result = s.rewind_session(params).await;
-            BridgeEvent::SessionRewound { session_id, result }
+    pub fn save_draft(&self, session_key: String, draft_json: Value) {
+        self.spawn_fire_and_forget(move |s| async move {
+            let _ = s.save_draft(session_key, draft_json).await;
         });
     }
 
-    pub fn save_provider(&self, provider: ProviderConfigurationInput, api_key: Option<String>) {
-        let provider_id = provider.provider_id.clone();
-        self.spawn_rpc(move |s| async move {
-            let result = s.save_provider(provider, api_key).await;
-            BridgeEvent::ProviderSaved { provider_id, result }
+    pub fn remove_drafts(&self, session_keys: Vec<String>) {
+        self.spawn_fire_and_forget(move |s| async move {
+            let _ = s.remove_drafts(session_keys).await;
+        });
+    }
+
+    pub fn save_prefs(&self, prefs_json: Value) {
+        self.spawn_fire_and_forget(move |s| async move {
+            let _ = s.save_prefs(prefs_json).await;
         });
     }
 
     rpc_methods! {
+        bootstrap() -> Bootstrap {} => |s| s.bootstrap();
+        add_workspace(root: String) -> WorkspaceAdded { root } => |s| s.add_workspace(root.clone());
+        remove_workspace(root: String) -> WorkspaceRemoved { root } => |s| s.remove_workspace(&root);
+        start_session(params: SessionStartParams, selection_request: u64) -> SessionStarted { selection_request } => |s| s.start_session(params);
+        submit_session(params: SessionTextParams) where { session_id = Some(params.session_id.clone()) } -> SessionSubmitted { session_id } => |s| s.submit_session(params);
+        rewind_session(params: SessionRewindParams) where { session_id = params.session_id.clone() } -> SessionRewound { session_id } => |s| s.rewind_session(params);
+        save_provider(provider: ProviderConfigurationInput, api_key: Option<String>) where { provider_id = provider.provider_id.clone() } -> ProviderSaved { provider_id } => |s| s.save_provider(provider, api_key);
         session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.session_image_read(&session_id, &image_id);
         rename_session(session_id: String, name: String) -> SessionRenamed { session_id } => |s| s.rename_session(&session_id, &name);
         delete_session(session_id: String) -> SessionDeleted { session_id } => |s| s.delete_session(&session_id);
@@ -506,57 +458,53 @@ impl Bridge {
         abort_session(session_id: String) -> SessionAborted { session_id } => |s| s.abort_session(&session_id);
         compact_session(session_id: String) -> SessionCompacted { session_id } => |s| s.compact_session(&session_id);
         update_session_settings(session_id: String, selection: ModelSelection) -> SessionSettingsUpdated { session_id, selection } => |s| s.update_session_settings(&session_id, &selection);
-        changed_files(workspace_root: String, version: String, seq: u64) -> ChangedFilesLoaded { workspace_root, version, seq } => |s| s.changed_files(workspace_root.clone());
-        file_diff(workspace_root: String, path: String, version: String, seq: u64) -> FileDiffLoaded { workspace_root, path, version, seq } => |s| s.file_diff(workspace_root.clone(), path.clone());
+        changed_files(workspace_root: String, seq: u64) -> ChangedFilesLoaded { workspace_root, seq } => |s| s.changed_files(workspace_root.clone());
+        file_diff(workspace_root: String, path: String, seq: u64) -> FileDiffLoaded { workspace_root, path, seq } => |s| s.file_diff(workspace_root.clone(), path.clone());
         search_sessions(query: String, workspace_root: Option<String>) -> SessionsSearched { query } => |s| s.search_sessions(query.clone(), workspace_root);
         switch_branch(session_id: String, entry_id: String) -> BranchSwitched { session_id } => |s| s.switch_branch(&session_id, &entry_id);
-        inspect_session_context(session_id: String) -> SessionContextInspected { session_id } => |s| s.inspect_session_context(&session_id);
-        context_preview(workspace_root: String) -> ContextPreviewLoaded { workspace_root } => |s| s.context_preview(workspace_root.clone());
+        context_preview(workspace_root: String, seq: u64) -> ContextPreviewLoaded { workspace_root, seq } => |s| s.context_preview(workspace_root.clone());
         stop_background_task(session_id: String, task_id: String) -> BackgroundTaskStopped { session_id, task_id } => |s| s.stop_background_task(&session_id, &task_id);
-        save_draft(session_key: String, draft_json: Value) -> DraftSaved { session_key } => |s| s.save_draft(session_key.clone(), draft_json);
-        remove_drafts(session_keys: Vec<String>) -> DraftsRemoved { session_keys } => |s| s.remove_drafts(session_keys.clone());
-        save_prefs(prefs_json: Value) -> PrefsSaved {} => |s| s.save_prefs(prefs_json);
         read_models() -> ModelsRead {} => |s| s.read_models();
         remove_provider(provider_id: String) -> ProviderRemoved { provider_id } => |s| s.remove_provider(provider_id.clone());
         save_web_search(base_url: String, api_key: Option<String>) -> WebSearchSaved {} => |s| s.save_web_search(base_url, api_key);
-        discover_models(provider_id: String, api_protocol: ProviderApiProtocol, base_url: String, api_key: Option<String>) -> ModelsDiscovered { provider_id } => |s| s.discover_models(&provider_id, api_protocol, &base_url, api_key.as_deref());
+        discover_models(provider_id: String, api_protocol: ProviderApiProtocol, base_url: String, api_key: Option<String>, seq: u64) -> ModelsDiscovered { provider_id, seq } => |s| s.discover_models(&provider_id, api_protocol, &base_url, api_key.as_deref());
         mcp_list(workspace_root: Option<String>) -> McpListed { workspace_root } => |s| s.mcp_list(workspace_root.clone());
-        mcp_save(workspace_root: Option<String>, server: McpServerInput) -> McpSaved { workspace_root } => |s| s.mcp_save(workspace_root.clone(), server);
+        mcp_save(workspace_root: Option<String>, server: McpServerInput) where { server_id = server.server_id.clone() } -> McpSaved { workspace_root, server_id } => |s| s.mcp_save(workspace_root.clone(), server);
         mcp_remove(workspace_root: Option<String>, server_id: String) -> McpRemoved { workspace_root } => |s| s.mcp_remove(workspace_root.clone(), &server_id);
         mcp_reconnect(workspace_root: Option<String>, server_id: String) -> McpReconnected { workspace_root, server_id } => |s| s.mcp_reconnect(workspace_root.clone(), &server_id);
         list_skills(workspace_root: String, refresh: bool) -> SkillsListed { workspace_root } => |s| s.list_skills(workspace_root.clone(), refresh);
         read_instructions(workspace_root: Option<String>) -> InstructionsRead { workspace_root } => |s| s.read_instructions(workspace_root.clone());
-        save_instructions(workspace_root: Option<String>, content: String) -> InstructionsSaved { workspace_root } => |s| s.save_instructions(workspace_root.clone(), content);
+        save_instructions(workspace_root: Option<String>, content: String, seq: u64) -> InstructionsSaved { workspace_root, seq } => |s| s.save_instructions(workspace_root.clone(), content);
         read_text_file(cwd: String, path: String) -> TextFileRead { cwd, path } => |s| s.read_text_file(cwd.clone(), path.clone());
     }
 
     pub fn pick_directory(&self) {
         let queue = self.queue.clone();
-        self.spawn_blocking_or_thread(move || {
+        self.spawn_blocking(move || {
             let picked = pick_directory_blocking();
             queue.push_event(BridgeEvent::DirectoryPicked(picked));
         });
     }
 
-    pub fn pick_files(&self) {
+    pub fn pick_files(&self, draft_key: String) {
         let queue = self.queue.clone();
-        self.spawn_blocking_or_thread(move || {
-            let picked = pick_files_blocking();
-            queue.push_event(BridgeEvent::FilesPicked(picked));
+        self.spawn_blocking(move || {
+            let paths = pick_files_blocking();
+            queue.push_event(BridgeEvent::FilesPicked { draft_key, paths });
         });
     }
 
-    pub fn read_attachment_image_async(&self, path: PathBuf) {
+    pub fn read_attachment_image_async(&self, draft_key: String, path: PathBuf) {
         let queue = self.queue.clone();
-        self.spawn_blocking_or_thread(move || {
+        self.spawn_blocking(move || {
             let result = read_attachment_image(&path);
-            queue.push_event(BridgeEvent::AttachmentRead { path, result });
+            queue.push_event(BridgeEvent::AttachmentRead { draft_key, path, result });
         });
     }
 
     pub fn open_local_path_async(&self, cwd: String, path: String) {
         let queue = self.queue.clone();
-        self.spawn_blocking_or_thread(move || {
+        self.spawn_blocking(move || {
             let result = open_local_path(&cwd, &path);
             queue.push_event(BridgeEvent::LocalPathOpened { path, result });
         });
@@ -564,18 +512,21 @@ impl Bridge {
 
     pub fn reveal_local_path_async(&self, cwd: String, path: String) {
         let queue = self.queue.clone();
-        self.spawn_blocking_or_thread(move || {
+        self.spawn_blocking(move || {
             let result = reveal_local_path(&cwd, &path);
             queue.push_event(BridgeEvent::LocalPathRevealed { path, result });
         });
     }
 
     pub fn decode_data_url_image_async(&self, key: String, data_url: String, max_side: u32) {
-        let queue = self.queue.clone();
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let job = async move {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let queue = self.queue.clone();
+        runtime.spawn(async move {
             let result = match decode_data_url_bytes(&data_url) {
                 Ok(bytes) => rune::decode_rgba_scaled(bytes, max_side, rune::ImageLimits::new())
                     .await
@@ -583,65 +534,42 @@ impl Bridge {
                 Err(e) => Err(e),
             };
             queue.push_event(BridgeEvent::ImageDecoded { key, result });
-        };
-        if let Some(backend) = &self.backend {
-            backend.runtime.spawn(job);
-        } else {
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(job);
-                }
-            });
-        }
+        });
     }
 
-    fn spawn_blocking_or_thread(&self, job: impl FnOnce() + Send + 'static) {
+    fn spawn_blocking(&self, job: impl FnOnce() + Send + 'static) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        if let Some(backend) = &self.backend {
-            backend.runtime.spawn_blocking(job);
-        } else {
-            std::thread::spawn(job);
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn_blocking(job);
         }
     }
 
-    /// Runs strict ordered shutdown:
-    /// `StopAccepting -> ServerShutdown -> DrainPump -> Done`.
+    /// Runs strict ordered shutdown: stop accepting -> server shutdown -> drain pump.
     pub fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.set_stage(ShutdownStage::StopAccepting);
-        if let Some(backend) = &self.backend {
-            self.set_stage(ShutdownStage::ServerShutdown);
-            let server = Arc::clone(&backend.server);
-            let _ = backend.runtime.block_on(async move {
+        if let Some(runtime) = &self.runtime {
+            let server = Arc::clone(&self.server);
+            let _ = runtime.block_on(async move {
                 tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown()).await
             });
-            self.set_stage(ShutdownStage::DrainPump);
-            let pump = backend.pump.lock().expect("bridge pump lock poisoned").take();
+            let pump = self.pump.lock().expect("bridge pump lock poisoned").take();
             if let Some(handle) = pump {
                 handle.abort();
-                let _ = backend.runtime.block_on(handle);
+                let _ = runtime.block_on(handle);
             }
-        } else {
-            self.set_stage(ShutdownStage::ServerShutdown);
-            self.set_stage(ShutdownStage::DrainPump);
         }
-        self.set_stage(ShutdownStage::Done);
-    }
-
-    fn set_stage(&self, stage: ShutdownStage) {
-        *self.shutdown_stage.lock().expect("bridge shutdown stage lock poisoned") = stage;
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.shutdown();
-        if let Some(backend) = self.backend.take() {
-            backend.runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
         }
     }
 }
@@ -656,26 +584,4 @@ fn spawn_event_pump(
             queue.push_stream(envelope);
         }
     })
-}
-
-/// Deterministic shutdown sequence driver used by unit tests to verify ordering invariants.
-pub fn run_shutdown_sequence<F1, F2, F3>(
-    stop_accepting: F1,
-    shutdown_server: F2,
-    drain_pump: F3,
-) -> Vec<ShutdownStage>
-where
-    F1: FnOnce(),
-    F2: FnOnce(),
-    F3: FnOnce(),
-{
-    let mut trace = Vec::with_capacity(4);
-    trace.push(ShutdownStage::StopAccepting);
-    stop_accepting();
-    trace.push(ShutdownStage::ServerShutdown);
-    shutdown_server();
-    trace.push(ShutdownStage::DrainPump);
-    drain_pump();
-    trace.push(ShutdownStage::Done);
-    trace
 }

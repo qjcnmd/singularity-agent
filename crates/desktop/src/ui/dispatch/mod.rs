@@ -5,6 +5,7 @@ mod panels;
 mod settings;
 mod sidebar;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use protocol::HistoryItem;
@@ -25,7 +26,14 @@ use super::model_picker::ModelPickerAction;
 use super::right_rail::RightRailAction;
 use super::settings::{McpTransportKind, SettingsAction, SettingsSection};
 use super::sidebar::{SidebarAction, SidebarContextMenu};
-use super::{DeleteDialogState, DesktopApp, ImageLightboxState, RenameDialogState};
+use super::{
+    DeleteDialogState, DesktopApp, ImageLightboxState, RemoveWorkspaceDialogState, RenameDialogState,
+    image_content_hash,
+};
+
+const MAX_SESSION_IMAGE_PIXELS: usize = 32;
+const MAX_DRAFT_THUMB_PIXELS: usize = 24;
+const MAX_LIGHTBOX_PIXELS: usize = 8;
 
 /// Synchronizes ephemeral UI controls (composer draft text, settings fields, candidate lists)
 // after bootstrap, session switch, rewind, or failed submit restore.
@@ -38,6 +46,89 @@ pub use panels::{handle_file_panel, handle_right_rail};
 pub use settings::handle_settings;
 pub use sidebar::{handle_header, handle_sidebar};
 
+fn insert_lru<K: Ord + Clone, V>(
+    map: &mut BTreeMap<K, V>,
+    order: &mut Vec<K>,
+    key: K,
+    value: V,
+    limit: usize,
+) {
+    if let Some(pos) = order.iter().position(|k| k == &key) {
+        order.remove(pos);
+    } else if map.len() >= limit && !order.is_empty() {
+        let oldest = order.remove(0);
+        map.remove(&oldest);
+    }
+    order.push(key.clone());
+    map.insert(key, value);
+}
+
+fn sync_dialog<T>(
+    slot: &mut Option<T>,
+    store: &crate::state::AppStore,
+    method: &str,
+    origin: impl FnOnce(&T) -> String,
+    pending: impl Fn(&mut T) -> &mut bool,
+    error: impl Fn(&mut T) -> &mut Option<String>,
+) {
+    let Some(dlg) = slot.as_mut() else {
+        return;
+    };
+    if !*pending(dlg) {
+        return;
+    }
+    let orig = origin(dlg);
+    if store.pending_actions.contains(&crate::state::pending_key(method, &orig)) {
+        return;
+    }
+    *pending(dlg) = false;
+    if let Some(err) = store.action_errors.get(&orig) {
+        *error(dlg) = Some(err.clone());
+    } else {
+        *slot = None;
+    }
+}
+
+pub(super) fn sync_active_draft_thumbnails(app: &mut DesktopApp) {
+    let active_urls: Vec<String> =
+        app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
+    app.composer.decoded_images.retain(|url, _| active_urls.iter().any(|u| u == url));
+    for url in active_urls {
+        if !app.composer.decoded_images.contains_key(&url) {
+            let hash = image_content_hash(&url);
+            if let Some(px) = app.draft_thumb_pixels.get(&hash).cloned() {
+                app.composer.decoded_images.insert(url, px);
+            }
+        }
+    }
+}
+
+pub(super) fn sync_active_workspace_diff_ui(app: &mut DesktopApp) {
+    let ws_key = active_changes_cwd(app).map(|cwd| workspace_key(&cwd));
+    app.file_panel.diff_errors.clear();
+    app.file_panel.inflight_diffs.clear();
+    if let Some(ws) = ws_key.as_deref() {
+        for ((k_ws, path), err) in &app.diff_errors {
+            if k_ws == ws {
+                app.file_panel.diff_errors.insert(path.clone(), err.clone());
+            }
+        }
+        for (k_ws, path) in &app.inflight_diffs {
+            if k_ws == ws {
+                app.file_panel.inflight_diffs.insert(path.clone());
+            }
+        }
+        if app.last_changes_ws_key.as_deref() != Some(ws) {
+            app.last_changes_ws_key = Some(ws.to_owned());
+            app.file_panel.expanded_diff_files =
+                app.expanded_diff_files_by_ws.get(ws).cloned().unwrap_or_default();
+        }
+    } else {
+        app.last_changes_ws_key = None;
+        app.file_panel.expanded_diff_files.clear();
+    }
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "flat sequential event/action router kept together for readability"
@@ -49,6 +140,10 @@ pub use sidebar::{handle_header, handle_sidebar};
 pub fn sync_after_state_change(app: &mut DesktopApp) {
     let key = app.store.draft_key().map(str::to_owned);
     let draft_text = app.store.input_draft().text.clone();
+    let draft_restored = app.store.restore_draft_seq != app.last_restore_draft_seq;
+    if draft_restored {
+        app.last_restore_draft_seq = app.store.restore_draft_seq;
+    }
     if app.last_draft_key != key
         || (draft_text.is_empty() && !app.composer.input.text.is_empty() && !app.store.drafts.is_hydrated())
     {
@@ -56,10 +151,9 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.composer.input = TextEdit::new(draft_text);
         app.composer.suggestions_open = false;
         app.composer.suggestion_index = 0;
-    } else if app.store.drafts.is_hydrated()
-        && draft_text != app.composer.input.text
-        && !app.store.submission_state().can_submit
-        && app.composer.input.text.is_empty()
+    } else if app.composer.input.text.is_empty()
+        && !draft_text.is_empty()
+        && (draft_restored || (app.store.drafts.is_hydrated() && !app.store.submission_state().can_submit))
     {
         app.composer.input = TextEdit::new(draft_text);
     }
@@ -92,9 +186,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         && app.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == target_sid)
     {
         app.pending_branch_switch = None;
-        if let Some(bridge) = app.bridge.as_ref()
-            && !bridge.is_offline()
-        {
+        if let Some(bridge) = app.bridge.as_ref() {
             app.store.switch_branch(target_sid, entry_id, bridge);
         }
     }
@@ -102,21 +194,54 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     for (key, w, h, rgba) in std::mem::take(&mut app.store.decoded_image_queue) {
         app.pending_decode_keys.remove(&key);
         let px = Pixels::from_rgba(w, h, rgba);
-        if let Some(data_url) = key.strip_prefix("draft:") {
-            if app.image_lightbox.as_ref().is_some_and(|lb| lb.key == data_url)
+        if let Some(hex) = key.strip_prefix("draft-thumb:") {
+            if let Ok(hash) = u64::from_str_radix(hex, 16) {
+                insert_lru(
+                    &mut app.draft_thumb_pixels,
+                    &mut app.draft_thumb_pixels_order,
+                    hash,
+                    px,
+                    MAX_DRAFT_THUMB_PIXELS,
+                );
+            }
+        } else if let Some(sess_key) = key.strip_prefix("sess-inline:") {
+            insert_lru(
+                &mut app.session_images_pixels,
+                &mut app.session_images_pixels_order,
+                sess_key.to_owned(),
+                px,
+                MAX_SESSION_IMAGE_PIXELS,
+            );
+        } else if key.starts_with("draft-full:") || key.starts_with("sess-full:") {
+            if app.image_lightbox.as_ref().is_some_and(|lb| lb.key == key)
                 && let Some(lb) = app.image_lightbox.as_mut()
             {
                 lb.pixels = Some(px.clone());
             }
-            app.composer.decoded_images.insert(data_url.to_owned(), px);
-        } else if let Some(sess_key) = key.strip_prefix("sess:") {
-            if app.image_lightbox.as_ref().is_some_and(|lb| lb.key == sess_key)
-                && let Some(lb) = app.image_lightbox.as_mut()
-            {
-                lb.pixels = Some(px.clone());
-            }
-            app.session_images_pixels.insert(sess_key.to_owned(), px);
+            insert_lru(
+                &mut app.lightbox_pixels,
+                &mut app.lightbox_pixels_order,
+                key,
+                px,
+                MAX_LIGHTBOX_PIXELS,
+            );
         }
+    }
+    sync_active_draft_thumbnails(app);
+
+    if let Some(bootstrap) = app.store.sync.bootstrap.as_ref() {
+        let valid_ws_keys: BTreeSet<String> =
+            bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
+        let valid_sessions: BTreeSet<&str> =
+            bootstrap.sessions_by_workspace.values().flatten().map(|s| s.thread_id.as_str()).collect();
+        app.sidebar.expanded_workspaces.retain(|r| valid_ws_keys.contains(&workspace_key(r)));
+        app.inflight_diffs.retain(|(ws, _)| valid_ws_keys.contains(ws));
+        app.diff_errors.retain(|(ws, _), _| valid_ws_keys.contains(ws));
+        app.expanded_diff_files_by_ws.retain(|ws, _| valid_ws_keys.contains(ws));
+        app.session_images_pixels
+            .retain(|k, _| k.split_once('\0').is_some_and(|(s, _)| valid_sessions.contains(s)));
+        app.session_images_pixels_order
+            .retain(|k| k.split_once('\0').is_some_and(|(s, _)| valid_sessions.contains(s)));
     }
 
     if app.store.last_rewind_ok_seq > app.last_rewind_ok_seq {
@@ -154,39 +279,40 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
             app.settings.instructions_error = Some(err.clone());
         }
     }
-    if let Some(models) = app.store.discovered_models.take() {
-        if let Some(p) = app.settings.provider_editor.as_mut() {
-            p.fetching = false;
-            p.failure = None;
-        }
+    if let Some((pid, models)) = app.store.discovered_models.take()
+        && let Some(p) = app.settings.provider_editor.as_mut()
+        && p.provider_id.text.trim() == pid
+    {
+        p.fetching = false;
+        p.failure = None;
         if models.is_empty() {
-            if let Some(p) = app.settings.provider_editor.as_mut() {
-                p.failure = Some("未获取到任何模型。".to_owned());
-            }
+            p.failure = Some("未获取到任何模型。".to_owned());
         } else {
             app.settings.discovered_models = Some(models);
             app.settings.discovered_picked.clear();
             app.settings.sub_dialog_enter.restart();
         }
     }
-    if let Some(err) = app.store.discovered_models_error.take()
+    if let Some((pid, err)) = app.store.discovered_models_error.take()
         && let Some(p) = app.settings.provider_editor.as_mut()
+        && p.provider_id.text.trim() == pid
     {
         p.fetching = false;
         p.failure = Some(err);
     }
+    let mut needs_context_refresh = false;
     if app.store.provider_saved_seq > app.settings.last_provider_saved_seq {
         app.settings.last_provider_saved_seq = app.store.provider_saved_seq;
         app.settings.protocol_picker_open = false;
         app.settings.provider_editor = None;
-        refresh_context_preview(app);
+        needs_context_refresh = true;
     }
     if app.store.provider_removed_seq > app.settings.last_provider_removed_seq {
         app.settings.last_provider_removed_seq = app.store.provider_removed_seq;
         app.settings.provider_confirm_remove = None;
         app.settings.provider_editor = None;
         app.settings.protocol_picker_open = false;
-        refresh_context_preview(app);
+        needs_context_refresh = true;
     }
     if app.store.web_search_saved_seq > app.settings.last_web_search_saved_seq {
         app.settings.last_web_search_saved_seq = app.store.web_search_saved_seq;
@@ -194,19 +320,25 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.settings.web_search_saved_expires_at = None;
         app.settings.web_search_key = TextEdit::new("");
         app.settings.web_search_clear_key = false;
-        refresh_context_preview(app);
+        needs_context_refresh = true;
     }
     if app.store.mcp_saved_seq > app.settings.last_mcp_saved_seq {
         app.settings.last_mcp_saved_seq = app.store.mcp_saved_seq;
         app.settings.mcp_editor = None;
         app.settings.mcp_error = None;
-        refresh_context_preview(app);
+        needs_context_refresh = true;
     }
     if app.store.instructions_saved_seq > app.settings.last_instructions_saved_seq {
         app.settings.last_instructions_saved_seq = app.store.instructions_saved_seq;
-        app.settings.instructions_saving = false;
-        app.settings.instructions_saved = true;
-        app.settings.instructions_saved_timer = 2.4;
+        let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
+        if app.store.instructions_saved_target.as_ref() == Some(&current_inst_key) {
+            app.settings.instructions_saving = false;
+            app.settings.instructions_saved = true;
+            app.settings.instructions_saved_timer = 2.4;
+        }
+        needs_context_refresh = true;
+    }
+    if needs_context_refresh {
         refresh_context_preview(app);
     }
     if app.store.compaction_done_seq > app.right_rail.last_compaction_done_seq {
@@ -216,68 +348,46 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.right_rail.compact_confirming = false;
     }
     // Sync non-optimistic sidebar dialogs (close only when RPC succeeded).
-    if let Some(d) = app.rename_dialog.as_ref() {
-        let origin = origin_rename_session(&d.session_id);
-        if app.pending_rename_sid.as_deref() == Some(d.session_id.as_str())
-            && !app.store.pending_actions.contains(&crate::state::pending_key("session.rename", &origin))
-        {
-            app.pending_rename_sid = None;
-            if let Some(err) = app.store.action_errors.get(&origin) {
-                app.rename_dialog_error = Some(err.clone());
-            } else {
-                app.rename_dialog = None;
-                app.rename_dialog_error = None;
-            }
-        }
+    sync_dialog(
+        &mut app.rename_dialog,
+        &app.store,
+        "session.rename",
+        |d| origin_rename_session(&d.session_id),
+        |d| &mut d.pending,
+        |d| &mut d.error,
+    );
+    sync_dialog(
+        &mut app.delete_dialog,
+        &app.store,
+        "session.delete",
+        |d| origin_delete_session(&d.session_id),
+        |d| &mut d.pending,
+        |d| &mut d.error,
+    );
+    sync_dialog(
+        &mut app.remove_workspace_dialog,
+        &app.store,
+        "workspace.remove",
+        |d| origin_remove_workspace(&d.workspace.root),
+        |d| &mut d.pending,
+        |d| &mut d.error,
+    );
+
+    for (ws, path, err) in std::mem::take(&mut app.store.failed_diffs) {
+        let key = (workspace_key(&ws), normalize_path(&path));
+        app.inflight_diffs.remove(&key);
+        app.diff_errors.insert(key, err);
     }
-    if let Some(d) = app.delete_dialog.as_ref() {
-        let origin = origin_delete_session(&d.session_id);
-        if app.pending_delete_sid.as_deref() == Some(d.session_id.as_str())
-            && !app.store.pending_actions.contains(&crate::state::pending_key("session.delete", &origin))
-        {
-            app.pending_delete_sid = None;
-            if let Some(err) = app.store.action_errors.get(&origin) {
-                app.delete_dialog_error = Some(err.clone());
-            } else {
-                app.delete_dialog = None;
-                app.delete_dialog_error = None;
-            }
-        }
-    }
-    if let Some(ws) = app.remove_workspace_dialog.as_ref() {
-        let origin = origin_remove_workspace(&ws.root);
-        if app.pending_remove_ws.as_deref() == Some(ws.root.as_str())
-            && !app
-                .store
-                .pending_actions
-                .contains(&crate::state::pending_key("workspace.remove", &origin))
-        {
-            app.pending_remove_ws = None;
-            if let Some(err) = app.store.action_errors.get(&origin) {
-                app.remove_ws_dialog_error = Some(err.clone());
-            } else {
-                app.remove_workspace_dialog = None;
-                app.remove_ws_dialog_error = None;
-            }
-        }
-    }
-    if let Some(cwd) = active_changes_cwd(app) {
-        let cwd_key = workspace_key(&cwd);
-        for (ws, path, err) in std::mem::take(&mut app.store.failed_diffs) {
-            if workspace_key(&ws) == cwd_key {
-                app.file_panel.inflight_diffs.remove(&path);
-                app.file_panel.diff_errors.insert(path, err);
-            }
-        }
-        let changes = &app.store.workspace_changes;
-        app.file_panel.inflight_diffs.retain(|path| changes.cached_diff(&cwd, path, "").is_none());
-        app.file_panel.diff_errors.retain(|path, _| changes.cached_diff(&cwd, path, "").is_none());
-    } else {
-        app.store.failed_diffs.clear();
-    }
+    let changes = &app.store.workspace_changes;
+    app.inflight_diffs.retain(|(ws, path)| !changes.has_cached_diff_by_key(ws, path));
+    app.diff_errors.retain(|(ws, path), _| !changes.has_cached_diff_by_key(ws, path));
+    sync_active_workspace_diff_ui(app);
+
     let open_docs = &app.store.open_documents;
     let failed_docs = &app.store.failed_file_tabs;
     let tabs = &app.store.file_tabs.tabs;
+    let open_tab_ids: BTreeSet<String> = tabs.iter().map(|t| t.id().to_owned()).collect();
+    app.file_panel.prune_tabs(&open_tab_ids);
     for tab in tabs {
         if let FileTab::File { id, cwd, path, .. } = tab {
             let key = format!("{}\0{}", workspace_key(cwd), normalize_path(path));
@@ -340,21 +450,7 @@ pub(super) fn workspace_changes_version(app: &DesktopApp, ws: &str) -> String {
 
 /// Revalidates context preview in place for the active workspace without flickering capsules.
 pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
-    let Some(bridge) = app.bridge.as_ref() else {
-        return;
-    };
-    if bridge.is_offline() {
-        return;
-    }
-    if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-        let ws_key = workspace_key(&ws);
-        app.store.context_preview.retain(|k, _| k == &ws_key);
-        app.store.context_preview_errors.remove(&ws_key);
-        bridge.context_preview(ws);
-    } else {
-        app.store.context_preview.clear();
-        app.store.context_preview_errors.clear();
-    }
+    app.store.refresh_context_preview(app.bridge.as_ref());
 }
 
 /// Triggers a full resync (`Ctrl+R`, per `docs/decisions.md:17`).
@@ -365,12 +461,14 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.context_preview_errors.clear();
     app.store.session_context_requested.clear();
     app.store.failed_file_tabs.clear();
+    app.store.failed_session_images.clear();
+    app.store.pending_session_image_reads.clear();
+    app.inflight_diffs.clear();
+    app.diff_errors.clear();
     app.file_panel.inflight_diffs.clear();
     app.file_panel.diff_errors.clear();
     app.file_panel.tab_errors.clear();
-    if let Some(bridge) = app.bridge.as_ref()
-        && !bridge.is_offline()
-    {
+    if let Some(bridge) = app.bridge.as_ref() {
         app.store.resync(bridge);
     }
     ensure_data_loaded(app);
@@ -379,22 +477,29 @@ pub fn resync_all(app: &mut DesktopApp) {
 /// Ensures active tabs/panels lazily fetch missing backend data (changed files, diffs, files,
 /// skills, MCP servers, instructions, context preview, session context, and image thumbnails).
 pub fn ensure_data_loaded(app: &mut DesktopApp) {
-    let Some(bridge) = app.bridge.as_ref() else {
-        return;
-    };
-    if bridge.is_offline() {
+    if app.bridge.is_none() {
         return;
     }
+    ensure_images_and_session_context_loaded(app);
+    ensure_active_file_tab_loaded(app);
+    ensure_active_workspace_data_loaded(app);
+    sync_active_workspace_diff_ui(app);
+}
 
-    // Decode draft image thumbnails off the UI thread.
+fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
+    // Decode draft image thumbnails off the UI thread (keyed by compact content hash).
     let draft_images: Vec<String> =
         app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
     for data_url in draft_images {
-        let decode_key = format!("draft:{data_url}");
-        if !app.composer.decoded_images.contains_key(&data_url)
-            && !app.pending_decode_keys.contains(&decode_key)
+        let hash = image_content_hash(&data_url);
+        if let Some(px) = app.draft_thumb_pixels.get(&hash).cloned() {
+            app.composer.decoded_images.entry(data_url).or_insert(px);
+            continue;
+        }
+        let decode_key = format!("draft-thumb:{hash:016x}");
+        if app.pending_decode_keys.insert(decode_key.clone())
+            && let Some(bridge) = app.bridge.as_ref()
         {
-            app.pending_decode_keys.insert(decode_key.clone());
             bridge.decode_data_url_image_async(decode_key, data_url, 256);
         }
     }
@@ -407,14 +512,10 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
             for item in &turn.items {
                 match item {
                     HistoryItem::Message { images, .. } => {
-                        for img in images {
-                            needed_ids.push(img.id.clone());
-                        }
+                        needed_ids.extend(images.iter().map(|img| img.id.clone()));
                     }
                     HistoryItem::Tool { result: Some(res), .. } => {
-                        for img in &res.images {
-                            needed_ids.push(img.id.clone());
-                        }
+                        needed_ids.extend(res.images.iter().map(|img| img.id.clone()));
                     }
                     _ => {}
                 }
@@ -425,80 +526,128 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
             if app.session_images_pixels.contains_key(&sess_key) {
                 continue;
             }
-            if let Some(data_url) = app.store.session_images.get(&(sid.clone(), img_id.clone())).cloned() {
-                let decode_key = format!("sess:{sess_key}");
-                if !app.pending_decode_keys.contains(&decode_key) {
-                    app.pending_decode_keys.insert(decode_key.clone());
+            let img_key = (sid.clone(), img_id.clone());
+            if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
+                let decode_key = format!("sess-inline:{sess_key}");
+                if app.pending_decode_keys.insert(decode_key.clone())
+                    && let Some(bridge) = app.bridge.as_ref()
+                {
                     bridge.decode_data_url_image_async(decode_key, data_url, 1024);
                 }
-            } else if !app.store.failed_session_images.contains(&(sid.clone(), img_id.clone())) {
+            } else if !app.store.failed_session_images.contains(&img_key)
+                && app.store.pending_session_image_reads.insert(img_key)
+                && let Some(bridge) = app.bridge.as_ref()
+            {
                 bridge.session_image_read(sid.clone(), img_id);
             }
         }
-        if app.store.prefs.background_open && app.store.session_context_requested.insert(sid.clone()) {
+        if app.store.prefs.background_open
+            && app.store.session_context_requested.insert(sid.clone())
+            && let Some(bridge) = app.bridge.as_ref()
+        {
             bridge.inspect_session_context(sid);
         }
     }
 
-    if let Some(tab) = app.store.file_tabs.active_tab().cloned() {
-        match tab {
-            FileTab::Changes { cwd, focus_path, .. } => {
-                if app.store.workspace_changes.latest_changed_files(&cwd).is_none() {
-                    let seq = app.store.workspace_changes.begin_request();
-                    bridge.changed_files(cwd.clone(), String::new(), seq);
+    // If an open session-image lightbox just received its data_url, trigger crisp 1600px decode.
+    if let Some(lb) = app.image_lightbox.as_ref()
+        && let Some(sess_key) = lb.key.strip_prefix("sess-full:")
+        && !app.lightbox_pixels.contains_key(&lb.key)
+        && let Some((sid, img_id)) = sess_key.split_once('\0')
+        && let Some(data_url) = app.store.session_images.get(&(sid.to_owned(), img_id.to_owned())).cloned()
+        && app.pending_decode_keys.insert(lb.key.clone())
+        && let Some(bridge) = app.bridge.as_ref()
+    {
+        bridge.decode_data_url_image_async(lb.key.clone(), data_url, 1600);
+    }
+}
+
+fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
+    let Some(tab) = app.store.file_tabs.active_tab().cloned() else {
+        return;
+    };
+    match tab {
+        FileTab::Changes { cwd, focus_path, .. } => {
+            let ws_key = workspace_key(&cwd);
+            if app.store.workspace_changes.latest_changed_files(&cwd).is_none() {
+                let seq = app.store.workspace_changes.begin_request();
+                if let Some(bridge) = app.bridge.as_ref() {
+                    bridge.changed_files(cwd.clone(), seq);
                 }
-                if let Some(path) = focus_path {
-                    if app.file_panel.expanded_diff_files.is_empty() {
-                        app.file_panel.expanded_diff_files.insert(path.clone());
-                    }
-                    if app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none()
-                        && !app.file_panel.inflight_diffs.contains(&path)
-                        && !app.file_panel.diff_errors.contains_key(&path)
-                    {
-                        app.file_panel.inflight_diffs.insert(path.clone());
-                        let seq = app.store.workspace_changes.begin_request();
-                        bridge.file_diff(cwd, path, String::new(), seq);
+            }
+            if let Some(path) = focus_path {
+                let norm_path = normalize_path(&path);
+                let expanded_set = app.expanded_diff_files_by_ws.entry(ws_key.clone()).or_default();
+                if expanded_set.is_empty() {
+                    expanded_set.insert(path.clone());
+                    app.file_panel.expanded_diff_files.insert(path.clone());
+                }
+                let diff_key = (ws_key, norm_path);
+                if app.store.workspace_changes.cached_diff(&cwd, &path, "").is_none()
+                    && !app.inflight_diffs.contains(&diff_key)
+                    && !app.diff_errors.contains_key(&diff_key)
+                {
+                    app.inflight_diffs.insert(diff_key);
+                    let seq = app.store.workspace_changes.begin_request();
+                    if let Some(bridge) = app.bridge.as_ref() {
+                        bridge.file_diff(cwd, path, seq);
                     }
                 }
             }
-            FileTab::File { id, cwd, path, .. } => {
-                let norm = normalize_path(&path);
-                let doc_key = format!("{}\0{norm}", workspace_key(&cwd));
-                if !app.store.open_documents.contains_key(&doc_key)
-                    && !app.store.failed_file_tabs.contains_key(&doc_key)
-                    && !app.file_panel.loading_tabs.contains(&id)
-                {
-                    app.file_panel.loading_tabs.insert(id);
+        }
+        FileTab::File { id, cwd, path, .. } => {
+            let norm = normalize_path(&path);
+            let doc_key = format!("{}\0{norm}", workspace_key(&cwd));
+            if !app.store.open_documents.contains_key(&doc_key)
+                && !app.store.failed_file_tabs.contains_key(&doc_key)
+                && !app.file_panel.loading_tabs.contains(&id)
+            {
+                app.file_panel.loading_tabs.insert(id);
+                if let Some(bridge) = app.bridge.as_ref() {
                     bridge.read_text_file(cwd, norm);
                 }
             }
         }
     }
+}
 
-    if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-        let ws_key = workspace_key(&ws);
-        if (app.store.prefs.background_open || app.store.active_session_id().is_none())
-            && !app.store.context_preview.contains_key(&ws_key)
-            && !app.store.context_preview_errors.contains_key(&ws_key)
-        {
-            bridge.context_preview(ws.clone());
+fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
+    let Some(ws) = app.store.active_workspace().map(str::to_owned) else {
+        return;
+    };
+    let ws_key = workspace_key(&ws);
+    if (app.store.prefs.background_open || app.store.active_session_id().is_none())
+        && !app.store.context_preview.contains_key(&ws_key)
+        && !app.store.context_preview_errors.contains_key(&ws_key)
+    {
+        let seq = app.store.begin_context_preview(&ws);
+        if let Some(bridge) = app.bridge.as_ref() {
+            bridge.context_preview(ws.clone(), seq);
         }
-        let ver = workspace_changes_version(app, &ws);
-        let stale = app.store.changes_version_by_ws.get(&ws_key).map(String::as_str) != Some(ver.as_str());
-        if stale || app.store.workspace_changes.latest_changed_files(&ws).is_none() {
-            app.store.changes_version_by_ws.insert(ws_key, ver);
-            if stale {
-                app.file_panel.inflight_diffs.clear();
-                app.file_panel.diff_errors.clear();
-            }
-            let seq = app.store.workspace_changes.begin_request();
-            bridge.changed_files(ws.clone(), String::new(), seq);
-            if stale {
-                let expanded: Vec<String> = app.file_panel.expanded_diff_files.iter().cloned().collect();
-                for path in expanded {
-                    app.file_panel.inflight_diffs.insert(path.clone());
-                    let dseq = app.store.workspace_changes.begin_request();
-                    bridge.file_diff(ws.clone(), path, String::new(), dseq);
+    }
+    let ver = workspace_changes_version(app, &ws);
+    let stale = app.store.changes_version_by_ws.get(&ws_key).map(String::as_str) != Some(ver.as_str());
+    if stale || app.store.workspace_changes.latest_changed_files(&ws).is_none() {
+        app.store.changes_version_by_ws.insert(ws_key.clone(), ver);
+        if stale {
+            app.inflight_diffs.retain(|(k_ws, _)| k_ws != &ws_key);
+            app.diff_errors.retain(|(k_ws, _), _| k_ws != &ws_key);
+        }
+        let seq = app.store.workspace_changes.begin_request();
+        if let Some(bridge) = app.bridge.as_ref() {
+            bridge.changed_files(ws.clone(), seq);
+        }
+        if stale {
+            let expanded: Vec<String> = app
+                .expanded_diff_files_by_ws
+                .get(&ws_key)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
+            for path in expanded {
+                app.inflight_diffs.insert((ws_key.clone(), normalize_path(&path)));
+                let dseq = app.store.workspace_changes.begin_request();
+                if let Some(bridge) = app.bridge.as_ref() {
+                    bridge.file_diff(ws.clone(), path, dseq);
                 }
             }
         }
@@ -562,9 +711,6 @@ pub(super) fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSect
     let Some(bridge) = app.bridge.as_ref() else {
         return;
     };
-    if bridge.is_offline() {
-        return;
-    }
     match section {
         SettingsSection::Models => bridge.read_models(),
         SettingsSection::Mcp => {

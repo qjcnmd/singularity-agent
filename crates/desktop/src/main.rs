@@ -9,11 +9,12 @@ use desktop::ui::{
     DEFAULT_WIN_HEIGHT, DEFAULT_WIN_WIDTH, DesktopApp, MIN_WIN_HEIGHT, MIN_WIN_WIDTH, on_key, poll,
     root_view, setup,
 };
-use rune::{App, AppSpec, Tx};
+use rune::{App, AppSpec, PrewarmEffects, Tx};
 
 const SANS_STACK: &str = "Segoe UI Variable, Segoe UI, Noto Sans SC, Microsoft YaHei UI, sans-serif";
 const MONO_STACK: &str = "Cascadia Mono, Cascadia Code, Consolas, Menlo, monospace";
 
+#[cfg(any(debug_assertions, feature = "tooling"))]
 fn init_app() -> DesktopApp {
     let mut app = DesktopApp::new();
     match std::env::var("SINGULARITY_SCENE").as_deref() {
@@ -26,6 +27,11 @@ fn init_app() -> DesktopApp {
     app
 }
 
+#[cfg(not(any(debug_assertions, feature = "tooling")))]
+fn init_app() -> DesktopApp {
+    DesktopApp::new()
+}
+
 fn on_close(app: &mut DesktopApp, _tx: &mut Tx) {
     app.shutdown();
 }
@@ -35,6 +41,7 @@ fn on_quit(app: &mut DesktopApp, _tx: &mut Tx) {
 }
 
 fn main() {
+    desktop::state::init_local_utc_offset();
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     #[cfg(not(windows))]
@@ -75,7 +82,7 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new(APP_NAME, (DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT), init_app, root_view)
     })
-    .prewarm_effects(true)
+    .prewarm_effects(PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION)
     .on_close(on_close)
     .on_quit(on_quit)
     .run();

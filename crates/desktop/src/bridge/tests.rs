@@ -21,4 +21,6 @@ fn base64_and_data_url_roundtrip_and_reject_invalid() {
     assert!(decode_base64("ab$d").is_err());
     assert!(decode_data_url_bytes("not-a-url").is_err());
     assert!(decode_data_url_bytes("data:text/plain,hello").is_err());
+    assert!(decode_data_url_bytes("image/png;base64,Zm9v").is_err());
+    assert!(decode_data_url_bytes("data:;base64,Zm9v").is_err());
 }
