@@ -69,7 +69,7 @@ impl Skill {
             );
         }
         Ok(format!(
-            "<skill>\nName: {}\nPath: {display_path}\nBase directory: {}\nSkill instructions follow. Already loaded; do not call skill or read SKILL.md again to activate it. Resolve relative resources from the base directory using absolute tool paths.\n\n{content}\n</skill>",
+            "<skill>\nName: {}\nPath: {display_path}\nBase directory: {}\nFull skill instructions loaded below. Resolve relative resources from the base directory using absolute tool paths.\n\n{content}\n</skill>",
             self.name,
             crate::display_path(directory),
         ))
@@ -359,7 +359,7 @@ fn render_skill_catalog(entries: &[(&str, String)], desc_cap: usize) -> String {
     let mut out = String::with_capacity(224 + entries.len() * (desc_cap.min(64) + 24));
     out.push_str(
         "<available_skills>\n\
-         Skill index (metadata only, not instructions). When a skill matches the task, call the skill tool with its exact name to load full instructions, unless a <skill> block for it is already in context.",
+         Available skills (metadata only). Call the skill tool with a skill's exact name to load its full instructions.",
     );
     for (name, description) in entries {
         out.push_str("\n- ");

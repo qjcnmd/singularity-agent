@@ -40,16 +40,16 @@ impl QuestionArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::AskUserQuestion.as_str().to_string(),
-        description: "Ask the user for missing information or a decision that genuinely requires their input. Execution pauses until the user submits answers or stops the task. Ask concise, self-contained questions; options are optional and users can always enter custom text (do not add a manual \"Other\" option). Put a recommended option first and label it when useful. Use multiSelect for choices that can coexist. Do not use this tool for facts you can inspect yourself or routine implementation decisions. An answer with skipped: true means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission or agreement.".to_string(),
+        description: "Pause and ask the user for missing information or a decision. Options are optional (the UI always allows custom text); use multiSelect when choices can coexist. A skipped: true answer means the user skipped that question.".to_string(),
         parameters_schema: json!({
             "type": "object", "additionalProperties": false, "required": ["questions"],
             "properties": { "questions": { "type": "array", "minItems": 1, "items": {
                 "type": "object", "additionalProperties": false, "required": ["id", "question"],
                 "properties": {
-                    "id": {"type": "string", "description": "Unique identifier within this request"},
-                    "question": {"type": "string", "description": "Concise, self-contained question for the user"},
-                    "multiSelect": {"type": "boolean", "default": false, "description": "Allow selecting multiple options when choices can coexist"},
-                    "options": {"type": "array", "description": "Optional choices (users can always enter custom text)", "items": {
+                    "id": {"type": "string", "description": "Unique ID in this request"},
+                    "question": {"type": "string", "description": "Question text"},
+                    "multiSelect": {"type": "boolean", "default": false, "description": "Allow multiple selections"},
+                    "options": {"type": "array", "description": "Optional choices", "items": {
                         "type": "object", "additionalProperties": false, "required": ["label"],
                         "properties": {"label": {"type": "string"}, "description": {"type": "string"}}
                     }}

@@ -91,7 +91,10 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     ))
     .await;
     assert!(!exit_exec.is_error(), "background launch failed: {}", exit_exec.content());
-    assert!(exit_exec.yielded_to_background());
+    assert!(
+        !exit_exec.yielded_to_background(),
+        "intentional yield_time_ms=0 must not trip unexpected-yield barrier"
+    );
     let exit_id = exit_exec
         .display()
         .and_then(|d| d.background_task_id.clone())

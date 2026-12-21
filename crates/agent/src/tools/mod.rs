@@ -1,4 +1,5 @@
 mod bash;
+mod code_exec;
 mod edit;
 mod file_ops;
 mod glob;

@@ -109,6 +109,18 @@ uuid = { version = "1.11", features = ["v4"] }
 windows = { version = "0.62", features = ["Win32_System_Threading"] }
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

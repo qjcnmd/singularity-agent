@@ -23,7 +23,7 @@ impl Drop for TestDir {
 #[test]
 fn capture_state_short_header_oversized_line_preserves_head_tail_and_spill() {
     let dir = TestDir::new("p17-capture-20k");
-    let huge_body = format!("HEAD_20K_{}_TAIL_20K", "中".repeat(7_000));
+    let huge_body = format!("HEAD_20K_{}_TAIL_20K", "中".repeat(9_000));
     let raw = format!("{{\n  \"docid\": \"d1\",\n  \"text\": \"{huge_body}\"\n}}\n");
 
     let mut cap = CaptureState::new(dir.0.clone());

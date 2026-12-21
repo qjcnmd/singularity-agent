@@ -4,7 +4,7 @@ use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use model::Message;
@@ -17,12 +17,6 @@ use crate::session::{SessionData, SessionEntry};
 const MAX_EDIT_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const COMPACT_FUZZY_DIFF_LINES: usize = 12;
 const COMPACT_FUZZY_DIFF_BYTES: usize = 4 * 1024;
-const MAX_SNAPSHOT_FILES: usize = 24;
-const MAX_SNAPSHOT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-pub(super) const MAX_SINGLE_SNAPSHOT_BYTES: usize = 256 * 1024;
-const REREAD_DIFF_MAX_BYTES: usize = 8 * 1024;
-const REREAD_DIFF_MIN_FILE_LINES: usize = 20;
-const REREAD_DIFF_MAX_RATIO_PCT: usize = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -39,15 +33,6 @@ impl FileStamp {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TrackedFile {
-    stamp: FileStamp,
-    read_stamp: Option<FileStamp>,
-    spans: Vec<(usize, usize)>,
-    last_read_text: Option<Arc<str>>,
-    snapshot_seq: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileTrackStatus {
     Untracked,
@@ -56,197 +41,26 @@ pub(crate) enum FileTrackStatus {
 }
 
 #[derive(Debug, Default)]
-struct TrackerState {
-    files: BTreeMap<String, TrackedFile>,
-    next_seq: u64,
-}
-
-impl TrackerState {
-    fn entry_mut(&mut self, key: String, stamp: FileStamp) -> &mut TrackedFile {
-        let entry = self.files.entry(key).or_insert_with(|| TrackedFile {
-            stamp,
-            read_stamp: None,
-            spans: Vec::new(),
-            last_read_text: None,
-            snapshot_seq: 0,
-        });
-        entry.stamp = stamp;
-        entry
-    }
-
-    fn evict_snapshots(&mut self) {
-        let (mut count, mut bytes) = self
-            .files
-            .values()
-            .filter_map(|t| t.last_read_text.as_ref())
-            .fold((0usize, 0usize), |(c, b), t| (c + 1, b + t.len()));
-        let within_cap = |c, b| c <= MAX_SNAPSHOT_FILES && b <= MAX_SNAPSHOT_TOTAL_BYTES;
-        if within_cap(count, bytes) {
-            return;
-        }
-        let mut snaps: Vec<(String, u64, usize)> = self
-            .files
-            .iter()
-            .filter_map(|(k, v)| v.last_read_text.as_ref().map(|t| (k.clone(), v.snapshot_seq, t.len())))
-            .collect();
-        snaps.sort_by_key(|(_, seq, _)| *seq);
-        for (key, _, len) in snaps {
-            if within_cap(count, bytes) {
-                break;
-            }
-            if let Some(entry) = self.files.get_mut(&key) {
-                entry.last_read_text = None;
-            }
-            count = count.saturating_sub(1);
-            bytes = bytes.saturating_sub(len);
-        }
-    }
-}
-
-#[derive(Debug, Default)]
 pub struct FileReadTracker {
-    state: Mutex<TrackerState>,
+    files: Mutex<BTreeMap<String, FileStamp>>,
 }
 
 impl FileReadTracker {
     pub(crate) fn record_metadata(&self, key: String, metadata: &std::fs::Metadata) {
-        let stamp = FileStamp::from_metadata(metadata);
-        let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        state.entry_mut(key, stamp);
-    }
-
-    /// Update the disk stamp after an edit/write and invalidate verbatim read spans
-    /// (preventing false "Already in context" on same-tick NTFS edits) while keeping
-    /// `last_read_text` intact for compact diff-on-reread.
-    pub(crate) fn record_edit(&self, key: String, metadata: &std::fs::Metadata) {
-        let stamp = FileStamp::from_metadata(metadata);
-        let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        let entry = state.entry_mut(key, stamp);
-        entry.read_stamp = None;
-        entry.spans.clear();
-    }
-
-    fn record_snapshot(
-        &self,
-        key: String,
-        metadata: &std::fs::Metadata,
-        span: Option<(usize, usize)>,
-        full_text: Option<String>,
-    ) {
-        let stamp = FileStamp::from_metadata(metadata);
-        let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        state.next_seq = state.next_seq.saturating_add(1);
-        let seq = state.next_seq;
-        let entry = state.entry_mut(key, stamp);
-        match span {
-            Some((start_line, end_line)) => {
-                if entry.read_stamp != Some(stamp) {
-                    entry.read_stamp = Some(stamp);
-                    entry.spans.clear();
-                }
-                if !entry.spans.iter().any(|&(s, e)| s <= start_line && end_line <= e) {
-                    entry.spans.push((start_line, end_line));
-                }
-            }
-            None => {
-                entry.read_stamp = Some(stamp);
-                entry.spans.clear();
-            }
-        }
-        if let Some(text) = full_text
-            && text.len() <= MAX_SINGLE_SNAPSHOT_BYTES
-        {
-            entry.last_read_text = Some(Arc::from(text));
-            entry.snapshot_seq = seq;
-            state.evict_snapshots();
-        }
-    }
-
-    pub(crate) fn record_read_span_and_snapshot(
-        &self,
-        key: String,
-        metadata: &std::fs::Metadata,
-        start_line: usize,
-        end_line: usize,
-        full_text: Option<String>,
-    ) {
-        self.record_snapshot(key, metadata, Some((start_line, end_line)), full_text);
-    }
-
-    /// Record updated snapshot after serving a compact re-read diff, clearing verbatim
-    /// `spans` so an explicit `read(path, offset=1)` escape-hatch call always returns full text.
-    pub(crate) fn record_reread_diff_snapshot(
-        &self,
-        key: String,
-        metadata: &std::fs::Metadata,
-        full_text: Option<String>,
-    ) {
-        self.record_snapshot(key, metadata, None, full_text);
-    }
-
-    pub(crate) fn is_span_in_context(
-        &self,
-        key: &str,
-        metadata: &std::fs::Metadata,
-        start_line: usize,
-        end_line: usize,
-    ) -> bool {
-        let stamp = FileStamp::from_metadata(metadata);
-        self.state
+        self.files
             .lock()
             .expect("file read tracker lock poisoned")
-            .files
-            .get(key)
-            .is_some_and(|tracked| {
-                tracked.read_stamp == Some(stamp)
-                    && tracked.spans.iter().any(|&(s, e)| s <= start_line && end_line <= e)
-            })
-    }
-
-    /// Returns a compact numbered diff when a previously full-read file has changed on disk
-    /// and the diff is `< 30%` of current lines (and `< 8 KB`, `>= 1` hunk).
-    pub(crate) fn try_reread_diff(
-        &self,
-        key: &str,
-        metadata: &std::fs::Metadata,
-        current_text: &str,
-    ) -> Option<String> {
-        let stamp = FileStamp::from_metadata(metadata);
-        let previous = {
-            let state = self.state.lock().expect("file read tracker lock poisoned");
-            let tracked = state.files.get(key)?;
-            if tracked.read_stamp == Some(stamp) {
-                return None;
-            }
-            tracked.last_read_text.as_ref().map(Arc::clone)?
-        };
-        format_compact_reread_diff(&previous, current_text)
+            .insert(key, FileStamp::from_metadata(metadata));
     }
 
     pub(crate) fn check_status(&self, key: &str, metadata: &std::fs::Metadata) -> FileTrackStatus {
-        let recorded = self
-            .state
-            .lock()
-            .expect("file read tracker lock poisoned")
-            .files
-            .get(key)
-            .map(|entry| entry.stamp);
+        let recorded = self.files.lock().expect("file read tracker lock poisoned").get(key).copied();
         match recorded {
             None => FileTrackStatus::Untracked,
             Some(previous) if previous != FileStamp::from_metadata(metadata) => {
                 FileTrackStatus::ChangedOnDisk
             }
             Some(_) => FileTrackStatus::Unchanged,
-        }
-    }
-
-    /// Clear cached read spans & snapshots (dedup/diff cache) while preserving disk stamps so
-    /// unchanged files do not trigger false "read first" errors after pruning/compaction.
-    pub(crate) fn clear(&self) {
-        for tracked in self.state.lock().expect("file read tracker lock poisoned").files.values_mut() {
-            tracked.spans.clear();
-            tracked.read_stamp = None;
-            tracked.last_read_text = None;
         }
     }
 
@@ -309,77 +123,10 @@ impl FileReadTracker {
             let Ok(canonical) = path.canonicalize() else {
                 continue;
             };
-            hydrated_files.insert(
-                app_core::workspace_key(&canonical),
-                TrackedFile {
-                    stamp: FileStamp::from_metadata(&meta),
-                    read_stamp: None,
-                    spans: Vec::new(),
-                    last_read_text: None,
-                    snapshot_seq: 0,
-                },
-            );
+            hydrated_files.insert(app_core::workspace_key(&canonical), FileStamp::from_metadata(&meta));
         }
-        let mut state = self.state.lock().expect("file read tracker lock poisoned");
-        state.files = hydrated_files;
+        *self.files.lock().expect("file read tracker lock poisoned") = hydrated_files;
     }
-}
-
-fn format_compact_reread_diff(previous: &str, current: &str) -> Option<String> {
-    let prev = normalize_line_endings(previous);
-    let curr = normalize_line_endings(current);
-    if prev == curr {
-        return None;
-    }
-    let total_curr_lines = curr.lines().count();
-    if total_curr_lines < REREAD_DIFF_MIN_FILE_LINES {
-        return None;
-    }
-    let diff = TextDiff::from_lines(&*prev, &*curr);
-    let groups = diff.grouped_ops(2);
-    if groups.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    let mut rendered_lines = 0usize;
-    let mut changed_lines = 0usize;
-    for (gi, group) in groups.iter().enumerate() {
-        if gi > 0 {
-            out.push_str("...\n");
-            rendered_lines += 1;
-        }
-        for op in group {
-            for change in diff.iter_changes(op) {
-                let text = change.value().trim_end_matches('\n');
-                match change.tag() {
-                    ChangeTag::Equal => {
-                        let ln = change.new_index().map_or(0, |i| i + 1);
-                        let _ = writeln!(out, "{ln}|  {text}");
-                    }
-                    ChangeTag::Insert => {
-                        changed_lines += 1;
-                        let ln = change.new_index().map_or(0, |i| i + 1);
-                        let _ = writeln!(out, "{ln}| +{text}");
-                    }
-                    ChangeTag::Delete => {
-                        changed_lines += 1;
-                        let _ = writeln!(out, "   -{text}");
-                    }
-                }
-                rendered_lines += 1;
-                if out.len() >= REREAD_DIFF_MAX_BYTES {
-                    return None;
-                }
-            }
-        }
-    }
-    if changed_lines == 0 {
-        return None;
-    }
-    if rendered_lines.saturating_mul(100) >= total_curr_lines.saturating_mul(REREAD_DIFF_MAX_RATIO_PCT) {
-        return None;
-    }
-    Some(out.trim_end_matches('\n').to_owned())
 }
 
 pub(super) fn resolve_tool_path(cwd: &Path, raw: &str) -> PathBuf {

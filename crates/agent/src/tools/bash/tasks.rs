@@ -402,8 +402,12 @@ impl BashTasks {
             .await
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
-        result.append_content("\n\nThe command continues in the background. Completion delivers its status and final output automatically via <background-task>. Continue independent work, or give a brief status note and end your turn to resume on completion. Do not poll, sleep, or repeatedly read its log; use bash with task_action=\"output\" only when current output helps you act now.");
-        let result = result.with_background_yield();
+        result.append_content("\n\nRunning in the background; completion arrives via <background-task>. End your turn or continue independent work, and use task_action=\"output\" only if you need live output now.");
+        let result = if yield_ms > 0 {
+            result.with_background_yield()
+        } else {
+            result
+        };
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             Box::pin(manager.run_background(entry, guard, process)).await;

@@ -233,6 +233,7 @@ impl McpActor {
             let done = closed.clone().drop_guard();
             let signal = cancel.clone();
             let server = config.clone();
+            let reconnect = requests.clone();
             self.workers.spawn(async move {
                 let _done = done;
                 let ready = signal
@@ -243,7 +244,7 @@ impl McpActor {
                     })
                     .await;
                 if ready.is_some() {
-                    connection_worker(key.server_id, cwd, server, inbox, status_tx, signal).await;
+                    connection_worker(key.server_id, cwd, server, inbox, reconnect, status_tx, signal).await;
                 }
             });
             Slot {
@@ -301,6 +302,7 @@ async fn connection_worker(
     cwd: PathBuf,
     config: ServerConfig,
     mut inbox: mpsc::UnboundedReceiver<(CancellationToken, oneshot::Sender<McpServerDiscovery>)>,
+    reconnect: crate::result::ReconnectSender,
     status: watch::Sender<Status>,
     cancel: CancellationToken,
 ) {
@@ -346,7 +348,7 @@ async fn connection_worker(
                 if result.is_err() && !keep_live {
                     close(connection.take()).await;
                 }
-                let (server, current) = discovery_result(id.clone(), &connection, result);
+                let (server, current) = discovery_result(id.clone(), &connection, &reconnect, result);
                 if !keep_live {
                     settled = current;
                     status.send_replace(settled.clone());
@@ -385,6 +387,7 @@ async fn discover(
 fn discovery_result(
     id: String,
     connection: &Option<Arc<Connection>>,
+    reconnect: &crate::result::ReconnectSender,
     result: Result<Vec<rmcp::model::Tool>, McpError>,
 ) -> (McpServerDiscovery, Status) {
     match result {
@@ -397,14 +400,19 @@ fn discovery_result(
                     description: tool.description.as_deref().unwrap_or_default().into(),
                 })
                 .collect();
+            let shared_connection = Arc::new(std::sync::Mutex::new(Arc::clone(connection)));
             let tools = listed
                 .into_iter()
                 .map(|tool| {
+                    let read_only =
+                        tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false);
                     McpTool::new(
                         tool.name.into_owned(),
                         tool.description.map(String::from).unwrap_or_default(),
                         tool.input_schema,
-                        Arc::clone(connection),
+                        read_only,
+                        Arc::clone(&shared_connection),
+                        reconnect.clone(),
                     )
                 })
                 .collect();

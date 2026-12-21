@@ -890,3 +890,112 @@ fn session_store_image_data_round_trip() {
     store.delete(&sid_str).expect("delete session");
     assert_eq!(count(by_img, [&sid_str, &image_id]), 0);
 }
+
+#[test]
+fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
+    let (_tmp, _store, _sid, mut mgr) = open_test_session("idle-200k-skill");
+    // Append a large /skill user prompt block matching the real two-block injection format.
+    let skill_block =
+        format!("<skill>\nName: demo\nPath: /skills/demo/SKILL.md\n\n{}\n</skill>", "s".repeat(4_000));
+    assert_eq!(app_core::skills::parse_injected_skill_name(&skill_block), Some("demo"));
+    mgr.append_message_with_id(
+        "u_skill",
+        Message::User {
+            content: vec![ContentBlock::text("run demo"), ContentBlock::text(skill_block)],
+        },
+        None,
+        None,
+    )
+    .expect("append user skill");
+    // Append a skill tool call + large result and a read tool call + large result.
+    let skill_call = ContentBlock::ToolCall(ModelToolCall {
+        tool_call_id: "c_skill".into(),
+        tool_name: "skill".into(),
+        arguments: json!({ "name": "demo" }),
+        metadata: None,
+    });
+    mgr.append_message_with_id(
+        "a_old",
+        Message::Assistant {
+            content: vec![skill_call, read_tool_call("c_read_old", "old.rs")],
+            provider_metadata: None,
+        },
+        None,
+        None,
+    )
+    .expect("append old calls");
+    mgr.append_message_with_id("tr_skill", tool_result_msg("c_skill", "k".repeat(4_000), false), None, None)
+        .expect("append skill result");
+    mgr.append_message_with_id(
+        "tr_read_old",
+        tool_result_msg("c_read_old", "r".repeat(4_000), false),
+        None,
+        None,
+    )
+    .expect("append old read result");
+    // Append 5 recent tool results so old entries fall outside the recent-5 protection window.
+    let recent_calls: Vec<ContentBlock> =
+        (0..5).map(|i| read_tool_call(&format!("c_rec_{i}"), &format!("r_{i}.rs"))).collect();
+    mgr.append_message_with_id(
+        "a_rec",
+        Message::Assistant {
+            content: recent_calls,
+            provider_metadata: None,
+        },
+        None,
+        None,
+    )
+    .expect("append recent calls");
+    for i in 0..5 {
+        mgr.append_message_with_id(
+            &format!("tr_rec_{i}"),
+            tool_result_msg(&format!("c_rec_{i}"), "recent".into(), false),
+            None,
+            None,
+        )
+        .expect("append recent result");
+    }
+
+    let make_obs = |input_tokens: u64| super::RequestObservation {
+        purpose: super::RequestPurpose::Generation,
+        provider: "p".into(),
+        model: "m".into(),
+        status: super::ProviderAttemptStatus::Ok,
+        ttft_ms: None,
+        decode_ms: Some(10),
+        usage: Some(model::ModelUsage {
+            input_tokens,
+            output_tokens: 100,
+            total_tokens: input_tokens + 100,
+            cached_input_tokens: None,
+        }),
+        definition_tokens: None,
+    };
+
+    // Far future timestamp ensures the 10-minute idle cold check passes.
+    let far_future = "2099-01-01T00:00:00.000Z";
+
+    // Below 200k tokens: idle clearing must NOT trigger.
+    mgr.append_message_with_id(
+        "a_done_low",
+        Message::assistant("done low".to_string(), String::new(), Vec::new(), None),
+        Some(make_obs(150_000)),
+        None,
+    )
+    .expect("append low-usage assistant");
+    assert!(
+        clearing::select_idle_clearable_entry_ids(mgr.data(), far_future).is_empty(),
+        "idle clearing must stay off below 200k context tokens"
+    );
+
+    // At >= 200k tokens: idle clearing clears old large read result while preserving skill tool & /skill user block.
+    mgr.append_message_with_id(
+        "a_done_high",
+        Message::assistant("done high".to_string(), String::new(), Vec::new(), None),
+        Some(make_obs(210_000)),
+        None,
+    )
+    .expect("append high-usage assistant");
+    let cleared = clearing::select_idle_clearable_entry_ids(mgr.data(), far_future);
+    assert_eq!(cleared, vec!["tr_read_old".to_string()]);
+}

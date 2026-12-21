@@ -174,6 +174,9 @@ impl Agent {
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
+        const MAX_LENGTH_CONTINUATIONS: usize = 3;
+        let mut consecutive_length_truncations = 0usize;
+
         loop {
             self.drain_inputs(on_event, cancellation).await?;
             let request::GeneratedResponse {
@@ -218,12 +221,25 @@ impl Agent {
                 )
                 .await?;
             }
-            if length_truncated {
-                return Err(AgentError::OutputTruncated);
-            }
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
+            if length_truncated {
+                consecutive_length_truncations += 1;
+                if consecutive_length_truncations > MAX_LENGTH_CONTINUATIONS {
+                    return Err(AgentError::OutputTruncated);
+                }
+                if !has_tool_calls && self.inbox.is_empty() {
+                    let message = Message::Notification {
+                        content: vec![model::ContentBlock::text(
+                            "Output token limit reached before finishing the previous response. Continue directly from where you stopped.",
+                        )],
+                    };
+                    self.append_message(&uuid::Uuid::now_v7().to_string(), message, None, &[], false).await?;
+                }
+                continue;
+            }
+            consecutive_length_truncations = 0;
             if !has_tool_calls && self.inbox.is_empty() {
                 return Ok(());
             }

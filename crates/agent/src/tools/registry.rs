@@ -12,6 +12,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::bash;
+use super::code_exec;
 use super::edit;
 use super::glob;
 use super::grep;
@@ -24,10 +25,10 @@ use super::write;
 
 pub(crate) const DEFAULT_MAX_LINES: usize = 2000;
 pub(crate) const DEFAULT_MAX_BYTES: usize = 50 * 1024;
-pub(crate) const COMMAND_MAX_LINES: usize = 400;
+pub(crate) const COMMAND_MAX_LINES: usize = 1000;
 pub(crate) const COMMAND_MAX_BYTES: usize = 24 * 1024;
-pub(crate) const COMMAND_MODEL_MAX_LINES: usize = 250;
-pub(crate) const COMMAND_MODEL_MAX_BYTES: usize = 16 * 1024;
+pub(crate) const COMMAND_MODEL_MAX_LINES: usize = 1000;
+pub(crate) const COMMAND_MODEL_MAX_BYTES: usize = 24 * 1024;
 pub(crate) const WEB_MAX_LINES: usize = 800;
 pub(crate) const WEB_MAX_BYTES: usize = 32 * 1024;
 
@@ -113,11 +114,6 @@ impl ToolExecution {
         self
     }
 
-    pub(crate) fn with_display_box(mut self, display: Option<Box<ToolDisplay>>) -> Self {
-        self.display = display;
-        self
-    }
-
     pub(crate) fn with_spill_path(mut self, spill_path: Option<String>) -> Self {
         self.set_spill_path(spill_path);
         self
@@ -190,16 +186,16 @@ impl ToolExecution {
         self.display.as_deref()
     }
 
-    pub(crate) fn take_display(&mut self) -> Option<Box<ToolDisplay>> {
-        self.display.take()
-    }
-
     pub(crate) fn into_display_or_content(self) -> String {
         self.display.map_or(self.content, |display| display.output)
     }
 
     pub(crate) fn images(&self) -> &[crate::image::InputImage] {
         &self.images
+    }
+
+    pub(crate) fn take_images(&mut self) -> Vec<crate::image::InputImage> {
+        std::mem::take(&mut self.images)
     }
 
     pub(crate) fn is_error(&self) -> bool {
@@ -250,6 +246,7 @@ impl ToolExecution {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ToolContext {
     pub cwd: std::path::PathBuf,
     pub output_directory: std::path::PathBuf,
@@ -271,6 +268,19 @@ pub(crate) enum ToolConcurrency {
 impl ToolConcurrency {
     pub(crate) const fn is_read_only(&self) -> bool {
         matches!(self, Self::Parallel | Self::PathRead(_) | Self::WorkspaceRead)
+    }
+
+    pub(crate) fn is_compatible_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::GlobalBarrier, _) | (_, Self::GlobalBarrier) => false,
+            (Self::Parallel, _) | (_, Self::Parallel) => true,
+            (Self::Serial, Self::Serial) => false,
+            (Self::Serial, _) | (_, Self::Serial) => true,
+            (Self::PathWrite(pa), Self::PathWrite(pb)) => pa != pb,
+            (Self::PathWrite(pw), Self::PathRead(pr)) | (Self::PathRead(pr), Self::PathWrite(pw)) => pw != pr,
+            (Self::PathWrite(_), Self::WorkspaceRead) | (Self::WorkspaceRead, Self::PathWrite(_)) => false,
+            (Self::PathRead(_) | Self::WorkspaceRead, Self::PathRead(_) | Self::WorkspaceRead) => true,
+        }
     }
 }
 
@@ -326,6 +336,7 @@ pub(crate) enum WorkerTool {
     Skill(skill::SkillArgs, Arc<SkillCatalog>),
     Todo(todo::TodoArgs),
     Bash(bash::BashCommand),
+    CodeExec(code_exec::CodeExecArgs, Arc<ToolRegistrySnapshot>),
     McpSchema(Vec<McpTool>),
     Mcp(McpTool, serde_json::Map<String, Value>),
     WebSearch(web::WebSearchArgs, Arc<model::WebSearchAccess>),
@@ -350,7 +361,7 @@ impl DispatchedTool {
 }
 
 impl WorkerTool {
-    fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
+    pub(super) fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
         match self {
             Self::Read(args) => {
                 let joined = super::file_ops::resolve_tool_path(cwd, &args.path);
@@ -367,8 +378,11 @@ impl WorkerTool {
             Self::Skill(_, _) | Self::McpSchema(_) | Self::WebSearch(_, _) | Self::WebFetch(_, _) => {
                 ToolConcurrency::Parallel
             }
-            Self::Bash(bash::BashCommand::ListTasks) => ToolConcurrency::Parallel,
-            Self::Bash(_) | Self::Mcp(_, _) => ToolConcurrency::GlobalBarrier,
+            Self::Bash(bash::BashCommand::ListTasks | bash::BashCommand::TaskOutput { .. }) => {
+                ToolConcurrency::Parallel
+            }
+            Self::Mcp(tool, _) if tool.read_only => ToolConcurrency::Parallel,
+            Self::Bash(_) | Self::CodeExec(_, _) | Self::Mcp(_, _) => ToolConcurrency::GlobalBarrier,
         }
     }
 
@@ -400,6 +414,16 @@ impl WorkerTool {
             Self::Bash(args) => {
                 return Box::pin(bash_tasks.execute(args, cwd, output_directory, signal, on_update)).await;
             }
+            Self::CodeExec(args, registry) => {
+                let inner_ctx = ToolContext {
+                    cwd,
+                    output_directory,
+                    signal,
+                    bash_tasks,
+                    file_reads,
+                };
+                return Box::pin(code_exec::execute(args, registry, inner_ctx, on_update)).await;
+            }
             Self::Read(args) => BlockingTool::Read(args),
             Self::Grep(args) => BlockingTool::Grep(args),
             Self::Glob(args) => BlockingTool::Glob(args),
@@ -423,6 +447,7 @@ pub(crate) const ABORTED_MESSAGE: &str = "Operation aborted";
 pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
     match tool {
         BuiltinToolName::Bash => bash::spec(),
+        BuiltinToolName::CodeExec => code_exec::spec(),
         BuiltinToolName::Read => read::spec(),
         BuiltinToolName::Grep => grep::spec(),
         BuiltinToolName::Glob => glob::spec(),
@@ -449,6 +474,7 @@ pub(crate) enum BuiltinToolGroup {
 pub(crate) const fn tool_group(tool: BuiltinToolName) -> BuiltinToolGroup {
     match tool {
         BuiltinToolName::Bash
+        | BuiltinToolName::CodeExec
         | BuiltinToolName::Read
         | BuiltinToolName::Grep
         | BuiltinToolName::Glob
@@ -512,6 +538,24 @@ impl ToolRegistrySnapshot {
             .collect()
     }
 
+    pub(super) fn scriptable_tool_names(&self) -> Vec<&'static str> {
+        BuiltinToolName::ALL
+            .iter()
+            .copied()
+            .filter(|&tool| {
+                self.is_enabled(tool)
+                    && !matches!(
+                        tool,
+                        BuiltinToolName::CodeExec
+                            | BuiltinToolName::AskUserQuestion
+                            | BuiltinToolName::Todo
+                            | BuiltinToolName::Skill
+                    )
+            })
+            .map(BuiltinToolName::as_str)
+            .collect()
+    }
+
     pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<DispatchedTool, ToolExecution> {
         let unknown = || error_result(format!("tool execution failed: unknown tool: {name}"));
         let tool_name = BuiltinToolName::from_name(name).ok_or_else(unknown)?;
@@ -522,6 +566,15 @@ impl ToolRegistrySnapshot {
             BuiltinToolName::Bash => deserialize_args_or_error::<bash::BashArgs>(args)?
                 .validate()
                 .map(|args| DispatchedTool::Worker(WorkerTool::Bash(args))),
+            BuiltinToolName::CodeExec => {
+                let parsed = deserialize_args_or_error::<code_exec::CodeExecArgs>(args)?.validate()?;
+                let mut inner_registry = self.clone();
+                inner_registry.enabled_static.remove(&BuiltinToolName::CodeExec);
+                inner_registry.enabled_static.remove(&BuiltinToolName::AskUserQuestion);
+                inner_registry.enabled_static.remove(&BuiltinToolName::Todo);
+                inner_registry.skills = None;
+                Ok(DispatchedTool::Worker(WorkerTool::CodeExec(parsed, Arc::new(inner_registry))))
+            }
             BuiltinToolName::Read => {
                 deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::Read(args)))
             }

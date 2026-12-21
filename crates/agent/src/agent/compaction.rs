@@ -141,7 +141,7 @@ impl RequestContext {
             })
             .await?;
         if let Some(summary) = idle_cleared {
-            self.invalidate_context(true);
+            self.invalidate_context();
             on_event(AgentEvent::ContextUsageReset { summary });
         }
         if !has_prefix {
@@ -295,7 +295,7 @@ impl RequestContext {
 
         let outcome = match step_result {
             Ok((summary, committed_entry, summary_snapshot)) => {
-                self.invalidate_context(true);
+                self.invalidate_context();
                 on_event(AgentEvent::TurnCommitted {
                     entry: Box::new(committed_entry),
                     summary: Some(summary_snapshot),

@@ -10,7 +10,7 @@ export type BackgroundTaskUpdate = { phase: SessionPhase, task: VisibleBackgroun
 
 export type BranchInfo = { index: number, total: number, siblingEntryIds: Array<string>, };
 
-export type BuiltinToolName = "bash" | "read" | "grep" | "glob" | "edit" | "write" | "todo" | "ask_user_question" | "skill" | "web_search" | "web_fetch" | "mcp_schema" | "mcp_call";
+export type BuiltinToolName = "bash" | "code_exec" | "read" | "grep" | "glob" | "edit" | "write" | "todo" | "ask_user_question" | "skill" | "web_search" | "web_fetch" | "mcp_schema" | "mcp_call";
 
 export type ChangedFile = { path: string, added: number, deleted: number, status: ChangedFileStatus, };
 

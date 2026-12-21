@@ -355,7 +355,7 @@ async fn background_bash_resume_and_cleanup() {
             (
                 "bg_short",
                 "bash",
-                json!({ "command": "while [ ! -f bg_go ]; do sleep 0.05; done; echo BG_DONE_MARKER", "yield_time_ms": 0 }),
+                json!({ "command": "while [ ! -f bg_go ]; do sleep 0.05; done; echo BG_DONE_MARKER", "yield_time_ms": 50 }),
             ),
             ("bg_blocked", "write", json!({ "path": "blocked.txt", "content": "no" })),
             ("bg_read", "read", json!({ "path": "keep.txt" })),
@@ -385,7 +385,14 @@ async fn background_bash_resume_and_cleanup() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "observed bg", 180, 0, 20, "end_turn")));
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
-        vec![("bg_long", "bash", json!({ "command": "sleep 60", "yield_time_ms": 0 }))],
+        vec![
+            ("bg_long", "bash", json!({ "command": "sleep 60", "yield_time_ms": 0 })),
+            (
+                "bg_intentional_write",
+                "write",
+                json!({ "path": "intentional_bg_ok.txt", "content": "ok\n" }),
+            ),
+        ],
         190,
         30,
         "tool_use",
@@ -432,6 +439,11 @@ async fn background_bash_resume_and_cleanup() {
 
     client.submit(&session_id, "start long job").await;
     client.wait_settled(&session_id).await;
+    assert_eq!(
+        std::fs::read_to_string(env.workspace.join("intentional_bg_ok.txt")).expect("intentional bg write"),
+        "ok\n",
+        "intentional yield_time_ms=0 must not block subsequent writes in the same batch"
+    );
 
     let read = client.read_session(&session_id).await;
     let long_task_id = read

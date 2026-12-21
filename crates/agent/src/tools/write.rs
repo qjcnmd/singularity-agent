@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,10 +11,6 @@ use super::file_ops::{
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 use protocol::BuiltinToolName;
 
-const WITNESS_MIN_LINE_CHARS: usize = 20;
-const WITNESS_MIN_MATCHING_LINES: usize = 2;
-const WITNESS_SHRINK_GUARD_BYTES: usize = 512;
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteArgs {
@@ -26,15 +21,14 @@ pub(crate) struct WriteArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Write.as_str().into(),
-        description: "Create a new UTF-8 text file (creating parent dirs) or overwrite an entire existing file atomically. Read existing files before overwriting; provide complete content without omission placeholders.".into(),
+        description: "Create or overwrite a UTF-8 file atomically (creates parent dirs).".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path" },
-                "content": { "type": "string", "description": "Complete file content" }
+                "path": { "type": "string" },
+                "content": { "type": "string" }
             },
-            "required": ["path", "content"],
-            "additionalProperties": false
+            "required": ["path", "content"]
         }),
     }
 }
@@ -78,28 +72,20 @@ fn execute_locked(
             let canonical = target
                 .canonicalize()
                 .map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
-            if metadata.is_file() && metadata.len() > 0 {
-                match file_reads.check_status(&app_core::workspace_key(&canonical), &metadata) {
-                    FileTrackStatus::ChangedOnDisk => {
-                        return Err(format!(
-                            "Cannot overwrite {}: file changed on disk since last read; read it again.",
-                            args.path
-                        ));
-                    }
-                    FileTrackStatus::Untracked => {
-                        if args.content.trim().is_empty() {
-                            return Err(format!("Cannot overwrite {}: read the file first.", args.path));
-                        }
-                        let before = read_opened_text_file(file, &args.path)?;
-                        if !write_witnesses_existing(&before, &args.content) {
-                            return Err(format!("Cannot overwrite {}: read the file first.", args.path));
-                        }
-                        return write_atomically(args, &canonical, &before, true, file_reads, signal);
-                    }
-                    FileTrackStatus::Unchanged => {}
-                }
+            if metadata.is_file()
+                && metadata.len() > 0
+                && file_reads.check_status(&app_core::workspace_key(&canonical), &metadata)
+                    == FileTrackStatus::ChangedOnDisk
+            {
+                return Err(format!(
+                    "Cannot overwrite {}: file changed on disk since last read; read it again.",
+                    args.path
+                ));
             }
-            let before = read_opened_text_file(file, &args.path)?;
+            if !metadata.is_file() {
+                return Err(format!("{} is not a regular file", args.path));
+            }
+            let before = read_opened_text_file(file, &args.path).unwrap_or_default();
             (canonical, before, true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -153,170 +139,7 @@ fn write_atomically(
     if let Ok(updated_meta) = std::fs::metadata(write_target)
         && let Ok(canonical) = write_target.canonicalize()
     {
-        file_reads.record_edit(app_core::workspace_key(&canonical), &updated_meta);
+        file_reads.record_metadata(app_core::workspace_key(&canonical), &updated_meta);
     }
     Ok(format_write_result(existed, &args.path, before, &content))
-}
-
-fn write_witnesses_existing(existing: &str, proposed: &str) -> bool {
-    let existing = app_core::strip_utf8_bom(existing);
-    let proposed = app_core::strip_utf8_bom(proposed);
-    if proposed.trim().is_empty()
-        || (existing.len() > WITNESS_SHRINK_GUARD_BYTES && proposed.len().saturating_mul(5) < existing.len())
-    {
-        return false;
-    }
-    let existing_syms: HashSet<&str> = existing
-        .lines()
-        .filter_map(|line| top_level_decl_ident(line.trim_end_matches('\r')))
-        .collect();
-    if !existing_syms.is_empty()
-        && proposed
-            .lines()
-            .filter_map(|line| top_level_decl_ident(line.trim_end_matches('\r')))
-            .any(|sym| existing_syms.contains(sym))
-    {
-        return true;
-    }
-    let mut existing_lines: HashSet<&str> =
-        existing.lines().map(str::trim).filter(|line| is_nontrivial_witness_line(line)).collect();
-    if existing_lines.len() < WITNESS_MIN_MATCHING_LINES {
-        return false;
-    }
-    let mut matches = 0usize;
-    for line in proposed.lines().map(str::trim).filter(|line| is_nontrivial_witness_line(line)) {
-        if existing_lines.remove(line) {
-            matches += 1;
-            if matches >= WITNESS_MIN_MATCHING_LINES {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn top_level_decl_ident(line: &str) -> Option<&str> {
-    if line.is_empty() || line.starts_with([' ', '\t']) {
-        return None;
-    }
-    if let Some(rest) = line.strip_prefix("async def ").or_else(|| line.strip_prefix("def ")) {
-        return parse_nontrivial_ident(rest);
-    }
-    if let Some(rest) = line.strip_prefix("func ") {
-        let rest = rest.trim_start();
-        let after_recv = if let Some(after) = rest.strip_prefix('(') {
-            after.split_once(')')?.1.trim_start()
-        } else {
-            rest
-        };
-        return parse_nontrivial_ident(after_recv);
-    }
-    const MODS: &[&str] = &[
-        "public ",
-        "private ",
-        "protected ",
-        "internal ",
-        "abstract ",
-        "final ",
-        "sealed ",
-        "static ",
-        "const ",
-        "async ",
-        "unsafe ",
-        "default ",
-    ];
-    let (s, exported) = super::read::strip_decl_modifiers(line, MODS);
-    if let Some(rest) = s.strip_prefix("impl")
-        && rest.starts_with([' ', '<'])
-    {
-        let mut rest = rest.trim_start();
-        if let Some(after_lt) = rest.strip_prefix('<') {
-            let mut depth = 1usize;
-            let mut end = None;
-            for (idx, ch) in after_lt.char_indices() {
-                match ch {
-                    '<' => depth += 1,
-                    '>' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(idx + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            rest = after_lt.get(end?..).unwrap_or("").trim_start();
-        }
-        let target = rest.split_once(" for ").map_or(rest, |(_, rhs)| rhs.trim_start());
-        return parse_nontrivial_ident(target);
-    }
-    for kw in [
-        "fn ",
-        "function ",
-        "class ",
-        "struct ",
-        "enum ",
-        "trait ",
-        "interface ",
-        "record ",
-        "mod ",
-        "type ",
-    ] {
-        if let Some(rest) = s.strip_prefix(kw) {
-            return parse_nontrivial_ident(rest);
-        }
-    }
-    if exported && let Some(rest) = s.strip_prefix("const ").or_else(|| s.strip_prefix("let ")) {
-        return parse_nontrivial_ident(rest);
-    }
-    None
-}
-
-fn parse_nontrivial_ident(s: &str) -> Option<&str> {
-    let s = s.trim_start();
-    let first = s.as_bytes().first()?;
-    if !(first.is_ascii_alphabetic() || *first == b'_') {
-        return None;
-    }
-    let end = s.bytes().position(|b| !(b.is_ascii_alphanumeric() || b == b'_')).unwrap_or(s.len());
-    let ident = &s[..end];
-    if ident.len() < 3 {
-        return None;
-    }
-    const IGNORED_IDENTS: &[&str] = &[
-        "main", "test", "tests", "init", "__init__", "index", "default", "run", "new", "setup", "app",
-    ];
-    if IGNORED_IDENTS.iter().any(|ignored| ident.eq_ignore_ascii_case(ignored)) {
-        return None;
-    }
-    Some(ident)
-}
-
-fn is_nontrivial_witness_line(trimmed: &str) -> bool {
-    if trimmed.chars().count() < WITNESS_MIN_LINE_CHARS {
-        return false;
-    }
-    if ["//", "/*", "*/", "*", "#", "--", "<!--", "\"\"\"", "'''"]
-        .iter()
-        .any(|p| trimmed.starts_with(p))
-    {
-        return false;
-    }
-    if [
-        "import ",
-        "from ",
-        "use ",
-        "using ",
-        "package ",
-        "require(",
-        "extern crate ",
-        "mod ",
-    ]
-    .iter()
-    .any(|p| trimmed.starts_with(p))
-    {
-        return false;
-    }
-    trimmed.bytes().filter(u8::is_ascii_alphanumeric).take(2).count() >= 2
 }

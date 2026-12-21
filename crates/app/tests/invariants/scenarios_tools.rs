@@ -60,7 +60,7 @@ async fn builtin_workspace_tools_and_attachments() {
                 "edit",
                 json!({
                     "path": "attached.txt",
-                    "edits": [{ "old_text": "ATTACHED_FILE_BODY", "new_text": "SHOULD_FAIL" }]
+                    "edits": [{ "old_text": "ATTACHED_FILE_BODY", "new_text": "ATTACHED_FILE_EDITED" }]
                 }),
             ),
             ("call_grep_dir", "grep", json!({ "pattern": "NEEDLE_TOKEN" })),
@@ -169,10 +169,10 @@ async fn builtin_workspace_tools_and_attachments() {
     assert!(final_text.contains("call_r_zero"), "limit=0 read result must be paired");
 
     let unread_res = find_tool_result(final_req, "call_edit_unread");
-    assert_eq!(
+    assert_ne!(
         unread_res.get("is_error").and_then(Value::as_bool),
         Some(true),
-        "editing an unread existing file must be rejected: {unread_res}"
+        "editing an unread existing file with unique old_text must succeed: {unread_res}"
     );
     assert!(
         find_tool_result(final_req, "call_b_sh1").to_string().contains("STAGE_ONE"),

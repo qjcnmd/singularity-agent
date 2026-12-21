@@ -14,6 +14,7 @@ use super::manager::{SessionData, SessionManager};
 use crate::shared::{FULL_OUTPUT_PREFIX, is_clearable_tool};
 
 const IDLE_CLEAR_THRESHOLD_SECS: i64 = 600;
+const IDLE_CLEAR_MIN_CONTEXT_TOKENS: u64 = 200_000;
 const KEEP_RECENT_CLEARABLE_RESULTS: usize = 5;
 const CLEAR_MIN_TEXT_BYTES: usize = 2048;
 const CLEARED_RESULT_PLACEHOLDER: &str =
@@ -232,7 +233,8 @@ fn cleared_tool_placeholder(
             format!("[Cleared edit({path}, {size})]")
         }
         Some(
-            BuiltinToolName::Write
+            BuiltinToolName::CodeExec
+            | BuiltinToolName::Write
             | BuiltinToolName::Todo
             | BuiltinToolName::AskUserQuestion
             | BuiltinToolName::Skill
@@ -331,20 +333,24 @@ pub(crate) fn is_session_idle_cold(session: &SessionData, now_iso: &str) -> bool
 
 fn collect_clearable_candidates<'a>(
     entries: &[&'a SessionEntry],
+    include_skills: bool,
 ) -> Vec<(&'a SessionEntry, &'a Message, Option<&'a ModelToolCall>)> {
     let mut candidates = Vec::new();
     for item in iter_paired_entries(entries.iter().copied()) {
         match item {
             PairedEntry::Single(entry @ SessionEntry::Message { message, display, .. })
                 if is_background_task_notification(message, display.as_ref())
-                    || user_injected_skill_bytes(message) > 0 =>
+                    || (include_skills && user_injected_skill_bytes(message) > 0) =>
             {
                 candidates.push((entry, message, None));
             }
             PairedEntry::Single(_) => {}
             PairedEntry::ToolBatch { results, .. } => {
                 for res in results {
-                    if res.call.is_some_and(|call| is_clearable_tool(&call.tool_name)) {
+                    if res.call.is_some_and(|call| {
+                        is_clearable_tool(&call.tool_name)
+                            && (include_skills || call.tool_name != BuiltinToolName::Skill.as_str())
+                    }) {
                         candidates.push((res.entry, res.message, res.call));
                     }
                 }
@@ -366,7 +372,7 @@ pub(crate) fn select_clearable_entry_ids(
     transcript: &ActiveTranscript<'_>,
     already_cleared: &HashSet<&str>,
 ) -> Vec<String> {
-    let candidates = collect_clearable_candidates(transcript.entries());
+    let candidates = collect_clearable_candidates(transcript.entries(), false);
     let eligible_end = candidates.len().saturating_sub(KEEP_RECENT_CLEARABLE_RESULTS);
     candidates[..eligible_end]
         .iter()
@@ -375,12 +381,41 @@ pub(crate) fn select_clearable_entry_ids(
         .collect()
 }
 
-fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &str) -> Vec<String> {
+fn idle_context_tokens(
+    session: &SessionData,
+    transcript: &ActiveTranscript<'_>,
+    already_cleared: &HashSet<&str>,
+) -> u64 {
+    let estimated = context_token_estimate_with_dir(
+        transcript.entries(),
+        &session.image_directory(),
+        None,
+        already_cleared,
+    );
+    let last_reported = session
+        .entries()
+        .iter()
+        .rev()
+        .take_while(|entry| !entry.resets_context_usage())
+        .find_map(|entry| {
+            entry.request_observation().filter(|obs| {
+                obs.status == ProviderAttemptStatus::Ok && obs.purpose == RequestPurpose::Generation
+            })
+        })
+        .and_then(|obs| obs.usage.as_ref().map(|usage| usage.input_tokens))
+        .unwrap_or(0);
+    estimated.max(last_reported)
+}
+
+pub(super) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &str) -> Vec<String> {
     if !is_session_idle_cold(session, now_iso) {
         return Vec::new();
     }
     let transcript = ActiveTranscript::from_session(session);
     let already_cleared = cleared_tool_result_ids(session);
+    if idle_context_tokens(session, &transcript, &already_cleared) < IDLE_CLEAR_MIN_CONTEXT_TOKENS {
+        return Vec::new();
+    }
     select_clearable_entry_ids(&transcript, &already_cleared)
 }
 
@@ -407,7 +442,7 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
         return Vec::new();
     }
     let mut candidates: Vec<(&SessionEntry, &Message, Option<&ModelToolCall>, usize)> =
-        collect_clearable_candidates(&active[last_unit.clone()])
+        collect_clearable_candidates(&active[last_unit.clone()], true)
             .into_iter()
             .filter(|(entry, message, _)| {
                 !already_cleared.contains(entry.id()) && is_large_clearable(message)

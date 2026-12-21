@@ -122,10 +122,7 @@ impl RequestContext {
         self.last_reported_generation = None;
     }
 
-    pub(super) fn invalidate_context(&mut self, clear_file_reads: bool) {
-        if clear_file_reads {
-            self.handles.file_reads.clear();
-        }
+    pub(super) fn invalidate_context(&mut self) {
         self.handles.prefix_cache.invalidate();
         self.clear_local_prefix_state();
     }
@@ -145,7 +142,6 @@ impl RequestContext {
             })
             .await?;
         if let Some(summary) = idle_cleared {
-            self.handles.file_reads.clear();
             on_event(AgentEvent::ContextUsageReset { summary });
         }
         if idle_cold && self.handles.prefix_cache.clear_if_locked() {
@@ -187,7 +183,6 @@ impl RequestContext {
             })
             .await?;
         if let Some(summary) = cleared_summary {
-            self.handles.file_reads.clear();
             on_event(AgentEvent::ContextUsageReset { summary });
             return Ok(true);
         }

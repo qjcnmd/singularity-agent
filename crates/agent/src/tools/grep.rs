@@ -16,8 +16,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::glob::{
-    CompiledGlob, SearchTarget, claim_slot, compile_glob, format_display_path, inspect_search_target,
-    push_bounded_line, walk_files,
+    CompiledGlob, SearchTarget, WalkOptions, claim_slot, compile_glob, format_display_path,
+    inspect_search_target, push_bounded_line, walk_files,
 };
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 use protocol::BuiltinToolName;
@@ -43,6 +43,10 @@ pub(crate) enum GrepOutputMode {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat JSON tool schema DTO with deny_unknown_fields"
+)]
 pub(crate) struct GrepArgs {
     pub(crate) pattern: String,
     pub(crate) path: Option<String>,
@@ -55,6 +59,10 @@ pub(crate) struct GrepArgs {
     pub(crate) output_mode: GrepOutputMode,
     pub(crate) context: Option<u64>,
     pub(crate) limit: Option<u64>,
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
+    pub(crate) include_ignored: bool,
+    #[serde(default, deserialize_with = "super::registry::deserialize_null_default")]
+    pub(crate) include_hidden: bool,
 }
 
 impl GrepArgs {
@@ -73,27 +81,27 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Grep.as_str().to_string(),
         description: format!(
-            "Search file contents (regex or literal), respecting .gitignore and skipping binary/hidden files (e.g. .github/) unless targeted. Capped at {DEFAULT_GREP_LIMIT} results (max {MAX_GREP_LIMIT}) and {}KB.",
+            "Search file contents (regex or literal); respects .gitignore and skips binary/hidden unless targeted (default {DEFAULT_GREP_LIMIT} results, max {MAX_GREP_LIMIT}, {}KB).",
             GREP_MAX_BYTES / 1024
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Regex (supports '\\n') or literal text" },
-                "path": { "type": "string", "description": "File or dir (default workspace root)" },
-                "glob": { "type": "string", "description": "File filter glob (e.g. '*.rs')" },
-                "ignore_case": { "type": "boolean", "description": "Case-insensitive (default false)" },
-                "literal": { "type": "boolean", "description": "Literal string match (default false)" },
+                "pattern": { "type": "string", "description": "Regex or literal text" },
+                "path": { "type": "string", "description": "File or dir (default cwd)" },
+                "glob": { "type": "string", "description": "File filter (e.g. '*.rs')" },
+                "ignore_case": { "type": "boolean" },
+                "literal": { "type": "boolean" },
                 "output_mode": {
                     "type": "string",
-                    "enum": ["content", "files_with_matches", "count"],
-                    "description": "Default 'content'"
+                    "enum": ["content", "files_with_matches", "count"]
                 },
-                "context": { "type": "integer", "minimum": 0, "maximum": MAX_GREP_CONTEXT, "description": format!("Context lines (0-{MAX_GREP_CONTEXT})") },
-                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GREP_LIMIT, "description": format!("Max matches/files (default {DEFAULT_GREP_LIMIT})") }
+                "context": { "type": "integer", "description": "Context lines (0-10)" },
+                "limit": { "type": "integer" },
+                "include_ignored": { "type": "boolean" },
+                "include_hidden": { "type": "boolean" }
             },
-            "required": ["pattern"],
-            "additionalProperties": false
+            "required": ["pattern"]
         }),
     }
 }
@@ -197,7 +205,11 @@ fn scan_target(
     let matched_files = AtomicUsize::new(0);
     let stop_flag = AtomicBool::new(false);
     let (shared_ref, matched_ref, stop_ref) = (&shared, &matched_files, &stop_flag);
-    walk_files(search_path, file_glob, opts.signal, stop_ref, || {
+    let walk_options = WalkOptions {
+        include_ignored: args.include_ignored,
+        include_hidden: args.include_hidden,
+    };
+    walk_files(search_path, file_glob, walk_options, opts.signal, stop_ref, || {
         let mut searcher = build_searcher(opts.context_lines);
         let mut local = LocalCollected {
             shared: shared_ref,

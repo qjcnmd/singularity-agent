@@ -416,7 +416,7 @@ async fn idle_tool_result_clearing_app_server_invariants() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(
         None,
         "IDLE_CLEAR_TURN_1_DONE",
-        40_000,
+        220_000,
         0,
         30,
         "end_turn",
@@ -424,7 +424,7 @@ async fn idle_tool_result_clearing_app_server_invariants() {
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 512_000, 4096)
         .await;
     client.register_test_mcp(&ws, &mcp_script).await;
 

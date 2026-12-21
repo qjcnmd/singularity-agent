@@ -29,6 +29,7 @@ macro_rules! builtin_tools {
 
 builtin_tools! {
     Bash => "bash",
+    CodeExec => "code_exec",
     Read => "read",
     Grep => "grep",
     Glob => "glob",
