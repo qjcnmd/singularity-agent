@@ -475,38 +475,17 @@ fn assemble_developer_instructions(registry: &ToolRegistrySnapshot) -> String {
         "You are a coding assistant in {app_name}. Help the user accomplish their goals using available tools.\n\n\
          - Independent read-only calls and edits/writes on disjoint files run in parallel; batch independent calls in one turn."
     );
-    let file_tools: Vec<&str> = [
+    let has_dedicated = [
         BuiltinToolName::Read,
         BuiltinToolName::Edit,
         BuiltinToolName::Write,
+        BuiltinToolName::Grep,
+        BuiltinToolName::Glob,
     ]
     .into_iter()
-    .filter(|&tool| registry.is_enabled(tool))
-    .map(BuiltinToolName::as_str)
-    .collect();
-    let search_tools: Vec<&str> = [BuiltinToolName::Grep, BuiltinToolName::Glob]
-        .into_iter()
-        .filter(|&tool| registry.is_enabled(tool))
-        .map(BuiltinToolName::as_str)
-        .collect();
-    let mut routing = Vec::new();
-    if !file_tools.is_empty() {
-        routing.push(format!(
-            "Prefer {} for file inspection and edits (preserves CRLF/BOM, runs in parallel)",
-            file_tools.join("/")
-        ));
-    }
-    if !search_tools.is_empty() {
-        let prefix = if routing.is_empty() { "Prefer " } else { "and " };
-        routing.push(format!("{prefix}{} for search", search_tools.join("/")));
-    }
-    if !routing.is_empty() {
-        let tail = if registry.is_enabled(BuiltinToolName::CodeExec) {
-            "; use bash for commands and tests, and code_exec for multi-step JS orchestration."
-        } else {
-            "; use bash for commands and tests."
-        };
-        let _ = write!(out, "\n- {}{tail}", routing.join(" "));
+    .any(|tool| registry.is_enabled(tool));
+    if has_dedicated {
+        out.push_str("\n- Prefer dedicated file/search tools over bash when available.");
     }
     out.push_str(
         "\n- Be concise and stay focused on the task.\n\

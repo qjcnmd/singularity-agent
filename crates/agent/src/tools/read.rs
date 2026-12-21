@@ -28,18 +28,17 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Read.as_str().to_string(),
         description: format!(
-            "Read a text file (1-indexed `N| ` line prefixes are reference only), image (PNG/JPEG/WebP/GIF/BMP), or directory. Capped at {}; use offset/limit to paginate.",
+            "Read a text file (`N| ` line prefixes are reference only), image, or directory (capped at {}; paginate via offset/limit).",
             default_cap_summary(),
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File or directory path (relative or absolute)" },
-                "offset": { "type": "integer", "minimum": 1, "description": "1-indexed start line" },
-                "limit": { "type": "integer", "minimum": 1, "description": format!("Max lines (default {DEFAULT_MAX_LINES})") },
+                "path": { "type": "string" },
+                "offset": { "type": "integer", "description": "1-indexed start line" },
+                "limit": { "type": "integer", "description": format!("Max lines (default {DEFAULT_MAX_LINES})") }
             },
-            "required": ["path"],
-            "additionalProperties": false,
+            "required": ["path"]
         }),
     }
 }

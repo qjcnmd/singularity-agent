@@ -21,16 +21,14 @@ pub(crate) struct WriteArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Write.as_str().into(),
-        description:
-            "Create a UTF-8 text file (creating parent dirs) or overwrite an existing file atomically.".into(),
+        description: "Create or overwrite a UTF-8 file atomically (creates parent dirs).".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path" },
-                "content": { "type": "string", "description": "Complete file content" }
+                "path": { "type": "string" },
+                "content": { "type": "string" }
             },
-            "required": ["path", "content"],
-            "additionalProperties": false
+            "required": ["path", "content"]
         }),
     }
 }

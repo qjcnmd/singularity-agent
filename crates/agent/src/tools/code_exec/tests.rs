@@ -181,7 +181,7 @@ async fn parallel_same_file_edits_serialize_safely_without_clobbering() {
 async fn infinite_js_loop_is_interrupted_on_timeout() {
     let (_tmp, reg, ctx) = make_env("timeout");
     let started = Instant::now();
-    let (exec, _) = run_script(&reg, &ctx, "console.log('before'); while (true) {}", Some(150)).await;
+    let (exec, _) = run_script(&reg, &ctx, "console.log('before'); while (true) {}", Some(400)).await;
     assert!(exec.is_error(), "infinite loop must error");
     assert!(exec.content().contains("timed out"), "expected timeout message, got: {}", exec.content());
     assert!(exec.content().contains("before"), "expected partial console output: {}", exec.content());
@@ -221,7 +221,7 @@ async fn timeout_output_and_live_log_are_bounded() {
         }
         await new Promise(() => {});
     "#;
-    let (exec, updates) = run_script(&reg, &ctx, code, Some(250)).await;
+    let (exec, updates) = run_script(&reg, &ctx, code, Some(500)).await;
     assert!(exec.is_error(), "expected timeout error");
     assert!(exec.content().contains("timed out"), "got: {}", exec.content());
     assert!(

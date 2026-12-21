@@ -17,8 +17,6 @@ use protocol::BuiltinToolName;
 const SNIPPET_RADIUS: usize = 3;
 const SNIPPET_MAX_LINE_CHARS: usize = 200;
 const MAX_ANCHOR_CANDIDATES: usize = 20;
-const CONTENT_WITNESS_MIN_NONEMPTY_LINES: usize = 2;
-const CONTENT_WITNESS_MIN_CHARS: usize = 40;
 
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "RawEditArgs")]
@@ -85,29 +83,26 @@ pub(crate) struct Replacement {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Edit.as_str().into(),
-        description: "Apply atomic text replacements to an existing UTF-8 file (preserves CRLF/LF and BOM). Read the file first unless old_text uniquely matches >=2 non-empty lines or >=40 chars; omit `1| ` line-number prefixes. Each old_text must match uniquely unless replace_all is true.".into(),
+        description: "Apply atomic text replacements to a UTF-8 file (preserves CRLF/LF and BOM). Omit `1| ` line prefixes; each old_text must match uniquely unless replace_all is true.".into(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path" },
+                "path": { "type": "string" },
                 "edits": {
                     "type": "array",
-                    "minItems": 1,
                     "description": "Non-overlapping replacements",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old_text": { "type": "string", "minLength": 1, "description": "Exact text to replace" },
+                            "old_text": { "type": "string", "description": "Exact text to replace" },
                             "new_text": { "type": "string", "description": "Replacement text (empty deletes)" },
-                            "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences" }
+                            "replace_all": { "type": "boolean" }
                         },
-                        "required": ["old_text", "new_text"],
-                        "additionalProperties": false
+                        "required": ["old_text", "new_text"]
                     }
                 }
             },
-            "required": ["path", "edits"],
-            "additionalProperties": false
+            "required": ["path", "edits"]
         }),
     }
 }
@@ -132,19 +127,6 @@ pub(crate) async fn execute(
     .expect("tool worker completes while the runtime is running")
 }
 
-fn witness_metrics(old_normalized: &str) -> (usize, usize) {
-    let trimmed = old_normalized.trim();
-    if trimmed.is_empty() {
-        return (0, 0);
-    }
-    let nonempty_lines = old_normalized.lines().filter(|line| !line.trim().is_empty()).count();
-    (nonempty_lines, trimmed.chars().count())
-}
-
-fn meets_witness_bar(nonempty_lines: usize, trimmed_chars: usize) -> bool {
-    nonempty_lines >= CONTENT_WITNESS_MIN_NONEMPTY_LINES || trimmed_chars >= CONTENT_WITNESS_MIN_CHARS
-}
-
 fn execute_locked(
     args: &EditArgs,
     raw_target: &Path,
@@ -160,36 +142,14 @@ fn execute_locked(
     let key = app_core::workspace_key(&target);
     let file = File::open(&target).map_err(|error| format!("Could not read {}: {error}", args.path))?;
     let metadata = file.metadata().map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
-    let status = file_reads.check_status(&key, &metadata);
-    let content = read_opened_text_file(file, &args.path)?;
-    let require_witness = status != FileTrackStatus::Unchanged;
-    let (view, updated, used_fuzzy, exact_unique_witness) =
-        match apply_edits(&content, &args.path, &args.edits) {
-            Ok(res) => res,
-            Err(_) if status == FileTrackStatus::ChangedOnDisk => {
-                return Err(format!(
-                    "Cannot edit {}: file changed on disk since last read; read it again.",
-                    args.path
-                ));
-            }
-            Err(_) if status == FileTrackStatus::Untracked => {
-                return Err(format!("Cannot edit {}: read the file first.", args.path));
-            }
-            Err(error) => return Err(error),
-        };
-    if require_witness && !exact_unique_witness {
-        return Err(match status {
-            FileTrackStatus::ChangedOnDisk => format!(
-                "Cannot edit {}: file changed on disk since last read; read it again (or provide exact unique old_text of at least {CONTENT_WITNESS_MIN_NONEMPTY_LINES} non-empty lines or {CONTENT_WITNESS_MIN_CHARS} chars).",
-                args.path
-            ),
-            FileTrackStatus::Untracked => format!(
-                "Cannot edit {}: read the file first (untracked edits require exact unique old_text of at least {CONTENT_WITNESS_MIN_NONEMPTY_LINES} non-empty lines or {CONTENT_WITNESS_MIN_CHARS} chars).",
-                args.path
-            ),
-            FileTrackStatus::Unchanged => unreachable!("require_witness is false for Unchanged"),
-        });
+    if file_reads.check_status(&key, &metadata) == FileTrackStatus::ChangedOnDisk {
+        return Err(format!(
+            "Cannot edit {}: file changed on disk since last read; read it again.",
+            args.path
+        ));
     }
+    let content = read_opened_text_file(file, &args.path)?;
+    let (view, updated, used_fuzzy) = apply_edits(&content, &args.path, &args.edits)?;
     if signal.is_cancelled() {
         return Err(ABORTED_MESSAGE.into());
     }
@@ -239,7 +199,7 @@ fn apply_edits<'a>(
     content: &'a str,
     display_path: &str,
     edits: &[Replacement],
-) -> Result<(std::borrow::Cow<'a, str>, String, bool, bool), String> {
+) -> Result<(std::borrow::Cow<'a, str>, String, bool), String> {
     let source = app_core::strip_utf8_bom(content);
     let (view, removed) = if source.contains("\r\n") {
         let removed: Vec<_> = source
@@ -260,10 +220,6 @@ fn apply_edits<'a>(
     };
     let mut matches = Vec::with_capacity(edits.len());
     let mut used_fuzzy = false;
-    let mut all_exact_unique = true;
-    let mut any_hunk_witness = false;
-    let mut total_witness_lines = 0usize;
-    let mut total_witness_chars = 0usize;
     let mut errors = Vec::new();
     let mut cache = MatchCache::default();
     for (index, edit) in edits.iter().enumerate() {
@@ -277,16 +233,6 @@ fn apply_edits<'a>(
         }
         match find_matches(&view, &old, edit.replace_all, index, display_path, &mut cache) {
             Ok(plans) => {
-                if edit.replace_all || plans.len() != 1 || plans[0].fuzzy {
-                    all_exact_unique = false;
-                } else {
-                    let (lines, chars) = witness_metrics(&old);
-                    if meets_witness_bar(lines, chars) {
-                        any_hunk_witness = true;
-                    }
-                    total_witness_lines = total_witness_lines.saturating_add(lines);
-                    total_witness_chars = total_witness_chars.saturating_add(chars);
-                }
                 for plan in plans {
                     used_fuzzy |= plan.fuzzy;
                     matches.push((source_offset(plan.start), source_offset(plan.end), index, plan.reindent));
@@ -330,9 +276,7 @@ fn apply_edits<'a>(
     if updated == content {
         return Err("No changes: replacements leave file unchanged.".into());
     }
-    let exact_unique_witness =
-        all_exact_unique && (any_hunk_witness || meets_witness_bar(total_witness_lines, total_witness_chars));
-    Ok((view, updated, used_fuzzy, exact_unique_witness))
+    Ok((view, updated, used_fuzzy))
 }
 
 struct MatchPlan {

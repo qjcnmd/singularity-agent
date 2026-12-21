@@ -25,10 +25,10 @@ use super::write;
 
 pub(crate) const DEFAULT_MAX_LINES: usize = 2000;
 pub(crate) const DEFAULT_MAX_BYTES: usize = 50 * 1024;
-pub(crate) const COMMAND_MAX_LINES: usize = 400;
+pub(crate) const COMMAND_MAX_LINES: usize = 1000;
 pub(crate) const COMMAND_MAX_BYTES: usize = 24 * 1024;
-pub(crate) const COMMAND_MODEL_MAX_LINES: usize = 250;
-pub(crate) const COMMAND_MODEL_MAX_BYTES: usize = 16 * 1024;
+pub(crate) const COMMAND_MODEL_MAX_LINES: usize = 1000;
+pub(crate) const COMMAND_MODEL_MAX_BYTES: usize = 24 * 1024;
 pub(crate) const WEB_MAX_LINES: usize = 800;
 pub(crate) const WEB_MAX_BYTES: usize = 32 * 1024;
 

@@ -54,25 +54,15 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::CodeExec.as_str().to_string(),
         description: format!(
-            "Run async JavaScript in a QuickJS sandbox to orchestrate tools with custom serial (`await`), parallel (`Promise.all`), loops, and local filtering. Enabled tools are async functions on `tools` (e.g. `await tools.read({{path}})`, `await Promise.all([tools.grep(...), tools.glob(...)])`) using the same JSON arguments as their direct schemas; each resolves to text or rejects on error. Use `console.log(...)` or `return` for the final output (default timeout {DEFAULT_TIMEOUT_MS}ms, max {MAX_INNER_TOOL_CALLS} tool calls)."
+            "Run async JS in QuickJS to orchestrate tools (`await tools.<name>(args)`, `Promise.all`, loops, local filtering); tools resolve to text or reject on error. Use `console.log` or `return` (default {DEFAULT_TIMEOUT_MS}ms, max {MAX_INNER_TOOL_CALLS} calls)."
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "Async JavaScript body (supports await, Promise.all, tools.<name>(args), console.log, return)"
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_TIMEOUT_MS,
-                    "default": DEFAULT_TIMEOUT_MS,
-                    "description": "Timeout in ms"
-                }
+                "code": { "type": "string", "description": "Async JS body" },
+                "timeout_ms": { "type": "integer" }
             },
-            "required": ["code"],
-            "additionalProperties": false
+            "required": ["code"]
         }),
     }
 }

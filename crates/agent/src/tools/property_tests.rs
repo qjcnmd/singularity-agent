@@ -101,6 +101,47 @@ async fn write_and_tool_validation_contracts() {
     let conflict = run_write("stale overwrite\n").await;
     assert!(conflict.is_error() && conflict.content().contains("changed on disk"));
 
+    // Untracked files can be edited directly even with a short single-line unique old_text;
+    // tracked files modified externally on disk are still rejected.
+    std::fs::write(tmp.0.join("direct.txt"), "x = 1\ny = 2\n").expect("write direct");
+    let Ok(DispatchedTool::Worker(WorkerTool::Edit(direct_edit))) = reg.preflight(
+        "edit",
+        &json!({ "path": "direct.txt", "edits": [{ "old_text": "x = 1", "new_text": "x = 9" }] }),
+    ) else {
+        panic!("direct edit preflight");
+    };
+    let edit_res = edit_execute(direct_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
+    assert!(!edit_res.is_error(), "untracked unique edit should succeed: {}", edit_res.content());
+    assert_eq!(std::fs::read_to_string(tmp.0.join("direct.txt")).expect("read edited"), "x = 9\ny = 2\n");
+
+    std::fs::write(tmp.0.join("direct.txt"), "x = 9\ny = 2\nexternal_extra_line\n").expect("ext edit");
+    let Ok(DispatchedTool::Worker(WorkerTool::Edit(stale_edit))) = reg.preflight(
+        "edit",
+        &json!({ "path": "direct.txt", "edits": [{ "old_text": "y = 2", "new_text": "y = 3" }] }),
+    ) else {
+        panic!("stale edit preflight");
+    };
+    let edit_conflict = edit_execute(stale_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
+    assert!(edit_conflict.is_error() && edit_conflict.content().contains("changed on disk"));
+
+    // Todo allows multiple concurrent in_progress items.
+    let mut todo_reg = registry();
+    todo_reg.enable_static(BuiltinToolName::Todo);
+    assert!(
+        todo_reg
+            .preflight(
+                "todo",
+                &json!({
+                    "todos": [
+                        { "content": "step A", "status": "in_progress" },
+                        { "content": "step B", "status": "in_progress" }
+                    ]
+                })
+            )
+            .is_ok(),
+        "todo should allow multiple in_progress items"
+    );
+
     // Typed BashCommand validation & null-tolerance on grep / ask_user_question.
     assert!(matches!(
         reg.preflight("bash", &json!({ "command": "echo hi" })),

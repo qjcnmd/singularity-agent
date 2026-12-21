@@ -81,29 +81,27 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Grep.as_str().to_string(),
         description: format!(
-            "Search file contents (regex or literal), respecting .gitignore and skipping binary/hidden files unless targeted. Capped at {DEFAULT_GREP_LIMIT} results (max {MAX_GREP_LIMIT}) and {}KB.",
+            "Search file contents (regex or literal); respects .gitignore and skips binary/hidden unless targeted (default {DEFAULT_GREP_LIMIT} results, max {MAX_GREP_LIMIT}, {}KB).",
             GREP_MAX_BYTES / 1024
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Regex (supports '\\n') or literal text" },
-                "path": { "type": "string", "description": "File or dir (default workspace root)" },
-                "glob": { "type": "string", "description": "File filter glob (e.g. '*.rs')" },
-                "ignore_case": { "type": "boolean", "default": false, "description": "Case-insensitive" },
-                "literal": { "type": "boolean", "default": false, "description": "Literal string match" },
+                "pattern": { "type": "string", "description": "Regex or literal text" },
+                "path": { "type": "string", "description": "File or dir (default cwd)" },
+                "glob": { "type": "string", "description": "File filter (e.g. '*.rs')" },
+                "ignore_case": { "type": "boolean" },
+                "literal": { "type": "boolean" },
                 "output_mode": {
                     "type": "string",
-                    "enum": ["content", "files_with_matches", "count"],
-                    "default": "content"
+                    "enum": ["content", "files_with_matches", "count"]
                 },
-                "context": { "type": "integer", "minimum": 0, "maximum": MAX_GREP_CONTEXT, "description": "Context lines" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GREP_LIMIT, "default": DEFAULT_GREP_LIMIT, "description": "Max matches/files" },
-                "include_ignored": { "type": "boolean", "default": false, "description": "Include gitignored files" },
-                "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files/dirs" }
+                "context": { "type": "integer", "description": "Context lines (0-10)" },
+                "limit": { "type": "integer" },
+                "include_ignored": { "type": "boolean" },
+                "include_hidden": { "type": "boolean" }
             },
-            "required": ["pattern"],
-            "additionalProperties": false
+            "required": ["pattern"]
         }),
     }
 }

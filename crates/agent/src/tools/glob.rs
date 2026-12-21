@@ -46,20 +46,19 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Glob.as_str().to_string(),
         description: format!(
-            "Find workspace files by glob, respecting .gitignore and skipping hidden dirs unless targeted (newest first; capped at {DEFAULT_GLOB_LIMIT} paths / {}KB).",
+            "Find files by glob, newest first; respects .gitignore and skips hidden unless targeted (default {DEFAULT_GLOB_LIMIT} paths, max {MAX_GLOB_LIMIT}, {}KB).",
             default_max_kb()
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', 'src/**/*.ts')" },
-                "path": { "type": "string", "description": "Directory (default workspace root)" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_GLOB_LIMIT, "default": DEFAULT_GLOB_LIMIT, "description": "Max paths" },
-                "include_ignored": { "type": "boolean", "default": false, "description": "Include gitignored files" },
-                "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files/dirs" }
+                "pattern": { "type": "string", "description": "Glob (e.g. '*.rs', 'src/**/*.ts')" },
+                "path": { "type": "string", "description": "Directory (default cwd)" },
+                "limit": { "type": "integer" },
+                "include_ignored": { "type": "boolean" },
+                "include_hidden": { "type": "boolean" }
             },
-            "required": ["pattern"],
-            "additionalProperties": false
+            "required": ["pattern"]
         }),
     }
 }

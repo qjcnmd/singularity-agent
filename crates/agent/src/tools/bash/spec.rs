@@ -111,19 +111,18 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Bash.as_str().to_string(),
         description: format!(
-            "Run a non-interactive Bash command in workspace cwd. Output over {} keeps head/tail and saves full output to disk. Past `yield_time_ms` (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns a `task_id` and notifies via `<background-task>` on completion (manage via `task_action`).",
+            "Run a non-interactive Bash command in workspace cwd. Output over {} keeps head/tail and saves full output to disk. Past yield_time_ms (default {DEFAULT_WAIT_MS}ms; 0 backgrounds immediately), returns task_id and notifies via <background-task> on completion (manage via task_action).",
             crate::tools::registry::command_cap_summary()
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "Bash command to run (required unless task_action is set)" },
-                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "description": "Timeout in ms" },
-                "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS, "description": "Wait ms before backgrounding (0 = immediate)" },
-                "task_action": { "type": "string", "enum": ["list", "output", "stop"], "description": "Background task action" },
-                "task_id": { "type": "string", "description": "Task ID for 'output' or 'stop'" }
-            },
-            "additionalProperties": false
+                "command": { "type": "string", "description": "Command to run (unless task_action is set)" },
+                "timeout_ms": { "type": "integer" },
+                "yield_time_ms": { "type": "integer", "description": "Wait ms before backgrounding (0 = immediate)" },
+                "task_action": { "type": "string", "enum": ["list", "output", "stop"] },
+                "task_id": { "type": "string" }
+            }
         }),
     }
 }

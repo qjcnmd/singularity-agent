@@ -6,19 +6,10 @@ use protocol::BuiltinToolName;
 
 impl TodoArgs {
     pub(crate) fn validate(self) -> Result<Self, ToolExecution> {
-        let mut in_progress = 0usize;
         for item in &self.todos {
             if item.content.trim().is_empty() {
                 return Err(error_result("invalid tool arguments: todo item content must not be empty"));
             }
-            if item.status == TodoStatus::InProgress {
-                in_progress += 1;
-            }
-        }
-        if in_progress > 1 {
-            return Err(error_result(
-                "invalid tool arguments: at most one todo item may be in_progress at a time",
-            ));
         }
         Ok(self)
     }
@@ -27,32 +18,26 @@ impl TodoArgs {
 pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::Todo.as_str().to_string(),
-        description: "Maintain a checklist for multi-step tasks (3+ steps). Each call replaces the full list ([] clears); at most one item may be in_progress.".to_string(),
+        description: "Replace the task checklist ([] clears).".to_string(),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "Full checklist",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "content": {
-                                "type": "string",
-                                "description": "Task description"
-                            },
+                            "content": { "type": "string" },
                             "status": {
                                 "type": "string",
                                 "enum": ["pending", "in_progress", "completed"]
                             }
                         },
-                        "required": ["content", "status"],
-                        "additionalProperties": false
+                        "required": ["content", "status"]
                     }
                 }
             },
-            "required": ["todos"],
-            "additionalProperties": false
+            "required": ["todos"]
         }),
     }
 }
