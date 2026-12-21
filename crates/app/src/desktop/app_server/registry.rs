@@ -29,7 +29,7 @@ pub(super) enum WorkspaceCheck {
 const MAX_CACHED_SESSIONS: usize = 16;
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
 type OpenReply = Reply<(Arc<Conversation>, WorkspaceCheck)>;
-type OpenWaiter = (Arc<AppServer>, WorkspaceAccess, OpenReply);
+type OpenWaiter = (AppServer, WorkspaceAccess, OpenReply);
 type Action = Box<dyn FnOnce(&mut RegistryActor) + Send>;
 type Publication = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) type StartedSession = (
@@ -325,7 +325,7 @@ impl RegistryActor {
 
     pub(super) fn open(
         &mut self,
-        app: Arc<AppServer>,
+        app: AppServer,
         id: String,
         workspace_access: WorkspaceAccess,
         reply: OpenReply,
@@ -364,7 +364,7 @@ impl RegistryActor {
             id.clone(),
             SessionSlot::Opening(Opening {
                 sequence,
-                waiters: vec![(Arc::clone(&app), workspace_access, reply)],
+                waiters: vec![(app.clone_handle(), workspace_access, reply)],
             }),
         );
         let load_id = id.clone();
@@ -372,10 +372,11 @@ impl RegistryActor {
         self.run_job(
             JobKind::Open { session_id: job_id, sequence },
             async move {
-                let prepare = Arc::clone(&app);
+                let prepare = app.clone_handle();
                 blocking(move || {
-                    let session = prepare.store.open_session(&load_id).map_err(storage_error)?;
+                    let session = prepare.inner.store.open_session(&load_id).map_err(storage_error)?;
                     let registered = prepare
+                        .inner
                         .store
                         .find_workspace(&session.data().summary().cwd)
                         .map_err(storage_error)?
@@ -478,7 +479,7 @@ impl RegistryActor {
 
     pub(super) fn start(
         &mut self,
-        app: Arc<AppServer>,
+        app: AppServer,
         root: String,
         params: SessionStartParams,
         input: UserInput,
@@ -500,10 +501,11 @@ impl RegistryActor {
         self.run_job(
             JobKind::Create { session_id: job_id },
             async move {
-                let prepare = Arc::clone(&app);
+                let prepare = app.clone_handle();
                 blocking(move || {
                     let workspace = prepare.workspace(&root)?;
                     let manager = prepare
+                        .inner
                         .store
                         .create(
                             Path::new(&workspace.root),
@@ -535,7 +537,7 @@ impl RegistryActor {
         );
     }
 
-    pub(super) fn delete(&mut self, app: Arc<AppServer>, id: String, reply: Reply<()>) {
+    pub(super) fn delete(&mut self, app: AppServer, id: String, reply: Reply<()>) {
         let prior = match self.slots.entry(id.clone()) {
             hash_map::Entry::Vacant(_) => None,
             hash_map::Entry::Occupied(entry) => match entry.get() {
@@ -566,7 +568,7 @@ impl RegistryActor {
         self.slots.insert(id.clone(), SessionSlot::Deleting { prior });
         let delete_id = id.clone();
         let job_id = id.clone();
-        let store = app.store.clone();
+        let store = app.inner.store.clone();
         self.run_job(
             JobKind::Delete { session_id: job_id },
             async move {
@@ -610,7 +612,7 @@ impl RegistryActor {
         );
     }
 
-    pub(super) fn remove_workspace(&mut self, app: Arc<AppServer>, root: String, reply: Reply<()>) {
+    pub(super) fn remove_workspace(&mut self, app: AppServer, root: String, reply: Reply<()>) {
         let key = WorkspaceKey::from_path(Path::new(&root));
         let busy = self.slots.values().any(|slot| {
             !matches!(
@@ -630,7 +632,7 @@ impl RegistryActor {
                 _ => None,
             })
             .collect();
-        let removal = Arc::clone(&app);
+        let removal = app.clone_handle();
         self.run_job(
             JobKind::RemoveWorkspace { workspace_key: key.clone() },
             async move {
@@ -642,14 +644,14 @@ impl RegistryActor {
                         }
                         marked.push(Arc::clone(session));
                     }
-                    let store = removal.store.clone();
+                    let store = removal.inner.store.clone();
                     let removed = root.clone();
                     blocking(move || store.remove_workspace(&removed)).await.map_err(storage_error)
                 }
                 .await;
                 if result.is_ok() {
                     stop_all(marked, "removed session stop task failed").await;
-                    removal.mcp.disconnect_directory(Path::new(&root)).await;
+                    removal.inner.mcp.disconnect_directory(Path::new(&root)).await;
                 } else {
                     for session in marked {
                         session.clear_closing().await;
@@ -680,7 +682,7 @@ impl RegistryActor {
         );
     }
 
-    pub(super) fn publish_snapshot<T: Send + 'static>(&self, app: Arc<AppServer>, value: T, reply: Reply<T>) {
+    pub(super) fn publish_snapshot<T: Send + 'static>(&self, app: AppServer, value: T, reply: Reply<T>) {
         let sessions = self.sessions();
         self.publish(async move {
             app.publish_app_snapshot(sessions).await;

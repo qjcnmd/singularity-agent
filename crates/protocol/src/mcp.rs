@@ -61,12 +61,6 @@ pub struct McpServerInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct McpListParams {
-    pub workspace_root: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpSaveParams {
     pub server: McpServerInput,
     pub workspace_root: Option<String>,

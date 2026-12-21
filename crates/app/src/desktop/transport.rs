@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::{RpcError, RpcRequest, RpcResponse, StreamEvent};
@@ -8,7 +7,6 @@ use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
 use super::{app_server::AppServer, rpc};
 
@@ -34,7 +32,7 @@ const STDOUT_WRITE_BATCH_BYTES: usize = 64 * 1024;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) async fn run(
-    app: Arc<AppServer>,
+    app: AppServer,
     mut events: mpsc::Receiver<protocol::StreamEnvelope>,
 ) -> Result<(), String> {
     let mut input = BufReader::new(tokio::io::stdin()).lines();
@@ -54,7 +52,6 @@ pub(crate) async fn run(
     });
     let mut requests = JoinSet::new();
     let mut pending_requests: HashMap<tokio::task::Id, u64> = HashMap::new();
-    let shutdown = CancellationToken::new();
     let result = async {
         let ready = encode_line(&protocol::StreamEnvelope {
             revision: app.revision(),
@@ -98,12 +95,11 @@ pub(crate) async fn run(
                             continue;
                         }
                     };
-                    let app = Arc::clone(&app);
-                    let shutdown = shutdown.clone();
+                    let app = app.clone_handle();
                     let call_id = call.id;
                     let handle = requests.spawn(async move {
                         let response = match serde_json::from_str::<RpcRequest>(call.request.get()) {
-                            Ok(request) => rpc::handle(&app, request, &shutdown).await,
+                            Ok(request) => rpc::handle(&app, request).await,
                             Err(error) => Err(RpcError::new(error)),
                         };
                         let response = match response {
@@ -145,7 +141,7 @@ pub(crate) async fn run(
         Ok(())
     }
     .await;
-    shutdown.cancel();
+    app.cancel_requests();
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while let Some(joined) = requests.join_next().await {
             if let Err(error) = joined {

@@ -29,7 +29,11 @@ enum WorkspaceAccess {
     AllowDetached,
 }
 
-pub(crate) struct AppServer {
+pub struct AppServer {
+    inner: Arc<AppServerInner>,
+}
+
+struct AppServerInner {
     hub: Arc<StreamHub>,
     store: SessionStore,
     models: Arc<ModelConfigManager>,
@@ -38,6 +42,7 @@ pub(crate) struct AppServer {
     interactive_ui: bool,
     registry: mpsc::UnboundedSender<Command>,
     registry_stopped: CancellationToken,
+    shutdown: CancellationToken,
 }
 
 impl AppServer {
@@ -48,20 +53,31 @@ impl AppServer {
         home: PathBuf,
         stream: mpsc::Sender<StreamEnvelope>,
         interactive_ui: bool,
-    ) -> Arc<Self> {
+    ) -> Self {
         let (registry, inbox) = mpsc::unbounded_channel();
         let registry_stopped = CancellationToken::new();
         tokio::spawn(RegistryActor::run(inbox, registry_stopped.clone()));
-        Arc::new(Self {
-            hub: StreamHub::new(stream),
-            store,
-            models,
-            mcp,
-            home,
-            interactive_ui,
-            registry,
-            registry_stopped,
-        })
+        Self {
+            inner: Arc::new(AppServerInner {
+                hub: StreamHub::new(stream),
+                store,
+                models,
+                mcp,
+                home,
+                interactive_ui,
+                registry,
+                registry_stopped,
+                shutdown: CancellationToken::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+
+    pub(crate) fn cancel_requests(&self) {
+        self.inner.shutdown.cancel();
     }
 
     async fn request<T: Send + 'static>(
@@ -69,38 +85,39 @@ impl AppServer {
         action: impl FnOnce(&mut RegistryActor, oneshot::Sender<Result<T, RpcError>>) + Send + 'static,
     ) -> Result<T, RpcError> {
         let (reply, response) = oneshot::channel();
-        self.registry
+        self.inner
+            .registry
             .send(Command::Apply(Box::new(move |actor| action(actor, reply))))
             .map_err(|_| stopping())?;
         response.await.map_err(|_| stopping())?
     }
 
-    pub(crate) fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
-        self.hub.set_focused_session(session_id, focus_seq);
+    pub fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
+        self.inner.hub.set_focused_session(session_id, focus_seq);
     }
 
-    pub(crate) fn reset_focus(&self) {
-        self.hub.reset_focus();
+    pub(super) fn reset_focus(&self) {
+        self.inner.hub.reset_focus();
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.hub.revision()
+        self.inner.hub.revision()
     }
 
-    async fn mcp_directory(self: &Arc<Self>, workspace: Option<String>) -> Result<PathBuf, RpcError> {
-        let app = Arc::clone(self);
+    async fn mcp_directory(&self, workspace: Option<String>) -> Result<PathBuf, RpcError> {
+        let app = self.clone_handle();
         blocking(move || app.scope_directory(workspace.as_deref())).await
     }
 
     fn scope_directory(&self, workspace: Option<&str>) -> Result<PathBuf, RpcError> {
         workspace.map_or_else(
-            || Ok(self.home.clone()),
+            || Ok(self.inner.home.clone()),
             |id| self.workspace(id).map(|workspace| workspace.root.into()),
         )
     }
 
     async fn mcp_mutate<T, F>(
-        self: &Arc<Self>,
+        &self,
         workspace_root: Option<String>,
         invalidate_on_error: bool,
         op: impl FnOnce(Arc<mcp::McpManager>, PathBuf) -> F,
@@ -109,23 +126,23 @@ impl AppServer {
         F: std::future::Future<Output = Result<T, mcp::McpError>>,
     {
         let cwd = self.mcp_directory(workspace_root).await?;
-        let result = op(Arc::clone(&self.mcp), cwd).await.map_err(RpcError::new);
+        let result = op(Arc::clone(&self.inner.mcp), cwd).await.map_err(RpcError::new);
         if result.is_ok() || invalidate_on_error {
             self.invalidate_session_prefixes(None).await?;
         }
         result
     }
 
-    pub(crate) async fn mcp_list(
-        self: &Arc<Self>,
+    pub async fn mcp_list(
+        &self,
         workspace_root: Option<String>,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
         let cwd = self.mcp_directory(workspace_root).await?;
-        self.mcp.list(&cwd).await.map_err(RpcError::new)
+        self.inner.mcp.list(&cwd).await.map_err(RpcError::new)
     }
 
-    pub(crate) async fn mcp_save(
-        self: &Arc<Self>,
+    pub async fn mcp_save(
+        &self,
         workspace_root: Option<String>,
         server: protocol::McpServerInput,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
@@ -133,8 +150,8 @@ impl AppServer {
             .await
     }
 
-    pub(crate) async fn mcp_remove(
-        self: &Arc<Self>,
+    pub async fn mcp_remove(
+        &self,
         workspace_root: Option<String>,
         server_id: &str,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
@@ -142,12 +159,12 @@ impl AppServer {
             .await
     }
 
-    pub(crate) async fn mcp_reconnect(
-        self: &Arc<Self>,
+    pub async fn mcp_reconnect(
+        &self,
         workspace_root: Option<String>,
         server_id: &str,
-        shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<protocol::McpServerState, RpcError> {
+        let shutdown = &self.inner.shutdown;
         self.mcp_mutate(workspace_root, true, |mcp, cwd| async move {
             mcp.reconnect(server_id, &cwd, shutdown).await
         })
@@ -167,7 +184,7 @@ impl AppServer {
         .await
     }
 
-    pub(crate) async fn save_provider(
+    pub async fn save_provider(
         &self,
         provider: ProviderConfigurationInput,
         api_key: Option<String>,
@@ -179,9 +196,9 @@ impl AppServer {
         Ok(result)
     }
 
-    pub(crate) async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
-        let models = Arc::clone(&self.models);
-        let hub = Arc::clone(&self.hub);
+    pub async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
+        let models = Arc::clone(&self.inner.models);
+        let hub = Arc::clone(&self.inner.hub);
         self.request(move |actor, reply| {
             actor.publish(async move {
                 let catalog = blocking(move || models.redacted_catalog()).await;
@@ -191,7 +208,7 @@ impl AppServer {
         .await
     }
 
-    pub(crate) async fn remove_provider(
+    pub async fn remove_provider(
         &self,
         provider_id: String,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
@@ -200,7 +217,7 @@ impl AppServer {
         Ok(result)
     }
 
-    pub(crate) async fn save_web_search(
+    pub async fn save_web_search(
         &self,
         base_url: String,
         api_key: Option<String>,
@@ -218,8 +235,8 @@ impl AppServer {
         + Send
         + 'static,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
-        let models = Arc::clone(&self.models);
-        let hub = Arc::clone(&self.hub);
+        let models = Arc::clone(&self.inner.models);
+        let hub = Arc::clone(&self.inner.hub);
         self.request(move |actor, reply| {
             actor.publish(async move {
                 let result = blocking(move || update(&models))
@@ -232,16 +249,16 @@ impl AppServer {
         .await
     }
 
-    pub(crate) async fn discover_models(
+    pub async fn discover_models(
         &self,
         provider_id: &str,
         api_protocol: protocol::ProviderApiProtocol,
         base_url: &str,
         api_key: Option<&str>,
-        shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<Vec<String>, RpcError> {
-        self.models
-            .discover_models(provider_id, api_protocol, base_url, api_key, shutdown)
+        self.inner
+            .models
+            .discover_models(provider_id, api_protocol, base_url, api_key, &self.inner.shutdown)
             .await
             .map_err(|error| {
                 if error.is_cancelled() {
@@ -252,11 +269,11 @@ impl AppServer {
             })
     }
 
-    pub(crate) async fn start_session(
-        self: &Arc<Self>,
+    pub async fn start_session(
+        &self,
         mut params: protocol::SessionStartParams,
     ) -> Result<protocol::SessionStartResult, RpcError> {
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         let (root, params, input) = blocking(move || {
             let workspace = app.workspace(&params.workspace_root)?;
             let input = UserInput::from_uploads(
@@ -265,20 +282,20 @@ impl AppServer {
                 std::mem::take(&mut params.files),
                 Vec::new(),
                 Path::new(&workspace.root),
-                &app.home,
+                &app.inner.home,
             )
             .map_err(RpcError::new)?;
             Ok::<_, RpcError>((workspace.root, params, input))
         })
         .await?;
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         let (_session, started) =
             self.request(move |actor, reply| actor.start(app, root, params, input, reply)).await?;
         started.await.map_err(|_| stopping())?.map_err(conversation_error)
     }
 
-    pub(crate) async fn read_session(
-        self: &Arc<Self>,
+    pub async fn read_session(
+        &self,
         session_id: &str,
         focus_seq: Option<u64>,
     ) -> Result<SessionReadResult, RpcError> {
@@ -290,18 +307,18 @@ impl AppServer {
     }
 
     async fn open_conversation(
-        self: &Arc<Self>,
+        &self,
         session_id: &str,
         workspace_access: WorkspaceAccess,
     ) -> Result<Arc<Conversation>, RpcError> {
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         let id = session_id.to_owned();
         let (session, workspace_check) =
             self.request(move |actor, reply| actor.open(app, id, workspace_access, reply)).await?;
         if workspace_access == WorkspaceAccess::RequireRegistered
             && workspace_check == WorkspaceCheck::NeedsCheck
         {
-            let app = Arc::clone(self);
+            let app = self.clone_handle();
             let cwd = session.cwd.clone();
             blocking(move || app.workspace(&cwd)).await?;
         }
@@ -312,26 +329,27 @@ impl AppServer {
         Conversation::new(
             session,
             crate::runtime::ConversationContext {
-                home: self.home.clone(),
-                models: Arc::clone(&self.models),
-                mcp: Arc::clone(&self.mcp),
-                hub: Arc::clone(&self.hub),
-                interactive_ui: self.interactive_ui,
+                home: self.inner.home.clone(),
+                models: Arc::clone(&self.inner.models),
+                mcp: Arc::clone(&self.inner.mcp),
+                hub: Arc::clone(&self.inner.hub),
+                interactive_ui: self.inner.interactive_ui,
             },
         )
     }
 
-    async fn publish_app_snapshot(self: &Arc<Self>, sessions: Vec<Arc<Conversation>>) {
+    async fn publish_app_snapshot(&self, sessions: Vec<Arc<Conversation>>) {
         match self.bootstrap_snapshot(sessions, false).await {
-            Ok(payload) => self.hub.emit(StreamEvent::AppChanged { payload }),
-            Err(error) => self.hub.emit(StreamEvent::AppReadFailed { error }),
+            Ok(payload) => self.inner.hub.emit(StreamEvent::AppChanged { payload }),
+            Err(error) => self.inner.hub.emit(StreamEvent::AppReadFailed { error }),
         };
     }
 
-    pub(crate) async fn shutdown(&self) {
-        let _ = self.registry.send(Command::Shutdown);
-        self.registry_stopped.cancelled().await;
-        self.mcp.shutdown().await;
+    pub async fn shutdown(&self) {
+        self.cancel_requests();
+        let _ = self.inner.registry.send(Command::Shutdown);
+        self.inner.registry_stopped.cancelled().await;
+        self.inner.mcp.shutdown().await;
     }
 }
 

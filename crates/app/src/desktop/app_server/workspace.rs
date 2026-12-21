@@ -6,9 +6,9 @@ use super::{AppServer, blocking, storage_error};
 use crate::runtime::Conversation;
 
 impl AppServer {
-    pub(crate) async fn bootstrap(self: &Arc<Self>) -> Result<AppBootstrap, RpcError> {
+    pub async fn bootstrap(&self) -> Result<AppBootstrap, RpcError> {
         self.reset_focus();
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         self.request(move |actor, reply| {
             let sessions = actor.sessions();
             actor.publish(async move {
@@ -19,16 +19,16 @@ impl AppServer {
     }
 
     pub(super) async fn bootstrap_snapshot(
-        self: &Arc<Self>,
+        &self,
         sessions: Vec<Arc<Conversation>>,
         include_preferences: bool,
     ) -> Result<AppBootstrap, RpcError> {
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         let mut snapshot = blocking(move || {
             let revision = app.revision();
-            let model_catalog = app.models.redacted_catalog();
-            let workspaces = app.store.list_workspaces().map_err(storage_error)?;
-            let threads = app.store.list_threads().map_err(storage_error)?;
+            let model_catalog = app.inner.models.redacted_catalog();
+            let workspaces = app.inner.store.list_workspaces().map_err(storage_error)?;
+            let threads = app.inner.store.list_threads().map_err(storage_error)?;
             let sessions_by_workspace = group_threads(&workspaces, threads);
             #[expect(
                 clippy::disallowed_methods,
@@ -46,11 +46,11 @@ impl AppServer {
                 model_catalog,
             };
             if include_preferences {
-                snapshot.drafts = Some(app.store.list_drafts().unwrap_or_else(|error| {
+                snapshot.drafts = Some(app.inner.store.list_drafts().unwrap_or_else(|error| {
                     tracing::warn!(%error, "failed to read drafts");
                     BTreeMap::new()
                 }));
-                snapshot.ui_prefs = app.store.read_prefs().unwrap_or_else(|error| {
+                snapshot.ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
                     tracing::warn!(%error, "failed to read preferences");
                     None
                 });
@@ -66,45 +66,46 @@ impl AppServer {
         Ok(snapshot)
     }
 
-    pub(crate) async fn add_workspace(self: &Arc<Self>, root: String) -> Result<Workspace, RpcError> {
-        let store = self.store.clone();
+    pub async fn add_workspace(&self, root: String) -> Result<Workspace, RpcError> {
+        let store = self.inner.store.clone();
         let workspace =
             blocking(move || store.add_workspace(Path::new(&root))).await.map_err(storage_error)?;
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         self.request(move |actor, reply| actor.publish_snapshot(app, workspace, reply)).await
     }
 
-    pub(crate) async fn remove_workspace(self: &Arc<Self>, workspace_root: &str) -> Result<(), RpcError> {
-        let app = Arc::clone(self);
+    pub async fn remove_workspace(&self, workspace_root: &str) -> Result<(), RpcError> {
+        let app = self.clone_handle();
         let root = workspace_root.to_owned();
         let workspace = blocking(move || app.workspace(&root)).await?;
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         self.request(move |actor, reply| actor.remove_workspace(app, workspace.root, reply)).await
     }
 
-    pub(crate) fn workspace(&self, workspace_root: &str) -> Result<Workspace, RpcError> {
-        self.store
+    pub(super) fn workspace(&self, workspace_root: &str) -> Result<Workspace, RpcError> {
+        self.inner
+            .store
             .find_workspace(workspace_root)
             .map_err(storage_error)?
             .ok_or_else(|| RpcError::new("项目不存在或已移除。"))
     }
 
-    pub(crate) async fn list_skills(
-        self: &Arc<Self>,
+    pub async fn list_skills(
+        &self,
         workspace_root: String,
         refresh: bool,
     ) -> Result<protocol::SkillCatalog, RpcError> {
         if refresh {
             self.invalidate_session_prefixes(None).await?;
         }
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         blocking(move || app.skills(&workspace_root)).await
     }
 
     fn skills(&self, workspace_root: &str) -> Result<protocol::SkillCatalog, RpcError> {
         let root = self.workspace(workspace_root)?.root;
         let cwd = Path::new(&root);
-        let catalog = app_core::skills::SkillCatalog::discover(cwd, &self.home);
+        let catalog = app_core::skills::SkillCatalog::discover(cwd, &self.inner.home);
         Ok(protocol::SkillCatalog {
             skills: catalog
                 .skills
@@ -121,54 +122,59 @@ impl AppServer {
         })
     }
 
-    pub(crate) async fn context_preview(
-        self: &Arc<Self>,
+    pub async fn context_preview(
+        &self,
         workspace_root: String,
     ) -> Result<Vec<protocol::ContextModule>, RpcError> {
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         let (root, instructions, skills, web) = blocking(move || {
             let root = app.workspace(&workspace_root)?.root;
             let cwd = Path::new(&root);
-            let instructions = app_core::load_agent_instructions(cwd, &app.home).map_err(RpcError::new)?;
-            let skills = app_core::skills::SkillCatalog::discover(cwd, &app.home);
-            let web = app.models.web_search_access().map(Arc::new);
+            let instructions =
+                app_core::load_agent_instructions(cwd, &app.inner.home).map_err(RpcError::new)?;
+            let skills = app_core::skills::SkillCatalog::discover(cwd, &app.inner.home);
+            let web = app.inner.models.web_search_access().map(Arc::new);
             Ok::<_, RpcError>((root, instructions, skills, web))
         })
         .await?;
-        let servers = self.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
+        let servers = self.inner.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
         Ok(agent::agent::modules::preview(
             &root,
             instructions,
             skills,
             servers,
             web,
-            self.interactive_ui,
+            self.inner.interactive_ui,
         ))
     }
 
-    pub(crate) fn read_instructions(
+    pub async fn read_instructions(
         &self,
-        workspace_root: Option<&str>,
+        workspace_root: Option<String>,
     ) -> Result<protocol::TextDocument, RpcError> {
-        let dir = self.scope_directory(workspace_root)?;
-        let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => app_core::strip_utf8_bom(&content).to_owned(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(RpcError::new(format!("{}: {error}", path.display()))),
-        };
-        Ok(protocol::TextDocument {
-            path: app_core::display_path(&path),
-            content,
+        let app = self.clone_handle();
+        blocking(move || {
+            let dir = app.scope_directory(workspace_root.as_deref())?;
+            let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
+            let content = match std::fs::read_to_string(&path) {
+                Ok(content) => app_core::strip_utf8_bom(&content).to_owned(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(RpcError::new(format!("{}: {error}", path.display()))),
+            };
+            Ok(protocol::TextDocument {
+                path: app_core::display_path(&path),
+                content,
+            })
         })
+        .await
     }
 
-    pub(crate) async fn save_instructions(
-        self: &Arc<Self>,
+    pub async fn save_instructions(
+        &self,
         workspace_root: Option<String>,
         content: String,
     ) -> Result<protocol::TextDocument, RpcError> {
-        let app = Arc::clone(self);
+        let app = self.clone_handle();
         let doc = blocking(move || {
             let dir = app.scope_directory(workspace_root.as_deref())?;
             let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
@@ -184,9 +190,17 @@ impl AppServer {
         Ok(doc)
     }
 
-    pub(crate) fn read_text_file(&self, cwd: &str, path: &str) -> Result<protocol::TextDocument, RpcError> {
-        let resolved = crate::desktop::file_view::resolve_safe_path(cwd, path).map_err(RpcError::new)?;
-        crate::desktop::file_view::read_text_file(&resolved)
+    pub async fn read_text_file(
+        &self,
+        cwd: String,
+        path: String,
+    ) -> Result<protocol::TextDocument, RpcError> {
+        blocking(move || {
+            let resolved =
+                crate::desktop::file_view::resolve_safe_path(&cwd, &path).map_err(RpcError::new)?;
+            crate::desktop::file_view::read_text_file(&resolved)
+        })
+        .await
     }
 }
 

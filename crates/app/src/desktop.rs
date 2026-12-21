@@ -7,5 +7,5 @@ pub(crate) mod stream_hub;
 mod tests;
 mod transport;
 
-pub(crate) use app_server::AppServer;
+pub use app_server::AppServer;
 pub(crate) use transport::run;

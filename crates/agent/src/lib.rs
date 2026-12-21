@@ -1,5 +1,5 @@
 pub mod agent;
-mod image;
+pub mod image;
 pub use image::mime_for_extension as image_mime_for_extension;
 pub mod message;
 #[cfg(test)]

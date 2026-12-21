@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits};
 use protocol::{ImageAttachment, ImageUpload};
 
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -161,7 +161,7 @@ impl InputImage {
     }
 }
 
-fn data_url(mime: &str, bytes: &[u8]) -> String {
+pub fn data_url(mime: &str, bytes: &[u8]) -> String {
     let encoded_len = base64::encoded_len(bytes.len(), true).unwrap_or(0);
     let mut out = String::with_capacity(13 + mime.len() + encoded_len);
     out.push_str("data:");

@@ -1,17 +1,12 @@
 #![deny(clippy::indexing_slicing, clippy::string_slice)]
 
-use super::app_server::{AppServer, blocking as run_blocking};
+use super::app_server::AppServer;
 use protocol::{RpcEncoder, RpcError, RpcRequest, TypedRpcRequest};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
-use std::sync::Arc;
 
-pub(crate) async fn handle(
-    app: &Arc<AppServer>,
-    request: RpcRequest,
-    shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<Box<RawValue>, RpcError> {
-    dispatch(Arc::clone(app), request.into_typed(), shutdown)
+pub(crate) async fn handle(app: &AppServer, request: RpcRequest) -> Result<Box<RawValue>, RpcError> {
+    dispatch(app, request.into_typed())
         .await
         .inspect_err(|error| tracing::warn!(error = %error.message, "RPC request failed"))
 }
@@ -20,18 +15,14 @@ pub(crate) async fn handle(
     clippy::cognitive_complexity,
     reason = "central RPC dispatch table maps every TypedRpcRequest variant in one flat match"
 )]
-async fn dispatch(
-    app: Arc<AppServer>,
-    request: TypedRpcRequest,
-    shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<Box<RawValue>, RpcError> {
+async fn dispatch(app: &AppServer, request: TypedRpcRequest) -> Result<Box<RawValue>, RpcError> {
     match request {
         TypedRpcRequest::McpReconnect(p, reply) => {
-            ok(reply, app.mcp_reconnect(p.workspace_root, &p.server_id, shutdown).await?)
+            ok(reply, app.mcp_reconnect(p.workspace_root, &p.server_id).await?)
         }
         TypedRpcRequest::ModelDiscover(p, reply) => ok(
             reply,
-            app.discover_models(&p.provider_id, p.api_protocol, &p.base_url, p.api_key.as_deref(), shutdown)
+            app.discover_models(&p.provider_id, p.api_protocol, &p.base_url, p.api_key.as_deref())
                 .await?,
         ),
         TypedRpcRequest::BackgroundTaskStop(p, reply) => {
@@ -47,25 +38,32 @@ async fn dispatch(
             ok(reply, ())
         }
         TypedRpcRequest::SessionContext(p, reply) => {
-            app.inspect_session_context(&p.session_id, shutdown).await?;
+            app.inspect_session_context(&p.session_id).await?;
             ok(reply, ())
         }
         TypedRpcRequest::AppBootstrap(_, reply) => ok(reply, app.bootstrap().await?),
-        TypedRpcRequest::AppSaveDraft(p, reply) => blocking(reply, move || app.save_draft(&p)).await,
-        TypedRpcRequest::AppRemoveDrafts(p, reply) => blocking(reply, move || app.remove_drafts(&p)).await,
-        TypedRpcRequest::AppSavePrefs(p, reply) => blocking(reply, move || app.save_prefs(&p)).await,
+        TypedRpcRequest::AppSaveDraft(p, reply) => {
+            app.save_draft(p.session_key, p.draft_json).await?;
+            ok(reply, ())
+        }
+        TypedRpcRequest::AppRemoveDrafts(p, reply) => {
+            app.remove_drafts(p.session_keys).await?;
+            ok(reply, ())
+        }
+        TypedRpcRequest::AppSavePrefs(p, reply) => {
+            app.save_prefs(p.prefs_json).await?;
+            ok(reply, ())
+        }
         TypedRpcRequest::SkillsList(p, reply) => {
             ok(reply, app.list_skills(p.workspace_root, p.refresh).await?)
         }
         TypedRpcRequest::InstructionsRead(p, reply) => {
-            blocking(reply, move || app.read_instructions(p.workspace_root.as_deref())).await
+            ok(reply, app.read_instructions(p.workspace_root).await?)
         }
         TypedRpcRequest::InstructionsSave(p, reply) => {
             ok(reply, app.save_instructions(p.workspace_root, p.content).await?)
         }
-        TypedRpcRequest::FileRead(p, reply) => {
-            blocking(reply, move || app.read_text_file(&p.cwd, &p.path)).await
-        }
+        TypedRpcRequest::FileRead(p, reply) => ok(reply, app.read_text_file(p.cwd, p.path).await?),
         TypedRpcRequest::WorkspaceAdd(p, reply) => ok(reply, app.add_workspace(p.root).await?),
         TypedRpcRequest::ModelRead(_, reply) => ok(reply, app.read_models().await?),
         TypedRpcRequest::ModelSaveProvider(p, reply) => {
@@ -118,9 +116,15 @@ async fn dispatch(
             app.update_session_settings(&p.session_id, &p.selection).await?;
             ok(reply, ())
         }
-        TypedRpcRequest::SessionChangedFiles(p, reply) => ok(reply, app.changed_files(&p, shutdown).await?),
-        TypedRpcRequest::SessionFileDiff(p, reply) => ok(reply, app.file_diff(&p, shutdown).await?),
-        TypedRpcRequest::SessionSearch(p, reply) => blocking(reply, move || app.search_sessions(&p)).await,
+        TypedRpcRequest::SessionChangedFiles(p, reply) => {
+            ok(reply, app.changed_files(p.workspace_root).await?)
+        }
+        TypedRpcRequest::SessionFileDiff(p, reply) => {
+            ok(reply, app.file_diff(p.workspace_root, p.path).await?)
+        }
+        TypedRpcRequest::SessionSearch(p, reply) => {
+            ok(reply, app.search_sessions(p.query, p.workspace_root).await?)
+        }
         TypedRpcRequest::SessionSwitchBranch(p, reply) => {
             ok(reply, app.switch_branch(&p.session_id, &p.entry_id).await?)
         }
@@ -128,14 +132,6 @@ async fn dispatch(
     }
 }
 
-async fn blocking<T: Serialize + Send + 'static>(
-    reply: RpcEncoder<T>,
-    operation: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
-) -> Result<Box<RawValue>, RpcError> {
-    run_blocking(move || operation().and_then(|output| ok(reply, output))).await
-}
-
 fn ok<T: Serialize>(reply: RpcEncoder<T>, output: T) -> Result<Box<RawValue>, RpcError> {
-    Ok(to_raw_value(reply.encode(output).value())
-        .expect("RPC output contains JSON-compatible protocol values"))
+    Ok(to_raw_value(&reply.encode(output)).expect("RPC output contains JSON-compatible protocol values"))
 }

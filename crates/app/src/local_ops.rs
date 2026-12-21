@@ -6,10 +6,9 @@ use std::io::Read as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use agent::image::{MAX_IMAGE_BYTES, data_url, mime_for_extension};
 use protocol::ImageUpload;
 
-const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "exe",
     "com",
@@ -86,7 +85,7 @@ fn windows_explorer_path() -> PathBuf {
     )
 }
 
-pub(crate) fn open_path_blocking(cwd: &str, path: &str) -> Result<(), String> {
+pub fn open_local_path(cwd: &str, path: &str) -> Result<(), String> {
     let target = resolve_existing_windows_path(cwd, path)?;
     let target_path = Path::new(&target);
     if !target_path.is_dir()
@@ -100,7 +99,7 @@ pub(crate) fn open_path_blocking(cwd: &str, path: &str) -> Result<(), String> {
     open::that_detached(&target).map_err(|error| format!("无法打开 {target}：{error}"))
 }
 
-pub(crate) fn reveal_path_blocking(cwd: &str, path: &str) -> Result<(), String> {
+pub fn reveal_local_path(cwd: &str, path: &str) -> Result<(), String> {
     let target = resolve_existing_windows_path(cwd, path)?;
     if target.contains('"') {
         return Err(format!("路径包含不支持的引号：{target}"));
@@ -112,11 +111,11 @@ pub(crate) fn reveal_path_blocking(cwd: &str, path: &str) -> Result<(), String> 
         .map_err(|error| format!("无法在资源管理器中定位 {target}：{error}"))
 }
 
-pub(crate) fn read_image(path: &Path) -> Result<Option<ImageUpload>, String> {
+pub fn read_attachment_image(path: &Path) -> Result<Option<ImageUpload>, String> {
     let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
         return Ok(None);
     };
-    let Some(mime) = agent::image_mime_for_extension(extension) else {
+    let Some(mime) = mime_for_extension(extension) else {
         return Ok(None);
     };
     let file = File::open(path).map_err(|error| error.to_string())?;
@@ -124,17 +123,13 @@ pub(crate) fn read_image(path: &Path) -> Result<Option<ImageUpload>, String> {
     if !meta.is_file() {
         return Ok(None);
     }
-    let cap = usize::try_from(meta.len().min(MAX_IMAGE_BYTES)).unwrap_or(0).saturating_add(1);
+    let max_bytes = MAX_IMAGE_BYTES as u64;
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0).saturating_add(1);
     let mut bytes = Vec::with_capacity(cap);
-    file.take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+    file.take(max_bytes + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_IMAGE_BYTES {
         return Err("图片文件大小超过 20 MB 上限。".into());
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    Ok(Some(ImageUpload {
-        name,
-        data_url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
-    }))
+    Ok(Some(ImageUpload { name, data_url: data_url(mime, &bytes) }))
 }

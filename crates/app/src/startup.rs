@@ -11,13 +11,26 @@ use crate::desktop::AppServer;
 
 const STREAM_CHANNEL_CAPACITY: usize = 4096;
 
-pub(crate) fn data_directory() -> Result<PathBuf, String> {
+pub(crate) fn init(
+    interactive_ui: bool,
+    startup_log: &'static str,
+) -> Result<(File, AppServer, mpsc::Receiver<StreamEnvelope>), String> {
+    let home = data_directory()?;
+    let data_lock = lock(&home).map_err(|error| lock_message(&home, &error))?;
+    crate::logging::init(&home);
+    tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "{startup_log}");
+    let store = open_store(&home)?;
+    let (server, events) = start(&home, store, interactive_ui);
+    Ok((data_lock, server, events))
+}
+
+fn data_directory() -> Result<PathBuf, String> {
     let home = app_core::resolve_home()?;
     fs::create_dir_all(&home).map_err(|error| format!("failed to create {}: {error}", home.display()))?;
     Ok(home)
 }
 
-pub(crate) fn lock(home: &Path) -> Result<File, TryLockError> {
+fn lock(home: &Path) -> Result<File, TryLockError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -29,7 +42,7 @@ pub(crate) fn lock(home: &Path) -> Result<File, TryLockError> {
     Ok(file)
 }
 
-pub(crate) fn lock_message(home: &Path, error: &TryLockError) -> String {
+fn lock_message(home: &Path, error: &TryLockError) -> String {
     match error {
         TryLockError::WouldBlock => {
             format!("数据目录已被另一个 {} 程序使用：{}", app_core::identity::APP_NAME, home.display())
@@ -38,15 +51,15 @@ pub(crate) fn lock_message(home: &Path, error: &TryLockError) -> String {
     }
 }
 
-pub(crate) fn open_store(home: &Path) -> Result<SessionStore, String> {
+fn open_store(home: &Path) -> Result<SessionStore, String> {
     SessionStore::open(home).map_err(|error| error.to_string())
 }
 
-pub(crate) fn start(
+fn start(
     home: &Path,
     store: SessionStore,
     interactive_ui: bool,
-) -> (Arc<AppServer>, mpsc::Receiver<StreamEnvelope>) {
+) -> (AppServer, mpsc::Receiver<StreamEnvelope>) {
     let models = Arc::new(ModelConfigManager::open(home.to_path_buf()));
     let mcp = Arc::new(mcp::McpManager::open(home.to_path_buf()));
     let (stream, events) = mpsc::channel(STREAM_CHANNEL_CAPACITY);

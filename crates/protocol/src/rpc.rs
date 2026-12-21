@@ -1,6 +1,6 @@
 use crate::{
-    AppBootstrap, ChangedFile, ContextModule, ImageUpload, McpListParams, McpSaveParams, McpServerParams,
-    McpServerState, ModelCatalogResult, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput,
+    AppBootstrap, ChangedFile, ContextModule, ImageUpload, McpSaveParams, McpServerParams, McpServerState,
+    ModelCatalogResult, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput,
     QuestionAnswerParams, SessionFileDiffResult, SessionReadResult, SessionSearchHit, SessionStartResult,
     SkillCatalog, TextDocument, Workspace,
 };
@@ -40,7 +40,7 @@ pub struct SkillsListParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct InstructionsReadParams {
+pub struct OptionalWorkspaceParams {
     pub workspace_root: Option<String>,
 }
 
@@ -192,12 +192,6 @@ pub struct UpdateSettingsParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionChangedFilesParams {
-    pub workspace_root: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionFileDiffParams {
     pub workspace_root: String,
     pub path: String,
@@ -251,17 +245,8 @@ pub struct SavePrefsParams {
 pub struct RpcEncoder<T>(PhantomData<fn(T)>);
 
 impl<T: Serialize> RpcEncoder<T> {
-    pub fn encode(self, value: T) -> RpcResult<T> {
-        RpcResult(value)
-    }
-}
-
-#[derive(Debug)]
-pub struct RpcResult<T>(T);
-
-impl<T: Serialize> RpcResult<T> {
-    pub fn value(&self) -> &T {
-        &self.0
+    pub fn encode(self, value: T) -> T {
+        value
     }
 }
 
@@ -297,7 +282,7 @@ rpc_methods! {
     AppSavePrefs => "app.savePrefs" (SavePrefsParams) -> (),
     FileRead => "file.read" (FileReadParams) -> TextDocument,
     SkillsList => "skills.list" (SkillsListParams) -> SkillCatalog,
-    InstructionsRead => "instructions.read" (InstructionsReadParams) -> TextDocument,
+    InstructionsRead => "instructions.read" (OptionalWorkspaceParams) -> TextDocument,
     InstructionsSave => "instructions.save" (InstructionsSaveParams) -> TextDocument,
     WorkspaceAdd => "workspace.add" (WorkspaceAddParams) -> Workspace,
     WorkspaceRemove => "workspace.remove" (WorkspaceParams) -> (),
@@ -306,7 +291,7 @@ rpc_methods! {
     ModelDiscover => "model.discover" (DiscoverModelsParams) -> Vec<String>,
     ModelRemoveProvider => "model.removeProvider" (ProviderParams) -> ModelCatalogResult,
     ModelSaveWebSearch => "model.saveWebSearch" (WebSearchSaveParams) -> ModelCatalogResult,
-    McpList => "mcp.list" (McpListParams) -> Vec<McpServerState>,
+    McpList => "mcp.list" (OptionalWorkspaceParams) -> Vec<McpServerState>,
     McpSave => "mcp.save" (McpSaveParams) -> Vec<McpServerState>,
     McpRemove => "mcp.remove" (McpServerParams) -> Vec<McpServerState>,
     McpReconnect => "mcp.reconnect" (McpServerParams) -> McpServerState,
@@ -324,7 +309,7 @@ rpc_methods! {
     SessionContext => "session.context" (SessionParams) -> (),
     BackgroundTaskStop => "session.stopBackgroundTask" (BackgroundTaskParams) -> (),
     SessionUpdateSettings => "session.updateSettings" (UpdateSettingsParams) -> (),
-    SessionChangedFiles => "session.changedFiles" (SessionChangedFilesParams) -> Vec<ChangedFile>,
+    SessionChangedFiles => "session.changedFiles" (WorkspaceParams) -> Vec<ChangedFile>,
     SessionFileDiff => "session.fileDiff" (SessionFileDiffParams) -> SessionFileDiffResult,
     SessionSearch => "session.search" (SessionSearchParams) -> Vec<SessionSearchHit>,
     SessionSwitchBranch => "session.switchBranch" (SessionSwitchBranchParams) -> SessionReadResult,
