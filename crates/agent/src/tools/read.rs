@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::file_ops::{FileReadTracker, resolve_tool_path};
 use super::registry::{
-    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, ToolDisplay, ToolExecution, default_cap_summary,
-    default_max_kb, error_result,
+    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, OutputBudget, ToolDisplay, ToolExecution,
+    default_cap_summary, default_max_kb, error_result,
 };
 use protocol::BuiltinToolName;
 
@@ -47,6 +47,7 @@ pub(crate) fn execute(
     args: &ReadArgs,
     cwd: &Path,
     file_reads: &FileReadTracker,
+    output_budget: OutputBudget,
     signal: &CancellationToken,
 ) -> ToolExecution {
     if signal.is_cancelled() {
@@ -54,7 +55,7 @@ pub(crate) fn execute(
     }
     let full_path = resolve_tool_path(cwd, &args.path);
     if full_path.is_dir() {
-        return read_directory_listing(&full_path, &args.path);
+        return read_directory_listing(&full_path, &args.path, output_budget);
     }
     let file = match File::open(&full_path) {
         Ok(file) => file,
@@ -74,7 +75,7 @@ pub(crate) fn execute(
         Ok(_) => {}
         Err(error) => return error_result(format!("Could not read file: {}. {error}", args.path)),
     }
-    let execution = execute_reader(&args.path, args.offset, args.limit, &mut reader, signal);
+    let execution = execute_reader(&args.path, args.offset, args.limit, output_budget, &mut reader, signal);
     if !execution.is_error()
         && let (Some(key), Some(metadata)) = (canonical_key, metadata.as_ref())
     {
@@ -104,6 +105,7 @@ fn execute_reader(
     path: &str,
     offset: Option<u64>,
     limit: Option<u64>,
+    output_budget: OutputBudget,
     reader: &mut impl BufRead,
     signal: &CancellationToken,
 ) -> ToolExecution {
@@ -116,9 +118,20 @@ fn execute_reader(
     let start_line =
         offset.map_or(0, |offset| usize::try_from(offset).unwrap_or(usize::MAX).saturating_sub(1));
     let start_line_display = start_line + 1;
-    let user_line_limit = limit.map_or(DEFAULT_MAX_LINES, |limit| {
-        usize::try_from(limit).unwrap_or(DEFAULT_MAX_LINES).min(DEFAULT_MAX_LINES)
-    });
+    let (byte_limit, user_line_limit, sandbox_mode) = match output_budget {
+        OutputBudget::Model => (
+            DEFAULT_MAX_BYTES,
+            limit.map_or(DEFAULT_MAX_LINES, |limit| {
+                usize::try_from(limit).unwrap_or(DEFAULT_MAX_LINES).min(DEFAULT_MAX_LINES)
+            }),
+            false,
+        ),
+        OutputBudget::Sandbox { max_bytes } => (
+            max_bytes,
+            limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX)),
+            true,
+        ),
+    };
     let mut state = ReadState {
         display_body: String::new(),
         line_count: 0,
@@ -146,7 +159,7 @@ fn execute_reader(
                 }
             }
         }
-        let mut line_reader = std::io::Read::take(&mut *reader, (DEFAULT_MAX_BYTES + 4) as u64);
+        let mut line_reader = std::io::Read::take(&mut *reader, (byte_limit.saturating_add(4)) as u64);
         let hit_newline = match read_line_bytes(&mut line_reader, &mut line_buf) {
             Ok(Some(hit_newline)) => hit_newline,
             Ok(None) => break,
@@ -164,12 +177,22 @@ fn execute_reader(
         };
         line_number += 1;
         let text = String::from_utf8_lossy(line_slice);
-        let prefix_len = line_number.ilog10() as usize + 3;
+        let prefix_len = if sandbox_mode {
+            0
+        } else {
+            line_number.ilog10() as usize + 3
+        };
         let sep = usize::from(state.line_count > 0);
         let next_bytes = state.selected_bytes + prefix_len + text.len() + sep;
-        if next_bytes > DEFAULT_MAX_BYTES {
+        if next_bytes > byte_limit {
+            if sandbox_mode {
+                return error_result(format!(
+                    "Could not read file: {path}. Exceeds sandbox read limit ({}); use offset/limit, grep, or bash.",
+                    super::output::SizeDisplay(byte_limit as u64, "")
+                ));
+            }
             if state.line_count == 0 {
-                let text_budget = DEFAULT_MAX_BYTES.saturating_sub(prefix_len);
+                let text_budget = byte_limit.saturating_sub(prefix_len);
                 let prefix = &text[..text.floor_char_boundary(text_budget)];
                 state.display_body.push_str(prefix);
                 state.display_body.push_str("…[truncated]");
@@ -205,6 +228,11 @@ fn execute_reader(
         return error_result(format!(
             "Offset {start_line_display} is beyond end of file ({line_number} lines total)"
         ));
+    }
+
+    if sandbox_mode {
+        let source = read_source(start_line_display, &state);
+        return ToolExecution::text(state.display_body).with_read_source(source);
     }
 
     if state.selected_truncated {
@@ -357,7 +385,7 @@ fn dir_file_size(bytes: u64) -> super::output::SizeDisplay {
     super::output::SizeDisplay(bytes, " ")
 }
 
-fn read_directory_listing(dir: &Path, display_path: &str) -> ToolExecution {
+fn read_directory_listing(dir: &Path, display_path: &str, output_budget: OutputBudget) -> ToolExecution {
     let entries_iter = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(error) => return error_result(format!("Could not read directory: {display_path}. {error}")),
@@ -380,14 +408,27 @@ fn read_directory_listing(dir: &Path, display_path: &str) -> ToolExecution {
             .then_with(|| a.1.cmp(&b.1))
     });
     let total = items.len();
-    let shown = total.min(MAX_DIR_LIST_ENTRIES);
+    let max_entries = match output_budget {
+        OutputBudget::Model => MAX_DIR_LIST_ENTRIES,
+        OutputBudget::Sandbox { .. } => usize::MAX,
+    };
+    let shown = total.min(max_entries);
     let mut out = format!("Directory listing for {display_path} ({total} entries):\n");
-    for (is_dir, name, len) in items.into_iter().take(MAX_DIR_LIST_ENTRIES) {
-        if is_dir {
-            let _ = writeln!(out, "{name}/");
+    for (is_dir, name, len) in items.into_iter().take(max_entries) {
+        let line = if is_dir {
+            format!("{name}/\n")
         } else {
-            let _ = writeln!(out, "{name}  ({})", dir_file_size(len));
+            format!("{name}  ({})\n", dir_file_size(len))
+        };
+        if let OutputBudget::Sandbox { max_bytes } = output_budget
+            && out.len().saturating_add(line.len()) > max_bytes
+        {
+            return error_result(format!(
+                "Could not read directory: {display_path}. Listing exceeds sandbox limit ({}); use glob to filter.",
+                super::output::SizeDisplay(max_bytes as u64, "")
+            ));
         }
+        out.push_str(&line);
     }
     if total > shown {
         let _ = write!(out, "\n[Showing {shown}/{total} entries; use glob to filter.]");

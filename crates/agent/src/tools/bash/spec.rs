@@ -38,7 +38,7 @@ pub(crate) struct BashArgs {
 pub(crate) struct RunCommand {
     pub(crate) command: String,
     pub(crate) timeout_ms: Option<NonZeroU64>,
-    pub(crate) yield_time_ms: u64,
+    pub(crate) yield_time_ms: Option<u64>,
 }
 
 impl RunCommand {
@@ -64,7 +64,7 @@ pub(crate) enum BashCommand {
 
 impl BashArgs {
     pub(crate) fn validate(self) -> Result<BashCommand, ToolExecution> {
-        let yield_time_ms = self.yield_time_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
+        let yield_time_ms = self.yield_time_ms.map(|ms| ms.min(MAX_WAIT_MS));
         let command = match self.task_action {
             Some(TaskAction::List) => {
                 if self.command.as_deref().is_some_and(|c| !c.trim().is_empty()) {

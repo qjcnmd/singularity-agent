@@ -16,14 +16,14 @@ use tokio::process::Command;
 use tokio::time::{Instant, Interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::registry::{ABORTED_MESSAGE, ToolDisplay, ToolExecution};
+use crate::tools::output::{CaptureState, SandboxCapture, SizeDisplay};
+use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolDisplay, ToolExecution};
 
 use super::pump::OutputStreams;
 #[cfg(windows)]
 use super::shell::augmented_git_bash_path;
 use super::shell::bash_path;
 use super::spec::RunCommand;
-use crate::tools::output::CaptureState;
 
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 // MSYS2 `Git\usr\bin\bash.exe -c <cmd>` silently truncates arguments past ~8,186 bytes
@@ -134,6 +134,10 @@ impl Process {
         run_blocking_inline(|| self.capture.persist());
     }
 
+    pub(super) fn discard_sandbox_raw(&mut self) {
+        self.capture.discard_sandbox_raw();
+    }
+
     fn ingest(&mut self, chunk: &str) {
         if self.capture.will_write_disk(chunk) {
             run_blocking_inline(|| self.capture.ingest(chunk));
@@ -142,7 +146,12 @@ impl Process {
         }
     }
 
-    pub(super) async fn spawn(run: &RunCommand, cwd: &Path, output_directory: &Path) -> Result<Self, String> {
+    pub(super) async fn spawn(
+        run: &RunCommand,
+        cwd: &Path,
+        output_directory: &Path,
+        output_budget: OutputBudget,
+    ) -> Result<Self, String> {
         let command_text = run.command.clone();
         let cwd = cwd.to_path_buf();
         let script_directory = output_directory.to_path_buf();
@@ -207,7 +216,7 @@ impl Process {
                 finished: false,
             },
             output,
-            capture: CaptureState::new(output_directory.to_path_buf()),
+            capture: CaptureState::new_for_budget(output_directory.to_path_buf(), output_budget),
             progress,
             started,
             timeout,
@@ -315,14 +324,34 @@ fn build_finished_execution(
 ) -> (ToolExecution, CommandOutputSnapshot) {
     let ui_display =
         finished_output(finished.display_content, finished.display_spill_note.as_deref(), outcome, truncated);
-    let model_text =
-        finished_output(finished.model_content, finished.model_spill_note.as_deref(), outcome, truncated);
+    let (model_text, force_error) = match finished.sandbox_raw {
+        None => (
+            finished_output(finished.model_content, finished.model_spill_note.as_deref(), outcome, truncated),
+            false,
+        ),
+        Some(SandboxCapture::Ok(raw)) => (finished_sandbox_output(raw, outcome, truncated), false),
+        Some(SandboxCapture::Overflowed { total_bytes, max_bytes }) => {
+            let mut msg = format!(
+                "Command output exceeded sandbox limit ({}; {} total).",
+                SizeDisplay(max_bytes as u64, ""),
+                SizeDisplay(total_bytes as u64, ""),
+            );
+            append_outcome_status(&mut msg, outcome);
+            if truncated {
+                append_status(&mut msg, OUTPUT_TRUNCATED_BACKGROUND_NOTE);
+            }
+            if let Some(note) = finished.model_spill_note.as_deref() {
+                append_status(&mut msg, note);
+            }
+            (msg, true)
+        }
+    };
     let bash_status = match outcome {
         Outcome::Exited(code) => BashStatus::Exited { code: *code },
         Outcome::Stopped => BashStatus::Stopped,
         Outcome::Failed(_) | Outcome::CleanupFailed(_) => BashStatus::Failed,
     };
-    let mut execution = if matches!(outcome, Outcome::Exited(0)) {
+    let mut execution = if matches!(outcome, Outcome::Exited(0)) && !force_error {
         ToolExecution::text(model_text)
     } else {
         ToolExecution::error(model_text)
@@ -337,18 +366,30 @@ fn build_finished_execution(
     (execution, finished.model_snapshot)
 }
 
+fn append_outcome_status(content: &mut String, outcome: &Outcome) {
+    match outcome {
+        Outcome::Exited(0) => {}
+        Outcome::Exited(code) => append_status(content, &format!("Command exited with code {code}")),
+        Outcome::Stopped => append_status(content, ABORTED_MESSAGE),
+        Outcome::Failed(message) | Outcome::CleanupFailed(message) => append_status(content, message),
+    }
+}
+
+fn finished_sandbox_output(mut content: String, outcome: &Outcome, truncated: bool) -> String {
+    append_outcome_status(&mut content, outcome);
+    if truncated {
+        append_status(&mut content, OUTPUT_TRUNCATED_BACKGROUND_NOTE);
+    }
+    content
+}
+
 fn finished_output(
     mut content: String,
     spill_note: Option<&str>,
     outcome: &Outcome,
     truncated: bool,
 ) -> String {
-    match outcome {
-        Outcome::Exited(0) => {}
-        Outcome::Exited(code) => append_status(&mut content, &format!("Command exited with code {code}")),
-        Outcome::Stopped => append_status(&mut content, ABORTED_MESSAGE),
-        Outcome::Failed(message) | Outcome::CleanupFailed(message) => append_status(&mut content, message),
-    }
+    append_outcome_status(&mut content, outcome);
     if content.is_empty() {
         content = "(no output)".to_string();
     }

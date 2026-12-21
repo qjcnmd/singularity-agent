@@ -161,7 +161,7 @@ async fn write_and_tool_validation_contracts() {
     else {
         panic!("oversized yield_time_ms should clamp instead of rejecting");
     };
-    assert_eq!(clamped.yield_time_ms, 120_000);
+    assert_eq!(clamped.yield_time_ms, Some(120_000));
     assert!(reg.preflight("bash", &json!({ "command": "x", "description": "removed" })).is_err());
 
     let Ok(DispatchedTool::Worker(WorkerTool::Grep(args))) = reg.preflight(
@@ -242,7 +242,9 @@ async fn write_and_tool_validation_contracts() {
         let Ok(DispatchedTool::Worker(WorkerTool::Glob(parsed))) = search_reg.preflight("glob", &args) else {
             panic!("glob preflight");
         };
-        glob::execute(&parsed, &tmp.0, &sig).content().to_owned()
+        glob::execute(&parsed, &tmp.0, crate::tools::OutputBudget::Model, &sig)
+            .content()
+            .to_owned()
     };
     let default_glob = run_glob(json!({ "pattern": "*.rs" }));
     assert!(
@@ -259,7 +261,9 @@ async fn write_and_tool_validation_contracts() {
         let Ok(DispatchedTool::Worker(WorkerTool::Grep(parsed))) = search_reg.preflight("grep", &args) else {
             panic!("grep preflight");
         };
-        grep::execute(&parsed, &tmp.0, &sig).content().to_owned()
+        grep::execute(&parsed, &tmp.0, crate::tools::OutputBudget::Model, &sig)
+            .content()
+            .to_owned()
     };
     let default_grep = run_grep(json!({ "pattern": "needle_token", "output_mode": "files_with_matches" }));
     assert!(
@@ -412,7 +416,7 @@ proptest! {
                     else {
                         panic!("read preflight");
                     };
-                    let res = read::execute(&args, &tmp.0, &tracker, &sig);
+                    let res = read::execute(&args, &tmp.0, &tracker, crate::tools::OutputBudget::Model, &sig);
                     prop_assert!(!res.is_error(), "read failed: {}", res.content());
                     prop_assert!(
                         res.content().contains(&format!("{start}| row {start:02}")),
@@ -429,7 +433,7 @@ proptest! {
                     else {
                         panic!("full read preflight");
                     };
-                    let res = read::execute(&args, &tmp.0, &tracker, &sig);
+                    let res = read::execute(&args, &tmp.0, &tracker, crate::tools::OutputBudget::Model, &sig);
                     prop_assert!(!res.is_error(), "full read failed: {}", res.content());
                     prop_assert!(
                         res.content().contains("1| row 01"),

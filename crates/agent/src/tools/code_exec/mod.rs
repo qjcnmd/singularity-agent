@@ -1,7 +1,12 @@
+mod gate;
+mod truncate;
+
 use std::fmt::Write as _;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use protocol::BuiltinToolName;
@@ -9,23 +14,25 @@ use rquickjs::function::Async;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Coerced, Ctx, FromJs, Function, Promise, Value,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use self::gate::InnerConcurrencyGate;
+use self::truncate::{JsReturn, bound_code_exec_output};
 use super::registry::{
-    ABORTED_MESSAGE, COMMAND_MAX_BYTES, DispatchedTool, ToolConcurrency, ToolContext, ToolExecution,
-    ToolRegistrySnapshot, error_result,
+    ABORTED_MESSAGE, COMMAND_MAX_BYTES, DispatchedTool, OutputBudget, SANDBOX_INNER_MAX_BYTES, ToolContext,
+    ToolExecution, ToolRegistrySnapshot, error_result,
 };
 use crate::image::InputImage;
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_JS_CPU_BUDGET_MS: u64 = 5_000;
 const JS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const JS_STACK_LIMIT_BYTES: usize = 1024 * 1024;
 const MAX_INNER_TOOL_CALLS: usize = 64;
-const MAX_INNER_PARALLEL_TOOLS: usize = 8;
 const MAX_CONSOLE_BYTES: usize = 256 * 1024;
 const MAX_COLLECTED_IMAGES: usize = 16;
 
@@ -34,32 +41,61 @@ const MAX_COLLECTED_IMAGES: usize = 16;
 pub(crate) struct CodeExecArgs {
     pub(crate) code: String,
     #[serde(default)]
+    pub(crate) inputs: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ValidatedCodeExecArgs {
+    pub(crate) code: String,
+    pub(crate) inputs_json: Option<String>,
     pub(crate) timeout_ms: Option<u64>,
 }
 
 impl CodeExecArgs {
-    pub(crate) fn validate(self) -> Result<Self, ToolExecution> {
+    pub(crate) fn validate(self) -> Result<ValidatedCodeExecArgs, ToolExecution> {
         if self.code.trim().is_empty() {
             return Err(error_result("invalid tool arguments: code must not be empty"));
         }
         if self.timeout_ms == Some(0) {
             return Err(error_result("invalid tool arguments: timeout_ms must be at least 1"));
         }
+        let inputs_json = match self.inputs {
+            None => None,
+            Some(value) => {
+                if !value.is_object() {
+                    return Err(error_result("invalid tool arguments: inputs must be a JSON object"));
+                }
+                let encoded = serde_json::to_string(&value)
+                    .map_err(|err| error_result(format!("invalid tool arguments: {err}")))?;
+                if encoded.len() > SANDBOX_INNER_MAX_BYTES {
+                    return Err(error_result(format!(
+                        "invalid tool arguments: inputs exceeds {} limit",
+                        super::output::SizeDisplay(SANDBOX_INNER_MAX_BYTES as u64, "")
+                    )));
+                }
+                Some(encoded)
+            }
+        };
         let timeout_ms = self.timeout_ms.map(|ms| ms.clamp(1, MAX_TIMEOUT_MS));
-        Ok(Self { code: self.code, timeout_ms })
+        Ok(ValidatedCodeExecArgs { code: self.code, inputs_json, timeout_ms })
     }
 }
 
 pub(crate) fn spec() -> model::ToolDefinition {
+    let inner_mib = SANDBOX_INNER_MAX_BYTES / (1024 * 1024);
+    let timeout_secs = DEFAULT_TIMEOUT_MS / 1000;
     model::ToolDefinition {
         name: BuiltinToolName::CodeExec.as_str().to_string(),
         description: format!(
-            "Run async JS in QuickJS to orchestrate tools (`await tools.<name>(args)`, `Promise.all`, loops, local filtering); tools resolve to text or reject on error. Use `console.log` or `return` (default {DEFAULT_TIMEOUT_MS}ms, max {MAX_INNER_TOOL_CALLS} calls)."
+            "Run async JS in QuickJS (`await tools.<name>(args)`, `Promise.all`). Inner tools return raw strings up to {inner_mib} MiB (`read` omits line prefixes; `bash` waits unless `yield_time_ms` is set) and reject on error. Use `console.log` or `return` ({timeout_secs}s timeout, max {MAX_INNER_TOOL_CALLS} calls)."
         ),
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "code": { "type": "string", "description": "Async JS body" },
+                "inputs": { "type": "object", "description": "Optional JSON object injected as read-only globalThis.inputs" },
                 "timeout_ms": { "type": "integer" }
             },
             "required": ["code"]
@@ -67,64 +103,90 @@ pub(crate) fn spec() -> model::ToolDefinition {
     }
 }
 
-struct InnerConcurrencyGate {
-    in_flight: Mutex<Vec<(usize, ToolConcurrency)>>,
-    next_id: AtomicUsize,
-    notify: Notify,
+#[derive(Default)]
+struct CpuClockState {
+    accumulated_ns: u64,
+    active_since: Option<Instant>,
 }
 
-impl Default for InnerConcurrencyGate {
-    fn default() -> Self {
+struct JsCpuBudget {
+    limit_ns: u64,
+    state: Mutex<CpuClockState>,
+    exceeded: AtomicBool,
+}
+
+impl JsCpuBudget {
+    fn new(limit_ms: u64) -> Self {
         Self {
-            in_flight: Mutex::new(Vec::new()),
-            next_id: AtomicUsize::new(1),
-            notify: Notify::new(),
+            limit_ns: limit_ms.saturating_mul(1_000_000),
+            state: Mutex::new(CpuClockState::default()),
+            exceeded: AtomicBool::new(false),
         }
+    }
+
+    fn enter(&self) -> CpuSliceGuard<'_> {
+        let mut state = self.state.lock().expect("js cpu budget lock poisoned");
+        state.active_since = Some(Instant::now());
+        CpuSliceGuard { budget: self }
+    }
+
+    fn check_exceeded(&self) -> bool {
+        if self.exceeded.load(Ordering::Relaxed) {
+            return true;
+        }
+        let used_ns = {
+            let state = self.state.lock().expect("js cpu budget lock poisoned");
+            let active_ns = state
+                .active_since
+                .map_or(0u64, |started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            state.accumulated_ns.saturating_add(active_ns)
+        };
+        if used_ns >= self.limit_ns {
+            self.exceeded.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn is_exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
     }
 }
 
-struct InnerPermit {
-    gate: Arc<InnerConcurrencyGate>,
-    id: usize,
+struct CpuSliceGuard<'a> {
+    budget: &'a JsCpuBudget,
 }
 
-impl Drop for InnerPermit {
+impl Drop for CpuSliceGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self.gate.in_flight.lock().expect("inner concurrency gate lock poisoned");
-        active.retain(|(entry_id, _)| *entry_id != self.id);
-        drop(active);
-        self.gate.notify.notify_waiters();
+        let mut state = self.budget.state.lock().expect("js cpu budget lock poisoned");
+        if let Some(started) = state.active_since.take() {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            state.accumulated_ns = state.accumulated_ns.saturating_add(elapsed_ns);
+            if state.accumulated_ns >= self.budget.limit_ns {
+                self.budget.exceeded.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 
-impl InnerConcurrencyGate {
-    async fn acquire(
-        self: &Arc<Self>,
-        concurrency: ToolConcurrency,
-        signal: &CancellationToken,
-    ) -> Option<InnerPermit> {
-        loop {
-            if signal.is_cancelled() {
-                return None;
-            }
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut active = self.in_flight.lock().expect("inner concurrency gate lock poisoned");
-                if active.len() < MAX_INNER_PARALLEL_TOOLS
-                    && active.iter().all(|(_, existing)| existing.is_compatible_with(&concurrency))
-                {
-                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                    active.push((id, concurrency));
-                    return Some(InnerPermit { gate: Arc::clone(self), id });
-                }
-            }
-            tokio::select! {
-                () = signal.cancelled() => return None,
-                () = notified => {}
-            }
+struct BudgetedFuture<'a, F> {
+    inner: Pin<Box<F>>,
+    budget: &'a JsCpuBudget,
+    cancel: CancellationToken,
+}
+
+impl<F: Future> Future for BudgetedFuture<'_, F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _slice = self.budget.enter();
+        let poll = self.inner.as_mut().poll(cx);
+        drop(_slice);
+        if self.budget.is_exceeded() {
+            self.cancel.cancel();
         }
+        poll
     }
 }
 
@@ -232,9 +294,14 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Serialize)]
+struct ToolReply<'a> {
+    ok: bool,
+    content: &'a str,
+}
+
 fn encode_tool_reply(ok: bool, content: &str) -> String {
-    serde_json::to_string(&json!({ "ok": ok, "content": content }))
-        .expect("serializing code_exec bridge reply succeeds")
+    serde_json::to_string(&ToolReply { ok, content }).expect("serializing code_exec bridge reply succeeds")
 }
 
 async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: String) -> String {
@@ -298,6 +365,23 @@ function __fmt(args) {
     try { return JSON.stringify(arg); } catch (_) { return String(arg); }
   }).join(" ");
 }
+globalThis.__install_inputs = (raw) => {
+  const stack = [raw];
+  while (stack.length > 0) {
+    const val = stack.pop();
+    if (val && typeof val === "object" && !Object.isFrozen(val)) {
+      Object.freeze(val);
+      for (const key of Object.keys(val)) stack.push(val[key]);
+    }
+  }
+  Object.defineProperty(globalThis, "inputs", {
+    value: raw,
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+  delete globalThis.__install_inputs;
+};
 async function __call(name, args) {
   const payload = JSON.stringify(args === undefined ? {} : args);
   const raw = await __invoke_tool(name, payload);
@@ -315,48 +399,66 @@ globalThis.tools = Object.freeze({
     script
 }
 
-fn format_caught_error(err: CaughtError<'_>) -> String {
+fn format_caught_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>) -> String {
     match err {
         CaughtError::Exception(exc) => {
             let msg = exc.message().unwrap_or_else(|| exc.to_string());
-            match exc.stack() {
+            let stack = exc.stack().map(|raw| {
+                raw.lines()
+                    .filter(|line| !line.trim_start().starts_with("at __call ("))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            match stack {
                 Some(stack) if !stack.trim().is_empty() => format!("{msg}\n{stack}"),
                 _ => msg,
             }
         }
-        CaughtError::Value(val) => format!("Thrown value: {val:?}"),
+        CaughtError::Value(val) => format_js_return(ctx, val)
+            .map(JsReturn::into_string)
+            .unwrap_or_else(|| "undefined".to_string()),
         CaughtError::Error(err) => err.to_string(),
     }
 }
 
-fn format_js_return<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<String> {
+fn format_js_return<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<JsReturn> {
     if value.is_undefined() {
         return None;
     }
     if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
-        return Some(text);
+        return Some(JsReturn::Text(text));
     }
+    let is_structured = value.is_object() || value.is_array();
     if let Ok(Some(json_str)) = ctx.json_stringify(value.clone())
         && let Ok(text) = json_str.to_string()
     {
-        return Some(text);
+        return Some(if is_structured {
+            JsReturn::Json(text)
+        } else {
+            JsReturn::Text(text)
+        });
     }
-    Coerced::<String>::from_js(ctx, value).ok().map(|coerced| coerced.0)
+    Coerced::<String>::from_js(ctx, value).ok().map(|coerced| JsReturn::Text(coerced.0))
 }
 
 async fn run_js_sandbox(
     code: String,
+    inputs_json: Option<String>,
     tool_names: Vec<&'static str>,
     state: Arc<BridgeState>,
     interrupted: Arc<AtomicBool>,
+    cpu_budget: Arc<JsCpuBudget>,
     tokio_handle: tokio::runtime::Handle,
-) -> Result<Option<String>, String> {
+) -> Result<Option<JsReturn>, String> {
     let runtime =
         AsyncRuntime::new().map_err(|err| format!("Failed to initialize QuickJS runtime: {err}"))?;
     runtime.set_memory_limit(JS_MEMORY_LIMIT_BYTES).await;
     runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES).await;
+    let interrupt_budget = Arc::clone(&cpu_budget);
     runtime
-        .set_interrupt_handler(Some(Box::new(move || interrupted.load(Ordering::Relaxed))))
+        .set_interrupt_handler(Some(Box::new(move || {
+            interrupted.load(Ordering::Relaxed) || interrupt_budget.check_exceeded()
+        })))
         .await;
 
     let context = AsyncContext::full(&runtime)
@@ -367,56 +469,75 @@ async fn run_js_sandbox(
     let wrapped = format!("(async () => {{\n{code}\n}})()");
     let cancel = state.context.signal.clone();
 
-    let eval_result = context
-        .async_with(async |ctx| -> Result<Option<String>, String> {
-            let globals = ctx.globals();
-            let log_state = Arc::clone(&state);
-            let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
-                log_state.record_log(&level, &message);
-            })
-            .catch(&ctx)
-            .map_err(format_caught_error)?;
-            globals.set("__log", log_fn).catch(&ctx).map_err(format_caught_error)?;
+    let eval_fut = context.async_with(async |ctx| -> Result<Option<JsReturn>, String> {
+        let globals = ctx.globals();
+        let log_state = Arc::clone(&state);
+        let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
+            log_state.record_log(&level, &message);
+        })
+        .catch(&ctx)
+        .map_err(|err| format_caught_error(&ctx, err))?;
+        globals.set("__log", log_fn).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
 
-            let invoke_state = Arc::clone(&state);
-            let invoke_handle = tokio_handle.clone();
-            let invoke_fn = Function::new(
-                ctx.clone(),
-                Async(move |name: String, args_json: String| {
-                    let bridge = Arc::clone(&invoke_state);
-                    let handle = invoke_handle.clone();
-                    async move {
-                        let guard = bridge.begin_inner_task();
-                        let task = handle.spawn(async move {
-                            let _guard = guard;
-                            invoke_inner_tool(bridge, name, args_json).await
-                        });
-                        match task.await {
-                            Ok(reply) => reply,
-                            Err(join_err) => {
-                                encode_tool_reply(false, &format!("inner tool task failed: {join_err}"))
-                            }
+        let invoke_state = Arc::clone(&state);
+        let invoke_handle = tokio_handle.clone();
+        let invoke_fn = Function::new(
+            ctx.clone(),
+            Async(move |name: String, args_json: String| {
+                let bridge = Arc::clone(&invoke_state);
+                let handle = invoke_handle.clone();
+                async move {
+                    let guard = bridge.begin_inner_task();
+                    let task = handle.spawn(async move {
+                        let _guard = guard;
+                        invoke_inner_tool(bridge, name, args_json).await
+                    });
+                    match task.await {
+                        Ok(reply) => reply,
+                        Err(join_err) => {
+                            encode_tool_reply(false, &format!("inner tool task failed: {join_err}"))
                         }
                     }
-                }),
-            )
+                }
+            }),
+        )
+        .catch(&ctx)
+        .map_err(|err| format_caught_error(&ctx, err))?;
+        globals
+            .set("__invoke_tool", invoke_fn)
             .catch(&ctx)
-            .map_err(format_caught_error)?;
-            globals.set("__invoke_tool", invoke_fn).catch(&ctx).map_err(format_caught_error)?;
+            .map_err(|err| format_caught_error(&ctx, err))?;
 
-            ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(format_caught_error)?;
-            if cancel.is_cancelled() {
-                return Err(ABORTED_MESSAGE.to_string());
-            }
-            let promise: Promise<'_> = ctx.eval(wrapped).catch(&ctx).map_err(format_caught_error)?;
-            let value: Value<'_> = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(ABORTED_MESSAGE.to_string()),
-                settled = promise.into_future() => settled.catch(&ctx).map_err(format_caught_error)?,
-            };
-            Ok(format_js_return(&ctx, value))
-        })
-        .await;
+        ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
+        let raw_inputs = inputs_json.as_deref().unwrap_or("{}");
+        let parsed: Value<'_> =
+            ctx.json_parse(raw_inputs).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
+        let installer: Function<'_> = globals
+            .get("__install_inputs")
+            .catch(&ctx)
+            .map_err(|err| format_caught_error(&ctx, err))?;
+        installer
+            .call::<_, ()>((parsed,))
+            .catch(&ctx)
+            .map_err(|err| format_caught_error(&ctx, err))?;
+        if cancel.is_cancelled() {
+            return Err(ABORTED_MESSAGE.to_string());
+        }
+        let promise: Promise<'_> =
+            ctx.eval(wrapped).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
+        let value: Value<'_> = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ABORTED_MESSAGE.to_string()),
+            settled = promise.into_future() => settled.catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?,
+        };
+        Ok(format_js_return(&ctx, value))
+    });
+    let eval_result = BudgetedFuture {
+        inner: Box::pin(eval_fut),
+        budget: cpu_budget.as_ref(),
+        cancel: state.context.signal.clone(),
+    }
+    .await;
 
     match eval_result {
         Ok(inner) => inner,
@@ -426,33 +547,44 @@ async fn run_js_sandbox(
 
 fn spawn_js_sandbox(
     code: String,
+    inputs_json: Option<String>,
     tool_names: Vec<&'static str>,
     state: Arc<BridgeState>,
     interrupted: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<Result<Option<String>, String>> {
+    cpu_budget: Arc<JsCpuBudget>,
+) -> tokio::task::JoinHandle<Result<Option<JsReturn>, String>> {
     let tokio_handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let local_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("Failed to start QuickJS worker runtime: {err}"))?;
-        local_rt.block_on(run_js_sandbox(code, tool_names, state, interrupted, tokio_handle))
+        local_rt.block_on(run_js_sandbox(
+            code,
+            inputs_json,
+            tool_names,
+            state,
+            interrupted,
+            cpu_budget,
+            tokio_handle,
+        ))
     })
 }
 
-fn assemble_output(console: &str, returned: Option<&str>) -> String {
-    match (console.is_empty(), returned) {
-        (true, None) => "(no output)".to_string(),
-        (false, None) => console.to_string(),
-        (true, Some(ret)) => ret.to_string(),
-        (false, Some(ret)) => format!("{console}\n\n{ret}"),
-    }
-}
-
 pub(super) async fn execute<F: Future<Output = ()> + Send>(
-    args: CodeExecArgs,
+    args: ValidatedCodeExecArgs,
     registry: Arc<ToolRegistrySnapshot>,
     context: ToolContext,
+    on_update: impl FnMut(String) -> F + Send,
+) -> ToolExecution {
+    execute_with_cpu_budget(args, registry, context, DEFAULT_JS_CPU_BUDGET_MS, on_update).await
+}
+
+async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
+    args: ValidatedCodeExecArgs,
+    registry: Arc<ToolRegistrySnapshot>,
+    context: ToolContext,
+    js_cpu_budget_ms: u64,
     mut on_update: impl FnMut(String) -> F + Send,
 ) -> ToolExecution {
     if context.signal.is_cancelled() {
@@ -462,6 +594,7 @@ pub(super) async fn execute<F: Future<Output = ()> + Send>(
     let inner_signal = context.signal.child_token();
     let interrupted = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
+    let cpu_budget = Arc::new(JsCpuBudget::new(js_cpu_budget_ms));
 
     let watchdog = {
         let cancel = inner_signal.clone();
@@ -486,6 +619,7 @@ pub(super) async fn execute<F: Future<Output = ()> + Send>(
     let outer_signal = context.signal.clone();
     let mut inner_context = context;
     inner_context.signal = inner_signal.clone();
+    inner_context.output_budget = OutputBudget::Sandbox { max_bytes: SANDBOX_INNER_MAX_BYTES };
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<String>(64);
     let state = Arc::new(BridgeState {
@@ -500,8 +634,14 @@ pub(super) async fn execute<F: Future<Output = ()> + Send>(
         progress: progress_tx,
     });
 
-    let mut sandbox_handle =
-        spawn_js_sandbox(args.code, tool_names, Arc::clone(&state), Arc::clone(&interrupted));
+    let mut sandbox_handle = spawn_js_sandbox(
+        args.code,
+        args.inputs_json,
+        tool_names,
+        Arc::clone(&state),
+        Arc::clone(&interrupted),
+        Arc::clone(&cpu_budget),
+    );
     let mut live_log = String::new();
     let mut live_log_truncated = false;
     let run_result = loop {
@@ -543,32 +683,23 @@ pub(super) async fn execute<F: Future<Output = ()> + Send>(
         return error_result(ABORTED_MESSAGE);
     }
 
-    let (raw_output, is_error) = if timed_out.load(Ordering::Relaxed) {
-        let msg = if console.is_empty() {
-            format!("code_exec timed out after {timeout_ms}ms")
-        } else {
-            format!("{console}\n\n[code_exec timed out after {timeout_ms}ms]")
-        };
-        (msg, true)
+    let (returned, is_error) = if cpu_budget.is_exceeded() {
+        let msg = format!("[code_exec exceeded JS CPU budget ({js_cpu_budget_ms}ms)]");
+        (Some(JsReturn::Text(msg)), true)
+    } else if timed_out.load(Ordering::Relaxed) {
+        let msg = format!("[code_exec timed out after {timeout_ms}ms]");
+        (Some(JsReturn::Text(msg)), true)
     } else {
         match run_result {
-            Ok(returned) => (assemble_output(&console, returned.as_deref()), false),
-            Err(err) => {
-                let msg = if console.is_empty() {
-                    format!("JavaScript error: {err}")
-                } else {
-                    format!("{console}\n\nJavaScript error: {err}")
-                };
-                (msg, true)
-            }
+            Ok(returned) => (returned, false),
+            Err(err) => (Some(JsReturn::Text(format!("JavaScript error: {err}"))), true),
         }
     };
 
-    let bounded = tokio::task::spawn_blocking(move || {
-        super::output::format_head_tail_bounded(&raw_output, &output_directory)
-    })
-    .await
-    .expect("code_exec output bounding completes while the runtime is running");
+    let bounded =
+        tokio::task::spawn_blocking(move || bound_code_exec_output(&console, returned, &output_directory))
+            .await
+            .expect("code_exec output bounding completes while the runtime is running");
 
     let mut execution = if is_error {
         ToolExecution::error(bounded.content)
