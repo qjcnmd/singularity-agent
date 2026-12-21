@@ -284,9 +284,10 @@ pub fn protocol_picker_view<S: 'static>(
     open: bool,
     tokens: &ThemeTokens,
     on_toggle: impl Fn(&mut S) + 'static,
-    on_pick: impl Fn(&mut S, ProviderApiProtocol) + Clone + 'static,
+    on_layout: impl Fn(&mut S, [f32; 4]) + 'static,
 ) -> El {
-    let trigger = row()
+    row()
+        .key("protocol-picker-trigger")
         .role("button")
         .expanded(open)
         .label("API 协议")
@@ -298,6 +299,7 @@ pub fn protocol_picker_view<S: 'static>(
         .border(1.0, if open { tokens.accent } else { tokens.line_strong })
         .center_y()
         .cursor(Cursor::Pointer)
+        .on_layout(move |s: &mut S, rect| on_layout(s, rect))
         .on_press(on_toggle)
         .child(lbl(provider_protocol_label(value), 13.0, 400.0, 16.0, tokens.ink))
         .child(el().grow(1.0))
@@ -311,11 +313,18 @@ pub fn protocol_picker_view<S: 'static>(
                 })
                 .rotate_motion(super::motion::smooth_anim())
                 .child(lucide(&CHEVRON_RIGHT, 14.0, tokens.ink_faint)),
-        );
-    if !open {
-        return trigger;
-    }
-    let mut menu = col().w_full().px(5.0).py(5.0).gap(2.0);
+        )
+}
+
+pub(crate) fn protocol_picker_floating_menu<S: 'static>(
+    value: ProviderApiProtocol,
+    trigger_rect: Option<[f32; 4]>,
+    viewport_size: (f32, f32),
+    tokens: &ThemeTokens,
+    on_pick: impl Fn(&mut S, ProviderApiProtocol) + Clone + 'static,
+) -> El {
+    let menu_w = trigger_rect.map_or(220.0, |r| r[2].max(160.0));
+    let mut menu = col().key("protocol-picker-menu").w(menu_w).px(5.0).py(5.0).gap(2.0);
     for proto in PROVIDER_PROTOCOL_LIST {
         let selected = proto == value;
         let pick = on_pick.clone();
@@ -342,10 +351,27 @@ pub fn protocol_picker_view<S: 'static>(
         }
         menu = menu.child(opt);
     }
-    col().w_full().gap(4.0).child(trigger).child(apply_shadows(
-        menu.radius(14.0).fill(tokens.raised).border(1.0, tokens.line),
-        &tokens.shadows.floating,
-    ))
+    let menu_h = PROVIDER_PROTOCOL_LIST.len() as f32 * 36.0 + 10.0;
+    let (left, top) = match trigger_rect {
+        Some(r) => {
+            let l = r[0].clamp(8.0, (viewport_size.0 - menu_w - 8.0).max(8.0));
+            let below = r[1] + r[3] + 4.0;
+            let t = if below + menu_h > viewport_size.1 - 12.0 {
+                (r[1] - menu_h - 4.0).max(8.0)
+            } else {
+                below
+            };
+            (l, t)
+        }
+        None => ((viewport_size.0 - menu_w) * 0.5, (viewport_size.1 - menu_h) * 0.5),
+    };
+    apply_shadows(menu.radius(14.0).fill(tokens.raised).border(1.0, tokens.line), &tokens.shadows.floating)
+        .absolute(left, top)
+        .transition(rune::Transition::opacity())
+        .transition_motion(
+            rune::Curve::tween(super::motion::DUR_MENU as f32, rune::Easing::EASE_OUT),
+            rune::Curve::tween(super::motion::DUR_MENU as f32, rune::Easing::EASE_IN),
+        )
 }
 
 pub(crate) fn model_config_error_alert<S: 'static>(
@@ -517,11 +543,20 @@ fn provider_row_view<S: 'static>(
                 .child(lucide(&TRASH_2, 14.5, tokens.danger)),
         );
     }
-    let mut wrap = col().w_full().child(head);
-    if expanded && let Some(ref form) = ui.provider_editor {
-        wrap = wrap.child(provider_editor_view(form, store, tokens, kit, ui, on_action, on_ui));
-    }
-    wrap
+    let body = if expanded && let Some(ref form) = ui.provider_editor {
+        provider_editor_view(form, store, tokens, kit, ui, on_action, on_ui)
+    } else {
+        el()
+    };
+    col().w_full().min_w(0.0).child(head).child(
+        col()
+            .key(format!("provider-body-{}", p.provider_id))
+            .w_full()
+            .min_w(0.0)
+            .clip_soft(0.0)
+            .animated_height_auto(expanded, super::motion::disclosure_anim())
+            .child(body),
+    )
 }
 
 fn provider_editor_view<S: 'static>(
@@ -572,7 +607,7 @@ fn provider_editor_view<S: 'static>(
                             ui.protocol_picker_open,
                             tokens,
                             move |s| tp(s, SettingsAction::ToggleProtocolPicker),
-                            move |s, proto| pp(s, SettingsAction::SetProviderProtocol(proto)),
+                            move |s, rect| pp(s, SettingsAction::ProtocolTriggerLayout(rect)),
                         ),
                         tokens,
                     )

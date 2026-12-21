@@ -16,11 +16,13 @@ pub mod settings;
 pub mod settings_tabs;
 pub mod sidebar;
 
-use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
-use protocol::{ModelSelection, RedactedModelCatalog};
+use protocol::{McpConnectionState, ModelSelection, RedactedModelCatalog};
 use rune::{
-    Color, Cursor, Cx, El, Key, KeyEvent, TextEdit, TextStyle, Tx, Waker, col, el, row, text, text_input,
+    Color, Cursor, Cx, El, Key, KeyEvent, Pixels, SurfaceFit, TextEdit, TextStyle, Tx, Waker, col, el, row,
+    text, text_input,
 };
 use rune_kit::{Kit, math};
 
@@ -60,6 +62,13 @@ pub struct DeleteDialogState {
     pub title: String,
 }
 
+pub struct ImageLightboxState {
+    pub key: String,
+    pub name: String,
+    pub dimensions: Option<(u32, u32)>,
+    pub pixels: Option<Pixels>,
+}
+
 pub struct DesktopApp {
     pub store: AppStore,
     pub bridge: Option<Bridge>,
@@ -77,11 +86,28 @@ pub struct DesktopApp {
     pub rename_dialog: Option<RenameDialogState>,
     pub delete_dialog: Option<DeleteDialogState>,
     pub remove_workspace_dialog: Option<protocol::Workspace>,
+    pub image_lightbox: Option<ImageLightboxState>,
+    pub pending_rename_sid: Option<String>,
+    pub pending_delete_sid: Option<String>,
+    pub pending_remove_ws: Option<String>,
+    pub rename_dialog_error: Option<String>,
+    pub delete_dialog_error: Option<String>,
+    pub remove_ws_dialog_error: Option<String>,
     pub dialog_enter: motion::EnterAnim,
+    pub toast_enter: motion::EnterAnim,
+    pub last_toast_id: u64,
     pub last_draft_key: Option<String>,
     pub last_session_id: Option<String>,
     pub last_scroll_to_latest_seq: u64,
+    pub last_rewind_ok_seq: u64,
     pub pending_copy: Option<String>,
+    pub pending_open_urls: Vec<String>,
+    pub pending_branch_switch: Option<(String, String)>,
+    pub pending_search_query: Option<(String, f64)>,
+    pub session_images_pixels: BTreeMap<String, Pixels>,
+    pub pending_decode_keys: BTreeSet<String>,
+    pub next_relative_time_at: f64,
+    pub reduced_motion: std::cell::Cell<bool>,
     pub viewport_size: std::cell::Cell<(f32, f32)>,
     pub system_dark: bool,
     pub started_at: Instant,
@@ -122,11 +148,28 @@ impl DesktopApp {
             rename_dialog: None,
             delete_dialog: None,
             remove_workspace_dialog: None,
+            image_lightbox: None,
+            pending_rename_sid: None,
+            pending_delete_sid: None,
+            pending_remove_ws: None,
+            rename_dialog_error: None,
+            delete_dialog_error: None,
+            remove_ws_dialog_error: None,
             dialog_enter: motion::EnterAnim::settled(motion::DUR_SPRING),
+            toast_enter: motion::EnterAnim::settled(motion::DUR_FADE),
+            last_toast_id: 0,
             last_draft_key: None,
             last_session_id: None,
             last_scroll_to_latest_seq: 0,
+            last_rewind_ok_seq: 0,
             pending_copy: None,
+            pending_open_urls: Vec::new(),
+            pending_branch_switch: None,
+            pending_search_query: None,
+            session_images_pixels: BTreeMap::new(),
+            pending_decode_keys: BTreeSet::new(),
+            next_relative_time_at: 0.0,
+            reduced_motion: std::cell::Cell::new(false),
             viewport_size: std::cell::Cell::new((DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT)),
             system_dark,
             started_at: Instant::now(),
@@ -229,12 +272,38 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    let rm = app.reduced_motion.get();
+    app.model_picker.reduced_motion = rm;
+    app.model_picker.effort.reduced_motion = rm;
+    app.composer.capsule_reduced_motion = rm;
+    app.right_rail.reduced_motion = rm;
+    app.settings.reduced_motion = rm;
+    app.sidebar.reduced_motion = rm;
+    app.file_panel.reduced_motion = rm;
+    app.conversation.reduced_motion = rm;
+
     if let Some(text_to_copy) = app.pending_copy.take() {
         tx.copy(text_to_copy);
+    }
+    for url in std::mem::take(&mut app.pending_open_urls) {
+        if let Err(err) = tx.open_url(&url) {
+            app.store.push_toast(ToastKind::Error, format!("无法打开链接：{err}"));
+            changed = true;
+        }
+    }
+    if let Some(key) = app.conversation.pending_focus_key.take() {
+        tx.focus_when_shown(key, false);
+    }
+    if app.composer.pending_focus_input {
+        app.composer.pending_focus_input = false;
+        tx.focus("composer-input", false);
     }
     if app.conversation.scroll_to_latest_seq != app.last_scroll_to_latest_seq {
         app.last_scroll_to_latest_seq = app.conversation.scroll_to_latest_seq;
         tx.scroll_to_bottom("conversation-scroll");
+    }
+    if let Some(y) = app.conversation.pending_scroll_restore_y.take() {
+        tx.scroll_to_y("conversation-scroll", y);
     }
     if let Some(req) = app.annotations.jump_request.take() {
         let target_key = match req {
@@ -254,6 +323,19 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     }
 
     let now = Instant::now();
+    if let Some((sid, y)) = app.conversation.pending_scroll_save.take()
+        && app.store.active_session_id() == Some(sid.as_str())
+    {
+        let next = if y > 0.0 {
+            crate::state::prefs::ViewportAnchor::Anchored {
+                anchor_item_id: "__scroll__".to_owned(),
+                offset: f64::from(y),
+            }
+        } else {
+            crate::state::prefs::ViewportAnchor::Following
+        };
+        app.store.set_viewport_anchor(next, now);
+    }
     let bridge_changed = if let Some(bridge) = app.bridge.take() {
         let c = app.store.poll_bridge(&bridge, now);
         app.bridge = Some(bridge);
@@ -321,11 +403,34 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if app.conversation.copied_key.is_some() && app.conversation.copied_expires_at.is_none() {
+        app.conversation.copied_expires_at = Some(clock_sec + 1.2);
+    }
+    if app.file_panel.copied_key.is_some() && app.file_panel.copied_expires_at.is_none() {
+        app.file_panel.copied_expires_at = Some(clock_sec + 1.2);
+    }
+    if app.right_rail.copied_key.is_some() && app.right_rail.copied_expires_at.is_none() {
+        app.right_rail.copied_expires_at = Some(clock_sec + 1.2);
+    }
+    if app.annotations.copied_selection && app.annotations.copied_selection_expires_at.is_none() {
+        app.annotations.copied_selection_expires_at = Some(clock_sec + 1.2);
+    }
+    if app.annotations.flash_annotation_id.is_some() && app.annotations.flash_expires_at.is_none() {
+        app.annotations.flash_expires_at = Some(clock_sec + 1.5);
+    }
+    if app.settings.web_search_saved && app.settings.web_search_saved_expires_at.is_none() {
+        app.settings.web_search_saved_expires_at = Some(clock_sec + 2.4);
+    }
+
     let file_panel_open = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
     app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
     animating |= app.conversation.tick(&app.store, dt as f32);
+    let prev_all_done = app.right_rail.last_todos_all_done;
     animating |= app.right_rail.tick_for_store(&app.store, dt as f32);
+    if !prev_all_done && app.right_rail.last_todos_all_done && app.right_rail.todo_open {
+        app.right_rail.todo_auto_fold_at = Some(clock_sec + 0.30);
+    }
     let composer_busy = matches!(
         crate::state::sync::selected_session_phase(&app.store.sync, app.store.active_session_id()),
         protocol::SessionPhase::Compacting | protocol::SessionPhase::Stopping
@@ -343,11 +448,97 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     animating |= app.file_panel.tick(dt, file_panel_open);
     animating |= app.settings.tick(dt, app.store.settings_modal.open);
     animating |= app.diagram_viewer.tick(dt);
-    animating |= app.dialog_enter.tick(dt);
+    let newest_toast = app.store.toasts.last().map_or(0, |t| t.id);
+    if newest_toast != app.last_toast_id {
+        app.last_toast_id = newest_toast;
+        if newest_toast != 0 {
+            app.toast_enter.restart();
+        }
+    }
+    animating |= app.toast_enter.tick_with_reduced(dt, rm);
+    animating |= app.dialog_enter.tick_with_reduced(dt, rm);
+
+    changed |= app.conversation.clear_expired(clock_sec);
+    changed |= app.file_panel.clear_expired(clock_sec);
+    changed |= app.right_rail.clear_expired(clock_sec);
+    changed |= app.annotations.clear_expired(clock_sec);
+    changed |= app.settings.clear_expired(clock_sec);
+
+    if let Some((_, due)) = app.pending_search_query.as_ref()
+        && clock_sec >= *due
+        && let Some((q, _)) = app.pending_search_query.take()
+        && let Some(bridge) = app.bridge.as_ref()
+        && !bridge.is_offline()
+    {
+        bridge.search_sessions(q, None);
+    }
+
+    let mcp_connecting =
+        app.store.settings_modal.open && app.settings.active_section == settings::SettingsSection::Mcp && {
+            let ws_key = app.store.active_workspace().map(crate::state::workspace::workspace_key);
+            app.store
+                .mcp_servers
+                .get(&ws_key)
+                .or_else(|| app.store.mcp_servers.get(&None))
+                .is_some_and(|list| list.iter().any(|s| s.connection == McpConnectionState::Connecting))
+        };
+    if mcp_connecting {
+        let due = app.settings.mcp_poll_next_at.get_or_insert(clock_sec + 1.0);
+        if clock_sec >= *due {
+            *due = clock_sec + 1.0;
+            if let Some(bridge) = app.bridge.as_ref()
+                && !bridge.is_offline()
+            {
+                bridge.mcp_list(app.store.active_workspace().map(str::to_owned));
+            }
+        }
+    } else {
+        app.settings.mcp_poll_next_at = None;
+    }
+
+    let has_sessions = app
+        .store
+        .workspaces()
+        .iter()
+        .any(|w| !app.store.sessions_for_workspace(&w.root).is_empty());
+    if has_sessions {
+        if app.next_relative_time_at <= 0.0 {
+            app.next_relative_time_at = clock_sec + 60.0;
+        } else if clock_sec >= app.next_relative_time_at {
+            app.next_relative_time_at = clock_sec + 60.0;
+            app.sidebar.now_epoch_secs = Some(sidebar::current_epoch_secs());
+            app.sidebar.relative_time_tick = app.sidebar.relative_time_tick.wrapping_add(1);
+            changed = true;
+        }
+    } else {
+        app.next_relative_time_at = 0.0;
+    }
+
     if animating {
         // Returning `true` from `poll` rebuilds the current frame, while `wake_after(ZERO)`
         // schedules the next display-rate vsync frame so continuous animations glide smoothly.
-        tx.wake_after(std::time::Duration::ZERO);
+        tx.wake_after(Duration::ZERO);
+    } else {
+        let mut min_delay: Option<Duration> = None;
+        let mut push = |d: Option<Duration>| {
+            if let Some(d) = d {
+                min_delay = Some(min_delay.map_or(d, |cur| cur.min(d)));
+            }
+        };
+        push(app.conversation.next_timer_delay(clock_sec));
+        push(app.file_panel.next_timer_delay(clock_sec));
+        push(app.right_rail.next_timer_delay(clock_sec));
+        push(app.annotations.next_timer_delay(clock_sec));
+        push(app.settings.next_timer_delay(clock_sec));
+        if let Some((_, due)) = app.pending_search_query.as_ref() {
+            push(Some(Duration::from_secs_f64((due - clock_sec).max(0.0))));
+        }
+        if app.next_relative_time_at > 0.0 {
+            push(Some(Duration::from_secs_f64((app.next_relative_time_at - clock_sec).max(0.0))));
+        }
+        if let Some(delay) = min_delay {
+            tx.wake_after(delay);
+        }
     }
     changed |= animating;
     changed |= app.math.changed();
@@ -356,10 +547,26 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
 pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        if app.rename_dialog.take().is_some()
-            || app.delete_dialog.take().is_some()
-            || app.remove_workspace_dialog.take().is_some()
-        {
+        if app.image_lightbox.take().is_some() {
+            return true;
+        }
+        if app.settings.protocol_picker_open {
+            app.settings.protocol_picker_open = false;
+            return true;
+        }
+        if app.rename_dialog.take().is_some() {
+            app.pending_rename_sid = None;
+            app.rename_dialog_error = None;
+            return true;
+        }
+        if app.delete_dialog.take().is_some() {
+            app.pending_delete_sid = None;
+            app.delete_dialog_error = None;
+            return true;
+        }
+        if app.remove_workspace_dialog.take().is_some() {
+            app.pending_remove_ws = None;
+            app.remove_ws_dialog_error = None;
             return true;
         }
         if app.diagram_viewer.open {
@@ -380,6 +587,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
         if app.store.settings_modal.open {
+            app.settings.protocol_picker_open = false;
             app.store.settings_modal.open = false;
             return true;
         }
@@ -391,25 +599,36 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
         let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
-        if app.store.prefs.background_open && !file_panel_visible {
+        if file_panel_visible {
+            app.store.file_panel_hidden = true;
+            return true;
+        }
+        if app.store.prefs.background_open {
             app.store.prefs.background_open = false;
             dispatch::sync_right_rail_open(app);
             app.store.schedule_prefs_save(Instant::now());
             return true;
         }
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("b")) {
+    if ev.is_command('b') || (ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("b")))
+    {
         dispatch::handle_sidebar(app, sidebar::SidebarAction::ToggleCollapse);
         return true;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t == ",") {
+    if ev.is_command(',') || (ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t == ",")) {
         dispatch::handle_sidebar(app, sidebar::SidebarAction::OpenSettings);
+        return true;
+    }
+    if ev.is_command('r') || (ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("r")))
+    {
+        dispatch::resync_all(app);
         return true;
     }
     false
 }
 
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
+    app.reduced_motion.set(cx.system_reduced_motion());
     let tokens = app.tokens();
     let kit: Kit = build_kit(app.is_dark(), &tokens);
     let win_size = cx.window_size();
@@ -439,6 +658,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         &app.math,
         &app.conversation,
         &app.annotations,
+        &app.session_images_pixels,
         &selection_rects,
         dispatch::handle_conversation,
         |s: &mut DesktopApp| &mut s.conversation.inline_edit,
@@ -468,7 +688,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         center_col = center_col.child(conv_el).child(composer_el);
     }
 
-    let mut shell = row()
+    let shell = row()
         .key("main-shell")
         .w_full()
         .h_full()
@@ -476,15 +696,17 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .child(resize_el)
         .child(center_col);
 
+    // Always anchor FilePanel as a right-edge overlay drawer so sliding in/out causes 0 conversation reflow.
     let file_panel_overlay = win_size.0 < 960.0;
     let clamped_fp_w = if file_panel_overlay {
         app.store.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
     } else {
         app.store.prefs.file_panel_width.min((win_size.0 - 420.0).max(280.0))
     };
-    let mut overlay_fp = None;
+    let mut root = el().key("root").w_full().h_full().fill(tokens.canvas).child(shell);
+
     if app.file_panel.is_visible(file_panel_visible) {
-        let factor = app.file_panel.slide_factor(file_panel_visible);
+        let factor = app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
         let panel = file_panel_view(
             &app.store,
             &tokens,
@@ -493,26 +715,14 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             clamped_fp_w,
             dispatch::handle_file_panel,
         );
-        let drawer = if factor < 1.0 {
-            el().key("file-panel-slide-clip")
-                .w(clamped_fp_w * factor.max(0.0))
-                .h_full()
-                .clip_soft(0.0)
-                .child(panel.absolute(0.0, 0.0))
-        } else {
+        let drawer = apply_shadows(
             panel
-        };
-        if file_panel_overlay {
-            overlay_fp = Some(apply_shadows(drawer, &tokens.shadows.floating));
-        } else {
-            shell = shell.child(drawer);
-        }
-    }
-
-    let mut root = el().key("root").w_full().h_full().fill(tokens.canvas).child(shell);
-
-    if let Some(drawer) = overlay_fp {
-        if file_panel_visible {
+                .offset(clamped_fp_w * (1.0 - factor), 0.0)
+                .offset_motion(rune::Spring::NONE)
+                .pixel_snap_offset(false),
+            &tokens.shadows.floating,
+        );
+        if file_panel_overlay && file_panel_visible {
             root = root.child(
                 el().key("file-panel-backdrop")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -527,7 +737,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
-    if app.store.prefs.sidebar_collapsed {
+    if app.store.prefs.sidebar_collapsed && !app.sidebar.is_animating() {
         root = root.child(sidebar_fixed_toggle(&tokens, dispatch::handle_sidebar));
     }
 
@@ -576,7 +786,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             composer::capsule_popover_view(&app.store, &tokens, &app.composer, dispatch::handle_composer)
     {
         let (opacity, dy, scale) = app.composer.capsule_motion();
-        let pop_w = app.composer.capsule_popover_size.map_or(168.0, |s| s[0]);
+        let pop_w = app.composer.capsule_popover_size.map_or(116.0, |s| s[0]);
         let (left, bottom) = if let Some(r) = app.composer.capsule_rect(kind) {
             let centered = r[0] + r[2] * 0.5 - pop_w * 0.5;
             let l = centered.clamp(8.0, (win_size.0 - pop_w - 8.0).max(8.0));
@@ -594,7 +804,22 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             let bd = el()
                 .key("capsule-popover-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .on_press(|s: &mut DesktopApp| s.composer.set_capsule_open(None));
+                .on_press(|s: &mut DesktopApp, tx: &mut Tx| {
+                    let hit = tx.press_point().and_then(|pt| {
+                        s.composer.capsule_rects.iter().find_map(|(k, r)| {
+                            let inside = pt.window_x >= r[0]
+                                && pt.window_x <= r[0] + r[2]
+                                && pt.window_y >= r[1]
+                                && pt.window_y <= r[1] + r[3];
+                            inside.then_some(*k)
+                        })
+                    });
+                    if let Some(target) = hit {
+                        dispatch::handle_composer(s, composer::ComposerAction::ToggleCapsulePopover(target));
+                    } else {
+                        s.composer.set_capsule_open(None);
+                    }
+                });
             root = root.child(bd);
         }
         root = root.child(
@@ -719,32 +944,55 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(modal);
     }
 
+    if let Some(lb) = app.image_lightbox.as_ref() {
+        root = root.child(image_lightbox_view(lb, app.dialog_enter.progress(), win_size, &tokens));
+    }
+
     if let Some(dlg) = app.rename_dialog.as_ref() {
-        root = root.child(rename_session_dialog(dlg, app.dialog_enter.progress(), win_size, &tokens));
+        let pending = app.pending_rename_sid.as_deref() == Some(dlg.session_id.as_str());
+        root = root.child(rename_session_dialog(
+            dlg,
+            pending,
+            app.rename_dialog_error.as_deref(),
+            app.dialog_enter.progress(),
+            win_size,
+            &tokens,
+        ));
     }
     if let Some(dlg) = app.delete_dialog.as_ref() {
+        let pending = app.pending_delete_sid.as_deref() == Some(dlg.session_id.as_str());
         let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
         root = root.child(confirm_dialog_view(
             "删除任务",
             &msg,
             "删除",
             true,
-            false,
-            None,
+            pending,
+            app.delete_dialog_error.as_deref(),
             app.dialog_enter.progress(),
             win_size,
             &tokens,
-            |s: &mut DesktopApp| s.delete_dialog = None,
             |s: &mut DesktopApp| {
-                if let Some(d) = s.delete_dialog.take()
+                s.delete_dialog = None;
+                s.pending_delete_sid = None;
+                s.delete_dialog_error = None;
+            },
+            |s: &mut DesktopApp| {
+                if let Some(d) = s.delete_dialog.as_ref()
+                    && s.pending_delete_sid.is_none()
                     && let Some(bridge) = s.bridge.as_ref()
                 {
-                    bridge.delete_session(d.session_id);
+                    let sid = d.session_id.clone();
+                    s.pending_delete_sid = Some(sid.clone());
+                    s.delete_dialog_error = None;
+                    s.store.begin_pending("session.delete", &crate::state::origin_delete_session(&sid));
+                    bridge.delete_session(sid);
                 }
             },
         ));
     }
     if let Some(ws) = app.remove_workspace_dialog.as_ref() {
+        let pending = app.pending_remove_ws.as_deref() == Some(ws.root.as_str());
         let msg =
             format!("从列表中移除项目“{}”？磁盘文件不会被删除。", crate::state::copy::workspace_name(ws));
         root = root.child(confirm_dialog_view(
@@ -752,17 +1000,26 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             &msg,
             "移除",
             true,
-            false,
-            None,
+            pending,
+            app.remove_ws_dialog_error.as_deref(),
             app.dialog_enter.progress(),
             win_size,
             &tokens,
-            |s: &mut DesktopApp| s.remove_workspace_dialog = None,
             |s: &mut DesktopApp| {
-                if let Some(w) = s.remove_workspace_dialog.take()
+                s.remove_workspace_dialog = None;
+                s.pending_remove_ws = None;
+                s.remove_ws_dialog_error = None;
+            },
+            |s: &mut DesktopApp| {
+                if let Some(w) = s.remove_workspace_dialog.as_ref()
+                    && s.pending_remove_ws.is_none()
                     && let Some(bridge) = s.bridge.as_ref()
                 {
-                    bridge.remove_workspace(w.root);
+                    let root = w.root.clone();
+                    s.pending_remove_ws = Some(root.clone());
+                    s.remove_ws_dialog_error = None;
+                    s.store.begin_pending("workspace.remove", &crate::state::origin_remove_workspace(&root));
+                    bridge.remove_workspace(root);
                 }
             },
         ));
@@ -775,8 +1032,83 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     root
 }
 
+fn image_lightbox_view(
+    lb: &ImageLightboxState,
+    enter_progress: f32,
+    viewport_size: (f32, f32),
+    tokens: &ThemeTokens,
+) -> El {
+    let max_w = (viewport_size.0 - 96.0).max(240.0);
+    let max_h = (viewport_size.1 - 140.0).max(200.0);
+    let content = if let Some(px) = lb.pixels.as_ref() {
+        el().key("image-lightbox-img")
+            .max_w(max_w)
+            .max_h(max_h)
+            .size(max_w.min(960.0), max_h.min(680.0))
+            .pixels_fit(px, SurfaceFit::Fit)
+    } else {
+        el().key("image-lightbox-loading")
+            .px(24.0)
+            .py(24.0)
+            .center()
+            .child(text("图片加载中…").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE.alpha(0.8)))
+    };
+    let meta = match lb.dimensions {
+        Some((w, h)) => format!("{} ({w}×{h})", lb.name),
+        None => lb.name.clone(),
+    };
+    let header = row()
+        .w_full()
+        .h(44.0)
+        .px(16.0)
+        .center_y()
+        .child(text(meta).font(TextStyle::new(13.0, 500.0)).color(Color::WHITE).max_w(max_w).truncate())
+        .child(el().grow(1.0))
+        .child(
+            el().role("button")
+                .label("关闭")
+                .size(30.0, 30.0)
+                .radius(RADIUS_MD)
+                .center()
+                .cursor(Cursor::Pointer)
+                .hover_fill(Color::WHITE.alpha(0.14))
+                .on_press(|s: &mut DesktopApp| s.image_lightbox = None)
+                .child(icons::x(16.0, Color::WHITE, 1.8)),
+        );
+    let card = motion::apply_modal_enter(col().gap(10.0).center().child(content), enter_progress);
+    let _ = tokens;
+    el().key("image-lightbox-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.82 * motion::backdrop_alpha(enter_progress)))
+        .on_press(|s: &mut DesktopApp| s.image_lightbox = None)
+        .child(col().w_full().h_full().child(header).child(el().grow(1.0).w_full().center().child(card)))
+}
+
+fn submit_rename_dialog(s: &mut DesktopApp) {
+    if s.pending_rename_sid.is_some() {
+        return;
+    }
+    let Some(d) = s.rename_dialog.as_ref() else {
+        return;
+    };
+    let name = d.input.text.trim().to_owned();
+    if name.is_empty() {
+        s.rename_dialog_error = Some("标题不能为空。".to_owned());
+        return;
+    }
+    let sid = d.session_id.clone();
+    if let Some(bridge) = s.bridge.as_ref() {
+        s.pending_rename_sid = Some(sid.clone());
+        s.rename_dialog_error = None;
+        s.store.begin_pending("session.rename", &crate::state::origin_rename_session(&sid));
+        bridge.rename_session(sid, name);
+    }
+}
+
 fn rename_session_dialog(
     dlg: &RenameDialogState,
+    pending: bool,
+    error: Option<&str>,
     enter_progress: f32,
     viewport_size: (f32, f32),
     tokens: &ThemeTokens,
@@ -792,9 +1124,22 @@ fn rename_session_dialog(
         .color(tokens.ink)
         .label("新标题")
         .placeholder("输入新标题", tokens.ink_faint)
-        .on_edit(|s: &mut DesktopApp| &mut s.rename_dialog.as_mut().expect("rename dialog open").input);
-    let sid = dlg.session_id.clone();
-    let body = col().w_full().gap(14.0).child(input).child(
+        .on_edit(|s: &mut DesktopApp| &mut s.rename_dialog.as_mut().expect("rename dialog open").input)
+        .on_key(|s: &mut DesktopApp, ev, _tx| {
+            if ev.key == Key::Enter
+                && !ev.mods.shift
+                && s.rename_dialog.as_ref().is_some_and(|d| d.input.preedit().is_none())
+            {
+                submit_rename_dialog(s);
+                return true;
+            }
+            false
+        });
+    let mut body = col().w_full().gap(10.0).child(input);
+    if let Some(err) = error {
+        body = body.child(text(err).font(TextStyle::new(12.5, 400.0).lh(17.0)).color(tokens.danger_ink));
+    }
+    body = body.child(
         row()
             .w_full()
             .gap(8.0)
@@ -806,8 +1151,12 @@ fn rename_session_dialog(
                     .radius(RADIUS_MD)
                     .border(1.0, tokens.line)
                     .center()
-                    .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut DesktopApp| s.rename_dialog = None)
+                    .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
+                    .on_press(|s: &mut DesktopApp| {
+                        s.rename_dialog = None;
+                        s.pending_rename_sid = None;
+                        s.rename_dialog_error = None;
+                    })
                     .child(text("取消").font(TextStyle::new(12.5, 500.0)).color(tokens.ink_soft)),
             )
             .child(
@@ -816,19 +1165,15 @@ fn rename_session_dialog(
                     .px(14.0)
                     .radius(RADIUS_MD)
                     .fill(tokens.accent)
+                    .opacity(if pending { 0.65 } else { 1.0 })
                     .center()
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut DesktopApp| {
-                        if let Some(d) = s.rename_dialog.take() {
-                            let name = d.input.text.trim().to_owned();
-                            if !name.is_empty()
-                                && let Some(bridge) = s.bridge.as_ref()
-                            {
-                                bridge.rename_session(sid.clone(), name);
-                            }
-                        }
-                    })
-                    .child(text("保存").font(TextStyle::new(12.5, 500.0)).color(Color::WHITE)),
+                    .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
+                    .on_press(|s: &mut DesktopApp| submit_rename_dialog(s))
+                    .child(
+                        text(if pending { "保存中…" } else { "保存" })
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(Color::WHITE),
+                    ),
             ),
     );
     dialog_shell(
@@ -840,7 +1185,11 @@ fn rename_session_dialog(
         body,
         None,
         tokens,
-        |s: &mut DesktopApp| s.rename_dialog = None,
+        |s: &mut DesktopApp| {
+            s.rename_dialog = None;
+            s.pending_rename_sid = None;
+            s.rename_dialog_error = None;
+        },
     )
 }
 
@@ -923,7 +1272,13 @@ fn status_banner_and_toasts(app: &DesktopApp, tokens: &ThemeTokens) -> Vec<El> {
                     .on_press(move |s: &mut DesktopApp| s.store.dismiss_toast(tid))
                     .child(icons::x(12.0, fg, 1.8)),
             );
-        toast_items.push(apply_shadows(card, &tokens.shadows.floating));
+        let card = apply_shadows(card, &tokens.shadows.floating);
+        let animated = if tid == app.last_toast_id {
+            motion::apply_slide_y_enter(card, app.toast_enter.progress(), 8.0)
+        } else {
+            card
+        };
+        toast_items.push(animated);
     }
     if !toast_items.is_empty() {
         overlays.push(

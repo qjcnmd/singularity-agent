@@ -363,7 +363,8 @@ pub fn diagram_viewer_view<S: 'static>(
         &cb,
     ));
 
-    let (cb_drag, cb_wheel, cb_key, cb_bg, cb_esc) = (cb.clone(), cb.clone(), cb.clone(), cb.clone(), cb);
+    let (cb_drag, cb_wheel, cb_key, cb_bg, cb_esc, cb_stage_bg) =
+        (cb.clone(), cb.clone(), cb.clone(), cb.clone(), cb.clone(), cb);
     let stage = el()
         .key("diagram-viewer-stage")
         .w(stage_w)
@@ -377,6 +378,7 @@ pub fn diagram_viewer_view<S: 'static>(
         .focusable(true)
         .role("group")
         .label("图表视图")
+        .on_background_press(move |s: &mut S| cb_stage_bg(s, DiagramViewerAction::Close))
         .on_drag(move |s: &mut S, d: &mut Drag, _: &mut Tx| match d.phase {
             Phase::Down => cb_drag(s, DiagramViewerAction::PanStart),
             Phase::Move => cb_drag(s, DiagramViewerAction::PanMove { dx: d.dx, dy: d.dy }),

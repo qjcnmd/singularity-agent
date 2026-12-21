@@ -201,6 +201,10 @@ pub enum BridgeEvent {
         path: String,
         result: Result<(), String>,
     },
+    ImageDecoded {
+        key: String,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    },
 }
 
 #[derive(Default)]
@@ -555,6 +559,31 @@ impl Bridge {
         });
     }
 
+    pub fn decode_data_url_image_async(&self, key: String, data_url: String, max_side: u32) {
+        let queue = self.queue.clone();
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let job = async move {
+            let result = match decode_data_url_bytes(&data_url) {
+                Ok(bytes) => rune::decode_rgba_scaled(bytes, max_side, rune::ImageLimits::new())
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            queue.push_event(BridgeEvent::ImageDecoded { key, result });
+        };
+        if let Some(backend) = &self.backend {
+            backend.runtime.spawn(job);
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    rt.block_on(job);
+                }
+            });
+        }
+    }
+
     fn spawn_blocking_or_thread(&self, job: impl FnOnce() + Send + 'static) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
@@ -690,6 +719,83 @@ fn pick_directory_blocking() -> Option<String> {
     }
 }
 
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err("Base64 长度无效".to_owned());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or_else(|| "Base64 字符无效".to_owned())?;
+        let b = val(chunk[1]).ok_or_else(|| "Base64 字符无效".to_owned())?;
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+        let c = if p2 {
+            0
+        } else {
+            val(chunk[2]).ok_or_else(|| "Base64 字符无效".to_owned())?
+        };
+        let d = if p3 {
+            0
+        } else {
+            val(chunk[3]).ok_or_else(|| "Base64 字符无效".to_owned())?
+        };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !p2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !p3 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_data_url_bytes(data_url: &str) -> Result<Vec<u8>, String> {
+    let Some((meta, payload)) = data_url.split_once(',') else {
+        return Err("无效的 data URL".to_owned());
+    };
+    if !meta.ends_with(";base64") {
+        return Err("不支持非 base64 data URL".to_owned());
+    }
+    decode_base64(payload)
+}
+
 fn pick_files_blocking() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -698,5 +804,33 @@ fn pick_files_blocking() -> Vec<PathBuf> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_base64, decode_data_url_bytes, encode_base64};
+
+    #[test]
+    fn base64_and_data_url_roundtrip_and_reject_invalid() {
+        for raw in [
+            b"".as_slice(),
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0, 1, 254, 255],
+        ] {
+            let encoded = encode_base64(raw);
+            assert_eq!(decode_base64(&encoded).unwrap(), raw);
+            let url = format!("data:image/png;base64,{encoded}");
+            assert_eq!(decode_data_url_bytes(&url).unwrap(), raw);
+        }
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("ab$d").is_err());
+        assert!(decode_data_url_bytes("not-a-url").is_err());
+        assert!(decode_data_url_bytes("data:text/plain,hello").is_err());
     }
 }

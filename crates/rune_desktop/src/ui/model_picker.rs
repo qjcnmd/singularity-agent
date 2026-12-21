@@ -8,7 +8,6 @@
 use protocol::{ModelSelection, RedactedModelCatalog};
 use rune::{Color, Cursor, El, Key, ScrollSpec, TextStyle, col, el, row, text};
 
-use crate::icons;
 use crate::state::models::{selected_model, sort_reasoning_variants};
 use crate::state::prefs::ModelPickerSky;
 use crate::theme::{
@@ -449,9 +448,9 @@ pub fn model_picker_popover<S: 'static>(
             .map(|r| r.y)
     });
     let pill_w = (MODEL_PICKER_WIDTH - LIST_PAD_X * 2.0 - PILL_INSET_X * 2.0).max(0.0);
-    let check_alpha = if ui.check_anim_active {
+    let check_progress = if ui.check_anim_active {
         let p = ((ui.time_sec - ui.check_anim_start) / DUR_CHECK_DRAW).clamp(0.0, 1.0) as f32;
-        0.3 + 0.7 * (1.0 - (1.0 - p).powi(3))
+        1.0 - (1.0 - p).powi(3)
     } else {
         1.0
     };
@@ -593,8 +592,12 @@ pub fn model_picker_popover<S: 'static>(
                     ));
                 }
                 if is_selected {
-                    option =
-                        option.child(el().opacity(check_alpha).child(icons::check(14.0, tokens.ink, 1.9)));
+                    option = option.child(el().size(14.0, 14.0).shape(super::motion::draw_check_shape(
+                        check_progress,
+                        14.0,
+                        1.9,
+                        tokens.ink,
+                    )));
                 }
                 rows_col = rows_col.child(option);
                 flat_idx += 1;

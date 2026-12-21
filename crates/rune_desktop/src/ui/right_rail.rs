@@ -55,6 +55,7 @@ pub enum RightRailAction {
     ToggleBackgroundTask(String),
     HoverBackgroundTask(Option<String>),
     StopBackgroundTask(String),
+    CopyTaskOutput { key: String, text: String },
 }
 
 /// Ephemeral UI state owned by the host for the right rail status panel.
@@ -68,6 +69,12 @@ pub struct RightRailUi {
     pub last_compaction_done_seq: u64,
     pub changes_open: bool,
     pub todo_open: bool,
+    pub todo_pill: super::motion::SlidingPill,
+    pub todo_auto_fold_at: Option<f64>,
+    pub last_todos_all_done: bool,
+    pub done_tag_enter: super::motion::EnterAnim,
+    pub copied_key: Option<String>,
+    pub copied_expires_at: Option<f64>,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub context_error: Option<String>,
@@ -89,6 +96,12 @@ impl Default for RightRailUi {
             last_compaction_done_seq: 0,
             changes_open: false,
             todo_open: true,
+            todo_pill: super::motion::SlidingPill::new(0.30),
+            todo_auto_fold_at: None,
+            last_todos_all_done: false,
+            done_tag_enter: super::motion::EnterAnim::settled(super::motion::DUR_FADE),
+            copied_key: None,
+            copied_expires_at: None,
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             context_error: None,
@@ -168,6 +181,14 @@ impl RightRailUi {
             0.0
         };
         let mut active = false;
+        if self.reduced_motion && matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing) {
+            self.panel_phase = match self.panel_phase {
+                PopoverPhase::Opening => PopoverPhase::Open,
+                PopoverPhase::Closing => PopoverPhase::Closed,
+                other => other,
+            };
+            return true;
+        }
         if matches!(self.panel_phase, PopoverPhase::Opening | PopoverPhase::Closing) {
             self.panel_clock_sec += dt;
             let elapsed = (self.panel_clock_sec - self.panel_anim_start).max(0.0);
@@ -214,14 +235,57 @@ impl RightRailUi {
                 || store
                     .pending_actions
                     .contains(&pending_key("session.compact", &origin_session(store.active_session_id()))));
+        active |= self.todo_pill.tick_with_reduced(f64::from(dt), self.reduced_motion);
+        active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), self.reduced_motion);
         let todos = store.active_todos();
+        if let Some(active_idx) = todos.iter().position(|t| t.status == TodoStatus::InProgress) {
+            self.todo_pill.move_to(active_idx as f32 * 27.0);
+        } else {
+            self.todo_pill.reset();
+        }
         let all_done = !todos.is_empty() && todos.iter().all(|t| t.status == TodoStatus::Completed);
-        let todos_moving = self.is_visible()
+        if all_done && !self.last_todos_all_done && !self.reduced_motion {
+            self.done_tag_enter.restart();
+            active = true;
+        }
+        self.last_todos_all_done = all_done;
+        let todos_moving = !self.reduced_motion
+            && self.is_visible()
             && !todos.is_empty()
             && !all_done
             && (todos.iter().any(|t| t.status == TodoStatus::InProgress) || phase == SessionPhase::Running);
-        active |= self.tick(dt, running_bg || todos_moving || compacting);
+        active |= self.tick(dt, !self.reduced_motion && (running_bg || todos_moving || compacting));
         active || open_anim
+    }
+
+    pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
+        let mut changed = false;
+        if let Some(due) = self.copied_expires_at
+            && clock_sec >= due
+        {
+            self.copied_key = None;
+            self.copied_expires_at = None;
+            changed = true;
+        }
+        if let Some(due) = self.todo_auto_fold_at
+            && clock_sec >= due
+        {
+            self.todo_auto_fold_at = None;
+            if self.last_todos_all_done {
+                self.todo_open = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
+        [self.copied_expires_at, self.todo_auto_fold_at]
+            .into_iter()
+            .flatten()
+            .map(|due| (due - clock_sec).max(0.0))
+            .reduce(f64::min)
+            .map(std::time::Duration::from_secs_f64)
     }
 
     pub fn reset_for_session(&mut self) {
@@ -508,7 +572,7 @@ fn capsule_button<S: 'static>(
     if disabled {
         btn.opacity(if busy || done { 0.92 } else { 0.55 })
     } else {
-        btn.cursor(Cursor::Pointer).hover_fill(hover).on_press(on_press)
+        btn.cursor(Cursor::Pointer).hover_fill(hover).press_scale(0.96).on_press(on_press)
     }
 }
 
@@ -758,9 +822,10 @@ fn context_drawer<S: 'static>(
             trig = trig.child(lbl(format_approx_tokens(total), 10.5, 400.0, 14.0, tokens.ink_faint));
         }
         out = out.child(trig);
+        let mut inner = col().w_full().min_w(0.0);
         if open {
             for m in members {
-                out = out.child(
+                inner = inner.child(
                     row()
                         .w_full()
                         .min_h(20.0)
@@ -776,6 +841,14 @@ fn context_drawer<S: 'static>(
                 );
             }
         }
+        out = out.child(
+            col()
+                .key(format!("ctx-group-body-{title}"))
+                .w_full()
+                .min_w(0.0)
+                .animated_height_auto(open, super::motion::disclosure_anim())
+                .child(inner),
+        );
     }
     out
 }
@@ -985,13 +1058,17 @@ fn todo_section<S: 'static>(
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| on_action(s, RightRailAction::ToggleTodoFold))
             .child(lbl("任务清单", 12.5, 560.0, 16.0, tokens.ink))
-            .child(row().gap(3.0).center_y().child(todo_check_icon(9.5, tokens.panel_sage)).child(lbl(
-                "已完成",
-                11.0,
-                500.0,
-                12.0,
-                tokens.panel_sage,
-            )))
+            .child(super::motion::apply_slide_x_enter(
+                row().gap(3.0).center_y().child(todo_check_icon(9.5, tokens.panel_sage)).child(lbl(
+                    "已完成",
+                    11.0,
+                    500.0,
+                    12.0,
+                    tokens.panel_sage,
+                )),
+                ui.done_tag_enter.progress(),
+                -6.0,
+            ))
             .child(el().grow(1.0))
             .child(lbl(ratio_txt, 11.0, 400.0, 12.0, tokens.ink_faint))
             .child(chevron_glyph(ui.todo_open, 11.5, tokens.ink_faint))
@@ -1047,7 +1124,35 @@ fn todo_section<S: 'static>(
     let track = track.child(fill);
     let done_ink =
         color_mix_srgb(tokens.ink_faint, Color::TRANSPARENT, if tokens.dark { 0.78 } else { 0.88 });
-    let mut list = col().w_full().pt(2.0).gap(1.0).max_h(228.0).scroll(ScrollSpec { stick_bottom: false });
+    let mut list_inner = col().w_full().gap(1.0);
+    if todos.iter().any(|t| t.status == TodoStatus::InProgress) && ui.todo_pill.is_initialized() {
+        list_inner = list_inner.child(
+            el().key("tp-sliding-pill")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(26.0)
+                .offset(0.0, ui.todo_pill.current_y())
+                .offset_motion(rune::Spring::NONE)
+                .radius(8.0)
+                .fill(if tokens.dark {
+                    Color::WHITE.alpha(0.09)
+                } else {
+                    Color::WHITE.alpha(0.96)
+                })
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 7.0,
+                    spread: -2.0,
+                    color: if tokens.dark {
+                        Color::BLACK.alpha(0.44)
+                    } else {
+                        Color::srgba_u8(15, 23, 42, 30)
+                    },
+                    inset: false,
+                }),
+        );
+    }
     for item in todos {
         let (done, active) = (item.status == TodoStatus::Completed, item.status == TodoStatus::InProgress);
         let fg = if active {
@@ -1058,47 +1163,34 @@ fn todo_section<S: 'static>(
             tokens.ink_soft
         };
         // `TodoProgressPanel.tsx`: render checkmark only on completed rows (no hollow circles).
-        let slot = el()
-            .size(12.0, 12.0)
-            .center()
-            .children(done.then(|| todo_check_icon(10.5, tokens.panel_sage)));
-        let r = row()
-            .w_full()
-            .h(26.0)
-            .px(7.0)
-            .gap(6.0)
-            .radius(8.0)
-            .center_y()
-            .help(&item.content)
-            .child(slot)
-            .child(
-                lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        list = list.child(if active {
-            r.fill(if tokens.dark {
-                Color::WHITE.alpha(0.09)
-            } else {
-                Color::WHITE.alpha(0.96)
-            })
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 2.0,
-                blur: 7.0,
-                spread: -2.0,
-                color: if tokens.dark {
-                    Color::BLACK.alpha(0.44)
-                } else {
-                    Color::srgba_u8(15, 23, 42, 30)
-                },
-                inset: false,
-            })
-        } else {
-            r
-        });
+        let slot = el().size(12.0, 12.0).center().children(done.then(|| {
+            el().size(10.5, 10.5)
+                .shape(super::motion::draw_check_shape(1.0, 10.5, 1.8, tokens.panel_sage))
+        }));
+        list_inner = list_inner.child(
+            row()
+                .w_full()
+                .h(26.0)
+                .px(7.0)
+                .gap(6.0)
+                .radius(8.0)
+                .center_y()
+                .help(&item.content)
+                .child(slot)
+                .child(
+                    lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
     }
+    let list = col()
+        .w_full()
+        .pt(2.0)
+        .max_h(228.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list_inner);
     col().w_full().px(12.0).pt(9.0).pb(8.0).gap(7.0).child(head).child(track).child(
         el().key("rail-todo-fold")
             .w_full()
@@ -1284,29 +1376,66 @@ fn background_tasks_section<S: 'static>(
         } else {
             format!("$ {}\n{plain}", task.command)
         };
+        let copy_key = format!("bg-copy-{}", task.task_id);
+        let is_copied = ui.copied_key.as_deref() == Some(copy_key.as_str());
+        let (out_copy, act_cp) = (out_text.clone(), on_action.clone());
         item = item.child(
             col()
                 .key(format!("bg-body-{}", task.task_id))
                 .w_full()
                 .min_w(0.0)
-                .animated_height_auto(expanded, super::motion::smooth_anim())
+                .animated_height_auto(expanded, super::motion::disclosure_anim())
                 .child(
-                    col().w_full().min_w(0.0).px(6.0).gap(4.0).child(hline(tokens.line)).child(
-                        col()
-                            .w_full()
-                            .min_w(0.0)
-                            .py(4.0)
-                            .max_h(196.0)
-                            .scroll(ScrollSpec { stick_bottom: false })
-                            .child(
-                                text(out_text)
-                                    .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
-                                    .color(tokens.ink_soft)
-                                    .w_full()
-                                    .min_w(0.0)
-                                    .wrap_anywhere(),
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(6.0)
+                        .gap(4.0)
+                        .child(hline(tokens.line))
+                        .child(
+                            row().w_full().center_y().child(el().grow(1.0)).child(
+                                el().role("button")
+                                    .size(22.0, 22.0)
+                                    .radius(5.0)
+                                    .hover_fill(tokens.soft_fill)
+                                    .press_scale(0.94)
+                                    .cursor(Cursor::Pointer)
+                                    .center()
+                                    .label(if is_copied { "已复制" } else { "复制输出" })
+                                    .on_press(move |s: &mut S| {
+                                        act_cp(
+                                            s,
+                                            RightRailAction::CopyTaskOutput {
+                                                key: copy_key.clone(),
+                                                text: out_copy.clone(),
+                                            },
+                                        )
+                                    })
+                                    .child(if is_copied {
+                                        crate::icons::check(12.0, tokens.positive, 2.0)
+                                    } else {
+                                        crate::icons::copy(12.0, tokens.ink_faint, 1.75)
+                                    }),
                             ),
-                    ),
+                        )
+                        .child(
+                            col()
+                                .w_full()
+                                .min_w(0.0)
+                                .py(4.0)
+                                .max_h(196.0)
+                                .scroll(ScrollSpec { stick_bottom: false })
+                                .selection_group(true)
+                                .child(
+                                    text(out_text)
+                                        .font(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                                        .color(tokens.ink_soft)
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .wrap_anywhere()
+                                        .selectable(true),
+                                ),
+                        ),
                 ),
         );
         list = list.child(item);

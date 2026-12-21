@@ -282,6 +282,7 @@ pub enum SettingsAction {
     CloseProviderEditor,
     SetProviderProtocol(ProviderApiProtocol),
     ToggleProtocolPicker,
+    ProtocolTriggerLayout([f32; 4]),
     DiscoverModels,
     ToggleDiscoveredModel(String),
     AdoptDiscoveredModels,
@@ -329,18 +330,26 @@ pub struct SettingsUi {
     pub web_search_key: TextEdit,
     pub web_search_clear_key: bool,
     pub web_search_saved: bool,
+    pub web_search_saved_expires_at: Option<f64>,
     pub provider_editor: Option<ProviderFormState>,
     pub provider_confirm_remove: Option<RedactedProvider>,
     pub model_editor: Option<ModelFormState>,
     pub discovered_models: Option<Vec<String>>,
     pub discovered_picked: BTreeSet<String>,
     pub protocol_picker_open: bool,
+    pub protocol_trigger_rect: Option<[f32; 4]>,
     pub mcp_expanded_id: Option<String>,
     pub mcp_editor: Option<McpFormState>,
     pub mcp_confirm_remove: Option<McpServerInput>,
     pub mcp_loading: bool,
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
+    pub mcp_poll_next_at: Option<f64>,
+    pub last_provider_saved_seq: u64,
+    pub last_provider_removed_seq: u64,
+    pub last_web_search_saved_seq: u64,
+    pub last_mcp_saved_seq: u64,
+    pub reduced_motion: bool,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -373,18 +382,26 @@ impl Default for SettingsUi {
             web_search_key: TextEdit::new(""),
             web_search_clear_key: false,
             web_search_saved: false,
+            web_search_saved_expires_at: None,
             provider_editor: None,
             provider_confirm_remove: None,
             model_editor: None,
             discovered_models: None,
             discovered_picked: BTreeSet::new(),
             protocol_picker_open: false,
+            protocol_trigger_rect: None,
             mcp_expanded_id: None,
             mcp_editor: None,
             mcp_confirm_remove: None,
             mcp_loading: false,
             mcp_busy: false,
             mcp_error: None,
+            mcp_poll_next_at: None,
+            last_provider_saved_seq: 0,
+            last_provider_removed_seq: 0,
+            last_web_search_saved_seq: 0,
+            last_mcp_saved_seq: 0,
+            reduced_motion: false,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -414,12 +431,13 @@ impl SettingsUi {
         if !open {
             return false;
         }
-        let mut active = self.nav_slider.tick(dt);
-        active |= self.modal_enter.tick(dt);
-        active |= self.pane_enter.tick(dt);
-        active |= self.skill_detail_enter.tick(dt);
-        active |= self.instructions_enter.tick(dt);
-        active |= self.sub_dialog_enter.tick(dt);
+        let rm = self.reduced_motion;
+        let mut active = self.nav_slider.tick_with_reduced(dt, rm);
+        active |= self.modal_enter.tick_with_reduced(dt, rm);
+        active |= self.pane_enter.tick_with_reduced(dt, rm);
+        active |= self.skill_detail_enter.tick_with_reduced(dt, rm);
+        active |= self.instructions_enter.tick_with_reduced(dt, rm);
+        active |= self.sub_dialog_enter.tick_with_reduced(dt, rm);
         if self.instructions_saved_timer > 0.0 {
             let step = if dt.is_finite() && dt > 0.0 {
                 dt.min(0.25)
@@ -432,7 +450,7 @@ impl SettingsUi {
             }
             active = true;
         }
-        if self.skill_loading {
+        if self.skill_loading && !rm {
             let step = if dt.is_finite() && dt > 0.0 {
                 (dt as f32).min(0.25)
             } else {
@@ -444,6 +462,26 @@ impl SettingsUi {
             self.skill_spin_sec = 0.0;
         }
         active
+    }
+
+    pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
+        if let Some(due) = self.web_search_saved_expires_at
+            && clock_sec >= due
+        {
+            self.web_search_saved = false;
+            self.web_search_saved_expires_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
+        [self.web_search_saved_expires_at, self.mcp_poll_next_at]
+            .into_iter()
+            .flatten()
+            .map(|due| (due - clock_sec).max(0.0))
+            .reduce(f64::min)
+            .map(std::time::Duration::from_secs_f64)
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
@@ -591,7 +629,7 @@ pub(crate) fn action_btn<S: 'static>(
     if disabled {
         return btn.opacity(0.48);
     }
-    btn = btn.cursor(Cursor::Pointer).on_press(on_press);
+    btn = btn.cursor(Cursor::Pointer).press_scale(0.97).on_press(on_press);
     match hover {
         Some(h) => btn.hover_fill(h),
         None => btn,
@@ -635,7 +673,15 @@ pub(crate) fn danger_button<S: 'static>(
     tokens: &ThemeTokens,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    action_btn(label, tokens.danger, Color::WHITE, None, disabled, None, on_press)
+    action_btn(
+        label,
+        tokens.danger,
+        Color::WHITE,
+        None,
+        disabled,
+        Some(color_mix_srgb(tokens.danger, Color::BLACK, 0.14)),
+        on_press,
+    )
 }
 pub(crate) fn provider_is_busy(store: &AppStore, provider_id: &str) -> bool {
     store
@@ -867,7 +913,7 @@ pub fn settings_modal_view<S: 'static>(
         ));
     }
     if let Some(ref rm) = ui.mcp_confirm_remove {
-        let (c_act, ok_act) = (on_action.clone(), on_action);
+        let (c_act, ok_act) = (on_action.clone(), on_action.clone());
         overlay = overlay.child(confirm_dialog_view(
             "删除 MCP",
             &format!("删除“{}”的配置？", rm.server_id),
@@ -881,6 +927,25 @@ pub fn settings_modal_view<S: 'static>(
             move |s: &mut S| c_act(s, SettingsAction::CancelRemoveMcp),
             move |s: &mut S| ok_act(s, SettingsAction::ConfirmRemoveMcp),
         ));
+    }
+    if ui.protocol_picker_open
+        && let Some(ref form) = ui.provider_editor
+    {
+        let (bd_act, pick_act) = (on_action.clone(), on_action);
+        let menu = super::settings_tabs::protocol_picker_floating_menu(
+            form.protocol,
+            ui.protocol_trigger_rect,
+            viewport_size,
+            tokens,
+            move |s, proto| pick_act(s, SettingsAction::SetProviderProtocol(proto)),
+        );
+        overlay = overlay.child(
+            el().key("protocol-picker-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .transition(rune::Transition::none())
+                .on_press(move |s: &mut S| bd_act(s, SettingsAction::ToggleProtocolPicker))
+                .child(menu),
+        );
     }
     overlay
 }

@@ -61,6 +61,8 @@ pub struct SidebarUi {
     pub session_slider: SlidingPill,
     pub menu_enter: EnterAnim,
     pub breathe_time_sec: f32,
+    pub reduced_motion: bool,
+    pub relative_time_tick: u64,
 }
 
 impl Default for SidebarUi {
@@ -85,6 +87,8 @@ impl Default for SidebarUi {
             session_slider: SlidingPill::new(DUR_SMOOTH),
             menu_enter: EnterAnim::settled(DUR_MENU),
             breathe_time_sec: 0.0,
+            reduced_motion: false,
+            relative_time_tick: 0,
         }
     }
 }
@@ -133,9 +137,9 @@ impl SidebarUi {
     }
 
     pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool) -> bool {
-        let mut active = self.session_slider.tick(dt_sec);
-        active |= self.menu_enter.tick(dt_sec);
-        if has_running_session {
+        let mut active = self.session_slider.tick_with_reduced(dt_sec, self.reduced_motion);
+        active |= self.menu_enter.tick_with_reduced(dt_sec, self.reduced_motion);
+        if has_running_session && !self.reduced_motion {
             let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
                 (dt_sec as f32).min(0.25)
             } else {
@@ -145,6 +149,10 @@ impl SidebarUi {
             active = true;
         }
         active
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.anim_active
     }
 
     /// Smoothly animates sidebar width on collapse/expand toggles. Returns `false` at rest.
@@ -170,6 +178,13 @@ impl SidebarUi {
             }
             Some(prev) if prev != collapsed => {
                 self.last_collapsed = Some(collapsed);
+                if self.reduced_motion {
+                    self.anim_from = target;
+                    self.anim_target = target;
+                    self.anim_width = Some(target);
+                    self.anim_active = false;
+                    return true;
+                }
                 self.anim_from = self.anim_width.unwrap_or(if prev {
                     0.0
                 } else {
@@ -419,6 +434,7 @@ pub fn sidebar_resize_handle<S: 'static>(
             Color::TRANSPARENT
         })
         .hover_fill(bar_color);
+    let key_act = on_action.clone();
     let handle = el()
         .key("sidebar-resize-handle")
         .w(RESIZE_HANDLE_HIT_WIDTH)
@@ -428,6 +444,17 @@ pub fn sidebar_resize_handle<S: 'static>(
         .focusable(true)
         .role("separator")
         .label("调整侧栏宽度")
+        .on_key(move |s: &mut S, ev, _tx| match ev.key {
+            rune::Key::Left => {
+                key_act(s, SidebarAction::ResizeWidth(clamp_sidebar_width(start_w - 20.0)));
+                true
+            }
+            rune::Key::Right => {
+                key_act(s, SidebarAction::ResizeWidth(clamp_sidebar_width(start_w + 20.0)));
+                true
+            }
+            _ => false,
+        })
         .center()
         .on_drag(move |s: &mut S, drag, _tx| match drag.phase {
             Phase::Down => {
@@ -1058,7 +1085,7 @@ fn menu_item<S: 'static>(
         .child(lbl(label, 13.0, 400.0, 18.0, color))
 }
 
-fn current_epoch_secs() -> i64 {
+pub(super) fn current_epoch_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
@@ -1082,6 +1109,9 @@ fn relative_time(iso: &str, now_secs: i64) -> String {
 }
 
 fn parse_iso8601_utc(s: &str) -> Option<i64> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+        return Some(dt.timestamp());
+    }
     let (date_part, rest) = s.trim().split_once('T')?;
     let mut di = date_part.split('-');
     let (y, m, d): (i64, u32, u32) =

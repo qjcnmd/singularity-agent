@@ -281,11 +281,12 @@ impl FileTabState {
         let Some(id) = resolve_tab_id(path, cwd, user_home) else {
             return false;
         };
-        let label = title.map_or_else(|| path_base_name(path), str::to_owned);
+        let norm_path = normalize_path(path);
+        let label = title.map_or_else(|| path_base_name(&norm_path), str::to_owned);
         self.upsert(FileTab::File {
             id,
-            path: path.to_owned(),
-            cwd: cwd.to_owned(),
+            path: norm_path,
+            cwd: normalize_path(cwd),
             title: label,
             opened: 0,
         });
@@ -603,5 +604,21 @@ mod tests {
         let stale_seq = cache.begin_request();
         cache.clear(Some("C:/repo"));
         assert!(!cache.store_diff("C:/repo", "readme.md", "", stale_seq, sample));
+    }
+
+    #[test]
+    fn open_file_normalizes_and_deduplicates_windows_and_posix_paths() {
+        let mut tabs = FileTabState::default();
+        assert!(tabs.open_file("src\\ui\\mod.rs", "C:\\Repo\\", None, None));
+        assert_eq!(tabs.tabs.len(), 1);
+        assert!(tabs.open_file("src/ui/mod.rs", "c:/repo", None, None));
+        assert_eq!(tabs.tabs.len(), 1);
+        match tabs.active_tab() {
+            Some(FileTab::File { cwd, path, .. }) => {
+                assert_eq!(path, "src/ui/mod.rs");
+                assert!(!cwd.contains('\\'));
+            }
+            other => panic!("expected File tab, got {other:?}"),
+        }
     }
 }

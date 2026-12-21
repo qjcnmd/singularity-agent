@@ -12,7 +12,8 @@ use protocol::{
     ImageAttachment, PendingQuestion, ReadSource, ToolResult, ToolStatus, TurnStatus, VisibleBackgroundTask,
 };
 use rune::{
-    Color, Cursor, El, Gradient, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+    Color, Cursor, El, Gradient, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
+    text_input,
 };
 use rune_kit::Kit;
 use serde_json::Value;
@@ -61,6 +62,9 @@ pub(super) fn icon_btn<S: 'static>(
         .key(key)
         .size(size, size)
         .radius(radius)
+        .hover_fill(Color::srgba_u8(128, 128, 128, 28))
+        .press_fill(Color::srgba_u8(128, 128, 128, 48))
+        .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .focusable(true)
         .role("button")
@@ -110,10 +114,10 @@ fn ease_in_out_cos(t: f32) -> f32 {
 pub(super) fn typing_breathe_frame(time_sec: f32, delay_sec: f32) -> (f32, f32) {
     let phase = (time_sec - delay_sec).rem_euclid(1.25) / 1.25;
     if phase < 0.4 {
-        let u = ease_in_out_cos(phase / 0.4);
+        let u = super::motion::ease_css_in_out(f64::from(phase / 0.4));
         (0.26 + 0.62 * u, 0.86 + 0.14 * u)
     } else if phase < 0.8 {
-        let u = ease_in_out_cos((phase - 0.4) / 0.4);
+        let u = super::motion::ease_css_in_out(f64::from((phase - 0.4) / 0.4));
         (0.88 - 0.62 * u, 1.0 - 0.14 * u)
     } else {
         (0.26, 0.86)
@@ -166,9 +170,13 @@ pub(super) fn tool_step_icon(icon: Option<ToolIconKind>, size: f32, color: Color
     }
 }
 
-pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32) -> El {
+pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_motion: bool) -> El {
     let dot = |delay: f32| {
-        let (opacity, scale) = typing_breathe_frame(time_sec, delay);
+        let (opacity, scale) = if reduced_motion {
+            (0.55, 1.0)
+        } else {
+            typing_breathe_frame(time_sec, delay)
+        };
         el().size(5.0, 5.0)
             .radius(RADIUS_PILL)
             .fill(tokens.ink_faint)
@@ -378,6 +386,9 @@ pub(super) fn turn_changes_card<S: 'static>(
                 .h(24.0)
                 .px(8.0)
                 .radius(RADIUS_SM)
+                .hover_fill(tokens.soft_fill)
+                .press_fill(tokens.soft_fill_hover)
+                .press_scale(0.97)
                 .cursor(Cursor::Pointer)
                 .focusable(true)
                 .role("button")
@@ -511,7 +522,8 @@ fn q_action_btn<S: 'static>(
     cb: QuestionCb<S>,
     ev: QuestionCardEvent,
 ) -> El {
-    el().key(key)
+    let mut b = el()
+        .key(key)
         .h(28.0)
         .px(px)
         .radius(RADIUS_MD)
@@ -526,7 +538,22 @@ fn q_action_btn<S: 'static>(
                 cb(s, ev.clone());
             }
         })
-        .child(txt(label, 12.5, 500.0, fg))
+        .child(txt(label, 12.5, 500.0, fg));
+    if enabled {
+        b = b
+            .hover_fill(if bg == Color::TRANSPARENT {
+                Color::srgba_u8(128, 128, 128, 28)
+            } else {
+                bg.alpha(0.88)
+            })
+            .press_fill(if bg == Color::TRANSPARENT {
+                Color::srgba_u8(128, 128, 128, 48)
+            } else {
+                bg.alpha(0.76)
+            })
+            .press_scale(0.96);
+    }
+    b
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -619,6 +646,19 @@ pub(super) fn question_panel_view<S: 'static>(
                 } else {
                     Color::TRANSPARENT
                 })
+                .hover_fill(if disabled {
+                    Color::TRANSPARENT
+                } else if checked {
+                    tokens.accent_soft
+                } else {
+                    tokens.soft_fill
+                })
+                .press_fill(if disabled {
+                    Color::TRANSPARENT
+                } else {
+                    tokens.soft_fill_hover
+                })
+                .press_scale(if disabled { 1.0 } else { 0.99 })
                 .cursor(if disabled {
                     Cursor::Default
                 } else {
@@ -661,7 +701,15 @@ pub(super) fn question_panel_view<S: 'static>(
         .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
         .center_y()
         .child(el().size(18.0, 18.0).center().child(icons::pencil(11.0, tokens.ink_faint, 1.75)))
-        .child(
+        .child({
+            let (id_c, id_k, cb_c, cb_k, edit_c, edit_k) = (
+                request.item_id.clone(),
+                request.item_id.clone(),
+                on_event.clone(),
+                on_event.clone(),
+                on_custom_edit.clone(),
+                on_custom_edit.clone(),
+            );
             text_input(custom_edit, TextStyle::new(12.5, 400.0).lh(18.5))
                 .key(format!("q-custom-{item_key}-{index}"))
                 .grow(1.0)
@@ -669,8 +717,35 @@ pub(super) fn question_panel_view<S: 'static>(
                 .label("自定义回答")
                 .placeholder("或直接输入你的回答…", tokens.ink_faint)
                 .color(tokens.ink)
-                .on_edit(move |s: &mut S| on_custom_edit(s)),
-        );
+                .on_edit(move |s: &mut S| on_custom_edit(s))
+                .on_input_change(move |s: &mut S, _tx| {
+                    let text = edit_c(s).text.clone();
+                    cb_c(
+                        s,
+                        QuestionCardEvent::SetCustomText {
+                            item_id: id_c.clone(),
+                            question_index: index,
+                            text,
+                        },
+                    );
+                })
+                .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, _tx| {
+                    if ev.key == rune::Key::Enter
+                        && !ev.mods.shift
+                        && !ev.mods.ctrl
+                        && !ev.mods.alt
+                        && edit_k(s).preedit().is_none()
+                    {
+                        cb_k(s, QuestionCardEvent::Submit { item_id: id_k.clone() });
+                        return true;
+                    }
+                    if ev.key == rune::Key::Escape && index > 0 {
+                        cb_k(s, QuestionCardEvent::Prev { item_id: id_k.clone() });
+                        return true;
+                    }
+                    false
+                })
+        });
 
     let mut footer = row().w_full().gap(8.0).center_y();
     if request.questions.len() > 1 {
@@ -787,6 +862,8 @@ pub(super) fn tool_card_view<S: 'static>(
     hovered: bool,
     time_sec: f32,
     copied_key: Option<&str>,
+    session_id: &str,
+    session_images: &BTreeMap<String, Pixels>,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_toggle: PressCb<S>,
@@ -795,6 +872,7 @@ pub(super) fn tool_card_view<S: 'static>(
     on_open_changes: OptStrCb<S>,
     on_copied: StrCb<S>,
     on_copy_diff: Rc<dyn Fn(&mut S, String, String)>,
+    on_open_image: Rc<dyn Fn(&mut S, ImageAttachment)>,
 ) -> El {
     let spec = get_tool_spec(name);
     let tracks_live = tool_tracks_live_tasks(name);
@@ -895,59 +973,71 @@ pub(super) fn tool_card_view<S: 'static>(
 
     let is_diff =
         spec.is_some_and(|s| s.diff_output) && file_path.is_some() && shown.status == ToolStatus::Completed;
-    let mut body = col()
-        .w_full()
-        .radius(RADIUS_LG)
-        .continuous_corners()
-        .fill(tokens.card)
-        .border(0.75, tokens.line_strong)
-        .clip_rounded(RADIUS_LG);
-    if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
-        body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
-            format!("耗时 {dur}"),
-            11.5,
-            400.0,
-            tokens.ink_faint,
-        )));
-    }
-    let output_el = render_tool_output(
-        item_key,
-        spec,
-        shown.status,
-        args,
-        shown.result.as_ref(),
-        file_path,
-        is_bash.then_some(argument.as_deref()).flatten(),
-        duration.as_deref(),
-        cwd,
-        copied_key,
-        tokens,
-        kit,
-        on_open_file,
-        on_open_changes,
-        &on_copied,
-        &on_copy_diff,
-    );
-    body = body.child(if is_diff {
-        output_el
-    } else {
-        col()
+    let body_el = if expanded {
+        let mut body = col()
             .w_full()
             .min_w(0.0)
-            .max_h(260.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(output_el)
-    });
-    if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
-        body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(images, tokens)));
-    }
+            .radius(RADIUS_LG)
+            .continuous_corners()
+            .fill(tokens.card)
+            .border(0.75, tokens.line_strong)
+            .clip_rounded(RADIUS_LG);
+        if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
+            body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
+                format!("耗时 {dur}"),
+                11.5,
+                400.0,
+                tokens.ink_faint,
+            )));
+        }
+        let output_el = render_tool_output(
+            item_key,
+            spec,
+            shown.status,
+            args,
+            shown.result.as_ref(),
+            file_path,
+            is_bash.then_some(argument.as_deref()).flatten(),
+            duration.as_deref(),
+            cwd,
+            copied_key,
+            tokens,
+            kit,
+            on_open_file,
+            on_open_changes,
+            &on_copied,
+            &on_copy_diff,
+        );
+        body = body.child(if is_diff {
+            output_el
+        } else {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_h(260.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(output_el)
+        });
+        if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
+            body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(
+                images,
+                session_id,
+                session_images,
+                tokens,
+                on_open_image,
+            )));
+        }
+        body
+    } else {
+        el()
+    };
     col().key(item_key.to_owned()).w_full().min_w(0.0).gap(4.0).child(toggle).child(
         col()
             .key(format!("tool-body-{item_key}"))
             .w_full()
             .min_w(0.0)
-            .animated_height_auto(expanded, super::motion::smooth_anim())
-            .child(body),
+            .animated_height_auto(expanded, super::motion::disclosure_anim())
+            .child(body_el),
     )
 }
 
@@ -998,6 +1088,8 @@ fn render_tool_output<S: 'static>(
             raw_output,
             result.and_then(|r| r.diff_stats.as_ref()),
             false,
+            true,
+            copied_key == Some(copy_id.as_str()),
             tokens,
             kit,
             Some(move |s: &mut S| match rel.as_ref() {
@@ -1158,21 +1250,41 @@ pub(super) fn file_chips_view(files: &[String], tokens: &ThemeTokens) -> Option<
     Some(strip)
 }
 
-pub(super) fn attached_images_view(images: &[ImageAttachment], tokens: &ThemeTokens) -> El {
+pub(super) fn attached_images_view<S: 'static>(
+    images: &[ImageAttachment],
+    session_id: &str,
+    decoded: &BTreeMap<String, Pixels>,
+    tokens: &ThemeTokens,
+    on_open: Rc<dyn Fn(&mut S, ImageAttachment)>,
+) -> El {
     let mut strip = row().gap(6.0).flex_wrap();
     for img in images {
-        strip = strip.child(
-            col()
-                .size(150.0, 110.0)
-                .radius(14.0)
-                .continuous_corners()
-                .fill(tokens.canvas)
-                .border(0.75, tokens.line)
+        let key = format!("{session_id}\0{}", img.id);
+        let box_el = col()
+            .size(150.0, 110.0)
+            .radius(14.0)
+            .continuous_corners()
+            .clip_rounded(14.0)
+            .fill(tokens.canvas)
+            .border(0.75, tokens.line);
+        let card = if let Some(px) = decoded.get(&key) {
+            box_el.pixels_fit(px, SurfaceFit::Fill)
+        } else {
+            box_el
                 .center()
                 .gap(4.0)
                 .child(icons::file_text(18.0, tokens.ink_faint, 1.6))
                 .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).truncate())
-                .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint)),
+                .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint))
+        };
+        let (img_c, cb) = (img.clone(), on_open.clone());
+        strip = strip.child(
+            card.role("button")
+                .label(format!("查看大图：{}", img.name))
+                .cursor(Cursor::Pointer)
+                .hover_scale(1.015)
+                .press_scale(0.98)
+                .on_press(move |s: &mut S| cb(s, img_c.clone())),
         );
     }
     strip

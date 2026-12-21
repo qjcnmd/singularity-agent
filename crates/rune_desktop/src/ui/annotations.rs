@@ -55,11 +55,44 @@ pub struct AnnotationsUi {
     pub comment: TextEdit,
     pub hovered_badge_id: Option<String>,
     pub copied_selection: bool,
+    pub copied_selection_expires_at: Option<f64>,
     pub tray_expanded: bool,
     pub sent_expanded_keys: BTreeSet<String>,
     pub flash_annotation_id: Option<String>,
+    pub flash_expires_at: Option<f64>,
     pub jump_request: Option<AnnotationJumpTarget>,
     pub anchor_rect: Option<[f32; 4]>,
+}
+
+impl AnnotationsUi {
+    /// Clears expired copy checkmark (1.2s) and highlight flash (1.5s) flags.
+    pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
+        let mut changed = false;
+        if let Some(due) = self.copied_selection_expires_at
+            && clock_sec >= due
+        {
+            self.copied_selection = false;
+            self.copied_selection_expires_at = None;
+            changed = true;
+        }
+        if let Some(due) = self.flash_expires_at
+            && clock_sec >= due
+        {
+            self.flash_annotation_id = None;
+            self.flash_expires_at = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
+        [self.copied_selection_expires_at, self.flash_expires_at]
+            .into_iter()
+            .flatten()
+            .map(|due| (due - clock_sec).max(0.0))
+            .reduce(f64::min)
+            .map(std::time::Duration::from_secs_f64)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,11 +136,13 @@ pub fn apply_annotations_action(
                 ui.selected_message_id = message_id;
                 ui.selected_text = cleaned;
                 ui.copied_selection = false;
-            } else if ui.editor.is_none() {
+                ui.copied_selection_expires_at = None;
+            } else if ui.editor.is_none() && (message_id.is_none() || ui.selected_message_id == message_id) {
                 // Keep the captured quote alive while the annotation editor is open.
                 ui.selected_message_id = None;
                 ui.selected_text = None;
                 ui.copied_selection = false;
+                ui.copied_selection_expires_at = None;
             }
         }
         AnnotationsAction::OpenCreate => {
@@ -227,6 +262,139 @@ fn editing_id(ui: &AnnotationsUi) -> Option<&str> {
     }
 }
 
+/// Strips common inline Markdown syntax while tracking each visible char's source char offset.
+pub fn plain_markdown_map(source: &str) -> (String, Vec<usize>) {
+    let chars: Vec<char> = source.chars().collect();
+    let mut plain = String::with_capacity(source.len());
+    let mut map = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut line_start = true;
+    while i < chars.len() {
+        if line_start {
+            if chars[i] == '#' {
+                let mut j = i;
+                while j < chars.len() && chars[j] == '#' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ' ' {
+                    i = j + 1;
+                    line_start = false;
+                    continue;
+                }
+            }
+            if chars[i] == '>' && chars.get(i + 1) == Some(&' ') {
+                i += 2;
+                line_start = false;
+                continue;
+            }
+            if (chars[i] == '-' || chars[i] == '*') && chars.get(i + 1) == Some(&' ') {
+                i += 2;
+                line_start = false;
+                continue;
+            }
+        }
+        let ch = chars[i];
+        if ch == '\n' {
+            line_start = true;
+            plain.push(ch);
+            map.push(i);
+            i += 1;
+            continue;
+        }
+        line_start = false;
+        // Skip emphasis / inline-code delimiters without breaking offsets.
+        if ch == '`' || (ch == '*' && (chars.get(i + 1) == Some(&'*') || i > 0)) {
+            if ch == '*' && chars.get(i + 1) == Some(&'*') {
+                i += 2;
+                continue;
+            }
+            if ch == '`' {
+                i += 1;
+                continue;
+            }
+            // Only skip single '*' when it borders a word/delimiter rather than a space-surrounded operator.
+            let prev_space = i == 0 || chars[i - 1].is_whitespace();
+            let next_space = chars.get(i + 1).is_none_or(|c| c.is_whitespace());
+            if !(prev_space && next_space) {
+                i += 1;
+                continue;
+            }
+        }
+        if ch == '_' && chars.get(i + 1) == Some(&'_') {
+            i += 2;
+            continue;
+        }
+        // `[label](url)` -> keep only `label`.
+        if ch == '['
+            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close = i + 1 + close_rel;
+            if chars.get(close + 1) == Some(&'(')
+                && let Some(end_rel) = chars[close + 2..].iter().position(|&c| c == ')')
+            {
+                for (k, &lc) in chars[i + 1..close].iter().enumerate() {
+                    if lc != '`' && lc != '*' {
+                        plain.push(lc);
+                        map.push(i + 1 + k);
+                    }
+                }
+                i = close + 2 + end_rel + 1;
+                continue;
+            }
+        }
+        plain.push(ch);
+        map.push(i);
+        i += 1;
+    }
+    (plain, map)
+}
+
+fn find_quote_char_range(source: &str, quote: &str) -> Option<(usize, usize)> {
+    if quote.is_empty() {
+        return None;
+    }
+    if let Some(byte_pos) = source.find(quote) {
+        let start = source.get(..byte_pos).map_or(0, |s| s.chars().count());
+        return Some((start, start + quote.chars().count()));
+    }
+    let (plain, map) = plain_markdown_map(source);
+    let q_norm: String = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(byte_pos) = plain.find(quote) {
+        let ps = plain.get(..byte_pos)?.chars().count();
+        let pe = ps + quote.chars().count();
+        let src_start = *map.get(ps)?;
+        let src_end = map.get(pe.saturating_sub(1)).map(|v| v + 1)?;
+        return Some((src_start, src_end));
+    }
+    // Try whitespace-normalized fallback on the stripped plain text.
+    if !q_norm.is_empty() {
+        let mut norm = String::new();
+        let mut norm_map = Vec::new();
+        let mut in_ws = false;
+        for (pi, ch) in plain.chars().enumerate() {
+            if ch.is_whitespace() {
+                if !in_ws && !norm.is_empty() {
+                    norm.push(' ');
+                    norm_map.push(map[pi]);
+                    in_ws = true;
+                }
+            } else {
+                in_ws = false;
+                norm.push(ch);
+                norm_map.push(map[pi]);
+            }
+        }
+        if let Some(byte_pos) = norm.find(&q_norm) {
+            let ns = norm.get(..byte_pos)?.chars().count();
+            let ne = ns + q_norm.chars().count();
+            let src_start = *norm_map.get(ns)?;
+            let src_end = norm_map.get(ne.saturating_sub(1)).map(|v| v + 1)?;
+            return Some((src_start, src_end));
+        }
+    }
+    None
+}
+
 fn resolve_capture(
     store: &AppStore,
     preferred: Option<&str>,
@@ -250,22 +418,21 @@ fn resolve_capture(
             if filter.is_some_and(|p| p != id.as_str()) {
                 return None;
             }
-            let byte_pos = text.find(quote)?;
-            let start = text.get(..byte_pos).map_or(0, |s| s.chars().count());
-            capture_text_annotation(id, text, start, start + quote.chars().count())
-                .map(|a| (id.clone(), Some(a)))
+            let (start, end) = find_quote_char_range(text, quote)?;
+            capture_text_annotation(id, text, start, end).map(|a| (id.clone(), Some(a)))
         })
     };
-    if let Some(hit) = search(preferred).or_else(|| preferred.and_then(|_| search(None))) {
+    // Strictly scope to the selected assistant message when known; never silently attach to turn 0.
+    if let Some(id) = preferred {
+        if let Some(hit) = search(Some(id)) {
+            return hit;
+        }
+        return (id.to_owned(), None);
+    }
+    if let Some(hit) = search(None) {
         return hit;
     }
-    let first = session.facts.iter().flat_map(|t| t.items.iter()).find_map(|item| match item {
-        HistoryItem::Message {
-            id, role: HistoryMessageRole::Assistant, ..
-        } => Some(id.clone()),
-        _ => None,
-    });
-    (preferred.map(str::to_owned).or(first).unwrap_or(fallback), None)
+    (fallback, None)
 }
 
 fn char_to_byte(text: &str, start_char: usize, end_char: usize) -> Option<Range<usize>> {
@@ -351,6 +518,7 @@ fn editor_btn<S: 'static>(
     let mut b = pill_btn(key, label, 28.0, RADIUS_PILL)
         .w(28.0)
         .fill(bg)
+        .press_scale(0.95)
         .keeps_text_selection()
         .on_press(move |s: &mut S| cb(s, action.clone()))
         .child(icon_el);
@@ -418,7 +586,8 @@ pub fn selection_toolbar_view<S: 'static>(
         let est_h = if is_edit { 46.0 } else { 66.0 };
         let anchor = ui.anchor_rect.as_ref().or_else(|| selection_rects.first());
         let (x, y) = anchor_coords(anchor, editor_w, est_h, viewport_size);
-        let (cb_key, cb_esc, cb_bd) = (cb.clone(), cb.clone(), cb.clone());
+        let (cb_key, cb_esc, cb_bd, edit_for_key) =
+            (cb.clone(), cb.clone(), cb.clone(), on_comment_edit.clone());
         let input = auto_grow(
             text_input(&ui.comment, TextStyle::new(13.5, 400.0).lh(20.0))
                 .key("annotation-comment-input")
@@ -432,7 +601,12 @@ pub fn selection_toolbar_view<S: 'static>(
                         cb_key(s, AnnotationsAction::CancelEditor);
                         return true;
                     }
-                    if ev.key == Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt {
+                    if ev.key == Key::Enter
+                        && !ev.mods.shift
+                        && !ev.mods.ctrl
+                        && !ev.mods.alt
+                        && edit_for_key(s).preedit().is_none()
+                    {
                         cb_key(s, AnnotationsAction::SaveEditor);
                         return true;
                     }
@@ -472,7 +646,7 @@ pub fn selection_toolbar_view<S: 'static>(
                 "annotation-save-btn",
                 if is_edit { "更新批注" } else { "保存批注" },
                 tokens.accent,
-                None,
+                Some(color_mix_srgb(tokens.accent, Color::BLACK, 0.12)),
                 icons::check(14.0, tokens.ink_on_accent, 2.2),
                 cb,
                 AnnotationsAction::SaveEditor,
@@ -525,6 +699,7 @@ pub fn selection_toolbar_view<S: 'static>(
         .px(11.0)
         .gap(5.0)
         .hover_fill(tokens.soft_fill)
+        .press_scale(0.96)
         .keeps_text_selection()
         .on_press(move |s: &mut S| cb_ann(s, AnnotationsAction::OpenCreate))
         .child(icons::message_square_plus(14.0, tokens.ink, 1.8))
@@ -532,6 +707,7 @@ pub fn selection_toolbar_view<S: 'static>(
     let copy_btn = row_btn("annotation-copy-btn", "复制", 30.0, RADIUS_PILL)
         .px(9.0)
         .hover_fill(tokens.soft_fill)
+        .press_scale(0.96)
         .keeps_text_selection()
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.copy(copy_payload.clone());
@@ -618,9 +794,19 @@ pub fn annotation_badges_view<S: 'static>(
                     },
                 )
             })
-            .child(el().size(16.0, 16.0).radius(RADIUS_PILL).fill(tokens.accent).center().child(
-                text(format!("{}", idx + 1)).font(TextStyle::new(10.0, 600.0)).color(tokens.ink_on_accent),
-            ))
+            .child(
+                el().size(16.0, 16.0)
+                    .radius(RADIUS_PILL)
+                    .fill(tokens.accent)
+                    .hover_scale(1.12)
+                    .scale_motion(super::motion::fast_anim())
+                    .center()
+                    .child(
+                        text(format!("{}", idx + 1))
+                            .font(TextStyle::new(10.0, 600.0))
+                            .color(tokens.ink_on_accent),
+                    ),
+            )
             .child(text(short).font(TextStyle::new(11.5, 500.0)).color(tokens.accent_ink)),
         );
     }
@@ -835,4 +1021,21 @@ pub fn sent_annotations_view<S: 'static>(
         .child(row().child(el().grow(1.0)).child(pill))
         .child(body);
     Some(wrapper)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_quote_char_range, plain_markdown_map};
+
+    #[test]
+    fn plain_markdown_map_and_quote_range_span_emphasis_and_code() {
+        let src = "Use **fast** `cargo check` for verification.";
+        let (plain, map) = plain_markdown_map(src);
+        assert!(plain.contains("fast cargo check"), "unexpected plain text: {plain}");
+        assert_eq!(plain.chars().count(), map.len());
+        let (start, end) = find_quote_char_range(src, "fast cargo check").expect("quote range");
+        let slice: String = src.chars().skip(start).take(end - start).collect();
+        assert_eq!(slice, "fast** `cargo check");
+        assert!(plain.contains(&plain_markdown_map(&slice).0));
+    }
 }

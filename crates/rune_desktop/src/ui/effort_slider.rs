@@ -697,14 +697,14 @@ pub fn effort_slider<S: 'static>(
         )
         .child(el().grow(1.0));
     if !no_effort {
-        head = head.child(
-            el().pt(2.0 * (1.0 - label_p)).child(
-                text(variants[active_index].clone())
-                    .font(TextStyle::new(12.0, 500.0).lh(15.6))
-                    .color(tokens.accent_ink)
-                    .opacity(0.2 + 0.8 * (1.0 - (1.0 - label_p).powi(2))),
-            ),
-        );
+        let mut title = text(variants[active_index].clone())
+            .font(TextStyle::new(12.0, 500.0).lh(15.6))
+            .color(tokens.accent_ink)
+            .opacity(0.2 + 0.8 * (1.0 - (1.0 - label_p).powi(2)));
+        if ui.kbd_focus && !is_disabled {
+            title = title.border_sides([0.0, 0.0, 1.0, 0.0], tokens.accent_ink);
+        }
+        head = head.child(el().pt(2.0 * (1.0 - label_p)).child(title));
     }
 
     let paint_w = knob_center_x(visual_ratio).clamp(0.0, EFFORT_TRACK_WIDTH);

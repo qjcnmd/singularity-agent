@@ -146,6 +146,18 @@ pub fn builtin_tool_spec(name: BuiltinToolName) -> ToolSpec {
             tracks_live_tasks: true,
             special_output: Some(SpecialToolOutput::Command),
         },
+        BuiltinToolName::CodeExec => ToolSpec {
+            title: Some("编排脚本"),
+            icon: ToolIconKind::Terminal,
+            activity_category: ToolActivityCategory::Bash,
+            mutates_workspace: true,
+            file_arg: false,
+            openable_file: false,
+            diff_output: false,
+            background: false,
+            tracks_live_tasks: false,
+            special_output: Some(SpecialToolOutput::Command),
+        },
         BuiltinToolName::Read => ToolSpec {
             title: Some("读取文件"),
             icon: ToolIconKind::File,
@@ -298,6 +310,7 @@ pub fn tool_argument(name: &str, args: &Value) -> Option<String> {
     let input = args.as_object()?;
     match builtin {
         BuiltinToolName::Bash => text_field(input, "command"),
+        BuiltinToolName::CodeExec => text_field(input, "code"),
         BuiltinToolName::Read | BuiltinToolName::Edit | BuiltinToolName::Write => text_field(input, "path"),
         BuiltinToolName::Grep => {
             let scope = [trim_text(input.get("path")), trim_text(input.get("glob"))]
@@ -349,6 +362,7 @@ pub fn tool_summary(name: &str, args: &Value) -> Option<String> {
             };
             Some(first_line(chosen))
         }
+        BuiltinToolName::CodeExec => input.get("code").and_then(Value::as_str).map(first_line),
         BuiltinToolName::Todo => parse_todos(args).map(|todos| todo_summary(&todos)),
         BuiltinToolName::AskUserQuestion => input
             .get("questions")

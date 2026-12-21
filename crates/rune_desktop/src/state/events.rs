@@ -241,7 +241,9 @@ impl AppStore {
                 true
             }
             BridgeEvent::SessionsSearched { query, result } => {
-                self.search_query = query;
+                if query != self.search_query {
+                    return false;
+                }
                 match result {
                     Ok(hits) => self.search_results = hits,
                     Err(err) => self.push_toast(ToastKind::Error, err.message),
@@ -264,8 +266,15 @@ impl AppStore {
                 self.finish_pending("session.rewind", &origin);
                 self.buffering_session_frames = self.buffering_session_frames.saturating_sub(1);
                 match result {
-                    Ok(read) => self.apply_rewound_session(read, now, bridge),
-                    Err(err) => self.report_error(err.message, origin),
+                    Ok(read) => {
+                        self.last_rewind_ok_seq += 1;
+                        self.last_rewind_error = None;
+                        self.apply_rewound_session(read, now, bridge);
+                    }
+                    Err(err) => {
+                        self.last_rewind_error = Some((session_id, err.message.clone()));
+                        self.report_error(err.message, origin);
+                    }
                 }
                 self.flush_queued_frames();
                 true
@@ -279,8 +288,15 @@ impl AppStore {
                 true
             }
             BridgeEvent::ContextPreviewLoaded { workspace_root, result } => {
-                if let Ok(modules) = result {
-                    self.context_preview.insert(workspace_key(&workspace_root), modules);
+                let key = workspace_key(&workspace_root);
+                match result {
+                    Ok(modules) => {
+                        self.context_preview_errors.remove(&key);
+                        self.context_preview.insert(key, modules);
+                    }
+                    Err(err) => {
+                        self.context_preview_errors.insert(key, err.message);
+                    }
                 }
                 true
             }
@@ -306,6 +322,7 @@ impl AppStore {
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
+                        self.provider_saved_seq += 1;
                     }
                     Err(err) => self.report_error(err.message, origin),
                 }
@@ -317,6 +334,7 @@ impl AppStore {
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
+                        self.provider_removed_seq += 1;
                     }
                     Err(err) => self.report_error(err.message, origin),
                 }
@@ -327,17 +345,27 @@ impl AppStore {
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
+                        self.web_search_saved_seq += 1;
                     }
                     Err(err) => self.report_error(err.message, ORIGIN_WEB_SEARCH.to_owned()),
                 }
                 true
             }
             BridgeEvent::McpListed { workspace_root, result }
-            | BridgeEvent::McpSaved { workspace_root, result }
             | BridgeEvent::McpRemoved { workspace_root, result } => {
                 match result {
                     Ok(servers) => {
                         self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
+                    }
+                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                }
+                true
+            }
+            BridgeEvent::McpSaved { workspace_root, result } => {
+                match result {
+                    Ok(servers) => {
+                        self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
+                        self.mcp_saved_seq += 1;
                     }
                     Err(err) => self.push_toast(ToastKind::Error, err.message),
                 }
@@ -359,28 +387,45 @@ impl AppStore {
                 true
             }
             BridgeEvent::SkillsListed { workspace_root, result } => {
+                let key = workspace_key(&workspace_root);
                 match result {
-                    Ok(catalog) => self.skills.insert(&workspace_root, catalog, now),
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Ok(catalog) => {
+                        self.skills_errors.remove(&key);
+                        self.skills.insert(&workspace_root, catalog, now);
+                    }
+                    Err(err) => {
+                        self.skills_errors.insert(key, err.message.clone());
+                        self.push_toast(ToastKind::Error, err.message);
+                    }
                 }
                 true
             }
             BridgeEvent::InstructionsRead { workspace_root, result } => {
+                let key = workspace_root.map(|r| workspace_key(&r));
                 match result {
                     Ok(doc) => {
-                        self.instructions.insert(workspace_root.map(|r| workspace_key(&r)), doc);
+                        self.instructions_errors.remove(&key);
+                        self.instructions.insert(key, doc);
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => {
+                        self.instructions_errors.insert(key, err.message.clone());
+                        self.push_toast(ToastKind::Error, err.message);
+                    }
                 }
                 true
             }
             BridgeEvent::InstructionsSaved { workspace_root, result } => {
+                let key = workspace_root.map(|r| workspace_key(&r));
                 match result {
                     Ok(doc) => {
-                        self.instructions.insert(workspace_root.map(|r| workspace_key(&r)), doc);
+                        self.instructions_errors.remove(&key);
+                        self.instructions.insert(key, doc);
                         self.instructions_saved_seq += 1;
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => {
+                        self.instructions_errors.insert(key, err.message.clone());
+                        self.push_toast(ToastKind::Error, err.message);
+                    }
                 }
                 true
             }
@@ -388,20 +433,34 @@ impl AppStore {
                 let key = format!("{}\0{}", workspace_key(&cwd), workspace::normalize_path(&path));
                 match result {
                     Ok(doc) => {
+                        self.failed_file_tabs.remove(&key);
                         self.open_documents.insert(key, doc);
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => {
+                        self.failed_file_tabs.insert(key, err.message.clone());
+                        self.push_toast(ToastKind::Error, err.message);
+                    }
                 }
                 true
             }
-            BridgeEvent::SessionImageRead { session_id, image_id, result } => {
-                if let Ok(data_url) = result {
+            BridgeEvent::SessionImageRead { session_id, image_id, result } => match result {
+                Ok(data_url) => {
+                    self.failed_session_images.remove(&(session_id.clone(), image_id.clone()));
                     self.session_images.insert((session_id, image_id), data_url);
                     true
-                } else {
-                    false
                 }
-            }
+                Err(_) => {
+                    self.failed_session_images.insert((session_id, image_id));
+                    true
+                }
+            },
+            BridgeEvent::ImageDecoded { key, result } => match result {
+                Ok((w, h, rgba)) => {
+                    self.decoded_image_queue.push((key, w, h, rgba));
+                    true
+                }
+                Err(_) => false,
+            },
             BridgeEvent::DirectoryPicked(Some(path)) => {
                 if let Some(b) = bridge {
                     self.begin_pending("workspace.add", ORIGIN_DIRECTORY_PICKER);
@@ -418,7 +477,7 @@ impl AppStore {
                 }
                 false
             }
-            BridgeEvent::AttachmentRead { result, .. } => match result {
+            BridgeEvent::AttachmentRead { path, result } => match result {
                 Ok(Some(image)) => {
                     if let Some(key) = self.draft_key().map(str::to_owned) {
                         let mut draft = self.drafts.get(&key).clone();
@@ -427,7 +486,21 @@ impl AppStore {
                     }
                     true
                 }
-                Ok(None) => false,
+                Ok(None) => {
+                    let norm = workspace::normalize_path(&path.to_string_lossy());
+                    if !norm.is_empty()
+                        && let Some(key) = self.draft_key().map(str::to_owned)
+                    {
+                        let mut draft = self.drafts.get(&key).clone();
+                        if !draft.files.contains(&norm) {
+                            draft.files.push(norm);
+                            self.drafts.set(&key, draft, now);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Err(msg) => {
                     self.report_error(msg, ORIGIN_ATTACHMENTS.to_owned());
                     true
@@ -443,8 +516,14 @@ impl AppStore {
             }
             BridgeEvent::ModelsDiscovered { result, .. } => {
                 match result {
-                    Ok(models) => self.discovered_models = Some(models),
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Ok(models) => {
+                        self.discovered_models_error = None;
+                        self.discovered_models = Some(models);
+                    }
+                    Err(err) => {
+                        self.discovered_models_error = Some(err.message.clone());
+                        self.push_toast(ToastKind::Error, err.message);
+                    }
                 }
                 true
             }

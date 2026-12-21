@@ -2,12 +2,13 @@
 //! `composer.css`, `annotations.css`, `images.css`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use protocol::{ContextGroup, ContextModule, ImageUpload, SessionPhase, SkillCatalog, SkillMetadata};
 use rune::{
-    Color, Cursor, El, EnterKeyHint, Key, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle, auto_grow,
-    col, el, row, text, text_input,
+    ClipboardContent, Color, Cursor, El, EnterKeyHint, Key, Pixels, ScrollSpec, SurfaceFit, TextEdit,
+    TextStyle, auto_grow, col, el, row, text, text_input,
 };
 use rune_kit::Kit;
 
@@ -55,13 +56,17 @@ pub struct ComposerUi {
     pub capsule_reduced_motion: bool,
     pub capsule_rects: Vec<(CapsulePopover, [f32; 4])>,
     pub capsule_popover_size: Option<[f32; 2]>,
-    pub capsule_toggle_anim: BTreeMap<String, f64>,
+    pub capsule_toggle_anim: BTreeMap<String, (f64, bool)>,
     pub model_picker_open: bool,
     pub model_trigger_rect: Option<[f32; 4]>,
     pub skill_candidates: Vec<SkillMetadata>,
     pub file_candidates: Vec<String>,
     pub decoded_images: BTreeMap<String, Pixels>,
     pub busy_spin_sec: f32,
+    pub drop_hovered: bool,
+    pub popup_enter: super::motion::EnterAnim,
+    pub popup_was_shown: bool,
+    pub pending_focus_input: bool,
 }
 
 impl Default for ComposerUi {
@@ -86,6 +91,10 @@ impl Default for ComposerUi {
             file_candidates: Vec::new(),
             decoded_images: BTreeMap::new(),
             busy_spin_sec: 0.0,
+            drop_hovered: false,
+            popup_enter: super::motion::EnterAnim::settled(super::motion::DUR_FADE),
+            popup_was_shown: false,
+            pending_focus_input: false,
         }
     }
 }
@@ -126,9 +135,9 @@ impl ComposerUi {
         self.capsule_rects.iter().find(|(k, _)| *k == kind).map(|(_, r)| *r)
     }
 
-    pub fn record_capsule_toggle(&mut self, module_id: &str) {
+    pub fn record_capsule_toggle(&mut self, module_id: &str, now_on: bool) {
         if !self.capsule_reduced_motion {
-            self.capsule_toggle_anim.insert(module_id.to_owned(), self.capsule_time_sec);
+            self.capsule_toggle_anim.insert(module_id.to_owned(), (self.capsule_time_sec, now_on));
         }
     }
 
@@ -155,18 +164,23 @@ impl ComposerUi {
         }
     }
 
-    pub fn checkbox_scale(&self, module_id: &str) -> f32 {
-        let Some(&start) = self.capsule_toggle_anim.get(module_id) else {
-            return 1.0;
+    pub fn checkbox_anim(&self, module_id: &str, on: bool) -> (f32, f32) {
+        let Some(&(start, target_on)) = self.capsule_toggle_anim.get(module_id) else {
+            return (1.0, if on { 1.0 } else { 0.0 });
         };
         let p = ((self.capsule_time_sec - start) / DUR_CHECKBOX_SCALE).clamp(0.0, 1.0);
         let e = ease_cubic_bezier_y(0.16, 1.0, 0.3, 1.0, p) as f32;
-        0.6 + 0.4 * e
+        if target_on {
+            let draw_p = ((self.capsule_time_sec - start - 0.045) / 0.16).clamp(0.0, 1.0) as f32;
+            (0.6 + 0.4 * e, draw_p)
+        } else {
+            (1.0 - 0.4 * e, (1.0 - e).clamp(0.0, 1.0))
+        }
     }
 
     /// Advances the busy send-button spinner clock ONLY while `Compacting | Stopping`.
     pub fn tick_busy(&mut self, dt_sec: f64, is_busy: bool) -> bool {
-        if !is_busy {
+        if !is_busy || self.capsule_reduced_motion {
             return false;
         }
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
@@ -178,18 +192,32 @@ impl ComposerUi {
         true
     }
 
-    /// Advances capsule popover open/close and checkbox scale animations. Returns `false` at rest.
+    /// Advances capsule popover open/close, popup enter, and checkbox scale animations.
     pub fn tick_capsule(&mut self, dt_sec: f64) -> bool {
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
             dt_sec.min(0.25)
         } else {
             0.0
         };
-        let mut active = false;
+        let mut active = self.popup_enter.tick_with_reduced(dt, self.capsule_reduced_motion);
         let animating_pop = matches!(self.capsule_anim_phase, PopoverPhase::Opening | PopoverPhase::Closing);
         let animating_checks = !self.capsule_toggle_anim.is_empty();
         if !animating_pop && !animating_checks {
-            return false;
+            return active;
+        }
+        if self.capsule_reduced_motion {
+            if animating_pop {
+                match self.capsule_anim_phase {
+                    PopoverPhase::Opening => self.capsule_anim_phase = PopoverPhase::Open,
+                    PopoverPhase::Closing => {
+                        self.capsule_anim_phase = PopoverPhase::Closed;
+                        self.capsule_visible_kind = None;
+                    }
+                    _ => {}
+                }
+            }
+            self.capsule_toggle_anim.clear();
+            return true;
         }
         self.capsule_time_sec += dt;
         if animating_pop {
@@ -209,7 +237,8 @@ impl ComposerUi {
         }
         if animating_checks {
             let now = self.capsule_time_sec;
-            self.capsule_toggle_anim.retain(|_, &mut start| now - start < DUR_CHECKBOX_SCALE);
+            self.capsule_toggle_anim
+                .retain(|_, &mut (start, _)| now - start < DUR_CHECKBOX_SCALE + 0.05);
             active = true;
         }
         active
@@ -222,8 +251,14 @@ pub enum ComposerAction {
     Submit,
     Abort,
     Attach,
+    DropFiles(Vec<PathBuf>),
+    PasteImagePng { png: Vec<u8>, width: u32, height: u32 },
+    SetDropHover(bool),
+    OpenImage { name: String, data_url: String },
     RemoveImage(usize),
     RemoveFile(usize),
+    RetrySkills,
+    RetryContextPreview,
     ToggleAnnotationsTray,
     ClearAnnotations,
     JumpToAnnotation(String),
@@ -308,7 +343,7 @@ pub fn composer_view<S: 'static>(
     ui: &ComposerUi,
     win_size: (f32, f32),
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
-    on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
 ) -> El {
     let draft = store.input_draft();
     let session_id = store.active_session_id();
@@ -330,6 +365,14 @@ pub fn composer_view<S: 'static>(
         win_size.1 - 150.0
     };
     let cand_max_h = (approx_anchor_top - 52.0).clamp(60.0, CANDIDATE_MAX_HEIGHT);
+    let ws_skills_error = store
+        .active_workspace()
+        .and_then(|ws| store.skills_errors.get(&workspace_key(ws)))
+        .map(String::as_str);
+    let skills_loading = store.active_workspace().is_some()
+        && skill_fb.is_none()
+        && ui.skill_candidates.is_empty()
+        && ws_skills_error.is_none();
     let popup = ui
         .suggestions_open
         .then(|| {
@@ -338,6 +381,8 @@ pub fn composer_view<S: 'static>(
                     t,
                     &ui.skill_candidates,
                     skill_fb.as_ref(),
+                    skills_loading,
+                    ws_skills_error,
                     &ui.file_candidates,
                     ui.suggestion_index,
                     cand_max_h,
@@ -347,7 +392,7 @@ pub fn composer_view<S: 'static>(
             })
         })
         .flatten();
-    let has_cands = popup.is_some();
+    let has_cands = popup.as_ref().is_some_and(|(_, _, count)| *count > 0);
 
     let ring_base = if tokens.dark {
         Color::WHITE.alpha(0.14)
@@ -355,7 +400,14 @@ pub fn composer_view<S: 'static>(
         Color::BLACK.alpha(0.12)
     };
     let ring = color_mix_srgb(tokens.accent, ring_base, if tokens.dark { 0.50 } else { 0.42 });
-    let (on_chg, on_key, on_sub) = (on_action.clone(), on_action.clone(), on_action.clone());
+    let (on_chg, on_key, on_sub, on_paste, edit_for_key, edit_for_paste) = (
+        on_action.clone(),
+        on_action.clone(),
+        on_action.clone(),
+        on_action.clone(),
+        on_edit.clone(),
+        on_edit.clone(),
+    );
     let field = text_input(&ui.input, TextStyle::new(FONT_SIZE_MESSAGE, 400.0).lh(21.7))
         .key("composer-input")
         .w_full()
@@ -368,8 +420,33 @@ pub fn composer_view<S: 'static>(
         .disabled(input_disabled)
         .on_edit(on_edit)
         .on_input_change(move |s: &mut S, _tx| on_chg(s, ComposerAction::DraftChanged))
+        .on_paste_content(move |s: &mut S, content: &ClipboardContent, _tx| {
+            if let Some(img) = content.image() {
+                let (w, h) = img.size();
+                on_paste(
+                    s,
+                    ComposerAction::PasteImagePng {
+                        png: img.png().to_vec(),
+                        width: w,
+                        height: h,
+                    },
+                );
+            } else if !content.files().is_empty() {
+                on_paste(s, ComposerAction::DropFiles(content.files().to_vec()));
+            } else if !content.text().is_empty() {
+                let ed = edit_for_paste(s);
+                let (a, b) = (ed.anchor.min(ed.focus), ed.anchor.max(ed.focus));
+                let sa = clamp_char_boundary(&ed.text, a);
+                let sb = clamp_char_boundary(&ed.text, b);
+                ed.text.replace_range(sa..sb, content.text());
+                let next = sa + content.text().len();
+                ed.anchor = next;
+                ed.focus = next;
+                on_paste(s, ComposerAction::DraftChanged);
+            }
+        })
         .on_input_key(move |s: &mut S, ev, _tx| {
-            if !has_cands {
+            if !has_cands || edit_for_key(s).preedit().is_some() {
                 return false;
             }
             match ev.key {
@@ -412,6 +489,7 @@ pub fn composer_view<S: 'static>(
         can_send,
         on_action.clone(),
     );
+    let (on_drop, on_drop_h) = (on_action.clone(), on_action.clone());
     let body = col()
         .key("composer-card")
         .w_full()
@@ -422,8 +500,19 @@ pub fn composer_view<S: 'static>(
         .radius(RADIUS_COMPOSER)
         .continuous_corners()
         .fill(tokens.raised)
+        .border(if ui.drop_hovered { 1.5 } else { 0.0 }, tokens.accent)
         .focus_within_ring(1.0, -1.0, ring)
         .focus_ring_radius(RADIUS_COMPOSER)
+        .on_press(move |_s: &mut S, tx: &mut rune::Tx| {
+            if !input_disabled {
+                tx.focus("composer-input", false);
+            }
+        })
+        .on_drop_hover(move |s: &mut S, over, _tx| on_drop_h(s, ComposerAction::SetDropHover(over)))
+        .on_drop_files(move |s: &mut S, paths, _tx| {
+            on_drop(s, ComposerAction::SetDropHover(false));
+            on_drop(s, ComposerAction::DropFiles(paths.to_vec()));
+        })
         .children((!draft.annotations.is_empty()).then(|| {
             draft_annotations_tray(&draft.annotations, ui.annotations_expanded, tokens, on_action.clone())
         }))
@@ -437,8 +526,17 @@ pub fn composer_view<S: 'static>(
     let card = apply_shadows(body, &tokens.shadows.glass_drop);
 
     let mut anchor = col().key("composer-card-anchor").w_full().child(card);
-    if let Some((p, est_h)) = popup {
-        anchor = anchor.child(el().absolute(0.0, -(est_h + 8.0)).w_full().child(p));
+    if let Some((p, est_h, _)) = popup {
+        let animated = if ui.popup_enter.is_active() {
+            let e = super::motion::ease_out(f64::from(ui.popup_enter.progress()));
+            p.origin(0.5, 1.0)
+                .transform_matrix([1.0, 0.0, 0.0, 1.0, 0.0, 6.0 * (1.0 - e)])
+                .scale(0.96 + 0.04 * e)
+                .opacity(e)
+        } else {
+            p
+        };
+        anchor = anchor.child(el().absolute(0.0, -(est_h + 8.0)).w_full().child(animated));
     }
     let region = col()
         .key("composer-region")
@@ -462,15 +560,62 @@ fn build_candidate_popup<S: 'static>(
     trigger: InputTrigger,
     explicit_skills: &[SkillMetadata],
     cached: Option<&SkillCatalog>,
+    skills_loading: bool,
+    skills_error: Option<&str>,
     file_paths: &[String],
     selected_idx: usize,
     max_height: f32,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
-) -> Option<(El, f32)> {
+) -> Option<(El, f32, usize)> {
     let mut rows: Vec<El> = Vec::new();
     let empty_label = match trigger.kind {
         InputTriggerKind::Skill => {
+            if let Some(err) = skills_error {
+                let retry_act = on_action.clone();
+                let content = row()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        lbl(&format!("Skills 读取失败：{err}"), 12.0, 400.0, 16.0, tokens.danger_ink)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        el().role("button")
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut S| retry_act(s, ComposerAction::RetrySkills))
+                            .child(lbl("重试", 12.0, 500.0, 16.0, tokens.accent_ink)),
+                    );
+                let shell = col()
+                    .w_full()
+                    .padding(5.0)
+                    .radius(RADIUS_PANEL)
+                    .fill(tokens.raised)
+                    .border(1.0, tokens.line_strong)
+                    .child(content);
+                return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
+            }
+            if skills_loading {
+                let shell = col()
+                    .w_full()
+                    .padding(5.0)
+                    .radius(RADIUS_PANEL)
+                    .fill(tokens.raised)
+                    .border(1.0, tokens.line_strong)
+                    .child(el().px(10.0).py(6.0).child(lbl(
+                        "正在读取 Skills…",
+                        12.5,
+                        400.0,
+                        18.0,
+                        tokens.ink_faint,
+                    )));
+                return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
+            }
             let owned;
             let cat = if !explicit_skills.is_empty() {
                 owned = SkillCatalog {
@@ -554,14 +699,14 @@ fn build_candidate_popup<S: 'static>(
         .w_full()
         .gap(1.0)
         .scroll(ScrollSpec { stick_bottom: false });
-    let est_h = if rows.is_empty() {
+    let count = rows.len();
+    let est_h = if count == 0 {
         content =
             content.child(el().px(10.0).py(6.0).child(lbl(empty_label, 12.5, 400.0, 18.0, tokens.ink_faint)));
         42.0
     } else {
-        let n = rows.len();
         content = content.children(rows);
-        ((n as f32) * (CANDIDATE_ROW_HEIGHT + 1.0) + 10.0).min(max_height)
+        ((count as f32) * (CANDIDATE_ROW_HEIGHT + 1.0) + 10.0).min(max_height)
     };
     let shell = col()
         .w_full()
@@ -572,7 +717,7 @@ fn build_candidate_popup<S: 'static>(
         .fill(tokens.raised)
         .border(1.0, tokens.line_strong)
         .child(content);
-    Some((apply_shadows(shell, &tokens.shadows.floating), est_h))
+    Some((apply_shadows(shell, &tokens.shadows.floating), est_h, count))
 }
 
 fn cand_row<S: 'static>(
@@ -670,6 +815,10 @@ fn context_capsules_bar<S: 'static>(
 
     let disabled: BTreeSet<&str> = store.prefs.disabled_modules.iter().map(String::as_str).collect();
     let mods = store.active_context_modules();
+    let ctx_error = store
+        .active_workspace()
+        .and_then(|ws| store.context_preview_errors.get(&workspace_key(ws)))
+        .map(String::as_str);
     let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
         .into_iter()
         .map(|g| (g, mods.iter().filter(|m| m.group == g).collect::<Vec<_>>()))
@@ -685,7 +834,26 @@ fn context_capsules_bar<S: 'static>(
         .flex_wrap()
         .center_y()
         .child(project);
-    if !groups.is_empty() {
+    if let Some(err) = ctx_error {
+        let retry_ctx = on_action.clone();
+        bar = bar
+            .child(el().size(3.0, 3.0).mx(2.0).radius(1.5).fill(tokens.line_strong))
+            .child(lbl("上下文读取失败", 11.5, 400.0, 16.0, tokens.danger_ink).help(err))
+            .child(
+                el().role("button")
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut S| retry_ctx(s, ComposerAction::RetryContextPreview))
+                    .child(lbl("重试", 11.5, 500.0, 16.0, tokens.accent_ink)),
+            );
+    } else if store.active_workspace().is_some() && mods.is_empty() {
+        bar = bar.child(el().size(3.0, 3.0).mx(2.0).radius(1.5).fill(tokens.line_strong)).child(lbl(
+            "读取上下文中…",
+            11.5,
+            400.0,
+            16.0,
+            tokens.ink_faint,
+        ));
+    } else if !groups.is_empty() {
         bar = bar.child(el().size(3.0, 3.0).mx(2.0).radius(1.5).fill(tokens.line_strong));
     }
     for (g, members) in groups {
@@ -814,10 +982,10 @@ pub fn capsule_popover_view<S: 'static>(
                 } else {
                     tokens.ink_on_accent
                 };
-                let fill_scale = if on && !locked {
-                    ui.checkbox_scale(&m.id)
+                let (fill_scale, check_progress) = if locked {
+                    (1.0, 1.0)
                 } else {
-                    1.0
+                    ui.checkbox_anim(&m.id, on)
                 };
                 let cb = el()
                     .size(13.0, 13.0)
@@ -825,7 +993,14 @@ pub fn capsule_popover_view<S: 'static>(
                     .border(if on || locked { 0.0 } else { 1.2 }, tokens.line_strong)
                     .center()
                     .child(el().absolute(0.0, 0.0).size(13.0, 13.0).radius(4.0).fill(bg).scale(fill_scale))
-                    .children(on.then(|| icons::ctx_check_icon(9.5, ic_col)));
+                    .children((check_progress > 0.01).then(|| {
+                        el().size(9.5, 9.5).shape(super::motion::draw_check_shape(
+                            check_progress,
+                            9.5,
+                            1.8,
+                            ic_col,
+                        ))
+                    }));
                 let color = if locked {
                     tokens.ink_soft
                 } else if on {
@@ -853,8 +1028,8 @@ pub fn capsule_popover_view<S: 'static>(
     let lay_pop = on_action;
     let shell = col()
         .key("composer-capsule-popover")
-        .min_w(148.0)
-        .max_w(220.0)
+        .min_w(96.0)
+        .max_w(210.0)
         .max_h(224.0)
         .padding(4.0)
         .gap(1.0)
@@ -1010,6 +1185,20 @@ fn draft_images_row<S: 'static>(
                     .max_w(54.0),
             ),
         };
+        let (open_act, name_c, url_c) = (on_action.clone(), img.name.clone(), img.data_url.clone());
+        let preview = preview
+            .role("button")
+            .label(format!("预览图片：{}", img.name))
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut S| {
+                open_act(
+                    s,
+                    ComposerAction::OpenImage {
+                        name: name_c.clone(),
+                        data_url: url_c.clone(),
+                    },
+                )
+            });
         let rm = on_action.clone();
         let x_btn = circle_x(
             &format!("composer-img-rm-{idx}"),

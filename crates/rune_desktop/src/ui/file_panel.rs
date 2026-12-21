@@ -8,14 +8,19 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use protocol::{ChangedFile, ChangedFileStatus, DiffStats, TextDocument};
-use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, rich_shared, row, text};
+use rune::{Color, Cursor, Drag, El, Key, Phase, ScrollSpec, TextStyle, col, el, rich_shared, row, text};
 use rune_kit::syntax::{SyntaxSession, SyntaxTheme, lang_for_path};
 use rune_kit::{Kit, Markdown};
 
-use super::motion::{DUR_DRAWER, ease_drawer, smooth_anim};
-use crate::icons::{COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, X, file_type_icon_with_deleted, lucide};
+use super::motion::{DUR_DRAWER, disclosure_anim, ease_drawer};
+use crate::icons::{
+    CHECK, COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, X, file_type_icon_with_deleted, lucide,
+};
 use crate::state::AppStore;
-use crate::state::workspace::{FileTab, path_extension, split_path_name_dir, workspace_key};
+use crate::state::workspace::{
+    FileTab, MarkdownLinkTarget, classify_markdown_href, normalize_path, path_extension, split_path_name_dir,
+    workspace_key,
+};
 use crate::theme::{
     HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens, build_markdown_style, build_syntax_theme,
 };
@@ -38,7 +43,9 @@ pub enum FilePanelAction {
     ToggleDiffFile(String),
     ToggleMarkdownSource(String),
     CopyPath(String),
-    CopyDiff(String),
+    CopyDiff { key: String, text: String },
+    OpenMarkdownLink(String),
+    OpenDiagram(String),
     RevealLocalPath { cwd: String, path: String },
     OpenLocalPath { cwd: String, path: String },
     RetryTab(String),
@@ -58,6 +65,9 @@ pub struct FilePanelUi {
     pub tab_errors: BTreeMap<String, String>,
     pub diff_errors: BTreeMap<String, String>,
     pub action_errors: BTreeMap<String, String>,
+    pub copied_key: Option<String>,
+    pub copied_expires_at: Option<f64>,
+    pub reduced_motion: bool,
     last_open: Option<bool>,
     slide_from: f32,
     slide_to: f32,
@@ -77,6 +87,9 @@ impl Default for FilePanelUi {
             tab_errors: BTreeMap::new(),
             diff_errors: BTreeMap::new(),
             action_errors: BTreeMap::new(),
+            copied_key: None,
+            copied_expires_at: None,
+            reduced_motion: false,
             last_open: None,
             slide_from: 0.0,
             slide_to: 0.0,
@@ -109,6 +122,12 @@ impl FilePanelUi {
         }
         if !self.slide_active {
             return false;
+        }
+        if self.reduced_motion {
+            self.slide_from = self.slide_to;
+            self.slide_elapsed = DUR_DRAWER;
+            self.slide_active = false;
+            return true;
         }
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
             dt_sec.min(0.25)
@@ -160,6 +179,20 @@ impl FilePanelUi {
         self.loading_tabs.retain(|id| open_ids.contains(id));
         self.tab_errors.retain(|id, _| open_ids.contains(id));
         self.action_errors.retain(|id, _| open_ids.contains(id));
+    }
+    pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
+        if let Some(due) = self.copied_expires_at
+            && clock_sec >= due
+        {
+            self.copied_key = None;
+            self.copied_expires_at = None;
+            return true;
+        }
+        false
+    }
+    pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
+        self.copied_expires_at
+            .map(|due| std::time::Duration::from_secs_f64((due - clock_sec).max(0.0)))
     }
 }
 
@@ -296,10 +329,11 @@ pub fn diff_counts_badge(added: u32, deleted: u32, show_zero: bool, tokens: &The
     }
     r
 }
-fn small_icon_btn<S: 'static>(
+fn small_icon_btn_color<S: 'static>(
     label: &'static str,
     ic: &'static rune::Icon,
     size: f32,
+    color: Color,
     tokens: &ThemeTokens,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
@@ -311,14 +345,27 @@ fn small_icon_btn<S: 'static>(
         .center()
         .cursor(Cursor::Pointer)
         .hover_fill(tokens.soft_fill)
+        .press_fill(tokens.soft_fill_hover)
+        .press_scale(0.94)
         .on_press(on_press)
-        .child(lucide(ic, size, tokens.ink_soft))
+        .child(lucide(ic, size, color))
+}
+fn small_icon_btn<S: 'static>(
+    label: &'static str,
+    ic: &'static rune::Icon,
+    size: f32,
+    tokens: &ThemeTokens,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    small_icon_btn_color(label, ic, size, tokens.ink_soft, tokens, on_press)
 }
 fn find_open_document<'a>(store: &'a AppStore, cwd: &str, path: &str) -> Option<&'a TextDocument> {
+    let norm = normalize_path(path);
     store
         .open_documents
-        .get(path)
-        .or_else(|| store.open_documents.get(&format!("{}\0{path}", workspace_key(cwd))))
+        .get(&norm)
+        .or_else(|| store.open_documents.get(path))
+        .or_else(|| store.open_documents.get(&format!("{}\0{norm}", workspace_key(cwd))))
 }
 
 pub fn file_panel_view<S: 'static>(
@@ -360,22 +407,21 @@ pub fn file_panel_view<S: 'static>(
             )
     } else {
         match active {
-            FileTab::Changes { cwd, .. } => changed_files_body(
-                cwd,
-                store.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]),
-                store,
-                tokens,
-                kit,
-                ui,
-                on_action.clone(),
-            ),
+            FileTab::Changes { cwd, .. } => match store.workspace_changes.latest_changed_files(cwd) {
+                None => el().px(16.0).py(16.0).child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint)),
+                Some(files) => changed_files_body(cwd, files, store, tokens, kit, ui, on_action.clone()),
+            },
             FileTab::File { id, path, cwd, .. } => match find_open_document(store, cwd, path) {
-                Some(doc) if is_markdown(path) && !ui.markdown_source_tabs.contains(id) => el()
-                    .w_full()
-                    .px(20.0)
-                    .pt(4.0)
-                    .pb(24.0)
-                    .child(markdown_document_view(&doc.content, false, tokens, kit)),
+                Some(doc) if is_markdown(path) && !ui.markdown_source_tabs.contains(id) => {
+                    el().w_full().px(20.0).pt(4.0).pb(24.0).child(markdown_document_view_interactive(
+                        &doc.content,
+                        false,
+                        tokens,
+                        kit,
+                        on_action.clone(),
+                        ui.copied_key.as_deref(),
+                    ))
+                }
                 Some(doc) => el().w_full().pt(4.0).pb(24.0).child(code_view(&doc.content, path, tokens, kit)),
                 None => el().px(16.0).py(16.0).child(lbl(
                     "尚未加载文件内容。",
@@ -411,13 +457,28 @@ pub fn file_panel_view<S: 'static>(
         })
         .hover_fill(bar_color);
     let drag_act = on_action.clone();
+    let key_act = on_action.clone();
     let resize = el()
         .key("file-panel-resize")
         .absolute(0.0, 0.0)
         .w(6.0)
         .h_full()
         .cursor(Cursor::ResizeEw)
+        .focusable(true)
+        .role("separator")
+        .label("调整文件栏宽度")
         .center()
+        .on_key(move |s: &mut S, ev, _tx| match ev.key {
+            Key::Left => {
+                key_act(s, FilePanelAction::ResizeWidth(panel_width + 24.0));
+                true
+            }
+            Key::Right => {
+                key_act(s, FilePanelAction::ResizeWidth(panel_width - 24.0));
+                true
+            }
+            _ => false,
+        })
         .on_drag(move |s: &mut S, d: &mut Drag, _tx| match d.phase {
             Phase::Down => drag_act(s, FilePanelAction::SetResizing(true)),
             Phase::Move => drag_act(s, FilePanelAction::ResizeWidth(start_w - d.dx)),
@@ -432,7 +493,7 @@ pub fn file_panel_view<S: 'static>(
         .child(tab_bar_view(store, active, tokens, on_action.clone()))
         .child(hline(tokens.line))
         .child(toolbar_view(store, active, tokens, ui, on_action))
-        .child(body.grow(1.0).min_h(0.0).scroll_xy());
+        .child(body.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }));
     el().key("file-panel-shell")
         .w(panel_width)
         .h_full()
@@ -450,13 +511,22 @@ fn tab_bar_view<S: 'static>(
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
     let mut tabs = row().grow(1.0).min_w(0.0).h(HEADER_HEIGHT).gap(4.0).center_y().scroll_x();
+    let changes_count = store.file_tabs.tabs.iter().filter(|t| t.is_changes()).count();
     for tab in &store.file_tabs.tabs {
         let selected = tab.id() == active.id();
         let label = match tab {
-            FileTab::Changes { cwd, title, .. } => store
-                .workspace_changes
-                .latest_changed_files(cwd)
-                .map_or_else(|| title.clone(), |fs| format!("{title} ({})", fs.len())),
+            FileTab::Changes { cwd, title, .. } => {
+                let ws_suffix = if changes_count > 1 {
+                    let (base, _) = split_path_name_dir(cwd.trim_end_matches(['/', '\\']));
+                    format!(" · {base}")
+                } else {
+                    String::new()
+                };
+                store.workspace_changes.latest_changed_files(cwd).map_or_else(
+                    || format!("{title}{ws_suffix}"),
+                    |fs| format!("{title}{ws_suffix} ({})", fs.len()),
+                )
+            }
             FileTab::File { title, .. } => title.clone(),
         };
         let (tid_s, tid_c, act_s, act_c) =
@@ -579,10 +649,20 @@ fn toolbar_view<S: 'static>(
             let (cp, rc, rp, oc, op) =
                 (shown_path.to_owned(), cwd.clone(), path.clone(), cwd.clone(), path.clone());
             let (act_cp, act_r, act_o) = (on_action.clone(), on_action.clone(), on_action);
+            let path_copied = ui.copied_key.as_deref() == Some("fp-copy-path");
             actions = actions
-                .child(small_icon_btn("复制路径", &COPY, 13.5, tokens, move |s| {
-                    act_cp(s, FilePanelAction::CopyPath(cp.clone()))
-                }))
+                .child(small_icon_btn_color(
+                    if path_copied { "已复制" } else { "复制路径" },
+                    if path_copied { &CHECK } else { &COPY },
+                    13.5,
+                    if path_copied {
+                        tokens.positive
+                    } else {
+                        tokens.ink_soft
+                    },
+                    tokens,
+                    move |s| act_cp(s, FilePanelAction::CopyPath(cp.clone())),
+                ))
                 .child(small_icon_btn(
                     "在文件资源管理器中显示",
                     &FOLDER_OPEN,
@@ -698,41 +778,32 @@ fn changed_files_body<S: 'static>(
                 .child(stats),
         );
         let cached = store.workspace_changes.cached_diff(cwd, &file.path, "");
-        let animate_cached = cached.is_some_and(|d| d.output.lines().count() <= 200);
-        if animate_cached && let Some(d) = cached {
-            let ca = on_action.clone();
-            let diff_el = edit_diff_view(
-                &d.path,
-                &d.output,
-                None,
-                true,
-                tokens,
-                kit,
-                None::<fn(&mut S)>,
-                Some(move |s: &mut S, txt| ca(s, FilePanelAction::CopyDiff(txt))),
-            );
-            card = card.child(
-                el().key(format!("diff-body-{}", file.path))
-                    .w_full()
-                    .animated_height_auto(is_open, smooth_anim())
-                    .child(diff_el),
-            );
-            if is_open {
-                card = card.my(2.0).radius(9.0).clip_rounded(9.0).border(1.0, tokens.line);
-            }
-        } else if is_open {
+        if is_open {
             if let Some(d) = cached {
                 let ca = on_action.clone();
-                card = card.child(edit_diff_view(
-                    &d.path,
-                    &d.output,
-                    None,
-                    true,
-                    tokens,
-                    kit,
-                    None::<fn(&mut S)>,
-                    Some(move |s: &mut S, txt| ca(s, FilePanelAction::CopyDiff(txt))),
-                ));
+                let copy_key = format!("fp-diff-{}", file.path);
+                let is_copied = ui.copied_key.as_deref() == Some(copy_key.as_str());
+                card = card.child(
+                    col()
+                        .key(format!("diff-body-{}", file.path))
+                        .w_full()
+                        .min_w(0.0)
+                        .animated_height_auto(true, disclosure_anim())
+                        .child(edit_diff_view(
+                            &d.path,
+                            &d.output,
+                            None,
+                            true,
+                            false,
+                            is_copied,
+                            tokens,
+                            kit,
+                            None::<fn(&mut S)>,
+                            Some(move |s: &mut S, txt| {
+                                ca(s, FilePanelAction::CopyDiff { key: copy_key.clone(), text: txt })
+                            }),
+                        )),
+                );
             } else if let Some(err) = ui.diff_errors.get(&file.path) {
                 let (rc, rp, ra) = (cwd.to_owned(), file.path.clone(), on_action.clone());
                 card = card.child(
@@ -948,6 +1019,8 @@ pub fn edit_diff_view<S: 'static>(
     output: &str,
     diff_stats: Option<&DiffStats>,
     bare: bool,
+    embedded: bool,
+    copied: bool,
     tokens: &ThemeTokens,
     kit: &Kit,
     on_open_file: Option<impl Fn(&mut S) + 'static>,
@@ -981,21 +1054,27 @@ pub fn edit_diff_view<S: 'static>(
                 } else {
                     output.to_owned()
                 };
-                head = head.child(small_icon_btn("复制差异", &COPY, 13.0, tokens, move |s| {
-                    copy_cb(s, copy_txt.clone())
-                }));
+                head = head.child(small_icon_btn_color(
+                    if copied { "已复制" } else { "复制差异" },
+                    if copied { &CHECK } else { &COPY },
+                    13.0,
+                    if copied { tokens.positive } else { tokens.ink_soft },
+                    tokens,
+                    move |s| copy_cb(s, copy_txt.clone()),
+                ));
             }
         }
         card = card.child(head).child(hline(tokens.line));
     }
     if let Some(d) = cached {
-        let mut body = col().min_w_frac(1.0);
+        let mut body = col().w_full().min_w(0.0);
         for (idx, hunk) in d.hunks.iter().enumerate() {
             let hunk_el = render_unified_hunk(hunk, tokens);
             if idx > 0 {
                 body = body.child(
                     col()
                         .w_full()
+                        .min_w(0.0)
                         .mt(5.0)
                         .pt(5.0)
                         .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
@@ -1006,9 +1085,14 @@ pub fn edit_diff_view<S: 'static>(
             }
         }
         let scroller = if bare {
-            col().w_full().scroll_x().child(body)
+            body
         } else {
-            col().w_full().max_h(360.0).scroll_xy().child(body)
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_h(360.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(body)
         };
         card = card.child(scroller);
         if d.truncated {
@@ -1028,11 +1112,12 @@ pub fn edit_diff_view<S: 'static>(
                     .color(tokens.ink_faint)
                     .w_full()
                     .min_w(0.0)
-                    .wrap_anywhere(),
+                    .wrap_anywhere()
+                    .selectable(true),
             ),
         );
     }
-    if bare {
+    if bare || embedded {
         card
     } else {
         card.radius(11.0).clip_rounded(11.0).border(1.0, tokens.line)
@@ -1040,19 +1125,22 @@ pub fn edit_diff_view<S: 'static>(
 }
 
 fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
-    let mut out = col().min_w_frac(1.0);
+    // Fixed non-selectable left gutter + horizontally scrollable selectable code column keeps
+    // line numbers and diff accent bars pinned on horizontal scroll (matching `position: sticky`).
+    let mut gutter = col().w(56.0).shrink_by(0.0);
+    let mut code_col = col().min_w_frac(1.0);
     for line in lines {
         let (bg, bar, nc) = match line.kind {
             DiffLineKind::Added => (tokens.diff_added_bg, tokens.diff_added_bar, tokens.diff_added_ink),
             DiffLineKind::Deleted => {
                 (tokens.diff_deleted_bg, tokens.diff_deleted_bar, tokens.diff_deleted_ink)
             }
-            DiffLineKind::Context => (tokens.canvas, Color::TRANSPARENT, tokens.ink_soft),
+            DiffLineKind::Context => (Color::TRANSPARENT, Color::TRANSPARENT, tokens.ink_soft),
         };
-        out = out.child(
+        gutter = gutter.child(
             row()
-                .w_full()
-                .min_h(DIFF_ROW_HEIGHT)
+                .w(56.0)
+                .h(DIFF_ROW_HEIGHT)
                 .fill(bg)
                 .center_y()
                 .child(el().w(4.0).h(DIFF_ROW_HEIGHT).fill(bar))
@@ -1062,20 +1150,23 @@ fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
                     400.0,
                     DIFF_ROW_HEIGHT,
                     nc,
-                )))
-                .child(
-                    highlighted_line_sans(
-                        &line.text,
-                        &line.spans,
-                        tokens.ink,
-                        tokens.block_font_size,
-                        DIFF_ROW_HEIGHT,
-                    )
-                    .pr(16.0),
-                ),
+                ))),
         );
+        code_col = code_col.child(row().w_full().h(DIFF_ROW_HEIGHT).fill(bg).pr(16.0).center_y().child(
+            highlighted_line_sans(
+                &line.text,
+                &line.spans,
+                tokens.ink,
+                tokens.block_font_size,
+                DIFF_ROW_HEIGHT,
+            ),
+        ));
     }
-    out
+    row()
+        .w_full()
+        .min_w(0.0)
+        .child(gutter)
+        .child(col().grow(1.0).min_w(0.0).scroll_x().selection_group(true).child(code_col))
 }
 
 fn highlighted_line_sans(
@@ -1088,9 +1179,12 @@ fn highlighted_line_sans(
     let display = if content.is_empty() { " " } else { content };
     let style = TextStyle::new(font_size, 400.0).lh(line_height);
     if spans.is_empty() || content.is_empty() {
-        text(display).font(style).color(default_color)
+        text(display).font(style).color(default_color).selectable(true)
     } else {
-        rich_shared(display, spans.to_vec().into()).font(style).color(default_color)
+        rich_shared(display, spans.to_vec().into())
+            .font(style)
+            .color(default_color)
+            .selectable(true)
     }
 }
 
@@ -1104,39 +1198,127 @@ fn highlighted_line_mono(
     let display = if content.is_empty() { " " } else { content };
     let style = TextStyle::new(font_size, 400.0).mono().lh(line_height);
     if spans.is_empty() || content.is_empty() {
-        text(display).font(style).color(default_color)
+        text(display).font(style).color(default_color).selectable(true)
     } else {
-        rich_shared(display, spans.to_vec().into()).font(style).color(default_color)
+        rich_shared(display, spans.to_vec().into())
+            .font(style)
+            .color(default_color)
+            .selectable(true)
     }
 }
 
 /// Syntax-highlighted code viewer matching `DocumentView.tsx::CodeView`.
 pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, kit: &Kit) -> El {
     let lines = cached_highlight_code(code, path_or_lang, tokens.dark, kit);
-    let mut out = col().min_w_frac(1.0);
+    let mut gutter = col().w(48.0).shrink_by(0.0);
+    let mut code_col = col().min_w_frac(1.0);
     for (idx, (line, spans)) in lines.iter().enumerate() {
-        out = out.child(
-            row()
-                .w_full()
-                .min_h(CODE_ROW_HEIGHT)
-                .pr(16.0)
-                .center_y()
-                .child(
-                    row().w(48.0).pr(12.0).child(el().grow(1.0)).child(
-                        text((idx + 1).to_string())
-                            .font(TextStyle::new(12.0, 400.0).mono().lh(CODE_ROW_HEIGHT))
-                            .color(tokens.ink_faint),
-                    ),
-                )
-                .child(highlighted_line_mono(line, spans, tokens.ink, 12.5, CODE_ROW_HEIGHT)),
+        gutter = gutter.child(
+            row().w(48.0).h(CODE_ROW_HEIGHT).pr(12.0).center_y().child(el().grow(1.0)).child(
+                text((idx + 1).to_string())
+                    .font(TextStyle::new(12.0, 400.0).mono().lh(CODE_ROW_HEIGHT))
+                    .color(tokens.ink_faint),
+            ),
+        );
+        code_col = code_col.child(
+            row().w_full().h(CODE_ROW_HEIGHT).pr(16.0).center_y().child(highlighted_line_mono(
+                line,
+                spans,
+                tokens.ink,
+                12.5,
+                CODE_ROW_HEIGHT,
+            )),
         );
     }
-    col().w_full().scroll_x().child(out)
+    row()
+        .w_full()
+        .min_w(0.0)
+        .child(gutter)
+        .child(col().grow(1.0).min_w(0.0).scroll_x().selection_group(true).child(code_col))
 }
 
 /// Renders Markdown file content (with optional YAML frontmatter hiding/fencing).
 pub fn markdown_document_view(content: &str, hide_frontmatter: bool, tokens: &ThemeTokens, kit: &Kit) -> El {
-    Markdown::new(transform_frontmatter(content, hide_frontmatter)).render(&build_markdown_style(kit, tokens))
+    Markdown::new(transform_frontmatter(content, hide_frontmatter))
+        .selectable(true)
+        .scroll_wide(true)
+        .render(&build_markdown_style(kit, tokens))
+}
+
+/// Interactive Markdown document view with links, copyable code blocks, and zoomable diagrams.
+pub fn markdown_document_view_interactive<S: 'static>(
+    content: &str,
+    hide_frontmatter: bool,
+    tokens: &ThemeTokens,
+    kit: &Kit,
+    on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
+    copied_key: Option<&str>,
+) -> El {
+    let (tok_c, act_l, act_c, act_d) = (tokens.clone(), on_action.clone(), on_action.clone(), on_action);
+    let copied = copied_key.map(str::to_owned);
+    Markdown::new(transform_frontmatter(content, hide_frontmatter))
+        .selectable(true)
+        .scroll_wide(true)
+        .on_link_key(0u8)
+        .on_link(move |s: &mut S, url: &str| act_l(s, FilePanelAction::OpenMarkdownLink(url.to_owned())))
+        .code_link(tokens.accent_ink, |code| {
+            matches!(
+                classify_markdown_href(code),
+                MarkdownLinkTarget::External(_) | MarkdownLinkTarget::File(_)
+            )
+            .then(|| code.trim().to_owned())
+        })
+        .code_frame_key((tokens.dark, copied.clone()))
+        .code_frame(move |card, frame| {
+            let ck = format!("fp-md-code-{}", frame.index);
+            let is_copied = copied.as_deref() == Some(ck.as_str());
+            let (src, act) = (frame.source.to_owned(), act_c.clone());
+            let copy_btn = small_icon_btn_color(
+                if is_copied { "已复制" } else { "复制代码" },
+                if is_copied { &CHECK } else { &COPY },
+                13.0,
+                if is_copied {
+                    tok_c.positive
+                } else {
+                    tok_c.ink_faint
+                },
+                &tok_c,
+                move |s| act(s, FilePanelAction::CopyDiff { key: ck.clone(), text: src.clone() }),
+            );
+            let mut box_el = col()
+                .w_full()
+                .radius(10.0)
+                .clip_rounded(10.0)
+                .fill(tok_c.fill_subtle)
+                .border(0.75, tok_c.line);
+            if let Some(lang) = frame.language {
+                box_el = box_el
+                    .child(
+                        row()
+                            .w_full()
+                            .pl(12.0)
+                            .pr(6.0)
+                            .py(4.0)
+                            .border_sides([0.0, 0.0, 1.0, 0.0], tok_c.line)
+                            .center_y()
+                            .child(lbl(lang, tok_c.meta_font_size, 400.0, 16.0, tok_c.ink_faint))
+                            .child(el().grow(1.0))
+                            .child(copy_btn),
+                    )
+                    .child(card);
+            } else {
+                box_el = box_el.child(card).child(el().pin(None, Some(6.0), Some(6.0), None).child(copy_btn));
+            }
+            box_el
+        })
+        .diagram_frame(move |card, frame| {
+            let (src, act) = (frame.source.to_owned(), act_d.clone());
+            el().w_full()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut S| act(s, FilePanelAction::OpenDiagram(src.clone())))
+                .child(el().w_full().min_w(0.0).scroll_x().child(card))
+        })
+        .render(&build_markdown_style(kit, tokens))
 }
 
 fn transform_frontmatter(content: &str, hide: bool) -> String {
