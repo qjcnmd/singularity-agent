@@ -6,8 +6,6 @@
 
 use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
-use rune_kit::markdown::MarkdownStyle;
-use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, lucide};
@@ -19,6 +17,7 @@ use crate::theme::{
     RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, SETTINGS_MODAL_HEIGHT, SETTINGS_MODAL_WIDTH,
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
 };
+use crate::ui::CachedTheme;
 use crate::ui::primitives::{blurred_scrim, close_button, icon_button, vline};
 
 use super::mcp::{mcp_editor_dialog, mcp_section_view};
@@ -31,21 +30,15 @@ use super::{
 };
 
 /// Renders the centered Settings modal over a dimmed scrim, including nested confirmation/editor dialogs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub fn settings_modal_view<S: 'static>(
     store: &AppStore,
-    tokens: &ThemeTokens,
-    kit: &Kit,
-    syn_theme: &SyntaxTheme,
-    md_style: &MarkdownStyle,
+    theme: &CachedTheme,
     ui: &SettingsUi,
     viewport_size: (f32, f32),
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
+    let (tokens, kit) = (&theme.tokens, &theme.kit);
     let modal_w = SETTINGS_MODAL_WIDTH.min((viewport_size.0 - 48.0).max(360.0));
     let modal_h = SETTINGS_MODAL_HEIGHT.min((viewport_size.1 - 48.0).max(320.0));
     let busy = has_pending_model_mutation(store);
@@ -122,16 +115,9 @@ pub fn settings_modal_view<S: 'static>(
                 SettingsSection::Instructions => {
                     instructions_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
                 }
-                SettingsSection::Skills => skills_section_view(
-                    store,
-                    tokens,
-                    kit,
-                    syn_theme,
-                    md_style,
-                    ui,
-                    on_action.clone(),
-                    on_ui.clone(),
-                ),
+                SettingsSection::Skills => {
+                    skills_section_view(store, theme, ui, on_action.clone(), on_ui.clone())
+                }
                 SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
             },
         ),
@@ -194,8 +180,7 @@ pub fn settings_modal_view<S: 'static>(
             proto,
             sub_p,
             viewport_size,
-            tokens,
-            kit,
+            theme,
             on_action.clone(),
             on_ui.clone(),
         ));
@@ -208,8 +193,7 @@ pub fn settings_modal_view<S: 'static>(
             existing,
             sub_p,
             viewport_size,
-            tokens,
-            kit,
+            theme,
             on_action.clone(),
         ));
     }

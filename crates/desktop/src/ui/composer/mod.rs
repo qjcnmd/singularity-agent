@@ -12,7 +12,6 @@ use rune::{
     ClipboardContent, Color, El, EnterKeyHint, Key, Pixels, TextEdit, TextStyle, auto_grow, col, el, row,
     text_input,
 };
-use rune_kit::Kit;
 
 use crate::state::AppStore;
 use crate::state::drafts::{InputTrigger, input_trigger};
@@ -283,14 +282,9 @@ pub fn active_composer_trigger(ui: &ComposerUi) -> Option<InputTrigger> {
 }
 
 /// Renders the bottom composer region (context capsules, candidate popup, and 20pt rounded card).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub fn composer_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    _kit: &Kit,
     ui: &ComposerUi,
     model_picker_open: bool,
     win_size: (f32, f32),

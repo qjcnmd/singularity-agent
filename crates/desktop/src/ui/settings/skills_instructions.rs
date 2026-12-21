@@ -7,8 +7,6 @@
 
 use protocol::SkillMetadata;
 use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, row, text};
-use rune_kit::markdown::MarkdownStyle;
-use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextArea, TextInput};
 
 use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, CIRCLE_CHECK, REFRESH_CW, SEARCH, lucide};
@@ -16,6 +14,7 @@ use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::ui::CachedTheme;
 use crate::ui::primitives::skills_cache_read_instant;
 
 use super::{
@@ -25,26 +24,20 @@ use super::{
 use super::widgets::{page_frame, tab_pill};
 use crate::ui::file_panel::{code_view, markdown_document_view};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(crate) fn skills_section_view<S: 'static>(
     store: &AppStore,
-    tokens: &ThemeTokens,
-    kit: &Kit,
-    syn_theme: &SyntaxTheme,
-    md_style: &MarkdownStyle,
+    theme: &CachedTheme,
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
+    let (tokens, kit) = (&theme.tokens, &theme.kit);
     let root = store
         .active_workspace()
         .map(str::to_owned)
         .or_else(|| store.workspaces().first().map(|w| w.root.clone()));
     if let Some(ref skill) = ui.selected_skill {
-        return skill_detail_view(skill, root.as_deref(), store, tokens, syn_theme, md_style, ui, on_action);
+        return skill_detail_view(skill, root.as_deref(), store, theme, ui, on_action);
     }
     let catalog = root.as_deref().and_then(|r| store.skills.get(r, skills_cache_read_instant()));
     let skill_loading = ui.skill_loading;
@@ -198,20 +191,15 @@ pub(crate) fn skills_section_view<S: 'static>(
     page_frame("Skills", Some(refresh_btn), content, tokens)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(super) fn skill_detail_view<S: 'static>(
     skill: &SkillMetadata,
     root: Option<&str>,
     store: &AppStore,
-    tokens: &ThemeTokens,
-    syn_theme: &SyntaxTheme,
-    md_style: &MarkdownStyle,
+    theme: &CachedTheme,
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
+    let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
     let norm = crate::state::workspace::normalize_path(&skill.path);
     let doc = store
         .open_documents

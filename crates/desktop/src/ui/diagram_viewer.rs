@@ -9,11 +9,9 @@ use rune::{
     BackdropBlur, Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, WheelEvent, col,
     el, row, text,
 };
-use rune_kit::markdown::MarkdownStyle;
-use rune_kit::{math, mermaid};
+use rune_kit::mermaid;
 
 use crate::icons;
-use crate::state::AppStore;
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_MODAL, ThemeTokens, apply_shadows};
 use crate::ui::primitives::icon_button;
 
@@ -238,20 +236,13 @@ fn control_btn<S: 'static>(
 }
 
 /// Renders the Mermaid diagram lightbox overlay when `ui.open` is `true`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub fn diagram_viewer_view<S: 'static>(
-    _store: &AppStore,
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    _math: &math::Client,
+    theme: &crate::ui::CachedTheme,
     ui: &DiagramViewerUi,
     viewport_size: (f32, f32),
-    _selection_rects: &[[f32; 4]],
     on_action: impl Fn(&mut S, DiagramViewerAction) + Clone + 'static,
 ) -> Option<El> {
+    let (tokens, md_style) = (&theme.tokens, &theme.markdown_style);
     if !ui.open {
         return None;
     }

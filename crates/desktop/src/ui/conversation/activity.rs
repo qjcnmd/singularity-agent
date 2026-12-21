@@ -3,14 +3,9 @@
 //!
 //! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
 
-use std::collections::BTreeMap;
-use std::rc::Rc;
-
-use protocol::{HistoryItem, TurnStatus, VisibleBackgroundTask};
-use rune::{Color, Cursor, El, Pixels, TextStyle, col, el, row, text};
+use protocol::{HistoryItem, TurnStatus};
+use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Markdown;
-use rune_kit::markdown::MarkdownStyle;
-use rune_kit::syntax::SyntaxTheme;
 
 use crate::icons;
 use crate::state::activity::summarize_activity;
@@ -24,47 +19,23 @@ use super::cards::{
 };
 use super::tool_cards::tool_card_view;
 
-use super::{ConvCb, ConversationAction, ConversationUi};
+use super::{ConvCb, ConvCtx, ConversationAction};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(super) fn render_activity_group<S: 'static>(
     group_key: &str,
     rows: &[ActivityRow],
-    steps_default_expanded: bool,
-    cwd: &str,
-    user_home: Option<&str>,
-    session_id: &str,
-    tasks: &[VisibleBackgroundTask],
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    syn_theme: &SyntaxTheme,
-    reduced_motion: bool,
-    ui: &ConversationUi,
-    session_images: &BTreeMap<String, Pixels>,
-    cb: &ConvCb<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
     if rows.len() == 1 {
-        return col().key(group_key.to_owned()).w_full().min_w(0.0).child(render_activity_row(
-            &rows[0],
-            false,
-            cwd,
-            user_home,
-            session_id,
-            tasks,
-            tokens,
-            md_style,
-            syn_theme,
-            reduced_motion,
-            ui,
-            session_images,
-            cb,
-        ));
+        return col()
+            .key(group_key.to_owned())
+            .w_full()
+            .min_w(0.0)
+            .child(render_activity_row(&rows[0], false, ctx));
     }
-    let summary = summarize_activity(rows, tasks);
-    let expanded = steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
+    let summary = summarize_activity(rows, ctx.tasks);
+    let expanded = ctx.store.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
     let collapsible = summary.step_count > 0;
     let is_running = summary.status == protocol::ToolStatus::Running;
     let (gk, cb_t) = (group_key.to_owned(), std::rc::Rc::clone(cb));
@@ -119,21 +90,7 @@ pub(super) fn render_activity_group<S: 'static>(
     let body = if open_group {
         let mut inner = col().w_full().min_w(0.0).pl(16.0).gap(2.0);
         for item in rows {
-            inner = inner.child(render_activity_row(
-                item,
-                true,
-                cwd,
-                user_home,
-                session_id,
-                tasks,
-                tokens,
-                md_style,
-                syn_theme,
-                reduced_motion,
-                ui,
-                session_images,
-                cb,
-            ));
+            inner = inner.child(render_activity_row(item, true, ctx));
         }
         inner
     } else {
@@ -151,28 +108,15 @@ pub(super) fn render_activity_group<S: 'static>(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub(super) fn render_activity_row<S: 'static>(
     row_item: &ActivityRow,
     in_group: bool,
-    cwd: &str,
-    user_home: Option<&str>,
-    session_id: &str,
-    tasks: &[VisibleBackgroundTask],
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    syn_theme: &SyntaxTheme,
-    reduced_motion: bool,
-    ui: &ConversationUi,
-    session_images: &BTreeMap<String, Pixels>,
-    cb: &ConvCb<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let (tokens, ui) = (&ctx.theme.tokens, ctx.ui);
     let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
-        ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec, reduced_motion),
+        ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec, ctx.reduced_motion),
         ActivityRowItem::Terminal { status, text: msg, at } => {
             let is_failed = *status == TerminalStatus::Failed;
             row()
@@ -214,7 +158,7 @@ pub(super) fn render_activity_row<S: 'static>(
         }
         ActivityRowItem::History(history) => match history.as_ref() {
             HistoryItem::Thinking { status, text: t, .. } => {
-                render_thinking_row(&row_item.key, *status, t, in_group, step_hovered, tokens, ui, cb)
+                render_thinking_row(&row_item.key, *status, t, in_group, step_hovered, ctx)
             }
             HistoryItem::Compaction { summary, .. } => render_compaction_row(
                 &row_item.key,
@@ -223,10 +167,7 @@ pub(super) fn render_activity_row<S: 'static>(
                 summary,
                 in_group,
                 step_hovered,
-                tokens,
-                md_style,
-                ui,
-                cb,
+                ctx,
             ),
             HistoryItem::CompactionResult { status, message, .. } => {
                 let body = compaction_result_text(*status, message.as_deref());
@@ -241,63 +182,11 @@ pub(super) fn render_activity_row<S: 'static>(
                     &body,
                     in_group,
                     step_hovered,
-                    tokens,
-                    md_style,
-                    ui,
-                    cb,
+                    ctx,
                 )
             }
-            HistoryItem::Tool { name, status, args, result, .. } => {
-                let (kt, kh, sid_i, cb_t, cb_h, cb_f, cb_c, cb_cp, cb_cd, cb_img) = (
-                    row_item.key.clone(),
-                    row_item.key.clone(),
-                    session_id.to_owned(),
-                    std::rc::Rc::clone(cb),
-                    std::rc::Rc::clone(cb),
-                    std::rc::Rc::clone(cb),
-                    std::rc::Rc::clone(cb),
-                    std::rc::Rc::clone(cb),
-                    std::rc::Rc::clone(cb),
-                    std::rc::Rc::clone(cb),
-                );
-                let on_cp: super::cards::StrCb<S> =
-                    Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
-                let on_cd: super::cards::DiffCopyCb<S> = Rc::new(move |s: &mut S, k, t| {
-                    cb_cd(s, ConversationAction::CopyDiffText { key: k, text: t });
-                });
-                let on_img: super::cards::OpenImageCb<S> = Rc::new(move |s: &mut S, image| {
-                    cb_img(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image });
-                });
-                tool_card_view(
-                    &row_item.key,
-                    name,
-                    *status,
-                    args,
-                    result.as_ref(),
-                    cwd,
-                    user_home,
-                    tasks,
-                    ui.expanded_keys.contains(&row_item.key),
-                    in_group,
-                    step_hovered,
-                    ui.anim_time_sec,
-                    ui.copied_key.get().map(String::as_str),
-                    session_id,
-                    session_images,
-                    tokens,
-                    syn_theme,
-                    Rc::new(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() })),
-                    Rc::new(move |s: &mut S, over| {
-                        cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())));
-                    }),
-                    Rc::new(move |s: &mut S, path| cb_f(s, ConversationAction::OpenFile { path })),
-                    Rc::new(move |s: &mut S, focus_path| {
-                        cb_c(s, ConversationAction::OpenChangedFiles { focus_path });
-                    }),
-                    &on_cp,
-                    &on_cd,
-                    &on_img,
-                )
+            HistoryItem::Tool { .. } => {
+                tool_card_view(&row_item.key, history.as_ref(), in_group, step_hovered, ctx)
             }
             HistoryItem::Message { .. } => el(),
         },
@@ -447,20 +336,15 @@ pub(super) fn thinking_tail_preview(trimmed: &str, max_chars: usize) -> String {
     rev_chars.into_iter().rev().collect()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub(super) fn render_thinking_row<S: 'static>(
     item_key: &str,
     status: TurnStatus,
     raw_text: &str,
     in_group: bool,
     hovered: bool,
-    tokens: &ThemeTokens,
-    ui: &ConversationUi,
-    cb: &ConvCb<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
     let (expanded, running, trimmed) =
         (ui.expanded_keys.contains(item_key), status == TurnStatus::Running, raw_text.trim());
     let preview = (!expanded)
@@ -510,10 +394,6 @@ pub(super) fn render_thinking_row<S: 'static>(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub(super) fn render_compaction_row<S: 'static>(
     item_key: &str,
     status: TurnStatus,
@@ -521,11 +401,9 @@ pub(super) fn render_compaction_row<S: 'static>(
     content: &str,
     in_group: bool,
     hovered: bool,
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    ui: &ConversationUi,
-    cb: &ConvCb<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let (tokens, md_style, ui, cb) = (&ctx.theme.tokens, &ctx.theme.markdown_style, ctx.ui, ctx.cb);
     let can_expand = !content.is_empty() && content != title;
     let expanded = can_expand && ui.expanded_keys.contains(item_key);
     let body = can_expand.then(|| {

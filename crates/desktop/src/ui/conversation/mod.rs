@@ -21,10 +21,8 @@ use protocol::{
     TurnStatus, UserQuestionAnswer,
 };
 use rune::{Cursor, El, Pixels, ScrollPos, ScrollSpec, TextEdit, col, el, row};
-use rune_kit::markdown::MarkdownStyle;
-use rune_kit::math;
-use rune_kit::syntax::SyntaxTheme;
 
+use super::CachedTheme;
 use super::annotations::{
     AnnotationsAction, AnnotationsUi, annotation_badges_view, apply_annotations_action,
     markdown_annotation_highlights, sent_annotations_view,
@@ -32,14 +30,34 @@ use super::annotations::{
 use super::motion::{TimedFlag, clamp_dt_f32};
 use super::primitives::toggle_set;
 use crate::icons;
+use crate::state::annotations::DraftAnnotation;
 use crate::state::timeline::{ActivityRowItem, TimelineItem};
 use crate::state::{AppStore, LoadStatus, QuestionDraft};
 use crate::theme::{CONVERSATION_MAX_WIDTH, RADIUS_MD, RADIUS_PILL, ThemeTokens, apply_shadows};
+use protocol::VisibleBackgroundTask;
 
 use cards::{EditLens, txt};
 
 pub use question::QuestionCardEvent;
 use rows::render_timeline_row;
+
+pub(super) struct ConvCtx<'a, S: 'static> {
+    pub store: &'a AppStore,
+    pub theme: &'a CachedTheme,
+    pub reduced_motion: bool,
+    pub session_id: &'a str,
+    pub cwd: &'a str,
+    pub user_home: Option<&'a str>,
+    pub tasks: &'a [VisibleBackgroundTask],
+    pub annotations: &'a [DraftAnnotation],
+    pub can_edit: bool,
+    pub ui: &'a ConversationUi,
+    pub annotations_ui: &'a AnnotationsUi,
+    pub session_images: &'a BTreeMap<String, Pixels>,
+    pub cb: &'a ConvCb<S>,
+    pub inline_lens: &'a EditLens<S>,
+    pub q_lens: &'a EditLens<S>,
+}
 
 pub(super) const USER_PREVIEW_LINE_COUNT: usize = 8;
 
@@ -510,23 +528,20 @@ pub fn apply_question_event(
 /// Renders Singularity's main scrollable conversation stream with cross-block selection support.
 #[expect(
     clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
+    reason = "flat top-level conversation view entry parameters"
 )]
 pub fn conversation_view<S: 'static>(
     store: &AppStore,
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    syn_theme: &SyntaxTheme,
+    theme: &CachedTheme,
     reduced_motion: bool,
-    _math: &math::Client,
     ui: &ConversationUi,
     annotations_ui: &AnnotationsUi,
     session_images: &BTreeMap<String, Pixels>,
-    _selection_rects: &[[f32; 4]],
     on_action: impl Fn(&mut S, ConversationAction) + Clone + 'static,
     on_inline_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
     on_question_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
 ) -> El {
+    let tokens = &theme.tokens;
     let cb: ConvCb<S> = Rc::new(on_action);
     let inline_lens: EditLens<S> = Rc::new(on_inline_edit);
     let q_lens: EditLens<S> = Rc::new(on_question_edit);
@@ -539,6 +554,23 @@ pub fn conversation_view<S: 'static>(
     let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
     let can_edit = session.runtime.phase == SessionPhase::Idle
         && !tasks.iter().any(|t| matches!(t.state, BackgroundTaskState::Running));
+    let ctx = ConvCtx {
+        store,
+        theme,
+        reduced_motion,
+        session_id,
+        cwd,
+        user_home,
+        tasks,
+        annotations,
+        can_edit,
+        ui,
+        annotations_ui,
+        session_images,
+        cb: &cb,
+        inline_lens: &inline_lens,
+        q_lens: &q_lens,
+    };
 
     // Per-assistant-message selection_group scopes annotation capture strictly to finished
     // non-error assistant replies while leaving user/thinking/tool text selectable for Ctrl+C.
@@ -556,28 +588,7 @@ pub fn conversation_view<S: 'static>(
     }
     for (idx, row_data) in timeline.iter().enumerate() {
         let prev_key = idx.checked_sub(1).map(|i| timeline[i].key.as_str());
-        doc = doc.child(render_timeline_row(
-            row_data,
-            prev_key,
-            idx == 0,
-            store,
-            cwd,
-            user_home,
-            session_id,
-            tasks,
-            annotations,
-            can_edit,
-            tokens,
-            md_style,
-            syn_theme,
-            reduced_motion,
-            ui,
-            annotations_ui,
-            session_images,
-            &cb,
-            &inline_lens,
-            &q_lens,
-        ));
+        doc = doc.child(render_timeline_row(row_data, prev_key, idx == 0, &ctx));
     }
     let cb_far = std::rc::Rc::clone(&cb);
     let cb_scr = std::rc::Rc::clone(&cb);

@@ -17,6 +17,7 @@ use crate::state::models::{
 };
 use crate::state::{AppStore, origin_save_provider};
 use crate::theme::{RADIUS_PILL, RADIUS_SM, ThemeTokens};
+use crate::ui::CachedTheme;
 use crate::ui::primitives::{close_button, dialog_body_max_h, dialog_footer, icon_button};
 
 use super::{
@@ -383,20 +384,16 @@ pub(super) fn provider_editor_view<S: 'static>(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub(crate) fn model_editor_dialog<S: 'static>(
     form: &ModelFormState,
     protocol: ProviderApiProtocol,
     enter_progress: f32,
     viewport_size: (f32, f32),
-    tokens: &ThemeTokens,
-    kit: &Kit,
+    theme: &CachedTheme,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
+    let (tokens, kit) = (&theme.tokens, &theme.kit);
     let can_save = !form.model_id.text.trim().is_empty()
         && !form.context_text.text.trim().is_empty()
         && !form.output_text.text.trim().is_empty();
@@ -484,20 +481,16 @@ pub(crate) fn model_editor_dialog<S: 'static>(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub(crate) fn discovered_models_dialog<S: 'static>(
     candidates: &[String],
     picked: &BTreeSet<String>,
     existing: &[ModelConfigurationInput],
     enter_progress: f32,
     viewport_size: (f32, f32),
-    tokens: &ThemeTokens,
-    kit: &Kit,
+    theme: &CachedTheme,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
+    let (tokens, kit) = (&theme.tokens, &theme.kit);
     let mut list = col().w_full().min_w(0.0).px(24.0).py(8.0).gap(6.0);
     for id in candidates {
         let checked = picked.contains(id);

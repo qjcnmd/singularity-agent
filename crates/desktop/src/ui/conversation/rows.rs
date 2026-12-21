@@ -3,87 +3,44 @@
 //!
 //! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use protocol::{
-    BranchInfo, HistoryItem, HistoryMessageRole, ImageAttachment, MessageAnnotation, SkillReference,
-    TurnStatus, VisibleBackgroundTask,
-};
-use rune::{Cursor, El, Key, KeyEvent, Pixels, TextStyle, auto_grow, col, el, row, text, text_input};
-use rune_kit::markdown::MarkdownStyle;
-use rune_kit::syntax::SyntaxTheme;
+use protocol::{BranchInfo, HistoryItem, HistoryMessageRole, SkillReference, TurnStatus};
+use rune::{Cursor, El, Key, KeyEvent, TextStyle, auto_grow, col, el, row, text, text_input};
 
 use crate::icons;
-use crate::state::annotations::DraftAnnotation;
 use crate::state::drafts::{SkillTextSegment, tokenize_skill_message};
 use crate::state::timeline::{TimelineItem, TimelineRow};
 use crate::state::workspace::{FileTab, workspace_key};
-use crate::state::{AppStore, origin_control, origin_session, pending_key};
+use crate::state::{origin_control, origin_session, pending_key};
 use crate::theme::{RADIUS_MD, RADIUS_PORCELAIN, ThemeTokens, apply_shadows, color_mix_srgb};
 
-use super::cards::{EditLens, copy_button, icon_btn, turn_changes_card, txt};
+use super::cards::{copy_button, icon_btn, turn_changes_card, txt};
 use super::question::question_panel_view;
 use super::tool_cards::{attached_images_view, file_chips_view};
 
 use super::activity::{format_clock, render_activity_group};
 use super::assistant::render_assistant_message;
-use super::{
-    AnnotationsUi, ConvCb, ConversationAction, ConversationUi, USER_PREVIEW_LINE_COUNT, sent_annotations_view,
-};
+use super::{ConvCb, ConvCtx, ConversationAction, USER_PREVIEW_LINE_COUNT, sent_annotations_view};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(super) fn render_timeline_row<S: 'static>(
     row_data: &TimelineRow,
     prev_key: Option<&str>,
     is_first: bool,
-    store: &AppStore,
-    cwd: &str,
-    user_home: Option<&str>,
-    session_id: &str,
-    tasks: &[VisibleBackgroundTask],
-    annotations: &[DraftAnnotation],
-    can_edit: bool,
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    syn_theme: &SyntaxTheme,
-    reduced_motion: bool,
-    ui: &ConversationUi,
-    annotations_ui: &AnnotationsUi,
-    session_images: &BTreeMap<String, Pixels>,
-    cb: &ConvCb<S>,
-    inline_lens: &EditLens<S>,
-    q_lens: &EditLens<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let (store, tokens, ui, cb) = (ctx.store, &ctx.theme.tokens, ctx.ui, ctx.cb);
     match &row_data.item {
         TimelineItem::ActivityGroup { rows } => {
             let (hk, cb_h) = (row_data.key.clone(), std::rc::Rc::clone(cb));
-            render_activity_group(
-                &row_data.key,
-                rows,
-                store.prefs.steps_default_expanded,
-                cwd,
-                user_home,
-                session_id,
-                tasks,
-                tokens,
-                md_style,
-                syn_theme,
-                reduced_motion,
-                ui,
-                session_images,
-                cb,
-            )
-            .on_hover_change(move |s: &mut S, inside, _| {
+            render_activity_group(&row_data.key, rows, ctx).on_hover_change(move |s: &mut S, inside, _| {
                 cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
             })
         }
         TimelineItem::TurnChanges { edits } => {
-            let ws_key = workspace_key(cwd);
-            let has_git = store.workspace_changes.latest_changed_files(cwd).is_some_and(|l| !l.is_empty());
+            let ws_key = workspace_key(ctx.cwd);
+            let has_git =
+                store.workspace_changes.latest_changed_files(ctx.cwd).is_some_and(|l| !l.is_empty());
             let visible = !store.file_panel_hidden
                 && store.file_tabs.active_tab().is_some_and(
                     |t| matches!(t, FileTab::Changes { cwd: tc, .. } if workspace_key(tc) == ws_key),
@@ -104,7 +61,7 @@ pub(super) fn render_timeline_row<S: 'static>(
             turn_changes_card(
                 &row_data.key,
                 edits,
-                cwd,
+                ctx.cwd,
                 ui.expanded_keys.contains(&row_data.key),
                 has_git,
                 visible,
@@ -136,23 +93,23 @@ pub(super) fn render_timeline_row<S: 'static>(
                 )))
         }
         TimelineItem::Question { request } => {
-            let origin = origin_control(Some(session_id), &request.item_id);
+            let origin = origin_control(Some(ctx.session_id), &request.item_id);
             let submitting = store.pending_actions.contains(&pending_key("session.answerQuestion", &origin));
             let stopping = store
                 .pending_actions
-                .contains(&pending_key("session.abort", &origin_session(Some(session_id))));
+                .contains(&pending_key("session.abort", &origin_session(Some(ctx.session_id))));
             let cb_q = std::rc::Rc::clone(cb);
             let q_el = question_panel_view(
                 &row_data.key,
                 request,
-                store.question_drafts.get(session_id),
+                store.question_drafts.get(ctx.session_id),
                 &ui.question_custom_edit,
                 submitting,
                 stopping,
                 store.action_errors.get(&origin).map(String::as_str),
                 tokens,
                 Rc::new(move |s: &mut S, ev| cb_q(s, ConversationAction::Question(ev))),
-                std::rc::Rc::clone(q_lens),
+                std::rc::Rc::clone(ctx.q_lens),
             );
             let q_el = if ui.question_step_enter.is_active() {
                 crate::ui::motion::apply_slide_x_enter(q_el, ui.question_step_enter.progress(), 14.0)
@@ -162,45 +119,12 @@ pub(super) fn render_timeline_row<S: 'static>(
             crate::ui::motion::apply_slide_y_enter(q_el, ui.question_enter.progress(), 8.0)
         }
         TimelineItem::History(item) => {
-            let HistoryItem::Message {
-                id,
-                status,
-                role,
-                text: body,
-                branch,
-                at,
-                images,
-                files,
-                annotations: sent_anns,
-                skills,
-                ..
-            } = item.as_ref()
-            else {
+            let HistoryItem::Message { role, .. } = item.as_ref() else {
                 return el();
             };
             match role {
                 HistoryMessageRole::User => {
-                    let msg_el = render_user_message(
-                        &row_data.key,
-                        id,
-                        *status,
-                        body,
-                        branch.as_ref(),
-                        at.as_deref(),
-                        images,
-                        files,
-                        sent_anns,
-                        skills,
-                        is_first,
-                        session_id,
-                        can_edit,
-                        tokens,
-                        ui,
-                        annotations_ui,
-                        session_images,
-                        cb,
-                        inline_lens,
-                    );
+                    let msg_el = render_user_message(&row_data.key, item.as_ref(), is_first, ctx);
                     if ui.new_bubble_key.as_deref() == Some(row_data.key.as_str())
                         && ui.new_bubble_enter.is_active()
                     {
@@ -209,54 +133,44 @@ pub(super) fn render_timeline_row<S: 'static>(
                         msg_el
                     }
                 }
-                HistoryMessageRole::Assistant => render_assistant_message(
-                    &row_data.key,
-                    id,
-                    *status,
-                    body,
-                    at.as_deref(),
-                    images,
-                    files,
-                    annotations,
-                    session_id,
-                    tokens,
-                    md_style,
-                    reduced_motion,
-                    ui,
-                    annotations_ui,
-                    session_images,
-                    cb,
-                ),
+                HistoryMessageRole::Assistant => render_assistant_message(&row_data.key, item.as_ref(), ctx),
             }
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(super) fn render_user_message<S: 'static>(
     item_key: &str,
-    message_id: &str,
-    status: TurnStatus,
-    body_text: &str,
-    branch: Option<&BranchInfo>,
-    at: Option<&str>,
-    images: &[ImageAttachment],
-    files: &[String],
-    sent_anns: &[MessageAnnotation],
-    skills: &[SkillReference],
+    item: &HistoryItem,
     is_first: bool,
-    session_id: &str,
-    can_edit: bool,
-    tokens: &ThemeTokens,
-    ui: &ConversationUi,
-    annotations_ui: &AnnotationsUi,
-    session_images: &BTreeMap<String, Pixels>,
-    cb: &ConvCb<S>,
-    inline_lens: &EditLens<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let HistoryItem::Message {
+        id: message_id,
+        status,
+        text: body_text,
+        branch,
+        at,
+        images,
+        files,
+        annotations: sent_anns,
+        skills,
+        ..
+    } = item
+    else {
+        return el();
+    };
+    let (status, branch, at) = (*status, branch.as_ref(), at.as_deref());
+    let (session_id, can_edit, tokens, ui, annotations_ui, session_images, cb, inline_lens) = (
+        ctx.session_id,
+        ctx.can_edit,
+        &ctx.theme.tokens,
+        ctx.ui,
+        ctx.annotations_ui,
+        ctx.session_images,
+        ctx.cb,
+        ctx.inline_lens,
+    );
     let lines: Vec<&str> = body_text.trim_end().lines().collect();
     let hidden = lines.len().saturating_sub(USER_PREVIEW_LINE_COUNT);
     let expanded = ui.expanded_keys.contains(item_key);

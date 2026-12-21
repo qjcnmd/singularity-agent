@@ -315,15 +315,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let header_el = header_view(&app.store, tokens, kit, &app.header, dispatch::handle_header);
     let conv_el = conversation_view(
         &app.store,
-        tokens,
-        md_style,
-        syn_theme,
+        &theme,
         reduced_motion,
-        &app.math,
         &app.conversation,
         &app.annotations,
         &app.session_images_pixels,
-        &selection_rects,
         dispatch::handle_conversation,
         |s: &mut DesktopApp| &mut s.conversation.inline_edit,
         |s: &mut DesktopApp| &mut s.conversation.question_custom_edit,
@@ -331,7 +327,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let composer_el = composer_view(
         &app.store,
         tokens,
-        kit,
         &app.composer,
         app.model_picker.open,
         win_size,
@@ -562,10 +557,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if let Some(toolbar) = selection_toolbar_view(
-        &app.store,
         tokens,
-        kit,
-        &app.math,
         &app.annotations,
         win_size,
         &selection_rects,
@@ -584,26 +576,16 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(h_menu);
     }
 
-    if let Some(lightbox) = diagram_viewer_view(
-        &app.store,
-        tokens,
-        md_style,
-        &app.math,
-        &app.diagram_viewer,
-        win_size,
-        &selection_rects,
-        dispatch::handle_diagram,
-    ) {
+    if let Some(lightbox) =
+        diagram_viewer_view(&theme, &app.diagram_viewer, win_size, dispatch::handle_diagram)
+    {
         root = root.child(lightbox);
     }
 
     if app.store.settings_modal_open {
         let modal = settings_modal_view(
             &app.store,
-            tokens,
-            kit,
-            syn_theme,
-            md_style,
+            &theme,
             &app.settings,
             win_size,
             dispatch::handle_settings,

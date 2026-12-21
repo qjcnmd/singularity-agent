@@ -3,18 +3,15 @@
 //!
 //! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use protocol::{ImageAttachment, TurnStatus};
-use rune::{Cursor, El, Pixels, col, el, row};
+use protocol::{HistoryItem, TurnStatus};
+use rune::{Cursor, El, col, el, row};
 use rune_kit::Markdown;
-use rune_kit::markdown::MarkdownStyle;
 
 use crate::icons;
-use crate::state::annotations::DraftAnnotation;
 use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href};
-use crate::theme::{RADIUS_LG, RADIUS_MD, RADIUS_PORCELAIN, RADIUS_SM, ThemeTokens, apply_shadows};
+use crate::theme::{RADIUS_LG, RADIUS_MD, RADIUS_PORCELAIN, RADIUS_SM, apply_shadows};
 use crate::ui::primitives::{MdCodeFrameColors, markdown_code_link_href, md_code_frame};
 
 use super::cards::{icon_btn, mono_txt, txt};
@@ -22,32 +19,38 @@ use super::tool_cards::{attached_images_view, file_chips_view};
 
 use super::activity::format_clock;
 use super::{
-    AnnotationsAction, AnnotationsUi, ConvCb, ConversationAction, ConversationUi, annotation_badges_view,
-    markdown_annotation_highlights,
+    AnnotationsAction, ConvCtx, ConversationAction, annotation_badges_view, markdown_annotation_highlights,
 };
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(super) fn render_assistant_message<S: 'static>(
     item_key: &str,
-    message_id: &str,
-    status: TurnStatus,
-    body_text: &str,
-    at: Option<&str>,
-    images: &[ImageAttachment],
-    files: &[String],
-    annotations: &[DraftAnnotation],
-    session_id: &str,
-    tokens: &ThemeTokens,
-    md_style: &MarkdownStyle,
-    reduced_motion: bool,
-    ui: &ConversationUi,
-    annotations_ui: &AnnotationsUi,
-    session_images: &BTreeMap<String, Pixels>,
-    cb: &ConvCb<S>,
+    item: &HistoryItem,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let HistoryItem::Message {
+        id: message_id,
+        status,
+        text: body_text,
+        at,
+        images,
+        files,
+        ..
+    } = item
+    else {
+        return el();
+    };
+    let (status, at) = (*status, at.as_deref());
+    let (annotations, session_id, tokens, md_style, reduced_motion, ui, annotations_ui, session_images, cb) = (
+        ctx.annotations,
+        ctx.session_id,
+        &ctx.theme.tokens,
+        &ctx.theme.markdown_style,
+        ctx.reduced_motion,
+        ctx.ui,
+        ctx.annotations_ui,
+        ctx.session_images,
+        ctx.cb,
+    );
     let (streaming, is_error) = (status == TurnStatus::Running, status == TurnStatus::Failed);
     let highlights = if !streaming && !is_error {
         markdown_annotation_highlights(body_text, message_id, annotations, annotations_ui, tokens)

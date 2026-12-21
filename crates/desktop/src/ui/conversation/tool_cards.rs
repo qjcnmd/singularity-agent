@@ -6,10 +6,10 @@
 //! Bash output strips ANSI escapes via `plain_command_output` (per `docs/decisions.md`).
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
-use protocol::{ImageAttachment, ReadSource, ToolResult, ToolStatus, VisibleBackgroundTask};
+use protocol::{HistoryItem, ImageAttachment, ReadSource, ToolResult, ToolStatus};
 use rune::{Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
-use rune_kit::syntax::SyntaxTheme;
 use serde_json::Value;
 
 use crate::icons;
@@ -25,40 +25,49 @@ use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
 use crate::ui::primitives::file_chip;
 
 use super::cards::{
-    BoolCb, DiffCopyCb, OpenImageCb, OptStrCb, PressCb, StrCb, command_output_view, diff_counts,
-    expand_chevron, mono_txt, running_shimmer_text, step_tone_color, todo_list_view, tool_step_icon, txt,
+    DiffCopyCb, OpenImageCb, StrCb, command_output_view, diff_counts, expand_chevron, mono_txt,
+    running_shimmer_text, step_tone_color, todo_list_view, tool_step_icon, txt,
 };
+use super::{ConvCtx, ConversationAction};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder parameters; single-use props struct adds boilerplate"
-)]
 pub(super) fn tool_card_view<S: 'static>(
     item_key: &str,
-    name: &str,
-    status: ToolStatus,
-    args: &Value,
-    result: Option<&ToolResult>,
-    cwd: &str,
-    user_home: Option<&str>,
-    tasks: &[VisibleBackgroundTask],
-    expanded: bool,
+    item: &HistoryItem,
     in_group: bool,
     hovered: bool,
-    time_sec: f32,
-    copied_key: Option<&str>,
-    session_id: &str,
-    session_images: &BTreeMap<String, Pixels>,
-    tokens: &ThemeTokens,
-    syn_theme: &SyntaxTheme,
-    on_toggle: PressCb<S>,
-    on_hover: BoolCb<S>,
-    on_open_file: StrCb<S>,
-    on_open_changes: OptStrCb<S>,
-    on_copied: &StrCb<S>,
-    on_copy_diff: &DiffCopyCb<S>,
-    on_open_image: &OpenImageCb<S>,
+    ctx: &ConvCtx<'_, S>,
 ) -> El {
+    let HistoryItem::Tool { name, status, args, result, .. } = item else {
+        return el();
+    };
+    let (status, result) = (*status, result.as_ref());
+    let (cwd, user_home, tasks, expanded, time_sec, session_id, session_images, tokens) = (
+        ctx.cwd,
+        ctx.user_home,
+        ctx.tasks,
+        ctx.ui.expanded_keys.contains(item_key),
+        ctx.ui.anim_time_sec,
+        ctx.session_id,
+        ctx.session_images,
+        &ctx.theme.tokens,
+    );
+    let (kt, kh, sid_i, cb_t, cb_h, cb_cp, cb_cd, cb_img) = (
+        item_key.to_owned(),
+        item_key.to_owned(),
+        session_id.to_owned(),
+        std::rc::Rc::clone(ctx.cb),
+        std::rc::Rc::clone(ctx.cb),
+        std::rc::Rc::clone(ctx.cb),
+        std::rc::Rc::clone(ctx.cb),
+        std::rc::Rc::clone(ctx.cb),
+    );
+    let on_cp: StrCb<S> = Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
+    let on_cd: DiffCopyCb<S> = Rc::new(move |s: &mut S, k, t| {
+        cb_cd(s, ConversationAction::CopyDiffText { key: k, text: t });
+    });
+    let on_img: OpenImageCb<S> = Rc::new(move |s: &mut S, image| {
+        cb_img(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image });
+    });
     let spec = get_tool_spec(name);
     let tracks_live = tool_tracks_live_tasks(name);
     let is_task_action = tracks_live
@@ -126,8 +135,10 @@ pub(super) fn tool_card_view<S: 'static>(
         .role("button")
         .label(format!("{title}，{}", tool_status_text(shown.status)))
         .center_y()
-        .on_press(move |s: &mut S| on_toggle(s))
-        .on_hover_change(move |s: &mut S, over, _| on_hover(s, over))
+        .on_press(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() }))
+        .on_hover_change(move |s: &mut S, over, _| {
+            cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())));
+        })
         .child(el().shrink_by(0.0).child(tool_step_icon(spec.map(|s| s.icon), 13.0, tokens.step_faint)))
         .child(
             running_shimmer_text(
@@ -184,14 +195,9 @@ pub(super) fn tool_card_view<S: 'static>(
             file_path,
             is_bash.then_some(argument.as_deref()).flatten(),
             duration.as_deref(),
-            cwd,
-            copied_key,
-            tokens,
-            syn_theme,
-            on_open_file,
-            on_open_changes,
-            on_copied,
-            on_copy_diff,
+            ctx,
+            &on_cp,
+            &on_cd,
         );
         body = body.child(if is_diff {
             output_el
@@ -209,7 +215,7 @@ pub(super) fn tool_card_view<S: 'static>(
                 session_id,
                 session_images,
                 tokens,
-                on_open_image,
+                &on_img,
             )));
         }
         body
@@ -239,15 +245,23 @@ pub(super) fn render_tool_output<S: 'static>(
     file_path: Option<&str>,
     command: Option<&str>,
     duration: Option<&str>,
-    cwd: &str,
-    copied_key: Option<&str>,
-    tokens: &ThemeTokens,
-    syn_theme: &SyntaxTheme,
-    on_open_file: StrCb<S>,
-    on_open_changes: OptStrCb<S>,
+    ctx: &ConvCtx<'_, S>,
     on_copied: &StrCb<S>,
     on_copy_diff: &DiffCopyCb<S>,
 ) -> El {
+    let (cwd, copied_key, tokens, syn_theme, cb) = (
+        ctx.cwd,
+        ctx.ui.copied_key.get().map(String::as_str),
+        &ctx.theme.tokens,
+        &ctx.theme.syntax_theme,
+        ctx.cb,
+    );
+    let cb_f = std::rc::Rc::clone(cb);
+    let cb_c = std::rc::Rc::clone(cb);
+    let on_open_file = move |s: &mut S, path: String| cb_f(s, ConversationAction::OpenFile { path });
+    let on_open_changes = move |s: &mut S, focus_path: Option<String>| {
+        cb_c(s, ConversationAction::OpenChangedFiles { focus_path });
+    };
     if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Question))
         && status == ToolStatus::Completed
         && let Some(res) = result

@@ -10,10 +10,8 @@ use protocol::MessageAnnotation;
 use rune::{
     Color, Cursor, El, Key, KeyEvent, TextEdit, TextStyle, Tx, auto_grow, col, el, row, text, text_input,
 };
-use rune_kit::{Kit, math};
 
 use crate::icons;
-use crate::state::AppStore;
 use crate::state::annotations::{AnnotationJumpTarget, DraftAnnotation};
 use crate::theme::{FONT_SIZE_META, RADIUS_PILL, ThemeTokens, apply_shadows, color_mix_srgb};
 use crate::ui::primitives::rotating_chevron;
@@ -104,15 +102,8 @@ pub(super) fn chevron(expanded: bool, tokens: &ThemeTokens) -> El {
 }
 
 /// Renders the floating selection pill (`批注` + `复制`) or active annotation editor popover.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
 pub fn selection_toolbar_view<S: 'static>(
-    _store: &AppStore,
     tokens: &ThemeTokens,
-    _kit: &Kit,
-    _math: &math::Client,
     ui: &AnnotationsUi,
     viewport_size: (f32, f32),
     selection_rects: &[[f32; 4]],
