@@ -8,13 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, marker::PhantomData};
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[cfg_attr(feature = "typescript", ts(type = "Record<string, never>"))]
 #[serde(deny_unknown_fields)]
 pub struct EmptyParams {}
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackgroundTaskParams {
     pub session_id: String,
@@ -22,38 +19,32 @@ pub struct BackgroundTaskParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceAddParams {
     pub root: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceParams {
     pub workspace_root: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SkillsListParams {
     pub workspace_root: String,
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<bool>", optional))]
     pub refresh: bool,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstructionsReadParams {
     pub workspace_root: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstructionsSaveParams {
     pub workspace_root: Option<String>,
@@ -61,7 +52,6 @@ pub struct InstructionsSaveParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct FileReadParams {
     pub cwd: String,
@@ -69,11 +59,9 @@ pub struct FileReadParams {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderSaveParams {
     pub provider: ProviderConfigurationInput,
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub api_key: Option<String>,
 }
 
@@ -87,18 +75,15 @@ impl fmt::Debug for ProviderSaveParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderParams {
     pub provider_id: String,
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebSearchSaveParams {
     pub base_url: String,
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub api_key: Option<String>,
 }
 
@@ -112,13 +97,11 @@ impl fmt::Debug for WebSearchSaveParams {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DiscoverModelsParams {
     pub provider_id: String,
     pub api_protocol: ProviderApiProtocol,
     pub base_url: String,
-    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
     pub api_key: Option<String>,
 }
 
@@ -134,34 +117,28 @@ impl fmt::Debug for DiscoverModelsParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionParams {
     pub session_id: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionReadParams {
     pub session_id: String,
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub focus_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionFocusParams {
     pub session_id: Option<String>,
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub focus_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionStartParams {
     pub workspace_root: String,
@@ -173,26 +150,18 @@ pub struct SessionStartParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MessageInput {
     pub text: String,
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<ImageUpload>>", optional))]
     pub images: Vec<ImageUpload>,
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
     pub files: Vec<String>,
     #[serde(default)]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
-    )]
     pub annotations: Vec<crate::MessageAnnotation>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionTextParams {
     pub session_id: String,
@@ -201,7 +170,6 @@ pub struct SessionTextParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionImageParams {
     pub session_id: String,
@@ -209,7 +177,6 @@ pub struct SessionImageParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRenameParams {
     pub session_id: String,
@@ -217,7 +184,6 @@ pub struct SessionRenameParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateSettingsParams {
     pub session_id: String,
@@ -225,14 +191,12 @@ pub struct UpdateSettingsParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionChangedFilesParams {
     pub workspace_root: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionFileDiffParams {
     pub workspace_root: String,
@@ -240,7 +204,6 @@ pub struct SessionFileDiffParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRewindParams {
     pub session_id: String,
@@ -248,21 +211,17 @@ pub struct SessionRewindParams {
     #[serde(flatten)]
     pub message: MessageInput,
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(as = "Option<Vec<String>>", optional))]
     pub keep_image_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSearchParams {
     pub query: String,
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub workspace_root: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSwitchBranchParams {
     pub session_id: String,
@@ -270,7 +229,6 @@ pub struct SessionSwitchBranchParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SaveDraftParams {
     pub session_key: String,
@@ -278,14 +236,12 @@ pub struct SaveDraftParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoveDraftsParams {
     pub session_keys: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SavePrefsParams {
     pub prefs_json: serde_json::Value,
@@ -331,17 +287,6 @@ macro_rules! rpc_methods {
                     $(Self::$variant(params) => TypedRpcRequest::$variant(params, RpcEncoder(PhantomData)),)*
                 }
             }
-        }
-
-        #[cfg(feature = "typescript")]
-        pub(crate) fn export_rpc_types(out: &mut crate::typescript::Bindings) -> String {
-            $(out.add::<$params>(); out.add::<$result>();)*
-            format!("export interface RpcContract {{\n{}\n}}",
-                [$(format!("  {}: {{ params: {}; result: {} }}",
-                    stringify!($wire),
-                    <$params as ts_rs::TS>::name(out.config()),
-                    <$result as ts_rs::TS>::name(out.config())
-                )),*].join("\n"))
         }
     };
 }

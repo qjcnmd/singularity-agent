@@ -6,14 +6,12 @@ use serde_json::Value;
 use crate::{ThreadTurn, TurnEvent, TurnStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Workspace {
     pub root: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
     pub thread_id: String,
@@ -25,7 +23,6 @@ pub struct ThreadSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchHit {
     pub session_id: String,
@@ -37,7 +34,6 @@ pub struct SessionSearchHit {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHistory {
     pub summary: ThreadSummary,
@@ -45,7 +41,6 @@ pub struct ThreadHistory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
     Idle,
@@ -55,7 +50,6 @@ pub enum SessionPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct TurnEventEnvelope {
     pub turn_id: Option<String>,
@@ -65,7 +59,6 @@ pub struct TurnEventEnvelope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SessionOperation {
     Turn,
@@ -73,7 +66,6 @@ pub enum SessionOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFailure {
     pub source: SessionOperation,
@@ -81,7 +73,6 @@ pub struct SessionFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatus {
     pub phase: SessionPhase,
@@ -89,7 +80,6 @@ pub struct SessionStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PendingUserMessage {
     pub item_id: String,
@@ -97,21 +87,12 @@ pub struct PendingUserMessage {
     pub images: Vec<crate::ImageAttachment>,
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(as = "Option<Vec<crate::MessageAnnotation>>", optional)
-    )]
     pub annotations: Vec<crate::MessageAnnotation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(as = "Option<Vec<crate::SkillReference>>", optional)
-    )]
     pub skills: Vec<crate::SkillReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelSelection {
     pub provider: String,
@@ -120,7 +101,6 @@ pub struct ModelSelection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRuntime {
     pub phase: SessionPhase,
@@ -133,7 +113,6 @@ pub struct SessionRuntime {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub used: u64,
@@ -141,7 +120,6 @@ pub struct ContextUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelConfigurationInput {
     pub model_id: String,
@@ -151,7 +129,6 @@ pub struct ModelConfigurationInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedModel {
     pub model_id: String,
@@ -161,7 +138,6 @@ pub struct RedactedModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedProvider {
     pub api_protocol: ProviderApiProtocol,
@@ -173,7 +149,6 @@ pub struct RedactedProvider {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedWebSearchConfig {
     pub base_url: String,
@@ -181,7 +156,6 @@ pub struct RedactedWebSearchConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedModelCatalog {
     pub error: Option<String>,
@@ -191,7 +165,6 @@ pub struct RedactedModelCatalog {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderApiProtocol {
     Messages,
@@ -199,7 +172,6 @@ pub enum ProviderApiProtocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderConfigurationInput {
     pub api_protocol: ProviderApiProtocol,
@@ -210,14 +182,11 @@ pub struct ProviderConfigurationInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrap {
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub drafts: Option<BTreeMap<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub ui_prefs: Option<Value>,
     pub user_home: Option<String>,
     pub session_states: BTreeMap<String, SessionStatus>,
@@ -228,7 +197,6 @@ pub struct AppBootstrap {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionReadResult {
     pub revision: u64,
@@ -239,7 +207,6 @@ pub struct SessionReadResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RpcError {
     pub message: String,
@@ -260,8 +227,6 @@ impl std::fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 #[derive(Debug, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[cfg_attr(feature = "typescript", ts(concrete(T = Value)))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcResponse<T = Value> {
     Success { result: T },
@@ -269,7 +234,6 @@ pub enum RpcResponse<T = Value> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum StreamEvent {
     Ready,
@@ -302,7 +266,6 @@ pub enum StreamEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct StreamEnvelope {
     pub revision: u64,
@@ -311,7 +274,6 @@ pub struct StreamEnvelope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStartResult {
     pub summary: ThreadSummary,
@@ -320,7 +282,6 @@ pub struct SessionStartResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalogResult {
     pub catalog: crate::RedactedModelCatalog,

@@ -1,0 +1,665 @@
+//! Primary Singularity conversation stream view with rich Markdown, Shiki, RaTeX, Mermaid,
+//! activity disclosures, tool/diff/question cards, cross-block selection, and scroll-to-latest.
+//!
+//! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
+
+mod activity;
+mod assistant;
+mod cards;
+mod question;
+mod rows;
+#[cfg(test)]
+mod tests;
+mod tool_cards;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::time::Instant;
+
+use protocol::{
+    BackgroundTaskState, HistoryItem, HistoryMessageRole, ImageAttachment, PendingQuestion, SessionPhase,
+    TurnStatus, UserQuestionAnswer,
+};
+use rune::{Cursor, El, Pixels, ScrollPos, ScrollSpec, TextEdit, col, el, row};
+use rune_kit::{Kit, math};
+
+use super::annotations::{
+    AnnotationsAction, AnnotationsUi, annotation_badges_view, apply_annotations_action,
+    markdown_annotation_highlights, sent_annotations_view,
+};
+use crate::icons;
+use crate::state::timeline::{ActivityRowItem, TimelineItem};
+use crate::state::{AppStore, LoadStatus, QuestionDraft};
+use crate::theme::{CONVERSATION_MAX_WIDTH, RADIUS_MD, RADIUS_PILL, ThemeTokens, apply_shadows};
+
+use cards::{EditLens, txt};
+
+pub use question::QuestionCardEvent;
+use rows::render_timeline_row;
+
+pub(super) const USER_PREVIEW_LINE_COUNT: usize = 8;
+
+pub(super) type ConvCb<S> = Rc<dyn Fn(&mut S, ConversationAction)>;
+
+/// Ephemeral UI state owned by the conversation stream view.
+#[derive(Debug)]
+pub struct ConversationUi {
+    pub expanded_keys: BTreeSet<String>,
+    pub toggled_activity_groups: BTreeSet<String>,
+    pub mermaid_source_shown: BTreeSet<String>,
+    pub mermaid_menu_key: Option<String>,
+    pub hovered_code_key: Option<String>,
+    pub editing_message_id: Option<String>,
+    pub inline_edit: TextEdit,
+    pub inline_edit_submitting: bool,
+    pub inline_edit_error: Option<String>,
+    pub pending_focus_key: Option<String>,
+    pub question_custom_edit: TextEdit,
+    pub copied_key: Option<String>,
+    pub copied_expires_at: Option<f64>,
+    pub hovered_user_msg: Option<String>,
+    pub hovered_turn_key: Option<String>,
+    pub hovered_step_key: Option<String>,
+    pub anim_time_sec: f32,
+    pub reduced_motion: bool,
+    pub away_from_latest: bool,
+    pub scroll_to_latest_seq: u64,
+    pub seen_session_id: Option<String>,
+    pub seen_timeline_keys: BTreeSet<String>,
+    pub session_fade: super::motion::EnterAnim,
+    pub new_bubble_key: Option<String>,
+    pub new_bubble_enter: super::motion::EnterAnim,
+    pub question_enter: super::motion::EnterAnim,
+    pub question_step_enter: super::motion::EnterAnim,
+    pub last_question_step: Option<(String, usize)>,
+    pub last_scroll_offset: f32,
+    pub pending_scroll_save: Option<(String, f32)>,
+    pub pending_scroll_restore_y: Option<f32>,
+}
+
+impl Default for ConversationUi {
+    fn default() -> Self {
+        Self {
+            expanded_keys: BTreeSet::new(),
+            toggled_activity_groups: BTreeSet::new(),
+            mermaid_source_shown: BTreeSet::new(),
+            mermaid_menu_key: None,
+            hovered_code_key: None,
+            editing_message_id: None,
+            inline_edit: TextEdit::default(),
+            inline_edit_submitting: false,
+            inline_edit_error: None,
+            pending_focus_key: None,
+            question_custom_edit: TextEdit::default(),
+            copied_key: None,
+            copied_expires_at: None,
+            hovered_user_msg: None,
+            hovered_turn_key: None,
+            hovered_step_key: None,
+            anim_time_sec: 0.0,
+            reduced_motion: false,
+            away_from_latest: false,
+            scroll_to_latest_seq: 0,
+            seen_session_id: None,
+            seen_timeline_keys: BTreeSet::new(),
+            session_fade: super::motion::EnterAnim::settled(super::motion::DUR_BACKDROP),
+            new_bubble_key: None,
+            new_bubble_enter: super::motion::EnterAnim::settled(0.34),
+            question_enter: super::motion::EnterAnim::settled(0.22),
+            question_step_enter: super::motion::EnterAnim::settled(0.22),
+            last_question_step: None,
+            last_scroll_offset: 0.0,
+            pending_scroll_save: None,
+            pending_scroll_restore_y: None,
+        }
+    }
+}
+
+impl ConversationUi {
+    /// Clears expired copy checkmark (1.2s) flag without continuous polling.
+    pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
+        if let Some(due) = self.copied_expires_at
+            && clock_sec >= due
+        {
+            self.copied_key = None;
+            self.copied_expires_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
+        self.copied_expires_at
+            .map(|due| std::time::Duration::from_secs_f64((due - clock_sec).max(0.0)))
+    }
+
+    /// Advances typing dots / running shimmer and enter animations ONLY while active.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
+    )]
+    pub fn tick(&mut self, store: &AppStore, dt_sec: f32) -> bool {
+        let dt_f64 = if dt_sec.is_finite() && dt_sec > 0.0 {
+            f64::from(dt_sec.min(0.25))
+        } else {
+            0.0
+        };
+        let mut animating = false;
+        animating |= self.session_fade.tick_with_reduced(dt_f64, self.reduced_motion);
+        animating |= self.new_bubble_enter.tick_with_reduced(dt_f64, self.reduced_motion);
+        animating |= self.question_enter.tick_with_reduced(dt_f64, self.reduced_motion);
+        animating |= self.question_step_enter.tick_with_reduced(dt_f64, self.reduced_motion);
+
+        // Track newly appearing sessions, user bubbles, and question cards/steps.
+        let sid = store.active_session_id().map(str::to_owned);
+        let timeline = store.active_timeline();
+        if self.seen_session_id != sid {
+            self.seen_session_id = sid;
+            self.seen_timeline_keys.clear();
+            for r in &timeline {
+                self.seen_timeline_keys.insert(r.key.clone());
+            }
+            self.new_bubble_key = None;
+            self.new_bubble_enter.snap_settled();
+            self.last_question_step = None;
+            if !self.reduced_motion {
+                self.session_fade.restart();
+                animating = true;
+            }
+        } else {
+            for r in &timeline {
+                if self.seen_timeline_keys.insert(r.key.clone()) && !self.reduced_motion {
+                    match &r.item {
+                        TimelineItem::History(h)
+                            if matches!(
+                                h.as_ref(),
+                                HistoryItem::Message { role: HistoryMessageRole::User, .. }
+                            ) =>
+                        {
+                            self.new_bubble_key = Some(r.key.clone());
+                            self.new_bubble_enter.restart();
+                            animating = true;
+                        }
+                        TimelineItem::Question { .. } => {
+                            self.question_enter.restart();
+                            animating = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(session) = store.sync.session.as_ref()
+            && let Some(req) = session.runtime.pending_question.as_ref()
+        {
+            let step = store
+                .question_drafts
+                .get(&session.summary.thread_id)
+                .filter(|d| d.item_id == req.item_id)
+                .map_or(0, |d| d.index);
+            let cur = (req.item_id.clone(), step);
+            if self.last_question_step.as_ref() != Some(&cur) {
+                let same_q = self.last_question_step.as_ref().is_some_and(|(id, _)| id == &cur.0);
+                self.last_question_step = Some(cur);
+                if same_q && !self.reduced_motion {
+                    self.question_step_enter.restart();
+                    animating = true;
+                }
+            }
+        } else {
+            self.last_question_step = None;
+        }
+
+        let tasks = store.active_background_tasks();
+        let active = !self.reduced_motion
+            && timeline.iter().any(|row| {
+                let TimelineItem::ActivityGroup { rows } = &row.item else {
+                    return false;
+                };
+                rows.iter().any(|r| match &r.item {
+                    ActivityRowItem::Typing => true,
+                    ActivityRowItem::History(h) => match h.as_ref() {
+                        HistoryItem::Thinking { status: TurnStatus::Running, .. }
+                        | HistoryItem::CompactionResult { status: TurnStatus::Running, .. } => true,
+                        HistoryItem::Tool { name, status, args, result, .. } => {
+                            crate::state::activity::tool_display(name, *status, args, result.as_ref(), tasks)
+                                .status
+                                == protocol::ToolStatus::Running
+                        }
+                        _ => false,
+                    },
+                    ActivityRowItem::Terminal { .. } => false,
+                })
+            });
+        if active {
+            self.anim_time_sec = (self.anim_time_sec + dt_f64 as f32) % 60.0;
+            animating = true;
+        }
+        animating
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConversationAction {
+    ToggleExpanded {
+        key: String,
+    },
+    ToggleActivityGroup {
+        key: String,
+    },
+    ToggleMermaidSource {
+        key: String,
+    },
+    ToggleMermaidMenu {
+        key: String,
+    },
+    HoverCodeKey(Option<String>),
+    OpenDiagram {
+        source: String,
+    },
+    OpenImage {
+        session_id: String,
+        image: ImageAttachment,
+    },
+    OpenFile {
+        path: String,
+    },
+    OpenChangedFiles {
+        focus_path: Option<String>,
+    },
+    OpenExternalUrl {
+        url: String,
+    },
+    SwitchBranch {
+        session_id: String,
+        entry_id: String,
+    },
+    StartEditMessage {
+        message_id: String,
+        text: String,
+    },
+    CancelEditMessage,
+    SubmitEditMessage {
+        message_id: String,
+        text: String,
+    },
+    Copied {
+        key: String,
+    },
+    CopyDiffText {
+        key: String,
+        text: String,
+    },
+    HoverUserMessage(Option<String>),
+    HoverTurnKey(Option<String>),
+    HoverStep(Option<String>),
+    RetrySession,
+    ReturnToLatest,
+    SetAwayFromLatest(bool),
+    ScrollOffsetChanged {
+        session_id: String,
+        y: f32,
+    },
+    Question(QuestionCardEvent),
+    Annotation(AnnotationsAction),
+}
+
+pub(super) fn toggle_set(set: &mut BTreeSet<String>, key: String) {
+    if !set.remove(&key) {
+        set.insert(key);
+    }
+}
+
+/// Applies pure local UI transitions for [`ConversationAction`].
+/// Host shell handles RPC actions (`OpenExternalUrl`, `SwitchBranch`, `SubmitEditMessage`,
+/// `RetrySession`, `Question(Submit)`).
+pub fn apply_conversation_action(
+    store: &mut AppStore,
+    ui: &mut ConversationUi,
+    annotations_ui: &mut AnnotationsUi,
+    action: ConversationAction,
+    now: Instant,
+) {
+    match action {
+        ConversationAction::ToggleExpanded { key } => toggle_set(&mut ui.expanded_keys, key),
+        ConversationAction::ToggleActivityGroup { key } => toggle_set(&mut ui.toggled_activity_groups, key),
+        ConversationAction::ToggleMermaidSource { key } => {
+            ui.mermaid_menu_key = None;
+            toggle_set(&mut ui.mermaid_source_shown, key);
+        }
+        ConversationAction::ToggleMermaidMenu { key } => {
+            if ui.mermaid_menu_key.as_deref() == Some(key.as_str()) {
+                ui.mermaid_menu_key = None;
+            } else {
+                ui.mermaid_menu_key = Some(key);
+            }
+        }
+        ConversationAction::HoverCodeKey(k) => ui.hovered_code_key = k,
+        ConversationAction::OpenFile { path } => {
+            if let Some(cwd) = store.sync.session.as_ref().map(|s| s.summary.cwd.clone()) {
+                store.open_file_tab(&path, &cwd, None);
+            }
+        }
+        ConversationAction::OpenChangedFiles { focus_path } => {
+            if let Some(cwd) = store.sync.session.as_ref().map(|s| s.summary.cwd.clone()) {
+                store.open_changed_files_tab(&cwd, focus_path);
+            }
+        }
+        ConversationAction::StartEditMessage { message_id, text } => {
+            let focus_key = format!("inline-edit-input-{message_id}");
+            let len = text.len();
+            let mut edit = TextEdit::new(text);
+            edit.set_caret(len);
+            ui.editing_message_id = Some(message_id);
+            ui.inline_edit = edit;
+            ui.inline_edit_submitting = false;
+            ui.inline_edit_error = None;
+            ui.pending_focus_key = Some(focus_key);
+        }
+        ConversationAction::CancelEditMessage => {
+            ui.editing_message_id = None;
+            ui.inline_edit = TextEdit::new("");
+            ui.inline_edit_submitting = false;
+            ui.inline_edit_error = None;
+            ui.pending_focus_key = None;
+        }
+        ConversationAction::Copied { key } => ui.copied_key = Some(key),
+        ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
+        ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
+        ConversationAction::HoverStep(key) => ui.hovered_step_key = key,
+        ConversationAction::ReturnToLatest => {
+            ui.away_from_latest = false;
+            ui.scroll_to_latest_seq += 1;
+        }
+        ConversationAction::SetAwayFromLatest(away) => ui.away_from_latest = away,
+        ConversationAction::ScrollOffsetChanged { session_id, y } => {
+            ui.last_scroll_offset = y;
+            ui.pending_scroll_save = Some((session_id, y));
+        }
+        ConversationAction::Question(event) => {
+            let _ = apply_question_event(store, ui, event);
+        }
+        ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann, now),
+        ConversationAction::OpenDiagram { .. }
+        | ConversationAction::OpenImage { .. }
+        | ConversationAction::CopyDiffText { .. }
+        | ConversationAction::OpenExternalUrl { .. }
+        | ConversationAction::SwitchBranch { .. }
+        | ConversationAction::SubmitEditMessage { .. }
+        | ConversationAction::RetrySession => {}
+    }
+}
+
+pub(super) fn empty_question_draft(req: &PendingQuestion) -> QuestionDraft {
+    QuestionDraft {
+        item_id: req.item_id.clone(),
+        index: 0,
+        answers: req
+            .questions
+            .iter()
+            .map(|q| UserQuestionAnswer {
+                id: q.id.clone(),
+                selected: Vec::new(),
+                text: String::new(),
+                skipped: false,
+            })
+            .collect(),
+    }
+}
+
+/// Applies question interaction state and returns `Some(answers)` when ready to submit RPC.
+pub fn apply_question_event(
+    store: &mut AppStore,
+    ui: &mut ConversationUi,
+    event: QuestionCardEvent,
+) -> Option<Vec<UserQuestionAnswer>> {
+    let session = store.sync.session.as_ref()?;
+    let req = session.runtime.pending_question.as_ref()?;
+    let entry = store
+        .question_drafts
+        .entry(session.summary.thread_id.clone())
+        .or_insert_with(|| empty_question_draft(req));
+    if entry.item_id != req.item_id {
+        *entry = empty_question_draft(req);
+    }
+    let last_idx = req.questions.len().saturating_sub(1);
+    let sync_custom = |ui: &mut ConversationUi, answers: &[UserQuestionAnswer], idx: usize| {
+        let t = answers.get(idx).map_or("", |a| a.text.as_str());
+        ui.question_custom_edit = TextEdit::new(t);
+    };
+    let is_answered =
+        |a: &UserQuestionAnswer| a.skipped || !a.selected.is_empty() || !a.text.trim().is_empty();
+    match event {
+        QuestionCardEvent::ChooseOption {
+            question_index,
+            label,
+            multi_select,
+            auto_advance,
+            ..
+        } => {
+            if let Some(ans) = entry.answers.get_mut(question_index) {
+                if multi_select {
+                    if let Some(pos) = ans.selected.iter().position(|s| s == &label) {
+                        ans.selected.remove(pos);
+                    } else {
+                        ans.selected.push(label);
+                    }
+                } else {
+                    ans.selected = vec![label];
+                    ans.text.clear();
+                    ui.question_custom_edit = TextEdit::new("");
+                }
+                ans.skipped = false;
+            }
+            if auto_advance && entry.index < last_idx {
+                entry.index += 1;
+                sync_custom(ui, &entry.answers, entry.index);
+            }
+            None
+        }
+        QuestionCardEvent::SetCustomText { question_index, text, .. } => {
+            if let Some(ans) = entry.answers.get_mut(question_index) {
+                ans.text = text;
+                if !ans.text.trim().is_empty() {
+                    ans.skipped = false;
+                }
+            }
+            None
+        }
+        QuestionCardEvent::Prev { .. } => {
+            if let Some(ans) = entry.answers.get_mut(entry.index) {
+                ans.text = ui.question_custom_edit.text.clone();
+            }
+            entry.index = entry.index.saturating_sub(1);
+            sync_custom(ui, &entry.answers, entry.index);
+            None
+        }
+        QuestionCardEvent::Next { .. } => {
+            if let Some(ans) = entry.answers.get_mut(entry.index) {
+                ans.text = ui.question_custom_edit.text.clone();
+            }
+            entry.index = (entry.index + 1).min(last_idx);
+            sync_custom(ui, &entry.answers, entry.index);
+            None
+        }
+        QuestionCardEvent::Skip { question_index, .. } => {
+            if let Some(ans) = entry.answers.get_mut(question_index) {
+                ans.selected.clear();
+                ans.text.clear();
+                ans.skipped = true;
+            }
+            if entry.index < last_idx {
+                entry.index += 1;
+                sync_custom(ui, &entry.answers, entry.index);
+                None
+            } else {
+                Some(entry.answers.clone())
+            }
+        }
+        QuestionCardEvent::Submit { .. } => {
+            if let Some(ans) = entry.answers.get_mut(entry.index) {
+                let custom = ui.question_custom_edit.text.clone();
+                if !custom.trim().is_empty() {
+                    ans.text = custom;
+                    ans.skipped = false;
+                }
+            }
+            if entry.index < last_idx {
+                entry.index += 1;
+                sync_custom(ui, &entry.answers, entry.index);
+                return None;
+            }
+            if let Some(missing_idx) = entry.answers.iter().position(|a| !is_answered(a)) {
+                entry.index = missing_idx;
+                sync_custom(ui, &entry.answers, entry.index);
+                return None;
+            }
+            Some(entry.answers.clone())
+        }
+    }
+}
+
+/// Renders Singularity's main scrollable conversation stream with cross-block selection support.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat view builder parameters; single-use props struct adds boilerplate"
+)]
+pub fn conversation_view<S: 'static>(
+    store: &AppStore,
+    tokens: &ThemeTokens,
+    kit: &Kit,
+    _math: &math::Client,
+    ui: &ConversationUi,
+    annotations_ui: &AnnotationsUi,
+    session_images: &BTreeMap<String, Pixels>,
+    _selection_rects: &[[f32; 4]],
+    on_action: impl Fn(&mut S, ConversationAction) + Clone + 'static,
+    on_inline_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
+    on_question_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
+) -> El {
+    let cb: ConvCb<S> = Rc::new(on_action);
+    let inline_lens: EditLens<S> = Rc::new(on_inline_edit);
+    let q_lens: EditLens<S> = Rc::new(on_question_edit);
+    let Some(session) = store.sync.session.as_ref() else {
+        return render_no_session(store, tokens, &cb);
+    };
+    let timeline = store.active_timeline();
+    let (session_id, cwd) = (session.summary.thread_id.as_str(), session.summary.cwd.as_str());
+    let user_home = store.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+    let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
+    let can_edit = session.runtime.phase == SessionPhase::Idle
+        && !tasks.iter().any(|t| matches!(t.state, BackgroundTaskState::Running));
+
+    // Per-assistant-message selection_group scopes annotation capture strictly to finished
+    // non-error assistant replies while leaving user/thinking/tool text selectable for Ctrl+C.
+    let mut doc = col()
+        .key(format!("conversation-doc-{session_id}"))
+        .w_full()
+        .max_w(CONVERSATION_MAX_WIDTH)
+        .min_w(0.0)
+        .px(24.0)
+        .pt(24.0)
+        .pb(24.0)
+        .gap(10.0);
+    if ui.session_fade.is_active() {
+        doc = doc.opacity(super::motion::ease_out(f64::from(ui.session_fade.progress())));
+    }
+    for (idx, row_data) in timeline.iter().enumerate() {
+        let prev_key = idx.checked_sub(1).map(|i| timeline[i].key.as_str());
+        doc = doc.child(render_timeline_row(
+            row_data,
+            prev_key,
+            idx == 0,
+            store,
+            cwd,
+            user_home,
+            session_id,
+            tasks,
+            annotations,
+            can_edit,
+            tokens,
+            kit,
+            ui,
+            annotations_ui,
+            session_images,
+            &cb,
+            &inline_lens,
+            &q_lens,
+        ));
+    }
+    let cb_far = std::rc::Rc::clone(&cb);
+    let cb_scr = std::rc::Rc::clone(&cb);
+    let sid_scr = session_id.to_owned();
+    let scroll = col()
+        .key("conversation-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .on_far_from_bottom(48.0, move |s: &mut S, away: bool| {
+            cb_far(s, ConversationAction::SetAwayFromLatest(away));
+        })
+        .on_scroll_offset_state(move |s: &mut S, pos: ScrollPos, _tx| {
+            let y = if pos.offset[1] >= (pos.max[1] - 4.0).max(0.0) {
+                0.0
+            } else {
+                pos.offset[1]
+            };
+            cb_scr(s, ConversationAction::ScrollOffsetChanged { session_id: sid_scr.clone(), y });
+        })
+        .child(row().w_full().min_w(0.0).center().child(doc));
+    let mut surface = col().key("conversation-surface").w_full().grow(1.0).min_w(0.0).child(scroll);
+    if ui.away_from_latest {
+        let cb_j = cb;
+        let btn = apply_shadows(
+            el().key("return-to-latest")
+                .size(34.0, 34.0)
+                .radius(RADIUS_PILL)
+                .fill(tokens.raised)
+                .border(0.75, tokens.line)
+                .hover_fill(tokens.fill)
+                .press_fill(tokens.fill_hover)
+                .press_scale(0.94)
+                .cursor(Cursor::Pointer)
+                .focusable(true)
+                .role("button")
+                .label("回到最新消息")
+                .center()
+                .on_press(move |s: &mut S| cb_j(s, ConversationAction::ReturnToLatest))
+                .child(icons::arrow_down(16.0, tokens.ink_soft, 1.8)),
+            &tokens.shadows.soft,
+        );
+        surface = surface.child(row().pin(Some(0.0), None, Some(0.0), Some(12.0)).center().child(btn));
+    }
+    surface
+}
+
+pub(super) fn render_no_session<S: 'static>(store: &AppStore, tokens: &ThemeTokens, cb: &ConvCb<S>) -> El {
+    let LoadStatus::Error(msg) = &store.session_load else {
+        return el().key("conversation-loading").w_full().grow(1.0);
+    };
+    let cb_r = std::rc::Rc::clone(cb);
+    col()
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(10.0)
+        .px(24.0)
+        .child(txt("任务读取失败", 18.0, 600.0, tokens.ink))
+        .children((!msg.is_empty()).then(|| txt(msg, tokens.block_font_size, 400.0, tokens.ink_faint)))
+        .child(
+            el().key("retry-session-btn")
+                .h(32.0)
+                .px(14.0)
+                .radius(RADIUS_MD)
+                .fill(tokens.surface_muted)
+                .border(0.75, tokens.line_strong)
+                .cursor(Cursor::Pointer)
+                .focusable(true)
+                .role("button")
+                .label("重试读取")
+                .center()
+                .on_press(move |s: &mut S| cb_r(s, ConversationAction::RetrySession))
+                .child(txt("重试读取", 13.0, 500.0, tokens.ink)),
+        )
+}

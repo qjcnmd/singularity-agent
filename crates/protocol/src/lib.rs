@@ -12,8 +12,6 @@ mod rpc;
 #[cfg(test)]
 mod tests;
 mod tool;
-#[cfg(feature = "typescript")]
-pub mod typescript;
 
 pub use app::*;
 pub use background::*;

@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpTransportConfig {
     Stdio {
@@ -52,7 +51,6 @@ fn redact_url_for_debug(url: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerInput {
     pub server_id: String,
@@ -62,14 +60,12 @@ pub struct McpServerInput {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpListParams {
     pub workspace_root: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpSaveParams {
     pub server: McpServerInput,
@@ -77,7 +73,6 @@ pub struct McpSaveParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerParams {
     pub server_id: String,
@@ -85,7 +80,6 @@ pub struct McpServerParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolInfo {
     pub name: String,
@@ -93,7 +87,6 @@ pub struct McpToolInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(tag = "status", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum McpConnectionState {
     NotConnected,
@@ -103,7 +96,6 @@ pub enum McpConnectionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerState {
     pub server: McpServerInput,

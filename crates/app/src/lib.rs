@@ -1,16 +1,14 @@
-//! Hosts the workbench server and its desktop and stdio entry points.
+//! Hosts the workbench server and its embedded and stdio entry points.
 
 mod desktop;
 mod embedded;
 #[cfg(windows)]
-mod gui;
+mod local_ops;
 mod logging;
 mod runtime;
 mod startup;
 
 pub use embedded::*;
-#[cfg(windows)]
-pub use gui::run as run_gui;
 
 /// Run the headless JSON-RPC server until stdin closes.
 ///

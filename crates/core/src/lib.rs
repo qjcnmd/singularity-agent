@@ -93,8 +93,7 @@ fn token_sixths(bytes: &[u8]) -> u64 {
         return bytes.len() as u64 * ASCII_TOKEN_SIXTHS;
     }
     let (mut ascii, mut non_ascii) = (0u64, 0u64);
-    let chunks = bytes.chunks_exact(128);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = bytes.as_chunks::<128>();
     // Bounded u8 accumulators per 128-byte chunk let LLVM auto-vectorize byte classification.
     for chunk in chunks {
         let (mut a, mut n) = (0u8, 0u8);

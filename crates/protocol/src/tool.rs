@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 macro_rules! builtin_tools {
     ($($variant:ident => $name:literal),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
         pub enum BuiltinToolName {
             $(#[serde(rename = $name)] $variant,)*
         }

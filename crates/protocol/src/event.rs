@@ -1,17 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnErrorDetail {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
     pub item_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(tag = "method", content = "params", rename_all_fields = "camelCase")]
 pub enum TurnEvent {
     #[serde(rename = "context/loaded")]
@@ -47,7 +44,6 @@ pub enum TurnEvent {
         status: crate::TurnCompletionStatus,
         finished_at: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "typescript", ts(optional))]
         stats: Option<crate::SessionModelUsage>,
     },
     #[serde(rename = "turn/error")]
@@ -55,7 +51,6 @@ pub enum TurnEvent {
         error: TurnErrorDetail,
         finished_at: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "typescript", ts(optional))]
         stats: Option<crate::SessionModelUsage>,
     },
 }

@@ -1,0 +1,624 @@
+//! Root native Rune desktop shell assembling all 13 ported UI modules and `AppStore`/`Bridge`.
+
+pub mod annotations;
+pub mod composer;
+pub mod conversation;
+pub mod diagram_viewer;
+pub mod dispatch;
+pub mod effort_slider;
+mod events;
+pub mod file_panel;
+pub mod header;
+pub mod model_picker;
+pub mod motion;
+mod overlays;
+pub mod right_rail;
+pub mod settings;
+pub mod sidebar;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+use protocol::{ModelSelection, RedactedModelCatalog};
+use rune::{Color, Cx, El, Pixels, TextEdit, Tx, col, el, row};
+use rune_kit::{Kit, math};
+
+use crate::bridge::Bridge;
+use crate::state::AppStore;
+use crate::theme::{HEADER_HEIGHT, ThemeTokens, apply_shadows, build_kit};
+
+const APP_TITLE: &str = app_core::identity::APP_NAME;
+
+use annotations::{AnnotationsUi, selection_toolbar_view};
+use composer::{ComposerUi, composer_view};
+use conversation::{ConversationUi, conversation_view};
+use diagram_viewer::{DiagramViewerUi, diagram_viewer_view};
+use file_panel::file_panel_view;
+use header::{HeaderUi, header_actions_menu, header_view};
+use model_picker::{ModelPickerUi, model_picker_popover};
+use right_rail::{RightRailUi, right_rail_view};
+use settings::confirm_dialog_view;
+use settings::{SettingsUi, settings_modal_view};
+use sidebar::{SidebarUi, sidebar_context_menu, sidebar_fixed_toggle, sidebar_resize_handle, sidebar_view};
+
+pub const DEFAULT_WIN_WIDTH: f32 = 1280.0;
+pub const DEFAULT_WIN_HEIGHT: f32 = 820.0;
+pub const MIN_WIN_WIDTH: f32 = 820.0;
+pub const MIN_WIN_HEIGHT: f32 = 540.0;
+
+pub struct RenameDialogState {
+    pub session_id: String,
+    pub input: TextEdit,
+}
+
+pub struct DeleteDialogState {
+    pub session_id: String,
+    pub title: String,
+}
+
+pub struct ImageLightboxState {
+    pub key: String,
+    pub name: String,
+    pub dimensions: Option<(u32, u32)>,
+    pub pixels: Option<Pixels>,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat independent UI/persisted flags; nesting adds indirection"
+)]
+pub struct DesktopApp {
+    pub store: AppStore,
+    pub bridge: Option<Bridge>,
+    pub math: math::Client,
+    pub sidebar: SidebarUi,
+    pub header: HeaderUi,
+    pub composer: ComposerUi,
+    pub conversation: ConversationUi,
+    pub annotations: AnnotationsUi,
+    pub diagram_viewer: DiagramViewerUi,
+    pub model_picker: ModelPickerUi,
+    pub right_rail: RightRailUi,
+    pub file_panel: file_panel::FilePanelUi,
+    pub settings: SettingsUi,
+    pub rename_dialog: Option<RenameDialogState>,
+    pub delete_dialog: Option<DeleteDialogState>,
+    pub remove_workspace_dialog: Option<protocol::Workspace>,
+    pub image_lightbox: Option<ImageLightboxState>,
+    pub pending_rename_sid: Option<String>,
+    pub pending_delete_sid: Option<String>,
+    pub pending_remove_ws: Option<String>,
+    pub rename_dialog_error: Option<String>,
+    pub delete_dialog_error: Option<String>,
+    pub remove_ws_dialog_error: Option<String>,
+    pub dialog_enter: motion::EnterAnim,
+    pub toast_enter: motion::EnterAnim,
+    pub last_toast_id: u64,
+    pub last_draft_key: Option<String>,
+    pub last_session_id: Option<String>,
+    pub last_scroll_to_latest_seq: u64,
+    pub last_rewind_ok_seq: u64,
+    pub pending_copy: Option<String>,
+    pub pending_open_urls: Vec<String>,
+    pub pending_branch_switch: Option<(String, String)>,
+    pub pending_search_query: Option<(String, f64)>,
+    pub session_images_pixels: BTreeMap<String, Pixels>,
+    pub pending_decode_keys: BTreeSet<String>,
+    pub next_relative_time_at: f64,
+    pub reduced_motion: std::cell::Cell<bool>,
+    pub viewport_size: std::cell::Cell<(f32, f32)>,
+    pub system_dark: bool,
+    pub started_at: Instant,
+    pub last_clock: Option<f64>,
+    pub ready_reported: bool,
+    pub startup_error: Option<String>,
+    pub pending_scene_picker_open: bool,
+    pub pending_scene_settings_open: bool,
+    pub pending_scene_dark: Option<bool>,
+    pub pending_scene_rail_open: Option<bool>,
+    pub last_selection_rect: std::cell::Cell<Option<[f32; 4]>>,
+    pub shutdown_done: bool,
+}
+
+impl Default for DesktopApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopApp {
+    pub fn new() -> Self {
+        let system_dark = false;
+        Self {
+            store: AppStore::new(system_dark, DEFAULT_WIN_WIDTH),
+            bridge: None,
+            math: math::Client::default(),
+            sidebar: SidebarUi::default(),
+            header: HeaderUi::default(),
+            composer: ComposerUi::default(),
+            conversation: ConversationUi::default(),
+            annotations: AnnotationsUi::default(),
+            diagram_viewer: DiagramViewerUi::default(),
+            model_picker: ModelPickerUi::default(),
+            right_rail: RightRailUi::default(),
+            file_panel: file_panel::FilePanelUi::default(),
+            settings: SettingsUi::default(),
+            rename_dialog: None,
+            delete_dialog: None,
+            remove_workspace_dialog: None,
+            image_lightbox: None,
+            pending_rename_sid: None,
+            pending_delete_sid: None,
+            pending_remove_ws: None,
+            rename_dialog_error: None,
+            delete_dialog_error: None,
+            remove_ws_dialog_error: None,
+            dialog_enter: motion::EnterAnim::settled(motion::DUR_SPRING),
+            toast_enter: motion::EnterAnim::settled(motion::DUR_FADE),
+            last_toast_id: 0,
+            last_draft_key: None,
+            last_session_id: None,
+            last_scroll_to_latest_seq: 0,
+            last_rewind_ok_seq: 0,
+            pending_copy: None,
+            pending_open_urls: Vec::new(),
+            pending_branch_switch: None,
+            pending_search_query: None,
+            session_images_pixels: BTreeMap::new(),
+            pending_decode_keys: BTreeSet::new(),
+            next_relative_time_at: 0.0,
+            reduced_motion: std::cell::Cell::new(false),
+            viewport_size: std::cell::Cell::new((DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT)),
+            system_dark,
+            started_at: Instant::now(),
+            last_clock: None,
+            ready_reported: false,
+            startup_error: None,
+            pending_scene_picker_open: false,
+            pending_scene_settings_open: false,
+            pending_scene_dark: None,
+            pending_scene_rail_open: None,
+            last_selection_rect: std::cell::Cell::new(None),
+            shutdown_done: false,
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.store.prefs.theme.is_dark(self.system_dark)
+    }
+
+    pub fn tokens(&self) -> ThemeTokens {
+        ThemeTokens::with_font_size(
+            self.is_dark(),
+            self.store.prefs.accent_color,
+            self.store.prefs.message_font_size,
+        )
+    }
+
+    pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
+        self.store.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+    }
+
+    pub fn current_selection(&self) -> Option<ModelSelection> {
+        self.store.model_selection()
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        if let Some(bridge) = self.bridge.take() {
+            self.store.flush_all_persistence(&bridge);
+            bridge.shutdown();
+        }
+    }
+}
+
+pub use events::{on_key, poll, setup};
+use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toasts};
+
+pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
+    app.reduced_motion.set(cx.system_reduced_motion());
+    let tokens = app.tokens();
+    let kit: Kit = build_kit(app.is_dark(), &tokens);
+    let win_size = cx.window_size();
+    app.viewport_size.set(win_size);
+    let selection_rects = cx.selection_rects();
+    let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+    let right_rail_visible = app.right_rail.is_visible();
+    if app.annotations.editor.is_none() {
+        app.last_selection_rect.set(selection_rects.first().copied());
+    }
+
+    let sidebar_el = sidebar_view(
+        &app.store,
+        &tokens,
+        &kit,
+        &app.sidebar,
+        dispatch::handle_sidebar,
+        |s: &mut DesktopApp| &mut s.sidebar.search,
+    );
+    let resize_el = sidebar_resize_handle(&app.store, &tokens, &app.sidebar, dispatch::handle_sidebar);
+
+    let header_el = header_view(&app.store, &tokens, &kit, &app.header, dispatch::handle_header);
+    let conv_el = conversation_view(
+        &app.store,
+        &tokens,
+        &kit,
+        &app.math,
+        &app.conversation,
+        &app.annotations,
+        &app.session_images_pixels,
+        &selection_rects,
+        dispatch::handle_conversation,
+        |s: &mut DesktopApp| &mut s.conversation.inline_edit,
+        |s: &mut DesktopApp| &mut s.conversation.question_custom_edit,
+    );
+    let composer_el = composer_view(
+        &app.store,
+        &tokens,
+        &kit,
+        &app.composer,
+        win_size,
+        dispatch::handle_composer,
+        |s: &mut DesktopApp| &mut s.composer.input,
+    );
+
+    let is_empty_task = app.store.active_session_id().is_none() && app.store.sync.session.is_none();
+    let mut center_col = col()
+        .key("center-column")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(tokens.canvas)
+        .child(header_el);
+    if is_empty_task {
+        center_col = center_col.child(el().grow(1.0)).child(composer_el).child(el().grow(1.25));
+    } else {
+        center_col = center_col.child(conv_el).child(composer_el);
+    }
+
+    let shell = row()
+        .key("main-shell")
+        .w_full()
+        .h_full()
+        .child(sidebar_el)
+        .child(resize_el)
+        .child(center_col);
+
+    // Always anchor FilePanel as a right-edge overlay drawer so sliding in/out causes 0 conversation reflow.
+    let file_panel_overlay = win_size.0 < 960.0;
+    let clamped_fp_w = if file_panel_overlay {
+        app.store.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
+    } else {
+        app.store.prefs.file_panel_width.min((win_size.0 - 420.0).max(280.0))
+    };
+    let mut root = el().key("root").w_full().h_full().fill(tokens.canvas).child(shell);
+
+    if app.file_panel.is_visible(file_panel_visible) {
+        let factor = app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
+        let panel = file_panel_view(
+            &app.store,
+            &tokens,
+            &kit,
+            &app.file_panel,
+            clamped_fp_w,
+            dispatch::handle_file_panel,
+        );
+        let drawer = apply_shadows(
+            panel
+                .offset(clamped_fp_w * (1.0 - factor), 0.0)
+                .offset_motion(rune::Spring::NONE)
+                .pixel_snap_offset(false),
+            &tokens.shadows.floating,
+        );
+        if file_panel_overlay && file_panel_visible {
+            root = root.child(
+                el().key("file-panel-backdrop")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(Color::BLACK.alpha(if app.is_dark() { 0.48 } else { 0.16 }))
+                    .on_press(|s: &mut DesktopApp| s.store.file_panel_hidden = true),
+            );
+        }
+        root = root.child(
+            el().key("file-panel-overlay-anchor")
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .child(drawer),
+        );
+    }
+
+    if app.store.prefs.sidebar_collapsed && !app.sidebar.is_animating() {
+        root = root.child(sidebar_fixed_toggle(&tokens, dispatch::handle_sidebar));
+    }
+
+    if right_rail_visible {
+        if app.store.prefs.background_open {
+            let bd = el()
+                .key("right-rail-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_press(|s: &mut DesktopApp| {
+                    if s.right_rail.compact_confirming {
+                        s.right_rail.compact_confirming = false;
+                    } else {
+                        s.store.prefs.background_open = false;
+                        dispatch::sync_right_rail_open(s);
+                        s.store.schedule_prefs_save(Instant::now());
+                    }
+                });
+            root = root.child(bd);
+        }
+        let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
+        let rail_max_w = crate::theme::INSPECTOR_WIDTH.min((win_size.0 - 32.0).max(200.0));
+        let rail_max_h = (win_size.1 - 68.0).max(200.0);
+        let rail = right_rail_view(
+            &app.store,
+            &tokens,
+            &kit,
+            &app.right_rail,
+            rail_max_w,
+            rail_max_h,
+            dispatch::handle_right_rail,
+        )
+        .origin(1.0, 0.0)
+        .scale(scale)
+        .opacity(opacity);
+        // `background-tasks.css`: position: absolute; top: 52px; right: 16px (HEADER_HEIGHT + 4.0 == 52.0).
+        root = root.child(
+            el().key("right-rail-anchor")
+                .pin(None, Some(HEADER_HEIGHT + 4.0 + dy), Some(16.0 - dx), None)
+                .child(rail),
+        );
+    }
+
+    if app.composer.is_capsule_visible()
+        && app.store.active_session_id().is_none()
+        && let Some((kind, pop)) =
+            composer::capsule_popover_view(&app.store, &tokens, &app.composer, dispatch::handle_composer)
+    {
+        let (opacity, dy, scale) = app.composer.capsule_motion();
+        let pop_w = app.composer.capsule_popover_size.map_or(116.0, |s| s[0]);
+        let (left, bottom) = if let Some(r) = app.composer.capsule_rect(kind) {
+            let centered = r[0] + r[2] * 0.5 - pop_w * 0.5;
+            let l = centered.clamp(8.0, (win_size.0 - pop_w - 8.0).max(8.0));
+            let b = (win_size.1 - r[1] + 8.0).max(8.0);
+            (l, b)
+        } else {
+            let sidebar_w = if app.store.prefs.sidebar_collapsed {
+                0.0
+            } else {
+                crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
+            };
+            (sidebar_w + 34.0, (win_size.1 * 0.5).max(120.0))
+        };
+        if app.composer.open_capsule.is_some() {
+            let bd = el()
+                .key("capsule-popover-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_press(|s: &mut DesktopApp, tx: &mut Tx| {
+                    let hit = tx.press_point().and_then(|pt| {
+                        s.composer.capsule_rects.iter().find_map(|(k, r)| {
+                            let inside = pt.window_x >= r[0]
+                                && pt.window_x <= r[0] + r[2]
+                                && pt.window_y >= r[1]
+                                && pt.window_y <= r[1] + r[3];
+                            inside.then_some(*k)
+                        })
+                    });
+                    if let Some(target) = hit {
+                        dispatch::handle_composer(s, composer::ComposerAction::ToggleCapsulePopover(target));
+                    } else {
+                        s.composer.set_capsule_open(None);
+                    }
+                });
+            root = root.child(bd);
+        }
+        root = root.child(
+            el().key("capsule-popover-anchor")
+                .pin(Some(left), None, None, Some((bottom - dy).max(0.0)))
+                .child(pop.origin(0.5, 1.0).scale(scale).opacity(opacity)),
+        );
+    }
+
+    if app.model_picker.is_visible() {
+        let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
+        let catalog = app.model_catalog();
+        let sel = app.current_selection();
+        let disabled = app.store.active_session_id().is_some_and(|_| {
+            app.store
+                .sync
+                .session
+                .as_ref()
+                .is_some_and(|s| s.runtime.phase != protocol::SessionPhase::Idle)
+        });
+        let (opacity, dy, scale) = app.model_picker.popover_motion();
+        let popover = model_picker_popover(
+            catalog,
+            sel.as_ref(),
+            disabled,
+            sky,
+            &tokens,
+            &app.model_picker,
+            |s: &mut DesktopApp| &mut s.model_picker,
+            dispatch::handle_model_picker,
+        )
+        .origin(1.0, 1.0)
+        .scale(scale)
+        .opacity(opacity);
+        if app.model_picker.open {
+            let backdrop = el()
+                .key("model-picker-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_press(|s: &mut DesktopApp| {
+                    s.model_picker.set_open(false);
+                    s.composer.model_picker_open = false;
+                });
+            root = root.child(backdrop);
+        }
+        // `ModelPicker.tsx`: width = min(measured, innerWidth - 16);
+        // left = clamp(rect.right - width, 8, innerWidth - width - 8); bottom = innerHeight - rect.top + 8.
+        let pop_w = app.model_picker.popover_size.map_or(crate::theme::MODEL_PICKER_WIDTH, |s| s[0]);
+        let width = pop_w.min((win_size.0 - 16.0).max(0.0));
+        let (left, bottom) = if let Some(trig) = app.composer.model_trigger_rect {
+            let l = (trig[0] + trig[2] - width).clamp(8.0, (win_size.0 - width - 8.0).max(8.0));
+            let b = (win_size.1 - trig[1] + 8.0).max(8.0);
+            (l, b)
+        } else {
+            let sidebar_w = if app.store.prefs.sidebar_collapsed {
+                0.0
+            } else {
+                crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
+            };
+            let main_w = (win_size.0 - sidebar_w).max(400.0);
+            let composer_w = (main_w - 48.0).min(crate::theme::CONVERSATION_MAX_WIDTH);
+            let right = ((main_w - composer_w) * 0.5 + 14.0).max(8.0);
+            let b = if is_empty_task {
+                (win_size.1 * 0.42).max(112.0)
+            } else {
+                106.0
+            };
+            ((win_size.0 - right - width).max(8.0), b)
+        };
+        root = root.child(
+            el().key("model-picker-anchor")
+                .pin(Some(left), None, None, Some((bottom - dy).max(0.0)))
+                .child(popover),
+        );
+    }
+
+    if let Some(toolbar) = selection_toolbar_view(
+        &app.store,
+        &tokens,
+        &kit,
+        &app.math,
+        &app.annotations,
+        win_size,
+        &selection_rects,
+        dispatch::handle_annotations,
+        |s: &mut DesktopApp| &mut s.annotations.comment,
+    ) {
+        root = root.child(toolbar);
+    }
+
+    if let Some(ctx_menu) = sidebar_context_menu(&tokens, &app.sidebar, win_size, dispatch::handle_sidebar) {
+        root = root.child(ctx_menu);
+    }
+    if let Some(h_menu) =
+        header_actions_menu(&app.store, &tokens, &app.header, win_size, dispatch::handle_header)
+    {
+        root = root.child(h_menu);
+    }
+
+    if let Some(lightbox) = diagram_viewer_view(
+        &app.store,
+        &tokens,
+        &kit,
+        &app.math,
+        &app.diagram_viewer,
+        win_size,
+        &selection_rects,
+        dispatch::handle_diagram,
+    ) {
+        root = root.child(lightbox);
+    }
+
+    if app.store.settings_modal.open {
+        let modal = settings_modal_view(
+            &app.store,
+            &tokens,
+            &kit,
+            &app.settings,
+            win_size,
+            dispatch::handle_settings,
+            |s: &mut DesktopApp| &mut s.settings,
+        );
+        root = root.child(modal);
+    }
+
+    if let Some(lb) = app.image_lightbox.as_ref() {
+        root = root.child(image_lightbox_view(lb, app.dialog_enter.progress(), win_size, &tokens));
+    }
+
+    if let Some(dlg) = app.rename_dialog.as_ref() {
+        let pending = app.pending_rename_sid.as_deref() == Some(dlg.session_id.as_str());
+        root = root.child(rename_session_dialog(
+            dlg,
+            pending,
+            app.rename_dialog_error.as_deref(),
+            app.dialog_enter.progress(),
+            win_size,
+            &tokens,
+        ));
+    }
+    if let Some(dlg) = app.delete_dialog.as_ref() {
+        let pending = app.pending_delete_sid.as_deref() == Some(dlg.session_id.as_str());
+        let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
+        root = root.child(confirm_dialog_view(
+            "删除任务",
+            &msg,
+            "删除",
+            true,
+            pending,
+            app.delete_dialog_error.as_deref(),
+            app.dialog_enter.progress(),
+            win_size,
+            &tokens,
+            |s: &mut DesktopApp| {
+                s.delete_dialog = None;
+                s.pending_delete_sid = None;
+                s.delete_dialog_error = None;
+            },
+            |s: &mut DesktopApp| {
+                if let Some(d) = s.delete_dialog.as_ref()
+                    && s.pending_delete_sid.is_none()
+                    && let Some(bridge) = s.bridge.as_ref()
+                {
+                    let sid = d.session_id.clone();
+                    s.pending_delete_sid = Some(sid.clone());
+                    s.delete_dialog_error = None;
+                    s.store.begin_pending("session.delete", &crate::state::origin_delete_session(&sid));
+                    bridge.delete_session(sid);
+                }
+            },
+        ));
+    }
+    if let Some(ws) = app.remove_workspace_dialog.as_ref() {
+        let pending = app.pending_remove_ws.as_deref() == Some(ws.root.as_str());
+        let msg =
+            format!("从列表中移除项目“{}”？磁盘文件不会被删除。", crate::state::copy::workspace_name(ws));
+        root = root.child(confirm_dialog_view(
+            "移除项目",
+            &msg,
+            "移除",
+            true,
+            pending,
+            app.remove_ws_dialog_error.as_deref(),
+            app.dialog_enter.progress(),
+            win_size,
+            &tokens,
+            |s: &mut DesktopApp| {
+                s.remove_workspace_dialog = None;
+                s.pending_remove_ws = None;
+                s.remove_ws_dialog_error = None;
+            },
+            |s: &mut DesktopApp| {
+                if let Some(w) = s.remove_workspace_dialog.as_ref()
+                    && s.pending_remove_ws.is_none()
+                    && let Some(bridge) = s.bridge.as_ref()
+                {
+                    let root = w.root.clone();
+                    s.pending_remove_ws = Some(root.clone());
+                    s.remove_ws_dialog_error = None;
+                    s.store.begin_pending("workspace.remove", &crate::state::origin_remove_workspace(&root));
+                    bridge.remove_workspace(root);
+                }
+            },
+        ));
+    }
+
+    for overlay in status_banner_and_toasts(app, &tokens) {
+        root = root.child(overlay);
+    }
+
+    root
+}

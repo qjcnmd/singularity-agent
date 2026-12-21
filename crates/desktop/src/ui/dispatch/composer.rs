@@ -1,0 +1,519 @@
+//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
+
+use std::time::Instant;
+
+use protocol::{HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
+use rune::TextEdit;
+
+use crate::state::annotations::AnnotationJumpTarget;
+use crate::state::drafts::{InputTriggerKind, input_trigger};
+use crate::state::models::selected_model;
+use crate::state::workspace::workspace_key;
+
+use super::DesktopApp;
+
+use super::{
+    AnnotationsAction, ComposerAction, ConversationAction, DiagramViewerAction, ModelPickerAction,
+    QuestionCardEvent, SettingsSection, SidebarAction, active_composer_trigger, apply_annotations_action,
+    apply_conversation_action, apply_diagram_action, ensure_data_loaded, handle_sidebar,
+    insert_trigger_candidate, open_settings_section, refresh_composer_candidates, sync_after_state_change,
+};
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "flat sequential event/action router kept together for readability"
+)]
+pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
+    let now = Instant::now();
+    match action {
+        ComposerAction::DraftChanged => {
+            let text = app.composer.input.text.clone();
+            app.store.set_draft_text(text, now);
+            app.composer.suggestions_open = active_composer_trigger(&app.composer).is_some();
+            app.composer.suggestion_index = 0;
+            refresh_composer_candidates(app);
+            sync_picker_effort(app, true);
+            if let Some(trig) = active_composer_trigger(&app.composer)
+                && trig.kind == InputTriggerKind::Skill
+                && let (Some(ws), Some(bridge)) =
+                    (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
+                && !bridge.is_offline()
+                && app.store.skills.get(&ws, now).is_none()
+            {
+                bridge.list_skills(ws, false);
+            }
+        }
+        ComposerAction::Submit => {
+            let text = app.composer.input.text.clone();
+            app.store.set_draft_text(text, now);
+            if let Some(bridge) = app.bridge.as_ref()
+                && app.store.submit_draft(bridge, now)
+            {
+                app.composer.input = TextEdit::new("");
+                app.composer.suggestions_open = false;
+                app.composer.suggestion_index = 0;
+            }
+        }
+        ComposerAction::Abort => {
+            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
+                bridge.abort_session(sid.to_owned());
+            }
+        }
+        ComposerAction::Attach => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                bridge.pick_files();
+            }
+        }
+        ComposerAction::DropFiles(paths) => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                for p in paths {
+                    bridge.read_attachment_image_async(p);
+                }
+            }
+        }
+        ComposerAction::PasteImagePng { png, width: _, height: _ } => {
+            let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));
+            let upload = ImageUpload {
+                name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
+                data_url: data_url.clone(),
+            };
+            if let Some(key) = app.store.draft_key().map(str::to_owned) {
+                let mut draft = app.store.drafts.get(&key).clone();
+                draft.images.push(upload);
+                app.store.drafts.set(&key, draft, now);
+            }
+            if let Some(bridge) = app.bridge.as_ref() {
+                let dk = format!("draft:{data_url}");
+                app.pending_decode_keys.insert(dk.clone());
+                bridge.decode_data_url_image_async(dk, data_url, 256);
+            }
+        }
+        ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
+        ComposerAction::OpenImage { name, data_url } => {
+            let pixels = app.composer.decoded_images.get(&data_url).cloned();
+            if pixels.is_none()
+                && let Some(bridge) = app.bridge.as_ref()
+            {
+                let dk = format!("draft:{data_url}");
+                if app.pending_decode_keys.insert(dk.clone()) {
+                    bridge.decode_data_url_image_async(dk, data_url.clone(), 1600);
+                }
+            }
+            app.dialog_enter.restart();
+            app.image_lightbox = Some(super::ImageLightboxState {
+                key: data_url,
+                name,
+                dimensions: None,
+                pixels,
+            });
+        }
+        ComposerAction::RetrySkills => {
+            if let (Some(ws), Some(bridge)) =
+                (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.skills_errors.remove(&workspace_key(&ws));
+                bridge.list_skills(ws, true);
+            }
+        }
+        ComposerAction::RetryContextPreview => {
+            if let (Some(ws), Some(bridge)) =
+                (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.context_preview_errors.remove(&workspace_key(&ws));
+                bridge.context_preview(ws);
+            }
+        }
+        ComposerAction::RemoveImage(idx) => {
+            if let Some(key) = app.store.draft_key().map(str::to_owned) {
+                let mut draft = app.store.drafts.get(&key).clone();
+                if idx < draft.images.len() {
+                    draft.images.remove(idx);
+                    app.store.drafts.set(&key, draft, now);
+                }
+            }
+        }
+        ComposerAction::RemoveFile(idx) => {
+            if let Some(key) = app.store.draft_key().map(str::to_owned) {
+                let mut draft = app.store.drafts.get(&key).clone();
+                if idx < draft.files.len() {
+                    draft.files.remove(idx);
+                    app.store.drafts.set(&key, draft, now);
+                }
+            }
+        }
+        ComposerAction::ToggleAnnotationsTray => {
+            app.composer.annotations_expanded = !app.composer.annotations_expanded;
+        }
+        ComposerAction::ClearAnnotations => {
+            if let Some(key) = app.store.draft_key().map(str::to_owned) {
+                let mut draft = app.store.drafts.get(&key).clone();
+                draft.annotations.clear();
+                app.store.drafts.set(&key, draft, now);
+            }
+        }
+        ComposerAction::JumpToAnnotation(id) => {
+            handle_annotations(
+                app,
+                AnnotationsAction::JumpTo(AnnotationJumpTarget::Draft { annotation_id: id }),
+            );
+        }
+        ComposerAction::RemoveAnnotation(id) => {
+            app.store.remove_annotation(&id, now);
+        }
+        ComposerAction::SelectSkillCandidate { name, start, end } => {
+            insert_trigger_candidate(&mut app.composer.input, start, end, &format!("/{name} "));
+            app.store.set_draft_text(app.composer.input.text.clone(), now);
+            app.composer.suggestions_open = false;
+        }
+        ComposerAction::SelectFileCandidate { path, start, end } => {
+            insert_trigger_candidate(&mut app.composer.input, start, end, &format!("@{path} "));
+            app.store.set_draft_text(app.composer.input.text.clone(), now);
+            app.composer.suggestions_open = false;
+        }
+        ComposerAction::MoveSuggestion(delta) => {
+            let count = app.composer.skill_candidates.len().max(app.composer.file_candidates.len());
+            if count > 0 {
+                let next = (app.composer.suggestion_index as isize + delta).rem_euclid(count as isize);
+                app.composer.suggestion_index = next as usize;
+            }
+        }
+        ComposerAction::AcceptActiveSuggestion => {
+            if let Some(trig) = input_trigger(&app.composer.input.text, app.composer.input.focus) {
+                match trig.kind {
+                    InputTriggerKind::Skill => {
+                        if let Some(skill) = app.composer.skill_candidates.get(app.composer.suggestion_index)
+                        {
+                            let name = skill.name.clone();
+                            handle_composer(
+                                app,
+                                ComposerAction::SelectSkillCandidate {
+                                    name,
+                                    start: trig.start,
+                                    end: trig.end,
+                                },
+                            );
+                        }
+                    }
+                    InputTriggerKind::File => {
+                        if let Some(path) = app.composer.file_candidates.get(app.composer.suggestion_index) {
+                            let path = path.clone();
+                            handle_composer(
+                                app,
+                                ComposerAction::SelectFileCandidate {
+                                    path,
+                                    start: trig.start,
+                                    end: trig.end,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ComposerAction::DismissSuggestions => app.composer.suggestions_open = false,
+        ComposerAction::ToggleModelPicker => {
+            let next = !app.model_picker.open;
+            app.model_picker.set_open(next);
+            app.composer.model_picker_open = next;
+            if next {
+                app.composer.set_capsule_open(None);
+                sync_picker_effort(app, true);
+            }
+        }
+        ComposerAction::ToggleCapsulePopover(p) => {
+            let next = if app.composer.open_capsule == Some(p) {
+                None
+            } else {
+                Some(p)
+            };
+            app.composer.set_capsule_open(next);
+            if next.is_some() {
+                app.model_picker.set_open(false);
+                app.composer.model_picker_open = false;
+            }
+        }
+        ComposerAction::CloseCapsulePopover => app.composer.set_capsule_open(None),
+        ComposerAction::SelectWorkspace(root) => {
+            app.composer.set_capsule_open(None);
+            app.store.new_task(Some(root), app.bridge.as_ref());
+            sync_after_state_change(app);
+            ensure_data_loaded(app);
+        }
+        ComposerAction::AddWorkspace => {
+            app.composer.set_capsule_open(None);
+            handle_sidebar(app, SidebarAction::AddWorkspace);
+        }
+        ComposerAction::ToggleContextModule { module_id, enabled } => {
+            let disabled = &mut app.store.prefs.disabled_modules;
+            if enabled {
+                disabled.retain(|id| id != &module_id);
+            } else if !disabled.contains(&module_id) {
+                disabled.push(module_id.clone());
+            }
+            app.composer.record_capsule_toggle(&module_id, enabled);
+            app.store.schedule_prefs_save(now);
+        }
+        ComposerAction::ModelTriggerLayout(rect) => {
+            if !rect_close(app.composer.model_trigger_rect, rect) {
+                app.composer.model_trigger_rect = Some(rect);
+            }
+        }
+        ComposerAction::CapsuleLayout { capsule, rect } => {
+            let prev = app.composer.capsule_rect(capsule);
+            if !rect_close(prev, rect) {
+                if let Some((_, slot)) = app.composer.capsule_rects.iter_mut().find(|(k, _)| *k == capsule) {
+                    *slot = rect;
+                } else {
+                    app.composer.capsule_rects.push((capsule, rect));
+                }
+            }
+        }
+        ComposerAction::CapsulePopoverSize(size) => {
+            let changed = app
+                .composer
+                .capsule_popover_size
+                .is_none_or(|p| (p[0] - size[0]).abs() > 0.5 || (p[1] - size[1]).abs() > 0.5);
+            if changed {
+                app.composer.capsule_popover_size = Some(size);
+            }
+        }
+    }
+}
+
+pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
+    let now = Instant::now();
+    match action {
+        ConversationAction::OpenDiagram { source } => {
+            apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
+        }
+        ConversationAction::OpenImage { session_id, image } => {
+            let sess_key = format!("{session_id}\0{}", image.id);
+            let pixels = app.session_images_pixels.get(&sess_key).cloned();
+            if pixels.is_none()
+                && let Some(bridge) = app.bridge.as_ref()
+            {
+                if let Some(data_url) = app.store.session_images.get(&(session_id.clone(), image.id.clone()))
+                {
+                    let dk = format!("sess:{sess_key}");
+                    if app.pending_decode_keys.insert(dk.clone()) {
+                        bridge.decode_data_url_image_async(dk, data_url.clone(), 1600);
+                    }
+                } else {
+                    bridge.session_image_read(session_id, image.id.clone());
+                }
+            }
+            app.dialog_enter.restart();
+            app.image_lightbox = Some(super::ImageLightboxState {
+                key: sess_key,
+                name: image.name,
+                dimensions: Some((image.width, image.height)),
+                pixels,
+            });
+        }
+        ConversationAction::CopyDiffText { key, text } => {
+            app.pending_copy = Some(text);
+            app.conversation.copied_key = Some(key);
+            app.conversation.copied_expires_at = None;
+        }
+        ConversationAction::OpenExternalUrl { url } => {
+            app.pending_open_urls.push(url);
+        }
+        ConversationAction::SwitchBranch { session_id, entry_id } => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                app.store.switch_branch(session_id, entry_id, bridge);
+            }
+        }
+        ConversationAction::SubmitEditMessage { message_id, text } => {
+            if app.conversation.inline_edit_submitting {
+                return;
+            }
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                // Preserve original attachments and annotations on rewind (`appStore.ts:210-217`).
+                let (orig_files, orig_anns, keep_ids) = app
+                    .store
+                    .sync
+                    .session
+                    .as_ref()
+                    .and_then(|s| {
+                        s.facts.iter().flat_map(|t| t.items.iter()).find_map(|item| match item {
+                            HistoryItem::Message { id, files, annotations, images, .. }
+                                if id == &message_id =>
+                            {
+                                Some((
+                                    files.clone(),
+                                    annotations.clone(),
+                                    images.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+                                ))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                app.conversation.inline_edit_submitting = true;
+                app.conversation.inline_edit_error = None;
+                app.store.rewind_session(
+                    SessionRewindParams {
+                        session_id: sid,
+                        message_id,
+                        message: MessageInput {
+                            text,
+                            images: Vec::new(),
+                            files: orig_files,
+                            annotations: orig_anns,
+                        },
+                        keep_image_ids: keep_ids,
+                    },
+                    bridge,
+                );
+            }
+        }
+        ConversationAction::RetrySession => {
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                bridge.read_session(sid, None);
+            }
+        }
+        ConversationAction::Question(ev) => {
+            if let Some(answers) = crate::ui::conversation::apply_question_event(
+                &mut app.store,
+                &mut app.conversation,
+                ev.clone(),
+            ) && let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                let (QuestionCardEvent::Skip { item_id, .. } | QuestionCardEvent::Submit { item_id }) = ev
+                else {
+                    return;
+                };
+                bridge.answer_question(sid, item_id, answers);
+            }
+        }
+        ConversationAction::Annotation(ann) => {
+            handle_annotations(app, ann);
+        }
+        other => {
+            apply_conversation_action(
+                &mut app.store,
+                &mut app.conversation,
+                &mut app.annotations,
+                other,
+                now,
+            );
+            ensure_data_loaded(app);
+        }
+    }
+}
+
+pub fn handle_annotations(app: &mut DesktopApp, action: AnnotationsAction) {
+    let now = Instant::now();
+    match &action {
+        AnnotationsAction::OpenCreate | AnnotationsAction::OpenEdit { .. } => {
+            if let Some(rect) = app.last_selection_rect.get() {
+                app.annotations.anchor_rect = Some(rect);
+            }
+        }
+        AnnotationsAction::CopySelection => {
+            if let Some(sel) = app.annotations.selected_text.clone() {
+                app.pending_copy = Some(sel);
+            }
+        }
+        _ => {}
+    }
+    apply_annotations_action(&mut app.store, &mut app.annotations, action, now);
+}
+
+pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {
+    apply_diagram_action(&mut app.diagram_viewer, action);
+}
+
+pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
+    match action {
+        ModelPickerAction::SelectModel { provider_id, model_id } => {
+            let effort = app
+                .model_catalog()
+                .and_then(|c| c.providers.iter().find(|p| p.provider_id == provider_id))
+                .and_then(|p| p.models.iter().find(|m| m.model_id == model_id))
+                .and_then(|m| m.reasoning_variants.as_ref())
+                .and_then(|vs| {
+                    let prev = app.current_selection().and_then(|s| s.reasoning);
+                    prev.filter(|p| vs.contains(p))
+                        .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
+                        .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
+                        .or_else(|| vs.first().cloned())
+                });
+            let next = ModelSelection {
+                provider: provider_id,
+                model: model_id,
+                reasoning: effort,
+            };
+            apply_model_selection(app, next);
+        }
+        ModelPickerAction::SetEffort(effort) => {
+            if let Some(mut sel) = app.current_selection() {
+                sel.reasoning = Some(effort);
+                apply_model_selection(app, sel);
+            }
+        }
+        ModelPickerAction::ToggleEffort => {
+            if let Some(mut sel) = app.current_selection() {
+                sel.reasoning = Some(match sel.reasoning.as_deref() {
+                    Some("off") => "on".to_owned(),
+                    _ => "off".to_owned(),
+                });
+                apply_model_selection(app, sel);
+            }
+        }
+        ModelPickerAction::Close => {
+            app.model_picker.set_open(false);
+            app.composer.model_picker_open = false;
+        }
+        ModelPickerAction::OpenSettingsModels => {
+            app.model_picker.set_open(false);
+            app.composer.model_picker_open = false;
+            open_settings_section(app, SettingsSection::Models);
+        }
+        ModelPickerAction::PopoverSize(size) => {
+            let changed = app
+                .model_picker
+                .popover_size
+                .is_none_or(|p| (p[0] - size[0]).abs() > 0.5 || (p[1] - size[1]).abs() > 0.5);
+            if changed {
+                app.model_picker.popover_size = Some(size);
+            }
+        }
+    }
+}
+
+pub(crate) fn rect_close(prev: Option<[f32; 4]>, next: [f32; 4]) -> bool {
+    prev.is_some_and(|p| (0..4).all(|i| (p[i] - next[i]).abs() <= 0.5))
+}
+
+pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
+    let sel = app.current_selection();
+    let update = selected_model(app.model_catalog(), sel.as_ref()).map(|cur| {
+        let variants = crate::state::models::sort_reasoning_variants(cur.model.reasoning_variants.as_deref());
+        let idx = cur.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
+        (variants.len(), idx, cur.effort.map(str::to_owned))
+    });
+    if let Some((len, idx, label)) = update {
+        app.model_picker.effort.sync_target(len, idx, instant);
+        app.model_picker.effort.sync_label(label.as_deref());
+    }
+}
+
+fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
+    app.store.prefs.last_model_selection = Some(selection.clone());
+    if let (Some(sid), Some(bridge)) = (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+    {
+        if !bridge.is_offline() {
+            bridge.update_session_settings(sid, selection);
+        }
+    } else if let Some(b) = app.bridge.as_ref() {
+        b.save_prefs(app.store.prefs.to_json());
+    }
+    sync_picker_effort(app, false);
+    app.store.schedule_prefs_save(Instant::now());
+}

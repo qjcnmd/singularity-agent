@@ -15,10 +15,6 @@ workspace = true
 name = "singularity"
 path = "src/main.rs"
 
-[[bin]]
-name = "singularity-desktop"
-path = "src/gui_main.rs"
-
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -37,14 +33,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22"
-interprocess = { version = "2.4", features = ["tokio"] }
 open = { version = "5", features = ["shellexecute-on-windows"] }
-rfd = { version = "0.18", default-features = false }
-sha2 = "0.11"
-tauri = { version = "2.13", default-features = false, features = ["wry", "compression", "common-controls-v6", "tray-icon"] }
-
-[target.'cfg(windows)'.build-dependencies]
-tauri-build = "2.8"
 
 [dev-dependencies]
 rusqlite.workspace = true

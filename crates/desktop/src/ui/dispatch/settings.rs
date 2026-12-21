@@ -1,0 +1,448 @@
+//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
+
+use std::time::Instant;
+
+use protocol::{McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderConfigurationInput};
+use rune::TextEdit;
+
+use crate::state::SettingsTab;
+use crate::state::models::parse_capacity;
+use crate::state::workspace::{normalize_path, workspace_key};
+use crate::state::{ORIGIN_WEB_SEARCH, origin_remove_provider, origin_save_provider};
+
+use super::DesktopApp;
+
+use super::{
+    McpTransportKind, SettingsAction, SettingsSection, ensure_data_loaded, fetch_settings_section,
+    rect_close, refresh_context_preview, settings_workspace, sync_instruction_draft,
+};
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "flat sequential event/action router kept together for readability"
+)]
+pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
+    match action {
+        SettingsAction::Close => {
+            app.settings.protocol_picker_open = false;
+            app.store.settings_modal.open = false;
+            refresh_context_preview(app);
+            ensure_data_loaded(app);
+        }
+        SettingsAction::SelectSection(section) => {
+            if app.settings.active_section != section {
+                app.settings.active_section = section;
+                app.settings.nav_slider.move_to(section.index() as f32 * 34.0);
+                app.settings.pane_enter.restart();
+            }
+            app.store.settings_modal.active_tab = section.to_store_tab();
+            fetch_settings_section(app, section);
+        }
+        SettingsAction::SetTheme(theme) => app.store.set_theme(theme, app.bridge.as_ref()),
+        SettingsAction::SetModelPickerStyle(style) => {
+            app.store.set_model_picker_style(style, app.bridge.as_ref());
+        }
+        SettingsAction::SetAccent(accent) => app.store.set_accent_color(accent, app.bridge.as_ref()),
+        SettingsAction::SetMessageFontSize(size) => {
+            let n = app.store.set_message_font_size(size, app.bridge.as_ref());
+            app.settings.last_synced_font_size = n;
+            app.settings.font_size_edit = TextEdit::new(crate::ui::settings::format_font_size(n));
+        }
+        SettingsAction::CommitFontSize => {
+            if let Ok(parsed) = app.settings.font_size_edit.text.trim().parse::<f32>() {
+                let n = app.store.set_message_font_size(parsed, app.bridge.as_ref());
+                app.settings.last_synced_font_size = n;
+                app.settings.font_size_edit = TextEdit::new(crate::ui::settings::format_font_size(n));
+            }
+        }
+        SettingsAction::SetStepsDefaultExpanded(expanded) => {
+            app.store.prefs.steps_default_expanded = expanded;
+            app.store.schedule_prefs_save(Instant::now());
+        }
+        SettingsAction::RefreshModels => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                bridge.read_models();
+            }
+        }
+        SettingsAction::OpenNewProvider => {
+            app.settings.protocol_picker_open = false;
+            app.settings.provider_editor = Some(crate::ui::settings::ProviderFormState::new_blank());
+        }
+        SettingsAction::ToggleProvider(id) => {
+            app.settings.protocol_picker_open = false;
+            if app
+                .settings
+                .provider_editor
+                .as_ref()
+                .is_some_and(|e| e.original_id.as_deref() == Some(id.as_str()))
+            {
+                app.settings.provider_editor = None;
+            } else if let Some(p) = app
+                .model_catalog()
+                .and_then(|c| c.providers.iter().find(|p| p.provider_id == id))
+                .cloned()
+            {
+                app.settings.provider_editor =
+                    Some(crate::ui::settings::ProviderFormState::from_provider(&p));
+            }
+        }
+        SettingsAction::CloseProviderEditor => {
+            app.settings.protocol_picker_open = false;
+            app.settings.provider_editor = None;
+        }
+        SettingsAction::SetProviderProtocol(proto) => {
+            if let Some(form) = app.settings.provider_editor.as_mut() {
+                form.protocol = proto;
+            }
+            app.settings.protocol_picker_open = false;
+        }
+        SettingsAction::ToggleProtocolPicker => {
+            app.settings.protocol_picker_open = !app.settings.protocol_picker_open;
+        }
+        SettingsAction::ProtocolTriggerLayout(rect) => {
+            if !rect_close(app.settings.protocol_trigger_rect, rect) {
+                app.settings.protocol_trigger_rect = Some(rect);
+            }
+        }
+        SettingsAction::DiscoverModels => {
+            if let (Some(form), Some(bridge)) = (app.settings.provider_editor.as_mut(), app.bridge.as_ref()) {
+                form.fetching = true;
+                form.failure = None;
+                let key = {
+                    let t = form.api_key.text.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                };
+                bridge.discover_models(
+                    form.provider_id.text.trim().to_owned(),
+                    form.protocol,
+                    form.base_url.text.trim().to_owned(),
+                    key,
+                );
+            }
+        }
+        SettingsAction::ToggleDiscoveredModel(id) => app.settings.toggle_discovered(&id),
+        SettingsAction::AdoptDiscoveredModels => app.settings.adopt_discovered(),
+        SettingsAction::CloseDiscoveredModels => {
+            app.settings.discovered_models = None;
+            app.settings.discovered_picked.clear();
+        }
+        SettingsAction::OpenNewModel => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.model_editor = Some(crate::ui::settings::ModelFormState::new_blank());
+        }
+        SettingsAction::EditModel(idx) => {
+            if let Some(m) = app.settings.provider_editor.as_ref().and_then(|f| f.models.get(idx)).cloned() {
+                app.settings.sub_dialog_enter.restart();
+                app.settings.model_editor = Some(crate::ui::settings::ModelFormState::from_model(idx, &m));
+            }
+        }
+        SettingsAction::ToggleModelReasoning(tier) => {
+            if let Some(m) = app.settings.model_editor.as_mut() {
+                if let Some(pos) = m.reasoning_variants.iter().position(|v| v == &tier) {
+                    m.reasoning_variants.remove(pos);
+                } else {
+                    m.reasoning_variants.push(tier);
+                }
+            }
+        }
+        SettingsAction::ConfirmModelEditor => {
+            if let (Some(m_form), Some(p_form)) =
+                (app.settings.model_editor.as_mut(), app.settings.provider_editor.as_mut())
+            {
+                let id = m_form.model_id.text.trim().to_owned();
+                if id.is_empty() {
+                    m_form.error = Some("请输入模型 ID。".to_owned());
+                    return;
+                }
+                let dup = p_form
+                    .models
+                    .iter()
+                    .enumerate()
+                    .any(|(i, m)| Some(i) != m_form.index && m.model_id == id);
+                if dup {
+                    m_form.error = Some(format!("模型 ID “{id}” 已存在。"));
+                    return;
+                }
+                let max_ctx = parse_capacity(&m_form.context_text.text);
+                let max_out = parse_capacity(&m_form.output_text.text);
+                if max_ctx.is_none() || max_out.is_none() {
+                    m_form.error = Some("请填写有效的上下文窗口与最大输出（例如 200K / 16K）。".to_owned());
+                    return;
+                }
+                if let (Some(c), Some(o)) = (max_ctx, max_out)
+                    && o >= c
+                {
+                    m_form.error = Some("最大输出须小于上下文窗口。".to_owned());
+                    return;
+                }
+                let cfg = ModelConfigurationInput {
+                    model_id: id,
+                    max_context_tokens: max_ctx,
+                    max_output_tokens: max_out,
+                    reasoning_variants: (!m_form.reasoning_variants.is_empty())
+                        .then_some(m_form.reasoning_variants.clone()),
+                };
+                let idx = m_form.index;
+                if let Some(idx) = idx
+                    && idx < p_form.models.len()
+                {
+                    p_form.models[idx] = cfg;
+                } else {
+                    p_form.models.push(cfg);
+                }
+                app.settings.model_editor = None;
+            }
+        }
+        SettingsAction::CloseModelEditor => app.settings.model_editor = None,
+        SettingsAction::RemoveModel(idx) => {
+            if let Some(p_form) = app.settings.provider_editor.as_mut()
+                && idx < p_form.models.len()
+            {
+                p_form.models.remove(idx);
+            }
+        }
+        SettingsAction::SaveProvider => {
+            let existing_ids: Vec<String> = app
+                .model_catalog()
+                .map(|c| c.providers.iter().map(|p| p.provider_id.clone()).collect())
+                .unwrap_or_default();
+            if let (Some(form), Some(bridge)) = (app.settings.provider_editor.as_mut(), app.bridge.as_ref()) {
+                let pid = form.provider_id.text.trim().to_owned();
+                if pid.is_empty() {
+                    form.failure = Some("请输入提供方 ID。".to_owned());
+                    return;
+                }
+                if form.is_new && existing_ids.iter().any(|x| x == &pid) {
+                    form.failure = Some(format!("提供方 ID “{pid}” 已存在。"));
+                    return;
+                }
+                if form.base_url.text.trim().is_empty() {
+                    form.failure = Some("请输入 API 地址。".to_owned());
+                    return;
+                }
+                form.failure = None;
+                let display_name = {
+                    let t = form.display_name.text.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                };
+                let provider = ProviderConfigurationInput {
+                    provider_id: pid.clone(),
+                    display_name,
+                    api_protocol: form.protocol,
+                    base_url: form.base_url.text.trim().to_owned(),
+                    models: form.models.clone(),
+                };
+                let key = {
+                    let t = form.api_key.text.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                };
+                app.store.begin_pending("model.saveProvider", &origin_save_provider(&pid));
+                bridge.save_provider(provider, key);
+            }
+        }
+        SettingsAction::RequestRemoveProvider(p) => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.provider_confirm_remove = Some(p);
+        }
+        SettingsAction::ConfirmRemoveProvider => {
+            if let (Some(p), Some(bridge)) =
+                (app.settings.provider_confirm_remove.as_ref(), app.bridge.as_ref())
+            {
+                app.store.begin_pending("model.removeProvider", &origin_remove_provider(&p.provider_id));
+                bridge.remove_provider(p.provider_id.clone());
+            }
+        }
+        SettingsAction::CancelRemoveProvider => app.settings.provider_confirm_remove = None,
+        SettingsAction::ToggleClearWebSearchKey => {
+            app.settings.web_search_clear_key = !app.settings.web_search_clear_key;
+        }
+        SettingsAction::SaveWebSearch => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                let key = if app.settings.web_search_clear_key {
+                    Some(String::new())
+                } else {
+                    let t = app.settings.web_search_key.text.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                };
+                app.store.begin_pending("model.saveWebSearch", ORIGIN_WEB_SEARCH);
+                bridge.save_web_search(app.settings.web_search_url.text.trim().to_owned(), key);
+            }
+        }
+        SettingsAction::ToggleMcpServer(id) => app.settings.toggle_mcp_expanded(&id),
+        SettingsAction::OpenNewMcp => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.mcp_editor = Some(crate::ui::settings::McpFormState::new_blank());
+        }
+        SettingsAction::EditMcp(input) => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.mcp_editor = Some(crate::ui::settings::McpFormState::from_server(&input));
+        }
+        SettingsAction::SetMcpTransportKind(kind) => {
+            if let Some(f) = app.settings.mcp_editor.as_mut() {
+                f.transport_kind = kind;
+            }
+        }
+        SettingsAction::SaveMcp => {
+            let ws_key = app.store.active_workspace().map(workspace_key);
+            let existing_ids: Vec<String> = app
+                .store
+                .mcp_servers
+                .get(&ws_key)
+                .map(|list| list.iter().map(|s| s.server.server_id.clone()).collect())
+                .unwrap_or_default();
+            if let (Some(form), Some(bridge)) = (app.settings.mcp_editor.as_ref(), app.bridge.as_ref()) {
+                let sid = form.server_id.text.trim().to_owned();
+                if sid.is_empty() {
+                    app.settings.mcp_error = Some("请输入 MCP 服务 ID。".to_owned());
+                    return;
+                }
+                if form.is_new && existing_ids.iter().any(|x| x == &sid) {
+                    app.settings.mcp_error = Some(format!("MCP 服务 ID “{sid}” 已存在。"));
+                    return;
+                }
+                let startup_timeout_sec: u64 = match form.startup_timeout.text.trim().parse() {
+                    Ok(v) if v > 0 => v,
+                    _ => {
+                        app.settings.mcp_error = Some("启动超时须为正整数秒。".to_owned());
+                        return;
+                    }
+                };
+                let tool_timeout_sec: u64 = match form.tool_timeout.text.trim().parse() {
+                    Ok(v) if v > 0 => v,
+                    _ => {
+                        app.settings.mcp_error = Some("工具超时须为正整数秒。".to_owned());
+                        return;
+                    }
+                };
+                let transport = match form.transport_kind {
+                    McpTransportKind::Stdio => {
+                        let args: Vec<String> = match serde_json::from_str(&form.args_json.text) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                app.settings.mcp_error = Some(format!("参数 JSON 无效：{e}"));
+                                return;
+                            }
+                        };
+                        let env = match serde_json::from_str(&form.env_json.text) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                app.settings.mcp_error = Some(format!("环境变量 JSON 无效：{e}"));
+                                return;
+                            }
+                        };
+                        McpTransportConfig::Stdio {
+                            command: form.command.text.trim().to_owned(),
+                            args,
+                            cwd: {
+                                let t = form.cwd.text.trim();
+                                (!t.is_empty()).then(|| t.to_owned())
+                            },
+                            env,
+                        }
+                    }
+                    McpTransportKind::Http => {
+                        let headers = match serde_json::from_str(&form.headers_json.text) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                app.settings.mcp_error = Some(format!("请求头 JSON 无效：{e}"));
+                                return;
+                            }
+                        };
+                        McpTransportConfig::Http {
+                            url: form.url.text.trim().to_owned(),
+                            headers,
+                        }
+                    }
+                };
+                app.settings.mcp_error = None;
+                let server = McpServerInput {
+                    server_id: sid,
+                    transport,
+                    startup_timeout_sec,
+                    tool_timeout_sec,
+                };
+                bridge.mcp_save(app.store.active_workspace().map(str::to_owned), server);
+            }
+        }
+        SettingsAction::CloseMcpEditor => {
+            app.settings.mcp_error = None;
+            app.settings.mcp_editor = None;
+        }
+        SettingsAction::RequestRemoveMcp(s) => {
+            app.settings.sub_dialog_enter.restart();
+            app.settings.mcp_confirm_remove = Some(s);
+        }
+        SettingsAction::ConfirmRemoveMcp => {
+            if let (Some(s), Some(bridge)) = (app.settings.mcp_confirm_remove.take(), app.bridge.as_ref()) {
+                bridge.mcp_remove(app.store.active_workspace().map(str::to_owned), s.server_id);
+            }
+        }
+        SettingsAction::CancelRemoveMcp => app.settings.mcp_confirm_remove = None,
+        SettingsAction::ReconnectMcp(id) => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                bridge.mcp_reconnect(app.store.active_workspace().map(str::to_owned), id);
+            }
+        }
+        SettingsAction::RetryLoadMcp => fetch_settings_section(app, SettingsSection::Mcp),
+        SettingsAction::RefreshSkills => {
+            if let (Some(ws), Some(bridge)) = (settings_workspace(app), app.bridge.as_ref()) {
+                app.settings.skill_loading = true;
+                app.settings.skill_error = None;
+                bridge.list_skills(ws, true);
+            }
+        }
+        SettingsAction::SelectSkill(skill) => {
+            app.settings.skill_detail_enter.restart();
+            if let (Some(ws), Some(bridge)) = (settings_workspace(app), app.bridge.as_ref())
+                && !bridge.is_offline()
+            {
+                bridge.read_text_file(ws, normalize_path(&skill.path));
+            }
+            app.settings.selected_skill = Some(skill);
+        }
+        SettingsAction::BackToSkills => app.settings.selected_skill = None,
+        SettingsAction::ToggleSkillSource => {
+            app.settings.skill_show_source = !app.settings.skill_show_source;
+        }
+        SettingsAction::RetrySkillDetail => {
+            if let (Some(skill), Some(ws), Some(bridge)) =
+                (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
+                && !bridge.is_offline()
+            {
+                let key = format!("{}\0{}", workspace_key(&ws), normalize_path(&skill.path));
+                app.store.failed_file_tabs.remove(&key);
+                bridge.read_text_file(ws, normalize_path(&skill.path));
+            }
+        }
+        SettingsAction::SelectInstructionsTarget(target) => {
+            app.settings.instructions_saved = false;
+            app.settings.instructions_error = None;
+            app.settings.instructions_target = target.clone();
+            app.settings.instructions_enter.restart();
+            sync_instruction_draft(app);
+            if let Some(bridge) = app.bridge.as_ref()
+                && !bridge.is_offline()
+            {
+                let inst_key = target.as_deref().map(workspace_key);
+                if !app.store.instructions.contains_key(&inst_key) {
+                    app.settings.instructions_loading = true;
+                }
+                bridge.read_instructions(target);
+            }
+        }
+        SettingsAction::SaveInstructions => {
+            let target = app.settings.instructions_target.clone();
+            let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "global".to_owned());
+            if let (Some(draft), Some(bridge)) =
+                (app.settings.instructions_drafts.get(&key), app.bridge.as_ref())
+            {
+                app.settings.instructions_saving = true;
+                app.settings.instructions_saved = false;
+                app.settings.instructions_saved_timer = 0.0;
+                bridge.save_instructions(target, draft.text.clone());
+            }
+        }
+        SettingsAction::RetryInstructions => fetch_settings_section(app, SettingsSection::Instructions),
+    }
+    let _ = SettingsTab::General;
+}

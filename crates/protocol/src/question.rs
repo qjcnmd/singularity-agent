@@ -9,7 +9,6 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserQuestionOption {
     pub label: String,
@@ -17,7 +16,6 @@ pub struct UserQuestionOption {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UserQuestion {
     pub id: String,
@@ -49,7 +47,6 @@ impl<'de> Deserialize<'de> for UserQuestion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PendingQuestion {
     pub item_id: String,
@@ -57,7 +54,6 @@ pub struct PendingQuestion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserQuestionAnswer {
     pub id: String,
@@ -68,7 +64,6 @@ pub struct UserQuestionAnswer {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuestionAnswerParams {
     pub session_id: String,

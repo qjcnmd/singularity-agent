@@ -1,0 +1,557 @@
+use std::collections::BTreeSet;
+
+use protocol::{
+    HistoryItem, HistoryMessageRole, PendingQuestion, SessionModelUsage, SessionOperation, SessionRuntime,
+    ThreadTurn, ToolStatus, TurnStatus,
+};
+
+use crate::state::copy::{
+    COMPACTION_FAILED, COMPACTION_RUNNING, COMPACTION_UNCHANGED, COMPACTION_UNFINISHED, INTERRUPTED_LABEL,
+    SESSION_FAILED_LABEL, format_token_count,
+};
+use crate::state::execution::has_error_item;
+use crate::state::tool_catalog::get_tool_spec;
+
+pub use crate::state::activity::{
+    ActivityIconKind, ActivitySummary, ToolDisplayView, plain_command_output, summarize_activity,
+    tool_display,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFileEdit {
+    pub path: String,
+    pub added: u32,
+    pub deleted: u32,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalStatus {
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActivityRowItem {
+    History(Box<HistoryItem>),
+    Terminal {
+        status: TerminalStatus,
+        text: String,
+        at: Option<String>,
+    },
+    Typing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityRow {
+    pub key: String,
+    pub item: ActivityRowItem,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimelineItem {
+    History(Box<HistoryItem>),
+    ActivityGroup { rows: Vec<ActivityRow> },
+    TurnChanges { edits: Vec<TurnFileEdit> },
+    Stats { at: String },
+    Question { request: PendingQuestion },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineRow {
+    pub key: String,
+    pub stable: bool,
+    pub item: TimelineItem,
+}
+
+enum RawContent {
+    History(Box<HistoryItem>),
+    Terminal {
+        status: TerminalStatus,
+        text: String,
+        at: Option<String>,
+    },
+    Typing,
+    TurnChanges {
+        edits: Vec<TurnFileEdit>,
+    },
+    Stats {
+        at: String,
+    },
+    Question {
+        request: PendingQuestion,
+    },
+}
+
+struct RawTimelineRow {
+    key: String,
+    stable: bool,
+    item: RawContent,
+}
+
+impl RawContent {
+    fn is_activity(&self) -> bool {
+        match self {
+            Self::History(item) => matches!(
+                item.as_ref(),
+                HistoryItem::Thinking { .. }
+                    | HistoryItem::Tool { .. }
+                    | HistoryItem::Compaction { .. }
+                    | HistoryItem::CompactionResult { .. }
+            ),
+            Self::Terminal { .. } | Self::Typing => true,
+            _ => false,
+        }
+    }
+
+    fn into_activity(self) -> Option<ActivityRowItem> {
+        match self {
+            Self::History(item) => Some(ActivityRowItem::History(item)),
+            Self::Terminal { status, text, at } => Some(ActivityRowItem::Terminal { status, text, at }),
+            Self::Typing => Some(ActivityRowItem::Typing),
+            _ => None,
+        }
+    }
+
+    fn into_timeline_item(self) -> TimelineItem {
+        match self {
+            Self::History(item) => TimelineItem::History(item),
+            Self::TurnChanges { edits } => TimelineItem::TurnChanges { edits },
+            Self::Stats { at } => TimelineItem::Stats { at },
+            Self::Question { request } => TimelineItem::Question { request },
+            Self::Terminal { status, text, at } => TimelineItem::ActivityGroup {
+                rows: vec![ActivityRow {
+                    key: "terminal".to_owned(),
+                    item: ActivityRowItem::Terminal { status, text, at },
+                }],
+            },
+            Self::Typing => TimelineItem::ActivityGroup {
+                rows: vec![ActivityRow {
+                    key: "typing".to_owned(),
+                    item: ActivityRowItem::Typing,
+                }],
+            },
+        }
+    }
+}
+
+pub fn build_timeline(turns: &[ThreadTurn], runtime: Option<&SessionRuntime>) -> Vec<TimelineRow> {
+    let failure_from_runtime = runtime.is_some_and(|r| r.failure.is_some());
+    let mut raw = build_history_rows(turns, failure_from_runtime);
+    let Some(runtime) = runtime else {
+        return group_activity_runs(raw);
+    };
+
+    if let Some(failure) = runtime.failure.as_ref()
+        && !turns.iter().any(|turn| has_error_item(turn, Some(&failure.error)))
+    {
+        let text = match failure.source {
+            SessionOperation::Compaction => format!("{COMPACTION_FAILED}：{}", failure.error.message),
+            SessionOperation::Turn => failure.error.message.clone(),
+        };
+        raw.push(RawTimelineRow {
+            key: "terminal:failed".to_owned(),
+            stable: false,
+            item: RawContent::Terminal {
+                status: TerminalStatus::Failed,
+                text,
+                at: None,
+            },
+        });
+    }
+
+    if let Some(question) = runtime.pending_question.as_ref()
+        && let Some(pos) = raw.iter().position(|row| {
+            matches!(&row.item, RawContent::History(item) if matches!(item.as_ref(), HistoryItem::Tool { id, .. } if id == &question.item_id))
+        })
+        && let Some(slot) = raw.get_mut(pos)
+    {
+        *slot = RawTimelineRow {
+            key: format!("question:{}", question.item_id),
+            stable: false,
+            item: RawContent::Question { request: question.clone() },
+        };
+    }
+
+    if !runtime.pending_messages.is_empty() {
+        let saved: BTreeSet<String> = raw
+            .iter()
+            .filter_map(|row| match &row.item {
+                RawContent::History(item) => match item.as_ref() {
+                    HistoryItem::Message { id, role: HistoryMessageRole::User, .. } => Some(id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for message in &runtime.pending_messages {
+            if saved.contains(&message.item_id) {
+                continue;
+            }
+            raw.push(RawTimelineRow {
+                key: format!("user:{}", message.item_id),
+                stable: false,
+                item: RawContent::History(Box::new(HistoryItem::Message {
+                    id: message.item_id.clone(),
+                    status: TurnStatus::Completed,
+                    role: HistoryMessageRole::User,
+                    text: message.text.clone(),
+                    branch: None,
+                    at: None,
+                    stats: None,
+                    images: message.images.clone(),
+                    files: message.files.clone(),
+                    annotations: message.annotations.clone(),
+                    skills: message.skills.clone(),
+                })),
+            });
+        }
+    }
+
+    group_activity_runs(raw)
+}
+
+fn build_history_rows(turns: &[ThreadTurn], failure_from_runtime: bool) -> Vec<RawTimelineRow> {
+    let mut result = Vec::new();
+    let last_index = turns.len().saturating_sub(1);
+    for (idx, turn) in turns.iter().enumerate() {
+        result.extend(turn_rows(turn, failure_from_runtime && idx == last_index));
+    }
+    result
+}
+
+fn turn_rows(turn: &ThreadTurn, failure_from_runtime: bool) -> Vec<RawTimelineRow> {
+    let mut items: Vec<HistoryItem> = Vec::new();
+    let mut turn_edits: Vec<TurnFileEdit> = Vec::new();
+    let mut prev_was_thinking = false;
+
+    for item in &turn.items {
+        if turn.status != TurnStatus::Running
+            && let Some(edit) = extract_tool_edit(item)
+        {
+            turn_edits.push(edit);
+        }
+        let is_thinking = matches!(item, HistoryItem::Thinking { .. });
+        if is_thinking
+            && prev_was_thinking
+            && let Some(HistoryItem::Thinking { status: prev_status, text: prev_text, .. }) = items.last_mut()
+            && let HistoryItem::Thinking { status, text, .. } = item
+        {
+            *prev_status = *status;
+            if !prev_text.is_empty() && !text.is_empty() {
+                prev_text.push_str("\n\n");
+                prev_text.push_str(text);
+            } else if prev_text.is_empty() {
+                *prev_text = text.clone();
+            }
+            continue;
+        }
+        prev_was_thinking = is_thinking;
+        if let HistoryItem::Message {
+            role: HistoryMessageRole::Assistant,
+            text,
+            images,
+            files,
+            status,
+            ..
+        } = item
+            && text.trim().is_empty()
+            && images.is_empty()
+            && files.is_empty()
+            && *status != TurnStatus::Failed
+        {
+            continue;
+        }
+        items.push(item.clone());
+    }
+
+    let has_turn_changes = !turn_edits.is_empty();
+    let last_step_index = items.iter().rposition(|item| {
+        !matches!(item, HistoryItem::Compaction { .. } | HistoryItem::CompactionResult { .. })
+    });
+    let last_assistant = last_step_index.and_then(|idx| items.get(idx)).and_then(|item| match item {
+        HistoryItem::Message {
+            role: HistoryMessageRole::Assistant,
+            at,
+            stats,
+            ..
+        } => Some((at.as_deref(), stats.as_ref())),
+        _ => None,
+    });
+    let has_turn_stats =
+        last_assistant.and_then(|(_, stats)| stats).is_some_and(SessionModelUsage::has_metrics)
+            || turn.stats.as_ref().is_some_and(SessionModelUsage::has_metrics);
+    let keep_inline = !has_turn_changes && last_assistant.and_then(|(at, _)| at).is_some();
+    let trailing_at =
+        last_assistant.and_then(|(at, _)| at).or(turn.finished_at.as_deref()).map(str::to_owned);
+    let has_trailing_end_time = turn.status != TurnStatus::Running
+        && !keep_inline
+        && trailing_at.is_some()
+        && (has_turn_stats || has_turn_changes || last_assistant.is_some());
+    let terminal_at = if keep_inline || has_trailing_end_time {
+        None
+    } else {
+        turn.finished_at.clone()
+    };
+
+    let working = items.iter().any(|item| {
+        matches!(
+            item,
+            HistoryItem::Message { status: TurnStatus::Running, .. }
+                | HistoryItem::Thinking { status: TurnStatus::Running, .. }
+                | HistoryItem::CompactionResult { status: TurnStatus::Running, .. }
+                | HistoryItem::Tool {
+                    status: ToolStatus::Running | ToolStatus::Pending,
+                    ..
+                }
+        )
+    });
+
+    let total_items = items.len();
+    let mut result = Vec::with_capacity(total_items + 2);
+    for (i, mut item) in items.into_iter().enumerate() {
+        if i + 1 < total_items
+            && let HistoryItem::Thinking { status: s @ TurnStatus::Running, .. } = &mut item
+        {
+            *s = TurnStatus::Completed;
+        }
+        let strip_end_time = last_step_index.is_some_and(|last| i < last) || has_turn_changes;
+        let stable = match &item {
+            HistoryItem::Message { status, .. }
+            | HistoryItem::Thinking { status, .. }
+            | HistoryItem::CompactionResult { status, .. } => *status != TurnStatus::Running,
+            HistoryItem::Tool { .. } | HistoryItem::Compaction { .. } => true,
+        };
+        let key = match &item {
+            HistoryItem::Compaction { id, .. } | HistoryItem::CompactionResult { id, .. } => {
+                format!("compaction:{id}")
+            }
+            HistoryItem::Message { id, role: HistoryMessageRole::User, .. } => format!("user:{id}"),
+            other => format!("content:{}:{}", turn.turn_id, other.id()),
+        };
+        if let HistoryItem::Message {
+            role: HistoryMessageRole::Assistant,
+            stats,
+            at,
+            ..
+        } = &mut item
+        {
+            *stats = None;
+            if strip_end_time {
+                *at = None;
+            }
+        }
+        result.push(RawTimelineRow {
+            key,
+            stable,
+            item: RawContent::History(Box::new(item)),
+        });
+    }
+
+    let split_at = last_step_index.map_or(0, |idx| idx + 1).min(result.len());
+    let trailing_compactions = result.split_off(split_at);
+
+    if turn.status == TurnStatus::Running && !working {
+        result.push(RawTimelineRow {
+            key: format!("content:{}:typing", turn.turn_id),
+            stable: false,
+            item: RawContent::Typing,
+        });
+    }
+    if turn.status == TurnStatus::Interrupted {
+        result.push(RawTimelineRow {
+            key: format!("content:{}:terminal", turn.turn_id),
+            stable: true,
+            item: RawContent::Terminal {
+                status: TerminalStatus::Interrupted,
+                text: INTERRUPTED_LABEL.to_owned(),
+                at: terminal_at.clone(),
+            },
+        });
+    }
+    if turn.status == TurnStatus::Failed
+        && !has_error_item(turn, turn.error.as_ref())
+        && (turn.error.is_some() || !failure_from_runtime)
+    {
+        result.push(RawTimelineRow {
+            key: format!("content:{}:terminal", turn.turn_id),
+            stable: true,
+            item: RawContent::Terminal {
+                status: TerminalStatus::Failed,
+                text: turn
+                    .error
+                    .as_ref()
+                    .map_or_else(|| SESSION_FAILED_LABEL.to_owned(), |e| e.message.clone()),
+                at: terminal_at,
+            },
+        });
+    }
+    if has_turn_changes {
+        result.push(RawTimelineRow {
+            key: format!("content:{}:changes", turn.turn_id),
+            stable: true,
+            item: RawContent::TurnChanges { edits: turn_edits },
+        });
+    }
+    if has_trailing_end_time && let Some(at) = trailing_at {
+        result.push(RawTimelineRow {
+            key: format!("content:{}:stats", turn.turn_id),
+            stable: true,
+            item: RawContent::Stats { at },
+        });
+    }
+    result.extend(trailing_compactions);
+    result
+}
+
+fn group_activity_runs(raw: Vec<RawTimelineRow>) -> Vec<TimelineRow> {
+    let mut grouped = Vec::new();
+    let mut iter = raw.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        if !first.item.is_activity() {
+            grouped.push(TimelineRow {
+                key: first.key,
+                stable: first.stable,
+                item: first.item.into_timeline_item(),
+            });
+            continue;
+        }
+        let group_key = format!("activity:{}", first.key);
+        let mut stable = first.stable;
+        let mut rows = Vec::new();
+        if let Some(item) = first.item.into_activity() {
+            rows.push(ActivityRow { key: first.key, item });
+        }
+        while iter.peek().is_some_and(|next| next.item.is_activity()) {
+            let Some(next) = iter.next() else {
+                break;
+            };
+            stable &= next.stable;
+            if let Some(item) = next.item.into_activity() {
+                rows.push(ActivityRow { key: next.key, item });
+            }
+        }
+        grouped.push(TimelineRow {
+            key: group_key,
+            stable,
+            item: TimelineItem::ActivityGroup { rows },
+        });
+    }
+    grouped
+}
+
+fn extract_tool_edit(item: &HistoryItem) -> Option<TurnFileEdit> {
+    let HistoryItem::Tool {
+        status: ToolStatus::Completed,
+        name,
+        args,
+        result: Some(res),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if res.is_error || !get_tool_spec(name).is_some_and(|spec| spec.diff_output) {
+        return None;
+    }
+    let path = args
+        .as_object()
+        .and_then(|obj| obj.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let added = res.diff_stats.map_or(0, |s| s.added);
+    let deleted = res.diff_stats.map_or(0, |s| s.deleted);
+    let created = res.file_created == Some(true);
+    if created || added != 0 || deleted != 0 {
+        Some(TurnFileEdit {
+            path: path.to_owned(),
+            added,
+            deleted,
+            created,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKey {
+    Ttft,
+    Tps,
+    Tokens,
+    Cache,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMetricItem {
+    pub key: MetricKey,
+    pub short_label: &'static str,
+    pub value: String,
+    pub title: &'static str,
+}
+
+pub fn session_metrics_items(stats: Option<&SessionModelUsage>) -> Vec<SessionMetricItem> {
+    let Some(stats) = stats.filter(|s| s.has_metrics()) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    if stats.ttft_requests > 0 {
+        let secs = stats.ttft_ms as f64 / stats.ttft_requests as f64 / 1_000.0;
+        items.push(SessionMetricItem {
+            key: MetricKey::Ttft,
+            short_label: "首",
+            value: format!("{secs:.1}s"),
+            title: "平均首 token 时间",
+        });
+    }
+    if stats.decode_ms > 0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "positive rounded decode rate fits u64"
+        )]
+        let tps = (stats.decode_tokens as f64 * 1_000.0 / stats.decode_ms as f64).round() as u64;
+        items.push(SessionMetricItem {
+            key: MetricKey::Tps,
+            short_label: "速",
+            value: format!("{tps}/s"),
+            title: "平均输出速度 (tok/s)",
+        });
+    }
+    if let Some(tokens) = stats.tokens {
+        items.push(SessionMetricItem {
+            key: MetricKey::Tokens,
+            short_label: "量",
+            value: format_token_count(tokens.total_tokens).to_ascii_lowercase(),
+            title: "会话总 token 用量",
+        });
+        if let Some(cached) = tokens.cached_input_tokens
+            && tokens.input_tokens > 0
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped cache hit ratio percentage"
+            )]
+            let pct = ((cached as f64 / tokens.input_tokens as f64) * 100.0).floor().clamp(0.0, 100.0) as u64;
+            items.push(SessionMetricItem {
+                key: MetricKey::Cache,
+                short_label: "缓",
+                value: format!("{pct}%"),
+                title: "缓存命中率",
+            });
+        }
+    }
+    items
+}
+
+pub fn compaction_result_text(status: TurnStatus, message: Option<&str>) -> String {
+    if let Some(msg) = message {
+        return msg.to_owned();
+    }
+    match status {
+        TurnStatus::Running => COMPACTION_RUNNING.to_owned(),
+        TurnStatus::Completed => COMPACTION_UNCHANGED.to_owned(),
+        TurnStatus::Interrupted | TurnStatus::Stopped => COMPACTION_UNFINISHED.to_owned(),
+        TurnStatus::Failed => COMPACTION_FAILED.to_owned(),
+    }
+}

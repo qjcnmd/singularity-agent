@@ -1,13 +1,12 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use protocol::{
     AppBootstrap, ChangedFile, ContextModule, McpServerInput, McpServerState, ModelCatalogResult,
     ModelSelection, ProviderApiProtocol, ProviderConfigurationInput, RemoveDraftsParams, RpcError,
     SaveDraftParams, SavePrefsParams, SessionChangedFilesParams, SessionFileDiffParams,
-    SessionFileDiffResult, SessionReadResult, SessionRewindParams, SessionSearchHit,
-    SessionSearchParams, SessionStartParams, SessionStartResult, SessionTextParams, SkillCatalog,
-    StreamEnvelope, TextDocument, UserQuestionAnswer, Workspace,
+    SessionFileDiffResult, SessionReadResult, SessionRewindParams, SessionSearchHit, SessionSearchParams,
+    SessionStartParams, SessionStartResult, SessionTextParams, SkillCatalog, StreamEnvelope, TextDocument,
+    UserQuestionAnswer, Workspace,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +35,12 @@ impl EmbeddedServer {
         logging::init(&home);
         tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "embedded backend starting");
         let (server, events) = startup::start(&home, startup::open_store(&home)?, interactive_ui);
-        Ok(Self { _data_lock: data_lock, server, events: Some(events), shutdown: CancellationToken::new() })
+        Ok(Self {
+            _data_lock: data_lock,
+            server,
+            events: Some(events),
+            shutdown: CancellationToken::new(),
+        })
     }
 
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<StreamEnvelope>> {
@@ -139,7 +143,11 @@ impl EmbeddedServer {
         .map_err(|e| RpcError::new(e.to_string()))?
     }
 
-    pub async fn switch_branch(&self, session_id: &str, entry_id: &str) -> Result<SessionReadResult, RpcError> {
+    pub async fn switch_branch(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<SessionReadResult, RpcError> {
         self.server.switch_branch(session_id, entry_id).await
     }
 
@@ -159,7 +167,11 @@ impl EmbeddedServer {
         self.server.stop_background_task(session_id, task_id).await
     }
 
-    pub async fn save_draft(&self, session_key: String, draft_json: serde_json::Value) -> Result<(), RpcError> {
+    pub async fn save_draft(
+        &self,
+        session_key: String,
+        draft_json: serde_json::Value,
+    ) -> Result<(), RpcError> {
         let server = Arc::clone(&self.server);
         tokio::task::spawn_blocking(move || server.save_draft(&SaveDraftParams { session_key, draft_json }))
             .await
@@ -278,15 +290,15 @@ impl EmbeddedServer {
 
 #[cfg(windows)]
 pub fn open_local_path(cwd: &str, path: &str) -> Result<(), String> {
-    crate::gui::open_path_blocking(cwd, path)
+    crate::local_ops::open_path_blocking(cwd, path)
 }
 
 #[cfg(windows)]
 pub fn reveal_local_path(cwd: &str, path: &str) -> Result<(), String> {
-    crate::gui::reveal_path_blocking(cwd, path)
+    crate::local_ops::reveal_path_blocking(cwd, path)
 }
 
 #[cfg(windows)]
-pub fn read_attachment_image(path: &Path) -> Result<Option<protocol::ImageUpload>, String> {
-    crate::gui::attachments::read_image(path)
+pub fn read_attachment_image(path: &std::path::Path) -> Result<Option<protocol::ImageUpload>, String> {
+    crate::local_ops::read_image(path)
 }
