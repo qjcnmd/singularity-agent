@@ -42,9 +42,11 @@ pwsh -File scripts/check.ps1 -Scope <rust|desktop|size|arch|all> [-Check]
 ## 3. 打包构建与发布
 
 ```powershell
-cargo build --release --locked -p desktop --bin singularity-desktop
+cargo build --profile release-fast --locked -p desktop --bin singularity-desktop # 日常快速 release 迭代
+cargo build --release --locked -p desktop --bin singularity-desktop              # 标准均衡 release
+cargo build --profile dist --locked -p desktop --bin singularity-desktop         # 最小体积发布包（fat LTO）
 $targetDirectory = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).target_directory
-Get-Item (Join-Path $targetDirectory 'release/singularity-desktop.exe')
+Get-Item (Join-Path $targetDirectory 'dist/singularity-desktop.exe')
 ```
 
 发布文件为原生单文件 `singularity-desktop.exe`（更新前先退出占锁实例；本机路径与构建缓存阈值见 `AGENTS.local.md`）。升级 `rune` / `rune-kit` 时手测行内/独立/矩阵公式、流程图/时序图/宽图、diff 选中复制与深浅色动效，并在系统“减少动态效果”下核查一次。

@@ -115,6 +115,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 [profile.release-fast]
 inherits = "release"
@@ -123,70 +124,75 @@ codegen-units = 16
 incremental = true
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
 panic = "abort"
 
-[profile.release.package.rmcp]
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+[profile.dist.package.rmcp]
 opt-level = "s"
 
-[profile.release.package.rusqlite]
+[profile.dist.package.rusqlite]
 opt-level = "s"
 
-[profile.release.package.libsqlite3-sys]
+[profile.dist.package.libsqlite3-sys]
 opt-level = "s"
 
-[profile.release.package.reqwest]
+[profile.dist.package.reqwest]
 opt-level = "s"
 
-[profile.release.package.rustls]
+[profile.dist.package.rustls]
 opt-level = "s"
 
-[profile.release.package.hyper]
+[profile.dist.package.hyper]
 opt-level = "s"
 
-[profile.release.package.hyper-util]
+[profile.dist.package.hyper-util]
 opt-level = "s"
 
-[profile.release.package.rquickjs-core]
+[profile.dist.package.rquickjs-core]
 opt-level = "s"
 
-[profile.release.package.rquickjs-sys]
+[profile.dist.package.rquickjs-sys]
 opt-level = "s"
 
-[profile.release.package.wasmi]
+[profile.dist.package.wasmi]
 opt-level = "s"
 
-[profile.release.package.wasmparser]
+[profile.dist.package.wasmparser]
 opt-level = "s"
 
-[profile.release.package.rune-highlights]
+[profile.dist.package.rune-highlights]
 opt-level = "s"
 
-[profile.release.package.rune-headless]
+[profile.dist.package.rune-headless]
 opt-level = "s"
 
-[profile.release.package.rune-devtools]
+[profile.dist.package.rune-devtools]
 opt-level = "s"
 
-[profile.release.package.rune-a11y]
+[profile.dist.package.rune-a11y]
 opt-level = "s"
 
-[profile.release.package.rune-cpu-boot]
+[profile.dist.package.rune-cpu-boot]
 opt-level = "s"
 
-[profile.release.package.rune-wgsl]
+[profile.dist.package.rune-wgsl]
 opt-level = "s"
 
-[profile.release.package.rune-shell]
+[profile.dist.package.rune-shell]
 opt-level = "s"
 
-[profile.release.package.serde_json]
+[profile.dist.package.serde_json]
 opt-level = "s"
 
-[profile.release.package.regex-automata]
+[profile.dist.package.regex-automata]
 opt-level = "s"
 
-[profile.release.package.regex-syntax]
+[profile.dist.package.regex-syntax]
 opt-level = "s"

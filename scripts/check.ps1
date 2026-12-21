@@ -565,7 +565,11 @@ try {
 
     if ($IsWindows -and $Scope -in @('desktop', 'all')) {
         Invoke-Step 'Build native desktop binary' {
-            cargo build -p desktop --bin singularity-desktop --locked
+            if ($Scope -eq 'all') {
+                cargo build --workspace --bin singularity-desktop --locked
+            } else {
+                cargo build -p desktop --bin singularity-desktop --locked
+            }
         }
     }
 
