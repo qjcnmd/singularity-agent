@@ -72,7 +72,6 @@ pub struct ConversationUi {
     pub hovered_code_key: Option<String>,
     pub editing_message_id: Option<String>,
     pub inline_edit: TextEdit,
-    pub inline_edit_submitting: bool,
     pub inline_edit_request_seq: Option<u64>,
     pub inline_edit_error: Option<String>,
     pub pending_focus_key: Option<String>,
@@ -112,7 +111,6 @@ impl Default for ConversationUi {
             hovered_code_key: None,
             editing_message_id: None,
             inline_edit: TextEdit::default(),
-            inline_edit_submitting: false,
             inline_edit_request_seq: None,
             inline_edit_error: None,
             pending_focus_key: None,
@@ -419,7 +417,6 @@ pub fn apply_conversation_action(
             edit.set_caret(len);
             ui.editing_message_id = Some(message_id);
             ui.inline_edit = edit;
-            ui.inline_edit_submitting = false;
             ui.inline_edit_request_seq = None;
             ui.inline_edit_error = None;
             ui.pending_focus_key = Some(focus_key);
@@ -427,7 +424,6 @@ pub fn apply_conversation_action(
         ConversationAction::CancelEditMessage => {
             ui.editing_message_id = None;
             ui.inline_edit = TextEdit::new("");
-            ui.inline_edit_submitting = false;
             ui.inline_edit_request_seq = None;
             ui.inline_edit_error = None;
             ui.pending_focus_key = None;

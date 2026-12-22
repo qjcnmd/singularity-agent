@@ -302,161 +302,192 @@ fn find_tool<'a>(tools: &'a [crate::McpTool], name: &str) -> &'a crate::McpTool 
     tools.iter().find(|tool| tool.name == name).expect("expected MCP tool")
 }
 
-#[tokio::test]
-async fn reconnect_validates_whole_server_contract_latches_drift_and_never_replays_mid_call() {
-    let tmp = TempDirGuard::new("mcp-contract");
-    let home = tmp.0.join("home");
-    let ws = tmp.0.join("ws");
-    std::fs::create_dir_all(&home).expect("create home");
-    std::fs::create_dir_all(&ws).expect("create ws");
+struct StatefulMcpHarness {
+    _tmp: TempDirGuard,
+    ws: std::path::PathBuf,
+    mode_file: std::path::PathBuf,
+    calls_file: std::path::PathBuf,
+    exited_file: std::path::PathBuf,
+    manager: crate::McpManager,
+    cancel: tokio_util::sync::CancellationToken,
+}
 
-    let mode_file = tmp.0.join("mode.txt");
-    let calls_file = tmp.0.join("calls.log");
-    let exited_file = tmp.0.join("exited.txt");
-    std::fs::write(&mode_file, "gen1").expect("write gen1 mode");
-    let script = write_stateful_mcp_script(&tmp.0);
+impl StatefulMcpHarness {
+    async fn start(prefix: &str, initial_mode: &str) -> Self {
+        let tmp = TempDirGuard::new(prefix);
+        let home = tmp.0.join("home");
+        let ws = tmp.0.join("ws");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&ws).expect("create ws");
 
-    let manager = crate::McpManager::open(home);
-    manager
-        .save(
-            protocol::McpServerInput {
-                server_id: "stateful".into(),
-                startup_timeout_sec: 15,
-                tool_timeout_sec: 15,
-                transport: McpTransportConfig::Stdio {
-                    command: "node".into(),
-                    args: vec![script.to_string_lossy().into_owned()],
-                    cwd: None,
-                    env: BTreeMap::from([
-                        ("MCP_MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
-                        ("MCP_CALLS_FILE".into(), calls_file.to_string_lossy().into_owned()),
-                        ("MCP_EXITED_FILE".into(), exited_file.to_string_lossy().into_owned()),
-                    ]),
+        let mode_file = tmp.0.join("mode.txt");
+        let calls_file = tmp.0.join("calls.log");
+        let exited_file = tmp.0.join("exited.txt");
+        std::fs::write(&mode_file, initial_mode).expect("write initial mode");
+        let script = write_stateful_mcp_script(&tmp.0);
+
+        let manager = crate::McpManager::open(home);
+        manager
+            .save(
+                protocol::McpServerInput {
+                    server_id: "stateful".into(),
+                    startup_timeout_sec: 15,
+                    tool_timeout_sec: 15,
+                    transport: McpTransportConfig::Stdio {
+                        command: "node".into(),
+                        args: vec![script.to_string_lossy().into_owned()],
+                        cwd: None,
+                        env: BTreeMap::from([
+                            ("MCP_MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
+                            ("MCP_CALLS_FILE".into(), calls_file.to_string_lossy().into_owned()),
+                            ("MCP_EXITED_FILE".into(), exited_file.to_string_lossy().into_owned()),
+                        ]),
+                    },
                 },
-            },
-            &ws,
-        )
-        .await
-        .expect("save stateful mcp server");
+                &ws,
+            )
+            .await
+            .expect("save stateful mcp server");
 
-    let cancel = tokio_util::sync::CancellationToken::new();
+        Self {
+            _tmp: tmp,
+            ws,
+            mode_file,
+            calls_file,
+            exited_file,
+            manager,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }
+    }
 
-    // 1. Same contract (reordered tools + description-only change) reconnects transparently.
-    let disc1 = manager.discover(&ws, &cancel, &[]).await;
-    let tools1 = &disc1.servers[0].tools;
-    assert!(find_tool(tools1, "alpha").read_only);
-    assert!(find_tool(tools1, "beta").read_only);
+    async fn discover(&self) -> Vec<crate::McpTool> {
+        self.manager.discover(&self.ws, &self.cancel, &[]).await.servers.remove(0).tools
+    }
 
-    let _ = find_tool(tools1, "exit_after")
-        .call(serde_json::Map::new(), &cancel)
-        .await
-        .expect("exit_after succeeds");
-    wait_for_file(&exited_file).await;
-    let _ = std::fs::remove_file(&exited_file);
-    std::fs::write(&mode_file, "same_reordered_desc").expect("write same_reordered_desc");
+    fn set_mode(&self, mode: &str) {
+        std::fs::write(&self.mode_file, mode).expect("write mode");
+    }
 
-    let alpha_res = find_tool(tools1, "alpha")
-        .call(serde_json::Map::new(), &cancel)
+    async fn exit_server_and_switch(&self, tools: &[crate::McpTool], next_mode: &str) {
+        let _ = find_tool(tools, "exit_after")
+            .call(serde_json::Map::new(), &self.cancel)
+            .await
+            .expect("exit_after succeeds");
+        wait_for_file(&self.exited_file).await;
+        let _ = std::fs::remove_file(&self.exited_file);
+        self.set_mode(next_mode);
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(&self.calls_file).unwrap_or_default()
+    }
+
+    async fn shutdown(self) {
+        self.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_transparently_reuses_connection_when_contract_unchanged() {
+    let h = StatefulMcpHarness::start("mcp-same-contract", "gen1").await;
+    let tools = h.discover().await;
+    assert!(find_tool(&tools, "alpha").read_only && find_tool(&tools, "beta").read_only);
+
+    h.exit_server_and_switch(&tools, "same_reordered_desc").await;
+
+    let alpha = find_tool(&tools, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
         .await
         .expect("reordered + description-only change must reconnect transparently");
-    assert_eq!(alpha_res.content, "OK:same_reordered_desc:alpha");
-    let beta_res = find_tool(tools1, "beta")
-        .call(serde_json::Map::new(), &cancel)
+    assert_eq!(alpha.content, "OK:same_reordered_desc:alpha");
+    let beta = find_tool(&tools, "beta")
+        .call(serde_json::Map::new(), &h.cancel)
         .await
         .expect("sibling beta reuses transparent reconnect");
-    assert_eq!(beta_res.content, "OK:same_reordered_desc:beta");
+    assert_eq!(beta.content, "OK:same_reordered_desc:beta");
+    h.shutdown().await;
+}
 
-    // 2. Sibling beta flips read_only true -> false: unchanged alpha detects drift, latches slot,
-    //    and prevents BOTH alpha and stale beta from executing on the new server.
-    let _ = find_tool(tools1, "exit_after")
-        .call(serde_json::Map::new(), &cancel)
-        .await
-        .expect("exit_after succeeds");
-    wait_for_file(&exited_file).await;
-    let _ = std::fs::remove_file(&exited_file);
-    std::fs::write(&mode_file, "beta_mutating").expect("write beta_mutating");
+#[tokio::test]
+async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_removal() {
+    let h = StatefulMcpHarness::start("mcp-drift", "gen1").await;
+    let tools1 = h.discover().await;
 
-    let alpha_err = find_tool(tools1, "alpha")
-        .call(serde_json::Map::new(), &cancel)
+    // 1. Sibling beta flips read_only true -> false: unchanged alpha detects drift and latches slot.
+    h.exit_server_and_switch(&tools1, "beta_mutating").await;
+    let alpha_err = find_tool(&tools1, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
         .await
         .expect_err("sibling read_only change must reject stale snapshot");
-    assert!(alpha_err.is_contract_changed(), "must flag contract change: {alpha_err}");
     assert!(
-        alpha_err.to_string().contains("beta") && alpha_err.to_string().contains("read_only"),
-        "error should name changed sibling: {alpha_err}"
+        alpha_err.is_contract_changed()
+            && alpha_err.to_string().contains("beta")
+            && alpha_err.to_string().contains("read_only")
     );
-    let beta_err = find_tool(tools1, "beta")
-        .call(serde_json::Map::new(), &cancel)
+    let beta_err = find_tool(&tools1, "beta")
+        .call(serde_json::Map::new(), &h.cancel)
         .await
         .expect_err("latched slot must reject stale sibling beta immediately");
-    assert!(beta_err.is_contract_changed(), "stale beta must also flag contract change: {beta_err}");
-    let calls_log = std::fs::read_to_string(&calls_file).expect("read calls log");
+    assert!(beta_err.is_contract_changed());
     assert!(
-        !calls_log.contains("beta_mutating:"),
-        "stale snapshot must never send tools/call after contract drift: {calls_log}"
+        !h.calls().contains("beta_mutating:"),
+        "stale snapshot must never send tools/call: {}",
+        h.calls()
     );
 
     // Fresh discovery sees updated read_only = false and succeeds.
-    let disc2 = manager.discover(&ws, &cancel, &[]).await;
-    let tools2 = &disc2.servers[0].tools;
-    assert!(!find_tool(tools2, "beta").read_only, "fresh discovery must reflect read_only=false");
-    let beta_fresh = find_tool(tools2, "beta")
-        .call(serde_json::Map::new(), &cancel)
+    let tools2 = h.discover().await;
+    assert!(!find_tool(&tools2, "beta").read_only);
+    let beta_fresh = find_tool(&tools2, "beta")
+        .call(serde_json::Map::new(), &h.cancel)
         .await
         .expect("fresh beta succeeds");
     assert_eq!(beta_fresh.content, "OK:beta_mutating:beta");
 
-    // 3. Mid-call crash does NOT auto-replay; subsequent concurrent reconnect with schema change
-    //    rejects both callers and never sends tools/call.
-    let crash_err = find_tool(tools2, "crash_mid_call")
-        .call(serde_json::Map::new(), &cancel)
+    // 2. Sibling removal on reconnect latches drift even when surviving tool is called.
+    h.exit_server_and_switch(&tools2, "beta_removed").await;
+    let removed_err = find_tool(&tools2, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("sibling removal must latch contract drift");
+    assert!(removed_err.is_contract_changed() && removed_err.to_string().contains("removed 'beta'"));
+    assert!(
+        !h.calls().contains("beta_removed:"),
+        "sibling removal must block stale execution: {}",
+        h.calls()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_call_crash_never_replays_and_concurrent_schema_drift_rejects_all() {
+    let h = StatefulMcpHarness::start("mcp-crash-concurrent", "beta_mutating").await;
+    let tools = h.discover().await;
+
+    let crash_err = find_tool(&tools, "crash_mid_call")
+        .call(serde_json::Map::new(), &h.cancel)
         .await
         .expect_err("mid-call crash must fail");
     assert!(!crash_err.is_contract_changed(), "mid-call crash is not contract change: {crash_err}");
-    wait_for_file(&exited_file).await;
-    let _ = std::fs::remove_file(&exited_file);
-    let calls_after_crash = std::fs::read_to_string(&calls_file).expect("read calls log");
+    wait_for_file(&h.exited_file).await;
     assert_eq!(
-        calls_after_crash.lines().filter(|line| *line == "beta_mutating:crash_mid_call").count(),
+        h.calls().lines().filter(|line| *line == "beta_mutating:crash_mid_call").count(),
         1,
-        "mid-call crash must never auto-replay: {calls_after_crash}"
+        "mid-call crash must never auto-replay: {}",
+        h.calls()
     );
 
-    std::fs::write(&mode_file, "beta_schema_changed").expect("write beta_schema_changed");
+    h.set_mode("beta_schema_changed");
     let (res_a, res_b) = tokio::join!(
-        find_tool(tools2, "alpha").call(serde_json::Map::new(), &cancel),
-        find_tool(tools2, "beta").call(serde_json::Map::new(), &cancel),
+        find_tool(&tools, "alpha").call(serde_json::Map::new(), &h.cancel),
+        find_tool(&tools, "beta").call(serde_json::Map::new(), &h.cancel),
     );
-    let err_a = res_a.expect_err("concurrent alpha must fail on schema change");
-    let err_b = res_b.expect_err("concurrent beta must fail on schema change");
-    assert!(err_a.is_contract_changed() && err_b.is_contract_changed());
-    let calls_after_schema = std::fs::read_to_string(&calls_file).expect("read calls log");
+    assert!(res_a.expect_err("concurrent alpha must fail").is_contract_changed());
+    assert!(res_b.expect_err("concurrent beta must fail").is_contract_changed());
     assert!(
-        !calls_after_schema.contains("beta_schema_changed:"),
-        "concurrent reconnect on schema drift must never execute tools/call: {calls_after_schema}"
+        !h.calls().contains("beta_schema_changed:"),
+        "concurrent reconnect on schema drift must never execute tools/call: {}",
+        h.calls()
     );
-
-    // 4. Sibling removal on reconnect latches drift even when surviving tool is called.
-    let disc3 = manager.discover(&ws, &cancel, &[]).await;
-    let tools3 = &disc3.servers[0].tools;
-    let _ = find_tool(tools3, "exit_after")
-        .call(serde_json::Map::new(), &cancel)
-        .await
-        .expect("exit_after succeeds");
-    wait_for_file(&exited_file).await;
-    std::fs::write(&mode_file, "beta_removed").expect("write beta_removed");
-
-    let removed_err = find_tool(tools3, "alpha")
-        .call(serde_json::Map::new(), &cancel)
-        .await
-        .expect_err("sibling removal must latch contract drift");
-    assert!(removed_err.is_contract_changed());
-    assert!(removed_err.to_string().contains("removed 'beta'"));
-    let calls_after_remove = std::fs::read_to_string(&calls_file).expect("read calls log");
-    assert!(
-        !calls_after_remove.contains("beta_removed:"),
-        "sibling removal must block stale execution: {calls_after_remove}"
-    );
-
-    manager.shutdown().await;
+    h.shutdown().await;
 }

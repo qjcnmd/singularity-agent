@@ -256,7 +256,7 @@ pub(super) fn provider_editor_view<S: 'static>(
             move |s| l_key(s).provider_editor.as_mut().map(|p| &mut p.api_key),
         ));
 
-    let can_disc = !form.fetching && !form.base_url.text.trim().is_empty();
+    let can_disc = !form.is_fetching() && !form.base_url.text.trim().is_empty();
     let d_act = on_action.clone();
     let mut catalog = col().w_full().pt(12.0).gap(6.0).child(hline(tokens.line)).child(
         row()
@@ -265,7 +265,7 @@ pub(super) fn provider_editor_view<S: 'static>(
             .child(lbl("模型目录", 13.0, 600.0, 18.0, tokens.ink))
             .child(el().grow(1.0))
             .child(text_btn(
-                if form.fetching {
+                if form.is_fetching() {
                     "获取中…"
                 } else {
                     "获取模型"

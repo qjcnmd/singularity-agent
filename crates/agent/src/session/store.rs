@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::format::{Result, SessionEntry, SessionError, SessionMetadata};
 use super::manager::{SessionData, SessionManager};
-use super::{new_entry_id, session_images_directory, session_outputs_directory};
+use super::{new_entry_id, session_images_directory};
 
 const DATABASE_VERSION: u32 = 1;
 const ACTIVE_CHAIN_ENTRIES_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id, payload_json) AS (
@@ -169,10 +169,10 @@ impl SessionStore {
             return Err(SessionError::NotFound(id.into()));
         }
         txn.execute("DELETE FROM drafts WHERE session_key = ?1", [id])?;
-        let paths = [
-            session_images_directory(&self.attachments, id),
-            session_outputs_directory(&self.attachments, id),
-        ];
+        let paths: Vec<PathBuf> = super::ATTACHMENT_CATEGORIES
+            .iter()
+            .map(|category| self.attachments.join(category).join(id))
+            .collect();
         let staging_name = staged_delete_name(id, Uuid::new_v4());
         let mut staged = Vec::new();
         let result = (|| -> Result<()> {
@@ -203,7 +203,7 @@ impl SessionStore {
     /// Reconciles staged deletion directories left behind by an interrupted `delete`.
     /// Must only run after the exclusive data-directory lock is acquired and before serving requests.
     pub fn recover_staged_deletions(&self) {
-        for category in ["images", "outputs"] {
+        for category in super::ATTACHMENT_CATEGORIES {
             self.recover_staged_category(&self.attachments.join(category));
         }
     }

@@ -274,7 +274,6 @@ impl AppStore {
         }
         let edit_seq = self.next_rpc_seq();
         self.clear_pending_delta_for(&session_id);
-        self.begin_buffering_session(&session_id);
         bridge.rewind_session(params, edit_seq);
         Some(edit_seq)
     }
@@ -284,7 +283,6 @@ impl AppStore {
             return false;
         }
         self.clear_pending_delta_for(&session_id);
-        self.begin_buffering_session(&session_id);
         bridge.switch_branch(session_id, entry_id);
         true
     }

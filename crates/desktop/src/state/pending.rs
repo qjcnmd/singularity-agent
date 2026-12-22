@@ -84,14 +84,19 @@ pub struct RewindCompletion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpSaveCompletion {
-    pub server_id: String,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionsSaveCompletion {
-    pub seq: u64,
-    pub target_key: Option<String>,
-    pub error: Option<String>,
+pub enum SettingsCompletion {
+    ProviderSaved(String),
+    ProviderRemoved(String),
+    WebSearchSaved {
+        seq: u64,
+    },
+    McpSaved {
+        server_id: String,
+        error: Option<String>,
+    },
+    InstructionsSaved {
+        seq: u64,
+        target_key: Option<String>,
+        error: Option<String>,
+    },
 }

@@ -95,6 +95,12 @@ pub struct DiscoverFingerprint {
     api_key_hash: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDiscovery {
+    pub seq: u64,
+    pub fingerprint: DiscoverFingerprint,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderFormState {
     pub is_new: bool,
@@ -106,9 +112,7 @@ pub struct ProviderFormState {
     pub api_key: TextEdit,
     pub protocol: ProviderApiProtocol,
     pub models: Vec<ModelConfigurationInput>,
-    pub fetching: bool,
-    pub discover_seq: Option<u64>,
-    pub discover_fingerprint: Option<DiscoverFingerprint>,
+    pub discovery: Option<ActiveDiscovery>,
     pub failure: Option<String>,
 }
 
@@ -124,9 +128,7 @@ impl ProviderFormState {
             api_key: TextEdit::new(""),
             protocol: ProviderApiProtocol::Messages,
             models: Vec::new(),
-            fetching: false,
-            discover_seq: None,
-            discover_fingerprint: None,
+            discovery: None,
             failure: None,
         }
     }
@@ -151,15 +153,21 @@ impl ProviderFormState {
                     reasoning_variants: m.reasoning_variants.clone(),
                 })
                 .collect(),
-            fetching: false,
-            discover_seq: None,
-            discover_fingerprint: None,
+            discovery: None,
             failure: None,
         }
     }
 
     pub fn active_id(&self) -> &str {
         self.original_id.as_deref().unwrap_or_else(|| self.provider_id.text.trim())
+    }
+
+    pub fn is_fetching(&self) -> bool {
+        self.discovery.is_some()
+    }
+
+    pub fn discover_seq(&self) -> Option<u64> {
+        self.discovery.as_ref().map(|d| d.seq)
     }
 
     /// Computes a non-reversible fingerprint of discovery inputs without copying plaintext secrets.
@@ -173,24 +181,22 @@ impl ProviderFormState {
     }
 
     pub fn begin_discovery(&mut self, seq: u64) {
-        self.fetching = true;
         self.failure = None;
-        self.discover_seq = Some(seq);
-        self.discover_fingerprint = Some(self.current_discover_fingerprint());
+        self.discovery = Some(ActiveDiscovery {
+            seq,
+            fingerprint: self.current_discover_fingerprint(),
+        });
     }
 
     pub fn clear_discovery(&mut self) {
-        self.fetching = false;
-        self.discover_seq = None;
-        self.discover_fingerprint = None;
+        self.discovery = None;
     }
 
     pub fn invalidate_discovery_if_changed(&mut self, store: &mut AppStore) -> bool {
-        if !self.fetching {
+        let Some(active) = self.discovery.as_ref() else {
             return false;
-        }
-        let current = self.current_discover_fingerprint();
-        if self.discover_fingerprint.as_ref() != Some(&current) {
+        };
+        if active.fingerprint != self.current_discover_fingerprint() {
             self.clear_discovery();
             store.cancel_discover_models();
             return true;
@@ -246,7 +252,6 @@ pub struct McpFormState {
     pub headers_json: TextEdit,
     pub startup_timeout: TextEdit,
     pub tool_timeout: TextEdit,
-    pub error: Option<String>,
 }
 
 impl McpFormState {
@@ -263,7 +268,6 @@ impl McpFormState {
             headers_json: TextEdit::new("{}"),
             startup_timeout: TextEdit::new("30"),
             tool_timeout: TextEdit::new("120"),
-            error: None,
         }
     }
 
@@ -375,9 +379,8 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
-    pub web_search_save_seq: Option<u64>,
-    pub web_search_key_hash_on_save: Option<u64>,
-    pub last_web_search_saved_seq: u64,
+    /// In-flight web-search save `(seq, key_hash_at_submit)`.
+    pub web_search_saving: Option<(u64, u64)>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -387,7 +390,6 @@ pub struct SettingsUi {
     pub instructions_target: Option<String>,
     pub instructions_drafts: BTreeMap<String, TextEdit>,
     pub instructions_loading: bool,
-    pub instructions_saving: bool,
     pub instructions_save_seq: Option<u64>,
     pub instructions_saved: bool,
     pub instructions_saved_timer: f64,
@@ -423,9 +425,7 @@ impl Default for SettingsUi {
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
-            web_search_save_seq: None,
-            web_search_key_hash_on_save: None,
-            last_web_search_saved_seq: 0,
+            web_search_saving: None,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -435,7 +435,6 @@ impl Default for SettingsUi {
             instructions_target: None,
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
-            instructions_saving: false,
             instructions_save_seq: None,
             instructions_saved: false,
             instructions_saved_timer: 0.0,
@@ -451,6 +450,10 @@ impl Default for SettingsUi {
 }
 
 impl SettingsUi {
+    pub fn is_instructions_saving(&self) -> bool {
+        self.instructions_save_seq.is_some()
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"

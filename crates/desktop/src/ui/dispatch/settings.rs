@@ -280,9 +280,8 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     return;
                 }
                 let seq = app.store.begin_save_web_search();
-                app.settings.web_search_save_seq = Some(seq);
-                app.settings.web_search_key_hash_on_save =
-                    Some(super::image_content_hash(&app.settings.web_search_key.text));
+                app.settings.web_search_saving =
+                    Some((seq, super::image_content_hash(&app.settings.web_search_key.text)));
                 let key = if app.settings.web_search_clear_key {
                     Some(String::new())
                 } else {
@@ -439,7 +438,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SelectInstructionsTarget(target) => {
-            app.settings.instructions_saving = false;
             app.settings.instructions_save_seq = None;
             app.settings.instructions_saved = false;
             app.settings.instructions_error = None;
@@ -461,7 +459,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 && app.bridge.is_some()
             {
                 let seq = app.store.begin_save_instructions(target.as_deref());
-                app.settings.instructions_saving = true;
                 app.settings.instructions_save_seq = Some(seq);
                 app.settings.instructions_saved = false;
                 app.settings.instructions_saved_timer = 0.0;
@@ -500,7 +497,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
     if let Some((seq, result)) = app.store.discovered_models_result.take()
         && app.store.settings_modal_open
         && let Some(p) = app.settings.provider_editor.as_mut()
-        && p.discover_seq == Some(seq)
+        && p.discover_seq() == Some(seq)
     {
         p.clear_discovery();
         match result {
@@ -520,77 +517,75 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
         }
     }
     let mut needs_context_refresh = false;
-    for saved_pid in std::mem::take(&mut app.store.provider_saved_ids) {
-        if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == saved_pid) {
-            app.settings.protocol_picker_open = false;
-            app.settings.provider_editor = None;
-        }
-        needs_context_refresh = true;
-    }
-    for removed_pid in std::mem::take(&mut app.store.provider_removed_ids) {
-        if app
-            .settings
-            .provider_confirm_remove
-            .as_ref()
-            .is_some_and(|p| p.provider_id == removed_pid)
-        {
-            app.settings.provider_confirm_remove = None;
-        }
-        if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == removed_pid) {
-            app.settings.provider_editor = None;
-            app.settings.protocol_picker_open = false;
-        }
-        needs_context_refresh = true;
-    }
-    if app.store.web_search_saved_seq > app.settings.last_web_search_saved_seq {
-        app.settings.last_web_search_saved_seq = app.store.web_search_saved_seq;
-        if app.settings.web_search_save_seq == Some(app.store.web_search_saved_seq) {
-            app.settings.web_search_save_seq = None;
-            app.settings.web_search_saved.set_pending(());
-            let key_unchanged = app.settings.web_search_key_hash_on_save
-                == Some(super::image_content_hash(&app.settings.web_search_key.text));
-            app.settings.web_search_key_hash_on_save = None;
-            if key_unchanged {
-                app.settings.web_search_key = TextEdit::new("");
-                app.settings.web_search_clear_key = false;
-            }
-        }
-        needs_context_refresh = true;
-    }
-    for comp in std::mem::take(&mut app.store.mcp_save_completions) {
-        let matches_editor = app
-            .settings
-            .mcp_editor
-            .as_ref()
-            .is_some_and(|e| e.server_id.text.trim() == comp.server_id);
-        if let Some(err) = comp.error {
-            if matches_editor {
-                app.settings.mcp_error = Some(err);
-            }
-        } else {
-            if matches_editor {
-                app.settings.mcp_editor = None;
-                app.settings.mcp_error = None;
-            }
-            needs_context_refresh = true;
-        }
-    }
     let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-    for comp in std::mem::take(&mut app.store.instructions_save_completions) {
-        let succeeded = comp.error.is_none();
-        if app.settings.instructions_save_seq == Some(comp.seq) && comp.target_key == current_inst_key {
-            app.settings.instructions_saving = false;
-            app.settings.instructions_save_seq = None;
-            if let Some(err) = comp.error {
-                app.settings.instructions_error = Some(err);
-            } else {
-                app.settings.instructions_error = None;
-                app.settings.instructions_saved = true;
-                app.settings.instructions_saved_timer = 2.4;
+    for comp in std::mem::take(&mut app.store.settings_completions) {
+        match comp {
+            crate::state::SettingsCompletion::ProviderSaved(saved_pid) => {
+                if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == saved_pid) {
+                    app.settings.protocol_picker_open = false;
+                    app.settings.provider_editor = None;
+                }
+                needs_context_refresh = true;
             }
-        }
-        if succeeded {
-            needs_context_refresh = true;
+            crate::state::SettingsCompletion::ProviderRemoved(removed_pid) => {
+                if app
+                    .settings
+                    .provider_confirm_remove
+                    .as_ref()
+                    .is_some_and(|p| p.provider_id == removed_pid)
+                {
+                    app.settings.provider_confirm_remove = None;
+                }
+                if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == removed_pid) {
+                    app.settings.provider_editor = None;
+                    app.settings.protocol_picker_open = false;
+                }
+                needs_context_refresh = true;
+            }
+            crate::state::SettingsCompletion::WebSearchSaved { seq } => {
+                if let Some((pending_seq, key_hash)) = app.settings.web_search_saving
+                    && pending_seq == seq
+                {
+                    app.settings.web_search_saving = None;
+                    app.settings.web_search_saved.set_pending(());
+                    if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
+                        app.settings.web_search_key = TextEdit::new("");
+                        app.settings.web_search_clear_key = false;
+                    }
+                }
+                needs_context_refresh = true;
+            }
+            crate::state::SettingsCompletion::McpSaved { server_id, error } => {
+                let matches_editor =
+                    app.settings.mcp_editor.as_ref().is_some_and(|e| e.server_id.text.trim() == server_id);
+                if let Some(err) = error {
+                    if matches_editor {
+                        app.settings.mcp_error = Some(err);
+                    }
+                } else {
+                    if matches_editor {
+                        app.settings.mcp_editor = None;
+                        app.settings.mcp_error = None;
+                    }
+                    needs_context_refresh = true;
+                }
+            }
+            crate::state::SettingsCompletion::InstructionsSaved { seq, target_key, error } => {
+                let succeeded = error.is_none();
+                if app.settings.instructions_save_seq == Some(seq) && target_key == current_inst_key {
+                    app.settings.instructions_save_seq = None;
+                    if let Some(err) = error {
+                        app.settings.instructions_error = Some(err);
+                    } else {
+                        app.settings.instructions_error = None;
+                        app.settings.instructions_saved = true;
+                        app.settings.instructions_saved_timer = 2.4;
+                    }
+                }
+                if succeeded {
+                    needs_context_refresh = true;
+                }
+            }
         }
     }
     needs_context_refresh

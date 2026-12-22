@@ -5,6 +5,8 @@ mod images;
 mod panels;
 mod settings;
 mod sidebar;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -12,8 +14,8 @@ use std::time::Instant;
 use protocol::HistoryItem;
 use rune::TextEdit;
 
-use crate::bridge::ImageDecodeKey;
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
+use crate::state::execution::SessionContext;
 use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
@@ -32,7 +34,8 @@ use super::{
     image_content_hash,
 };
 
-use images::{ensure_images_and_session_context_loaded, sync_active_draft_thumbnails, sync_decoded_images};
+pub use images::ImageCacheUi;
+use images::{ensure_images_loaded, sync_active_draft_thumbnails, sync_decoded_images};
 
 /// Synchronizes ephemeral UI controls (composer draft text, settings fields, candidate lists)
 // after bootstrap, session switch, rewind, or failed submit restore.
@@ -129,21 +132,9 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.annotations.selected_text = None;
         app.annotations.selected_message_id = None;
         app.conversation.editing_message_id = None;
-        app.conversation.inline_edit_submitting = false;
         app.conversation.inline_edit_request_seq = None;
         app.conversation.inline_edit_error = None;
-        app.visible_image_slots.clear();
-        app.session_image_intersection_seen = false;
-        if let Some(ref next_sid) = sid {
-            app.failed_decode_keys.retain(|k| {
-                !matches!(
-                    k,
-                    ImageDecodeKey::SessionInline { session_id, .. }
-                    | ImageDecodeKey::SessionLightbox { session_id, .. }
-                    if session_id == next_sid
-                )
-            });
-        }
+        app.images.reset_for_session(sid.as_deref());
         app.conversation.pending_scroll_restore_y = sid
             .as_deref()
             .and_then(|id| app.store.prefs.viewport_anchors.get(id))
@@ -182,28 +173,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.inflight_diffs.retain(|(ws, _)| valid_ws_keys.contains(ws));
         app.diff_errors.retain(|(ws, _), _| valid_ws_keys.contains(ws));
         app.expanded_diff_files_by_ws.retain(|ws, _| valid_ws_keys.contains(ws));
-        app.session_images_pixels.retain(|(s, _), _| valid_sessions.contains(s.as_str()));
-        app.session_images_pixels_order.retain(|(s, _)| valid_sessions.contains(s.as_str()));
-        app.visible_image_slots.retain(|(s, _, _)| valid_sessions.contains(s.as_str()));
-        app.lightbox_pixels.retain(|k, _| match k {
-            ImageDecodeKey::SessionLightbox { session_id, .. } => {
-                valid_sessions.contains(session_id.as_str())
-            }
-            _ => true,
-        });
-        app.lightbox_pixels_order.retain(|k| match k {
-            ImageDecodeKey::SessionLightbox { session_id, .. } => {
-                valid_sessions.contains(session_id.as_str())
-            }
-            _ => true,
-        });
-        app.failed_decode_keys.retain(|k| match k {
-            ImageDecodeKey::SessionInline { session_id, .. }
-            | ImageDecodeKey::SessionLightbox { session_id, .. } => {
-                valid_sessions.contains(session_id.as_str())
-            }
-            _ => true,
-        });
+        app.images.prune_sessions(&valid_sessions);
     }
 
     for comp in std::mem::take(&mut app.store.rewind_completions) {
@@ -211,7 +181,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
             && app.conversation.editing_message_id.as_deref() == Some(comp.message_id.as_str())
             && app.conversation.inline_edit_request_seq == Some(comp.edit_seq);
         if matches_editor {
-            app.conversation.inline_edit_submitting = false;
             app.conversation.inline_edit_request_seq = None;
             if let Some(err) = comp.error {
                 app.conversation.inline_edit_error = Some(err);
@@ -349,7 +318,7 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.failed_file_tabs.clear();
     app.store.failed_session_images.clear();
     app.store.pending_session_image_reads.clear();
-    app.failed_decode_keys.clear();
+    app.images.clear_all_failures();
     app.inflight_diffs.clear();
     app.diff_errors.clear();
     app.file_panel.inflight_diffs.clear();
@@ -361,16 +330,42 @@ pub fn resync_all(app: &mut DesktopApp) {
     ensure_data_loaded(app);
 }
 
+/// Retries reading the currently selected session and clears per-session image decode failures.
+pub(super) fn retry_active_session(app: &mut DesktopApp) {
+    if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
+        app.images.clear_session_failures(&sid);
+    }
+    if let Some(bridge) = app.bridge.as_ref() {
+        app.store.retry_session(bridge);
+    }
+}
+
 /// Ensures active tabs/panels lazily fetch missing backend data (changed files, diffs, files,
 /// skills, MCP servers, instructions, context preview, session context, and image thumbnails).
 pub fn ensure_data_loaded(app: &mut DesktopApp) {
     if app.bridge.is_none() {
         return;
     }
-    ensure_images_and_session_context_loaded(app);
+    ensure_images_loaded(app);
+    ensure_session_context_loaded(app);
     ensure_active_file_tab_loaded(app);
     ensure_active_workspace_data_loaded(app);
     sync_active_workspace_diff_ui(app);
+}
+
+fn ensure_session_context_loaded(app: &mut DesktopApp) {
+    if let Some(session) = app.store.sync.session.as_mut()
+        && app.store.prefs.background_open
+        && app.right_rail.context_open
+        && session.runtime.phase == protocol::SessionPhase::Idle
+        && session.context == SessionContext::Missing
+        && let Some(bridge) = app.bridge.as_ref()
+    {
+        let sid = session.summary.thread_id.clone();
+        let request_id = bridge.next_request_id();
+        session.context = SessionContext::Loading(request_id);
+        bridge.inspect_session_context(sid, request_id);
+    }
 }
 
 fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {

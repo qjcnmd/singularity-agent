@@ -110,11 +110,18 @@ fn describe_contract_diff(old: &ServerContract, new: &ServerContract) -> String 
         match new.get(name) {
             None => changes.push(format!("removed '{name}'")),
             Some(new_tool) => {
-                if old_tool.read_only != new_tool.read_only {
-                    changes
-                        .push(format!("'{name}' read_only {} -> {}", old_tool.read_only, new_tool.read_only));
+                let ToolContract {
+                    parameters_schema: old_schema,
+                    read_only: old_read_only,
+                } = old_tool;
+                let ToolContract {
+                    parameters_schema: new_schema,
+                    read_only: new_read_only,
+                } = new_tool;
+                if old_read_only != new_read_only {
+                    changes.push(format!("'{name}' read_only {old_read_only} -> {new_read_only}"));
                 }
-                if old_tool.parameters_schema != new_tool.parameters_schema {
+                if old_schema != new_schema {
                     changes.push(format!("'{name}' schema changed"));
                 }
             }
@@ -194,25 +201,15 @@ impl McpTool {
             if let Some(error) = discovery.error {
                 return Err(McpError::new(error));
             }
-            let refreshed_contract: ServerContract = discovery
-                .tools
-                .iter()
-                .map(|tool| {
-                    (
-                        tool.name.clone(),
-                        ToolContract {
-                            parameters_schema: Arc::clone(&tool.parameters_schema),
-                            read_only: tool.read_only,
-                        },
-                    )
-                })
-                .collect();
+            let empty_contract = ServerContract::new();
+            let refreshed_contract =
+                discovery.tools.first().map_or(&empty_contract, |tool| &tool.slot.contract);
             let mut state = self.slot.state.lock().expect("MCP tool slot lock poisoned");
             if let ServerSlotState::ContractChanged(reason) = &*state {
                 return Err(McpError::contract_changed(reason.clone()));
             }
-            if refreshed_contract != self.slot.contract {
-                let diff = describe_contract_diff(&self.slot.contract, &refreshed_contract);
+            if *refreshed_contract != self.slot.contract {
+                let diff = describe_contract_diff(&self.slot.contract, refreshed_contract);
                 let reason = format!(
                     "MCP server '{}' tool contract changed after reconnect ({diff}); tool snapshot invalidated, retry on the next turn.",
                     self.slot.server_id
@@ -220,10 +217,9 @@ impl McpTool {
                 *state = ServerSlotState::ContractChanged(reason.clone());
                 return Err(McpError::contract_changed(reason));
             }
-            let refreshed =
-                discovery.tools.into_iter().find(|tool| tool.name == self.name).ok_or_else(|| {
-                    McpError::new(format!("MCP tool {} unavailable after reconnect.", self.name))
-                })?;
+            let refreshed = discovery.tools.first().ok_or_else(|| {
+                McpError::new(format!("MCP tool {} unavailable after reconnect.", self.name))
+            })?;
             let new_connection = refreshed.active_connection()?;
             *state = ServerSlotState::Active(Arc::clone(&new_connection));
             connection = new_connection;

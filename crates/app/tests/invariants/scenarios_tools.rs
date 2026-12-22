@@ -322,18 +322,8 @@ async fn builtin_workspace_tools_and_attachments() {
     restarted.shutdown().await;
 }
 
-#[tokio::test]
-async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblings() {
-    let env = TestEnv::new("mcp-contract-drift");
-    let server = MockModelServer::start().await;
-    let ws = env.workspace_str();
-
-    let mode_file = env.home.join("mcp-mode.txt");
-    let calls_file = env.home.join("mcp-calls.log");
-    let exited_file = env.home.join("mcp-exited.txt");
-    std::fs::write(&mode_file, "gen1").expect("write gen1 mode");
-
-    let script = env.home.join("drift_mcp.mjs");
+fn write_drift_mcp_script(dir: &std::path::Path) -> std::path::PathBuf {
+    let script = dir.join("drift_mcp.mjs");
     std::fs::write(
         &script,
         r#"
@@ -412,6 +402,29 @@ rl.on('line', (line) => {
 "#,
     )
     .expect("write drift_mcp.mjs");
+    script
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(path.exists(), "expected {} to appear before timeout", path.display());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblings() {
+    let env = TestEnv::new("mcp-contract-drift");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+
+    let mode_file = env.home.join("mcp-mode.txt");
+    let calls_file = env.home.join("mcp-calls.log");
+    let exited_file = env.home.join("mcp-exited.txt");
+    std::fs::write(&mode_file, "gen1").expect("write gen1 mode");
+    let script = write_drift_mcp_script(&env.home);
 
     // Turn 1: call exit_after so the MCP child dies while PrefixCache stays locked on Gen 1.
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
@@ -489,16 +502,8 @@ rl.on('line', (line) => {
         Some("completed")
     );
     let turn1_reqs = server.model_requests();
-    assert!(
-        turn1_reqs.len() >= 2 && turn1_reqs[1].body.to_string().contains("EXITED_GEN1"),
-        "expected EXITED_GEN1 in turn 1 request 1, got reqs={turn1_reqs:#?}"
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !exited_file.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(exited_file.exists(), "gen1 MCP child must have exited");
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(turn1_reqs.len() >= 2 && turn1_reqs[1].body.to_string().contains("EXITED_GEN1"));
+    wait_for_file(&exited_file).await;
 
     std::fs::write(&mode_file, "gen2").expect("switch to gen2");
     client.submit(&sid, "turn 2").await;
@@ -512,41 +517,26 @@ rl.on('line', (line) => {
     assert!(reqs[0].body.to_string().contains("GEN1_CONTRACT_MARKER"));
     assert!(reqs[2].body.to_string().contains("GEN1_CONTRACT_MARKER"));
 
-    // Request 3 (immediately after stale alpha+beta calls) must have invalidated PrefixCache and loaded Gen 2!
+    // Request 3 (immediately after stale alpha+beta calls) must have invalidated PrefixCache and loaded Gen 2.
     let req3_text = reqs[3].body.to_string();
     assert!(
         req3_text.contains("GEN2_CONTRACT_MARKER"),
-        "PrefixCache must invalidate and re-discover Gen 2 after contract drift: {req3_text}"
+        "PrefixCache must refresh to Gen 2: {req3_text}"
     );
     let ce_res = find_tool_result(&reqs[3].body, "c_ce_alpha").to_string();
-    assert!(
-        ce_res.contains("CAUGHT:") && ce_res.contains("contract changed"),
-        "code_exec inner alpha must observe contract drift: {ce_res}"
-    );
+    assert!(ce_res.contains("CAUGHT:") && ce_res.contains("contract changed"), "got: {ce_res}");
     let beta_stale_res = find_tool_result(&reqs[3].body, "c_direct_beta");
     assert_eq!(beta_stale_res.get("is_error").and_then(Value::as_bool), Some(true));
-    assert!(
-        beta_stale_res.to_string().contains("contract changed"),
-        "stale direct beta must be blocked by latched slot: {beta_stale_res}"
-    );
+    assert!(beta_stale_res.to_string().contains("contract changed"));
 
-    // Request 4 must contain successful Gen 2 beta result, and server log must show ZERO gen2 alpha calls
-    // and exactly ONE gen2 beta call (the post-rediscovery one).
+    // Request 4 succeeds on Gen 2 beta; server executed 0 gen2:alpha and exactly 1 gen2:beta.
     let beta_gen2_res = find_tool_result(&reqs[4].body, "c_beta_gen2");
     assert_ne!(beta_gen2_res.get("is_error").and_then(Value::as_bool), Some(true));
     assert!(beta_gen2_res.to_string().contains("OK:gen2:beta"));
 
     let calls_log = std::fs::read_to_string(&calls_file).expect("read calls log");
-    assert_eq!(
-        calls_log.lines().filter(|line| *line == "gen2:alpha").count(),
-        0,
-        "stale alpha must never execute on gen2: {calls_log}"
-    );
-    assert_eq!(
-        calls_log.lines().filter(|line| *line == "gen2:beta").count(),
-        1,
-        "only post-rediscovery beta may execute on gen2: {calls_log}"
-    );
+    assert_eq!(calls_log.lines().filter(|line| *line == "gen2:alpha").count(), 0);
+    assert_eq!(calls_log.lines().filter(|line| *line == "gen2:beta").count(), 1);
 
     server.assert_no_protocol_violations();
     client.shutdown().await;

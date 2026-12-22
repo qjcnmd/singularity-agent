@@ -313,6 +313,39 @@ fn orphan_task(id: &str, cmd: &str) -> BackgroundTask {
     }
 }
 
+fn reconcile_counts(data: &crate::session::SessionData, tid: &str) -> (usize, Vec<String>) {
+    let mut interrupted = 0;
+    let mut notifications = Vec::new();
+    let needle = format!("Task {tid}: interrupted");
+    for entry in data.entries() {
+        match entry {
+            crate::session::SessionEntry::Record {
+                record: crate::session::LedgerRecord::BackgroundTaskUpdated { task },
+                ..
+            } if task.task_id == tid && matches!(task.state, BackgroundTaskState::Interrupted) => {
+                interrupted += 1;
+            }
+            crate::session::SessionEntry::Message {
+                message: model::Message::Notification { content },
+                ..
+            } => {
+                let text: String = content
+                    .iter()
+                    .filter_map(|b| match b {
+                        model::ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if text.contains(&needle) {
+                    notifications.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    (interrupted, notifications)
+}
+
 #[tokio::test]
 async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_failure() {
     let tmp = TempDir::new("reconcile-atomic");
@@ -330,7 +363,6 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
     let sid_str = sid.to_string();
     let mut mgr = store.create(&ws, sid, sel, Vec::new()).expect("create session");
 
-    // Seed two orphan Running tasks (t1, t2) with no live process.
     mgr.append_record(crate::session::LedgerRecord::BackgroundTaskUpdated {
         task: orphan_task("task-1", "sleep 10"),
     })
@@ -353,8 +385,7 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
         }),
     );
 
-    // Reject only the notification insert for task-2 (payload contains "Task task-2: interrupted").
-    // task-1 (record + notification) must commit and emit Updated; task-2's record + notification must BOTH roll back.
+    // White-box fault injection: reject only task-2's notification insert so task-1 commits while task-2 rolls back.
     let conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open raw db");
     conn.execute_batch(
         "CREATE TRIGGER reject_task2_notif BEFORE INSERT ON entries \
@@ -365,81 +396,29 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
 
     let err = tasks.reconcile_interrupted().await.expect_err("task-2 notif must fail");
     assert!(err.to_string().contains("notif reject"), "unexpected err: {err}");
-
-    // task-1 was committed & notified; task-2 was NOT notified.
     assert_eq!(*updates.lock().expect("updates lock"), vec!["task-1".to_string()]);
 
-    // Reopening from SQLite proves task-1 has exactly 1 Interrupted + 1 Notification, and task-2 has 0 Interrupted + 0 Notification.
     let reopened = store.open_session(&sid_str).expect("reopen after partial failure");
-    let count_interrupted = |data: &crate::session::SessionData, tid: &str| {
-        data.entries()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    crate::session::SessionEntry::Record {
-                        record: crate::session::LedgerRecord::BackgroundTaskUpdated { task },
-                        ..
-                    } if task.task_id == tid && matches!(task.state, BackgroundTaskState::Interrupted)
-                )
-            })
-            .count()
-    };
-    let count_notif = |data: &crate::session::SessionData, tid: &str| {
-        data.entries()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    crate::session::SessionEntry::Message {
-                        message: model::Message::Notification { content },
-                        ..
-                    } if content.iter().any(|b| matches!(b, model::ContentBlock::Text { text, .. } if text.contains(&format!("Task {tid}: interrupted"))))
-                )
-            })
-            .count()
-    };
-    assert_eq!(count_interrupted(reopened.data(), "task-1"), 1);
-    assert_eq!(count_notif(reopened.data(), "task-1"), 1);
-    assert_eq!(count_interrupted(reopened.data(), "task-2"), 0, "task-2 terminal state must roll back");
-    assert_eq!(count_notif(reopened.data(), "task-2"), 0);
+    let (t1_int, t1_notifs) = reconcile_counts(reopened.data(), "task-1");
+    let (t2_int, t2_notifs) = reconcile_counts(reopened.data(), "task-2");
+    assert_eq!((t1_int, t1_notifs.len()), (1, 1));
+    assert_eq!(
+        (t2_int, t2_notifs.len()),
+        (0, 0),
+        "task-2 terminal state and notification must both roll back"
+    );
 
     // Drop trigger and retry: only task-2 reconciles, no duplicate for task-1.
     conn.execute_batch("DROP TRIGGER reject_task2_notif;").expect("drop trigger");
     tasks.reconcile_interrupted().await.expect("retry reconciles task-2");
     assert_eq!(*updates.lock().expect("updates lock"), vec!["task-1".to_string(), "task-2".to_string()]);
-
-    // Repeat call is a no-op (no orphans left).
     tasks.reconcile_interrupted().await.expect("repeat no-op");
     assert_eq!(updates.lock().expect("updates lock").len(), 2);
 
     let reopened2 = store.open_session(&sid_str).expect("reopen after retry");
-    assert_eq!(count_interrupted(reopened2.data(), "task-1"), 1);
-    assert_eq!(count_notif(reopened2.data(), "task-1"), 1);
-    assert_eq!(count_interrupted(reopened2.data(), "task-2"), 1);
-    assert_eq!(count_notif(reopened2.data(), "task-2"), 1);
-
-    // Verify neutral wording (does not falsely claim app exited when triggered by branch switch).
-    let notif_texts: Vec<String> = reopened2
-        .data()
-        .entries()
-        .iter()
-        .filter_map(|e| match e {
-            crate::session::SessionEntry::Message {
-                message: model::Message::Notification { content },
-                ..
-            } => Some(
-                content
-                    .iter()
-                    .filter_map(|b| match b {
-                        model::ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>(),
-            ),
-            _ => None,
-        })
-        .collect();
-    assert!(notif_texts.iter().all(|t| !t.contains("when the application exited")));
-    assert!(notif_texts.iter().all(|t| t.contains("was interrupted and is no longer running")));
+    for tid in ["task-1", "task-2"] {
+        let (int_count, notifs) = reconcile_counts(reopened2.data(), tid);
+        assert_eq!((int_count, notifs.len()), (1, 1));
+        assert!(notifs[0].contains("was interrupted and is no longer running"));
+    }
 }

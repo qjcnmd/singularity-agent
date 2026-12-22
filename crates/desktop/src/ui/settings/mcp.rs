@@ -276,7 +276,7 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
                 .grow(1.0),
             ),
     );
-    if let Some(err) = form.error.as_deref().or(mutation_error) {
+    if let Some(err) = mutation_error {
         f = f.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let form_max_h = dialog_body_max_h(viewport_size.1);

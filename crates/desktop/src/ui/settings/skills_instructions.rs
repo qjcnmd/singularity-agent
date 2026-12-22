@@ -373,12 +373,12 @@ pub(crate) fn instructions_section_view<S: 'static>(
             .child(status)
             .child(el().grow(1.0))
             .child(primary_button(
-                if ui.instructions_saving {
+                if ui.is_instructions_saving() {
                     "保存中…"
                 } else {
                     "保存"
                 },
-                !dirty || ui.instructions_saving || ui.instructions_loading,
+                !dirty || ui.is_instructions_saving() || ui.instructions_loading,
                 tokens,
                 move |s| on_action(s, SettingsAction::SaveInstructions),
             )),

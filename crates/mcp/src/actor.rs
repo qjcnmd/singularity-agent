@@ -401,16 +401,17 @@ fn discovery_result(
                     description: tool.description.as_deref().unwrap_or_default().into(),
                 })
                 .collect();
+            let read_only_of = |tool: &rmcp::model::Tool| {
+                tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false)
+            };
             let contract: ServerContract = listed
                 .iter()
                 .map(|tool| {
-                    let read_only =
-                        tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false);
                     (
                         tool.name.to_string(),
                         ToolContract {
                             parameters_schema: Arc::clone(&tool.input_schema),
-                            read_only,
+                            read_only: read_only_of(tool),
                         },
                     )
                 })
@@ -419,8 +420,7 @@ fn discovery_result(
             let tools = listed
                 .into_iter()
                 .map(|tool| {
-                    let read_only =
-                        tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false);
+                    let read_only = read_only_of(&tool);
                     McpTool::new(
                         tool.name.into_owned(),
                         tool.description.map(String::from).unwrap_or_default(),

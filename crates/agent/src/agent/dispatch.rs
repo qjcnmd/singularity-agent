@@ -155,23 +155,18 @@ impl Agent {
         let mut save_error = None;
         let mut barrier = BatchBarrier::None;
         loop {
-            let mut plans: Option<Vec<DispatchPlan>> = None;
             while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
-                let plans_vec = plans.get_or_insert_with(|| {
-                    pending
-                        .iter()
-                        .map(|(_, _, candidate)| {
-                            plan_next_tool(candidate, &cwd, signal.is_cancelled(), barrier)
-                        })
-                        .collect()
-                });
+                let plans: Vec<DispatchPlan> = pending
+                    .iter()
+                    .map(|(_, _, candidate)| plan_next_tool(candidate, &cwd, signal.is_cancelled(), barrier))
+                    .collect();
                 let active: Vec<&ToolConcurrency> = in_flight.values().map(|(_, _, conc)| conc).collect();
                 let Some(index) =
-                    select_next_ready_index(plans_vec.iter().map(DispatchPlan::concurrency), &active)
+                    select_next_ready_index(plans.iter().map(DispatchPlan::concurrency), &active)
                 else {
                     break;
                 };
-                let plan = plans_vec.remove(index);
+                let plan = plans.into_iter().nth(index).expect("chosen dispatch plan exists");
                 let (item_id, call, tool) = pending.remove(index).expect("chosen pending tool exists");
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: protocol::HistoryItem::Tool {
@@ -188,7 +183,6 @@ impl Agent {
                 };
                 let worker = match tool {
                     Err(execution) if workers.is_empty() => {
-                        plans = None;
                         if let Err(error) =
                             self.finish_tool(item_id, call.tool_call_id, execution, on_event).await
                         {
@@ -198,7 +192,6 @@ impl Agent {
                         continue;
                     }
                     Ok(DispatchedTool::Control(args)) => {
-                        plans = None;
                         let started = Instant::now();
                         let mut execution = self
                             .questions

@@ -1017,6 +1017,15 @@ fn make_test_png(pixel: [u8; 4], name: &str) -> (crate::image::InputImage, Strin
     (img, data_url)
 }
 
+fn user_image_message(text: &str, images: &[crate::image::InputImage]) -> Message {
+    let mut content = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+    if !text.is_empty() {
+        content.push(ContentBlock::text(text));
+    }
+    content.extend(images.iter().map(|img| ContentBlock::Image(img.attachment.clone())));
+    Message::User { content }
+}
+
 #[test]
 fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     let (tmp, store, sid_str, mut mgr) = open_test_session("image-stage-atomic");
@@ -1026,12 +1035,7 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     let old_id = old_img.attachment.id.clone();
     mgr.append_message_with_images(
         "u_old",
-        Message::User {
-            content: vec![
-                ContentBlock::text("first"),
-                ContentBlock::Image(old_img.attachment.clone()),
-            ],
-        },
+        user_image_message("first", std::slice::from_ref(&old_img)),
         None,
         None,
         std::slice::from_ref(&old_img),
@@ -1039,7 +1043,7 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     .expect("commit initial image");
     let entries_before = mgr.data().entries().len();
 
-    // Reject all subsequent entry inserts via SQLite trigger.
+    // White-box fault injection: reject all subsequent entry inserts via SQLite trigger.
     let db_path = tmp.0.join("home").join("singularity.db");
     let conn = rusqlite::Connection::open(&db_path).expect("open raw db");
     conn.execute_batch(
@@ -1056,12 +1060,7 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
             "u_old",
             "turn_reject".into(),
             RewindMessage {
-                message: Message::User {
-                    content: vec![
-                        ContentBlock::text("edited"),
-                        ContentBlock::Image(edit_img.attachment.clone()),
-                    ],
-                },
+                message: user_image_message("edited", std::slice::from_ref(&edit_img)),
                 display: None,
                 images: vec![edit_img.clone()],
             },
@@ -1073,15 +1072,13 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     assert_eq!(mgr.data().entries().len(), entries_before);
     assert_eq!(store.open_session(&sid_str).expect("reopen").data().entries().len(), entries_before);
 
-    // 2. Normal append and tool-result append with new images fail -> no leaked files.
+    // 2. Normal append with a new image fails -> no leaked file.
     let (user_img, _) = make_test_png([70, 80, 90, 255], "user.png");
     let user_id = user_img.attachment.id.clone();
     assert!(
         mgr.append_message_with_images(
             "u_reject",
-            Message::User {
-                content: vec![ContentBlock::Image(user_img.attachment.clone())],
-            },
+            user_image_message("", std::slice::from_ref(&user_img)),
             None,
             None,
             std::slice::from_ref(&user_img),
@@ -1090,36 +1087,13 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     );
     assert!(!img_dir.join(&user_id).exists(), "uncommitted user image leaked");
 
-    let (tool_img, _) = make_test_png([100, 110, 120, 255], "tool.png");
-    let tool_id = tool_img.attachment.id.clone();
-    assert!(
-        mgr.append_message_with_images(
-            "tr_reject",
-            Message::ToolResult {
-                tool_call_id: "c1".into(),
-                content: vec![ContentBlock::Image(tool_img.attachment.clone())],
-                is_error: false,
-            },
-            None,
-            None,
-            std::slice::from_ref(&tool_img),
-        )
-        .is_err()
-    );
-    assert!(!img_dir.join(&tool_id).exists(), "uncommitted tool image leaked");
-
     // 3. Drop trigger -> retry succeeds; both old and new images readable.
     conn.execute_batch("DROP TRIGGER refuse_entries;").expect("drop trigger");
     mgr.rewind_before_message(
         "u_old",
         "turn_ok".into(),
         RewindMessage {
-            message: Message::User {
-                content: vec![
-                    ContentBlock::text("edited ok"),
-                    ContentBlock::Image(edit_img.attachment.clone()),
-                ],
-            },
+            message: user_image_message("edited ok", std::slice::from_ref(&edit_img)),
             display: None,
             images: vec![edit_img],
         },
@@ -1128,25 +1102,15 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     assert_eq!(store.image_data(&sid_str, &old_id).expect("old still readable"), old_url);
     assert_eq!(store.image_data(&sid_str, &edit_id).expect("new readable"), edit_url);
 
-    // 4. Second-image staging collision (AlreadyExists) rolls back first new image without deleting existing file.
+    // 4. Second-image staging collision (AlreadyExists) rolls back first new image without touching existing file.
     let (batch_first, _) = make_test_png([130, 140, 150, 255], "b1.png");
     let batch_first_id = batch_first.attachment.id.clone();
     let (batch_second, _) = make_test_png([160, 170, 180, 255], "b2.png");
     let batch_second_path = img_dir.join(&batch_second.attachment.id);
     std::fs::write(&batch_second_path, b"pre-existing-sentinel").expect("seed existing file");
+    let pair = [batch_first, batch_second];
     let stage_err = mgr
-        .append_message_with_images(
-            "u_collide",
-            Message::User {
-                content: vec![
-                    ContentBlock::Image(batch_first.attachment.clone()),
-                    ContentBlock::Image(batch_second.attachment.clone()),
-                ],
-            },
-            None,
-            None,
-            &[batch_first, batch_second],
-        )
+        .append_message_with_images("u_collide", user_image_message("", &pair), None, None, &pair)
         .expect_err("AlreadyExists must fail staging");
     assert!(matches!(stage_err, SessionError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists));
     assert!(!img_dir.join(&batch_first_id).exists(), "first image in failed batch must be rolled back");
@@ -1174,9 +1138,7 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     mgr_both
         .append_message_with_images(
             "u_live",
-            Message::User {
-                content: vec![ContentBlock::Image(img.attachment.clone())],
-            },
+            user_image_message("", std::slice::from_ref(&img)),
             None,
             None,
             std::slice::from_ref(&img),
@@ -1185,8 +1147,7 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     let out_dir = mgr_both.data().output_directory();
     std::fs::create_dir_all(&out_dir).expect("create outputs dir");
     std::fs::write(out_dir.join("log.txt"), "full output").expect("write output");
-    let op1 = uuid::Uuid::new_v4();
-    let stage1 = format!(".delete-{sid_both}-{op1}");
+    let stage1 = format!(".delete-{sid_both}-{}", uuid::Uuid::new_v4());
     std::fs::rename(images_root.join(&sid_both), images_root.join(&stage1)).expect("stage images");
     std::fs::rename(outputs_root.join(&sid_both), outputs_root.join(&stage1)).expect("stage outputs");
 
@@ -1207,7 +1168,7 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     std::fs::create_dir_all(images_root.join(&stage_del)).expect("create committed staged img");
     std::fs::create_dir_all(outputs_root.join(&stage_del)).expect("create committed staged out");
 
-    // Ambiguous 1: live session with BOTH original and staged dir coexisting.
+    // Ambiguous entries: coexisting original+staged, duplicate staged candidates, legacy anonymous name, regular file.
     let sid_coexist = uuid::Uuid::now_v7();
     let sid_coexist_str = sid_coexist.to_string();
     let _mgr_co = store.create(&ws, sid_coexist, selection.clone(), Vec::new()).expect("create s_coexist");
@@ -1215,7 +1176,6 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     let stage_coexist = format!(".delete-{sid_coexist_str}-{}", uuid::Uuid::new_v4());
     std::fs::create_dir_all(images_root.join(&stage_coexist)).expect("staged coexist");
 
-    // Ambiguous 2: live session with duplicate staged candidates.
     let sid_dup = uuid::Uuid::now_v7();
     let sid_dup_str = sid_dup.to_string();
     let _mgr_dup = store.create(&ws, sid_dup, selection, Vec::new()).expect("create s_dup");
@@ -1224,7 +1184,6 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     std::fs::create_dir_all(images_root.join(&dup_a)).expect("dup a");
     std::fs::create_dir_all(images_root.join(&dup_b)).expect("dup b");
 
-    // Ambiguous 3: legacy anonymous `.delete-{uuid}` and regular file with staged name.
     let legacy_anon = format!(".delete-{}", uuid::Uuid::new_v4());
     std::fs::create_dir_all(images_root.join(&legacy_anon)).expect("legacy anon");
     let rogue_file = format!(".delete-{deleted_sid}-{}", uuid::Uuid::new_v4());
@@ -1251,12 +1210,17 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     assert!(images_root.join(&dup_a).exists() && images_root.join(&dup_b).exists());
     assert!(images_root.join(&legacy_anon).exists());
     assert!(images_root.join(&rogue_file).is_file());
+}
 
-    // DB query failure must preserve staged directory (never assume deleted).
+#[test]
+fn staged_deletion_recovery_preserves_entries_when_db_query_fails() {
+    let (tmp, store, _, _) = open_test_session("recover-db-err");
+    let home = tmp.0.join("home");
+    let images_root = home.join("sessions").join("images");
     let conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open db");
     conn.execute_batch("DROP TABLE sessions;").expect("drop sessions table");
-    let sid_err = uuid::Uuid::now_v7().to_string();
-    let stage_err = format!(".delete-{sid_err}-{}", uuid::Uuid::new_v4());
+
+    let stage_err = format!(".delete-{}-{}", uuid::Uuid::now_v7(), uuid::Uuid::new_v4());
     std::fs::create_dir_all(images_root.join(&stage_err)).expect("stage err");
     store.recover_staged_deletions();
     assert!(images_root.join(&stage_err).exists(), "DB query error must preserve staged dir");

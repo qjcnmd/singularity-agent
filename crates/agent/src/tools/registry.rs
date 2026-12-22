@@ -423,28 +423,7 @@ impl ToolRegistrySnapshot {
     }
 
     fn script_snapshot(&self) -> Self {
-        let mut inner = Self { script_only: true, ..Self::default() };
-        for &tool in BuiltinToolName::ALL {
-            let policy = tool_policy(tool);
-            if !policy.scriptable || !self.is_enabled(tool) {
-                continue;
-            }
-            match policy.group {
-                BuiltinToolGroup::Static(_) => {
-                    inner.enabled_static.insert(tool);
-                }
-                BuiltinToolGroup::Web => {
-                    inner.web = self.web.clone();
-                }
-                BuiltinToolGroup::Skills => {
-                    inner.skills = self.skills.clone();
-                }
-                BuiltinToolGroup::Mcp => {
-                    inner.mcp_servers = self.mcp_servers.clone();
-                }
-            }
-        }
-        inner
+        Self { script_only: true, ..self.clone() }
     }
 
     pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<DispatchedTool, ToolExecution> {

@@ -15,7 +15,7 @@ pub mod tool_catalog;
 pub mod workspace;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -47,10 +47,10 @@ use workspace::{FileTabState, WorkspaceChangesCache, workspace_key};
 
 pub use annotations::AnnotationJumpTarget;
 pub use pending::{
-    DecodedImageEvent, InstructionsSaveCompletion, McpSaveCompletion, ORIGIN_ATTACHMENTS,
-    ORIGIN_DIRECTORY_PICKER, ORIGIN_WEB_SEARCH, PendingAction, RewindCompletion, origin_control,
-    origin_delete_session, origin_remove_provider, origin_remove_workspace, origin_rename_session,
-    origin_rewind, origin_save_mcp, origin_save_provider, origin_session,
+    DecodedImageEvent, ORIGIN_ATTACHMENTS, ORIGIN_DIRECTORY_PICKER, ORIGIN_WEB_SEARCH, PendingAction,
+    RewindCompletion, SettingsCompletion, origin_control, origin_delete_session, origin_remove_provider,
+    origin_remove_workspace, origin_rename_session, origin_rewind, origin_save_mcp, origin_save_provider,
+    origin_session,
 };
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
@@ -143,11 +143,7 @@ pub struct AppStore {
     pub skills_errors: BTreeMap<String, String>,
     pub instructions: BTreeMap<Option<String>, TextDocument>,
     pub instructions_errors: BTreeMap<Option<String>, String>,
-    pub instructions_save_completions: Vec<InstructionsSaveCompletion>,
-    pub provider_saved_ids: Vec<String>,
-    pub provider_removed_ids: Vec<String>,
-    pub web_search_saved_seq: u64,
-    pub mcp_save_completions: Vec<McpSaveCompletion>,
+    pub settings_completions: Vec<SettingsCompletion>,
     pub rewind_completions: Vec<RewindCompletion>,
     pub restore_draft_seq: u64,
     pub discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
@@ -169,7 +165,6 @@ pub struct AppStore {
     prefs_debouncer: PrefsDebouncer,
     viewport_width: f32,
     system_dark: bool,
-    buffering_sessions: BTreeMap<String, usize>,
     resyncing: bool,
     focus_seq: u64,
     selection_request: u64,
@@ -247,11 +242,7 @@ impl AppStore {
             skills_errors: BTreeMap::new(),
             instructions: BTreeMap::new(),
             instructions_errors: BTreeMap::new(),
-            instructions_save_completions: Vec::new(),
-            provider_saved_ids: Vec::new(),
-            provider_removed_ids: Vec::new(),
-            web_search_saved_seq: 0,
-            mcp_save_completions: Vec::new(),
+            settings_completions: Vec::new(),
             rewind_completions: Vec::new(),
             restore_draft_seq: 0,
             discovered_models_result: None,
@@ -273,7 +264,6 @@ impl AppStore {
             prefs_debouncer: PrefsDebouncer::default(),
             viewport_width,
             system_dark,
-            buffering_sessions: BTreeMap::new(),
             resyncing: false,
             focus_seq: 0,
             selection_request: 0,
@@ -441,7 +431,6 @@ impl AppStore {
             return;
         }
         self.queued_frames.clear();
-        self.buffering_sessions.clear();
         self.pending_delta = None;
         self.latest_read_id = None;
         self.bootstrap_load = LoadStatus::Loading;
@@ -638,30 +627,32 @@ impl AppStore {
         }
     }
 
-    pub(super) fn apply_session_read_ok(&mut self, read: SessionReadResult) {
+    pub(super) fn apply_session_read_ok(&mut self, read: SessionReadResult) -> bool {
         let id = read.history.summary.thread_id.clone();
         let prev_phase = self.sync.live_sessions.get(&id).map(|l| l.phase);
-        if accept_session_read(&mut self.sync, read) {
-            self.refresh_timeline_cache();
-            let pending = self.sync.session.as_ref().map(|session| {
-                (
-                    session.summary.thread_id.clone(),
-                    session.runtime.pending_question.as_ref().map(|q| q.item_id.clone()),
-                )
-            });
-            if let Some((thread_id, item_id)) = pending {
-                self.retain_question_draft(&thread_id, item_id.as_deref());
-            }
-            if let Some(next_phase) = self.sync.live_sessions.get(&id).map(|l| l.phase) {
-                reduce_unread_single(
-                    &mut self.unread_sessions,
-                    &id,
-                    prev_phase,
-                    next_phase,
-                    self.prefs.selected_session_id.as_deref(),
-                );
-            }
+        if !accept_session_read(&mut self.sync, read) {
+            return false;
         }
+        self.refresh_timeline_cache();
+        let pending = self.sync.session.as_ref().map(|session| {
+            (
+                session.summary.thread_id.clone(),
+                session.runtime.pending_question.as_ref().map(|q| q.item_id.clone()),
+            )
+        });
+        if let Some((thread_id, item_id)) = pending {
+            self.retain_question_draft(&thread_id, item_id.as_deref());
+        }
+        if let Some(next_phase) = self.sync.live_sessions.get(&id).map(|l| l.phase) {
+            reduce_unread_single(
+                &mut self.unread_sessions,
+                &id,
+                prev_phase,
+                next_phase,
+                self.prefs.selected_session_id.as_deref(),
+            );
+        }
+        true
     }
 
     pub(super) fn flush_queued_frames(&mut self) {
@@ -685,6 +676,12 @@ impl AppStore {
         self.pending_actions.remove(action);
     }
 
+    pub(super) fn finish_pending_origin(&mut self, action: &PendingAction) -> String {
+        let origin = action.origin();
+        self.finish_pending(action);
+        origin
+    }
+
     pub fn is_pending(&self, action: &PendingAction) -> bool {
         self.pending_actions.contains(action)
     }
@@ -697,24 +694,11 @@ impl AppStore {
         session_id.is_some_and(|sid| self.is_pending(&PendingAction::CompactSession(sid.to_owned())))
     }
 
-    pub(super) fn begin_buffering_session(&mut self, session_id: &str) {
-        *self.buffering_sessions.entry(session_id.to_owned()).or_default() += 1;
-    }
-
-    pub(super) fn finish_buffering_session(&mut self, session_id: &str) {
-        if let Some(count) = self.buffering_sessions.get_mut(session_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.buffering_sessions.remove(session_id);
-            }
-        }
-    }
-
     pub(super) fn is_buffering_selected_session(&self) -> bool {
-        self.prefs
-            .selected_session_id
-            .as_deref()
-            .is_some_and(|sid| self.buffering_sessions.contains_key(sid))
+        self.prefs.selected_session_id.as_deref().is_some_and(|sid| {
+            self.is_pending(&PendingAction::RewindSession(sid.to_owned()))
+                || self.is_pending(&PendingAction::SwitchBranch(sid.to_owned()))
+        })
     }
 
     pub(super) fn clear_pending_delta_for(&mut self, session_id: &str) {

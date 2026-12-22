@@ -185,7 +185,7 @@ pub(super) fn render_user_message<S: 'static>(
             std::rc::Rc::clone(inline_lens),
             std::rc::Rc::clone(inline_lens),
         );
-        let submitting = ui.inline_edit_submitting;
+        let submitting = ui.inline_edit_request_seq.is_some();
         let ring = color_mix_srgb(tokens.accent, tokens.line_strong, 0.5);
         let mut editor_col = col()
             .key(format!("inline-edit-{message_id}"))
