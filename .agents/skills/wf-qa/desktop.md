@@ -15,7 +15,7 @@ if ($LASTEXITCODE -or !$qa.qaHome) { throw '隔离环境准备失败' }
 
 ## 真实窗口
 
-后台运行 `pwsh -File scripts/qa-env.ps1 -Action launch`。等到 `QA_READY`，用 status 的 pid 定位窗口，确认目标控件已可用后用原生桌面工具操作。涉及模型或工具时打开 qaWs 示例项目，核对模型回复、工具结果、文件及 qaHome/logs/singularity.log。正常关窗后再 launch 可复查恢复，上次日志在 qaRoot 下。超时检查进程、日志和 SINGULARITY_LOG / RUST_LOG 是否过滤了 INFO。输入法、窗口焦点、系统缩放与实际流畅度在真实窗口验证。
+后台运行 `pwsh -File scripts/qa-env.ps1 -Action launch`。等到 `QA_READY`，用 status 的 pid 定位窗口，确认目标控件已可用后用原生桌面工具操作。涉及模型或工具时打开 qaWs 示例项目，核对模型回复、工具结果、文件及 qaHome/logs/singularity.log。正常关窗后再 launch 可复查恢复，上次日志在 qaRoot 下。超时核对本次进程和日志。输入法、窗口焦点、系统缩放与实际流畅度在真实窗口验证。
 
 ## 重放与连续观察
 

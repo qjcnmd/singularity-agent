@@ -190,6 +190,10 @@ function Invoke-Launch {
     Stop-QaDesktopProcess $state.pid
 
     $env:SINGULARITY_HOME = [string]$state.qaHome
+    # An inherited warn-only filter would hide the INFO readiness marker.
+    $filter = if ($env:SINGULARITY_LOG) { $env:SINGULARITY_LOG } else { $env:RUST_LOG }
+    if ($filter) { $env:SINGULARITY_LOG = "$filter,desktop::ui::events=info" }
+
     # Keep earlier launches for diagnosis, but only accept a marker from this launch.
     $logPath = Join-Path $state.qaHome 'logs\singularity.log'
     if (Test-Path -LiteralPath $logPath -PathType Leaf) {
