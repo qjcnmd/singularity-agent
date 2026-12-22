@@ -6,6 +6,7 @@ pub mod drafts;
 mod events;
 pub mod execution;
 pub mod models;
+pub mod pending;
 pub mod prefs;
 pub mod sync;
 pub mod timeline;
@@ -45,6 +46,12 @@ use todos::{TodoItem, latest_todos};
 use workspace::{FileTabState, WorkspaceChangesCache, workspace_key};
 
 pub use annotations::AnnotationJumpTarget;
+pub use pending::{
+    DecodedImageEvent, InstructionsSaveCompletion, McpSaveCompletion, ORIGIN_ATTACHMENTS,
+    ORIGIN_DIRECTORY_PICKER, ORIGIN_WEB_SEARCH, PendingAction, RewindCompletion, origin_control,
+    origin_delete_session, origin_remove_provider, origin_remove_workspace, origin_rename_session,
+    origin_rewind, origin_save_mcp, origin_save_provider, origin_session,
+};
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
 const MAX_SESSION_IMAGE_ENTRIES: usize = 32;
@@ -106,104 +113,6 @@ pub struct ToastMessage {
 pub struct SubmissionState {
     pub can_submit: bool,
     pub blocked_reason: Option<&'static str>,
-}
-
-pub fn origin_session(id: Option<&str>) -> String {
-    format!("session:{}", id.unwrap_or("none"))
-}
-pub fn origin_control(session_id: Option<&str>, control_id: &str) -> String {
-    format!("control:{}:{control_id}", session_id.unwrap_or("none"))
-}
-pub fn origin_rename_session(session_id: &str) -> String {
-    format!("inline:session.rename:{session_id}")
-}
-pub fn origin_delete_session(session_id: &str) -> String {
-    format!("inline:session.delete:{session_id}")
-}
-pub fn origin_rewind(session_id: &str) -> String {
-    format!("inline:session.rewind:{session_id}")
-}
-pub fn origin_remove_workspace(root: &str) -> String {
-    format!("inline:workspace.remove:{root}")
-}
-pub fn origin_save_provider(provider_id: &str) -> String {
-    format!("inline:model.saveProvider:{provider_id}")
-}
-pub fn origin_remove_provider(provider_id: &str) -> String {
-    format!("inline:model.removeProvider:{provider_id}")
-}
-pub fn origin_save_mcp(server_id: &str) -> String {
-    format!("inline:mcp.save:{server_id}")
-}
-
-pub const ORIGIN_WEB_SEARCH: &str = "inline:model.saveWebSearch:web";
-pub const ORIGIN_DIRECTORY_PICKER: &str = "directory:picker";
-pub const ORIGIN_ATTACHMENTS: &str = "attachments";
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PendingAction {
-    SubmitSession(Option<String>),
-    AbortSession(String),
-    CompactSession(String),
-    RewindSession(String),
-    SwitchBranch(String),
-    UpdateSessionSettings(String),
-    RenameSession(String),
-    DeleteSession(String),
-    AnswerQuestion { session_id: String, item_id: String },
-    StopBackgroundTask { session_id: String, task_id: String },
-    AddWorkspace,
-    RemoveWorkspace(String),
-    SaveProvider(String),
-    RemoveProvider(String),
-    SaveWebSearch,
-    SaveMcp(String),
-}
-
-impl PendingAction {
-    pub fn origin(&self) -> String {
-        match self {
-            Self::SubmitSession(sid) => origin_session(sid.as_deref()),
-            Self::AbortSession(sid)
-            | Self::CompactSession(sid)
-            | Self::SwitchBranch(sid)
-            | Self::UpdateSessionSettings(sid) => origin_session(Some(sid)),
-            Self::RewindSession(sid) => origin_rewind(sid),
-            Self::RenameSession(sid) => origin_rename_session(sid),
-            Self::DeleteSession(sid) => origin_delete_session(sid),
-            Self::AnswerQuestion { session_id, item_id } => origin_control(Some(session_id), item_id),
-            Self::StopBackgroundTask { session_id, task_id } => origin_control(Some(session_id), task_id),
-            Self::AddWorkspace => ORIGIN_DIRECTORY_PICKER.to_owned(),
-            Self::RemoveWorkspace(root) => origin_remove_workspace(root),
-            Self::SaveProvider(pid) => origin_save_provider(pid),
-            Self::RemoveProvider(pid) => origin_remove_provider(pid),
-            Self::SaveWebSearch => ORIGIN_WEB_SEARCH.to_owned(),
-            Self::SaveMcp(sid) => origin_save_mcp(sid),
-        }
-    }
-}
-
-pub type DecodedImageEvent = (crate::bridge::ImageDecodeKey, Result<(u32, u32, Vec<u8>), String>);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RewindCompletion {
-    pub session_id: String,
-    pub message_id: String,
-    pub edit_seq: u64,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpSaveCompletion {
-    pub server_id: String,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionsSaveCompletion {
-    pub seq: u64,
-    pub target_key: Option<String>,
-    pub error: Option<String>,
 }
 
 /// Complete single-source-of-truth frontend state store for the native Rune desktop app.
