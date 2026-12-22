@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::state::execution::SessionContext;
-use crate::state::workspace::{FileTab, normalize_path, workspace_key};
+use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
 
 use super::DesktopApp;
 
@@ -144,9 +144,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         }
         FilePanelAction::CloseTab(id) => {
             let closed_doc_key = app.store.file_tabs.tabs.iter().find_map(|tab| match tab {
-                FileTab::File { id: tid, cwd, path, .. } if tid == &id => {
-                    Some(format!("{}\0{}", workspace_key(cwd), normalize_path(path)))
-                }
+                FileTab::File { id: tid, cwd, path, .. } if tid == &id => Some(workspace_doc_key(cwd, path)),
                 _ => None,
             });
             app.store.file_tabs.close(&id);
@@ -158,15 +156,12 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
                     .settings
                     .selected_skill
                     .as_ref()
-                    .and_then(|sk| settings_workspace(app).map(|ws| (ws, sk.path.as_str())))
-                    .map(|(ws, p)| format!("{}\0{}", workspace_key(&ws), normalize_path(p)));
+                    .and_then(|sk| settings_workspace(app).map(|ws| workspace_doc_key(&ws, &sk.path)));
                 let still_open = app.store.file_tabs.tabs.iter().any(|tab| match tab {
-                    FileTab::File { cwd, path, .. } => {
-                        format!("{}\0{}", workspace_key(cwd), normalize_path(path)) == doc_key
-                    }
+                    FileTab::File { cwd, path, .. } => workspace_doc_key(cwd, path) == doc_key,
                     FileTab::Changes { .. } => false,
                 });
-                if !still_open && skill_doc_key.as_deref() != Some(doc_key.as_str()) {
+                if !still_open && skill_doc_key.as_ref() != Some(&doc_key) {
                     app.store.open_documents.remove(&doc_key);
                     app.store.failed_file_tabs.remove(&doc_key);
                 }
@@ -273,7 +268,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             if let Some(FileTab::File { cwd, path, .. }) =
                 app.store.file_tabs.tabs.iter().find(|t| t.id() == id).cloned()
             {
-                let key = format!("{}\0{}", workspace_key(&cwd), normalize_path(&path));
+                let key = workspace_doc_key(&cwd, &path);
                 app.store.failed_file_tabs.remove(&key);
                 app.file_panel.tab_errors.remove(&id);
             }

@@ -53,7 +53,7 @@ pub(super) struct ConvCtx<'a, S: 'static> {
     pub can_edit: bool,
     pub ui: &'a ConversationUi,
     pub annotations_ui: &'a AnnotationsUi,
-    pub session_images: &'a BTreeMap<String, Pixels>,
+    pub session_images: &'a BTreeMap<(String, String), Pixels>,
     pub cb: &'a ConvCb<S>,
     pub inline_lens: &'a EditLens<S>,
 }
@@ -317,6 +317,12 @@ pub enum ConversationAction {
         session_id: String,
         image: ImageAttachment,
     },
+    ImageVisibilityChanged {
+        session_id: String,
+        slot_key: String,
+        image_id: String,
+        visible: bool,
+    },
     OpenFile {
         path: String,
     },
@@ -450,6 +456,7 @@ pub fn apply_conversation_action(
         ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann, now),
         ConversationAction::OpenDiagram { .. }
         | ConversationAction::OpenImage { .. }
+        | ConversationAction::ImageVisibilityChanged { .. }
         | ConversationAction::OpenExternalUrl { .. }
         | ConversationAction::SwitchBranch { .. }
         | ConversationAction::SubmitEditMessage { .. }
@@ -601,7 +608,7 @@ pub fn conversation_view<S: 'static>(
     reduced_motion: bool,
     ui: &ConversationUi,
     annotations_ui: &AnnotationsUi,
-    session_images: &BTreeMap<String, Pixels>,
+    session_images: &BTreeMap<(String, String), Pixels>,
     on_action: impl Fn(&mut S, ConversationAction) + Clone + 'static,
     on_inline_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
 ) -> El {

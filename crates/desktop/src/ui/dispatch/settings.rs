@@ -7,7 +7,7 @@ use rune::TextEdit;
 
 use crate::state::PendingAction;
 use crate::state::models::parse_capacity;
-use crate::state::workspace::{normalize_path, workspace_key};
+use crate::state::workspace::{normalize_path, workspace_doc_key, workspace_key};
 
 use super::DesktopApp;
 
@@ -433,7 +433,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             if let (Some(skill), Some(ws), Some(bridge)) =
                 (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
             {
-                let key = format!("{}\0{}", workspace_key(&ws), normalize_path(&skill.path));
+                let key = workspace_doc_key(&ws, &skill.path);
                 app.store.failed_file_tabs.remove(&key);
                 bridge.read_text_file(ws, normalize_path(&skill.path));
             }

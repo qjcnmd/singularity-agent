@@ -20,9 +20,7 @@ use super::primitives::{
 };
 use crate::icons::{CHECK, COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, file_type_icon_with_deleted, lucide};
 use crate::state::AppStore;
-use crate::state::workspace::{
-    FileTab, display_path, normalize_path, path_extension, split_path_name_dir, workspace_key,
-};
+use crate::state::workspace::{FileTab, display_path, path_extension, split_path_name_dir, workspace_key};
 use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens};
 
 pub use diff::{
@@ -170,12 +168,7 @@ pub(super) fn small_icon_btn<S: 'static>(
     small_icon_btn_color(label, ic, size, tokens.ink_soft, tokens, on_press)
 }
 pub(super) fn find_open_document<'a>(store: &'a AppStore, cwd: &str, path: &str) -> Option<&'a TextDocument> {
-    let norm = normalize_path(path);
-    store
-        .open_documents
-        .get(&norm)
-        .or_else(|| store.open_documents.get(path))
-        .or_else(|| store.open_documents.get(&format!("{}\0{norm}", workspace_key(cwd))))
+    store.open_documents.get(&crate::state::workspace::workspace_doc_key(cwd, path))
 }
 
 pub fn file_panel_view<S: 'static>(

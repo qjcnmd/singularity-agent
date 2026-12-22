@@ -173,17 +173,7 @@ fn render_viewed_images_block<S: 'static>(
     let (icon_c, verb_c, _, _) = step_visual_colors(false, false, hovered, tokens);
 
     let title = format!("已查看 {} 张图像", images.len());
-    let (tk, hk, sid_i, cb_t, cb_h, cb_img) = (
-        toggle_key,
-        hover_key,
-        ctx.session_id.to_owned(),
-        std::rc::Rc::clone(cb),
-        std::rc::Rc::clone(cb),
-        std::rc::Rc::clone(cb),
-    );
-    let on_img: super::cards::OpenImageCb<S> = std::rc::Rc::new(move |s: &mut S, image| {
-        cb_img(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image });
-    });
+    let (tk, hk, cb_t, cb_h) = (toggle_key, hover_key, std::rc::Rc::clone(cb), std::rc::Rc::clone(cb));
 
     let head = row()
         .key(format!("viewed-images-head-{block_key}"))
@@ -223,9 +213,10 @@ fn render_viewed_images_block<S: 'static>(
         el().w_full().min_w(0.0).pl(22.0).pt(4.0).pb(2.0).child(attached_images_view(
             images,
             ctx.session_id,
+            block_key,
             ctx.session_images,
             tokens,
-            &on_img,
+            cb,
         ))
     } else {
         el()

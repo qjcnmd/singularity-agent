@@ -85,6 +85,8 @@ pub struct SidebarView {
     pub collapsed: Vec<String>,
 }
 
+pub const SCROLL_ANCHOR_ID: &str = "__scroll__";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ViewportAnchor {

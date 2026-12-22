@@ -314,11 +314,8 @@ pub(super) fn render_user_message<S: 'static>(
             })
             .border(if status == TurnStatus::Failed { 1.0 } else { 0.0 }, tokens.danger.alpha(0.22));
         if !images.is_empty() {
-            let (sid_i, cb_i) = (session_id.to_owned(), std::rc::Rc::clone(cb));
-            let on_img: super::cards::OpenImageCb<S> = Rc::new(move |s: &mut S, img| {
-                cb_i(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image: img });
-            });
-            bubble = bubble.child(attached_images_view(images, session_id, session_images, tokens, &on_img));
+            bubble =
+                bubble.child(attached_images_view(images, session_id, item_key, session_images, tokens, cb));
         }
         if let Some(chips) = file_chips_view(files, tokens) {
             bubble = bubble.child(chips);

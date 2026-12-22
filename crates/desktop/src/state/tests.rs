@@ -567,7 +567,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     store.prefs.viewport_anchors.insert(
         TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
-            anchor_item_id: "__scroll__".into(),
+            anchor_item_id: crate::state::prefs::SCROLL_ANCHOR_ID.into(),
             offset: 120.0,
         },
     );
@@ -1253,6 +1253,254 @@ fn discover_models_and_settings_saves_invalidate_stale_results() {
         app.settings.instructions_saving,
         "sync_instruction_draft must not prematurely clear instructions_saving"
     );
+
+    if let Some(b) = app.bridge.take() {
+        b.shutdown();
+    }
+}
+
+#[test]
+fn session_image_loading_stays_bounded_and_idle_across_33_and_60_images_failures_and_deletes() {
+    let tmp = TempQaDir::new("d6-images");
+    let home = tmp.0.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let mut app = crate::ui::DesktopApp::new();
+    let bridge = crate::bridge::Bridge::start_in(&home, true, None).expect("start isolated bridge");
+    app.bridge = Some(bridge);
+    seed_test_store(&mut app.store);
+    let sid = TEST_SESSION_ID.to_owned();
+    app.last_session_id = Some(sid.clone());
+
+    // Populate 60 distinct images across user messages (plus a duplicate of img-59).
+    {
+        let session = app.store.sync.session.as_mut().unwrap();
+        session.facts.push(protocol::ThreadTurn {
+            started_at: "2026-12-20T09:00:00Z".into(),
+            finished_at: None,
+            turn_id: "turn-img".into(),
+            status: TurnStatus::Completed,
+            error: None,
+            items: Vec::new(),
+            stats: None,
+        });
+        let turn = &mut session.facts[0];
+        for i in 0..60usize {
+            let att = protocol::ImageAttachment {
+                id: format!("img-{i:02}"),
+                name: format!("pic-{i:02}.png"),
+                mime_type: "image/png".into(),
+                width: 4,
+                height: 4,
+            };
+            turn.items.push(HistoryItem::Message {
+                id: format!("m-img-{i:02}"),
+                role: HistoryMessageRole::User,
+                status: TurnStatus::Completed,
+                text: format!("msg {i}"),
+                images: vec![att],
+                files: Vec::new(),
+                annotations: Vec::new(),
+                skills: Vec::new(),
+                branch: None,
+                stats: None,
+                at: None,
+            });
+        }
+        turn.items.push(HistoryItem::Message {
+            id: "m-img-dup".into(),
+            role: HistoryMessageRole::User,
+            status: TurnStatus::Completed,
+            text: "dup".into(),
+            images: vec![protocol::ImageAttachment {
+                id: "img-59".into(),
+                name: "pic-59.png".into(),
+                mime_type: "image/png".into(),
+                width: 4,
+                height: 4,
+            }],
+            files: Vec::new(),
+            annotations: Vec::new(),
+            skills: Vec::new(),
+            branch: None,
+            stats: None,
+            at: None,
+        });
+    }
+
+    // 1. Even if 40 images are marked simultaneously visible (> 32 cache cap), demand caps at 32 and reaches steady-state 0 work.
+    for i in 20..60usize {
+        crate::ui::dispatch::handle_conversation(
+            &mut app,
+            crate::ui::conversation::ConversationAction::ImageVisibilityChanged {
+                session_id: sid.clone(),
+                slot_key: format!("m-img-{i:02}:0"),
+                image_id: format!("img-{i:02}"),
+                visible: true,
+            },
+        );
+    }
+    let dummy_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
+    for _ in 0..20 {
+        crate::ui::dispatch::sync_after_state_change(&mut app);
+        crate::ui::dispatch::ensure_data_loaded(&mut app);
+        let reads: Vec<(String, String)> = app.store.pending_session_image_reads.iter().cloned().collect();
+        for (s, iid) in reads {
+            app.store.apply_bridge_event(
+                BridgeEvent::SessionImageRead {
+                    session_id: s,
+                    image_id: iid,
+                    result: Ok(dummy_url.clone()),
+                },
+                app.bridge.as_ref(),
+                Instant::now(),
+            );
+        }
+        crate::ui::dispatch::sync_after_state_change(&mut app);
+        crate::ui::dispatch::ensure_data_loaded(&mut app);
+        let decodes: Vec<crate::bridge::ImageDecodeKey> = app.pending_decode_keys.iter().cloned().collect();
+        for key in decodes {
+            app.store.apply_bridge_event(
+                BridgeEvent::ImageDecoded { key, result: Ok((2, 2, vec![255; 16])) },
+                app.bridge.as_ref(),
+                Instant::now(),
+            );
+        }
+    }
+    assert_eq!(app.session_images_pixels.len(), 32, "cache must stay bounded at 32");
+    for round in 0..5 {
+        crate::ui::dispatch::sync_after_state_change(&mut app);
+        crate::ui::dispatch::ensure_data_loaded(&mut app);
+        assert!(
+            app.store.pending_session_image_reads.is_empty(),
+            "idle round {round} triggered unexpected image reads"
+        );
+        assert!(
+            app.pending_decode_keys.is_empty(),
+            "idle round {round} triggered unexpected image decodes"
+        );
+    }
+
+    // 2. Duplicate slot visibility: hiding one slot of img-59 while another stays visible keeps it demanded.
+    crate::ui::dispatch::handle_conversation(
+        &mut app,
+        crate::ui::conversation::ConversationAction::ImageVisibilityChanged {
+            session_id: sid.clone(),
+            slot_key: "m-img-dup:0".into(),
+            image_id: "img-59".into(),
+            visible: true,
+        },
+    );
+    crate::ui::dispatch::handle_conversation(
+        &mut app,
+        crate::ui::conversation::ConversationAction::ImageVisibilityChanged {
+            session_id: sid.clone(),
+            slot_key: "m-img-59:0".into(),
+            image_id: "img-59".into(),
+            visible: false,
+        },
+    );
+    assert!(app.visible_image_slots.iter().any(|(_, _, iid)| iid == "img-59"));
+
+    // 3. Corrupt image decode failure releases pending_decode_keys and stops retrying until explicit open/retry.
+    let bad_draft_key = crate::bridge::ImageDecodeKey::DraftThumb(1);
+    app.pending_decode_keys.insert(bad_draft_key.clone());
+    assert!(app.store.apply_bridge_event(
+        BridgeEvent::ImageDecoded {
+            key: bad_draft_key.clone(),
+            result: Err("corrupt png".into()),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    ));
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert!(!app.pending_decode_keys.contains(&bad_draft_key));
+    assert!(app.failed_decode_keys.contains(&bad_draft_key));
+
+    for i in 20..60usize {
+        app.visible_image_slots
+            .remove(&(sid.clone(), format!("m-img-{i:02}:0"), format!("img-{i:02}")));
+    }
+    app.visible_image_slots.remove(&(sid.clone(), "m-img-dup:0".into(), "img-59".into()));
+    crate::ui::dispatch::handle_conversation(
+        &mut app,
+        crate::ui::conversation::ConversationAction::ImageVisibilityChanged {
+            session_id: sid.clone(),
+            slot_key: "m-img-00:0".into(),
+            image_id: "img-00".into(),
+            visible: true,
+        },
+    );
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionImageRead {
+            session_id: sid.clone(),
+            image_id: "img-00".into(),
+            result: Ok(dummy_url.clone()),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    crate::ui::dispatch::ensure_data_loaded(&mut app);
+    let img00_inline = crate::bridge::ImageDecodeKey::SessionInline {
+        session_id: sid.clone(),
+        image_id: "img-00".into(),
+    };
+    assert!(app.pending_decode_keys.contains(&img00_inline));
+    app.store.apply_bridge_event(
+        BridgeEvent::ImageDecoded {
+            key: img00_inline.clone(),
+            result: Err("bad data".into()),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    crate::ui::dispatch::ensure_data_loaded(&mut app);
+    assert!(!app.pending_decode_keys.contains(&img00_inline), "failed image must not retry infinitely");
+    assert!(app.failed_decode_keys.contains(&img00_inline));
+
+    crate::ui::dispatch::handle_conversation(
+        &mut app,
+        crate::ui::conversation::ConversationAction::OpenImage {
+            session_id: sid.clone(),
+            image: protocol::ImageAttachment {
+                id: "img-00".into(),
+                name: "pic-00.png".into(),
+                mime_type: "image/png".into(),
+                width: 4,
+                height: 4,
+            },
+        },
+    );
+    assert!(!app.failed_decode_keys.contains(&img00_inline));
+    assert!(app.image_lightbox.is_some());
+
+    // 4. Late read/decode after session deletion must NOT repopulate caches.
+    app.store.sync.bootstrap.as_mut().unwrap().sessions_by_workspace.clear();
+    assert!(!app.store.apply_bridge_event(
+        BridgeEvent::SessionImageRead {
+            session_id: sid.clone(),
+            image_id: "late-img".into(),
+            result: Ok(dummy_url),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    ));
+    assert!(!app.store.session_images.contains_key(&(sid.clone(), "late-img".into())));
+    app.store.apply_bridge_event(
+        BridgeEvent::ImageDecoded {
+            key: crate::bridge::ImageDecodeKey::SessionInline {
+                session_id: sid.clone(),
+                image_id: "late-img".into(),
+            },
+            result: Ok((2, 2, vec![1; 16])),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert!(!app.session_images_pixels.contains_key(&(sid, "late-img".into())));
 
     if let Some(b) = app.bridge.take() {
         b.shutdown();

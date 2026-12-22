@@ -91,7 +91,15 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         app.last_scroll_to_latest_seq = app.conversation.scroll_to_latest_seq;
         tx.scroll_to_bottom("conversation-scroll");
     }
-    if let Some(y) = app.conversation.pending_scroll_restore_y.take() {
+    if app.conversation.pending_scroll_restore_y.is_some()
+        && app
+            .store
+            .sync
+            .session
+            .as_ref()
+            .is_some_and(|s| app.store.active_session_id() == Some(s.summary.thread_id.as_str()))
+        && let Some(y) = app.conversation.pending_scroll_restore_y.take()
+    {
         tx.scroll_to_y("conversation-scroll", y);
     }
     if let Some(req) = app.annotations.jump_request.take() {
@@ -117,7 +125,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     {
         let next = if y > 0.0 {
             crate::state::prefs::ViewportAnchor::Anchored {
-                anchor_item_id: "__scroll__".to_owned(),
+                anchor_item_id: crate::state::prefs::SCROLL_ANCHOR_ID.to_owned(),
                 offset: f64::from(y),
             }
         } else {

@@ -15,6 +15,10 @@ pub fn workspace_key(root: &str) -> String {
     app_core::workspace_key(std::path::Path::new(root))
 }
 
+pub fn workspace_doc_key(cwd: &str, path: &str) -> (String, String) {
+    (workspace_key(cwd), normalize_path(path))
+}
+
 /// Strips `prefix` from `path` on a `/` component boundary.
 /// Case-insensitive per path component on Windows (safe for Unicode case-folding length changes);
 /// case-sensitive on Unix to avoid colliding distinct paths.

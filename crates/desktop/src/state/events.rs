@@ -241,9 +241,8 @@ impl AppStore {
                         self.workspace_changes.clear(Some(&root));
                         self.skills.invalidate(Some(&root));
                         self.file_tabs.close_workspace_changes(&root);
-                        let doc_prefix = format!("{key}\0");
-                        self.open_documents.retain(|k, _| !k.starts_with(&doc_prefix));
-                        self.failed_file_tabs.retain(|k, _| !k.starts_with(&doc_prefix));
+                        self.open_documents.retain(|(ws, _), _| ws != &key);
+                        self.failed_file_tabs.retain(|(ws, _), _| ws != &key);
                         self.context_preview.remove(&key);
                         self.context_preview_errors.remove(&key);
                         self.context_preview_req_seq.remove(&key);
@@ -516,7 +515,7 @@ impl AppStore {
                 true
             }
             BridgeEvent::TextFileRead { cwd, path, result } => {
-                let key = format!("{}\0{}", workspace_key(&cwd), workspace::normalize_path(&path));
+                let key = workspace::workspace_doc_key(&cwd, &path);
                 match result {
                     Ok(doc) => {
                         self.failed_file_tabs.remove(&key);
@@ -532,6 +531,9 @@ impl AppStore {
             BridgeEvent::SessionImageRead { session_id, image_id, result } => {
                 let key = (session_id.clone(), image_id.clone());
                 self.pending_session_image_reads.remove(&key);
+                if !self.session_exists_in_bootstrap(&session_id) {
+                    return false;
+                }
                 match result {
                     Ok(data_url) => {
                         self.failed_session_images.remove(&key);
@@ -544,13 +546,10 @@ impl AppStore {
                     }
                 }
             }
-            BridgeEvent::ImageDecoded { key, result } => match result {
-                Ok((w, h, rgba)) => {
-                    self.decoded_image_queue.push((key, w, h, rgba));
-                    true
-                }
-                Err(_) => false,
-            },
+            BridgeEvent::ImageDecoded { key, result } => {
+                self.decoded_image_queue.push((key, result));
+                true
+            }
             BridgeEvent::DirectoryPicked(Some(path)) => {
                 if let Some(b) = bridge
                     && self.begin_pending(PendingAction::AddWorkspace)

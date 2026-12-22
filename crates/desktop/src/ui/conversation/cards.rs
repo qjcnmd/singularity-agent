@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use protocol::ImageAttachment;
 use rune::{Color, Cursor, El, Gradient, TextEdit, TextStyle, Tx, col, el, row, text};
 
 use crate::icons;
@@ -26,7 +25,6 @@ pub(super) type PressCb<S> = Rc<dyn Fn(&mut S)>;
 pub(super) type StrCb<S> = Rc<dyn Fn(&mut S, String)>;
 pub(super) type OptStrCb<S> = Rc<dyn Fn(&mut S, Option<String>)>;
 pub(super) type TxCb<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
-pub(super) type OpenImageCb<S> = Rc<dyn Fn(&mut S, ImageAttachment)>;
 pub(super) type EditLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TextEdit>;
 use super::question::QuestionCardEvent;
 

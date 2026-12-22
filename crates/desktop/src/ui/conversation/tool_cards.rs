@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use protocol::{HistoryItem, ImageAttachment, ReadSource, ToolResult, ToolStatus};
-use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
+use rune::{Color, Cursor, El, IntersectionSpec, Pixels, ScrollSpec, SurfaceFit, col, el, row};
 use serde_json::Value;
 
 use crate::icons;
@@ -25,10 +25,10 @@ use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
 use crate::ui::primitives::file_chip;
 
 use super::cards::{
-    OpenImageCb, StrCb, command_output_view, diff_counts, expand_chevron, mono_txt, render_step_texts,
-    step_visual_colors, todo_list_view, tool_step_icon, txt,
+    StrCb, command_output_view, diff_counts, expand_chevron, mono_txt, render_step_texts, step_visual_colors,
+    todo_list_view, tool_step_icon, txt,
 };
-use super::{ConvCtx, ConversationAction};
+use super::{ConvCb, ConvCtx, ConversationAction};
 
 pub(super) fn read_line_range_suffix(args: &Value, result: Option<&ToolResult>) -> Option<String> {
     let obj = args.as_object();
@@ -75,19 +75,14 @@ pub(super) fn tool_card_view<S: 'static>(
         ctx.session_images,
         &ctx.theme.tokens,
     );
-    let (kt, kh, sid_i, cb_t, cb_h, cb_cp, cb_img) = (
+    let (kt, kh, cb_t, cb_h, cb_cp) = (
         item_key.to_owned(),
         item_key.to_owned(),
-        session_id.to_owned(),
-        std::rc::Rc::clone(ctx.cb),
         std::rc::Rc::clone(ctx.cb),
         std::rc::Rc::clone(ctx.cb),
         std::rc::Rc::clone(ctx.cb),
     );
     let on_cp: StrCb<S> = Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
-    let on_img: OpenImageCb<S> = Rc::new(move |s: &mut S, image| {
-        cb_img(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image });
-    });
     let spec = get_tool_spec(name);
     let tracks_live = tool_tracks_live_tasks(name);
     let is_task_action = tracks_live
@@ -254,9 +249,10 @@ pub(super) fn tool_card_view<S: 'static>(
             el().pl(22.0).py(4.0).child(attached_images_view(
                 images.unwrap_or(&[]),
                 session_id,
+                item_key,
                 session_images,
                 tokens,
-                &on_img,
+                ctx.cb,
             ))
         } else {
             let mut body = col()
@@ -301,9 +297,10 @@ pub(super) fn tool_card_view<S: 'static>(
                 body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(
                     imgs,
                     session_id,
+                    item_key,
                     session_images,
                     tokens,
-                    &on_img,
+                    ctx.cb,
                 )));
             }
             el().w_full().min_w(0.0).pt(4.0).child(body)
@@ -507,13 +504,15 @@ pub(super) fn file_chips_view(files: &[String], tokens: &ThemeTokens) -> Option<
 pub(super) fn attached_images_view<S: 'static>(
     images: &[ImageAttachment],
     session_id: &str,
-    decoded: &BTreeMap<String, Pixels>,
+    slot_prefix: &str,
+    decoded: &BTreeMap<(String, String), Pixels>,
     tokens: &ThemeTokens,
-    on_open: &OpenImageCb<S>,
+    cb: &ConvCb<S>,
 ) -> El {
     let mut strip = row().gap(10.0).flex_wrap();
-    for img in images {
-        let key = format!("{session_id}\0{}", img.id);
+    for (idx, img) in images.iter().enumerate() {
+        let key = (session_id.to_owned(), img.id.clone());
+        let slot_key = format!("{slot_prefix}:{idx}");
         let thumb_h = 112.0_f32;
         let thumb_w = if img.width > 0 && img.height > 0 {
             (thumb_h * (img.width as f32 / img.height as f32)).clamp(96.0, 180.0)
@@ -521,6 +520,7 @@ pub(super) fn attached_images_view<S: 'static>(
             132.0
         };
         let box_el = col()
+            .key(format!("sess-img-{session_id}-{slot_key}-{}", img.id))
             .size(thumb_w, thumb_h)
             .radius(14.0)
             .continuous_corners()
@@ -538,14 +538,38 @@ pub(super) fn attached_images_view<S: 'static>(
                 .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).truncate())
                 .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint))
         };
-        let (img_c, cb) = (img.clone(), std::rc::Rc::clone(on_open));
+        let (sid_open, img_open, cb_open) = (session_id.to_owned(), img.clone(), std::rc::Rc::clone(cb));
+        let (sid_vis, iid_vis, slot_vis, cb_vis) =
+            (session_id.to_owned(), img.id.clone(), slot_key, std::rc::Rc::clone(cb));
         strip = strip.child(
             card.role("button")
                 .label(format!("查看大图：{}", img.name))
                 .cursor(Cursor::Pointer)
                 .hover_scale(1.015)
                 .press_scale(0.985)
-                .on_press(move |s: &mut S| cb(s, img_c.clone())),
+                .on_intersection(
+                    IntersectionSpec::new().root("conversation-scroll").root_margin([240.0, 0.0, 240.0, 0.0]),
+                    move |s: &mut S, entry, _tx| {
+                        cb_vis(
+                            s,
+                            ConversationAction::ImageVisibilityChanged {
+                                session_id: sid_vis.clone(),
+                                slot_key: slot_vis.clone(),
+                                image_id: iid_vis.clone(),
+                                visible: entry.is_intersecting,
+                            },
+                        );
+                    },
+                )
+                .on_press(move |s: &mut S| {
+                    cb_open(
+                        s,
+                        ConversationAction::OpenImage {
+                            session_id: sid_open.clone(),
+                            image: img_open.clone(),
+                        },
+                    );
+                }),
         );
     }
     strip

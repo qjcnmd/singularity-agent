@@ -183,6 +183,8 @@ impl PendingAction {
     }
 }
 
+pub type DecodedImageEvent = (crate::bridge::ImageDecodeKey, Result<(u32, u32, Vec<u8>), String>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewindCompletion {
     pub session_id: String,
@@ -224,7 +226,7 @@ pub struct AppStore {
     pub file_panel_hidden: bool,
     pub workspace_changes: WorkspaceChangesCache,
     pub failed_diffs: Vec<(String, String, String)>,
-    pub failed_file_tabs: BTreeMap<String, String>,
+    pub failed_file_tabs: BTreeMap<(String, String), String>,
     pub context_preview: BTreeMap<String, Vec<ContextModule>>,
     pub context_preview_errors: BTreeMap<String, String>,
     pub mcp_servers: BTreeMap<Option<String>, Vec<McpServerState>>,
@@ -242,12 +244,12 @@ pub struct AppStore {
     pub discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
     pub search_results: Vec<SessionSearchHit>,
     pub search_query: String,
-    pub open_documents: BTreeMap<String, TextDocument>,
+    pub open_documents: BTreeMap<(String, String), TextDocument>,
     pub session_images: BTreeMap<(String, String), String>,
     session_images_order: Vec<(String, String)>,
     pub failed_session_images: BTreeSet<(String, String)>,
     pub pending_session_image_reads: BTreeSet<(String, String)>,
-    pub decoded_image_queue: Vec<(String, u32, u32, Vec<u8>)>,
+    pub decoded_image_queue: Vec<DecodedImageEvent>,
     pub changes_version_by_ws: BTreeMap<String, String>,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -274,6 +276,32 @@ pub struct AppStore {
 impl AppStore {
     pub fn selection_request(&self) -> u64 {
         self.selection_request
+    }
+
+    pub(crate) fn clear_failed_session_images(&mut self, session_id: &str) {
+        self.failed_session_images.retain(|(sid, _)| sid != session_id);
+    }
+
+    pub(crate) fn touch_session_image(&mut self, session_id: &str, image_id: &str) {
+        if let Some(pos) = self
+            .session_images_order
+            .iter()
+            .position(|(sid, iid)| sid == session_id && iid == image_id)
+        {
+            let entry = self.session_images_order.remove(pos);
+            self.session_images_order.push(entry);
+        }
+    }
+
+    pub(super) fn session_exists_in_bootstrap(&self, session_id: &str) -> bool {
+        let Some(bootstrap) = self.sync.bootstrap.as_ref() else {
+            return true;
+        };
+        bootstrap
+            .sessions_by_workspace
+            .values()
+            .flatten()
+            .any(|summary| summary.thread_id == session_id)
     }
 
     pub fn viewport_width(&self) -> f32 {

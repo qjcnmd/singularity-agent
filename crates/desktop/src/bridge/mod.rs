@@ -30,6 +30,14 @@ pub const STREAM_QUEUE_CAPACITY: usize = 4096;
 pub const STREAM_CONTROL_RESERVE: usize = 1024;
 const STREAM_TELEMETRY_LIMIT: usize = STREAM_QUEUE_CAPACITY - STREAM_CONTROL_RESERVE;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImageDecodeKey {
+    DraftThumb(u64),
+    SessionInline { session_id: String, image_id: String },
+    DraftLightbox(u64),
+    SessionLightbox { session_id: String, image_id: String },
+}
+
 #[derive(Debug)]
 pub enum BridgeEvent {
     Stream(StreamEnvelope),
@@ -202,7 +210,7 @@ pub enum BridgeEvent {
         result: Result<(), String>,
     },
     ImageDecoded {
-        key: String,
+        key: ImageDecodeKey,
         result: Result<(u32, u32, Vec<u8>), String>,
     },
 }
@@ -537,7 +545,7 @@ impl Bridge {
         });
     }
 
-    pub fn decode_data_url_image_async(&self, key: String, data_url: String, max_side: u32) {
+    pub fn decode_data_url_image_async(&self, key: ImageDecodeKey, data_url: String, max_side: u32) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }

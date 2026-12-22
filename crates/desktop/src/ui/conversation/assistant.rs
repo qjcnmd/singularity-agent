@@ -319,11 +319,8 @@ pub(super) fn render_assistant_message<S: 'static>(
     };
     content = content.child(body_node);
     if !images.is_empty() {
-        let (sid_i, cb_i) = (session_id.to_owned(), std::rc::Rc::clone(cb));
-        let on_img: super::cards::OpenImageCb<S> = Rc::new(move |s: &mut S, img| {
-            cb_i(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image: img });
-        });
-        content = content.child(attached_images_view(images, session_id, session_images, tokens, &on_img));
+        content =
+            content.child(attached_images_view(images, session_id, item_key, session_images, tokens, cb));
     }
     if let Some(chips) = file_chips_view(files, tokens) {
         content = content.child(chips);

@@ -200,11 +200,8 @@ pub(super) fn skill_detail_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
-    let norm = crate::state::workspace::normalize_path(&skill.path);
-    let doc = store
-        .open_documents
-        .get(&norm)
-        .or_else(|| root.and_then(|r| store.open_documents.get(&format!("{}\0{norm}", workspace_key(r)))));
+    let doc = root
+        .and_then(|r| store.open_documents.get(&crate::state::workspace::workspace_doc_key(r, &skill.path)));
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()

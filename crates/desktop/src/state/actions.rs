@@ -30,6 +30,7 @@ impl AppStore {
             return false;
         };
         self.flush_pending_delta();
+        self.clear_failed_session_images(&session_id);
         self.request_session_read(session_id, bridge, true);
         true
     }
@@ -57,6 +58,7 @@ impl AppStore {
         self.prefs.selected_session_id = Some(session_id.to_owned());
         self.sync.session = None;
         self.clear_timeline_cache();
+        self.clear_failed_session_images(session_id);
         self.unread_sessions.remove(session_id);
         if ws_changed {
             self.file_panel_hidden = true;
