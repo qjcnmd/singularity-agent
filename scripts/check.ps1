@@ -80,14 +80,14 @@ function Test-DepOrCiPath([string]$RelPath) {
 function Test-HighRiskPath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $p = $RelPath.Replace('\', '/')
+    if (Test-TestSourcePath $p) { return $false }
     (Test-DepOrCiPath $p) -or
         ($p -match '^crates/protocol/') -or
         ($p -match '^crates/app/src/((local_ops|embedded|desktop|runtime)(/|\.rs$)|startup\.rs$)') -or
-        ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
-        ($p -match '^crates/agent/src/tools/((bash|code_exec)/|registry\.rs$)') -or
+        ($p -match '^crates/agent/src/(agent|session|compaction|tools)/') -or
         ($p -match '^crates/mcp/src/') -or
         ($p -match '^crates/model/src/(messages|responses)(/|\.rs$)') -or
-        ($p -match '^crates/desktop/src/((bridge|ui/dispatch)/|state/(mod|sync|events|actions|pending)\.rs$)') -or
+        ($p -match '^crates/desktop/src/(bridge|state|ui/dispatch)/') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 

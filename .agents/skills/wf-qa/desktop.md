@@ -2,7 +2,7 @@
 
 ## 准备同一版本
 
-在待测工作树根目录启动独立 PowerShell。先执行 `pwsh -File scripts/qa-env.ps1 -Action status`。同工作树的 `prepare` 会从当前工作树调用 Cargo 构建产物并记录工作树归属与进程身份（清理同工作树上次环境），`launch` 会先核对归属再停旧启新。已有其他任务时各命令统一指定独立的 `-StateFile`（需要隔离根目录时同时指定 `-QaParentDir`）。并行构建用独立的 `CARGO_TARGET_DIR`，保持各终端配置一致。
+在待测工作树根目录启动独立 PowerShell。先执行 `pwsh -File scripts/qa-env.ps1 -Action status`。同工作树的 `prepare` 会从当前工作树调用 Cargo 构建产物并记录工作树归属与进程身份（清理同工作树上次环境），`launch` 会先核对归属再停旧启新。已有其他任务时各命令（`prepare`/`launch`/`status`/`cleanup`）统一指定相同的 `-StateFile`（若自定义根目录，也须在每次命令中传相同的 `-QaParentDir`）。并行构建用独立的 `CARGO_TARGET_DIR`，保持各终端配置一致。
 
 ```powershell
 $qa = pwsh -File scripts/qa-env.ps1 -Action prepare -Tooling | ConvertFrom-Json
