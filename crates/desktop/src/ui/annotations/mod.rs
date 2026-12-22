@@ -29,7 +29,7 @@ pub use editor::{annotation_badges_view, selection_toolbar_view, sent_annotation
 
 pub(super) const POPOVER_EDITOR_WIDTH: f32 = 360.0;
 pub(super) const TRIGGER_APPROX_WIDTH: f32 = 128.0;
-pub(super) const POPOVER_SAFE_TOP: f32 = 56.0;
+pub(super) const POPOVER_SAFE_TOP: f32 = crate::theme::TITLEBAR_HEIGHT + crate::theme::HEADER_HEIGHT + 8.0;
 
 pub(super) type AnnCb<S> = Rc<dyn Fn(&mut S, AnnotationsAction)>;
 

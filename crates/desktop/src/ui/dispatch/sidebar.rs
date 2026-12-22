@@ -149,8 +149,15 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
 }
 
 pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
+    if matches!(action, HeaderAction::ToggleStatusPanel | HeaderAction::HoverStatusPill(true)) {
+        app.header.status_motion.restart();
+    }
     match action {
         HeaderAction::ToggleStatusPanel => {
+            if app.right_rail.compact_confirming {
+                app.right_rail.compact_confirming = false;
+                return;
+            }
             let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
             if file_panel_visible {
                 app.store.file_panel_hidden = true;

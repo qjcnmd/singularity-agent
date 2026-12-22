@@ -126,7 +126,6 @@ pub(super) fn sync_active_workspace_diff_ui(app: &mut DesktopApp) {
         }
     } else {
         app.last_changes_ws_key = None;
-        app.file_panel.expanded_diff_files.clear();
     }
 }
 
@@ -581,6 +580,10 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
                 }
             }
             if let Some(path) = focus_path {
+                // Consume one-shot focus_path so collapsing the file later never re-expands it.
+                if let Some(FileTab::Changes { focus_path: fp, .. }) = app.store.file_tabs.active_tab_mut() {
+                    *fp = None;
+                }
                 let norm_path = normalize_path(&path);
                 let expanded_set = app.expanded_diff_files_by_ws.entry(ws_key.clone()).or_default();
                 if expanded_set.is_empty() {

@@ -39,6 +39,7 @@ pub const RADIUS_PORCELAIN: f32 = 18.0;
 pub const RADIUS_COMPOSER: f32 = 22.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
+pub const TITLEBAR_HEIGHT: f32 = 38.0;
 pub const HEADER_HEIGHT: f32 = 48.0;
 pub const CONVERSATION_MAX_WIDTH: f32 = 820.0;
 pub const INSPECTOR_WIDTH: f32 = 276.0;

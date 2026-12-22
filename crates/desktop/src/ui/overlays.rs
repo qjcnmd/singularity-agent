@@ -2,7 +2,9 @@ use rune::{Color, Cursor, El, Key, SurfaceFit, TextStyle, col, el, row, text, te
 
 use crate::icons;
 use crate::state::{LoadStatus, ToastKind};
-use crate::theme::{RADIUS_LG, RADIUS_MD, RADIUS_XL, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::theme::{
+    RADIUS_LG, RADIUS_MD, RADIUS_XL, TITLEBAR_HEIGHT, ThemeTokens, apply_shadows, color_mix_srgb,
+};
 
 use super::settings::dialog_shell;
 use super::{APP_TITLE, DesktopApp, ImageLightboxState, RenameDialogState, motion};
@@ -53,7 +55,7 @@ pub(super) fn image_lightbox_view(
     let card = motion::apply_modal_enter(col().gap(10.0).center().child(content), enter_progress);
     let _ = tokens;
     el().key("image-lightbox-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(0.82 * motion::backdrop_alpha(enter_progress)))
         .on_press(|s: &mut DesktopApp| s.image_lightbox = None)
         .child(col().w_full().h_full().child(header).child(el().grow(1.0).w_full().center().child(card)))
@@ -199,7 +201,7 @@ pub(super) fn status_banner_and_toasts(app: &DesktopApp, tokens: &ThemeTokens) -
             );
         overlays.push(
             el().key("overlay-bootstrap-banner")
-                .pin(Some(0.0), Some(12.0), Some(0.0), None)
+                .pin(Some(0.0), Some(TITLEBAR_HEIGHT + 12.0), Some(0.0), None)
                 .child(row().w_full().center().child(apply_shadows(banner, &tokens.shadows.floating))),
         );
     }

@@ -3,23 +3,245 @@
 //!
 //! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
 
-use protocol::{HistoryItem, TurnStatus};
+use protocol::{HistoryItem, ImageAttachment, TurnStatus};
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Markdown;
 
 use crate::icons;
-use crate::state::activity::summarize_activity;
-use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED};
+use crate::state::activity::{summarize_activity, tool_display};
+use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED, COMPACTION_RUNNING};
 use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus, compaction_result_text};
+use crate::state::tool_catalog::{first_line, get_tool_spec, tool_argument, tool_summary};
+use crate::state::workspace::display_path;
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens};
+use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 
 use super::cards::{
-    activity_group_icon, expand_chevron, running_shimmer_text, step_tone_color, turn_tone_color, txt,
+    activity_group_icon, expand_chevron, render_step_texts, step_visual_colors, tool_step_icon, txt,
     typing_indicator,
 };
-use super::tool_cards::tool_card_view;
+use super::tool_cards::{attached_images_view, read_line_range_suffix, tool_card_view};
 
 use super::{ConvCb, ConvCtx, ConversationAction};
+
+struct LiveHeaderMirror {
+    source_key: String,
+    icon_el: El,
+    title: String,
+    preview: Option<String>,
+    ticker: bool,
+}
+
+/// Finds the latest unfinished (running) block in `rows` and mirrors its icon, title, and live summary/excerpt
+/// onto the anchored top group header instead of showing a generic "执行中".
+fn latest_running_header_mirror<S: 'static>(
+    rows: &[ActivityRow],
+    icon_color: Color,
+    ctx: &ConvCtx<'_, S>,
+) -> Option<LiveHeaderMirror> {
+    let time_sec = ctx.ui.anim_time_sec;
+    let is_item_running = |h: &HistoryItem| -> bool {
+        match h {
+            HistoryItem::Thinking { status, .. } | HistoryItem::CompactionResult { status, .. } => {
+                *status == TurnStatus::Running
+            }
+            HistoryItem::Tool { name, status, args, result, .. } => {
+                tool_display(name, *status, args, result.as_ref(), ctx.tasks).status
+                    == protocol::ToolStatus::Running
+            }
+            HistoryItem::Compaction { .. } | HistoryItem::Message { .. } => false,
+        }
+    };
+
+    let (source_key, target) = rows
+        .iter()
+        .rev()
+        .filter_map(|r| match &r.item {
+            ActivityRowItem::History(h) => Some((r.key.as_str(), h.as_ref())),
+            _ => None,
+        })
+        .find(|(_, h)| is_item_running(h))
+        .or_else(|| {
+            rows.iter().rev().find_map(|r| match &r.item {
+                ActivityRowItem::History(h) => Some((r.key.as_str(), h.as_ref())),
+                _ => None,
+            })
+        })?;
+
+    let anim_running = !ctx.reduced_motion;
+    match target {
+        HistoryItem::Thinking { text: raw, .. } => {
+            let trimmed = raw.trim();
+            let preview = (!trimmed.is_empty()).then(|| thinking_tail_preview(trimmed, 400));
+            Some(LiveHeaderMirror {
+                source_key: source_key.to_owned(),
+                icon_el: render_activity_icon(
+                    ActivityIcon::Thinking,
+                    14.5,
+                    icon_color,
+                    anim_running,
+                    time_sec,
+                ),
+                title: "思考中".to_owned(),
+                preview,
+                ticker: true,
+            })
+        }
+        HistoryItem::CompactionResult { .. } | HistoryItem::Compaction { .. } => Some(LiveHeaderMirror {
+            source_key: source_key.to_owned(),
+            icon_el: render_activity_icon(ActivityIcon::Compaction, 14.5, icon_color, anim_running, time_sec),
+            title: COMPACTION_RUNNING.to_owned(),
+            preview: None,
+            ticker: false,
+        }),
+        HistoryItem::Tool { name, args, result, .. } => {
+            let spec = get_tool_spec(name);
+            let argument = tool_argument(name, args);
+            let file_path = spec
+                .is_some_and(|s| s.file_arg)
+                .then_some(argument.as_deref())
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            let title = spec.and_then(|s| s.title).unwrap_or(name).to_owned();
+            let mut summary = file_path.map_or_else(
+                || {
+                    tool_summary(name, args)
+                        .or_else(|| argument.as_deref().map(first_line))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            result.as_ref().map_or_else(String::new, |r| first_line(&r.output))
+                        })
+                },
+                |fp| display_path(fp, ctx.cwd, ctx.user_home),
+            );
+            if spec.is_some_and(|s| s.openable_file)
+                && let Some(range) = read_line_range_suffix(args, result.as_ref())
+            {
+                summary.push_str(&range);
+            }
+            Some(LiveHeaderMirror {
+                source_key: source_key.to_owned(),
+                icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
+                title,
+                preview: (!summary.is_empty()).then_some(summary),
+                ticker: false,
+            })
+        }
+        HistoryItem::Message { .. } => None,
+    }
+}
+
+fn collect_tool_images(rows: &[ActivityRow]) -> Vec<ImageAttachment> {
+    let mut out = Vec::new();
+    for r in rows {
+        if let ActivityRowItem::History(h) = &r.item
+            && let HistoryItem::Tool { result: Some(res), .. } = h.as_ref()
+            && !res.images.is_empty()
+        {
+            out.extend(res.images.iter().cloned());
+        }
+    }
+    out
+}
+
+fn is_pure_image_read_group(rows: &[ActivityRow]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|r| {
+            matches!(
+                &r.item,
+                ActivityRowItem::History(h)
+                    if matches!(
+                        h.as_ref(),
+                        HistoryItem::Tool { status: protocol::ToolStatus::Completed, result: Some(res), .. }
+                            if !res.images.is_empty()
+                    )
+            )
+        })
+}
+
+fn render_viewed_images_block<S: 'static>(
+    block_key: &str,
+    images: &[ImageAttachment],
+    ctx: &ConvCtx<'_, S>,
+) -> El {
+    let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
+    let toggle_key = format!("img-preview:{block_key}");
+    // Expanded by default so viewed images are immediately visible; clicking header collapses/expands.
+    let expanded = !ui.expanded_keys.contains(&toggle_key);
+    let hover_key = format!("img-head:{block_key}");
+    let hovered = ui.hovered_step_key.as_deref() == Some(hover_key.as_str());
+    let (icon_c, verb_c, _, _) = step_visual_colors(false, false, hovered, tokens);
+
+    let title = format!("已查看 {} 张图像", images.len());
+    let (tk, hk, sid_i, cb_t, cb_h, cb_img) = (
+        toggle_key,
+        hover_key,
+        ctx.session_id.to_owned(),
+        std::rc::Rc::clone(cb),
+        std::rc::Rc::clone(cb),
+        std::rc::Rc::clone(cb),
+    );
+    let on_img: super::cards::OpenImageCb<S> = std::rc::Rc::new(move |s: &mut S, image| {
+        cb_img(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image });
+    });
+
+    let head = row()
+        .key(format!("viewed-images-head-{block_key}"))
+        .w_fit()
+        .max_w_full()
+        .min_w(0.0)
+        .min_h(28.0)
+        .px(6.0)
+        .py(2.0)
+        .gap(8.0)
+        .radius(RADIUS_SM)
+        .hover_fill(Color::TRANSPARENT)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .role("button")
+        .label(&title)
+        .center_y()
+        .on_press(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: tk.clone() }))
+        .on_hover_change(move |s: &mut S, over, _| {
+            cb_h(s, ConversationAction::HoverStep { key: hk.clone(), over });
+        })
+        .child(el().shrink_by(0.0).child(icons::images(14.5, icon_c, 1.8)))
+        .child(txt(title, tokens.block_font_size, 400.0, verb_c).shrink_by(0.0))
+        .child(
+            el().shrink_by(0.0)
+                .opacity(if hovered {
+                    1.0
+                } else if expanded {
+                    0.82
+                } else {
+                    0.56
+                })
+                .child(expand_chevron(expanded, 12.5, if hovered { tokens.ink } else { tokens.step_faint })),
+        );
+
+    let body = if expanded {
+        el().w_full().min_w(0.0).pl(22.0).pt(4.0).pb(2.0).child(attached_images_view(
+            images,
+            ctx.session_id,
+            ctx.session_images,
+            tokens,
+            &on_img,
+        ))
+    } else {
+        el()
+    };
+
+    col().key(format!("viewed-images-{block_key}")).w_full().min_w(0.0).child(head).child(
+        col()
+            .key(format!("viewed-images-body-{block_key}"))
+            .w_full()
+            .min_w(0.0)
+            .animated_height_auto(expanded, crate::ui::motion::disclosure_anim())
+            .opacity(if expanded { 1.0 } else { 0.0 })
+            .opacity_motion(crate::ui::motion::fast_anim())
+            .child(body),
+    )
+}
 
 pub(super) fn render_activity_group<S: 'static>(
     group_key: &str,
@@ -27,6 +249,10 @@ pub(super) fn render_activity_group<S: 'static>(
     ctx: &ConvCtx<'_, S>,
 ) -> El {
     let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
+    let viewed_images = collect_tool_images(rows);
+    if is_pure_image_read_group(rows) {
+        return render_viewed_images_block(group_key, &viewed_images, ctx);
+    }
     if rows.len() == 1 {
         return col()
             .key(group_key.to_owned())
@@ -35,60 +261,120 @@ pub(super) fn render_activity_group<S: 'static>(
             .child(render_activity_row(&rows[0], false, ctx));
     }
     let summary = summarize_activity(rows, ctx.tasks);
-    let expanded = ctx.store.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
     let collapsible = summary.step_count > 0;
     let is_running = summary.status == protocol::ToolStatus::Running;
-    let (gk, cb_t) = (group_key.to_owned(), std::rc::Rc::clone(cb));
-    let head =
-        row()
-            .key(format!("activity-head-{group_key}"))
-            .w_fit()
-            .max_w_full()
-            .min_w(0.0)
-            .min_h(28.0)
-            .px(6.0)
-            .py(2.0)
-            .gap(6.0)
-            .radius(7.0)
-            .hover_fill(if collapsible {
-                tokens.soft_fill
-            } else {
-                Color::TRANSPARENT
-            })
-            .cursor(if collapsible {
-                Cursor::Pointer
-            } else {
-                Cursor::Default
-            })
-            .focusable(collapsible)
-            .role("button")
-            .label(&summary.label)
-            .center_y()
-            .on_press(move |s: &mut S| {
-                if collapsible {
-                    cb_t(s, ConversationAction::ToggleActivityGroup { key: gk.clone() });
-                }
-            })
-            .children((summary.step_count > 0).then(|| {
-                el().shrink_by(0.0).child(activity_group_icon(summary.icon, 14.0, tokens.step_faint))
-            }))
-            .child(running_shimmer_text(
-                txt(summary.label, tokens.block_font_size, 400.0, step_tone_color(summary.status, tokens))
-                    .truncate(),
-                is_running,
-                tokens,
-                ui.anim_time_sec,
-            ))
-            .children(collapsible.then(|| {
-                el().shrink_by(0.0).opacity(if expanded { 0.9 } else { 0.65 }).child(expand_chevron(
+    let is_failed = summary.status == protocol::ToolStatus::Failed;
+    // Default collapsed while running & when settled; respects Settings "默认执行步骤" + manual clicks.
+    let expanded = ctx.store.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
+
+    let hover_key = format!("group:{group_key}");
+    let head_hovered = ui.hovered_step_key.as_deref() == Some(hover_key.as_str());
+    let (h_icon_c, h_verb_c, h_gleam_c, h_arg_c) =
+        step_visual_colors(is_running, is_failed, head_hovered, tokens);
+
+    let live_mirror = is_running.then(|| latest_running_header_mirror(rows, h_icon_c, ctx)).flatten();
+
+    let (head_icon, head_label, rendered) = if let Some(m) = live_mirror {
+        let age = ui.step_decode_age(&m.source_key);
+        let r = render_step_texts(
+            &m.title,
+            m.preview.as_deref(),
+            m.ticker,
+            age,
+            is_running,
+            h_verb_c,
+            h_gleam_c,
+            h_arg_c,
+            tokens.block_font_size,
+            ui.anim_time_sec,
+            ctx.reduced_motion,
+        );
+        (Some(m.icon_el), m.title, r)
+    } else {
+        let r = render_step_texts(
+            &summary.label,
+            None,
+            false,
+            None,
+            is_running,
+            h_verb_c,
+            h_gleam_c,
+            h_arg_c,
+            tokens.block_font_size,
+            ui.anim_time_sec,
+            ctx.reduced_motion,
+        );
+        (
+            (summary.step_count > 0).then(|| {
+                activity_group_icon(
+                    summary.icon,
+                    14.5,
+                    h_icon_c,
+                    is_running && !ctx.reduced_motion,
+                    ui.anim_time_sec,
+                )
+            }),
+            summary.label,
+            r,
+        )
+    };
+
+    let (gk, hk, cb_t, cb_h) =
+        (group_key.to_owned(), hover_key, std::rc::Rc::clone(cb), std::rc::Rc::clone(cb));
+    let head = row()
+        .key(format!("activity-head-{group_key}"))
+        .w_fit()
+        .max_w_full()
+        .min_w(0.0)
+        .min_h(28.0)
+        .px(6.0)
+        .py(2.0)
+        .gap(8.0)
+        .radius(7.0)
+        .hover_fill(Color::TRANSPARENT)
+        .cursor(if collapsible {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .focusable(collapsible)
+        .role("button")
+        .label(head_label)
+        .center_y()
+        .on_press(move |s: &mut S| {
+            if collapsible {
+                cb_t(s, ConversationAction::ToggleActivityGroup { key: gk.clone() });
+            }
+        })
+        .on_hover_change(move |s: &mut S, over, _| {
+            cb_h(s, ConversationAction::HoverStep { key: hk.clone(), over });
+        })
+        .children(head_icon.map(|ic| el().shrink_by(0.0).opacity(rendered.icon_opacity).child(ic)))
+        .child(rendered.title_el)
+        .children(rendered.preview_el)
+        .children(collapsible.then(|| {
+            el().shrink_by(0.0)
+                .opacity(if head_hovered {
+                    1.0
+                } else if expanded {
+                    0.82
+                } else {
+                    0.56
+                })
+                .child(expand_chevron(
                     expanded,
-                    13.0,
-                    tokens.step_faint,
+                    12.5,
+                    if head_hovered {
+                        tokens.ink
+                    } else {
+                        tokens.step_faint
+                    },
                 ))
-            }));
+        }));
+
     let open_group = expanded || !collapsible;
     let body = if open_group {
-        let mut inner = col().w_full().min_w(0.0).pl(16.0).gap(2.0);
+        let mut inner = col().w_full().min_w(0.0).pl(18.0).pt(3.0).gap(3.0);
         for item in rows {
             inner = inner.child(render_activity_row(item, true, ctx));
         }
@@ -96,7 +382,8 @@ pub(super) fn render_activity_group<S: 'static>(
     } else {
         el()
     };
-    col().key(group_key.to_owned()).w_full().min_w(0.0).gap(2.0).child(head).child(
+
+    let mut group_col = col().key(group_key.to_owned()).w_full().min_w(0.0).child(head).child(
         col()
             .key(format!("activity-body-{group_key}"))
             .w_full()
@@ -105,7 +392,12 @@ pub(super) fn render_activity_group<S: 'static>(
             .opacity(if open_group { 1.0 } else { 0.0 })
             .opacity_motion(crate::ui::motion::fast_anim())
             .child(body),
-    )
+    );
+    if !viewed_images.is_empty() {
+        group_col =
+            group_col.child(el().pt(4.0).child(render_viewed_images_block(group_key, &viewed_images, ctx)));
+    }
+    group_col
 }
 
 pub(super) fn render_activity_row<S: 'static>(
@@ -117,7 +409,7 @@ pub(super) fn render_activity_row<S: 'static>(
     let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
         ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec, ctx.reduced_motion),
-        ActivityRowItem::Terminal { status, text: msg, at } => {
+        ActivityRowItem::Terminal { status, text: msg, .. } => {
             let is_failed = *status == TerminalStatus::Failed;
             row()
                 .key(row_item.key.clone())
@@ -152,9 +444,6 @@ pub(super) fn render_activity_row<S: 'static>(
                             .selectable(true),
                     ),
                 )
-                .children(at.as_ref().map(|ts| {
-                    txt(format_clock(ts), tokens.meta_font_size, 400.0, tokens.step_faint).shrink_by(0.0)
-                }))
         }
         ActivityRowItem::History(history) => match history.as_ref() {
             HistoryItem::Thinking { status, text: t, .. } => {
@@ -170,20 +459,20 @@ pub(super) fn render_activity_row<S: 'static>(
                 ctx,
             ),
             HistoryItem::CompactionResult { status, message, .. } => {
-                let body = compaction_result_text(*status, message.as_deref());
-                render_compaction_row(
-                    &row_item.key,
-                    *status,
-                    if *status == TurnStatus::Failed {
-                        COMPACTION_FAILED
-                    } else {
-                        body.as_str()
-                    },
-                    &body,
-                    in_group,
-                    step_hovered,
-                    ctx,
-                )
+                let title = match *status {
+                    TurnStatus::Running => crate::state::copy::COMPACTION_RUNNING,
+                    TurnStatus::Failed => COMPACTION_FAILED,
+                    TurnStatus::Completed => COMPACTION_COMPLETED,
+                    TurnStatus::Stopped | TurnStatus::Interrupted => {
+                        crate::state::copy::COMPACTION_UNFINISHED
+                    }
+                };
+                let detail = if *status == TurnStatus::Failed {
+                    compaction_result_text(*status, message.as_deref())
+                } else {
+                    String::new()
+                };
+                render_compaction_row(&row_item.key, *status, title, &detail, in_group, step_hovered, ctx)
             }
             HistoryItem::Tool { .. } => {
                 tool_card_view(&row_item.key, history.as_ref(), in_group, step_hovered, ctx)
@@ -201,16 +490,19 @@ pub(super) struct DisclosureArgs<'a> {
     item_key: &'a str,
     toggle_key: String,
     icon_el: El,
-    title: &'a str,
+    title: String,
     preview: Option<String>,
+    decode_age: Option<f32>,
+    reduced_motion: bool,
     tone: Color,
+    gleam: Color,
+    arg_color: Color,
     can_expand: bool,
     expanded: bool,
     in_group: bool,
     hovered: bool,
     running: bool,
     ticker: bool,
-    title_min_w: f32,
     time_sec: f32,
     body: Option<El>,
 }
@@ -226,44 +518,47 @@ pub(super) fn disclosure_block<S: 'static>(
         icon_el,
         title,
         preview,
+        decode_age,
+        reduced_motion,
         tone,
+        gleam,
+        arg_color,
         can_expand,
         expanded,
         in_group,
         hovered,
         running,
         ticker,
-        title_min_w,
         time_sec,
         body,
     } = args;
     let (k, kh, cb_t, cb_h) =
         (item_key.to_owned(), item_key.to_owned(), std::rc::Rc::clone(cb), std::rc::Rc::clone(cb));
-    let mut title_el =
-        running_shimmer_text(txt(title, tokens.block_font_size, 400.0, tone), running, tokens, time_sec)
-            .shrink_by(0.0);
-    if title_min_w > 0.0 {
-        title_el = title_el.min_w(title_min_w);
-    }
-    let preview_el = preview.map(|p| {
-        let t = txt(p, tokens.block_font_size, 400.0, tokens.step_faint);
-        if ticker { t.truncate_head() } else { t.truncate() }
-    });
+    let label_for_a11y = title.clone();
+    let rendered = render_step_texts(
+        &title,
+        preview.as_deref(),
+        ticker,
+        decode_age,
+        running,
+        tone,
+        gleam,
+        arg_color,
+        tokens.block_font_size,
+        time_sec,
+        reduced_motion,
+    );
     let toggle = row()
         .key(toggle_key)
         .w_fit()
         .max_w_full()
         .min_w(0.0)
-        .min_h(26.0)
+        .min_h(if in_group { 26.0 } else { 28.0 })
         .px(6.0)
         .py(2.0)
         .gap(8.0)
         .radius(RADIUS_SM)
-        .hover_fill(if can_expand {
-            tokens.soft_fill
-        } else {
-            Color::TRANSPARENT
-        })
+        .hover_fill(Color::TRANSPARENT)
         .cursor(if can_expand {
             Cursor::Pointer
         } else {
@@ -271,7 +566,7 @@ pub(super) fn disclosure_block<S: 'static>(
         })
         .focusable(can_expand)
         .role("button")
-        .label(title)
+        .label(label_for_a11y)
         .center_y()
         .on_press(move |s: &mut S| {
             if can_expand {
@@ -279,21 +574,23 @@ pub(super) fn disclosure_block<S: 'static>(
             }
         })
         .on_hover_change(move |s: &mut S, over, _| {
-            cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())));
+            cb_h(s, ConversationAction::HoverStep { key: kh.clone(), over });
         })
-        .child(el().shrink_by(0.0).child(icon_el))
-        .child(title_el)
-        .children(preview_el)
+        .child(el().shrink_by(0.0).opacity(rendered.icon_opacity).child(icon_el))
+        .child(rendered.title_el)
+        .children(rendered.preview_el)
         .children(can_expand.then(|| {
             el().shrink_by(0.0)
-                .opacity(if !in_group || expanded || hovered {
-                    0.85
+                .opacity(if hovered {
+                    1.0
+                } else if !in_group || expanded {
+                    0.82
                 } else {
                     0.0
                 })
-                .child(expand_chevron(expanded, 12.5, tokens.step_faint))
+                .child(expand_chevron(expanded, 12.5, if hovered { tokens.ink } else { tokens.step_faint }))
         }));
-    let mut block = col().key(item_key.to_owned()).w_full().min_w(0.0).gap(2.0).child(toggle);
+    let mut block = col().key(item_key.to_owned()).w_full().min_w(0.0).child(toggle);
     if let Some(b) = body {
         block = block.child(
             col()
@@ -347,21 +644,17 @@ pub(super) fn render_thinking_row<S: 'static>(
     let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
     let (expanded, running, trimmed) =
         (ui.expanded_keys.contains(item_key), status == TurnStatus::Running, raw_text.trim());
-    let preview = (!expanded)
-        .then(|| {
-            if running {
-                thinking_tail_preview(trimmed, 400)
-            } else {
-                trimmed.lines().next().unwrap_or("").to_owned()
-            }
-        })
+    // While thinking: show live rolling tail excerpt on one line.
+    // Once finished: show clean `思考 >` so expanding rotates the chevron in-place without jumping.
+    let preview = (running && !expanded)
+        .then(|| thinking_tail_preview(trimmed, 400))
         .filter(|s| !s.is_empty());
     let body = (!trimmed.is_empty()).then(|| {
         if expanded {
-            col().w_full().min_w(0.0).px(10.0).py(4.0).child(
+            col().w_full().min_w(0.0).pl(28.5).pr(10.0).py(4.0).child(
                 text(trimmed.to_owned())
                     .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
-                    .color(tokens.ink_soft)
+                    .color(tokens.step_faint)
                     .w_full()
                     .min_w(0.0)
                     .wrap_anywhere()
@@ -371,21 +664,34 @@ pub(super) fn render_thinking_row<S: 'static>(
             el()
         }
     });
+    let (icon_c, verb_c, gleam_c, arg_c) =
+        step_visual_colors(running, status == TurnStatus::Failed, hovered, tokens);
+    let age = ui.step_decode_age(item_key);
+    let raw_title = if running { "思考中" } else { "思考" };
     disclosure_block(
         DisclosureArgs {
             item_key,
             toggle_key: format!("thinking-toggle-{item_key}"),
-            icon_el: icons::brain(13.0, tokens.step_faint, 1.6),
-            title: if running { "思考中" } else { "思考" },
+            icon_el: render_activity_icon(
+                ActivityIcon::Thinking,
+                14.5,
+                icon_c,
+                running && !ctx.reduced_motion,
+                ui.anim_time_sec,
+            ),
+            title: raw_title.to_owned(),
             preview,
-            tone: turn_tone_color(status, tokens),
+            decode_age: age,
+            reduced_motion: ctx.reduced_motion,
+            tone: verb_c,
+            gleam: gleam_c,
+            arg_color: arg_c,
             can_expand: true,
             expanded,
             in_group,
             hovered,
             running,
             ticker: running && !expanded,
-            title_min_w: 39.0,
             time_sec: ui.anim_time_sec,
             body,
         },
@@ -406,6 +712,10 @@ pub(super) fn render_compaction_row<S: 'static>(
     let (tokens, md_style, ui, cb) = (&ctx.theme.tokens, &ctx.theme.markdown_style, ctx.ui, ctx.cb);
     let can_expand = !content.is_empty() && content != title;
     let expanded = can_expand && ui.expanded_keys.contains(item_key);
+    let running = status == TurnStatus::Running;
+    let (icon_c, verb_c, gleam_c, arg_c) =
+        step_visual_colors(running, status == TurnStatus::Failed, hovered, tokens);
+    let age = ui.step_decode_age(item_key);
     let body = can_expand.then(|| {
         if expanded {
             col().w_full().min_w(0.0).px(10.0).py(6.0).child(
@@ -422,17 +732,26 @@ pub(super) fn render_compaction_row<S: 'static>(
         DisclosureArgs {
             item_key,
             toggle_key: format!("compact-toggle-{item_key}"),
-            icon_el: icons::fold_vertical(13.0, tokens.step_faint, 1.65),
-            title,
+            icon_el: render_activity_icon(
+                ActivityIcon::Compaction,
+                14.5,
+                icon_c,
+                running && !ctx.reduced_motion,
+                ui.anim_time_sec,
+            ),
+            title: title.to_owned(),
             preview: None,
-            tone: turn_tone_color(status, tokens),
+            decode_age: age,
+            reduced_motion: ctx.reduced_motion,
+            tone: verb_c,
+            gleam: gleam_c,
+            arg_color: arg_c,
             can_expand,
             expanded,
             in_group,
             hovered,
-            running: status == TurnStatus::Running,
+            running,
             ticker: false,
-            title_min_w: 0.0,
             time_sec: ui.anim_time_sec,
             body,
         },

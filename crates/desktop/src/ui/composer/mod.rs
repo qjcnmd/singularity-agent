@@ -313,7 +313,6 @@ pub fn composer_view<S: 'static>(
         .key("composer-input")
         .w_full()
         .label("任务说明")
-        .placeholder("输入任务或 / 调用技能", tokens.ink_faint)
         .color(tokens.ink)
         .caret_color(tokens.ink)
         .enter_key_hint(EnterKeyHint::Send)

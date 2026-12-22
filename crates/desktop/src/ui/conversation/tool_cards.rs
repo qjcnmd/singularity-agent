@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use protocol::{HistoryItem, ImageAttachment, ReadSource, ToolResult, ToolStatus};
-use rune::{Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
+use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
 use serde_json::Value;
 
 use crate::icons;
@@ -20,15 +20,39 @@ use crate::state::tool_catalog::{
     QuestionPromptItem, SpecialToolOutput, ToolSpec, first_line, get_tool_spec, parse_question_answers,
     parse_question_args, tool_argument, tool_summary, tool_tracks_live_tasks,
 };
-use crate::state::workspace::{display_path, workspace_relative_path};
+use crate::state::workspace::display_path;
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
 use crate::ui::primitives::file_chip;
 
 use super::cards::{
-    DiffCopyCb, OpenImageCb, StrCb, command_output_view, diff_counts, expand_chevron, mono_txt,
-    running_shimmer_text, step_tone_color, todo_list_view, tool_step_icon, txt,
+    OpenImageCb, StrCb, command_output_view, diff_counts, expand_chevron, mono_txt, render_step_texts,
+    step_visual_colors, todo_list_view, tool_step_icon, txt,
 };
 use super::{ConvCtx, ConversationAction};
+
+pub(super) fn read_line_range_suffix(args: &Value, result: Option<&ToolResult>) -> Option<String> {
+    let obj = args.as_object();
+    let offset = obj.and_then(|o| o.get("offset")).and_then(Value::as_u64).filter(|&v| v > 0);
+    let limit = obj.and_then(|o| o.get("limit")).and_then(Value::as_u64).filter(|&v| v > 0);
+    let rs = result.and_then(|r| r.read_source.as_ref()).filter(|rs| rs.line_count > 0);
+    if offset.is_none() && limit.is_none() && rs.is_none_or(|r| r.start_line <= 1) {
+        return None;
+    }
+    if let Some(r) = rs {
+        let end = r.start_line.saturating_add(r.line_count.saturating_sub(1));
+        return Some(if end > r.start_line {
+            format!(":{}-{end}", r.start_line)
+        } else {
+            format!(":{}", r.start_line)
+        });
+    }
+    match (offset, limit) {
+        (Some(o), Some(l)) if l > 1 => Some(format!(":{o}-{}", o.saturating_add(l - 1))),
+        (Some(o), _) => Some(format!(":{o}")),
+        (None, Some(l)) => Some(format!(":1-{l}")),
+        (None, None) => None,
+    }
+}
 
 pub(super) fn tool_card_view<S: 'static>(
     item_key: &str,
@@ -51,7 +75,7 @@ pub(super) fn tool_card_view<S: 'static>(
         ctx.session_images,
         &ctx.theme.tokens,
     );
-    let (kt, kh, sid_i, cb_t, cb_h, cb_cp, cb_cd, cb_img) = (
+    let (kt, kh, sid_i, cb_t, cb_h, cb_cp, cb_img) = (
         item_key.to_owned(),
         item_key.to_owned(),
         session_id.to_owned(),
@@ -59,12 +83,8 @@ pub(super) fn tool_card_view<S: 'static>(
         std::rc::Rc::clone(ctx.cb),
         std::rc::Rc::clone(ctx.cb),
         std::rc::Rc::clone(ctx.cb),
-        std::rc::Rc::clone(ctx.cb),
     );
     let on_cp: StrCb<S> = Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
-    let on_cd: DiffCopyCb<S> = Rc::new(move |s: &mut S, k, t| {
-        cb_cd(s, ConversationAction::CopyDiffText { key: k, text: t });
-    });
     let on_img: OpenImageCb<S> = Rc::new(move |s: &mut S, image| {
         cb_img(s, ConversationAction::OpenImage { session_id: sid_i.clone(), image });
     });
@@ -93,7 +113,7 @@ pub(super) fn tool_card_view<S: 'static>(
         .flatten()
         .filter(|s| !s.trim().is_empty());
     let title = spec.and_then(|s| s.title).unwrap_or(name);
-    let summary = file_path.map_or_else(
+    let mut summary = file_path.map_or_else(
         || {
             tool_summary(name, args)
                 .or_else(|| argument.as_deref().map(first_line))
@@ -102,6 +122,11 @@ pub(super) fn tool_card_view<S: 'static>(
         },
         |fp| display_path(fp, cwd, user_home),
     );
+    if spec.is_some_and(|s| s.openable_file)
+        && let Some(range) = read_line_range_suffix(args, shown.result.as_ref())
+    {
+        summary.push_str(&range);
+    }
     let duration = shown
         .result
         .as_ref()
@@ -119,110 +144,174 @@ pub(super) fn tool_card_view<S: 'static>(
         .and_then(|r| r.diff_stats);
 
     let is_running = shown.status == ToolStatus::Running;
-    let toggle = row()
+    let is_failed = shown.status == ToolStatus::Failed;
+    let has_images = result.is_some_and(|r| !r.images.is_empty());
+    // Text file reads open directly in the File Panel (no inline code dump or expand chevron);
+    // failed reads and directory listings (no `read_source`) remain expandable.
+    let direct_open_path = if spec.is_some_and(|s| s.openable_file)
+        && !is_failed
+        && !has_images
+        && (is_running || shown.result.as_ref().is_some_and(|r| r.read_source.is_some()))
+    {
+        file_path.map(str::to_owned)
+    } else {
+        None
+    };
+    let is_empty_question = spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Question))
+        && !is_failed
+        && (is_running
+            || shown
+                .result
+                .as_ref()
+                .and_then(|r| parse_question_answers(&r.output))
+                .is_some_and(|a| a.is_empty()));
+    let can_expand = direct_open_path.is_none() && !is_empty_question;
+    let interactive = direct_open_path.is_some() || can_expand;
+    let expanded = can_expand && expanded;
+    let (icon_c, verb_c, gleam_c, arg_c) =
+        step_visual_colors(is_running, is_failed, hovered && interactive, tokens);
+    let age = ctx.ui.step_decode_age(item_key);
+    let rendered = render_step_texts(
+        title,
+        (!summary.is_empty()).then_some(summary.as_str()),
+        false,
+        age,
+        is_running,
+        verb_c,
+        gleam_c,
+        arg_c,
+        tokens.block_font_size,
+        time_sec,
+        ctx.reduced_motion,
+    );
+    let mut toggle = row()
         .key(format!("tool-toggle-{item_key}"))
         .w_fit()
         .max_w_full()
         .min_w(0.0)
-        .min_h(26.0)
+        .min_h(if in_group { 26.0 } else { 28.0 })
         .px(6.0)
         .py(2.0)
         .gap(8.0)
         .radius(RADIUS_SM)
-        .hover_fill(tokens.soft_fill)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .role("button")
+        .hover_fill(Color::TRANSPARENT)
+        .cursor(if interactive {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .focusable(interactive)
         .label(format!("{title}，{}", tool_status_text(shown.status)))
         .center_y()
-        .on_press(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() }))
         .on_hover_change(move |s: &mut S, over, _| {
-            cb_h(s, ConversationAction::HoverStep(over.then(|| kh.clone())));
+            cb_h(s, ConversationAction::HoverStep { key: kh.clone(), over });
         })
-        .child(el().shrink_by(0.0).child(tool_step_icon(spec.map(|s| s.icon), 13.0, tokens.step_faint)))
-        .child(
-            running_shimmer_text(
-                txt(title, tokens.block_font_size, 400.0, step_tone_color(shown.status, tokens)),
-                is_running,
-                tokens,
-                time_sec,
-            )
-            .shrink_by(0.0),
-        )
-        .children(
-            (!summary.is_empty())
-                .then(|| txt(summary, tokens.block_font_size, 400.0, tokens.step_faint).truncate()),
-        )
+        .child(el().shrink_by(0.0).opacity(rendered.icon_opacity).child(tool_step_icon(
+            spec.map(|s| s.icon),
+            14.5,
+            icon_c,
+            is_running && !ctx.reduced_motion,
+            time_sec,
+        )))
+        .child(rendered.title_el)
+        .children(rendered.preview_el)
         .children(
             inline_diff
                 .and_then(|d| diff_counts(d.added, d.deleted, false, tokens).map(|c| c.shrink_by(0.0))),
         )
-        .child(
+        .children(can_expand.then(|| {
             el().shrink_by(0.0)
-                .opacity(if !in_group || expanded || hovered {
-                    0.85
+                .opacity(if hovered {
+                    1.0
+                } else if !in_group || expanded {
+                    0.82
                 } else {
                     0.0
                 })
-                .child(expand_chevron(expanded, 12.5, tokens.step_faint)),
-        );
+                .child(expand_chevron(expanded, 12.5, if hovered { tokens.ink } else { tokens.step_faint }))
+        }));
+    if interactive {
+        toggle = toggle.role("button").on_press(move |s: &mut S| {
+            if let Some(path) = direct_open_path.as_ref() {
+                cb_t(s, ConversationAction::OpenFile { path: path.clone() });
+            } else if can_expand {
+                cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() });
+            }
+        });
+    }
+
+    if !can_expand {
+        return col().key(item_key.to_owned()).w_full().min_w(0.0).child(toggle);
+    }
 
     let is_diff =
         spec.is_some_and(|s| s.diff_output) && file_path.is_some() && shown.status == ToolStatus::Completed;
     let body_el = if expanded {
-        let mut body = col()
-            .w_full()
-            .min_w(0.0)
-            .radius(RADIUS_LG)
-            .continuous_corners()
-            .fill(tokens.card)
-            .border(0.75, tokens.line_strong)
-            .clip_rounded(RADIUS_LG);
-        if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
-            body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
-                format!("耗时 {dur}"),
-                11.5,
-                400.0,
-                tokens.ink_faint,
-            )));
-        }
-        let output_el = render_tool_output(
-            item_key,
-            spec,
-            shown.status,
-            args,
-            shown.result.as_ref(),
-            file_path,
-            is_bash.then_some(argument.as_deref()).flatten(),
-            duration.as_deref(),
-            ctx,
-            &on_cp,
-            &on_cd,
-        );
-        body = body.child(if is_diff {
-            output_el
-        } else {
-            col()
-                .w_full()
-                .min_w(0.0)
-                .max_h(260.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(output_el)
-        });
-        if let Some(images) = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty()) {
-            body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(
-                images,
+        let images = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty());
+        let is_pure_image_output =
+            images.is_some() && shown.result.as_ref().is_some_and(|r| r.output.starts_with("Read image:"));
+        if is_pure_image_output {
+            el().pl(22.0).py(4.0).child(attached_images_view(
+                images.unwrap_or(&[]),
                 session_id,
                 session_images,
                 tokens,
                 &on_img,
-            )));
+            ))
+        } else {
+            let mut body = col()
+                .w_full()
+                .min_w(0.0)
+                .radius(RADIUS_LG)
+                .continuous_corners()
+                .fill(tokens.card)
+                .border(0.75, tokens.line_strong)
+                .clip_rounded(RADIUS_LG);
+            if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
+                body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
+                    format!("耗时 {dur}"),
+                    11.5,
+                    400.0,
+                    tokens.ink_faint,
+                )));
+            }
+            let output_el = render_tool_output(
+                item_key,
+                spec,
+                shown.status,
+                args,
+                shown.result.as_ref(),
+                file_path,
+                is_bash.then_some(argument.as_deref()).flatten(),
+                duration.as_deref(),
+                ctx,
+                &on_cp,
+            );
+            body = body.child(if is_diff {
+                output_el
+            } else {
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .max_h(260.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(output_el)
+            });
+            if let Some(imgs) = images {
+                body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(
+                    imgs,
+                    session_id,
+                    session_images,
+                    tokens,
+                    &on_img,
+                )));
+            }
+            el().w_full().min_w(0.0).pt(4.0).child(body)
         }
-        body
     } else {
         el()
     };
-    col().key(item_key.to_owned()).w_full().min_w(0.0).gap(4.0).child(toggle).child(
+    col().key(item_key.to_owned()).w_full().min_w(0.0).child(toggle).child(
         col()
             .key(format!("tool-body-{item_key}"))
             .w_full()
@@ -247,21 +336,9 @@ pub(super) fn render_tool_output<S: 'static>(
     duration: Option<&str>,
     ctx: &ConvCtx<'_, S>,
     on_copied: &StrCb<S>,
-    on_copy_diff: &DiffCopyCb<S>,
 ) -> El {
-    let (cwd, copied_key, tokens, syn_theme, cb) = (
-        ctx.cwd,
-        ctx.ui.copied_key.get().map(String::as_str),
-        &ctx.theme.tokens,
-        &ctx.theme.syntax_theme,
-        ctx.cb,
-    );
-    let cb_f = std::rc::Rc::clone(cb);
-    let cb_c = std::rc::Rc::clone(cb);
-    let on_open_file = move |s: &mut S, path: String| cb_f(s, ConversationAction::OpenFile { path });
-    let on_open_changes = move |s: &mut S, focus_path: Option<String>| {
-        cb_c(s, ConversationAction::OpenChangedFiles { focus_path });
-    };
+    let (copied_key, tokens, syn_theme) =
+        (ctx.ui.copied_key.get().map(String::as_str), &ctx.theme.tokens, &ctx.theme.syntax_theme);
     if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Question))
         && status == ToolStatus::Completed
         && let Some(res) = result
@@ -282,53 +359,28 @@ pub(super) fn render_tool_output<S: 'static>(
         && let Some(fp) = file_path
         && status == ToolStatus::Completed
     {
-        let (rel, raw_fp) = (workspace_relative_path(fp, cwd), fp.to_owned());
-        let copy_id = format!("copy-diff-{key_prefix}");
-        let on_copy_d = std::rc::Rc::clone(on_copy_diff);
         return crate::ui::file_panel::edit_diff_view(
             fp,
             raw_output,
             result.and_then(|r| r.diff_stats.as_ref()),
-            false,
             true,
-            copied_key == Some(copy_id.as_str()),
             tokens,
             syn_theme,
-            Some(move |s: &mut S| match rel.as_ref() {
-                Some(r) => on_open_changes(s, Some(r.clone())),
-                None => on_open_file(s, raw_fp.clone()),
-            }),
-            Some(move |s: &mut S, text: String| on_copy_d(s, copy_id.clone(), text)),
         );
     }
-    if let Some(fp) = file_path
+    if file_path.is_some()
         && status != ToolStatus::Failed
         && (!raw_output.is_empty()
             || result.and_then(|r| r.read_source.as_ref()).is_some_and(|rs| rs.line_count > 0))
     {
-        let (raw_fp, openable) = (fp.to_owned(), spec.is_some_and(|s| s.openable_file));
-        let head = row().w_full().px(14.0).pt(8.0).pb(2.0).child(
-            el().cursor(if openable {
-                Cursor::Pointer
-            } else {
-                Cursor::Default
-            })
-            .on_press(move |s: &mut S| {
-                if openable {
-                    on_open_file(s, raw_fp.clone());
-                }
-            })
-            .child(txt(fp, 12.0, 500.0, tokens.ink_soft)),
-        );
-        let body = result.and_then(|r| r.read_source.as_ref()).map_or_else(
+        return result.and_then(|r| r.read_source.as_ref()).map_or_else(
             || {
                 el().px(14.0)
-                    .pb(10.0)
-                    .child(mono_txt(raw_output, 12.0, 18.5, tokens.ink_soft).selectable(true))
+                    .py(10.0)
+                    .child(mono_txt(raw_output, 12.5, 19.0, tokens.ink_soft).selectable(true))
             },
-            |rs| render_numbered_lines(raw_output, rs, tokens),
+            |rs| el().pt(8.0).child(render_numbered_lines(raw_output, rs, tokens)),
         );
-        return col().w_full().gap(2.0).child(head).child(body);
     }
     let params = serde_json::to_string_pretty(args).unwrap_or_default();
     let mut section = col().w_full();
@@ -358,8 +410,11 @@ pub(super) fn render_question_answers(
     let Some(answers) = parse_question_answers(output) else {
         return el().px(14.0).py(10.0).child(mono_txt(output, 12.0, 18.0, tokens.ink_soft));
     };
-    let mut list = col().w_full();
-    for (idx, answer) in answers.iter().enumerate() {
+    if answers.is_empty() {
+        return el().px(14.0).py(10.0).child(txt("无回答记录", 12.0, 400.0, tokens.ink_faint));
+    }
+    let mut list = col().w_full().py(6.0).gap(6.0);
+    for answer in answers {
         let title = questions
             .iter()
             .find(|q| q.id == answer.id)
@@ -377,10 +432,9 @@ pub(super) fn render_question_answers(
             col()
                 .w_full()
                 .px(14.0)
-                .py(7.0)
+                .py(4.0)
                 .gap(2.0)
-                .border_sides(if idx == 0 { [0.0; 4] } else { [1.0, 0.0, 0.0, 0.0] }, tokens.line)
-                .child(txt(title, 12.0, 400.0, tokens.ink_soft))
+                .child(txt(title, 12.0, 400.0, tokens.ink_faint))
                 .child(txt(reply, FONT_SIZE_BLOCK, 400.0, tokens.ink)),
         );
     }
@@ -418,7 +472,6 @@ pub(super) fn tool_section(label: &'static str, body: &str, is_error: bool, toke
         .px(14.0)
         .py(8.0)
         .gap(3.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
         .child(txt(label, 11.5, 500.0, tokens.ink_faint))
         .child(
             mono_txt(
@@ -447,6 +500,10 @@ pub(super) fn file_chips_view(files: &[String], tokens: &ThemeTokens) -> Option<
     Some(strip)
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "image thumbnail aspect ratio from pixel dimensions"
+)]
 pub(super) fn attached_images_view<S: 'static>(
     images: &[ImageAttachment],
     session_id: &str,
@@ -454,23 +511,30 @@ pub(super) fn attached_images_view<S: 'static>(
     tokens: &ThemeTokens,
     on_open: &OpenImageCb<S>,
 ) -> El {
-    let mut strip = row().gap(6.0).flex_wrap();
+    let mut strip = row().gap(10.0).flex_wrap();
     for img in images {
         let key = format!("{session_id}\0{}", img.id);
+        let thumb_h = 112.0_f32;
+        let thumb_w = if img.width > 0 && img.height > 0 {
+            (thumb_h * (img.width as f32 / img.height as f32)).clamp(96.0, 180.0)
+        } else {
+            132.0
+        };
         let box_el = col()
-            .size(150.0, 110.0)
+            .size(thumb_w, thumb_h)
             .radius(14.0)
             .continuous_corners()
             .clip_rounded(14.0)
-            .fill(tokens.canvas)
-            .border(0.75, tokens.line);
+            .fill(tokens.card)
+            .border(0.75, tokens.line_strong);
         let card = if let Some(px) = decoded.get(&key) {
-            box_el.pixels_fit(px, SurfaceFit::Fill)
+            box_el.pixels_fit(px, SurfaceFit::Fit)
         } else {
             box_el
                 .center()
                 .gap(4.0)
-                .child(icons::file_text(18.0, tokens.ink_faint, 1.6))
+                .px(8.0)
+                .child(icons::images(18.0, tokens.ink_faint, 1.6))
                 .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).truncate())
                 .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint))
         };
@@ -480,7 +544,7 @@ pub(super) fn attached_images_view<S: 'static>(
                 .label(format!("查看大图：{}", img.name))
                 .cursor(Cursor::Pointer)
                 .hover_scale(1.015)
-                .press_scale(0.98)
+                .press_scale(0.985)
                 .on_press(move |s: &mut S| cb(s, img_c.clone())),
         );
     }

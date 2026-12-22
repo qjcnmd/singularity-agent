@@ -62,7 +62,7 @@ pub(super) fn context_capsules_bar<S: 'static>(
     let hover_ws = on_action.clone();
     let project = capsule_pill("composer-capsule-project", "选择项目")
         .on_hover_change(move |s: &mut S, over, _| {
-            hover_ws(s, ComposerAction::HoverCapsule(CapsulePopover::Project, over))
+            hover_ws(s, ComposerAction::HoverCapsule(CapsulePopover::Project, over));
         })
         .on_layout(move |s: &mut S, rect| {
             lay_ws(s, ComposerAction::CapsuleLayout { capsule: CapsulePopover::Project, rect });
@@ -92,11 +92,15 @@ pub(super) fn context_capsules_bar<S: 'static>(
         .active_workspace()
         .and_then(|ws| store.context_preview_errors.get(&workspace_key(ws)))
         .map(String::as_str);
-    let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
-        .into_iter()
-        .map(|g| (g, mods.iter().filter(|m| m.group == g).collect::<Vec<_>>()))
-        .filter(|(g, m)| *g == ContextGroup::Mcp || !m.is_empty())
-        .collect();
+    let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = if sel_ws.is_some() {
+        CONTEXT_GROUP_ORDER
+            .into_iter()
+            .map(|g| (g, mods.iter().filter(|m| m.group == g).collect::<Vec<_>>()))
+            .filter(|(g, m)| *g == ContextGroup::Mcp || !m.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut bar = row()
         .key("composer-context-capsules")
@@ -126,7 +130,7 @@ pub(super) fn context_capsules_bar<S: 'static>(
         let hover_action = on_action.clone();
         let kind = CapsulePopover::Group(g);
         let hover = move |s: &mut S, over: bool, _: &mut rune::Tx| {
-            hover_action(s, ComposerAction::HoverCapsule(kind, over))
+            hover_action(s, ComposerAction::HoverCapsule(kind, over));
         };
         let highlighted = ui.hovered_capsule == Some(kind) || ui.open_capsule == Some(kind);
         let ink = if highlighted { tokens.ink } else { tokens.ink_faint };
@@ -138,7 +142,7 @@ pub(super) fn context_capsules_bar<S: 'static>(
         let pill = capsule_pill(&format!("composer-capsule-{title}"), title)
             .on_hover_change(hover)
             .on_layout(move |s: &mut S, rect| {
-                layout(s, ComposerAction::CapsuleLayout { capsule: kind, rect })
+                layout(s, ComposerAction::CapsuleLayout { capsule: kind, rect });
             })
             .on_press(move |s: &mut S| press(s, ComposerAction::ToggleCapsulePopover(kind)));
         if g == ContextGroup::Skills {
@@ -284,7 +288,7 @@ pub fn capsule_popover_view<S: 'static>(
                 let module = m.id.clone();
                 let item = popover_row(&format!("capsule-mod-{}", m.id), &m.label, locked)
                     .on_hover_change(move |s: &mut S, over, _| {
-                        hover_module(s, ComposerAction::HoverModule(module.clone(), over))
+                        hover_module(s, ComposerAction::HoverModule(module.clone(), over));
                     })
                     .role("switch")
                     .checked(on)

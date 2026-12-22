@@ -14,15 +14,12 @@ use rune_kit::markdown::MarkdownStyle;
 use rune_kit::syntax::{SyntaxTheme, lang_for_path};
 
 use crate::icons::{CHECK, COPY, lucide};
-use crate::state::workspace::split_path_name_dir;
 use crate::theme::{RADIUS_SM, ThemeTokens};
-use crate::ui::primitives::{
-    MdCodeFrameColors, hline, icon_button, lbl, markdown_code_link_href, md_code_frame,
-};
+use crate::ui::primitives::{MdCodeFrameColors, icon_button, lbl, markdown_code_link_href, md_code_frame};
 
 use super::{
     CODE_ROW_HEIGHT, DIFF_ROW_HEIGHT, FilePanelAction, MAX_CODE_HIGHLIGHT_CACHE, MAX_DIFF_HIGHLIGHT_CACHE,
-    diff_counts_badge, small_icon_btn_color, syntax_session,
+    syntax_session,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,10 +120,7 @@ pub(super) struct CachedDiffLine {
 }
 
 pub(super) struct CachedHighlightedDiff {
-    added: u32,
-    deleted: u32,
     truncated: bool,
-    has_header: bool,
     pub(super) hunks: Vec<Vec<CachedDiffLine>>,
 }
 
@@ -224,13 +218,7 @@ pub(super) fn cached_highlight_diff(
     let built = parse_edit_diff(output, diff_stats).map(|parsed| {
         let lang = lang_for_path(path);
         let hunks = highlight_hunks(&parsed.hunks, lang, syn_theme);
-        Rc::new(CachedHighlightedDiff {
-            added: parsed.added,
-            deleted: parsed.deleted,
-            truncated: parsed.truncated,
-            has_header: parsed.has_header,
-            hunks,
-        })
+        Rc::new(CachedHighlightedDiff { truncated: parsed.truncated, hunks })
     });
     DIFF_CACHE.with(|c| c.borrow_mut().insert(key, built.clone()));
     built
@@ -341,94 +329,40 @@ pub(super) fn cached_highlight_code(
     rc
 }
 
-/// Renders a syntax-highlighted unified diff card matching `EditDiff.tsx` & `edit-diff.css`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
-pub fn edit_diff_view<S: 'static>(
+/// Renders a syntax-highlighted unified diff body matching `EditDiff.tsx` & `edit-diff.css`.
+pub fn edit_diff_view(
     path: &str,
     output: &str,
     diff_stats: Option<&DiffStats>,
-    bare: bool,
-    embedded: bool,
-    copied: bool,
+    scrollable: bool,
     tokens: &ThemeTokens,
     syn_theme: &SyntaxTheme,
-    on_open_file: Option<impl Fn(&mut S) + 'static>,
-    on_copy: Option<impl Fn(&mut S, String) + 'static>,
 ) -> El {
     let cached = cached_highlight_diff(path, output, diff_stats, tokens.dark, syn_theme);
-    let (filename, _) = split_path_name_dir(path);
     let mut card = col().w_full().min_w(0.0);
-    if !bare {
-        let name_el = match on_open_file {
-            Some(cb) => el()
-                .role("button")
-                .min_w(0.0)
-                .shrink_by(1.0)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .py(2.0)
-                .radius(RADIUS_SM)
-                .hover_fill(tokens.soft_fill)
-                .help(path.to_owned())
-                .on_press(cb)
-                .child(lbl(filename, tokens.block_font_size, 400.0, 18.0, tokens.ink_soft).truncate()),
-            None => lbl(filename, tokens.block_font_size, 400.0, 18.0, tokens.ink_soft).truncate(),
-        };
-        let mut head = row().w_full().min_h(34.0).px(12.0).py(5.0).gap(10.0).center_y().child(name_el);
-        if let Some(ref d) = cached {
-            head = head.child(diff_counts_badge(d.added, d.deleted, true, tokens)).child(el().grow(1.0));
-            if let Some(copy_cb) = on_copy {
-                let copy_txt = if d.has_header {
-                    output.split_once('\n').map_or("", |(_, r)| r).to_owned()
-                } else {
-                    output.to_owned()
-                };
-                head = head.child(small_icon_btn_color(
-                    if copied { "已复制" } else { "复制差异" },
-                    if copied { &CHECK } else { &COPY },
-                    13.0,
-                    if copied { tokens.positive } else { tokens.ink_soft },
-                    tokens,
-                    move |s| copy_cb(s, copy_txt.clone()),
-                ));
-            }
-        }
-        card = card.child(head).child(hline(tokens.line));
-    }
     if let Some(d) = cached {
-        let mut body = col().w_full().min_w(0.0);
+        let mut body = col().w_full().min_w(0.0).py(4.0);
         for (idx, hunk) in d.hunks.iter().enumerate() {
             let hunk_el = render_unified_hunk(hunk, tokens);
             if idx > 0 {
-                body = body.child(
-                    col()
-                        .w_full()
-                        .min_w(0.0)
-                        .mt(5.0)
-                        .pt(5.0)
-                        .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
-                        .child(hunk_el),
-                );
+                body = body.child(col().w_full().min_w(0.0).mt(6.0).child(hunk_el));
             } else {
                 body = body.child(hunk_el);
             }
         }
-        let scroller = if bare {
-            body
-        } else {
+        let scroller = if scrollable {
             col()
                 .w_full()
                 .min_w(0.0)
                 .max_h(360.0)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(body)
+        } else {
+            body
         };
         card = card.child(scroller);
         if d.truncated {
-            card = card.child(hline(tokens.line)).child(el().px(12.0).py(8.0).child(lbl(
+            card = card.child(el().px(12.0).py(6.0).child(lbl(
                 "差异已截断（文件已完整写入）",
                 tokens.meta_font_size,
                 400.0,
@@ -438,10 +372,10 @@ pub fn edit_diff_view<S: 'static>(
         }
     } else {
         card = card.child(
-            col().w_full().min_w(0.0).px(16.0).py(12.0).child(
+            col().w_full().min_w(0.0).px(14.0).py(10.0).child(
                 text(output)
-                    .font(TextStyle::new(tokens.block_font_size, 400.0).lh(18.0))
-                    .color(tokens.ink_faint)
+                    .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.0))
+                    .color(tokens.ink_soft)
                     .w_full()
                     .min_w(0.0)
                     .wrap_anywhere()
@@ -449,11 +383,7 @@ pub fn edit_diff_view<S: 'static>(
             ),
         );
     }
-    if bare || embedded {
-        card
-    } else {
-        card.radius(11.0).clip_rounded(11.0).border(1.0, tokens.line)
-    }
+    card
 }
 
 pub(super) fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
@@ -605,7 +535,7 @@ pub fn markdown_document_view_interactive<S: 'static>(
             .help(label)
             .press_fill(colors.soft_fill_hover)
             .press_scale(0.94);
-            md_code_frame(None, frame.language, card, copy_btn, colors, false, false, false, None)
+            md_code_frame(None, frame.language, card, copy_btn, colors, false, false, None)
         })
         .diagram_frame(move |card, frame| {
             let (src, act) = (frame.source.to_owned(), act_d.clone());

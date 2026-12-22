@@ -13,14 +13,16 @@ use rune::{Color, Cursor, El, Key, ScrollSpec, col, el, row};
 use rune_kit::markdown::MarkdownStyle;
 use rune_kit::syntax::{SyntaxSession, SyntaxTheme};
 
-use super::motion::{DUR_DRAWER, DrawerTween, TimedFlag, disclosure_anim};
+use super::motion::{DUR_DRAWER, DrawerTween, TimedFlag};
 use super::primitives::{
     ResizeHandleSpec, changed_status_color, close_button, diff_counts_row, dispatch_resize_drag, hline,
     icon_button, inline_error_retry_row, lbl, resize_handle, toggle_set, vline,
 };
 use crate::icons::{CHECK, COPY, EXTERNAL_LINK, FOLDER_OPEN, ROTATE_CW, file_type_icon_with_deleted, lucide};
 use crate::state::AppStore;
-use crate::state::workspace::{FileTab, normalize_path, path_extension, split_path_name_dir, workspace_key};
+use crate::state::workspace::{
+    FileTab, display_path, normalize_path, path_extension, split_path_name_dir, workspace_key,
+};
 use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens};
 
 pub use diff::{
@@ -293,6 +295,7 @@ pub fn file_panel_view<S: 'static>(
         .w(panel_width)
         .h_full()
         .fill(tokens.canvas)
+        .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
         .role("complementary")
         .label("文件")
         .child(row().w_full().h_full().child(vline(tokens.line)).child(panel))
@@ -305,7 +308,7 @@ pub(super) fn tab_bar_view<S: 'static>(
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
-    let mut tabs = row().grow(1.0).min_w(0.0).h(HEADER_HEIGHT).gap(4.0).center_y().scroll_x();
+    let mut tab_strip = row().w_fit().h(HEADER_HEIGHT).gap(4.0).center_y();
     let changes_count = store.file_tabs.tabs.iter().filter(|t| t.is_changes()).count();
     for tab in &store.file_tabs.tabs {
         let selected = tab.id() == active.id();
@@ -329,6 +332,7 @@ pub(super) fn tab_bar_view<S: 'static>(
         let tab_btn = row()
             .role("tab")
             .checked(selected)
+            .w_fit()
             .min_w(0.0)
             .shrink_by(1.0)
             .gap(6.0)
@@ -337,27 +341,21 @@ pub(super) fn tab_bar_view<S: 'static>(
             .pr(4.0)
             .center_y()
             .cursor(Cursor::Pointer)
-            .help(label.clone())
             .on_press(move |s: &mut S| act_s(s, FilePanelAction::SelectTab(tid_s.clone())))
             .child(
-                lbl(
-                    label,
-                    12.5,
-                    if selected { 500.0 } else { 400.0 },
-                    16.0,
-                    if selected { tokens.ink } else { tokens.ink_soft },
-                )
-                .truncate(),
+                lbl(label, 12.5, 450.0, 16.0, if selected { tokens.ink } else { tokens.ink_soft }).truncate(),
             );
         let close =
-            close_button(20.0, 13.0, "关闭标签", tokens.ink_faint, tokens.surface_hover, move |s| {
+            close_button(20.0, 12.0, "关闭标签", tokens.ink_faint, tokens.surface_hover, move |s| {
                 act_c(s, FilePanelAction::CloseTab(tid_c.clone()));
             })
             .shrink_by(0.0)
             .mr(4.0);
-        tabs = tabs.child(
+        tab_strip = tab_strip.child(
             row()
                 .key(format!("file-tab-{}", tab.id()))
+                .w_fit()
+                .shrink_by(0.0)
                 .h(28.0)
                 .max_w(200.0)
                 .radius(RADIUS_MD)
@@ -373,6 +371,7 @@ pub(super) fn tab_bar_view<S: 'static>(
                 .child(close),
         );
     }
+    let tabs = row().grow(1.0).min_w(0.0).h(HEADER_HEIGHT).center_y().scroll_x().child(tab_strip);
     row()
         .w_full()
         .h(HEADER_HEIGHT)
@@ -413,6 +412,8 @@ pub(super) fn toolbar_view<S: 'static>(
         FileTab::File { id, path, cwd, .. } => {
             let doc = find_open_document(store, cwd, path);
             let shown_path = doc.map_or(path.as_str(), |d| d.path.as_str());
+            let user_home = store.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+            let display_rel = display_path(shown_path, cwd, user_home);
             let mut actions = row().gap(2.0).center_y();
             if is_markdown(path) && doc.is_some() {
                 let (is_src, tid, act) =
@@ -480,11 +481,7 @@ pub(super) fn toolbar_view<S: 'static>(
                 ))
             };
             bar.child(
-                lbl(shown_path, 12.0, 400.0, 16.0, tokens.ink_faint)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate_head()
-                    .help(shown_path),
+                lbl(display_rel, 12.0, 400.0, 16.0, tokens.ink_faint).grow(1.0).min_w(0.0).truncate_head(),
             )
             .child(actions)
         }
@@ -509,7 +506,13 @@ pub(super) fn changed_files_body<S: 'static>(
             tokens.ink_faint,
         ));
     }
-    let mut list = col().w_full().px(8.0).pt(4.0).pb(24.0).gap(2.0);
+    let mut list = col()
+        .key(format!("changes-list-{}", workspace_key(cwd)))
+        .w_full()
+        .px(8.0)
+        .pt(4.0)
+        .pb(24.0)
+        .gap(4.0);
     for file in files {
         let is_open = ui.expanded_diff_files.contains(&file.path);
         let (name, dir) = split_path_name_dir(&file.path);
@@ -517,76 +520,64 @@ pub(super) fn changed_files_body<S: 'static>(
             (file.path.clone(), file.path.clone(), on_action.clone(), on_action.clone());
         let mut path_row = row().grow(1.0).min_w(0.0).center_y();
         if !dir.is_empty() {
-            path_row = path_row.child(lbl(format!("{dir}/"), 12.0, 400.0, 16.0, tokens.ink_faint).truncate());
+            path_row = path_row.child(lbl(format!("{dir}/"), 13.0, 400.0, 19.0, tokens.ink_faint).truncate());
         }
-        path_row = path_row.child(lbl(name, 12.5, 500.0, 16.0, tokens.ink).truncate().shrink_by(0.0));
+        path_row = path_row.child(lbl(name, 13.0, 500.0, 19.0, tokens.ink).truncate().shrink_by(0.0));
         let stats = if file.added > 0 || file.deleted > 0 {
             diff_counts_badge(file.added, file.deleted, false, tokens)
         } else {
             lbl(
                 changed_status_label(file.status),
-                11.0,
+                11.5,
                 400.0,
-                14.0,
+                16.0,
                 changed_status_color(file.status, tokens),
             )
         };
-        let mut card = col().w_full().min_w(0.0).child(
-            row()
-                .key(format!("diff-file-{}", file.path))
-                .role("button")
-                .label(file.path.clone())
-                .expanded(is_open)
-                .w_full()
-                .min_h(33.0)
-                .px(10.0)
-                .gap(8.0)
-                .radius(if is_open { 0.0 } else { RADIUS_MD })
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(tokens.soft_fill)
-                .help(file.path.clone())
-                .on_hover_change(move |s: &mut S, over, _tx| {
-                    if over {
-                        act_p(s, FilePanelAction::PrefetchDiff(pp.clone()));
-                    }
-                })
-                .on_press(move |s: &mut S| act_t(s, FilePanelAction::ToggleDiffFile(pt.clone())))
-                .child(file_type_icon_with_deleted(
-                    &file.path,
-                    15.0,
-                    tokens.dark,
-                    file.status == ChangedFileStatus::Deleted,
-                ))
-                .child(path_row)
-                .child(stats),
-        );
+        let mut card = col()
+            .w_full()
+            .min_w(0.0)
+            .radius(9.0)
+            .clip_rounded(9.0)
+            .border(1.0, if is_open { tokens.line } else { Color::TRANSPARENT })
+            .child(
+                row()
+                    .key(format!("diff-file-{}", file.path))
+                    .role("button")
+                    .label(file.path.clone())
+                    .expanded(is_open)
+                    .w_full()
+                    .min_h(38.0)
+                    .px(12.0)
+                    .gap(9.0)
+                    .radius(if is_open { 0.0 } else { RADIUS_MD })
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(tokens.soft_fill)
+                    .on_hover_change(move |s: &mut S, over, _tx| {
+                        if over {
+                            act_p(s, FilePanelAction::PrefetchDiff(pp.clone()));
+                        }
+                    })
+                    .on_press(move |s: &mut S| act_t(s, FilePanelAction::ToggleDiffFile(pt.clone())))
+                    .child(file_type_icon_with_deleted(
+                        &file.path,
+                        16.5,
+                        tokens.dark,
+                        file.status == ChangedFileStatus::Deleted,
+                    ))
+                    .child(path_row)
+                    .child(stats),
+            );
         let cached = store.workspace_changes.cached_diff(cwd, &file.path);
         if is_open {
             if let Some(d) = cached {
-                let ca = on_action.clone();
-                let copy_key = format!("fp-diff-{}", file.path);
-                let is_copied = ui.copied_key.get().map(String::as_str) == Some(copy_key.as_str());
                 card = card.child(
                     col()
                         .key(format!("diff-body-{}", file.path))
                         .w_full()
                         .min_w(0.0)
-                        .animated_height_auto(true, disclosure_anim())
-                        .child(edit_diff_view(
-                            &d.path,
-                            &d.output,
-                            None,
-                            true,
-                            false,
-                            is_copied,
-                            tokens,
-                            syn_theme,
-                            None::<fn(&mut S)>,
-                            Some(move |s: &mut S, txt| {
-                                ca(s, FilePanelAction::CopyDiff { key: copy_key.clone(), text: txt });
-                            }),
-                        )),
+                        .child(edit_diff_view(&d.path, &d.output, None, false, tokens, syn_theme)),
                 );
             } else if let Some(err) = ui.diff_errors.get(&file.path) {
                 let (rc, rp, ra) = (cwd.to_owned(), file.path.clone(), on_action.clone());
@@ -606,7 +597,6 @@ pub(super) fn changed_files_body<S: 'static>(
                     tokens.ink_faint,
                 )));
             }
-            card = card.my(2.0).radius(9.0).clip_rounded(9.0).border(1.0, tokens.line);
         }
         list = list.child(card);
     }

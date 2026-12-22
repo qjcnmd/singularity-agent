@@ -216,7 +216,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     let header_running =
         crate::state::sync::running_task_count(&app.store.sync.live_sessions, app.store.active_session_id())
             > 0;
-    animating |= app.header.tick(dt, header_running);
+    animating |= app.header.tick(dt, header_running, rm);
     animating |= app.file_panel.tick(dt, file_panel_open, rm);
     animating |= app.settings.tick(dt, app.store.settings_modal_open, rm);
     animating |= app.diagram_viewer.tick(dt);

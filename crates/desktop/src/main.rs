@@ -12,7 +12,7 @@ use desktop::ui::{
 use rune::{App, AppSpec, PrewarmEffects, Tx};
 
 const SANS_STACK: &str = "Segoe UI Variable, Segoe UI, Noto Sans SC, Microsoft YaHei UI, sans-serif";
-const MONO_STACK: &str = "Cascadia Mono, Cascadia Code, Consolas, Menlo, monospace";
+const MONO_STACK: &str = SANS_STACK;
 
 #[cfg(any(debug_assertions, feature = "tooling"))]
 fn init_app() -> DesktopApp {
@@ -80,6 +80,7 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new(APP_NAME, (DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT), init_app, root_view)
     })
+    .titlebar(rune::Titlebar::new(desktop::theme::TITLEBAR_HEIGHT))
     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION)
     .on_close(on_close)
     .on_quit(on_quit)

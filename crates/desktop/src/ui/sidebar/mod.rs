@@ -265,16 +265,7 @@ pub fn sidebar_view<S: 'static>(
     let wordmark = text(SIDEBAR_WORDMARK)
         .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.3))
         .color(tokens.ink);
-    let topbar = row()
-        .w_full()
-        .h(HEADER_HEIGHT)
-        .pl(18.0)
-        .pr(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(wordmark)
-        .child(el().grow(1.0))
-        .child(sidebar_toggle_btn(true, tokens, "sidebar-toggle", on_action.clone()));
+    let topbar = row().w_full().h(HEADER_HEIGHT).pl(18.0).pr(10.0).gap(8.0).center_y().child(wordmark);
 
     let new_act = on_action.clone();
     let new_btn = nav_row("sidebar-new-task", 32.0, "新建任务", tokens.soft_fill, tokens.soft_fill_hover)
@@ -300,11 +291,7 @@ pub fn sidebar_view<S: 'static>(
         .child(middle)
         .child(sidebar_footer(tokens, on_action));
     let shell = col().key("sidebar-shell").w(width).min_w(SIDEBAR_WIDTH_MIN).h_full();
-    let content = shell
-        .fill(tokens.sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], tokens.line)
-        .child(topbar)
-        .child(body);
+    let content = shell.fill(tokens.sidebar).child(topbar).child(body);
     if animating {
         el().key("sidebar-shell-clip")
             .w(shown_width)
@@ -316,17 +303,13 @@ pub fn sidebar_view<S: 'static>(
     }
 }
 
-/// Fixed expand toggle placed at `(left: 14, top: 10)` when the sidebar is collapsed.
-pub fn sidebar_fixed_toggle<S: 'static>(
+/// Sidebar toggle placed in the top-left of the unified window titlebar so it never shifts when collapsing.
+pub fn titlebar_sidebar_toggle<S: 'static>(
+    expanded: bool,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    el().key("sidebar-fixed-toggle-anchor").absolute(14.0, 10.0).child(sidebar_toggle_btn(
-        false,
-        tokens,
-        "sidebar-fixed-toggle",
-        on_action,
-    ))
+    sidebar_toggle_btn(expanded, tokens, "sidebar-titlebar-toggle", on_action)
 }
 
 /// Zero-width slot housing an interactive drag handle centered on the sidebar/main seam.

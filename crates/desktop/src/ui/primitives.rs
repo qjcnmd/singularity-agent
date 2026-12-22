@@ -12,7 +12,7 @@ use rune::{
 
 use crate::icons;
 use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href, path_base_name};
-use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
+use crate::theme::{FONT_SIZE_BLOCK, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
 use super::motion::{backdrop_alpha, fast_anim};
 
@@ -220,8 +220,7 @@ pub(crate) fn diff_counts_row(
 
 #[derive(Clone, Copy)]
 pub(crate) struct MdCodeFrameColors {
-    pub fill_subtle: Color,
-    pub canvas: Color,
+    pub card: Color,
     pub line: Color,
     pub ink_faint: Color,
     pub positive: Color,
@@ -233,8 +232,7 @@ pub(crate) struct MdCodeFrameColors {
 impl MdCodeFrameColors {
     pub(crate) fn from_tokens(t: &ThemeTokens) -> Self {
         Self {
-            fill_subtle: t.fill_subtle,
-            canvas: t.canvas,
+            card: t.card,
             line: t.line,
             ink_faint: t.ink_faint,
             positive: t.positive,
@@ -245,12 +243,147 @@ impl MdCodeFrameColors {
     }
 }
 
-pub(crate) fn markdown_code_link_href(code: &str) -> Option<String> {
+fn looks_like_inline_code_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | ')'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | ','
+                        | ';'
+                        | '='
+                        | '|'
+                        | '&'
+                        | '*'
+                        | '?'
+                )
+        })
+        || trimmed.contains("::")
+    {
+        return false;
+    }
+    // Strip optional `:line` or `:line:col` suffix.
+    let mut base = trimmed;
+    for _ in 0..2 {
+        if let Some((head, tail)) = base.rsplit_once(':')
+            && !head.is_empty()
+            && !tail.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit())
+        {
+            base = head;
+        } else {
+            break;
+        }
+    }
+    if base.is_empty() || base.starts_with("http://") || base.starts_with("https://") {
+        return false;
+    }
+    let normalized = base.replace('\\', "/");
+    // Must contain at least one ASCII alphanumeric character (rejects bare symbols like `∞` or `/`).
+    if !normalized.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // Relative/absolute path containing a slash: require non-empty segments and either a file extension
+    // or trailing slash / multi-segment directory path (e.g. `crates/desktop/src/ui/conversation/`).
+    if normalized.contains('/') {
+        let segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            return false;
+        }
+        let last = *segs.last().unwrap_or(&"");
+        let has_ext = last.rsplit_once('.').is_some_and(|(s, e)| {
+            !s.is_empty() && (1..=8).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        let explicit_dir = normalized.ends_with('/')
+            || normalized.starts_with("./")
+            || normalized.starts_with("../")
+            || normalized.starts_with('/')
+            || segs.len() >= 3;
+        return has_ext || explicit_dir;
+    }
+    // Bare filename without slash: require a clear filename with a recognized extension (e.g. `activity.rs`, `Cargo.toml`).
+    let Some((stem, ext)) = normalized.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || !stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return false;
+    }
     matches!(
-        classify_markdown_href(code),
-        MarkdownLinkTarget::External(_) | MarkdownLinkTarget::File(_)
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "mts"
+            | "cts"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "css"
+            | "scss"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "py"
+            | "go"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "swift"
+            | "rb"
+            | "php"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "lock"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "vue"
+            | "svelte"
+            | "wgsl"
     )
-    .then(|| code.trim().to_owned())
+}
+
+pub(crate) fn markdown_code_link_href(code: &str) -> Option<String> {
+    let trimmed = code.trim();
+    match classify_markdown_href(trimmed) {
+        MarkdownLinkTarget::External(_) => Some(trimmed.to_owned()),
+        MarkdownLinkTarget::File(_) if looks_like_inline_code_file_path(trimmed) => Some(trimmed.to_owned()),
+        _ => None,
+    }
 }
 
 #[expect(
@@ -264,7 +397,6 @@ pub(crate) fn md_code_frame(
     copy_btn: El,
     colors: MdCodeFrameColors,
     continuous: bool,
-    header_tint: bool,
     scroll_x_card: bool,
     float_opacity: Option<f32>,
 ) -> El {
@@ -273,25 +405,31 @@ pub(crate) fn md_code_frame(
     } else {
         card
     };
+    let radius = 12.0;
     let apply_shell = |container: El| {
         let c = if let Some(k) = key {
             container.key(k)
         } else {
             container
         };
-        let c = c.w_full().min_w(0.0).radius(RADIUS_LG);
+        let c = c.w_full().min_w(0.0).radius(radius);
         let c = if continuous { c.continuous_corners() } else { c };
-        c.clip_rounded(RADIUS_LG).fill(colors.fill_subtle).border(0.75, colors.line)
+        c.clip_rounded(radius).fill(colors.card).border(0.75, colors.line)
     };
     if let Some(lang) = language {
-        let lang_lbl = lbl(lang, colors.meta_font_size, 400.0, 16.0, colors.ink_faint);
-        let head = row().w_full().pl(12.0).pr(6.0).py(4.0).border_sides([0.0, 0.0, 1.0, 0.0], colors.line);
-        let head = head.center_y().child(lang_lbl).child(el().grow(1.0)).child(copy_btn);
-        let head = if header_tint {
-            head.fill(color_mix_srgb(colors.fill_subtle, colors.canvas, 0.65))
-        } else {
-            head
-        };
+        let lang_lbl = text(lang)
+            .font(TextStyle::new((colors.meta_font_size - 0.5).max(11.0), 400.0).mono().lh(16.0))
+            .color(colors.ink_faint);
+        let head = row()
+            .w_full()
+            .pl(14.0)
+            .pr(8.0)
+            .pt(8.0)
+            .pb(0.0)
+            .center_y()
+            .child(lang_lbl)
+            .child(el().grow(1.0))
+            .child(copy_btn);
         apply_shell(col()).child(head).child(body)
     } else {
         let pin = el().pin(None, Some(6.0), Some(6.0), None);

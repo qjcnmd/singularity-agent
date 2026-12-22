@@ -16,7 +16,9 @@ use super::{
 
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
     let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
-    let should_open = app.store.prefs.background_open && !file_panel_visible;
+    let should_open = app.store.prefs.background_open
+        && !file_panel_visible
+        && crate::ui::right_rail::has_right_rail_content(&app.store);
     if !should_open {
         app.right_rail.compact_confirming = false;
     }

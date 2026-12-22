@@ -358,10 +358,6 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 pixels,
             });
         }
-        ConversationAction::CopyDiffText { key, text } => {
-            app.pending_copy = Some(text);
-            app.conversation.copied_key.set_pending(key);
-        }
         ConversationAction::OpenExternalUrl { url } => {
             app.pending_open_urls.push(url);
         }
@@ -435,6 +431,11 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 else {
                     return;
                 };
+                let origin = crate::state::origin_control(Some(&sid), &item_id);
+                if !app.store.begin_pending("session.answerQuestion", &origin) {
+                    return;
+                }
+                app.conversation.question_custom_edit = rune::TextEdit::default();
                 bridge.answer_question(sid, item_id, answers);
             }
         }

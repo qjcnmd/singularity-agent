@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use protocol::{
-    HistoryItem, HistoryMessageRole, PendingQuestion, SessionModelUsage, SessionOperation, SessionRuntime,
-    ThreadTurn, ToolStatus, TurnStatus,
+    HistoryItem, HistoryMessageRole, SessionModelUsage, SessionOperation, SessionRuntime, ThreadTurn,
+    ToolStatus, TurnStatus,
 };
 
 use crate::state::copy::{
@@ -54,7 +54,6 @@ pub enum TimelineItem {
     ActivityGroup { rows: Vec<ActivityRow> },
     TurnChanges { edits: Vec<TurnFileEdit> },
     Stats { at: String },
-    Question { request: PendingQuestion },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,9 +76,6 @@ enum RawContent {
     },
     Stats {
         at: String,
-    },
-    Question {
-        request: PendingQuestion,
     },
 }
 
@@ -118,7 +114,6 @@ impl RawContent {
             Self::History(item) => TimelineItem::History(item),
             Self::TurnChanges { edits } => TimelineItem::TurnChanges { edits },
             Self::Stats { at } => TimelineItem::Stats { at },
-            Self::Question { request } => TimelineItem::Question { request },
             Self::Terminal { status, text, at } => TimelineItem::ActivityGroup {
                 rows: vec![ActivityRow {
                     key: "terminal".to_owned(),
@@ -160,18 +155,8 @@ pub fn build_timeline(turns: &[ThreadTurn], runtime: Option<&SessionRuntime>) ->
         });
     }
 
-    if let Some(question) = runtime.pending_question.as_ref()
-        && let Some(pos) = raw.iter().position(|row| {
-            matches!(&row.item, RawContent::History(item) if matches!(item.as_ref(), HistoryItem::Tool { id, .. } if id == &question.item_id))
-        })
-        && let Some(slot) = raw.get_mut(pos)
-    {
-        *slot = RawTimelineRow {
-            key: format!("question:{}", question.item_id),
-            stable: false,
-            item: RawContent::Question { request: question.clone() },
-        };
-    }
+    // Pending `ask_user_question` stays inline as a normal running tool row inside its
+    // `ActivityGroup`, while the interactive prompt docks in the bottom composer slot.
 
     if !runtime.pending_messages.is_empty() {
         let saved: BTreeSet<String> = raw

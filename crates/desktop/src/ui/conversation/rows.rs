@@ -12,11 +12,9 @@ use crate::icons;
 use crate::state::drafts::{SkillTextSegment, tokenize_skill_message};
 use crate::state::timeline::{TimelineItem, TimelineRow};
 use crate::state::workspace::{FileTab, workspace_key};
-use crate::state::{origin_control, origin_session, pending_key};
 use crate::theme::{RADIUS_MD, RADIUS_PORCELAIN, ThemeTokens, apply_shadows, color_mix_srgb};
 
 use super::cards::{copy_button, icon_btn, turn_changes_card, txt};
-use super::question::question_panel_view;
 use super::tool_cards::{attached_images_view, file_chips_view};
 
 use super::activity::{format_clock, render_activity_group};
@@ -33,9 +31,11 @@ pub(super) fn render_timeline_row<S: 'static>(
     match &row_data.item {
         TimelineItem::ActivityGroup { rows } => {
             let (hk, cb_h) = (row_data.key.clone(), std::rc::Rc::clone(cb));
-            render_activity_group(&row_data.key, rows, ctx).on_hover_change(move |s: &mut S, inside, _| {
-                cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
-            })
+            render_activity_group(&row_data.key, rows, ctx).arrives_whole().on_hover_change(
+                move |s: &mut S, inside, _| {
+                    cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
+                },
+            )
         }
         TimelineItem::TurnChanges { edits } => {
             let ws_key = workspace_key(ctx.cwd);
@@ -71,6 +71,7 @@ pub(super) fn render_timeline_row<S: 'static>(
                 &on_f,
             )
             .unwrap_or_else(el)
+            .arrives_whole()
             .on_hover_change(move |s: &mut S, inside, _| {
                 cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
             })
@@ -92,39 +93,14 @@ pub(super) fn render_timeline_row<S: 'static>(
                     tokens.ink_faint,
                 )))
         }
-        TimelineItem::Question { request } => {
-            let origin = origin_control(Some(ctx.session_id), &request.item_id);
-            let submitting = store.pending_actions.contains(&pending_key("session.answerQuestion", &origin));
-            let stopping = store
-                .pending_actions
-                .contains(&pending_key("session.abort", &origin_session(Some(ctx.session_id))));
-            let cb_q = std::rc::Rc::clone(cb);
-            let q_el = question_panel_view(
-                &row_data.key,
-                request,
-                store.question_drafts.get(ctx.session_id),
-                &ui.question_custom_edit,
-                submitting,
-                stopping,
-                store.action_errors.get(&origin).map(String::as_str),
-                tokens,
-                Rc::new(move |s: &mut S, ev| cb_q(s, ConversationAction::Question(ev))),
-                std::rc::Rc::clone(ctx.q_lens),
-            );
-            let q_el = if ui.question_step_enter.is_active() {
-                crate::ui::motion::apply_slide_x_enter(q_el, ui.question_step_enter.progress(), 14.0)
-            } else {
-                q_el
-            };
-            crate::ui::motion::apply_slide_y_enter(q_el, ui.question_enter.progress(), 8.0)
-        }
         TimelineItem::History(item) => {
             let HistoryItem::Message { role, .. } = item.as_ref() else {
                 return el();
             };
             match role {
                 HistoryMessageRole::User => {
-                    let msg_el = render_user_message(&row_data.key, item.as_ref(), is_first, ctx);
+                    let msg_el =
+                        render_user_message(&row_data.key, item.as_ref(), is_first, ctx).arrives_whole();
                     if ui.new_bubble_key.as_deref() == Some(row_data.key.as_str())
                         && ui.new_bubble_enter.is_active()
                     {

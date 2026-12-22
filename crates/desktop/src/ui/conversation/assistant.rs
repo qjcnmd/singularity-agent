@@ -93,12 +93,17 @@ pub(super) fn render_assistant_message<S: 'static>(
         .filter(|k| k.starts_with(diag_prefix.as_str()))
         .map(str::to_owned);
 
-    let md = Markdown::new(body_text)
+    let mut md_builder = Markdown::new(body_text)
         .key(format!("md-{message_id}"))
         .selectable(true)
         .scroll_wide(true)
+        .stable_block_paths(true)
         .streaming(streaming)
-        .streaming_motion(streaming && !reduced_motion)
+        .streaming_motion(streaming && !reduced_motion);
+    if streaming && !reduced_motion {
+        md_builder = md_builder.reveal_graphemes(0.14);
+    }
+    let md = md_builder
         .highlights(highlights)
         .on_link_key(0u8)
         .on_link(move |s: &mut S, url: &str| match classify_markdown_href(url) {
@@ -137,7 +142,6 @@ pub(super) fn render_assistant_message<S: 'static>(
                 card,
                 copy_btn,
                 code_colors,
-                true,
                 true,
                 true,
                 Some(if show_float { 1.0 } else { 0.0 }),
@@ -292,14 +296,15 @@ pub(super) fn render_assistant_message<S: 'static>(
             .border(1.0, tokens.danger.alpha(0.22))
             .child(icons::circle_alert(15.0, tokens.danger, 1.8))
             .child(el().grow(1.0).min_w(0.0).child(md))
-    } else if !streaming {
+    } else {
         let (mid_sel, cb_sel) = (message_id.to_owned(), std::rc::Rc::clone(cb));
-        col()
+        let mut wrap = col()
             .key(format!("msg-annotatable-{message_id}"))
             .w_full()
             .min_w(0.0)
-            .selection_group(true)
-            .on_selection_change(move |s: &mut S, change, _| {
+            .selection_group(!streaming);
+        if !streaming {
+            wrap = wrap.on_selection_change(move |s: &mut S, change, _| {
                 let text = change.selection().map(|sel| sel.text().to_owned());
                 cb_sel(
                     s,
@@ -308,10 +313,9 @@ pub(super) fn render_assistant_message<S: 'static>(
                         text,
                     }),
                 );
-            })
-            .child(md)
-    } else {
-        md
+            });
+        }
+        wrap.child(md)
     };
     content = content.child(body_node);
     if !images.is_empty() {
@@ -336,7 +340,12 @@ pub(super) fn render_assistant_message<S: 'static>(
         ));
     }
     let (hk, cb_h) = (item_key.to_owned(), std::rc::Rc::clone(cb));
-    content.on_hover_change(move |s: &mut S, inside, _| {
+    let row_el = content.on_hover_change(move |s: &mut S, inside, _| {
         cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
-    })
+    });
+    if streaming && !reduced_motion {
+        row_el.streaming(true).adaptive_stream(12.0)
+    } else {
+        row_el.arrives_whole()
+    }
 }

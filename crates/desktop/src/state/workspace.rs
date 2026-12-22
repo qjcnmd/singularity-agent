@@ -361,6 +361,11 @@ impl FileTabState {
         self.tabs.iter().find(|tab| tab.id() == active)
     }
 
+    pub fn active_tab_mut(&mut self) -> Option<&mut FileTab> {
+        let active = self.active_id.as_deref()?;
+        self.tabs.iter_mut().find(|tab| tab.id() == active)
+    }
+
     fn upsert(&mut self, tab: FileTab) {
         let tab_id = tab.id().to_owned();
         if let Some(existing) = self.tabs.iter_mut().find(|item| item.id() == tab_id) {

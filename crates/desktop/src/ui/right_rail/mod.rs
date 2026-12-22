@@ -339,6 +339,22 @@ pub(super) fn resolve_inspector_cwd(store: &AppStore) -> Option<&str> {
         .or(Some(selected))
 }
 
+/// Returns `true` when the right-rail status panel has at least one real section to display.
+/// When `false`, both the header toggle button and the floating panel stay hidden instead of
+/// showing an empty placeholder.
+pub fn has_right_rail_content(store: &AppStore) -> bool {
+    if store.active_session_id().is_some() {
+        return true;
+    }
+    let Some(cwd) = resolve_inspector_cwd(store) else {
+        return false;
+    };
+    let has_changes = store.workspace_changes.latest_changed_files(cwd).is_some_and(|f| !f.is_empty());
+    let ws_key = workspace_key(cwd);
+    let has_tabs = store.file_tabs.tabs.iter().any(|t| workspace_key(t.cwd()) == ws_key);
+    has_changes || has_tabs
+}
+
 pub fn right_rail_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -390,21 +406,11 @@ pub fn right_rail_view<S: 'static>(
     }
 
     let mut body = col().w_full().min_w(0.0);
-    if sections.is_empty() {
-        body = body.child(el().w_full().px(12.0).py(14.0).child(lbl(
-            "暂无活动状态",
-            12.0,
-            400.0,
-            18.5,
-            tokens.ink_faint,
-        )));
-    } else {
-        for (idx, sec) in sections.into_iter().enumerate() {
-            if idx > 0 {
-                body = body.child(el().w_full().px(12.0).child(hline(tokens.line)));
-            }
-            body = body.child(sec);
+    for (idx, sec) in sections.into_iter().enumerate() {
+        if idx > 0 {
+            body = body.child(el().w_full().px(12.0).child(hline(tokens.line)));
         }
+        body = body.child(sec);
     }
 
     let scroll_max_h = if metrics.is_empty() {

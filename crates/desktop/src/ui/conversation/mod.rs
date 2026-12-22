@@ -6,7 +6,7 @@
 mod activity;
 mod assistant;
 mod cards;
-mod question;
+pub(crate) mod question;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -20,7 +20,7 @@ use protocol::{
     BackgroundTaskState, HistoryItem, HistoryMessageRole, ImageAttachment, PendingQuestion, SessionPhase,
     TurnStatus, UserQuestionAnswer,
 };
-use rune::{Cursor, El, Pixels, ScrollPos, ScrollSpec, TextEdit, col, el, row};
+use rune::{Cursor, El, GrowthSpec, Pixels, ScrollPos, ScrollSpec, TextEdit, col, el, row};
 
 use super::CachedTheme;
 use super::annotations::{
@@ -56,7 +56,6 @@ pub(super) struct ConvCtx<'a, S: 'static> {
     pub session_images: &'a BTreeMap<String, Pixels>,
     pub cb: &'a ConvCb<S>,
     pub inline_lens: &'a EditLens<S>,
-    pub q_lens: &'a EditLens<S>,
 }
 
 pub(super) const USER_PREVIEW_LINE_COUNT: usize = 8;
@@ -94,9 +93,12 @@ pub struct ConversationUi {
     pub new_bubble_enter: super::motion::EnterAnim,
     pub question_enter: super::motion::EnterAnim,
     pub question_step_enter: super::motion::EnterAnim,
+    pub question_step_dir: f32,
     pub last_question_step: Option<(String, usize)>,
     pub pending_scroll_save: Option<(String, f32)>,
     pub pending_scroll_restore_y: Option<f32>,
+    pub step_decode_clock: f32,
+    pub step_first_seen: BTreeMap<String, f32>,
 }
 
 impl Default for ConversationUi {
@@ -129,10 +131,13 @@ impl Default for ConversationUi {
             new_bubble_key: None,
             new_bubble_enter: super::motion::EnterAnim::settled(0.44),
             question_enter: super::motion::EnterAnim::settled(0.22),
-            question_step_enter: super::motion::EnterAnim::settled(0.22),
+            question_step_enter: super::motion::EnterAnim::settled(0.18),
+            question_step_dir: 1.0,
             last_question_step: None,
             pending_scroll_save: None,
             pending_scroll_restore_y: None,
+            step_decode_clock: 0.0,
+            step_first_seen: BTreeMap::new(),
         }
     }
 }
@@ -147,6 +152,10 @@ impl ConversationUi {
         self.copied_key.remaining(clock_sec)
     }
 
+    pub fn step_decode_age(&self, key: &str) -> Option<f32> {
+        self.step_first_seen.get(key).map(|&seen| self.step_decode_clock - seen)
+    }
+
     /// Advances typing dots / running shimmer and enter animations ONLY while active.
     pub fn tick(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt_f32 = clamp_dt_f32(dt_sec);
@@ -157,44 +166,48 @@ impl ConversationUi {
         animating |= self.question_enter.tick_with_reduced(dt_f64, rm);
         animating |= self.question_step_enter.tick_with_reduced(dt_f64, rm);
 
-        // Track newly appearing sessions, user bubbles, and question cards/steps only on revision changes.
-        let active_sid = store.active_session_id();
+        // Track newly appearing sessions, user bubbles, and question cards/steps only once the
+        // target session has actually loaded so async history switches never replay decode animations.
+        let active_sid = store.sync.session.as_ref().map(|s| s.summary.thread_id.as_str());
         let timeline_rev = store.timeline_revision();
         let session_changed = self.seen_session_id.as_deref() != active_sid;
         let rev_changed = self.seen_timeline_revision != Some(timeline_rev);
         if session_changed {
             self.seen_session_id = active_sid.map(str::to_owned);
             self.seen_timeline_keys.clear();
+            self.step_first_seen.clear();
+            self.step_decode_clock = 0.0;
             for r in store.active_timeline() {
                 self.seen_timeline_keys.insert(r.key.clone());
+                if let TimelineItem::ActivityGroup { rows } = &r.item {
+                    for ar in rows {
+                        self.step_first_seen.insert(ar.key.clone(), -10.0);
+                    }
+                }
             }
             self.new_bubble_key = None;
             self.new_bubble_enter.snap_settled();
             self.last_question_step = None;
-            if !rm {
+            self.question_custom_edit = TextEdit::default();
+            if !rm && active_sid.is_some() {
                 self.session_fade.restart();
                 animating = true;
             }
-        } else if rev_changed {
+        } else if rev_changed && active_sid.is_some() {
             for r in store.active_timeline() {
-                if self.seen_timeline_keys.insert(r.key.clone()) && !rm {
-                    match &r.item {
-                        TimelineItem::History(h)
-                            if matches!(
-                                h.as_ref(),
-                                HistoryItem::Message { role: HistoryMessageRole::User, .. }
-                            ) =>
-                        {
-                            self.new_bubble_key = Some(r.key.clone());
-                            self.new_bubble_enter.restart();
-                            animating = true;
-                        }
-                        TimelineItem::Question { .. } => {
-                            self.question_enter.restart();
-                            animating = true;
-                        }
-                        _ => {}
+                if let TimelineItem::ActivityGroup { rows } = &r.item {
+                    for ar in rows {
+                        self.step_first_seen.entry(ar.key.clone()).or_insert(self.step_decode_clock);
                     }
+                }
+                if self.seen_timeline_keys.insert(r.key.clone())
+                    && !rm
+                    && let TimelineItem::History(h) = &r.item
+                    && matches!(h.as_ref(), HistoryItem::Message { role: HistoryMessageRole::User, .. })
+                {
+                    self.new_bubble_key = Some(r.key.clone());
+                    self.new_bubble_enter.restart();
+                    animating = true;
                 }
             }
         }
@@ -208,15 +221,34 @@ impl ConversationUi {
                 .map_or(0, |d| d.index);
             let cur = (req.item_id.clone(), step);
             if self.last_question_step.as_ref() != Some(&cur) {
-                let same_q = self.last_question_step.as_ref().is_some_and(|(id, _)| id == &cur.0);
-                self.last_question_step = Some(cur);
-                if same_q && !rm {
-                    self.question_step_enter.restart();
-                    animating = true;
+                let prev = self.last_question_step.take();
+                self.last_question_step = Some(cur.clone());
+                let synced_text = store
+                    .question_drafts
+                    .get(&session.summary.thread_id)
+                    .filter(|d| d.item_id == req.item_id)
+                    .and_then(|d| d.answers.get(step))
+                    .map_or("", |a| a.text.as_str());
+                if self.question_custom_edit.text != synced_text {
+                    self.question_custom_edit = TextEdit::new(synced_text);
+                }
+                if !rm {
+                    match prev {
+                        Some((prev_id, prev_step)) if prev_id == cur.0 => {
+                            self.question_step_dir = if cur.1 >= prev_step { 1.0 } else { -1.0 };
+                            self.question_step_enter.restart();
+                            animating = true;
+                        }
+                        _ => {
+                            self.question_step_dir = 1.0;
+                            self.question_enter.restart();
+                            animating = true;
+                        }
+                    }
                 }
             }
-        } else {
-            self.last_question_step = None;
+        } else if self.last_question_step.take().is_some() || !self.question_custom_edit.text.is_empty() {
+            self.question_custom_edit = TextEdit::default();
         }
 
         let tasks = store.active_background_tasks();
@@ -244,8 +276,17 @@ impl ConversationUi {
                 })
             });
         }
+        let has_active_decode = !rm
+            && self
+                .step_first_seen
+                .values()
+                .any(|&seen| seen >= 0.0 && (self.step_decode_clock - seen) < cards::STEP_DECODE_MAX_DUR_SEC);
+        if has_active_decode || (!rm && self.cached_has_running_activity) {
+            self.step_decode_clock += dt_f32;
+            animating = true;
+        }
         if !rm && self.cached_has_running_activity {
-            self.anim_time_sec = (self.anim_time_sec + dt_f32) % 60.0;
+            self.anim_time_sec = (self.anim_time_sec + dt_f32) % 600.0;
             animating = true;
         }
         animating
@@ -299,13 +340,12 @@ pub enum ConversationAction {
     Copied {
         key: String,
     },
-    CopyDiffText {
-        key: String,
-        text: String,
-    },
     HoverUserMessage(Option<String>),
     HoverTurnKey(Option<String>),
-    HoverStep(Option<String>),
+    HoverStep {
+        key: String,
+        over: bool,
+    },
     RetrySession,
     ReturnToLatest,
     SetAwayFromLatest(bool),
@@ -343,12 +383,24 @@ pub fn apply_conversation_action(
         }
         ConversationAction::HoverCodeKey(k) => ui.hovered_code_key = k,
         ConversationAction::OpenFile { path } => {
-            if let Some(cwd) = store.sync.session.as_ref().map(|s| s.summary.cwd.clone()) {
+            if let Some(cwd) = store
+                .sync
+                .session
+                .as_ref()
+                .map(|s| s.summary.cwd.clone())
+                .or_else(|| store.active_workspace().map(str::to_owned))
+            {
                 store.open_file_tab(&path, &cwd, None);
             }
         }
         ConversationAction::OpenChangedFiles { focus_path } => {
-            if let Some(cwd) = store.sync.session.as_ref().map(|s| s.summary.cwd.clone()) {
+            if let Some(cwd) = store
+                .sync
+                .session
+                .as_ref()
+                .map(|s| s.summary.cwd.clone())
+                .or_else(|| store.active_workspace().map(str::to_owned))
+            {
                 store.open_changed_files_tab(&cwd, focus_path);
             }
         }
@@ -373,7 +425,13 @@ pub fn apply_conversation_action(
         ConversationAction::Copied { key } => ui.copied_key.set_pending(key),
         ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
         ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
-        ConversationAction::HoverStep(key) => ui.hovered_step_key = key,
+        ConversationAction::HoverStep { key, over } => {
+            if over {
+                ui.hovered_step_key = Some(key);
+            } else if ui.hovered_step_key.as_deref() == Some(key.as_str()) {
+                ui.hovered_step_key = None;
+            }
+        }
         ConversationAction::ReturnToLatest => {
             ui.away_from_latest = false;
             ui.scroll_to_latest_seq += 1;
@@ -388,7 +446,6 @@ pub fn apply_conversation_action(
         ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann, now),
         ConversationAction::OpenDiagram { .. }
         | ConversationAction::OpenImage { .. }
-        | ConversationAction::CopyDiffText { .. }
         | ConversationAction::OpenExternalUrl { .. }
         | ConversationAction::SwitchBranch { .. }
         | ConversationAction::SubmitEditMessage { .. }
@@ -498,6 +555,10 @@ pub fn apply_question_event(
                 entry.index += 1;
                 sync_custom(ui, &entry.answers, entry.index);
                 None
+            } else if let Some(missing_idx) = entry.answers.iter().position(|a| !is_answered(a)) {
+                entry.index = missing_idx;
+                sync_custom(ui, &entry.answers, entry.index);
+                None
             } else {
                 Some(entry.answers.clone())
             }
@@ -539,12 +600,10 @@ pub fn conversation_view<S: 'static>(
     session_images: &BTreeMap<String, Pixels>,
     on_action: impl Fn(&mut S, ConversationAction) + Clone + 'static,
     on_inline_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
-    on_question_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
 ) -> El {
     let tokens = &theme.tokens;
     let cb: ConvCb<S> = Rc::new(on_action);
     let inline_lens: EditLens<S> = Rc::new(on_inline_edit);
-    let q_lens: EditLens<S> = Rc::new(on_question_edit);
     let Some(session) = store.sync.session.as_ref() else {
         return render_no_session(store, tokens, &cb);
     };
@@ -569,7 +628,6 @@ pub fn conversation_view<S: 'static>(
         session_images,
         cb: &cb,
         inline_lens: &inline_lens,
-        q_lens: &q_lens,
     };
 
     // Per-assistant-message selection_group scopes annotation capture strictly to finished
@@ -583,6 +641,14 @@ pub fn conversation_view<S: 'static>(
         .pt(24.0)
         .pb(24.0)
         .gap(10.0);
+    if !reduced_motion {
+        let mut growth = GrowthSpec::default();
+        growth.edge.mask_max = 0.0;
+        growth.edge.floor = 0.0;
+        growth.edge.clip = false;
+        growth.edge.overflow = true;
+        doc = doc.growth(growth);
+    }
     if ui.session_fade.is_active() {
         doc = doc.opacity(super::motion::ease_out(f64::from(ui.session_fade.progress())));
     }
@@ -593,12 +659,20 @@ pub fn conversation_view<S: 'static>(
     let cb_far = std::rc::Rc::clone(&cb);
     let cb_scr = std::rc::Rc::clone(&cb);
     let sid_scr = session_id.to_owned();
+    let stick_bottom = ui.cached_has_running_activity
+        || ui.new_bubble_enter.is_active()
+        || store
+            .sync
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.runtime.phase, SessionPhase::Running | SessionPhase::Compacting));
     let scroll = col()
         .key("conversation-scroll")
         .w_full()
         .grow(1.0)
         .min_w(0.0)
-        .scroll(ScrollSpec { stick_bottom: true })
+        .center_y()
+        .scroll(ScrollSpec { stick_bottom })
         .on_far_from_bottom(48.0, move |s: &mut S, away: bool| {
             cb_far(s, ConversationAction::SetAwayFromLatest(away));
         })
@@ -610,7 +684,7 @@ pub fn conversation_view<S: 'static>(
             };
             cb_scr(s, ConversationAction::ScrollOffsetChanged { session_id: sid_scr.clone(), y });
         })
-        .child(row().w_full().min_w(0.0).center().child(doc));
+        .child(doc);
     let mut surface = col().key("conversation-surface").w_full().grow(1.0).min_w(0.0).child(scroll);
     if ui.away_from_latest {
         let cb_j = cb;

@@ -1,5 +1,6 @@
 //! Root native Rune desktop shell assembling all 13 ported UI modules and `AppStore`/`Bridge`.
 
+pub mod activity_icons;
 pub mod annotations;
 pub mod composer;
 pub mod conversation;
@@ -26,7 +27,7 @@ use rune_kit::{Kit, math};
 
 use crate::bridge::Bridge;
 use crate::state::AppStore;
-use crate::theme::{HEADER_HEIGHT, ThemeTokens, apply_shadows, build_kit};
+use crate::theme::{HEADER_HEIGHT, TITLEBAR_HEIGHT, ThemeTokens, apply_shadows, build_kit};
 
 const APP_TITLE: &str = app_core::identity::APP_NAME;
 
@@ -40,7 +41,9 @@ use model_picker::{ModelPickerUi, model_picker_popover};
 use right_rail::{RightRailUi, right_rail_view};
 use settings::confirm_dialog_view;
 use settings::{SettingsUi, settings_modal_view};
-use sidebar::{SidebarUi, sidebar_context_menu, sidebar_fixed_toggle, sidebar_resize_handle, sidebar_view};
+use sidebar::{
+    SidebarUi, sidebar_context_menu, sidebar_resize_handle, sidebar_view, titlebar_sidebar_toggle,
+};
 
 pub const DEFAULT_WIN_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WIN_HEIGHT: f32 = 820.0;
@@ -300,6 +303,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     app.reduced_transparency.set(cx.system_reduced_transparency());
     let theme = app.cached_theme();
     let tokens = &theme.tokens;
+    cx.caption_color(tokens.ink_soft);
     let kit = &theme.kit;
     let syn_theme = &theme.syntax_theme;
     let md_style = &theme.markdown_style;
@@ -332,17 +336,59 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         &app.session_images_pixels,
         dispatch::handle_conversation,
         |s: &mut DesktopApp| &mut s.conversation.inline_edit,
-        |s: &mut DesktopApp| &mut s.conversation.question_custom_edit,
     );
-    let composer_el = composer_view(
-        &app.store,
-        tokens,
-        &app.composer,
-        app.model_picker.open,
-        win_size,
-        dispatch::handle_composer,
-        |s: &mut DesktopApp| &mut s.composer.input,
-    );
+    let bottom_dock_el = if let Some(session) = app.store.sync.session.as_ref()
+        && let Some(req) = session.runtime.pending_question.as_ref()
+    {
+        let sid = session.summary.thread_id.as_str();
+        let origin = crate::state::origin_control(Some(sid), &req.item_id);
+        let submitting = app
+            .store
+            .pending_actions
+            .contains(&crate::state::pending_key("session.answerQuestion", &origin));
+        let stopping = app
+            .store
+            .pending_actions
+            .contains(&crate::state::pending_key("session.abort", &crate::state::origin_session(Some(sid))));
+        let step_p = if app.conversation.question_step_enter.is_active() {
+            app.conversation.question_step_enter.progress()
+        } else {
+            1.0
+        };
+        let dock = conversation::question::question_dock_view(
+            req,
+            app.store.question_drafts.get(sid),
+            &app.conversation.question_custom_edit,
+            submitting,
+            stopping,
+            app.store.action_errors.get(&origin).map(String::as_str),
+            step_p,
+            app.conversation.question_step_dir,
+            tokens,
+            std::rc::Rc::new(|s: &mut DesktopApp, ev| {
+                dispatch::handle_conversation(s, conversation::ConversationAction::Question(ev));
+            }),
+            std::rc::Rc::new(|s: &mut DesktopApp| &mut s.conversation.question_custom_edit),
+            std::rc::Rc::new(|s: &mut DesktopApp| {
+                dispatch::handle_composer(s, composer::ComposerAction::Abort);
+            }),
+        );
+        if app.conversation.question_enter.is_active() {
+            motion::apply_slide_y_enter(dock, app.conversation.question_enter.progress(), 8.0)
+        } else {
+            dock
+        }
+    } else {
+        composer_view(
+            &app.store,
+            tokens,
+            &app.composer,
+            app.model_picker.open,
+            win_size,
+            dispatch::handle_composer,
+            |s: &mut DesktopApp| &mut s.composer.input,
+        )
+    };
 
     let is_empty_task = app.store.active_session_id().is_none() && app.store.sync.session.is_none();
     let mut center_col = col()
@@ -352,28 +398,96 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .h_full()
         .fill(tokens.canvas)
         .child(header_el);
+
     if is_empty_task {
-        center_col = center_col.child(el().grow(1.0)).child(composer_el).child(el().grow(1.25));
+        center_col = center_col.child(el().grow(1.0)).child(bottom_dock_el).child(el().grow(1.25));
     } else {
-        center_col = center_col.child(conv_el).child(composer_el);
+        center_col = center_col.child(conv_el).child(bottom_dock_el);
     }
 
-    let shell = row()
-        .key("main-shell")
-        .w_full()
-        .h_full()
-        .child(sidebar_el)
-        .child(resize_el)
-        .child(center_col);
+    let sidebar_open = !app.store.prefs.sidebar_collapsed || app.sidebar.is_animating();
+    let main_stage = if sidebar_open {
+        el().key("main-stage")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .corners([14.0, 0.0, 0.0, 0.0])
+            .continuous_corners()
+            .clip_corners([14.0, 0.0, 0.0, 0.0])
+            .fill(tokens.canvas)
+            .border_sides([1.0, 0.0, 0.0, 1.0], tokens.line)
+            .child(center_col)
+    } else {
+        el().key("main-stage")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(tokens.canvas)
+            .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
+            .child(center_col)
+    };
 
-    // Always anchor FilePanel as a right-edge overlay drawer so sliding in/out causes 0 conversation reflow.
+    let trailing_chrome = cx.chrome_insets().trailing;
+    let titlebar = row()
+        .key("window-titlebar")
+        .w_full()
+        .h(TITLEBAR_HEIGHT)
+        .pl(12.0)
+        .gap(8.0)
+        .fill(tokens.sidebar)
+        .center_y()
+        .window_drag()
+        .child(titlebar_sidebar_toggle(
+            !app.store.prefs.sidebar_collapsed,
+            tokens,
+            dispatch::handle_sidebar,
+        ))
+        .child(el().grow(1.0).h_full())
+        .child(el().w(trailing_chrome.max(138.0)).h_full().shrink_by(0.0));
+
+    let shell = col().key("main-shell").w_full().h_full().fill(tokens.sidebar).child(titlebar).child(
+        row()
+            .key("workspace-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar_el)
+            .child(resize_el)
+            .child(main_stage),
+    );
+
+    // Always anchor FilePanel as a right-edge overlay drawer below the unified titlebar.
     let file_panel_overlay = win_size.0 < 960.0;
     let clamped_fp_w = if file_panel_overlay {
         app.store.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
     } else {
         app.store.prefs.file_panel_width.min((win_size.0 - 420.0).max(280.0))
     };
-    let mut root = el().key("root").w_full().h_full().fill(tokens.canvas).child(shell);
+    let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
+
+    if right_rail_visible && app.store.prefs.background_open {
+        let bd = el()
+            .key("right-rail-backdrop")
+            .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
+            .on_press(|s: &mut DesktopApp| {
+                if s.right_rail.compact_confirming {
+                    s.right_rail.compact_confirming = false;
+                } else {
+                    s.store.prefs.background_open = false;
+                    dispatch::sync_right_rail_open(s);
+                    s.store.schedule_prefs_save(Instant::now());
+                }
+            });
+        root = root.child(bd);
+    }
+    root = root.child(
+        row()
+            .key("status-toggle-layer")
+            .overlay_target("status-toggle")
+            .pin(None, Some(TITLEBAR_HEIGHT), Some(16.0), None)
+            .h(HEADER_HEIGHT)
+            .center_y(),
+    );
 
     if app.file_panel.is_visible(file_panel_visible) {
         let factor = app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
@@ -396,41 +510,22 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         if file_panel_overlay && file_panel_visible {
             root = root.child(
                 el().key("file-panel-backdrop")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
                     .fill(tokens.sidebar_scrim)
                     .on_press(|s: &mut DesktopApp| s.store.file_panel_hidden = true),
             );
         }
         root = root.child(
             el().key("file-panel-overlay-anchor")
-                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .pin(None, Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
                 .child(drawer),
         );
     }
 
-    if app.store.prefs.sidebar_collapsed && !app.sidebar.is_animating() {
-        root = root.child(sidebar_fixed_toggle(tokens, dispatch::handle_sidebar));
-    }
-
     if right_rail_visible {
-        if app.store.prefs.background_open {
-            let bd = el()
-                .key("right-rail-backdrop")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .on_press(|s: &mut DesktopApp| {
-                    if s.right_rail.compact_confirming {
-                        s.right_rail.compact_confirming = false;
-                    } else {
-                        s.store.prefs.background_open = false;
-                        dispatch::sync_right_rail_open(s);
-                        s.store.schedule_prefs_save(Instant::now());
-                    }
-                });
-            root = root.child(bd);
-        }
         let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
         let rail_max_w = crate::theme::INSPECTOR_WIDTH.min((win_size.0 - 32.0).max(200.0));
-        let rail_max_h = (win_size.1 - 68.0).max(200.0);
+        let rail_max_h = (win_size.1 - TITLEBAR_HEIGHT - 68.0).max(200.0);
         let rail = right_rail_view(
             &app.store,
             tokens,
@@ -443,10 +538,9 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .origin(1.0, 0.0)
         .scale(scale)
         .opacity(opacity);
-        // `background-tasks.css`: position: absolute; top: 52px; right: 16px (HEADER_HEIGHT + 4.0 == 52.0).
         root = root.child(
             el().key("right-rail-anchor")
-                .pin(None, Some(HEADER_HEIGHT + 4.0 + dy), Some(16.0 - dx), None)
+                .pin(None, Some(TITLEBAR_HEIGHT + HEADER_HEIGHT + 4.0 + dy), Some(16.0 - dx), None)
                 .child(rail),
         );
     }

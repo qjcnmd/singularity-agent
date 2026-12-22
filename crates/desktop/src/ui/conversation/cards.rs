@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use protocol::{ImageAttachment, ToolStatus, TurnStatus};
+use protocol::ImageAttachment;
 use rune::{Color, Cursor, El, Gradient, TextEdit, TextStyle, Tx, col, el, row, text};
 
 use crate::icons;
@@ -17,7 +17,8 @@ use crate::state::timeline::TurnFileEdit;
 use crate::state::todos::{TodoItem, TodoStatus};
 use crate::state::tool_catalog::ToolIconKind;
 use crate::state::workspace::{normalize_path, split_path_name_dir, workspace_relative_path};
-use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens};
+use crate::theme::{FONT_SIZE_BLOCK, RADIUS_PILL, RADIUS_SM, ThemeTokens};
+use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 pub(super) use crate::ui::primitives::txt;
 use crate::ui::primitives::{diff_counts_row, rotating_chevron};
 
@@ -25,7 +26,6 @@ pub(super) type PressCb<S> = Rc<dyn Fn(&mut S)>;
 pub(super) type StrCb<S> = Rc<dyn Fn(&mut S, String)>;
 pub(super) type OptStrCb<S> = Rc<dyn Fn(&mut S, Option<String>)>;
 pub(super) type TxCb<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
-pub(super) type DiffCopyCb<S> = Rc<dyn Fn(&mut S, String, String)>;
 pub(super) type OpenImageCb<S> = Rc<dyn Fn(&mut S, ImageAttachment)>;
 pub(super) type EditLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TextEdit>;
 use super::question::QuestionCardEvent;
@@ -66,24 +66,6 @@ pub(super) fn expand_chevron(expanded: bool, size: f32, color: Color) -> El {
     rotating_chevron(expanded, size, color, 1.75, crate::ui::motion::smooth_anim())
 }
 
-pub(super) fn step_tone_color(status: ToolStatus, tokens: &ThemeTokens) -> Color {
-    match status {
-        ToolStatus::Completed => tokens.step_done,
-        ToolStatus::Running => tokens.step_faint,
-        ToolStatus::Failed => tokens.danger_ink,
-        ToolStatus::Pending | ToolStatus::Interrupted => tokens.step_faint,
-    }
-}
-
-pub(super) fn turn_tone_color(status: TurnStatus, tokens: &ThemeTokens) -> Color {
-    match status {
-        TurnStatus::Completed => tokens.step_done,
-        TurnStatus::Running => tokens.step_faint,
-        TurnStatus::Failed => tokens.danger_ink,
-        TurnStatus::Stopped | TurnStatus::Interrupted => tokens.step_faint,
-    }
-}
-
 pub(super) fn ease_in_out_cos(t: f32) -> f32 {
     let u = t.clamp(0.0, 1.0);
     0.5 - 0.5 * (u * std::f32::consts::PI).cos()
@@ -103,50 +85,244 @@ pub(super) fn typing_breathe_frame(time_sec: f32, delay_sec: f32) -> (f32, f32) 
     }
 }
 
-/// Applies the 1.55s grey gleaming shimmer sweep matching `conversation.css:83` when `running`.
-pub(super) fn running_shimmer_text(el: El, running: bool, tokens: &ThemeTokens, time_sec: f32) -> El {
+pub(super) const STEP_DECODE_MAX_DUR_SEC: f32 = 0.58;
+
+/// Computes `(icon_color, text_color, shimmer_gleam, arg_color)` keeping the activity layer clearly
+/// secondary to primary assistant prose. Hovering decisively deepens ink to primary `tokens.ink`
+/// (with zero gray background fill) so interactive rows give crisp visual feedback.
+pub(super) fn step_visual_colors(
+    running: bool,
+    failed: bool,
+    hovered: bool,
+    tokens: &ThemeTokens,
+) -> (Color, Color, Color, Color) {
+    if failed {
+        return (tokens.danger_ink, tokens.danger_ink, tokens.step_gleam, tokens.step_faint);
+    }
+    if hovered {
+        return (tokens.ink, tokens.ink, tokens.step_gleam, tokens.ink_soft);
+    }
+    if running {
+        return (tokens.step_faint, tokens.step_faint, tokens.step_gleam, tokens.step_faint.alpha(0.84));
+    }
+    (tokens.step_faint, tokens.step_done, tokens.step_gleam, tokens.step_faint.alpha(0.76))
+}
+
+fn visual_units(s: &str, max_chars: usize) -> f32 {
+    s.chars().take(max_chars).map(|ch| if ch.is_ascii() { 1.0_f32 } else { 1.75_f32 }).sum()
+}
+
+/// Applies a silky sub-pixel GPU gradient sweep (`0.0 -> 1.0`) from left to right.
+fn apply_subpixel_reveal(el: El, progress: f32, base: Color, gleam: Color, edge_span: f32) -> El {
+    if progress <= 0.001 {
+        return el.opacity(0.0);
+    }
+    if progress >= 0.999 {
+        return el;
+    }
+    let front = progress * (1.0 + edge_span);
+    let settled = (front - edge_span).clamp(0.0, 1.0);
+    let peak = (front - edge_span * 0.35).clamp(settled, 1.0);
+    let edge = front.clamp(peak, 1.0);
+    let clear = Color::TRANSPARENT;
+    el.text_gradient(Gradient::linear_deg(
+        90.0,
+        [
+            (0.0, base),
+            (settled, base),
+            (peak, gleam),
+            (edge, clear),
+            (1.0, clear),
+        ],
+    ))
+}
+
+/// Width-stable 60Hz ASCII micro-decode right inside the moving sub-pixel reveal frontier,
+/// avoiding proportional-font horizontal jitter while keeping the tactile decode look.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "bounded decode frontier character indices"
+)]
+fn scramble_ascii_frontier(src: &str, progress: f32, age_sec: f32) -> String {
+    const REGULAR: [char; 8] = ['c', 'e', 'n', 'r', 's', 'v', 'x', 'z'];
+    const NARROW: [char; 4] = ['/', '-', ':', '.'];
+    const UPPER: [char; 8] = ['A', 'C', 'E', 'H', 'N', 'R', 'S', 'X'];
+    let chars: Vec<char> = src.chars().collect();
+    let active_len = chars.len().min(48);
+    if active_len == 0 {
+        return src.to_owned();
+    }
+    let resolved = (progress * active_len as f32).floor() as usize;
+    let band_end = (resolved + 3).min(active_len);
+    let tick = (age_sec * 60.0) as usize;
+    let mut out = String::with_capacity(src.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        if idx >= resolved && idx < band_end && ch.is_ascii() && !ch.is_whitespace() {
+            let sub = if matches!(ch, 'i' | 'l' | 't' | 'f' | 'j' | '1' | '.' | ':' | '/' | '-' | '_') {
+                NARROW[(idx * 3 + tick) % NARROW.len()]
+            } else if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+                UPPER[(idx * 5 + tick) % UPPER.len()]
+            } else {
+                REGULAR[(idx * 5 + tick) % REGULAR.len()]
+            };
+            out.push(sub);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) struct StepTextsRender {
+    pub title_el: El,
+    pub preview_el: Option<El>,
+    pub icon_opacity: f32,
+}
+
+/// Renders step `title` and optional `preview` with a buttery native-refresh-rate sub-pixel
+/// left-to-right decode sweep on live entry, seamlessly handing off to shimmer/static text.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat text styling and reveal timing parameters"
+)]
+pub(super) fn render_step_texts(
+    title: &str,
+    preview: Option<&str>,
+    ticker: bool,
+    age_sec: Option<f32>,
+    running: bool,
+    verb_c: Color,
+    gleam_c: Color,
+    arg_c: Color,
+    font_size: f32,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> StepTextsRender {
+    let preview_active = if ticker {
+        None
+    } else {
+        preview.filter(|s| !s.is_empty())
+    };
+    let title_units = visual_units(title, 32).max(2.0);
+    let preview_units = preview_active.map_or(0.0, |p| visual_units(p, 48));
+    let total_units = (title_units + preview_units).max(2.0);
+    let dur = (total_units * 0.0115).clamp(0.24, STEP_DECODE_MAX_DUR_SEC);
+
+    let active_age = age_sec.filter(|&a| !reduced_motion && (0.0..dur).contains(&a));
+    let Some(age) = active_age else {
+        let title_el = running_shimmer_text_colored(
+            txt(title, font_size, 400.0, verb_c),
+            running,
+            verb_c,
+            gleam_c,
+            time_sec,
+        )
+        .shrink_by(0.0);
+        let preview_el = preview.filter(|s| !s.is_empty()).map(|p| {
+            let t = txt(p, font_size, 400.0, arg_c);
+            if ticker { t.truncate_head() } else { t.truncate() }
+        });
+        return StepTextsRender { title_el, preview_el, icon_opacity: 1.0 };
+    };
+
+    let u = (age / dur).clamp(0.0, 1.0);
+    let split = (title_units / total_units).clamp(0.18, 1.0);
+    let u_title = (u / split).clamp(0.0, 1.0);
+    let title_el =
+        apply_subpixel_reveal(txt(title, font_size, 400.0, verb_c), u_title, verb_c, gleam_c, 0.24)
+            .shrink_by(0.0);
+
+    let preview_el = preview.filter(|s| !s.is_empty()).map(|p| {
+        if ticker {
+            txt(p, font_size, 400.0, arg_c).truncate_head().opacity(u_title)
+        } else {
+            let u_prev = ((u - split) / (1.0 - split).max(0.01)).clamp(0.0, 1.0);
+            let display = if u_prev > 0.001 && u_prev < 0.999 {
+                scramble_ascii_frontier(p, u_prev, age)
+            } else {
+                p.to_owned()
+            };
+            apply_subpixel_reveal(
+                txt(display, font_size, 400.0, arg_c).truncate(),
+                u_prev,
+                arg_c,
+                gleam_c,
+                0.18,
+            )
+        }
+    });
+
+    StepTextsRender {
+        title_el,
+        preview_el,
+        icon_opacity: (age / 0.10).clamp(0.0, 1.0),
+    }
+}
+
+/// Applies a smooth left-to-right gleaming shimmer sweep (`-0.25 -> 1.25`) when `running`.
+pub(super) fn running_shimmer_text_colored(
+    el: El,
+    running: bool,
+    base: Color,
+    gleam: Color,
+    time_sec: f32,
+) -> El {
     if !running {
         return el;
     }
-    let p = ease_in_out_cos(time_sec.rem_euclid(1.55) / 1.55);
-    let center = 1.25 - 1.5 * p;
+    let p = ease_in_out_cos(time_sec.rem_euclid(1.40) / 1.40);
+    let center = -0.25 + 1.50 * p;
     let half = 0.22;
     let s0 = (center - half).clamp(0.0, 1.0);
     let sc = center.clamp(0.0, 1.0);
     let s1 = (center + half).clamp(0.0, 1.0);
-    let base = tokens.step_faint;
-    let gleam = tokens.step_gleam;
     el.text_gradient(Gradient::linear_deg(
         90.0,
         [(0.0, base), (s0, base), (sc, gleam), (s1, base), (1.0, base)],
     ))
 }
 
-pub(super) fn activity_group_icon(kind: ActivityIconKind, size: f32, color: Color) -> El {
-    match kind {
-        ActivityIconKind::Terminal => icons::terminal(size, color, 1.65),
-        ActivityIconKind::File => icons::file_text(size, color, 1.65),
-        ActivityIconKind::Edit => icons::file_pen_line(size, color, 1.65),
-        ActivityIconKind::Search => icons::globe(size, color, 1.65),
-        ActivityIconKind::Question => icons::help_circle(size, color, 1.65),
-        ActivityIconKind::Thinking => icons::brain(size, color, 1.65),
-        ActivityIconKind::Steps => icons::layers(size, color, 1.65),
-    }
+pub(super) fn activity_group_icon(
+    kind: ActivityIconKind,
+    size: f32,
+    color: Color,
+    running: bool,
+    time_sec: f32,
+) -> El {
+    let icon = match kind {
+        ActivityIconKind::Terminal => ActivityIcon::Command,
+        ActivityIconKind::File => ActivityIcon::ReadFile,
+        ActivityIconKind::Edit => ActivityIcon::EditFile,
+        ActivityIconKind::Search => ActivityIcon::WebSearch,
+        ActivityIconKind::Question => ActivityIcon::AskUser,
+        ActivityIconKind::Thinking => ActivityIcon::Thinking,
+        ActivityIconKind::Steps => ActivityIcon::StepsSummary,
+    };
+    render_activity_icon(icon, size, color, running, time_sec)
 }
 
-pub(super) fn tool_step_icon(icon: Option<ToolIconKind>, size: f32, color: Color) -> El {
-    match icon {
-        Some(ToolIconKind::Terminal) => icons::terminal(size, color, 1.65),
-        Some(ToolIconKind::File) => icons::file_text(size, color, 1.65),
-        Some(ToolIconKind::Edit) => icons::file_pen_line(size, color, 1.65),
-        Some(ToolIconKind::Search) => icons::search(size, color, 1.65),
-        Some(ToolIconKind::Web) => icons::globe(size, color, 1.65),
-        Some(ToolIconKind::Skill) => icons::sparkles(size, color, 1.65),
-        Some(ToolIconKind::Todo) => icons::list_checks(size, color, 1.65),
-        Some(ToolIconKind::Mcp) => icons::plug(size, color, 1.65),
-        Some(ToolIconKind::Question) => icons::help_circle(size, color, 1.65),
-        None => icons::wrench(size, color, 1.65),
-    }
+pub(super) fn tool_step_icon(
+    icon: Option<ToolIconKind>,
+    size: f32,
+    color: Color,
+    running: bool,
+    time_sec: f32,
+) -> El {
+    let kind = match icon {
+        Some(ToolIconKind::Terminal) => ActivityIcon::Command,
+        Some(ToolIconKind::File) => ActivityIcon::ReadFile,
+        Some(ToolIconKind::Edit) => ActivityIcon::EditFile,
+        Some(ToolIconKind::Search) => ActivityIcon::LocalSearch,
+        Some(ToolIconKind::Web) => ActivityIcon::WebSearch,
+        Some(ToolIconKind::Skill) => ActivityIcon::ReadSkill,
+        Some(ToolIconKind::Todo) => ActivityIcon::Todo,
+        Some(ToolIconKind::Mcp) => ActivityIcon::Mcp,
+        Some(ToolIconKind::Question) => ActivityIcon::AskUser,
+        None => ActivityIcon::OtherTool,
+    };
+    render_activity_icon(kind, size, color, running, time_sec)
 }
 
 pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_motion: bool) -> El {
@@ -173,7 +349,7 @@ pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_moti
         .child(dot(0.0))
         .child(dot(0.18))
         .child(dot(0.36));
-    row().w_full().min_h(27.0).px(8.0).py(4.0).center_y().child(dots)
+    row().w_full().h(28.0).px(6.0).center_y().child(dots)
 }
 
 pub(super) fn copy_button<S: 'static>(
@@ -231,16 +407,9 @@ pub(super) fn command_output_view<S: 'static>(
         .w_full()
         .pl(14.0)
         .pr(8.0)
-        .py(8.0)
+        .pt(8.0)
+        .pb(if plain.is_empty() { 8.0 } else { 2.0 })
         .gap(8.0)
-        .border_sides(
-            if plain.is_empty() {
-                [0.0; 4]
-            } else {
-                [0.0, 0.0, 1.0, 0.0]
-            },
-            tokens.line,
-        )
         .child(mono_txt("$", 12.5, 19.5, tokens.ink_faint).shrink_by(0.0))
         .child(
             col().grow(1.0).min_w(0.0).child(
@@ -376,7 +545,7 @@ pub(super) fn turn_changes_card<S: 'static>(
                 .child(txt("查看改动", 12.0, 500.0, tokens.ink_soft)),
         );
     }
-    let mut list = col().w_full().py(4.0).fill(tokens.canvas).border_sides([1.0, 0.0, 0.0, 0.0], tokens.line);
+    let mut list = col().w_full().pb(6.0).gap(1.0);
     for file in files {
         let (open_c, open_f, focus, raw) = (
             std::rc::Rc::clone(on_open_changes),
@@ -396,40 +565,42 @@ pub(super) fn turn_changes_card<S: 'static>(
                 },
             ))
         });
-        list = list.child(
-            row()
-                .w_full()
-                .h(30.0)
-                .px(12.0)
-                .gap(8.0)
-                .cursor(Cursor::Pointer)
-                .hover_fill(tokens.soft_fill)
-                .center_y()
-                .on_press(move |s: &mut S| match focus.as_ref() {
-                    Some(rel) => open_c(s, Some(rel.clone())),
-                    None => open_f(s, raw.clone()),
-                })
-                .child(
-                    row()
-                        .grow(1.0)
-                        .center_y()
-                        .children(
-                            (!file.dir.is_empty())
-                                .then(|| txt(format!("{}/", file.dir), 12.5, 400.0, tokens.ink_faint)),
-                        )
-                        .child(txt(file.name, 12.5, 500.0, tokens.ink)),
-                )
-                .children(stats),
-        );
+        list =
+            list.child(
+                row()
+                    .w_full()
+                    .h(30.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(tokens.soft_fill)
+                    .center_y()
+                    .on_press(move |s: &mut S| match focus.as_ref() {
+                        Some(rel) => open_c(s, Some(rel.clone())),
+                        None => open_f(s, raw.clone()),
+                    })
+                    .child(icons::file_type_icon_with_deleted(&file.rel_path, 15.0, tokens.dark, false))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .children((!file.dir.is_empty()).then(|| {
+                                txt(format!("{}/", file.dir), 12.5, 400.0, tokens.ink_faint).truncate()
+                            }))
+                            .child(txt(file.name, 12.5, 500.0, tokens.ink).shrink_by(0.0)),
+                    )
+                    .children(stats),
+            );
     }
     let card = col()
         .key(item_key.to_owned())
         .w_full()
-        .radius(RADIUS_LG)
+        .radius(14.0)
         .continuous_corners()
-        .clip_rounded(RADIUS_LG)
-        .fill(tokens.fill_subtle)
-        .border(0.75, tokens.line)
+        .clip_rounded(14.0)
+        .fill(tokens.card)
+        .border(0.75, tokens.line_strong)
         .child(head)
         .child(
             el().key(format!("turn-changes-list-{item_key}"))
