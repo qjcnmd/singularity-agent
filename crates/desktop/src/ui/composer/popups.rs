@@ -474,7 +474,9 @@ pub(super) fn composer_toolbar<S: 'static>(
     let mut picker = row()
         .key("model-picker-trigger")
         .h(26.0)
-        .max_w(240.0)
+        .w(crate::theme::MODEL_PICKER_WIDTH)
+        .min_w(0.0)
+        .justify_end()
         .px(8.0)
         .gap(5.0)
         .radius(RADIUS_PILL)
@@ -579,7 +581,7 @@ pub(super) fn composer_toolbar<S: 'static>(
         .center_y()
         .child(attach_btn)
         .child(el().grow(1.0))
-        .child(row().gap(6.0).center_y().child(picker).child(send_btn))
+        .child(row().min_w(0.0).gap(6.0).center_y().child(picker).child(send_btn.shrink_by(0.0)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

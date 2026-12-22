@@ -12,6 +12,7 @@ use protocol::HistoryItem;
 use rune::{Pixels, TextEdit};
 
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
+use crate::state::execution::SessionContext;
 use crate::state::workspace::{FileTab, normalize_path, workspace_key};
 use crate::state::{origin_delete_session, origin_remove_workspace, origin_rename_session};
 
@@ -341,8 +342,9 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     if needs_context_refresh {
         refresh_context_preview(app);
     }
-    if app.store.compaction_done_seq > app.right_rail.last_compaction_done_seq {
-        app.right_rail.last_compaction_done_seq = app.store.compaction_done_seq;
+    if let Some(session) = app.store.sync.session.as_mut()
+        && std::mem::take(&mut session.compaction_committed)
+    {
         app.right_rail.compact_done = true;
         app.right_rail.compact_done_timer = 1.4;
         app.right_rail.compact_confirming = false;
@@ -459,7 +461,6 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.changes_version_by_ws.clear();
     app.store.context_preview.clear();
     app.store.context_preview_errors.clear();
-    app.store.session_context_requested.clear();
     app.store.failed_file_tabs.clear();
     app.store.failed_session_images.clear();
     app.store.pending_session_image_reads.clear();
@@ -505,7 +506,7 @@ fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
     }
 
     // Fetch & decode images attached to messages or tool outputs in the active session.
-    if let Some(session) = app.store.sync.session.as_ref() {
+    if let Some(session) = app.store.sync.session.as_mut() {
         let sid = session.summary.thread_id.clone();
         let mut needed_ids = Vec::new();
         for turn in &session.facts {
@@ -542,10 +543,14 @@ fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
             }
         }
         if app.store.prefs.background_open
-            && app.store.session_context_requested.insert(sid.clone())
+            && app.right_rail.context_open
+            && session.runtime.phase == protocol::SessionPhase::Idle
+            && session.context == SessionContext::Missing
             && let Some(bridge) = app.bridge.as_ref()
         {
-            bridge.inspect_session_context(sid);
+            let request_id = bridge.next_request_id();
+            session.context = SessionContext::Loading(request_id);
+            bridge.inspect_session_context(sid, request_id);
         }
     }
 

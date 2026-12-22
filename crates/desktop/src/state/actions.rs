@@ -396,6 +396,5 @@ impl AppStore {
         self.session_images_order.retain(|(sid, _)| sid != session_id);
         self.failed_session_images.retain(|(sid, _)| sid != session_id);
         self.pending_session_image_reads.retain(|(sid, _)| sid != session_id);
-        self.session_context_requested.remove(session_id);
     }
 }

@@ -8,7 +8,7 @@ use rune::{Cursor, El, ScrollSpec, col, el, row};
 
 use crate::icons::file_type_icon_with_deleted;
 use crate::state::copy::{CONTEXT_GROUP_ORDER, context_group_label, format_token_count};
-use crate::state::execution::SessionView;
+use crate::state::execution::{SessionContext, SessionView};
 use crate::state::sync::{ContextUsageStats, ContextUsageTone, context_usage_stats};
 use crate::state::workspace::{FileTab, split_path_name_dir};
 use crate::state::{AppStore, origin_session, pending_key};
@@ -110,7 +110,7 @@ pub(super) fn run_section<S: 'static>(
                 if compact_err || confirming {
                     c_act(s, RightRailAction::ConfirmCompact);
                 } else {
-                    c_act(s, RightRailAction::CompactClick);
+                    c_act(s, RightRailAction::StartCompactConfirmation);
                 }
             },
         ));
@@ -142,12 +142,15 @@ pub(super) fn run_section<S: 'static>(
                 .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ga), (1.0, gb)]),
         );
 
-    let sec = col()
+    let toggle = on_action.clone();
+    let overview = col()
         .w_full()
         .px(12.0)
         .pt(11.0)
-        .pb(9.0)
+        .pb(6.0)
         .gap(6.0)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut S| toggle(s, RightRailAction::ToggleContextBreakdown))
         .child(head)
         .child(
             row()
@@ -157,29 +160,23 @@ pub(super) fn run_section<S: 'static>(
                 .child(metric_cell("剩余", &remaining, Some("tokens"), tokens)),
         )
         .child(meter);
-    sec.child(
+    col().w_full().pb(9.0).child(overview).child(
         el().key("rail-context-fold")
             .w_full()
+            .px(12.0)
             .animated_height_auto(ui.context_open, crate::ui::motion::smooth_anim())
-            .child(context_drawer(
-                store.active_context_modules(),
-                ui.active_context_group,
-                ui.context_error.as_deref(),
-                tokens,
-                on_action,
-            )),
+            .child(context_drawer(session.map(|s| &s.context), ui.active_context_group, tokens, on_action)),
     )
 }
 
 pub(super) fn context_drawer<S: 'static>(
-    modules: &[ContextModule],
+    context: Option<&SessionContext>,
     active_group: Option<ContextGroup>,
-    load_error: Option<&str>,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, RightRailAction) + Clone + 'static,
 ) -> El {
     let mut out = col().w_full().pt(4.0).gap(1.0);
-    if let Some(err) = load_error {
+    if let Some(SessionContext::Failed(err)) = context {
         return out.child(inline_error_retry_row(
             err,
             11.0,
@@ -192,6 +189,9 @@ pub(super) fn context_drawer<S: 'static>(
             },
         ));
     }
+    let Some(SessionContext::Loaded(modules)) = context else {
+        return out.child(lbl("读取中…", 11.5, 400.0, 16.0, tokens.ink_faint));
+    };
     let enabled: Vec<&ContextModule> = modules.iter().filter(|m| m.enabled).collect();
     if enabled.is_empty() {
         return out.child(lbl("当前没有已加载的上下文项。", 11.5, 400.0, 16.0, tokens.ink_faint));
@@ -344,7 +344,17 @@ pub(super) fn changes_section<S: 'static>(
                 .child(diffs),
         );
     }
-    let sec = col().w_full().px(12.0).py(9.0).gap(4.0).child(head).child(split);
+    let toggle = on_action.clone();
+    let overview = col()
+        .w_full()
+        .px(12.0)
+        .pt(9.0)
+        .pb(4.0)
+        .gap(4.0)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut S| toggle(s, RightRailAction::ToggleChangesList))
+        .child(head)
+        .child(split);
     let hover = hover_tint(tokens);
     let mut list = col().w_full().pt(4.0).gap(1.0).max_h(184.0).scroll(ScrollSpec { stick_bottom: false });
     if is_changes {
@@ -402,6 +412,7 @@ pub(super) fn changes_section<S: 'static>(
                     .center_y()
                     .cursor(Cursor::Pointer)
                     .hover_fill(hover)
+                    .help(ic)
                     .on_press(move |s: &mut S| act(s, RightRailAction::OpenFileTab(tid.clone())))
                     .child(file_type_icon_with_deleted(ic, 14.0, tokens.dark, false))
                     .child(
@@ -410,9 +421,10 @@ pub(super) fn changes_section<S: 'static>(
             );
         }
     }
-    sec.child(
+    col().w_full().pb(9.0).child(overview).child(
         el().key("rail-changes-fold")
             .w_full()
+            .px(12.0)
             .animated_height_auto(open, crate::ui::motion::smooth_anim())
             .child(list),
     )

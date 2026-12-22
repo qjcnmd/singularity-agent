@@ -6,6 +6,7 @@ use protocol::{HistoryItem, SessionReadResult, StreamEvent};
 use crate::bridge::{Bridge, BridgeEvent};
 use crate::state::copy::READ_MODELS_ERROR_MESSAGE;
 use crate::state::drafts::DraftWrite;
+use crate::state::execution::SessionContext;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{accept_model_catalog, accept_session_read, accept_session_start};
 use crate::state::workspace::{self, workspace_key};
@@ -115,6 +116,17 @@ impl AppStore {
                 self.flush_queued_frames();
                 true
             }
+            BridgeEvent::SessionContextInspected { request_id, result } => {
+                // Successful inspections deliver modules separately via ContextLoaded.
+                if let Err(err) = result
+                    && let Some(session) = self.sync.session.as_mut()
+                    && session.context == SessionContext::Loading(request_id)
+                {
+                    session.context = SessionContext::Failed(err.message);
+                    return true;
+                }
+                false
+            }
             BridgeEvent::SessionSubmitted { session_id, result } => {
                 let origin = origin_session(session_id.as_deref());
                 self.finish_pending("session.submit", &origin);
@@ -175,9 +187,8 @@ impl AppStore {
             BridgeEvent::SessionCompacted { session_id, result } => {
                 let origin = origin_session(Some(&session_id));
                 self.finish_pending("session.compact", &origin);
-                match result {
-                    Ok(()) => self.compaction_done_seq += 1,
-                    Err(err) => self.report_error(err.message, origin),
+                if let Err(err) = result {
+                    self.report_error(err.message, origin);
                 }
                 true
             }

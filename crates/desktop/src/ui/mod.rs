@@ -79,6 +79,7 @@ struct ThemeCacheKey {
     dark: bool,
     accent: crate::theme::AccentId,
     font_size_bits: u32,
+    reduced_transparency: bool,
 }
 
 pub struct CachedTheme {
@@ -145,6 +146,7 @@ pub struct DesktopApp {
     pub pending_decode_keys: BTreeSet<String>,
     pub next_relative_time_at: f64,
     pub reduced_motion: std::cell::Cell<bool>,
+    reduced_transparency: std::cell::Cell<bool>,
     pub viewport_size: std::cell::Cell<(f32, f32)>,
     pub system_dark: bool,
     pub started_at: Instant,
@@ -212,6 +214,7 @@ impl DesktopApp {
             pending_decode_keys: BTreeSet::new(),
             next_relative_time_at: 0.0,
             reduced_motion: std::cell::Cell::new(false),
+            reduced_transparency: std::cell::Cell::new(false),
             viewport_size: std::cell::Cell::new((DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT)),
             system_dark,
             started_at: Instant::now(),
@@ -235,13 +238,19 @@ impl DesktopApp {
     pub fn cached_theme(&self) -> std::cell::Ref<'_, CachedTheme> {
         let key = ThemeCacheKey {
             dark: self.is_dark(),
+            reduced_transparency: self.reduced_transparency.get(),
             accent: self.store.prefs.accent_color,
             font_size_bits: self.store.prefs.message_font_size.to_bits(),
         };
         let needs_rebuild = self.cached_theme.borrow().as_ref().is_none_or(|(k, _)| *k != key);
         if needs_rebuild {
-            let tokens =
+            let mut tokens =
                 ThemeTokens::with_font_size(key.dark, key.accent, self.store.prefs.message_font_size);
+            // Rune skips backdrop blur when the OS disables transparency.
+            if key.reduced_transparency {
+                tokens.glass_bg = tokens.glass_bg.alpha(1.0);
+                tokens.porcelain_bg = tokens.porcelain_bg.alpha(1.0);
+            }
             let kit = build_kit(key.dark, &tokens);
             let syntax_theme = crate::theme::build_syntax_theme(&kit, key.dark);
             let markdown_style = crate::theme::build_markdown_style(&kit, &tokens);
@@ -288,6 +297,7 @@ use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toa
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let reduced_motion = cx.system_reduced_motion();
     app.reduced_motion.set(reduced_motion);
+    app.reduced_transparency.set(cx.system_reduced_transparency());
     let theme = app.cached_theme();
     let tokens = &theme.tokens;
     let kit = &theme.kit;
@@ -525,10 +535,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 });
             root = root.child(backdrop);
         }
-        // `ModelPicker.tsx`: width = min(measured, innerWidth - 16);
-        // left = clamp(rect.right - width, 8, innerWidth - width - 8); bottom = innerHeight - rect.top + 8.
-        let pop_w = app.model_picker.popover_size.map_or(crate::theme::MODEL_PICKER_WIDTH, |s| s[0]);
-        let width = pop_w.min((win_size.0 - 16.0).max(0.0));
+        let width = crate::theme::MODEL_PICKER_WIDTH;
         let (left, bottom) = if let Some(trig) = app.composer.model_trigger_rect {
             let l = (trig[0] + trig[2] - width).clamp(8.0, (win_size.0 - width - 8.0).max(8.0));
             let b = (win_size.1 - trig[1] + 8.0).max(8.0);
@@ -551,6 +558,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         };
         root = root.child(
             el().key("model-picker-anchor")
+                .w(width)
                 .pin(Some(left), None, None, Some((bottom - dy).max(0.0)))
                 .child(popover),
         );

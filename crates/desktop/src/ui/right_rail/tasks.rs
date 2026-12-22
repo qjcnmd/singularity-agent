@@ -144,7 +144,7 @@ pub(super) fn todo_section<S: 'static>(
                 }),
         );
     }
-    for item in todos {
+    for (index, item) in todos.iter().enumerate() {
         let (done, active) = (item.status == TodoStatus::Completed, item.status == TodoStatus::InProgress);
         let fg = if active {
             tokens.ink
@@ -156,7 +156,10 @@ pub(super) fn todo_section<S: 'static>(
         // `TodoProgressPanel.tsx`: render checkmark only on completed rows (no hollow circles).
         let slot = el().size(12.0, 12.0).center().children(done.then(|| {
             el().size(10.5, 10.5).shape(crate::ui::motion::draw_check_shape(
-                1.0,
+                ui.todo_checks
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map_or(1.0, |anim| crate::ui::motion::ease_out(f64::from(anim.progress()))),
                 10.5,
                 1.8,
                 tokens.panel_sage,
@@ -367,14 +370,14 @@ pub(super) fn background_tasks_section<S: 'static>(
         }
         let expanded_body = if expanded {
             let plain = plain_command_output(&task.output);
-            let out_text = if plain.is_empty() {
-                format!("$ {}", task.command)
+            let (out_text, out_copy) = if plain.is_empty() {
+                (format!("$ {}", task.command), task.command.clone())
             } else {
-                format!("$ {}\n{plain}", task.command)
+                (format!("$ {}\n{plain}", task.command), format!("{}\n\n{plain}", task.command))
             };
             let copy_key = format!("bg-copy-{}", task.task_id);
             let is_copied = ui.copied_key.get().map(String::as_str) == Some(copy_key.as_str());
-            let (out_copy, act_cp) = (out_text.clone(), on_action.clone());
+            let act_cp = on_action.clone();
             col()
                 .w_full()
                 .min_w(0.0)

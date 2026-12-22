@@ -174,7 +174,6 @@ pub struct AppStore {
     pub instructions_errors: BTreeMap<Option<String>, String>,
     pub instructions_saved_seq: u64,
     pub instructions_saved_target: Option<Option<String>>,
-    pub compaction_done_seq: u64,
     pub provider_saved_seq: u64,
     pub provider_removed_seq: u64,
     pub web_search_saved_seq: u64,
@@ -192,7 +191,6 @@ pub struct AppStore {
     pub failed_session_images: BTreeSet<(String, String)>,
     pub pending_session_image_reads: BTreeSet<(String, String)>,
     pub decoded_image_queue: Vec<(String, u32, u32, Vec<u8>)>,
-    pub session_context_requested: BTreeSet<String>,
     pub changes_version_by_ws: BTreeMap<String, String>,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -253,7 +251,6 @@ impl AppStore {
             instructions_errors: BTreeMap::new(),
             instructions_saved_seq: 0,
             instructions_saved_target: None,
-            compaction_done_seq: 0,
             provider_saved_seq: 0,
             provider_removed_seq: 0,
             web_search_saved_seq: 0,
@@ -271,7 +268,6 @@ impl AppStore {
             failed_session_images: BTreeSet::new(),
             pending_session_image_reads: BTreeSet::new(),
             decoded_image_queue: Vec::new(),
-            session_context_requested: BTreeSet::new(),
             changes_version_by_ws: BTreeMap::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -327,7 +323,7 @@ impl AppStore {
 
     pub fn active_context_modules(&self) -> &[ContextModule] {
         if let Some(session) = self.sync.session.as_ref()
-            && let Some(ctx) = session.context.as_deref()
+            && let execution::SessionContext::Loaded(ctx) = &session.context
         {
             return ctx;
         }

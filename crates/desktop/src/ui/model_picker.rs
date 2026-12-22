@@ -22,6 +22,7 @@ const LIST_PAD_X: f32 = 5.0;
 const LIST_PAD_TOP: f32 = 6.0;
 const LIST_PAD_BOTTOM: f32 = 5.0;
 const LIST_MAX_HEIGHT: f32 = 210.0;
+pub(super) const LIST_KEY: &str = "sg-model-list";
 const PILL_INSET_X: f32 = 2.0;
 const PILL_RADIUS: f32 = 9.0;
 const ROW_HEIGHT: f32 = 29.0;
@@ -59,7 +60,6 @@ pub enum ModelPickerAction {
     Close,
     ToggleEffort,
     OpenSettingsModels,
-    PopoverSize([f32; 2]),
 }
 
 /// Ephemeral UI & animation state owned by the host for [`model_picker_popover`].
@@ -71,9 +71,7 @@ pub enum ModelPickerAction {
 pub struct ModelPickerUi {
     pub open: bool,
     popover_anim: PopoverAnim,
-    pub popover_size: Option<[f32; 2]>,
     pub hovered_model_index: Option<usize>,
-    pub focused_model_index: Option<usize>,
     pub effort: EffortSliderState,
     pub time_sec: f64,
     pub pending_scroll_selected: bool,
@@ -103,7 +101,6 @@ impl ModelPickerUi {
         } else {
             self.pending_scroll_selected = false;
             self.hovered_model_index = None;
-            self.focused_model_index = None;
             self.hover_y.active = false;
             self.hover_alpha.snap(0.0);
             self.chosen_initialized = false;
@@ -114,6 +111,7 @@ impl ModelPickerUi {
     /// Opens immediately at settled opacity (used for headless scene captures).
     pub fn snap_open(&mut self) {
         self.open = true;
+        self.pending_scroll_selected = true;
         self.popover_anim.snap(true);
     }
 
@@ -221,13 +219,13 @@ fn ease_chosen_move(p: f64) -> f64 {
     ease_cubic_bezier_y(0.18, 0.98, 0.30, 1.07, p)
 }
 
-struct FlatModelRow {
-    provider_id: String,
-    model_id: String,
+struct FlatModelRow<'a> {
+    provider_id: &'a str,
+    model_id: &'a str,
     y: f32,
 }
 
-fn flatten_model_rows(catalog: Option<&RedactedModelCatalog>) -> (Vec<FlatModelRow>, f32) {
+fn flatten_model_rows(catalog: Option<&RedactedModelCatalog>) -> (Vec<FlatModelRow<'_>>, f32) {
     let mut rows = Vec::new();
     let Some(providers) = catalog.map(|c| c.providers.as_slice()) else {
         return (rows, 0.0);
@@ -246,8 +244,8 @@ fn flatten_model_rows(catalog: Option<&RedactedModelCatalog>) -> (Vec<FlatModelR
                 y += ROW_GAP;
             }
             rows.push(FlatModelRow {
-                provider_id: provider.provider_id.clone(),
-                model_id: model.model_id.clone(),
+                provider_id: &provider.provider_id,
+                model_id: &model.model_id,
                 y,
             });
             y += ROW_HEIGHT;
@@ -409,7 +407,7 @@ pub fn model_picker_popover<S: 'static>(
         let mut flat_idx = 0usize;
         for (gi, provider) in providers.iter().enumerate() {
             if gi > 0 {
-                rows_col = rows_col.child(el().w_full().mt(7.0).pt(5.0).border_sides(
+                rows_col = rows_col.child(el().w_full().mt(7.0).h(GROUP_DIVIDER_GAP - 7.0).border_sides(
                     [1.0, 0.0, 0.0, 0.0],
                     color_mix_srgb(tokens.ink, Color::TRANSPARENT, 0.06),
                 ));
@@ -452,6 +450,8 @@ pub fn model_picker_popover<S: 'static>(
                     })
                     .opacity(if switching_disabled { 0.55 } else { 1.0 })
                     .focusable(!switching_disabled)
+                    .focus_ring(1.5, -1.5, color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.55))
+                    .press_on_return()
                     .disabled(switching_disabled)
                     .role("option")
                     .label(model.model_id.clone())
@@ -489,15 +489,6 @@ pub fn model_picker_popover<S: 'static>(
                     )
                     .child(el().grow(1.0));
 
-                if ui.focused_model_index == Some(flat_idx) {
-                    option = option.box_shadow(shadow(
-                        0.0,
-                        0.0,
-                        1.5,
-                        color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.55),
-                        true,
-                    ));
-                }
                 if is_selected {
                     option = option.child(el().size(14.0, 14.0).shape(super::motion::draw_check_shape(
                         check_progress,
@@ -510,9 +501,18 @@ pub fn model_picker_popover<S: 'static>(
                 flat_idx += 1;
             }
         }
-        let mut viewport = col().w_full().max_h(LIST_MAX_HEIGHT);
-        if content_height > LIST_MAX_HEIGHT + 1.0 {
-            viewport = viewport.scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(14.0);
+        let mut viewport = col()
+            .key(LIST_KEY)
+            .role("listbox")
+            .focus_group()
+            .no_focus_follows()
+            .w_full()
+            .max_h(LIST_MAX_HEIGHT);
+        if content_height > LIST_MAX_HEIGHT {
+            viewport = viewport
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_mouse_drag(true)
+                .scroll_edge_fade(14.0);
         }
         viewport.child(stack.child(rows_col))
     };
@@ -563,102 +563,47 @@ pub fn model_picker_popover<S: 'static>(
         menu = menu.child(effort_wrap);
     }
 
-    let (ui_esc, ui_keys, ui_leave) = (ui_mut.clone(), ui_mut.clone(), ui_mut);
-    let (act_keys, act_esc, act_layout) = (on_action.clone(), on_action.clone(), on_action);
-    let key_rows: Vec<(String, String)> =
-        flat_rows.into_iter().map(|r| (r.provider_id, r.model_id)).collect();
+    let ui_leave = ui_mut.clone();
+    let escape = move |s: &mut S| {
+        let st = ui_mut(s);
+        if st.effort.dragging || st.effort.preview_ratio.is_some() {
+            st.effort.cancel_drag(reduced_motion);
+        } else {
+            on_action(s, ModelPickerAction::Close);
+        }
+    };
+    let escape_layer = escape.clone();
 
     el().key("model-picker-popover")
-        .w(MODEL_PICKER_WIDTH)
+        .w_full()
         .role("dialog")
+        .focus_return("model-picker-trigger")
         .label("模型与推理强度")
-        .on_layout(move |s: &mut S, r| {
-            act_layout(s, ModelPickerAction::PopoverSize([r[2], r[3]]));
-        })
         .on_hover_change(move |s: &mut S, over, _tx| {
             if !over {
                 ui_leave(s).set_hover(None, None, reduced_motion);
             }
         })
-        .on_escape(move |s: &mut S, _tx| {
-            let st = ui_esc(s);
-            if st.effort.dragging || st.effort.preview_ratio.is_some() {
-                st.effort.cancel_drag(reduced_motion);
-            } else {
-                act_esc(s, ModelPickerAction::Close);
-            }
-        })
+        .on_escape(move |s: &mut S, _tx| escape(s))
         .key_layer(move |s: &mut S, ev, _tx| {
-            let st = ui_keys(s);
-            match &ev.key {
-                Key::Escape => {
-                    if st.effort.dragging || st.effort.preview_ratio.is_some() {
-                        st.effort.cancel_drag(reduced_motion);
-                    } else {
-                        act_keys(s, ModelPickerAction::Close);
-                    }
-                    true
-                }
-                Key::Down if !key_rows.is_empty() => {
-                    st.focused_model_index =
-                        Some(st.focused_model_index.map_or(0, |i| (i + 1) % key_rows.len()));
-                    true
-                }
-                Key::Up if !key_rows.is_empty() => {
-                    st.focused_model_index = Some(match st.focused_model_index {
-                        Some(0) | None => key_rows.len() - 1,
-                        Some(i) => i - 1,
-                    });
-                    true
-                }
-                Key::Home if !key_rows.is_empty() => {
-                    st.focused_model_index = Some(0);
-                    true
-                }
-                Key::End if !key_rows.is_empty() => {
-                    st.focused_model_index = Some(key_rows.len() - 1);
-                    true
-                }
-                Key::Enter if !switching_disabled => {
-                    if let Some((pid, mid)) = st.focused_model_index.and_then(|idx| key_rows.get(idx)) {
-                        act_keys(
-                            s,
-                            ModelPickerAction::SelectModel {
-                                provider_id: pid.clone(),
-                                model_id: mid.clone(),
-                            },
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
+            if ev.key != Key::Escape {
+                return false;
             }
+            escape_layer(s);
+            true
         })
-        .child(glass_card(RADIUS_MODAL, tokens.dark, tokens, menu))
+        .child(glass_card(RADIUS_MODAL, tokens.dark, tokens, menu).w_full())
 }
 
-/// Returns the static row y-offset for the selected model using the exact layout math shared
-/// with [`model_picker_popover`].
-pub fn selected_model_row_y(
+/// Flat option index and selection pill offset in the grouped list.
+pub(super) fn selected_model_row(
     catalog: Option<&RedactedModelCatalog>,
     selection: Option<&ModelSelection>,
-) -> Option<f32> {
+) -> Option<(usize, f32)> {
     let current = selected_model(catalog, selection)?;
     let (rows, _) = flatten_model_rows(catalog);
     rows.into_iter()
-        .find(|r| r.provider_id == current.provider.provider_id && r.model_id == current.model.model_id)
-        .map(|r| r.y)
-}
-
-/// Returns the flat row index for the selected model (`sg-option-{idx}`).
-pub fn selected_model_flat_index(
-    catalog: Option<&RedactedModelCatalog>,
-    selection: Option<&ModelSelection>,
-) -> Option<usize> {
-    let current = selected_model(catalog, selection)?;
-    let (rows, _) = flatten_model_rows(catalog);
-    rows.into_iter()
-        .position(|r| r.provider_id == current.provider.provider_id && r.model_id == current.model.model_id)
+        .enumerate()
+        .find(|(_, r)| r.provider_id == current.provider.provider_id && r.model_id == current.model.model_id)
+        .map(|(index, row)| (index, row.y))
 }

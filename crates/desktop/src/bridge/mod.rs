@@ -53,6 +53,10 @@ pub enum BridgeEvent {
         session_id: String,
         result: Result<SessionReadResult, RpcError>,
     },
+    SessionContextInspected {
+        request_id: u64,
+        result: Result<(), RpcError>,
+    },
     SessionImageRead {
         session_id: String,
         image_id: String,
@@ -419,12 +423,6 @@ impl Bridge {
         request_id
     }
 
-    pub fn inspect_session_context(&self, session_id: String) {
-        self.spawn_fire_and_forget(move |s| async move {
-            let _ = s.inspect_session_context(&session_id).await;
-        });
-    }
-
     pub fn save_draft(&self, session_key: String, draft_json: Value) {
         self.spawn_fire_and_forget(move |s| async move {
             let _ = s.save_draft(session_key, draft_json).await;
@@ -451,6 +449,7 @@ impl Bridge {
         submit_session(params: SessionTextParams) where { session_id = Some(params.session_id.clone()) } -> SessionSubmitted { session_id } => |s| s.submit(params);
         rewind_session(params: SessionRewindParams) where { session_id = params.session_id.clone() } -> SessionRewound { session_id } => |s| s.rewind_session(params);
         save_provider(provider: ProviderConfigurationInput, api_key: Option<String>) where { provider_id = provider.provider_id.clone() } -> ProviderSaved { provider_id } => |s| s.save_provider(provider, api_key);
+        inspect_session_context(session_id: String, request_id: u64) -> SessionContextInspected { request_id } => |s| s.inspect_session_context(&session_id);
         session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.image_data(&session_id, &image_id);
         rename_session(session_id: String, name: String) -> SessionRenamed { session_id } => |s| s.rename_session(&session_id, &name);
         delete_session(session_id: String) -> SessionDeleted { session_id } => |s| s.delete_session(&session_id);

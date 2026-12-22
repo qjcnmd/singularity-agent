@@ -7,7 +7,9 @@ use protocol::{
 };
 
 use crate::state::copy::{SESSION_FAILED_LABEL, SESSION_READY_LABEL, phase_text, turn_status_text};
-use crate::state::execution::{SessionView, accept_execution_event, finish_turn, read_execution};
+use crate::state::execution::{
+    SessionContext, SessionView, accept_execution_event, finish_turn, read_execution,
+};
 use crate::state::workspace::workspace_key;
 
 pub use crate::state::execution::{SessionView as ExecutionSessionView, has_error_item};
@@ -227,6 +229,12 @@ fn accept_live_session(
     if let Some(selected) = state.session.as_mut()
         && selected.summary.thread_id == session_id
     {
+        if !matches!(selected.context, SessionContext::Loaded(_))
+            && (update.phase != SessionPhase::Idle
+                || update.full_runtime.as_ref().is_some_and(|r| r.selection != selected.runtime.selection))
+        {
+            selected.context = SessionContext::Missing;
+        }
         if let Some(runtime) = update.full_runtime {
             selected.runtime = runtime;
         } else {
@@ -235,9 +243,20 @@ fn accept_live_session(
         }
         if let Some(envelope) = update.event {
             match &envelope.event {
-                TurnEvent::ContextLoaded { context } => selected.context = Some(context.clone()),
-                TurnEvent::ContextInvalidated => selected.context = None,
-                _ => accept_execution_event(&mut selected.facts, envelope),
+                TurnEvent::ContextLoaded { context } => {
+                    selected.context = SessionContext::Loaded(context.clone());
+                }
+                TurnEvent::ContextInvalidated => selected.context = SessionContext::Missing,
+                _ => {
+                    // The compact RPC only starts the operation. This event follows the durable write.
+                    selected.compaction_committed |= matches!(
+                        envelope.event,
+                        TurnEvent::ItemUpdated {
+                            item: protocol::HistoryItem::Compaction { .. }
+                        }
+                    );
+                    accept_execution_event(&mut selected.facts, envelope);
+                }
             }
         }
     }

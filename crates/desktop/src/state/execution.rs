@@ -5,11 +5,20 @@ use protocol::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum SessionContext {
+    Missing,
+    Loading(u64),
+    Failed(String),
+    Loaded(Vec<ContextModule>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionView {
     pub summary: ThreadSummary,
     pub runtime: SessionRuntime,
     pub facts: Vec<ThreadTurn>,
-    pub context: Option<Vec<ContextModule>>,
+    pub context: SessionContext,
+    pub compaction_committed: bool,
 }
 
 pub fn has_error_item(turn: &ThreadTurn, error: Option<&TurnErrorDetail>) -> bool {
@@ -33,7 +42,8 @@ pub fn read_execution(source: SessionReadResult) -> (SessionView, Vec<VisibleBac
         summary: source.history.summary,
         runtime: source.runtime,
         facts: source.history.turns,
-        context: source.context,
+        compaction_committed: false,
+        context: source.context.map_or(SessionContext::Missing, SessionContext::Loaded),
     };
     (view, source.background_tasks, source.revision)
 }

@@ -24,7 +24,7 @@ use crate::theme::{
 };
 
 use super::motion::{
-    PopoverAnim, PopoverSpec, TimedFlag, clamp_dt_f32, next_expiry_delay, panel_chevron_anim,
+    EnterAnim, PopoverAnim, PopoverSpec, TimedFlag, clamp_dt_f32, next_expiry_delay, panel_chevron_anim,
 };
 use super::primitives::{hline, lbl, rotating_chevron, toggle_set};
 
@@ -57,7 +57,8 @@ const RIGHT_RAIL_POPOVER_SPEC: PopoverSpec = PopoverSpec {
 pub enum RightRailAction {
     ToggleContextBreakdown,
     ToggleContextGroup(ContextGroup),
-    CompactClick,
+    StartCompactConfirmation,
+    CancelCompactConfirmation,
     ConfirmCompact,
     RetryContextLoad,
     ToggleChangesList,
@@ -83,17 +84,16 @@ pub struct RightRailUi {
     pub compact_confirming: bool,
     pub compact_done: bool,
     pub compact_done_timer: f32,
-    pub last_compaction_done_seq: u64,
     pub changes_open: bool,
     pub todo_open: bool,
     pub todo_pill: super::motion::SlidingPill,
     pub todo_auto_fold_at: Option<f64>,
     pub last_todos_all_done: bool,
-    pub done_tag_enter: super::motion::EnterAnim,
+    pub done_tag_enter: EnterAnim,
+    todo_checks: Vec<Option<EnterAnim>>,
     pub copied_key: TimedFlag<String>,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
-    pub context_error: Option<String>,
     pub time_sec: f32,
     panel_anim: PopoverAnim,
 }
@@ -106,17 +106,16 @@ impl Default for RightRailUi {
             compact_confirming: false,
             compact_done: false,
             compact_done_timer: 0.0,
-            last_compaction_done_seq: 0,
             changes_open: false,
             todo_open: true,
             todo_pill: super::motion::SlidingPill::new(0.30),
             todo_auto_fold_at: None,
             last_todos_all_done: false,
-            done_tag_enter: super::motion::EnterAnim::settled(super::motion::DUR_FADE),
+            done_tag_enter: EnterAnim::settled(super::motion::DUR_FADE),
+            todo_checks: Vec::new(),
             copied_key: TimedFlag::default(),
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
-            context_error: None,
             time_sec: 0.0,
             panel_anim: PopoverAnim::default(),
         }
@@ -173,6 +172,7 @@ impl RightRailUi {
         }
         // Gate todo cloning and continuous animations when the right rail is closed and settled.
         if !self.is_visible() {
+            self.todo_checks.clear();
             return active;
         }
         let open_anim = self.panel_anim.is_animating();
@@ -182,16 +182,44 @@ impl RightRailUi {
             || store
                 .pending_actions
                 .contains(&pending_key("session.compact", &origin_session(store.active_session_id())));
+        if self.compact_confirming && (phase != SessionPhase::Idle || compacting || !store.model_available())
+        {
+            self.compact_confirming = false;
+        }
         active |= self.todo_pill.tick_with_reduced(f64::from(dt), rm);
         active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), rm);
         let todos = store.active_todos();
+        // A completed row already present on first display should have a full check.
+        let previous_len = self.todo_checks.len();
+        self.todo_checks.resize(todos.len(), None);
+        for (index, (item, check)) in todos.iter().zip(&mut self.todo_checks).enumerate() {
+            if item.status != TodoStatus::Completed {
+                *check = None;
+            } else if let Some(anim) = check {
+                active |= anim.tick_with_reduced(f64::from(dt), rm);
+            } else {
+                let mut anim = EnterAnim::settled(0.26);
+                if index < previous_len && !rm {
+                    anim.restart();
+                    active = true;
+                }
+                *check = Some(anim);
+            }
+        }
         if let Some(active_idx) = todos.iter().position(|t| t.status == TodoStatus::InProgress) {
             self.todo_pill.move_to(active_idx as f32 * 27.0);
         } else {
             self.todo_pill.reset();
         }
         let all_done = !todos.is_empty() && todos.iter().all(|t| t.status == TodoStatus::Completed);
-        if all_done && !self.last_todos_all_done && !rm {
+        if !all_done {
+            self.todo_open = true;
+            self.todo_auto_fold_at = None;
+        } else if previous_len == 0 {
+            self.todo_open = false;
+            self.todo_auto_fold_at = None;
+            self.done_tag_enter.snap_settled();
+        } else if !self.last_todos_all_done && !rm {
             self.done_tag_enter.restart();
             active = true;
         }
@@ -229,21 +257,12 @@ impl RightRailUi {
     }
 
     pub fn reset_for_session(&mut self) {
+        self.todo_checks.clear();
+        self.todo_auto_fold_at = None;
+        self.last_todos_all_done = false;
         self.active_context_group = None;
         self.compact_confirming = false;
         self.compact_done = false;
-        self.context_error = None;
-    }
-
-    /// Two-step compact confirmation: first click arms confirming, second click returns `true`.
-    pub fn handle_compact_click(&mut self) -> bool {
-        if self.compact_confirming {
-            self.compact_confirming = false;
-            true
-        } else {
-            self.compact_confirming = true;
-            false
-        }
     }
 
     pub fn toggle_context_group(&mut self, group: ContextGroup) {
@@ -366,7 +385,7 @@ pub fn right_rail_view<S: 'static>(
             &running_tasks,
             tokens,
             ui,
-            on_action,
+            on_action.clone(),
         ));
     }
 
@@ -423,6 +442,7 @@ pub fn right_rail_view<S: 'static>(
     }
     porcelain_card(RADIUS_PORCELAIN, tokens.dark, tokens, inner)
         .key("right-rail-panel")
+        .on_press(move |s: &mut S| on_action(s, RightRailAction::CancelCompactConfirmation))
         .w(max_width.min(INSPECTOR_WIDTH))
         .role("complementary")
         .label("状态面板")

@@ -8,7 +8,7 @@ use crate::state::{LoadStatus, ToastKind};
 
 use super::DesktopApp;
 use super::dispatch;
-use super::model_picker::{self, selected_model_row_y};
+use super::model_picker;
 use super::settings;
 use super::sidebar;
 
@@ -164,7 +164,13 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         let sel = app.store.model_selection();
         let catalog = app.store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
         let cur = crate::state::models::selected_model(catalog, sel.as_ref());
-        let row_y = selected_model_row_y(catalog, sel.as_ref());
+        let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
+        if app.model_picker.open && std::mem::take(&mut app.model_picker.pending_scroll_selected) {
+            let index = selected_row.map_or(0, |(index, _)| index);
+            let key = format!("sg-option-{index}");
+            tx.focus_when_shown_in(model_picker::LIST_KEY, &key, false);
+            tx.scroll_center_in_instant(model_picker::LIST_KEY, key);
+        }
         let is_max = cur.as_ref().is_some_and(|c| {
             let variants =
                 crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
@@ -174,19 +180,10 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         app.model_picker.sync_chosen(
             cur.as_ref().map(|c| c.provider.provider_id.as_str()),
             cur.as_ref().map(|c| c.model.model_id.as_str()),
-            row_y,
+            selected_row.map(|(_, y)| y),
             rm,
         );
         animating |= app.model_picker.tick(dt, sky, is_max, rm);
-    }
-
-    if app.model_picker.open && app.model_picker.pending_scroll_selected {
-        app.model_picker.pending_scroll_selected = false;
-        if let Some(idx) =
-            model_picker::selected_model_flat_index(app.model_catalog(), app.current_selection().as_ref())
-        {
-            tx.scroll_into_view(format!("sg-option-{idx}"));
-        }
     }
 
     app.conversation.copied_key.arm_if_unset(clock_sec, 1.2);

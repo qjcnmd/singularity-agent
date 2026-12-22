@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use crate::state::execution::SessionContext;
 use crate::state::origin_control;
 use crate::state::workspace::{FileTab, normalize_path, workspace_key};
 
@@ -16,29 +17,41 @@ use super::{
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
     let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
     let should_open = app.store.prefs.background_open && !file_panel_visible;
+    if !should_open {
+        app.right_rail.compact_confirming = false;
+    }
     app.right_rail.sync_open(should_open, app.reduced_motion.get());
 }
 
 pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
-    match action {
-        RightRailAction::ToggleContextBreakdown => {
-            app.right_rail.context_open = !app.right_rail.context_open;
+    if app.right_rail.compact_confirming && !matches!(action, RightRailAction::HoverBackgroundTask(_)) {
+        app.right_rail.compact_confirming = false;
+        if matches!(action, RightRailAction::ToggleContextBreakdown) {
+            return;
         }
-        RightRailAction::ToggleContextGroup(group) => app.right_rail.toggle_context_group(group),
-        RightRailAction::CompactClick => {
-            if app.right_rail.handle_compact_click()
-                && let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref())
-            {
-                bridge.compact_session(sid.to_owned());
+    }
+    match action {
+        RightRailAction::ToggleContextBreakdown | RightRailAction::RetryContextLoad => {
+            if matches!(action, RightRailAction::ToggleContextBreakdown) {
+                app.right_rail.context_open = !app.right_rail.context_open;
+            }
+            if app.right_rail.context_open {
+                if let Some(session) = app.store.sync.session.as_mut()
+                    && matches!(session.context, SessionContext::Failed(_))
+                {
+                    session.context = SessionContext::Missing;
+                }
+                ensure_data_loaded(app);
             }
         }
+        RightRailAction::ToggleContextGroup(group) => app.right_rail.toggle_context_group(group),
+        RightRailAction::StartCompactConfirmation => app.right_rail.compact_confirming = true,
+        RightRailAction::CancelCompactConfirmation => {}
         RightRailAction::ConfirmCompact => {
-            app.right_rail.compact_confirming = false;
             if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
                 bridge.compact_session(sid.to_owned());
             }
         }
-        RightRailAction::RetryContextLoad => ensure_data_loaded(app),
         RightRailAction::ToggleChangesList => {
             app.right_rail.changes_open = !app.right_rail.changes_open;
         }

@@ -491,15 +491,6 @@ pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
             app.model_picker.set_open(false, app.reduced_motion.get());
             open_settings_section(app, SettingsSection::Models);
         }
-        ModelPickerAction::PopoverSize(size) => {
-            let changed = app
-                .model_picker
-                .popover_size
-                .is_none_or(|p| (p[0] - size[0]).abs() > 0.5 || (p[1] - size[1]).abs() > 0.5);
-            if changed {
-                app.model_picker.popover_size = Some(size);
-            }
-        }
     }
 }
 
