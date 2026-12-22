@@ -3,9 +3,11 @@
     Manage an isolated SINGULARITY_HOME environment for wf-qa exploratory testing of the native desktop client.
 .PARAMETER Action
     prepare : verify build freshness, clean prior worktree QA process, create temp home/workspace Git fixture, copy config.json, write state JSON.
-    launch  : start singularity-desktop.exe (run with IsDaemon: true), wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
+    launch  : start singularity-desktop.exe in a background terminal, wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
     status  : print current worktree QA state JSON and process liveness without modifying state.
     cleanup : terminate lingering desktop process, retry-delete temp dir (up to 12s), and remove state JSON.
+.PARAMETER BuildProfile
+    Binary directory selected at prepare time (debug by default).
 .PARAMETER StateFile
     Optional path to the QA state JSON file (default: $env:TEMP\singularity-qa-state-<worktree-hash>.json).
 #>
@@ -15,7 +17,10 @@ param(
     [ValidateSet('prepare', 'launch', 'status', 'cleanup')]
     [string]$Action,
 
-    [string]$StateFile = ''
+    [string]$StateFile = '',
+
+    [ValidateSet('debug', 'release-fast', 'release', 'dist')]
+    [string]$BuildProfile = 'debug'
 )
 
 Set-StrictMode -Version Latest
@@ -87,9 +92,11 @@ function Invoke-Prepare {
     } finally {
         Pop-Location
     }
-    $exe = Join-Path $targetDir 'debug\singularity-desktop.exe'
+    $exe = Join-Path $targetDir "$BuildProfile\singularity-desktop.exe"
+    $build = 'cargo build -p desktop --bin singularity-desktop --locked'
+    if ($BuildProfile -ne 'debug') { $build += " --profile $BuildProfile" }
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        throw "Desktop debug binary missing: $exe; run 'cargo build -p desktop --bin singularity-desktop --locked' first."
+        throw "Desktop binary missing: $exe; run '$build' first."
     }
     $exeTimeUtc = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
     $newestCrate = Get-NewestFileUtc (Join-Path $repoRoot 'crates') {
@@ -99,7 +106,7 @@ function Invoke-Prepare {
         $f.Extension -eq '.rs' -or $f.Name -eq 'Cargo.toml'
     }
     if ($null -ne $newestCrate -and $newestCrate.LastWriteTimeUtc -gt $exeTimeUtc) {
-        throw "Desktop debug binary is stale ($exe is older than $($newestCrate.FullName)); run 'cargo build -p desktop --bin singularity-desktop --locked' first."
+        throw "Desktop binary is stale ($exe is older than $($newestCrate.FullName)); run '$build' first."
     }
 
     if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
@@ -183,11 +190,15 @@ function Invoke-Launch {
     Stop-QaDesktopProcess $state.pid
 
     $env:SINGULARITY_HOME = [string]$state.qaHome
+    # Keep earlier launches for diagnosis, but only accept a marker from this launch.
+    $logPath = Join-Path $state.qaHome 'logs\singularity.log'
+    if (Test-Path -LiteralPath $logPath -PathType Leaf) {
+        Move-Item -LiteralPath $logPath -Destination (Join-Path $state.qaRoot "previous-$([guid]::NewGuid()).log")
+    }
     $proc = Start-Process -FilePath ([string]$state.exe) -PassThru
     $state.pid = $proc.Id
     Write-Utf8File $StateFile ($state | ConvertTo-Json -Depth 4)
 
-    $logPath = Join-Path ([string]$state.qaHome) 'logs\singularity.log'
     $deadline = (Get-Date).AddSeconds(20)
     $ready = $false
     $failReason = "Timed out waiting for [desktop-ready] in $logPath."
@@ -236,6 +247,7 @@ function Invoke-Status {
         stateFile   = $StateFile
         exists      = $true
         running     = $running
+        exe         = $state.exe
         pid         = $state.pid
         qaRoot      = $state.qaRoot
         qaHome      = $state.qaHome

@@ -81,7 +81,7 @@ function Test-HighRiskPath([string]$RelPath) {
         ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
         ($p -match '^crates/agent/src/tools/bash/') -or
         ($p -match '^crates/mcp/src/') -or
-        ($p -match '^crates/desktop/src/(bridge|state/(mod|sync|events)|ui/dispatch)/') -or
+        ($p -match '^crates/desktop/src/((bridge|ui/dispatch)/|state/(mod|sync|events)\.rs$)') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 
