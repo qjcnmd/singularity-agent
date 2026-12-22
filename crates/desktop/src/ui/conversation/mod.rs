@@ -127,7 +127,7 @@ impl Default for ConversationUi {
             cached_has_running_activity: false,
             session_fade: super::motion::EnterAnim::settled(super::motion::DUR_BACKDROP),
             new_bubble_key: None,
-            new_bubble_enter: super::motion::EnterAnim::settled(0.34),
+            new_bubble_enter: super::motion::EnterAnim::settled(0.44),
             question_enter: super::motion::EnterAnim::settled(0.22),
             question_step_enter: super::motion::EnterAnim::settled(0.22),
             last_question_step: None,

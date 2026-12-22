@@ -700,16 +700,17 @@ pub fn apply_modal_enter(el: El, progress: f32) -> El {
         .opacity(e)
 }
 
-/// `user-bubble-enter`: opacity `0->1`, scale `0.95->1`, translateY `22->0` from bottom-right.
+/// Lift the sent message from the bottom right and settle after a short overshoot.
 pub fn apply_bubble_enter(el: El, progress: f32) -> El {
     if progress >= 1.0 {
         return el;
     }
-    let e = ease_spring(f64::from(progress));
+    let remaining = 1.0 - progress;
+    let bounce = remaining * remaining * (2.45 * remaining - 1.45);
     el.origin(1.0, 1.0)
-        .transform_matrix([1.0, 0.0, 0.0, 1.0, 0.0, 22.0 * (1.0 - e)])
-        .scale(0.95 + 0.05 * e)
-        .opacity(e.clamp(0.0, 1.0))
+        .scale(1.0 - 0.32 * bounce)
+        .offset(0.0, 27.0 * bounce)
+        .opacity((progress * 5.0).min(1.0))
 }
 
 /// `pane-enter`: opacity `0->1`, translateY `dy->0`. Returns `el` untouched at rest.
