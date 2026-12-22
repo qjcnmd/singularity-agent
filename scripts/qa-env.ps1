@@ -194,9 +194,9 @@ function Inspect-QaDesktopProcess([object]$State) {
 
     $expectedPath = [string](Get-OptionalProp $State 'processPath')
     if (-not $expectedPath) { $expectedPath = [string](Get-OptionalProp $State 'exe') }
-    $expectedStartRaw = [string](Get-OptionalProp $State 'processStartUtc')
+    $expectedStartVal = Get-OptionalProp $State 'processStartUtc'
 
-    if (-not $expectedPath -or -not $expectedStartRaw) {
+    if (-not $expectedPath -or $null -eq $expectedStartVal -or ([string]$expectedStartVal -eq '')) {
         return [pscustomobject]@{
             HasPid   = $true
             Running  = $true
@@ -207,22 +207,29 @@ function Inspect-QaDesktopProcess([object]$State) {
     }
 
     $expectedStartUtc = [datetime]::MinValue
-    $parsedStart = [datetime]::TryParse(
-        $expectedStartRaw,
-        [System.Globalization.CultureInfo]::InvariantCulture,
-        [System.Globalization.DateTimeStyles]::RoundtripKind,
-        [ref]$expectedStartUtc
-    )
-    if (-not $parsedStart) {
-        return [pscustomobject]@{
-            HasPid   = $true
-            Running  = $true
-            Verified = $false
-            Pid      = $pidInt
-            Reason   = "unparseable recorded processStartUtc '$expectedStartRaw' for PID $pidInt"
+    if ($expectedStartVal -is [datetime]) {
+        $expectedStartUtc = $expectedStartVal.ToUniversalTime()
+    } elseif ($expectedStartVal -is [datetimeoffset]) {
+        $expectedStartUtc = $expectedStartVal.UtcDateTime
+    } else {
+        $dto = [datetimeoffset]::MinValue
+        $parsedStart = [datetimeoffset]::TryParse(
+            [string]$expectedStartVal,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::RoundtripKind,
+            [ref]$dto
+        )
+        if (-not $parsedStart) {
+            return [pscustomobject]@{
+                HasPid   = $true
+                Running  = $true
+                Verified = $false
+                Pid      = $pidInt
+                Reason   = "unparseable recorded processStartUtc '$expectedStartVal' for PID $pidInt"
+            }
         }
+        $expectedStartUtc = $dto.UtcDateTime
     }
-    $expectedStartUtc = $expectedStartUtc.ToUniversalTime()
 
     $actualPath = ''
     $actualStartUtc = $null
@@ -277,8 +284,15 @@ function Stop-OwnedQaDesktopProcess([object]$State, [string]$Context) {
     if (-not $info.Running) {
         return
     }
-    Stop-Process -Id $info.Pid -Force -ErrorAction Stop
-    Wait-Process -Id $info.Pid -Timeout 5 -ErrorAction Stop
+    Stop-Process -Id $info.Pid -Force -ErrorAction SilentlyContinue
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process -Id $info.Pid -ErrorAction SilentlyContinue)) {
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Timed out waiting for owned QA process $($info.Pid) to exit during ${Context}."
 }
 
 function Remove-QaDirWithRetry([string]$DirPath) {
