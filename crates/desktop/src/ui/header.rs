@@ -179,15 +179,22 @@ pub fn header_actions_menu<S: 'static>(
 
     let close_c = on_action.clone();
     let act_c = on_action.clone();
+    let compacting = store.is_compacting_session(store.active_session_id());
     let compact_item = menu_item(
         "header-menu-compact",
-        "压缩上下文",
+        if compacting {
+            "整理中…"
+        } else {
+            "压缩上下文"
+        },
         Some(render_activity_icon(ActivityIcon::Compaction, 14.0, tokens.ink_soft, false, 0.0)),
         false,
         tokens,
         move |s: &mut S| {
             close_c(s, HeaderAction::CloseHeaderMenu);
-            act_c(s, HeaderAction::CompactContext);
+            if !compacting {
+                act_c(s, HeaderAction::CompactContext);
+            }
         },
     );
 

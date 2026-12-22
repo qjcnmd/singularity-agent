@@ -7,11 +7,11 @@ use protocol::{ChangedFile, ChangedFileStatus, ContextGroup, ContextModule, Sess
 use rune::{Cursor, El, ScrollSpec, col, el, row};
 
 use crate::icons::file_type_icon_with_deleted;
+use crate::state::AppStore;
 use crate::state::copy::{CONTEXT_GROUP_ORDER, context_group_label, format_token_count};
 use crate::state::execution::{SessionContext, SessionView};
 use crate::state::sync::{ContextUsageStats, ContextUsageTone, context_usage_stats};
 use crate::state::workspace::{FileTab, split_path_name_dir};
-use crate::state::{AppStore, origin_session, pending_key};
 use crate::theme::{RADIUS_PILL, ThemeTokens, hex};
 use crate::ui::primitives::{changed_status_color, diff_counts_row, inline_error_retry_row, lbl};
 
@@ -42,10 +42,8 @@ pub(super) fn run_section<S: 'static>(
         |u| format_token_count(u.capacity.saturating_sub(u.used)).to_ascii_lowercase(),
     );
 
-    let compacting = phase == SessionPhase::Compacting
-        || store
-            .pending_actions
-            .contains(&pending_key("session.compact", &origin_session(store.active_session_id())));
+    let compacting =
+        phase == SessionPhase::Compacting || store.is_compacting_session(store.active_session_id());
     let compact_err = session
         .and_then(|s| s.runtime.failure.as_ref())
         .is_some_and(|f| f.source == SessionOperation::Compaction);

@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::state::execution::SessionContext;
-use crate::state::origin_control;
 use crate::state::workspace::{FileTab, normalize_path, workspace_key};
 
 use super::DesktopApp;
@@ -50,8 +49,10 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
         RightRailAction::StartCompactConfirmation => app.right_rail.compact_confirming = true,
         RightRailAction::CancelCompactConfirmation => {}
         RightRailAction::ConfirmCompact => {
-            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
-                bridge.compact_session(sid.to_owned());
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.compact_session(sid, bridge);
             }
         }
         RightRailAction::ToggleChangesList => {
@@ -99,11 +100,7 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
             if let Some(sid) = app.store.active_session_id().map(str::to_owned)
                 && let Some(bridge) = app.bridge.as_ref()
             {
-                let origin = origin_control(Some(&sid), &task_id);
-                let pk = crate::state::pending_key("session.stopBackgroundTask", &origin);
-                if app.store.pending_actions.insert(pk) {
-                    bridge.stop_background_task(sid, task_id);
-                }
+                app.store.stop_background_task(sid, task_id, bridge);
             }
         }
         RightRailAction::CopyTaskOutput { key, text } => {

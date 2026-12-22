@@ -14,7 +14,6 @@ use rune::{Pixels, TextEdit};
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::execution::SessionContext;
 use crate::state::workspace::{FileTab, normalize_path, workspace_key};
-use crate::state::{origin_delete_session, origin_remove_workspace, origin_rename_session};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
 use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
@@ -67,8 +66,7 @@ fn insert_lru<K: Ord + Clone, V>(
 fn sync_dialog<T>(
     slot: &mut Option<T>,
     store: &crate::state::AppStore,
-    method: &str,
-    origin: impl FnOnce(&T) -> String,
+    action: impl FnOnce(&T) -> crate::state::PendingAction,
     pending: impl Fn(&mut T) -> &mut bool,
     error: impl Fn(&mut T) -> &mut Option<String>,
 ) {
@@ -78,11 +76,12 @@ fn sync_dialog<T>(
     if !*pending(dlg) {
         return;
     }
-    let orig = origin(dlg);
-    if store.pending_actions.contains(&crate::state::pending_key(method, &orig)) {
+    let pending_action = action(dlg);
+    if store.is_pending(&pending_action) {
         return;
     }
     *pending(dlg) = false;
+    let orig = pending_action.origin();
     if let Some(err) = store.action_errors.get(&orig) {
         *error(dlg) = Some(err.clone());
     } else {
@@ -352,24 +351,21 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     sync_dialog(
         &mut app.rename_dialog,
         &app.store,
-        "session.rename",
-        |d| origin_rename_session(&d.session_id),
+        |d| crate::state::PendingAction::RenameSession(d.session_id.clone()),
         |d| &mut d.pending,
         |d| &mut d.error,
     );
     sync_dialog(
         &mut app.delete_dialog,
         &app.store,
-        "session.delete",
-        |d| origin_delete_session(&d.session_id),
+        |d| crate::state::PendingAction::DeleteSession(d.session_id.clone()),
         |d| &mut d.pending,
         |d| &mut d.error,
     );
     sync_dialog(
         &mut app.remove_workspace_dialog,
         &app.store,
-        "workspace.remove",
-        |d| origin_remove_workspace(&d.workspace.root),
+        |d| crate::state::PendingAction::RemoveWorkspace(d.workspace.root.clone()),
         |d| &mut d.pending,
         |d| &mut d.error,
     );

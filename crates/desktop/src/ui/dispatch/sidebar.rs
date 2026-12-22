@@ -176,8 +176,10 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
             }
         }
         HeaderAction::CompactContext => {
-            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
-                bridge.compact_session(sid.to_owned());
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.compact_session(sid, bridge);
             }
         }
         HeaderAction::ToggleTheme => handle_sidebar(app, SidebarAction::ToggleTheme),

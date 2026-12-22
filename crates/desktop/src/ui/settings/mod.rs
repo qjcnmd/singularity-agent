@@ -23,7 +23,7 @@ use rune::{Color, Cursor, El, TextEdit, col, el};
 use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
 use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
-use crate::state::{AppStore, origin_save_provider, pending_key};
+use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 use super::motion::{
@@ -653,14 +653,13 @@ pub(crate) fn danger_button<S: 'static>(
     )
 }
 pub(crate) fn provider_is_busy(store: &AppStore, provider_id: &str) -> bool {
-    store
-        .pending_actions
-        .contains(&pending_key("model.saveProvider", &origin_save_provider(provider_id.trim())))
+    store.is_pending(&PendingAction::SaveProvider(provider_id.trim().to_owned()))
 }
 pub(super) fn has_pending_model_mutation(store: &AppStore) -> bool {
-    store.pending_actions.iter().any(|k| {
-        k.starts_with("model.saveProvider:")
-            || k.starts_with("model.removeProvider:")
-            || k.starts_with("model.saveWebSearch:")
+    store.pending_actions.iter().any(|action| {
+        matches!(
+            action,
+            PendingAction::SaveProvider(_) | PendingAction::RemoveProvider(_) | PendingAction::SaveWebSearch
+        )
     })
 }

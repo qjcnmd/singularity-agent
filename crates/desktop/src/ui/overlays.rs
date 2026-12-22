@@ -74,10 +74,11 @@ pub(super) fn submit_rename_dialog(s: &mut DesktopApp) {
         return;
     }
     let sid = d.session_id.clone();
-    if let Some(bridge) = s.bridge.as_ref() {
+    if let Some(bridge) = s.bridge.as_ref()
+        && s.store.begin_pending(crate::state::PendingAction::RenameSession(sid.clone()))
+    {
         d.pending = true;
         d.error = None;
-        s.store.begin_pending("session.rename", &crate::state::origin_rename_session(&sid));
         bridge.rename_session(sid, name);
     }
 }
@@ -128,7 +129,11 @@ pub(super) fn rename_session_dialog(
                     .border(1.0, tokens.line)
                     .center()
                     .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
-                    .on_press(|s: &mut DesktopApp| s.rename_dialog = None)
+                    .on_press(move |s: &mut DesktopApp| {
+                        if !pending {
+                            s.rename_dialog = None;
+                        }
+                    })
                     .child(text("取消").font(TextStyle::new(12.5, 500.0)).color(tokens.ink_soft)),
             )
             .child(

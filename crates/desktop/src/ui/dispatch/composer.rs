@@ -5,11 +5,11 @@ use std::time::Instant;
 use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
 use rune::TextEdit;
 
+use crate::state::ORIGIN_ATTACHMENTS;
 use crate::state::annotations::AnnotationJumpTarget;
 use crate::state::drafts::{InputTriggerKind, input_trigger};
 use crate::state::models::selected_model;
 use crate::state::workspace::workspace_key;
-use crate::state::{ORIGIN_ATTACHMENTS, origin_session};
 use crate::ui::composer::CapsulePopover;
 
 use super::{DesktopApp, image_content_hash};
@@ -60,8 +60,10 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::Abort => {
-            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
-                bridge.abort_session(sid.to_owned());
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.abort_session(sid, bridge);
             }
         }
         ComposerAction::Attach => {
@@ -394,9 +396,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                         })
                     })
                     .unwrap_or_default();
-                app.conversation.inline_edit_submitting = true;
-                app.conversation.inline_edit_error = None;
-                app.store.rewind_session(
+                if app.store.rewind_session(
                     SessionRewindParams {
                         session_id: sid,
                         message_id,
@@ -409,14 +409,15 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                         keep_image_ids: keep_ids,
                     },
                     bridge,
-                );
+                ) {
+                    app.conversation.inline_edit_submitting = true;
+                    app.conversation.inline_edit_error = None;
+                }
             }
         }
         ConversationAction::RetrySession => {
-            if let (Some(sid), Some(bridge)) =
-                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
-            {
-                bridge.read_session(sid, None);
+            if let Some(bridge) = app.bridge.as_ref() {
+                app.store.retry_session(bridge);
             }
         }
         ConversationAction::Question(ev) => {
@@ -431,12 +432,9 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 else {
                     return;
                 };
-                let origin = crate::state::origin_control(Some(&sid), &item_id);
-                if !app.store.begin_pending("session.answerQuestion", &origin) {
-                    return;
+                if app.store.answer_question(sid, item_id, answers, bridge) {
+                    app.conversation.question_custom_edit = rune::TextEdit::default();
                 }
-                app.conversation.question_custom_edit = rune::TextEdit::default();
-                bridge.answer_question(sid, item_id, answers);
             }
         }
         ConversationAction::Annotation(ann) => {
@@ -544,11 +542,8 @@ pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
 
 fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
     if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
-        let origin = origin_session(Some(&sid));
-        if app.store.begin_pending("session.updateSettings", &origin)
-            && let Some(bridge) = app.bridge.as_ref()
-        {
-            bridge.update_session_settings(sid, selection);
+        if let Some(bridge) = app.bridge.as_ref() {
+            app.store.update_session_settings(sid, selection, bridge);
         }
     } else {
         app.store.prefs.last_model_selection = Some(selection);

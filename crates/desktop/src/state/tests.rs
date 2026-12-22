@@ -668,3 +668,275 @@ fn stream_queue_reserves_control_slots_and_wakes_outside_lock() {
     assert_eq!(queue.drain().len(), telemetry_limit + 1);
     assert!(queue.drain().is_empty());
 }
+
+struct TempQaDir(std::path::PathBuf);
+
+impl TempQaDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("singularity-desktop-{tag}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempQaDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn poll_bridge_until(
+    app: &mut crate::ui::DesktopApp,
+    timeout: std::time::Duration,
+    mut predicate: impl FnMut(&crate::ui::DesktopApp, &[BridgeEvent]) -> bool,
+) -> Vec<BridgeEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        let batch = app.bridge.as_ref().expect("bridge").poll();
+        let now = Instant::now();
+        for ev in &batch {
+            // Apply events through the real store & dispatch sync path.
+            app.store.apply_bridge_event(
+                match ev {
+                    BridgeEvent::Stream(f) => BridgeEvent::Stream(f.clone()),
+                    _ => break,
+                },
+                app.bridge.as_ref(),
+                now,
+            );
+        }
+        // Actually drain via real poll path when predicate inspects batch directly.
+        if !batch.is_empty() {
+            seen.extend(batch);
+            if predicate(app, &seen) {
+                return seen;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    seen
+}
+
+fn drive_bridge_until(
+    app: &mut crate::ui::DesktopApp,
+    timeout: std::time::Duration,
+    mut predicate: impl FnMut(&crate::ui::DesktopApp) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let now = Instant::now();
+        let events = app.bridge.as_ref().expect("bridge").poll();
+        for event in events {
+            app.store.apply_bridge_event(event, app.bridge.as_ref(), now);
+        }
+        app.store.flush_pending_delta();
+        crate::ui::dispatch::sync_after_state_change(app);
+        if predicate(app) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_frames() {
+    let tmp = TempQaDir::new("d1-retry");
+    let home = tmp.0.join("home");
+    let ws = tmp.0.join("ws");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&ws).expect("ws");
+    std::fs::write(
+        home.join("config.json"),
+        serde_json::json!({
+            "default_model": { "provider": "local", "model": "test-m" },
+            "providers": {
+                "local": {
+                    "api_key": "k-test",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_protocol": "messages",
+                    "models": {
+                        "test-m": { "max_context_tokens": 32768, "max_output_tokens": 1024 }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write test config");
+
+    let mut app = crate::ui::DesktopApp::new();
+    let bridge = crate::bridge::Bridge::start_in(&home, true, None).expect("start isolated bridge");
+    bridge.bootstrap();
+    app.bridge = Some(bridge);
+    drive_bridge_until(&mut app, std::time::Duration::from_secs(5), |a| {
+        a.store.sync.bootstrap.is_some() && matches!(a.store.bootstrap_load, LoadStatus::Idle)
+    });
+
+    // 1. Retry on missing session updates error from "original" via real handle_conversation(RetrySession).
+    let missing_sid = uuid::Uuid::now_v7().to_string();
+    app.store.prefs.selected_session_id = Some(missing_sid.clone());
+    app.store.session_load = LoadStatus::Error("original".into());
+    app.store.latest_read_id = None;
+    crate::ui::dispatch::handle_conversation(
+        &mut app,
+        crate::ui::conversation::ConversationAction::RetrySession,
+    );
+    assert!(app.store.session_load.is_loading());
+    assert!(app.store.latest_read_id.is_some());
+    drive_bridge_until(
+        &mut app,
+        std::time::Duration::from_secs(5),
+        |a| matches!(&a.store.session_load, LoadStatus::Error(msg) if msg != "original"),
+    );
+    assert!(matches!(&app.store.session_load, LoadStatus::Error(msg) if msg != "original"));
+    assert_eq!(app.store.latest_read_id, None);
+
+    // 2. Create a real persisted session in the isolated store, simulate error state, then recover via RetrySession.
+    let ws_str = ws.to_string_lossy().into_owned();
+    app.bridge.as_ref().unwrap().add_workspace(ws_str);
+    drive_bridge_until(&mut app, std::time::Duration::from_secs(5), |a| !a.store.workspaces().is_empty());
+    let real_ws = app.store.workspaces()[0].root.clone();
+    app.store.new_task(Some(real_ws), app.bridge.as_ref());
+    app.store.set_draft_text("hello retry".into(), Instant::now());
+    assert!(app.store.submit_draft(app.bridge.as_ref().unwrap(), Instant::now()));
+    drive_bridge_until(&mut app, std::time::Duration::from_secs(5), |a| {
+        a.store.active_session_id().is_some() && a.store.sync.session.is_some()
+    });
+    let real_sid = app.store.active_session_id().unwrap().to_owned();
+
+    // Force load error state and recover via RetrySession; also verify frames buffer during retry.
+    app.store.sync.session = None;
+    app.store.session_load = LoadStatus::Error("transient read error".into());
+    crate::ui::dispatch::handle_conversation(
+        &mut app,
+        crate::ui::conversation::ConversationAction::RetrySession,
+    );
+    assert!(app.store.session_load.is_loading());
+    let buffered_rev = app.store.sync.revision + 50;
+    assert!(
+        !app.store.apply_stream_frame(StreamEnvelope {
+            revision: buffered_rev,
+            event: StreamEvent::Ready,
+        }),
+        "stream frame must buffer while retry read is in flight"
+    );
+    drive_bridge_until(&mut app, std::time::Duration::from_secs(5), |a| {
+        matches!(a.store.session_load, LoadStatus::Idle)
+            && a.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == real_sid)
+    });
+    assert_eq!(app.store.latest_read_id, None);
+
+    // 3. Stale SessionRead from session A after switching to B is rejected.
+    let stale_id = app.bridge.as_ref().unwrap().next_request_id();
+    assert!(!app.store.apply_bridge_event(
+        BridgeEvent::SessionRead {
+            request_id: stale_id,
+            session_id: missing_sid,
+            result: Err(RpcError::new("stale A")),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    ));
+    assert!(matches!(app.store.session_load, LoadStatus::Idle));
+
+    if let Some(b) = app.bridge.take() {
+        b.shutdown();
+    }
+}
+
+#[test]
+fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
+    let tmp = TempQaDir::new("d2-controls");
+    let home = tmp.0.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let mut app = crate::ui::DesktopApp::new();
+    let bridge = crate::bridge::Bridge::start_in(&home, true, None).expect("start isolated bridge");
+    app.bridge = Some(bridge);
+    let sid = uuid::Uuid::now_v7().to_string();
+    app.store.prefs.selected_session_id = Some(sid.clone());
+
+    // 1. Alternating clicks on header CompactContext and right-rail ConfirmCompact emit only 1 RPC.
+    crate::ui::dispatch::handle_header(&mut app, crate::ui::header::HeaderAction::CompactContext);
+    assert!(app.store.is_compacting_session(Some(&sid)));
+    crate::ui::dispatch::handle_right_rail(&mut app, crate::ui::right_rail::RightRailAction::ConfirmCompact);
+    crate::ui::dispatch::handle_header(&mut app, crate::ui::header::HeaderAction::CompactContext);
+
+    let events = poll_bridge_until(&mut app, std::time::Duration::from_secs(3), |_, evs| {
+        evs.iter().any(|e| matches!(e, BridgeEvent::SessionCompacted { .. }))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let extra = app.bridge.as_ref().unwrap().poll();
+    let all_compact: Vec<_> = events
+        .into_iter()
+        .chain(extra)
+        .filter(|e| matches!(e, BridgeEvent::SessionCompacted { .. }))
+        .collect();
+    assert_eq!(all_compact.len(), 1, "double-clicking both compact entries must send exactly one RPC");
+    for ev in all_compact {
+        app.store.apply_bridge_event(ev, app.bridge.as_ref(), Instant::now());
+    }
+    assert!(!app.store.is_compacting_session(Some(&sid)), "error must release compact pending state");
+
+    // Subsequent compact retry is accepted again.
+    crate::ui::dispatch::handle_right_rail(&mut app, crate::ui::right_rail::RightRailAction::ConfirmCompact);
+    assert!(app.store.is_compacting_session(Some(&sid)));
+
+    // 2. Abort deduplicates independently from AnswerQuestion.
+    crate::ui::dispatch::handle_composer(&mut app, crate::ui::composer::ComposerAction::Abort);
+    assert!(app.store.is_aborting_session(Some(&sid)));
+    crate::ui::dispatch::handle_composer(&mut app, crate::ui::composer::ComposerAction::Abort);
+    assert!(
+        app.store
+            .answer_question(sid.clone(), "q-1".into(), Vec::new(), app.bridge.as_ref().unwrap())
+    );
+    assert!(
+        !app.store
+            .answer_question(sid.clone(), "q-1".into(), Vec::new(), app.bridge.as_ref().unwrap())
+    );
+
+    let mut aborted = 0usize;
+    let mut answered = 0usize;
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while Instant::now() < deadline && (aborted == 0 || answered == 0) {
+        for ev in app.bridge.as_ref().unwrap().poll() {
+            match &ev {
+                BridgeEvent::SessionAborted { .. } => aborted += 1,
+                BridgeEvent::QuestionAnswered { .. } => answered += 1,
+                _ => {}
+            }
+            app.store.apply_bridge_event(ev, app.bridge.as_ref(), Instant::now());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    for ev in app.bridge.as_ref().unwrap().poll() {
+        match &ev {
+            BridgeEvent::SessionAborted { .. } => aborted += 1,
+            BridgeEvent::QuestionAnswered { .. } => answered += 1,
+            _ => {}
+        }
+        app.store.apply_bridge_event(ev, app.bridge.as_ref(), Instant::now());
+    }
+    assert_eq!(aborted, 1, "abort must deduplicate while in flight");
+    assert_eq!(answered, 1, "answer_question must deduplicate while in flight");
+    assert!(!app.store.is_aborting_session(Some(&sid)));
+
+    // 3. Per-session buffering: in-flight rewind on A does not block stream frames after selecting B.
+    app.store.begin_buffering_session("sess-a");
+    app.store.prefs.selected_session_id = Some("sess-b".into());
+    app.store.sync.bootstrap = Some(test_bootstrap());
+    let next_rev = app.store.sync.revision + 1;
+    assert!(
+        app.store.apply_stream_frame(StreamEnvelope {
+            revision: next_rev,
+            event: StreamEvent::AppChanged { payload: test_bootstrap() },
+        }),
+        "session B frames must not be blocked by session A's rewind buffering"
+    );
+
+    if let Some(b) = app.bridge.take() {
+        b.shutdown();
+    }
+}

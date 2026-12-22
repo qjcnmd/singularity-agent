@@ -33,6 +33,21 @@ impl EmbeddedServer {
         })
     }
 
+    /// Open and lock an explicit data directory and start the in-process server.
+    ///
+    /// # Errors
+    ///
+    /// Returns directory, lock, or database initialization errors.
+    pub fn start_in(home: &std::path::Path, interactive_ui: bool) -> Result<Self, String> {
+        let (data_lock, server, events) =
+            startup::init_in(home, interactive_ui, "embedded backend starting")?;
+        Ok(Self {
+            _data_lock: data_lock,
+            server,
+            events: Some(events),
+        })
+    }
+
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<StreamEnvelope>> {
         self.events.take()
     }

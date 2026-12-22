@@ -335,6 +335,22 @@ impl Bridge {
     ///
     /// Returns Tokio runtime, lock, directory, or SQLite initialization failures.
     pub fn start(interactive_ui: bool, waker: Option<Waker>) -> Result<Self, String> {
+        Self::start_with(waker, || app::EmbeddedServer::start(interactive_ui))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in(
+        home: &std::path::Path,
+        interactive_ui: bool,
+        waker: Option<Waker>,
+    ) -> Result<Self, String> {
+        Self::start_with(waker, || app::EmbeddedServer::start_in(home, interactive_ui))
+    }
+
+    fn start_with(
+        waker: Option<Waker>,
+        init_server: impl FnOnce() -> Result<app::EmbeddedServer, String>,
+    ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -343,7 +359,7 @@ impl Bridge {
         let mut server = {
             // Required so MCP initialization inside EmbeddedServer::start sees an active reactor.
             let _enter = runtime.enter();
-            app::EmbeddedServer::start(interactive_ui)?
+            init_server()?
         };
         let events = server.take_events();
         let server = Arc::new(server);
@@ -414,6 +430,7 @@ impl Bridge {
         });
     }
 
+    #[must_use]
     pub fn read_session(&self, session_id: String, focus_seq: Option<u64>) -> u64 {
         let request_id = self.next_request_id();
         self.spawn_rpc(move |s| async move {

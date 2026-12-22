@@ -384,7 +384,10 @@ pub fn composer_view<S: 'static>(
 
     let mode = if !shows_stop && can_send {
         SendMode::Send
-    } else if matches!(phase, SessionPhase::Compacting | SessionPhase::Stopping) {
+    } else if matches!(phase, SessionPhase::Compacting | SessionPhase::Stopping)
+        || store.is_aborting_session(session_id)
+        || store.is_compacting_session(session_id)
+    {
         SendMode::Busy
     } else if shows_stop {
         SendMode::Stop

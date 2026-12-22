@@ -9,7 +9,7 @@ use rune::{Color, Cursor, El, ScrollSpec, Shadow, TextStyle, col, el, row, text}
 use crate::icons::{stop_square_icon, todo_check_icon};
 use crate::state::timeline::plain_command_output;
 use crate::state::todos::{TodoItem, TodoStatus, todo_progress};
-use crate::state::{AppStore, origin_control, pending_key};
+use crate::state::{AppStore, PendingAction, origin_control};
 use crate::theme::{RADIUS_PILL, ThemeTokens, color_mix_srgb};
 
 use crate::ui::primitives::{hline, lbl};
@@ -260,7 +260,10 @@ pub(super) fn background_tasks_section<S: 'static>(
             task.description.as_str()
         };
         let origin = origin_control(Some(session_id), &task.task_id);
-        let pending = store.pending_actions.contains(&pending_key("session.stopBackgroundTask", &origin));
+        let pending = store.is_pending(&PendingAction::StopBackgroundTask {
+            session_id: session_id.to_owned(),
+            task_id: task.task_id.clone(),
+        });
         let err = store.action_errors.get(&origin);
         let (tid_t, tid_s, tid_h, act_t, act_s, act_h) = (
             task.task_id.clone(),

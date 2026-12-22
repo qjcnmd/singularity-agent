@@ -140,8 +140,47 @@ pub const ORIGIN_WEB_SEARCH: &str = "inline:model.saveWebSearch:web";
 pub const ORIGIN_DIRECTORY_PICKER: &str = "directory:picker";
 pub const ORIGIN_ATTACHMENTS: &str = "attachments";
 
-pub fn pending_key(method: &str, origin: &str) -> String {
-    format!("{method}:{origin}")
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PendingAction {
+    SubmitSession(Option<String>),
+    AbortSession(String),
+    CompactSession(String),
+    RewindSession(String),
+    SwitchBranch(String),
+    UpdateSessionSettings(String),
+    RenameSession(String),
+    DeleteSession(String),
+    AnswerQuestion { session_id: String, item_id: String },
+    StopBackgroundTask { session_id: String, task_id: String },
+    AddWorkspace,
+    RemoveWorkspace(String),
+    SaveProvider(String),
+    RemoveProvider(String),
+    SaveWebSearch,
+    SaveMcp(String),
+}
+
+impl PendingAction {
+    pub fn origin(&self) -> String {
+        match self {
+            Self::SubmitSession(sid) => origin_session(sid.as_deref()),
+            Self::AbortSession(sid)
+            | Self::CompactSession(sid)
+            | Self::SwitchBranch(sid)
+            | Self::UpdateSessionSettings(sid) => origin_session(Some(sid)),
+            Self::RewindSession(sid) => origin_rewind(sid),
+            Self::RenameSession(sid) => origin_rename_session(sid),
+            Self::DeleteSession(sid) => origin_delete_session(sid),
+            Self::AnswerQuestion { session_id, item_id } => origin_control(Some(session_id), item_id),
+            Self::StopBackgroundTask { session_id, task_id } => origin_control(Some(session_id), task_id),
+            Self::AddWorkspace => ORIGIN_DIRECTORY_PICKER.to_owned(),
+            Self::RemoveWorkspace(root) => origin_remove_workspace(root),
+            Self::SaveProvider(pid) => origin_save_provider(pid),
+            Self::RemoveProvider(pid) => origin_remove_provider(pid),
+            Self::SaveWebSearch => ORIGIN_WEB_SEARCH.to_owned(),
+            Self::SaveMcp(sid) => origin_save_mcp(sid),
+        }
+    }
 }
 
 /// Complete single-source-of-truth frontend state store for the native Rune desktop app.
@@ -157,7 +196,7 @@ pub struct AppStore {
     pub bootstrap_load: LoadStatus,
     pub session_load: LoadStatus,
     pub unread_sessions: BTreeSet<String>,
-    pub pending_actions: BTreeSet<String>,
+    pub pending_actions: BTreeSet<PendingAction>,
     pub action_errors: BTreeMap<String, String>,
     pub settings_modal_open: bool,
     pub file_tabs: FileTabState,
@@ -201,7 +240,7 @@ pub struct AppStore {
     prefs_debouncer: PrefsDebouncer,
     viewport_width: f32,
     system_dark: bool,
-    buffering_session_frames: usize,
+    buffering_sessions: BTreeMap<String, usize>,
     resyncing: bool,
     focus_seq: u64,
     selection_request: u64,
@@ -278,7 +317,7 @@ impl AppStore {
             prefs_debouncer: PrefsDebouncer::default(),
             viewport_width,
             system_dark,
-            buffering_session_frames: 0,
+            buffering_sessions: BTreeMap::new(),
             resyncing: false,
             focus_seq: 0,
             selection_request: 0,
@@ -403,8 +442,9 @@ impl AppStore {
         let draft = self.input_draft();
         let phase = selected_session_phase(&self.sync, self.prefs.selected_session_id.as_deref());
         let active = matches!(phase, SessionPhase::Running | SessionPhase::Compacting);
-        let submit_key = pending_key("session.submit", &origin_session(self.active_session_id()));
-        let submit_pending = self.pending_actions.contains(&submit_key);
+        let submit_pending =
+            self.is_pending(&PendingAction::SubmitSession(self.active_session_id().map(str::to_owned)));
+        let aborting = self.is_aborting_session(self.active_session_id());
 
         let blocked_reason = if self.prefs.selected_workspace_root.is_none() {
             Some(SELECT_WORKSPACE_FIRST)
@@ -422,7 +462,7 @@ impl AppStore {
             Some(SESSION_LOADING)
         } else if self.prefs.selected_session_id.is_some() && self.sync.session.is_none() {
             Some(SESSION_LOAD_FAILED)
-        } else if phase == SessionPhase::Stopping {
+        } else if phase == SessionPhase::Stopping || aborting {
             Some(STOPPING_LABEL)
         } else if self.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some()) {
             Some(ANSWER_QUESTION_FIRST)
@@ -445,6 +485,7 @@ impl AppStore {
             return;
         }
         self.queued_frames.clear();
+        self.buffering_sessions.clear();
         self.pending_delta = None;
         self.latest_read_id = None;
         self.bootstrap_load = LoadStatus::Loading;
@@ -499,7 +540,7 @@ impl AppStore {
         }
         if self.resyncing
             || self.latest_read_id.is_some()
-            || self.buffering_session_frames > 0
+            || self.is_buffering_selected_session()
             || (!matches!(frame.event, StreamEvent::Ready) && self.sync.bootstrap.is_none())
         {
             self.queued_frames.push(frame);
@@ -673,18 +714,57 @@ impl AppStore {
         }
     }
 
-    pub(crate) fn begin_pending(&mut self, method: &str, origin: &str) -> bool {
-        let key = pending_key(method, origin);
-        if self.pending_actions.contains(&key) {
+    #[must_use]
+    pub(crate) fn begin_pending(&mut self, action: PendingAction) -> bool {
+        if self.pending_actions.contains(&action) {
             return false;
         }
-        self.pending_actions.insert(key);
-        self.action_errors.remove(origin);
+        let origin = action.origin();
+        self.pending_actions.insert(action);
+        self.action_errors.remove(&origin);
         true
     }
 
-    pub(super) fn finish_pending(&mut self, method: &str, origin: &str) {
-        self.pending_actions.remove(&pending_key(method, origin));
+    pub(super) fn finish_pending(&mut self, action: &PendingAction) {
+        self.pending_actions.remove(action);
+    }
+
+    pub fn is_pending(&self, action: &PendingAction) -> bool {
+        self.pending_actions.contains(action)
+    }
+
+    pub fn is_aborting_session(&self, session_id: Option<&str>) -> bool {
+        session_id.is_some_and(|sid| self.is_pending(&PendingAction::AbortSession(sid.to_owned())))
+    }
+
+    pub fn is_compacting_session(&self, session_id: Option<&str>) -> bool {
+        session_id.is_some_and(|sid| self.is_pending(&PendingAction::CompactSession(sid.to_owned())))
+    }
+
+    pub(super) fn begin_buffering_session(&mut self, session_id: &str) {
+        *self.buffering_sessions.entry(session_id.to_owned()).or_default() += 1;
+    }
+
+    pub(super) fn finish_buffering_session(&mut self, session_id: &str) {
+        if let Some(count) = self.buffering_sessions.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.buffering_sessions.remove(session_id);
+            }
+        }
+    }
+
+    pub(super) fn is_buffering_selected_session(&self) -> bool {
+        self.prefs
+            .selected_session_id
+            .as_deref()
+            .is_some_and(|sid| self.buffering_sessions.contains_key(sid))
+    }
+
+    pub(super) fn clear_pending_delta_for(&mut self, session_id: &str) {
+        if self.pending_delta.as_ref().is_some_and(|delta| delta.session_id == session_id) {
+            self.pending_delta = None;
+        }
     }
 
     pub fn schedule_prefs_save(&mut self, now: Instant) {

@@ -12,7 +12,7 @@ use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, lucide};
 use crate::state::prefs::{
     AccentId, MESSAGE_FONT_SIZE_MAX, MESSAGE_FONT_SIZE_MIN, ModelPickerStyle, ThemeMode,
 };
-use crate::state::{AppStore, ORIGIN_WEB_SEARCH, origin_remove_provider, pending_key};
+use crate::state::{AppStore, ORIGIN_WEB_SEARCH, PendingAction, origin_remove_provider};
 use crate::theme::{
     RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, SETTINGS_MODAL_HEIGHT, SETTINGS_MODAL_WIDTH,
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
@@ -384,7 +384,7 @@ fn web_search_section_view<S: 'static>(
     let saved = catalog.map(|c| &c.web_search);
     let cred_ok = saved.is_some_and(|w| w.credential_configured);
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && c.providers.is_empty());
-    let busy = store.pending_actions.contains(&pending_key("model.saveWebSearch", ORIGIN_WEB_SEARCH));
+    let busy = store.is_pending(&PendingAction::SaveWebSearch);
     let mut status_line = row()
         .w_full()
         .center_y()

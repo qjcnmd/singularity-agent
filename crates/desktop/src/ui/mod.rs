@@ -342,14 +342,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     {
         let sid = session.summary.thread_id.as_str();
         let origin = crate::state::origin_control(Some(sid), &req.item_id);
-        let submitting = app
-            .store
-            .pending_actions
-            .contains(&crate::state::pending_key("session.answerQuestion", &origin));
-        let stopping = app
-            .store
-            .pending_actions
-            .contains(&crate::state::pending_key("session.abort", &crate::state::origin_session(Some(sid))));
+        let submitting = app.store.is_pending(&crate::state::PendingAction::AnswerQuestion {
+            session_id: sid.to_owned(),
+            item_id: req.item_id.clone(),
+        });
+        let stopping = app.store.is_aborting_session(Some(sid));
         let step_p = if app.conversation.question_step_enter.is_active() {
             app.conversation.question_step_enter.progress()
         } else {
@@ -718,10 +715,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     && let Some(bridge) = s.bridge.as_ref()
                 {
                     let sid = d.session_id.clone();
-                    d.pending = true;
-                    d.error = None;
-                    s.store.begin_pending("session.delete", &crate::state::origin_delete_session(&sid));
-                    bridge.delete_session(sid);
+                    if s.store.begin_pending(crate::state::PendingAction::DeleteSession(sid.clone())) {
+                        d.pending = true;
+                        d.error = None;
+                        bridge.delete_session(sid);
+                    }
                 }
             },
         ));
@@ -748,11 +746,12 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     && let Some(bridge) = s.bridge.as_ref()
                 {
                     let root = d.workspace.root.clone();
-                    d.pending = true;
-                    d.error = None;
-                    s.store.record_workspace_removal(&root);
-                    s.store.begin_pending("workspace.remove", &crate::state::origin_remove_workspace(&root));
-                    bridge.remove_workspace(root);
+                    if s.store.begin_pending(crate::state::PendingAction::RemoveWorkspace(root.clone())) {
+                        d.pending = true;
+                        d.error = None;
+                        s.store.record_workspace_removal(&root);
+                        bridge.remove_workspace(root);
+                    }
                 }
             },
         ));

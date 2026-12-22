@@ -1,6 +1,9 @@
 use std::time::Instant;
 
-use protocol::{MessageAnnotation, MessageInput, SessionRewindParams, SessionStartParams, SessionTextParams};
+use protocol::{
+    MessageAnnotation, MessageInput, ModelSelection, SessionRewindParams, SessionStartParams,
+    SessionTextParams, UserQuestionAnswer,
+};
 
 use crate::bridge::Bridge;
 use crate::state::annotations::{DraftAnnotation, active_message_annotations};
@@ -12,9 +15,25 @@ use crate::state::prefs::{
     clamp_sidebar_width, normalize_message_font_size,
 };
 use crate::state::workspace::workspace_key;
-use crate::state::{AppStore, LoadStatus, ToastKind, ToastMessage, origin_rewind, origin_session};
+use crate::state::{AppStore, LoadStatus, PendingAction, ToastKind, ToastMessage};
 
 impl AppStore {
+    pub(super) fn request_session_read(&mut self, session_id: String, bridge: &Bridge, set_loading: bool) {
+        self.latest_read_id = Some(bridge.read_session(session_id, Some(self.next_focus_seq())));
+        if set_loading {
+            self.session_load = LoadStatus::Loading;
+        }
+    }
+
+    pub fn retry_session(&mut self, bridge: &Bridge) -> bool {
+        let Some(session_id) = self.prefs.selected_session_id.clone() else {
+            return false;
+        };
+        self.flush_pending_delta();
+        self.request_session_read(session_id, bridge, true);
+        true
+    }
+
     pub fn select_session(&mut self, session_id: &str, bridge: &Bridge) {
         self.flush_pending_delta();
         let workspace_root = self.sync.bootstrap.as_ref().and_then(|b| {
@@ -29,9 +48,7 @@ impl AppStore {
         self.selection_request += 1;
         if self.prefs.selected_session_id.as_deref() == Some(session_id) {
             if self.sync.session.is_none() {
-                self.latest_read_id =
-                    Some(bridge.read_session(session_id.to_owned(), Some(self.next_focus_seq())));
-                self.session_load = LoadStatus::Loading;
+                self.request_session_read(session_id.to_owned(), bridge, true);
             }
             return;
         }
@@ -40,13 +57,12 @@ impl AppStore {
         self.prefs.selected_session_id = Some(session_id.to_owned());
         self.sync.session = None;
         self.clear_timeline_cache();
-        self.session_load = LoadStatus::Loading;
         self.unread_sessions.remove(session_id);
         if ws_changed {
             self.file_panel_hidden = true;
         }
         self.save_prefs_now(bridge);
-        self.latest_read_id = Some(bridge.read_session(session_id.to_owned(), Some(self.next_focus_seq())));
+        self.request_session_read(session_id.to_owned(), bridge, true);
     }
 
     pub fn new_task(&mut self, workspace_root: Option<String>, bridge: Option<&Bridge>) {
@@ -89,8 +105,9 @@ impl AppStore {
         let draft = self.drafts.get(&key).clone();
         let session_id = self.prefs.selected_session_id.clone();
         let selection = self.model_selection();
-        let origin = origin_session(session_id.as_deref());
-        if !self.begin_pending("session.submit", &origin) {
+        let pending = PendingAction::SubmitSession(session_id.clone());
+        let origin = pending.origin();
+        if !self.begin_pending(pending.clone()) {
             return false;
         }
         self.set_viewport_anchor(ViewportAnchor::Following, now);
@@ -101,7 +118,7 @@ impl AppStore {
         match session_id {
             None => {
                 let Some(selection) = selection else {
-                    self.finish_pending("session.submit", &origin);
+                    self.finish_pending(&pending);
                     self.restore_failed_submit(&origin, now);
                     self.report_error(SELECT_MODEL_FIRST, origin);
                     return false;
@@ -190,29 +207,80 @@ impl AppStore {
         });
     }
 
-    pub fn rewind_session(&mut self, params: SessionRewindParams, bridge: &Bridge) -> bool {
-        let session_id = params.session_id.clone();
-        let origin = origin_rewind(&session_id);
-        if !self.begin_pending("session.rewind", &origin) {
+    pub fn abort_session(&mut self, session_id: String, bridge: &Bridge) -> bool {
+        if !self.begin_pending(PendingAction::AbortSession(session_id.clone())) {
             return false;
         }
-        if self.prefs.selected_session_id.as_deref() == Some(session_id.as_str()) {
-            self.pending_delta = None;
-            self.buffering_session_frames += 1;
+        bridge.abort_session(session_id);
+        true
+    }
+
+    pub fn compact_session(&mut self, session_id: String, bridge: &Bridge) -> bool {
+        if !self.begin_pending(PendingAction::CompactSession(session_id.clone())) {
+            return false;
         }
+        bridge.compact_session(session_id);
+        true
+    }
+
+    pub fn stop_background_task(&mut self, session_id: String, task_id: String, bridge: &Bridge) -> bool {
+        if !self.begin_pending(PendingAction::StopBackgroundTask {
+            session_id: session_id.clone(),
+            task_id: task_id.clone(),
+        }) {
+            return false;
+        }
+        bridge.stop_background_task(session_id, task_id);
+        true
+    }
+
+    pub fn answer_question(
+        &mut self,
+        session_id: String,
+        item_id: String,
+        answers: Vec<UserQuestionAnswer>,
+        bridge: &Bridge,
+    ) -> bool {
+        if !self.begin_pending(PendingAction::AnswerQuestion {
+            session_id: session_id.clone(),
+            item_id: item_id.clone(),
+        }) {
+            return false;
+        }
+        bridge.answer_question(session_id, item_id, answers);
+        true
+    }
+
+    pub fn update_session_settings(
+        &mut self,
+        session_id: String,
+        selection: ModelSelection,
+        bridge: &Bridge,
+    ) -> bool {
+        if !self.begin_pending(PendingAction::UpdateSessionSettings(session_id.clone())) {
+            return false;
+        }
+        bridge.update_session_settings(session_id, selection);
+        true
+    }
+
+    pub fn rewind_session(&mut self, params: SessionRewindParams, bridge: &Bridge) -> bool {
+        let session_id = params.session_id.clone();
+        if !self.begin_pending(PendingAction::RewindSession(session_id.clone())) {
+            return false;
+        }
+        self.clear_pending_delta_for(&session_id);
+        self.begin_buffering_session(&session_id);
         bridge.rewind_session(params);
         true
     }
 
     pub fn switch_branch(&mut self, session_id: String, entry_id: String, bridge: &Bridge) -> bool {
-        let origin = origin_session(Some(&session_id));
-        if !self.begin_pending("session.switchBranch", &origin) {
+        if !self.begin_pending(PendingAction::SwitchBranch(session_id.clone())) {
             return false;
         }
-        if self.prefs.selected_session_id.as_deref() == Some(session_id.as_str()) {
-            self.pending_delta = None;
-            self.buffering_session_frames += 1;
-        }
+        self.clear_pending_delta_for(&session_id);
+        self.begin_buffering_session(&session_id);
         bridge.switch_branch(session_id, entry_id);
         true
     }

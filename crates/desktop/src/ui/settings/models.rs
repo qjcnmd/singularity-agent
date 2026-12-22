@@ -40,10 +40,12 @@ pub(crate) fn models_section_view<S: 'static>(
     let catalog = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && providers.is_empty());
-    let busy = store
-        .pending_actions
-        .iter()
-        .any(|k| k.starts_with("model.saveProvider:") || k.starts_with("model.removeProvider:"));
+    let busy = store.pending_actions.iter().any(|action| {
+        matches!(
+            action,
+            crate::state::PendingAction::SaveProvider(_) | crate::state::PendingAction::RemoveProvider(_)
+        )
+    });
     let mut rows = Vec::new();
     for p in providers {
         let expanded = ui

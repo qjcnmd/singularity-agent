@@ -5,9 +5,9 @@ use std::time::Instant;
 use protocol::{McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderConfigurationInput};
 use rune::TextEdit;
 
+use crate::state::PendingAction;
 use crate::state::models::parse_capacity;
 use crate::state::workspace::{normalize_path, workspace_key};
-use crate::state::{ORIGIN_WEB_SEARCH, origin_remove_provider, origin_save_mcp, origin_save_provider};
 
 use super::DesktopApp;
 
@@ -238,7 +238,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     let t = form.api_key.text.trim();
                     (!t.is_empty()).then(|| t.to_owned())
                 };
-                app.store.begin_pending("model.saveProvider", &origin_save_provider(&pid));
+                if !app.store.begin_pending(PendingAction::SaveProvider(pid)) {
+                    return;
+                }
                 bridge.save_provider(provider, key);
             }
         }
@@ -250,7 +252,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             if let (Some(p), Some(bridge)) =
                 (app.settings.provider_confirm_remove.as_ref(), app.bridge.as_ref())
             {
-                app.store.begin_pending("model.removeProvider", &origin_remove_provider(&p.provider_id));
+                if !app.store.begin_pending(PendingAction::RemoveProvider(p.provider_id.clone())) {
+                    return;
+                }
                 bridge.remove_provider(p.provider_id.clone());
             }
         }
@@ -260,13 +264,15 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::SaveWebSearch => {
             if let Some(bridge) = app.bridge.as_ref() {
+                if !app.store.begin_pending(PendingAction::SaveWebSearch) {
+                    return;
+                }
                 let key = if app.settings.web_search_clear_key {
                     Some(String::new())
                 } else {
                     let t = app.settings.web_search_key.text.trim();
                     (!t.is_empty()).then(|| t.to_owned())
                 };
-                app.store.begin_pending("model.saveWebSearch", ORIGIN_WEB_SEARCH);
                 bridge.save_web_search(app.settings.web_search_url.text.trim().to_owned(), key);
             }
         }
@@ -357,8 +363,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     }
                 };
                 app.settings.mcp_error = None;
-                let origin = origin_save_mcp(&sid);
-                if !app.store.begin_pending("mcp.save", &origin) {
+                if !app.store.begin_pending(PendingAction::SaveMcp(sid.clone())) {
                     return;
                 }
                 let server = McpServerInput {

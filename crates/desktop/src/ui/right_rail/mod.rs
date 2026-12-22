@@ -13,12 +13,12 @@ use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::icons::{compact_tick_icon, loader_circle};
+use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::sync::selected_session_phase;
 use crate::state::timeline::session_metrics_items;
 use crate::state::todos::TodoStatus;
 use crate::state::workspace::{FileTab, workspace_key};
-use crate::state::{AppStore, origin_session, pending_key};
 use crate::theme::{
     INSPECTOR_WIDTH, RADIUS_PILL, RADIUS_PORCELAIN, ThemeTokens, color_mix_srgb, porcelain_card,
 };
@@ -178,10 +178,8 @@ impl RightRailUi {
         let open_anim = self.panel_anim.is_animating();
         let running_bg = store.active_background_tasks().iter().any(|t| t.state.is_running());
         let phase = selected_session_phase(&store.sync, store.active_session_id());
-        let compacting = phase == SessionPhase::Compacting
-            || store
-                .pending_actions
-                .contains(&pending_key("session.compact", &origin_session(store.active_session_id())));
+        let compacting =
+            phase == SessionPhase::Compacting || store.is_compacting_session(store.active_session_id());
         if self.compact_confirming && (phase != SessionPhase::Idle || compacting || !store.model_available())
         {
             self.compact_confirming = false;
