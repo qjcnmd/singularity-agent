@@ -1,8 +1,3 @@
-//! Mermaid diagram lightbox viewer with zoom, pan, reset, keyboard shortcuts, and backdrop scrim.
-//!
-//! Mirrors `apps/desktop/src/components/DiagramViewer.tsx` and `.diagram-viewer*` in
-//! `conversation.css`, using `rune_kit::mermaid::drawing` directly on GPU vectors.
-
 use std::rc::Rc;
 
 use rune::{
@@ -35,7 +30,6 @@ pub enum DiagramControl {
     Close,
 }
 
-/// Ephemeral UI state for the Mermaid diagram lightbox overlay.
 #[derive(Clone, Debug)]
 pub struct DiagramViewerUi {
     pub open: bool,
@@ -98,7 +92,6 @@ pub enum DiagramViewerAction {
     HoverControl(Option<DiagramControl>),
 }
 
-/// Applies a [`DiagramViewerAction`] to [`DiagramViewerUi`], keeping zoom/pan clamped and finite.
 pub fn apply_diagram_action(ui: &mut DiagramViewerUi, action: DiagramViewerAction) {
     match action {
         DiagramViewerAction::Open { source } => {
@@ -235,7 +228,6 @@ fn control_btn<S: 'static>(
     })
 }
 
-/// Renders the Mermaid diagram lightbox overlay when `ui.open` is `true`.
 pub fn diagram_viewer_view<S: 'static>(
     theme: &crate::ui::CachedTheme,
     ui: &DiagramViewerUi,

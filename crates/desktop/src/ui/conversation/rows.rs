@@ -1,8 +1,3 @@
-//! Primary Singularity conversation stream view with rich Markdown, Shiki, RaTeX, Mermaid,
-//! activity disclosures, tool/diff/question cards, cross-block selection, and scroll-to-latest.
-//!
-//! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
-
 use std::rc::Rc;
 
 use protocol::{BranchInfo, HistoryItem, HistoryMessageRole, SkillReference, TurnStatus};

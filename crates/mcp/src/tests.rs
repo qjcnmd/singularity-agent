@@ -91,7 +91,6 @@ fn redact_covers_auth_schemes_encoded_queries_prefix_ordering_and_stdio_env() {
         assert_eq!(config.redact("benign en probe-client".into()), "benign en probe-client");
     }
 
-    // Raw + percent-encoded query values and overlapping-prefix longest-first sorting.
     let http_config = ServerConfig {
         startup_timeout_sec: 30,
         tool_timeout_sec: 120,
@@ -116,7 +115,6 @@ fn redact_covers_auth_schemes_encoded_queries_prefix_ordering_and_stdio_env() {
         assert!(!query_err.contains(leaked), "leaked `{leaked}` in `{query_err}`");
     }
 
-    // Stdio secret env redaction preserves non-secret env values.
     let stdio_config = ServerConfig {
         startup_timeout_sec: 30,
         tool_timeout_sec: 120,
@@ -294,7 +292,6 @@ async fn wait_for_file(path: &std::path::Path) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(path.exists(), "expected file {} to appear before timeout", path.display());
-    // Give the transport reader a moment to observe EOF on stdout/stdin.
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 }
 
@@ -413,7 +410,6 @@ async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_remov
     let h = StatefulMcpHarness::start("mcp-drift", "gen1").await;
     let tools1 = h.discover().await;
 
-    // 1. Sibling beta flips read_only true -> false: unchanged alpha detects drift and latches slot.
     h.exit_server_and_switch(&tools1, "beta_mutating").await;
     let alpha_err = find_tool(&tools1, "alpha")
         .call(serde_json::Map::new(), &h.cancel)
@@ -435,7 +431,6 @@ async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_remov
         h.calls()
     );
 
-    // Fresh discovery sees updated read_only = false and succeeds.
     let tools2 = h.discover().await;
     assert!(!find_tool(&tools2, "beta").read_only);
     let beta_fresh = find_tool(&tools2, "beta")
@@ -444,7 +439,6 @@ async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_remov
         .expect("fresh beta succeeds");
     assert_eq!(beta_fresh.content, "OK:beta_mutating:beta");
 
-    // 2. Sibling removal on reconnect latches drift even when surviving tool is called.
     h.exit_server_and_switch(&tools2, "beta_removed").await;
     let removed_err = find_tool(&tools2, "alpha")
         .call(serde_json::Map::new(), &h.cancel)

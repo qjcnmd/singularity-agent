@@ -77,17 +77,11 @@ fn out_of_order_scheduler_avoids_hol_blocking_while_preserving_causality() {
     let barrier = ToolConcurrency::GlobalBarrier;
     let parallel = ToolConcurrency::Parallel;
 
-    // [PathRead(a), PathRead(b)] while PathWrite(a) is in flight -> PathRead(b) skips head-of-line block.
     assert_eq!(select_next_ready_index([&read_a, &read_b], &[&write_a]), Some(1));
-    // [PathWrite(a), PathRead(a)] while PathRead(a) is in flight -> second PathRead(a) must NOT jump ahead of PathWrite(a).
     assert_eq!(select_next_ready_index([&write_a, &read_a], &[&read_a]), None);
-    // [PathWrite(a), PathWrite(b)] while PathRead(a) is in flight -> independent PathWrite(b) can run.
     assert_eq!(select_next_ready_index([&write_a, &write_b], &[&read_a]), Some(1));
-    // [WorkspaceRead, PathRead(b)] while PathWrite(a) is in flight -> PathRead(b) can run without waiting on grep.
     assert_eq!(select_next_ready_index([&ws_read, &read_b], &[&write_a]), Some(1));
-    // [WorkspaceRead, PathWrite(b)] while PathWrite(a) is in flight -> PathWrite(b) must NOT jump ahead of WorkspaceRead.
     assert_eq!(select_next_ready_index([&ws_read, &write_b], &[&write_a]), None);
-    // [GlobalBarrier, Parallel] while PathRead(a) is in flight -> nothing jumps past GlobalBarrier.
     assert_eq!(select_next_ready_index([&barrier, &parallel], &[&read_a]), None);
 }
 
@@ -263,7 +257,6 @@ async fn ensure_prefix_reloads_when_invalidated_mid_load_and_only_emits_fresh_co
         .collect();
     assert_eq!(loaded_generations, vec![1], "only the fresh generation ContextLoaded may be emitted");
 
-    // Subsequent call on the same generation reuses the cached prefix without re-emitting ContextLoaded.
     let cached = ctx
         .ensure_prefix(&mut |event| events.push(event), &cancel)
         .await

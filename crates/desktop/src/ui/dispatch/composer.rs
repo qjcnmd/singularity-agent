@@ -1,5 +1,3 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 use std::time::Instant;
 
 use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
@@ -338,7 +336,6 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 session_id: session_id.clone(),
                 image_id: image.id.clone(),
             };
-            // Explicit user open retries previously failed read/decode once.
             app.store.failed_session_images.remove(&img_key);
             app.images.clear_failure(&full_key);
             app.images.clear_failure(&inline_key);
@@ -383,7 +380,6 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             if let (Some(sid), Some(bridge)) =
                 (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
             {
-                // Preserve original attachments and annotations on rewind (`appStore.ts:210-217`).
                 let (orig_files, orig_anns, keep_ids) = app
                     .store
                     .sync

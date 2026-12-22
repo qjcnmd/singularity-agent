@@ -426,7 +426,6 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     std::fs::write(&mode_file, "gen1").expect("write gen1 mode");
     let script = write_drift_mcp_script(&env.home);
 
-    // Turn 1: call exit_after so the MCP child dies while PrefixCache stays locked on Gen 1.
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
         vec![("c_exit", "mcp_call", json!({ "server": "drift", "tool": "exit_after", "arguments": {} }))],
@@ -436,7 +435,6 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     )));
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN1_DONE", 100, 0, 15, "end_turn")));
 
-    // Turn 2: call alpha via code_exec (catching the JS error!) AND beta directly on stale Gen 1 snapshot.
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
         vec![
@@ -453,7 +451,6 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
         30,
         "tool_use",
     )));
-    // Next model call inside Turn 2 must have refreshed PrefixCache to Gen 2; now invoke beta with Gen 2 schema.
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
         vec![(
@@ -517,7 +514,6 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     assert!(reqs[0].body.to_string().contains("GEN1_CONTRACT_MARKER"));
     assert!(reqs[2].body.to_string().contains("GEN1_CONTRACT_MARKER"));
 
-    // Request 3 (immediately after stale alpha+beta calls) must have invalidated PrefixCache and loaded Gen 2.
     let req3_text = reqs[3].body.to_string();
     assert!(
         req3_text.contains("GEN2_CONTRACT_MARKER"),
@@ -529,7 +525,6 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     assert_eq!(beta_stale_res.get("is_error").and_then(Value::as_bool), Some(true));
     assert!(beta_stale_res.to_string().contains("contract changed"));
 
-    // Request 4 succeeds on Gen 2 beta; server executed 0 gen2:alpha and exactly 1 gen2:beta.
     let beta_gen2_res = find_tool_result(&reqs[4].body, "c_beta_gen2");
     assert_ne!(beta_gen2_res.get("is_error").and_then(Value::as_bool), Some(true));
     assert!(beta_gen2_res.to_string().contains("OK:gen2:beta"));

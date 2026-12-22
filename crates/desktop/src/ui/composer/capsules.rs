@@ -1,6 +1,3 @@
-//! Native Rune port of Singularity's bottom composer (`Composer.tsx`, `ContextCapsules.tsx`,
-//! `composer.css`, `annotations.css`, `images.css`).
-
 use std::collections::BTreeSet;
 
 use protocol::{ContextGroup, ContextModule};
@@ -201,7 +198,6 @@ fn switch(on: bool, tokens: &ThemeTokens) -> El {
     )
 }
 
-/// Root-level floating popover for the active context capsule (anchored via `on_layout` in `ui/mod.rs`).
 pub fn capsule_popover_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,

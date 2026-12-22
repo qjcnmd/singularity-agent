@@ -34,8 +34,6 @@ fn parse_retry_after_value(value: &str) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining)
 }
 
-/// 模型调用、目录查询与联网工具共用的基础 HTTP 客户端构造器：
-/// 安装 ring TLS provider、禁用重定向并统一 User-Agent。
 #[expect(
     clippy::disallowed_methods,
     reason = "canonical model HTTP builder enforcing ring TLS, Policy::none(), and USER_AGENT"

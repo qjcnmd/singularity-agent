@@ -153,7 +153,6 @@ impl BashTasks {
         self.project_tasks(clone_task)
     }
 
-    /// 进程崩溃重启或切回旧分支后，把账本中仍标记 Running 但无活进程的任务落盘为 Interrupted 并通知模型。
     pub(crate) async fn reconcile_interrupted(self: &Arc<Self>) -> Result<(), SessionError> {
         let has_orphans = {
             let table = self.lock_table();

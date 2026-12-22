@@ -263,7 +263,6 @@ impl SessionActor {
                 self.request_shutdown(exit, reply);
             }
 
-            // Active-only domain operations share a single LifecyclePhase gate.
             SessionCommand::StartInitial { reply, .. } if !self.lifecycle.is_active() => {
                 let _ = reply.send(Err(ConversationError::Busy));
             }

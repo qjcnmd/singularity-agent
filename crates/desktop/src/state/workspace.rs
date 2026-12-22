@@ -19,9 +19,6 @@ pub fn workspace_doc_key(cwd: &str, path: &str) -> (String, String) {
     (workspace_key(cwd), normalize_path(path))
 }
 
-/// Strips `prefix` from `path` on a `/` component boundary.
-/// Case-insensitive per path component on Windows (safe for Unicode case-folding length changes);
-/// case-sensitive on Unix to avoid colliding distinct paths.
 fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
         return None;
@@ -410,7 +407,6 @@ impl FileTabState {
     }
 }
 
-/// Bounded LRU cache for workspace changed files and file diffs with monotonic seq guards.
 #[derive(Debug, Default)]
 pub struct WorkspaceChangesCache {
     next_seq: u64,
@@ -540,7 +536,6 @@ fn remove_prefixed<V>(map: &mut BTreeMap<String, V>, order: &mut Vec<String>, pr
     order.retain(|k| !k.starts_with(prefix));
 }
 
-/// Resolves one session's display title without allocating a `BTreeMap`.
 pub fn resolve_session_title(sessions: &[ThreadSummary], summary: &ThreadSummary) -> String {
     if let Some(trimmed) = summary.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         return trimmed.to_owned();

@@ -1,5 +1,3 @@
-//! Hosts the workbench server and its embedded and stdio entry points.
-
 mod desktop;
 mod embedded;
 #[cfg(windows)]
@@ -10,11 +8,6 @@ mod startup;
 
 pub use embedded::*;
 
-/// Run the headless JSON-RPC server until stdin closes.
-///
-/// # Errors
-///
-/// Returns startup, transport, and output failures.
 pub fn run_headless() -> Result<(), String> {
     let interactive_ui = std::env::var_os("SINGULARITY_INTERACTIVE_UI").is_some_and(|v| v == "1");
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;

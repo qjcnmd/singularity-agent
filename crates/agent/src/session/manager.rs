@@ -215,7 +215,6 @@ impl SessionManager {
         Ok(self.data.entries.last().expect("entry was just pushed"))
     }
 
-    /// Saves the edited input and its turn boundary before selecting the new branch.
     pub fn rewind_before_message(
         &mut self,
         message_id: &str,
@@ -275,7 +274,6 @@ impl SessionManager {
         Ok(started_at)
     }
 
-    /// Selects the newest descendant of an entry in this session.
     pub fn switch_branch(&mut self, entry_id: &str) -> Result<bool> {
         let mut db = self.store.lock();
         let txn = db.transaction()?;

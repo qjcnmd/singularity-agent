@@ -1,8 +1,3 @@
-//! Primary Singularity conversation stream view with rich Markdown, Shiki, RaTeX, Mermaid,
-//! activity disclosures, tool/diff/question cards, cross-block selection, and scroll-to-latest.
-//!
-//! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
-
 use protocol::{HistoryItem, ImageAttachment, TurnStatus};
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Markdown;
@@ -32,8 +27,6 @@ struct LiveHeaderMirror {
     ticker: bool,
 }
 
-/// Finds the latest unfinished (running) block in `rows` and mirrors its icon, title, and live summary/excerpt
-/// onto the anchored top group header instead of showing a generic "执行中".
 fn latest_running_header_mirror<S: 'static>(
     rows: &[ActivityRow],
     icon_color: Color,
@@ -166,7 +159,6 @@ fn render_viewed_images_block<S: 'static>(
 ) -> El {
     let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
     let toggle_key = format!("img-preview:{block_key}");
-    // Expanded by default so viewed images are immediately visible; clicking header collapses/expands.
     let expanded = !ui.expanded_keys.contains(&toggle_key);
     let hover_key = format!("img-head:{block_key}");
     let hovered = ui.hovered_step_key.as_deref() == Some(hover_key.as_str());
@@ -255,7 +247,6 @@ pub(super) fn render_activity_group<S: 'static>(
     let collapsible = summary.step_count > 0;
     let is_running = summary.status == protocol::ToolStatus::Running;
     let is_failed = summary.status == protocol::ToolStatus::Failed;
-    // Default collapsed while running & when settled; respects Settings "默认执行步骤" + manual clicks.
     let expanded = ctx.store.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
 
     let hover_key = format!("group:{group_key}");
@@ -597,7 +588,6 @@ pub(super) fn disclosure_block<S: 'static>(
     block
 }
 
-/// O(1) tail-scan collapsing whitespace runs to single spaces over the last `max_chars` characters.
 pub(super) fn thinking_tail_preview(trimmed: &str, max_chars: usize) -> String {
     if trimmed.is_empty() || max_chars == 0 {
         return String::new();
@@ -635,8 +625,6 @@ pub(super) fn render_thinking_row<S: 'static>(
     let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
     let (expanded, running, trimmed) =
         (ui.expanded_keys.contains(item_key), status == TurnStatus::Running, raw_text.trim());
-    // While thinking: show live rolling tail excerpt on one line.
-    // Once finished: show clean `思考 >` so expanding rotates the chevron in-place without jumping.
     let preview = (running && !expanded)
         .then(|| thinking_tail_preview(trimmed, 400))
         .filter(|s| !s.is_empty());

@@ -1,8 +1,3 @@
-//! Right rail floating status panel (G5 porcelain surface).
-//!
-//! Mirrors `RightRail.tsx`, `RunPanel.tsx`, `ContextPanel.tsx`, `ChangesBlock.tsx`,
-//! `TodoProgressPanel.tsx`, `TodoList.tsx`, `BackgroundTasks.tsx`, and `background-tasks.css`.
-
 use protocol::{ChangedFile, ChangedFileStatus, ContextGroup, ContextModule, SessionOperation, SessionPhase};
 use rune::{Cursor, El, ScrollSpec, col, el, row};
 

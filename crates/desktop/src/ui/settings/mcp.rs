@@ -1,10 +1,3 @@
-//! Settings sub-pages (Models, ProviderEditor, ModelEditor, ProtocolPicker, MCP, Skills,
-//! Instructions) and reusable Dialog / ConfirmDialog shells.
-//!
-//! Mirrors `ManagePages.tsx`, `McpSettings.tsx`, `ProviderEditor.tsx`, `ModelEditor.tsx`,
-//! `ProtocolPicker.tsx`, and `Dialog.tsx`.
-//! Per `docs/decisions.md`, MCP setting cards never display approximate token counts.
-
 use protocol::{McpConnectionState, McpTransportConfig};
 use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
@@ -42,7 +35,6 @@ pub(crate) fn mcp_section_view<S: 'static>(
             }
             McpTransportConfig::Http { url, .. } => ("HTTP", url.clone()),
         };
-        // Per docs/decisions.md: MCP settings cards show tool count only, never approximate tokens.
         let (sl, sc) = match &state.connection {
             McpConnectionState::NotConnected => ("尚未连接".into(), tokens.ink_faint),
             McpConnectionState::Connecting => ("连接中…".into(), tokens.warning),

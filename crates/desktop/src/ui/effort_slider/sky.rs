@@ -1,10 +1,3 @@
-//! Native Rune port of Singularity's animated celestial `EffortSlider`.
-//!
-//! Mirrors `apps/desktop/src/components/EffortSlider.tsx`, `skyArtwork.ts`, and
-//! `apps/desktop/src/styles/model-picker.css` with exact Day/Night gradients, parallax drifting
-//! clouds/mountains, twinkling stars, spherical `MoonSphere` phases, smooth pointer dragging, and
-//! zero-idle-CPU ticking when stationary.
-
 use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 
@@ -192,7 +185,6 @@ pub(super) fn moon_lit_path(illumination: f32) -> Path {
     path.close()
 }
 
-/// Clips a crater disc analytically against the lit terminator (`x >= x_term(y)`).
 pub(super) fn clipped_crater_path(cx: f32, cy: f32, r: f32, illumination: f32) -> Option<Path> {
     let k = 1.0 - 2.0 * clamp01(illumination);
     let bands = 14usize;

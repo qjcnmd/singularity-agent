@@ -250,7 +250,6 @@ proptest! {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        // Dynamically sample real substrings from generated documents so FTS parity is tested beyond static literals.
         for (idx, text) in all_texts.iter().enumerate().take(6) {
             let chars: Vec<char> = text.chars().collect();
             if !chars.is_empty() {
@@ -431,7 +430,6 @@ proptest! {
             all_clearable_ids.push(rid);
         }
 
-        // Final balanced unit containing `tail_sizes.len()` large clearable tool results.
         let tail_calls: Vec<ContentBlock> =
             (0..tail_sizes.len()).map(|i| read_tool_call(&format!("t_{i}"), &format!("t_{i}.rs"))).collect();
         mgr.append_message_with_id(
@@ -527,7 +525,6 @@ proptest! {
                 "unreachable multi-unit overflow must leave the prefix for fallback compaction"
             );
         }
-        // Every overflow-cleared ID must come strictly from the final balanced unit and be ordered by descending size.
         let mut prev_size = usize::MAX;
         for id in &overflow_ids {
             let size = tail_id_to_size.get(id).copied();
@@ -836,7 +833,6 @@ fn session_store_image_data_round_trip() {
     })
     .expect("upload image");
     let image_id = image.attachment.id.clone();
-    // Duplicate image block in the same message exercises INSERT OR IGNORE on composite PK.
     mgr.append_message_with_images(
         "img_msg",
         Message::User {
@@ -859,7 +855,6 @@ fn session_store_image_data_round_trip() {
         Err(SessionError::NotFound(_))
     ));
 
-    // Rewinding with the same attachment records a second entry_images row for the edited branch.
     mgr.rewind_before_message(
         "img_msg",
         "turn_edit".into(),
@@ -883,7 +878,6 @@ fn session_store_image_data_round_trip() {
     assert_eq!(count(by_img, [&sid_str, &image_id]), 2);
     assert_eq!(store.image_data(&sid_str, &image_id).expect("read after rewind"), data_url);
 
-    // Deleting one entry cascades only that entry_images row; deleting the session cascades the rest.
     conn.execute("DELETE FROM entries WHERE id = 'img_msg'", []).expect("delete entry");
     assert_eq!(count(by_img, [&sid_str, &image_id]), 1);
     drop(mgr);
@@ -894,7 +888,6 @@ fn session_store_image_data_round_trip() {
 #[test]
 fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
     let (_tmp, _store, _sid, mut mgr) = open_test_session("idle-200k-skill");
-    // Append a large /skill user prompt block matching the real two-block injection format.
     let skill_block =
         format!("<skill>\nName: demo\nPath: /skills/demo/SKILL.md\n\n{}\n</skill>", "s".repeat(4_000));
     assert_eq!(app_core::skills::parse_injected_skill_name(&skill_block), Some("demo"));
@@ -907,7 +900,6 @@ fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
         None,
     )
     .expect("append user skill");
-    // Append a skill tool call + large result and a read tool call + large result.
     let skill_call = ContentBlock::ToolCall(ModelToolCall {
         tool_call_id: "c_skill".into(),
         tool_name: "skill".into(),
@@ -933,7 +925,6 @@ fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
         None,
     )
     .expect("append old read result");
-    // Append 5 recent tool results so old entries fall outside the recent-5 protection window.
     let recent_calls: Vec<ContentBlock> =
         (0..5).map(|i| read_tool_call(&format!("c_rec_{i}"), &format!("r_{i}.rs"))).collect();
     mgr.append_message_with_id(
@@ -972,10 +963,8 @@ fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
         definition_tokens: None,
     };
 
-    // Far future timestamp ensures the 10-minute idle cold check passes.
     let far_future = "2099-01-01T00:00:00.000Z";
 
-    // Below 200k tokens: idle clearing must NOT trigger.
     mgr.append_message_with_id(
         "a_done_low",
         Message::assistant("done low".to_string(), String::new(), Vec::new(), None),
@@ -988,7 +977,6 @@ fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
         "idle clearing must stay off below 200k context tokens"
     );
 
-    // At >= 200k tokens: idle clearing clears old large read result while preserving skill tool & /skill user block.
     mgr.append_message_with_id(
         "a_done_high",
         Message::assistant("done high".to_string(), String::new(), Vec::new(), None),
@@ -1043,7 +1031,6 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     .expect("commit initial image");
     let entries_before = mgr.data().entries().len();
 
-    // White-box fault injection: reject all subsequent entry inserts via SQLite trigger.
     let db_path = tmp.0.join("home").join("singularity.db");
     let conn = rusqlite::Connection::open(&db_path).expect("open raw db");
     conn.execute_batch(
@@ -1052,7 +1039,6 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     )
     .expect("create trigger");
 
-    // 1. Rewind with a new image fails -> new file removed, old image intact, memory/disk consistent.
     let (edit_img, edit_url) = make_test_png([40, 50, 60, 255], "edit.png");
     let edit_id = edit_img.attachment.id.clone();
     let err = mgr
@@ -1072,7 +1058,6 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     assert_eq!(mgr.data().entries().len(), entries_before);
     assert_eq!(store.open_session(&sid_str).expect("reopen").data().entries().len(), entries_before);
 
-    // 2. Normal append with a new image fails -> no leaked file.
     let (user_img, _) = make_test_png([70, 80, 90, 255], "user.png");
     let user_id = user_img.attachment.id.clone();
     assert!(
@@ -1087,7 +1072,6 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     );
     assert!(!img_dir.join(&user_id).exists(), "uncommitted user image leaked");
 
-    // 3. Drop trigger -> retry succeeds; both old and new images readable.
     conn.execute_batch("DROP TRIGGER refuse_entries;").expect("drop trigger");
     mgr.rewind_before_message(
         "u_old",
@@ -1102,7 +1086,6 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
     assert_eq!(store.image_data(&sid_str, &old_id).expect("old still readable"), old_url);
     assert_eq!(store.image_data(&sid_str, &edit_id).expect("new readable"), edit_url);
 
-    // 4. Second-image staging collision (AlreadyExists) rolls back first new image without touching existing file.
     let (batch_first, _) = make_test_png([130, 140, 150, 255], "b1.png");
     let batch_first_id = batch_first.attachment.id.clone();
     let (batch_second, _) = make_test_png([160, 170, 180, 255], "b2.png");
@@ -1119,7 +1102,6 @@ fn image_staging_cleans_up_on_db_rejection_and_partial_stage_failure() {
         b"pre-existing-sentinel"
     );
 
-    // 5. Normal delete cleans session and directory.
     drop(mgr);
     store.delete(&sid_str).expect("normal delete");
     assert!(!img_dir.exists());
@@ -1132,7 +1114,6 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     let images_root = home.join("sessions").join("images");
     let outputs_root = home.join("sessions").join("outputs");
 
-    // Session 1: both images & outputs staged before commit (live in DB).
     let (img, img_url) = make_test_png([9, 8, 7, 255], "live.png");
     let img_id = img.attachment.id.clone();
     mgr_both
@@ -1151,7 +1132,6 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     std::fs::rename(images_root.join(&sid_both), images_root.join(&stage1)).expect("stage images");
     std::fs::rename(outputs_root.join(&sid_both), outputs_root.join(&stage1)).expect("stage outputs");
 
-    // Session 2: only outputs exists and was staged (live in DB).
     let selection = mgr_both.data().model.clone();
     let sid_out_only = uuid::Uuid::now_v7();
     let sid_out_str = sid_out_only.to_string();
@@ -1162,13 +1142,11 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     let stage2 = format!(".delete-{sid_out_str}-{}", uuid::Uuid::new_v4());
     std::fs::rename(outputs_root.join(&sid_out_str), outputs_root.join(&stage2)).expect("stage s2");
 
-    // Session 3: already deleted in DB, staged dirs left behind (crash after commit before remove_dir_all).
     let deleted_sid = uuid::Uuid::now_v7().to_string();
     let stage_del = format!(".delete-{deleted_sid}-{}", uuid::Uuid::new_v4());
     std::fs::create_dir_all(images_root.join(&stage_del)).expect("create committed staged img");
     std::fs::create_dir_all(outputs_root.join(&stage_del)).expect("create committed staged out");
 
-    // Ambiguous entries: coexisting original+staged, duplicate staged candidates, legacy anonymous name, regular file.
     let sid_coexist = uuid::Uuid::now_v7();
     let sid_coexist_str = sid_coexist.to_string();
     let _mgr_co = store.create(&ws, sid_coexist, selection.clone(), Vec::new()).expect("create s_coexist");
@@ -1189,7 +1167,6 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     let rogue_file = format!(".delete-{deleted_sid}-{}", uuid::Uuid::new_v4());
     std::fs::write(images_root.join(&rogue_file), b"not a dir").expect("rogue file");
 
-    // Run recovery twice to verify idempotence.
     store.recover_staged_deletions();
     store.recover_staged_deletions();
 
@@ -1205,7 +1182,6 @@ fn staged_deletion_recovery_handles_live_deleted_and_ambiguous_states() {
     );
     assert!(!images_root.join(&stage_del).exists() && !outputs_root.join(&stage_del).exists());
 
-    // All ambiguous / unrecognized entries must be preserved untouched.
     assert!(images_root.join(&sid_coexist_str).exists() && images_root.join(&stage_coexist).exists());
     assert!(images_root.join(&dup_a).exists() && images_root.join(&dup_b).exists());
     assert!(images_root.join(&legacy_anon).exists());

@@ -5,9 +5,6 @@ use crate::state::copy::{COMPACTION_RUNNING, COMPACTION_UNFINISHED, SESSION_FAIL
 use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus};
 use crate::state::tool_catalog::{ToolActivityCategory, get_tool_spec, tool_tracks_live_tasks};
 
-/// Strips ANSI CSI/OSC escape sequences so command output stays pure plain text.
-///
-/// Per `docs/decisions.md`, bash output is never ANSI-colored in the UI.
 pub fn plain_command_output(raw: &str) -> String {
     if !raw.contains('\x1b') {
         return raw.to_owned();

@@ -383,13 +383,11 @@ async fn session_cache_lru_eviction_invariants() {
         .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
         .await;
 
-    // Start the busy session first so it is the oldest entry in SessionCache and must not be evicted while running.
     let busy_id = client
         .start_session(&ws, "local", "demo", None, "BUSY_SESSION_PROMPT", vec![], vec![])
         .await;
     server.wait_for_request_count(1).await;
 
-    // Dynamically probe until SessionCache reaches capacity and triggers its first LRU eviction.
     const MAX_CACHE_PROBE: usize = 64;
     let mut idle_ids: Vec<String> = Vec::new();
     let mut evicted_turns_before = Value::Null;
@@ -398,7 +396,6 @@ async fn session_cache_lru_eviction_invariants() {
     let mut after_states = serde_json::Map::new();
     for idx in 0..MAX_CACHE_PROBE {
         if idle_ids.len() >= 2 {
-            // Keep idle[0] MRU before each insert so idle[1] stays the oldest un-refreshed idle candidate.
             let refreshed = client.read_session(&idle_ids[0]).await;
             assert!(
                 refreshed.get("context").is_some_and(|v| !v.is_null()),
@@ -450,7 +447,6 @@ async fn session_cache_lru_eviction_invariants() {
         "retained idle[0] must stay warm in cache"
     );
 
-    // Busy session must remain intact in cache and complete cleanly once unblocked.
     let busy_running = client.read_session(&busy_id).await;
     assert_eq!(
         busy_running.pointer("/runtime/phase").and_then(Value::as_str),
@@ -463,7 +459,6 @@ async fn session_cache_lru_eviction_invariants() {
     let busy_done = client.read_session(&busy_id).await;
     assert!(busy_done.to_string().contains("BUSY_SESSION_ANSWER"));
 
-    // Evicted LRU idle session must reopen cleanly from disk with full history and monotonic revision.
     let evicted_id = &idle_ids[1];
     let reopened = client.read_session(evicted_id).await;
     assert!(
@@ -667,7 +662,6 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
         .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
         .await;
 
-    // 1. Hot-session instructions.save must invalidate PrefixCache & cached view.context immediately.
     let sid = client.start_session(&ws, "local", "demo", None, "turn 1", vec![], vec![]).await;
     assert_eq!(
         client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
@@ -720,8 +714,6 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
         "instructions.save must invalidate cached session.context immediately ({inst_after} <= {inst_before})"
     );
 
-    // Updating maxContextTokens via model.saveProvider must push live context/invalidated + updated contextUsage
-    // without calling session.read first, and model.read must not bump global revision.
     let read_rev_1 = client
         .rpc_ok("model.read", json!({}))
         .await
@@ -778,7 +770,6 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
         "hot session must pick up saved AGENTS.md on the very next turn"
     );
 
-    // 2. mcp.reconnect & mcp.remove must exit the previous MCP child cleanly even while hot session holds PrefixCache.
     let cfg = json!({
         "serverId": "probe", "startupTimeoutSec": 20, "toolTimeoutSec": 20,
         "transport": {

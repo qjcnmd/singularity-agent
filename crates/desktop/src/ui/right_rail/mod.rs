@@ -1,8 +1,3 @@
-//! Right rail floating status panel (G5 porcelain surface).
-//!
-//! Mirrors `RightRail.tsx`, `RunPanel.tsx`, `ContextPanel.tsx`, `ChangesBlock.tsx`,
-//! `TodoProgressPanel.tsx`, `TodoList.tsx`, `BackgroundTasks.tsx`, and `background-tasks.css`.
-
 mod context;
 mod tasks;
 
@@ -72,7 +67,6 @@ pub enum RightRailAction {
     CopyTaskOutput { key: String, text: String },
 }
 
-/// Ephemeral UI state owned by the host for the right rail status panel.
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -127,7 +121,6 @@ impl RightRailUi {
         self.panel_anim.is_visible()
     }
 
-    /// Synchronizes panel open/close spring animation state with desired visibility.
     pub fn sync_open(&mut self, should_open: bool, rm: bool) {
         let want_open = matches!(
             self.panel_anim.phase(),
@@ -138,17 +131,14 @@ impl RightRailUi {
         }
     }
 
-    /// Opens or closes immediately with no transition (used by scene startup).
     pub fn snap_open(&mut self, open: bool) {
         self.panel_anim.snap(open);
     }
 
-    /// Returns `(opacity, dx_px, dy_px, scale)` matching `background-tasks.css:44-49`.
     pub fn panel_motion(&self) -> (f32, f32, f32, f32) {
         self.panel_anim.motion(&RIGHT_RAIL_POPOVER_SPEC)
     }
 
-    /// Advances open/close spring and background task clocks. Returns `false` when idle.
     pub fn tick(&mut self, dt_sec: f32, has_running_bg: bool, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
         let mut active = self.panel_anim.tick(f64::from(dt), &RIGHT_RAIL_POPOVER_SPEC, rm);
@@ -159,7 +149,6 @@ impl RightRailUi {
         active
     }
 
-    /// Convenience wrapper reading running background tasks and active todos directly from [`AppStore`].
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
         let mut active = false;
@@ -170,7 +159,6 @@ impl RightRailUi {
             }
             active = true;
         }
-        // Gate todo cloning and continuous animations when the right rail is closed and settled.
         if !self.is_visible() {
             self.todo_checks.clear();
             return active;
@@ -187,7 +175,6 @@ impl RightRailUi {
         active |= self.todo_pill.tick_with_reduced(f64::from(dt), rm);
         active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), rm);
         let todos = store.active_todos();
-        // A completed row already present on first display should have a full check.
         let previous_len = self.todo_checks.len();
         self.todo_checks.resize(todos.len(), None);
         for (index, (item, check)) in todos.iter().zip(&mut self.todo_checks).enumerate() {
@@ -337,9 +324,6 @@ pub(super) fn resolve_inspector_cwd(store: &AppStore) -> Option<&str> {
         .or(Some(selected))
 }
 
-/// Returns `true` when the right-rail status panel has at least one real section to display.
-/// When `false`, both the header toggle button and the floating panel stay hidden instead of
-/// showing an empty placeholder.
 pub fn has_right_rail_content(store: &AppStore) -> bool {
     if store.active_session_id().is_some() {
         return true;

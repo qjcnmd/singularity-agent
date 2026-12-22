@@ -1,10 +1,3 @@
-//! Native Rune port of Singularity's animated celestial `EffortSlider`.
-//!
-//! Mirrors `apps/desktop/src/components/EffortSlider.tsx`, `skyArtwork.ts`, and
-//! `apps/desktop/src/styles/model-picker.css` with exact Day/Night gradients, parallax drifting
-//! clouds/mountains, twinkling stars, spherical `MoonSphere` phases, smooth pointer dragging, and
-//! zero-idle-CPU ticking when stationary.
-
 mod sky;
 #[cfg(test)]
 mod tests;
@@ -40,7 +33,6 @@ pub(super) const MOON_CENTER: f32 = 12.0;
 pub(super) const MOON_RADIUS: f32 = 10.6;
 pub(super) const MOON_SEGMENTS: usize = 48;
 
-/// Ephemeral animation and gesture state for [`effort_slider`].
 #[derive(Clone, Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -58,7 +50,6 @@ pub struct EffortSliderState {
     drag_origin_x: f32,
     drag_track_width: f32,
     ratio_tween: ScalarTween,
-    /// Animated delta added to base knob scale `1.0` (`0.06` hover, `0.10` press/drag).
     scale_delta_tween: ScalarTween,
     last_label: Option<String>,
     label_anim_start: Option<f64>,
@@ -73,7 +64,6 @@ impl EffortSliderState {
         self.visual_ratio = self.ratio_tween.value;
     }
 
-    /// Synchronizes the slider's target ratio with the selected tier index.
     pub fn sync_target(&mut self, variants_len: usize, selected_index: usize, instant: bool) {
         let target = tier_ratio(variants_len, selected_index);
         if !self.initialized {
@@ -87,7 +77,6 @@ impl EffortSliderState {
         }
     }
 
-    /// Triggers the `effort-appear` header text transition when the active tier label changes.
     pub fn sync_label(&mut self, label: Option<&str>, rm: bool) {
         if self.last_label.as_deref() == label {
             return;
@@ -97,7 +86,6 @@ impl EffortSliderState {
         self.label_anim_start = (had_prev && label.is_some() && !rm).then_some(self.time_sec);
     }
 
-    /// Cancels an active pointer gesture without committing.
     pub fn cancel_drag(&mut self, rm: bool) {
         self.dragging = false;
         self.preview_ratio = None;
@@ -120,9 +108,6 @@ impl EffortSliderState {
         }
     }
 
-    /// Advances active animations and continuous sky drift.
-    ///
-    /// Returns `true` when another frame should be scheduled, or `false` when idle (0 CPU).
     pub fn tick(&mut self, dt_sec: f64, open: bool, sky: ModelPickerSky, is_max: bool, rm: bool) -> bool {
         if !open {
             return false;
@@ -267,7 +252,6 @@ impl EffortSliderState {
     }
 }
 
-/// Renders Singularity's celestial `EffortSlider`, generic over host state `S`.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat view builder parameters; single-use props struct adds boilerplate"

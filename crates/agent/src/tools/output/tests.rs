@@ -48,7 +48,6 @@ fn capture_state_drained_tail_above_96kb_preserves_both_head_and_tail_of_oversiz
     let raw = format!("header1\nheader2\n{huge_body}\nfooter\n");
 
     let mut cap = CaptureState::new(dir.0.clone());
-    // Stream in 4 KiB chunks to mirror real bash pipe ingestion.
     for chunk in raw.as_bytes().chunks(4096) {
         cap.ingest(std::str::from_utf8(chunk).expect("valid utf8"));
     }

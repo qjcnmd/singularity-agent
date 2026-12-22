@@ -1,10 +1,3 @@
-//! Reusable conversation cards: tool cards, command output, edit diffs, turn changes,
-//! interactive question panel, todo checklist, disclosures, copy buttons, and attachments.
-//!
-//! Mirrors `ToolCard.tsx`, `CommandOutput.tsx`, `EditDiff.tsx`, `QuestionPanel.tsx`,
-//! `TodoList.tsx`, `CopyButton.tsx`, `ExpandChevron.tsx`, `Disclosure.tsx`, and `Images.tsx`.
-//! Bash output strips ANSI escapes via `plain_command_output` (per `docs/decisions.md`).
-
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -69,7 +62,6 @@ pub(super) fn ease_in_out_cos(t: f32) -> f32 {
     0.5 - 0.5 * (u * std::f32::consts::PI).cos()
 }
 
-/// Computes `(opacity, scale)` for a typing dot matching `conversation.css:113-116`.
 pub(super) fn typing_breathe_frame(time_sec: f32, delay_sec: f32) -> (f32, f32) {
     let phase = (time_sec - delay_sec).rem_euclid(1.25) / 1.25;
     if phase < 0.4 {
@@ -85,9 +77,6 @@ pub(super) fn typing_breathe_frame(time_sec: f32, delay_sec: f32) -> (f32, f32) 
 
 pub(super) const STEP_DECODE_MAX_DUR_SEC: f32 = 0.58;
 
-/// Computes `(icon_color, text_color, shimmer_gleam, arg_color)` keeping the activity layer clearly
-/// secondary to primary assistant prose. Hovering decisively deepens ink to primary `tokens.ink`
-/// (with zero gray background fill) so interactive rows give crisp visual feedback.
 pub(super) fn step_visual_colors(
     running: bool,
     failed: bool,
@@ -110,7 +99,6 @@ fn visual_units(s: &str, max_chars: usize) -> f32 {
     s.chars().take(max_chars).map(|ch| if ch.is_ascii() { 1.0_f32 } else { 1.75_f32 }).sum()
 }
 
-/// Applies a silky sub-pixel GPU gradient sweep (`0.0 -> 1.0`) from left to right.
 fn apply_subpixel_reveal(el: El, progress: f32, base: Color, gleam: Color, edge_span: f32) -> El {
     if progress <= 0.001 {
         return el.opacity(0.0);
@@ -135,8 +123,6 @@ fn apply_subpixel_reveal(el: El, progress: f32, base: Color, gleam: Color, edge_
     ))
 }
 
-/// Width-stable 60Hz ASCII micro-decode right inside the moving sub-pixel reveal frontier,
-/// avoiding proportional-font horizontal jitter while keeping the tactile decode look.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -179,8 +165,6 @@ pub(super) struct StepTextsRender {
     pub icon_opacity: f32,
 }
 
-/// Renders step `title` and optional `preview` with a buttery native-refresh-rate sub-pixel
-/// left-to-right decode sweep on live entry, seamlessly handing off to shimmer/static text.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat text styling and reveal timing parameters"
@@ -259,7 +243,6 @@ pub(super) fn render_step_texts(
     }
 }
 
-/// Applies a smooth left-to-right gleaming shimmer sweep (`-0.25 -> 1.25`) when `running`.
 pub(super) fn running_shimmer_text_colored(
     el: El,
     running: bool,

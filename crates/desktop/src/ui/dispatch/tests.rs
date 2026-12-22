@@ -185,7 +185,6 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
         a.store.sync.bootstrap.is_some() && matches!(a.store.bootstrap_load, LoadStatus::Idle)
     });
 
-    // 1. Retry on missing session updates error from "original" via real handle_conversation(RetrySession).
     let missing_sid = uuid::Uuid::now_v7().to_string();
     h.app.store.prefs.selected_session_id = Some(missing_sid.clone());
     h.app.store.session_load = LoadStatus::Error("original".into());
@@ -197,7 +196,6 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
     );
     assert!(matches!(&h.app.store.session_load, LoadStatus::Error(msg) if msg != "original"));
 
-    // 2. Create a real persisted session, force error state, recover via RetrySession, verify stream buffering.
     let ws_str = h.ws.to_string_lossy().into_owned();
     h.bridge().add_workspace(ws_str);
     h.drive_until(Duration::from_secs(5), |a| !a.store.workspaces().is_empty());
@@ -227,7 +225,6 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
             && a.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == real_sid)
     });
 
-    // 3. Stale SessionRead from session A after switching to B is rejected.
     let stale_id = h.bridge().next_request_id();
     assert!(!h.app.store.apply_bridge_event(
         BridgeEvent::SessionRead {
@@ -247,7 +244,6 @@ fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
     let sid = uuid::Uuid::now_v7().to_string();
     h.app.store.prefs.selected_session_id = Some(sid.clone());
 
-    // 1. Alternating clicks on header CompactContext and right-rail ConfirmCompact emit only 1 RPC.
     handle_header(&mut h.app, HeaderAction::CompactContext);
     assert!(h.app.store.is_compacting_session(Some(&sid)));
     handle_right_rail(&mut h.app, RightRailAction::ConfirmCompact);
@@ -303,7 +299,6 @@ fn per_session_buffering_derived_from_pending_actions_does_not_block_other_sessi
     app.store.sync.bootstrap = Some(test_bootstrap());
     assert!(app.store.begin_pending(PendingAction::RewindSession("sess-a".into())));
 
-    // While viewing session A, frames buffer; switching to session B lets frames apply immediately.
     app.store.prefs.selected_session_id = Some("sess-a".into());
     let next_rev = app.store.sync.revision + 1;
     assert!(!app.store.apply_stream_frame(StreamEnvelope {
@@ -329,7 +324,6 @@ fn rewind_completions_stay_scoped_across_sessions_reentry_and_same_batch() {
     let sid_b = TEST_SESSION_ID.to_owned();
     app.last_session_id = Some(sid_b.clone());
 
-    // User is editing msg-b in session B, and session B also has a buffered pending text delta.
     app.conversation.editing_message_id = Some("msg-b".into());
     app.conversation.inline_edit = rune::TextEdit::new("draft for B");
     app.conversation.inline_edit_request_seq = Some(20);
@@ -363,7 +357,6 @@ fn rewind_completions_stay_scoped_across_sessions_reentry_and_same_batch() {
         },
     });
 
-    // Session A's failed AND successful rewinds arrive in the SAME batch before sync_after_state_change.
     let mut read_a = test_session_read();
     read_a.history.summary.thread_id = "sess-a".into();
     app.store.apply_bridge_event(
@@ -394,7 +387,6 @@ fn rewind_completions_stay_scoped_across_sessions_reentry_and_same_batch() {
     assert_eq!(app.conversation.inline_edit_error, None);
     assert_eq!(app.conversation.inline_edit_request_seq, Some(20));
 
-    // Older seq=19 for the same message must not close seq=20.
     app.store.apply_bridge_event(
         BridgeEvent::SessionRewound {
             session_id: sid_b.clone(),
@@ -409,7 +401,6 @@ fn rewind_completions_stay_scoped_across_sessions_reentry_and_same_batch() {
     assert_eq!(app.conversation.editing_message_id.as_deref(), Some("msg-b"));
     assert_eq!(app.conversation.inline_edit_request_seq, Some(20));
 
-    // Same-batch: A fails and B (matching seq=20) succeeds -> Vec preserves B's completion.
     app.store.apply_bridge_event(
         BridgeEvent::SessionRewound {
             session_id: "sess-a".into(),
@@ -455,7 +446,6 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
         .unwrap()
         .push(sum_b);
 
-    // 1. Start on B, click search hit for A (unloaded), then switch back to B before A loads.
     h.app.store.prefs.selected_session_id = Some(sid_b.clone());
     h.app.store.sync.session = None;
     handle_sidebar(
@@ -470,7 +460,6 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     handle_sidebar(&mut h.app, SidebarAction::SelectSession(sid_b));
     assert_eq!(h.app.pending_branch_switch, None);
 
-    // Later normally selecting A and loading it must NOT trigger the old branch switch.
     handle_sidebar(&mut h.app, SidebarAction::SelectSession(sid_a.clone()));
     h.drive_until(Duration::from_secs(2), |a| !a.store.session_load.is_loading());
     h.app.store.apply_session_read_ok(test_session_read());
@@ -478,7 +467,6 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     sync_after_state_change(&mut h.app);
     assert!(!h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a.clone())));
 
-    // 2. Clicking search hit on ALREADY loaded A executes switch_branch once immediately.
     handle_sidebar(
         &mut h.app,
         SidebarAction::OpenSearchHit {
@@ -495,7 +483,6 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
     let mut h = IsolatedAppHarness::seeded("d5-discover");
     h.app.store.settings_modal_open = true;
 
-    // 1. Real bridge discover against unreachable 127.0.0.1:1, then user edits provider_id.
     handle_settings(&mut h.app, SettingsAction::OpenNewProvider);
     h.app.settings.provider_editor.as_mut().unwrap().base_url = rune::TextEdit::new("http://127.0.0.1:1/v1");
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
@@ -516,7 +503,6 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
     assert!(!h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
     assert_eq!(h.app.settings.provider_editor.as_ref().unwrap().failure, None);
 
-    // 2. Switching protocol invalidates stale Ok(models).
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
     let seq2 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
     handle_settings(&mut h.app, SettingsAction::SetProviderProtocol(ProviderApiProtocol::Responses));
@@ -533,7 +519,6 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
     sync_after_state_change(&mut h.app);
     assert_eq!(h.app.settings.discovered_models, None);
 
-    // 3. Closing settings invalidates an in-flight discovery so it never pops up later.
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
     let seq3 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
     handle_settings(&mut h.app, SettingsAction::Close);
@@ -556,7 +541,6 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     seed_test_store(&mut app.store);
     app.store.settings_modal_open = true;
 
-    // 1. MCP A completion must not close MCP B editor.
     app.settings.mcp_editor = Some(McpFormState::new_blank());
     app.settings.mcp_editor.as_mut().unwrap().server_id = rune::TextEdit::new("mcp-b");
     app.store.apply_bridge_event(
@@ -571,7 +555,6 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     sync_after_state_change(&mut app);
     assert!(app.settings.mcp_editor.is_some(), "MCP A completion must not close MCP B editor");
 
-    // 2. Instructions saving survives unrelated state sync.
     app.store.instructions.insert(
         None,
         TextDocument {
@@ -586,7 +569,6 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         "sync_instruction_draft must not prematurely clear instructions saving state"
     );
 
-    // 3. Concurrent saves for different targets (global vs project) must NOT drop earlier target's reply.
     let seq_global = app.store.begin_save_instructions(None);
     let seq_proj = app.store.begin_save_instructions(Some("D:/proj"));
     assert!(seq_proj > seq_global);
@@ -604,7 +586,6 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     ));
     assert_eq!(app.store.instructions.get(&None).map(|d| d.content.as_str()), Some("global-updated"));
 
-    // Same-target older seq IS still dropped.
     let seq_global_2 = app.store.begin_save_instructions(None);
     assert!(seq_global_2 > seq_global);
     assert!(!app.store.apply_bridge_event(
@@ -629,7 +610,6 @@ fn session_image_loading_caps_working_set_at_32_and_stays_idle() {
     h.app.last_session_id = Some(sid.clone());
     seed_session_images(&mut h.app, 60, false);
 
-    // Marking 40 images simultaneously visible (> 32 cache cap) caps working set at 32 with 0 steady-state work.
     for i in 20..60usize {
         handle_conversation(
             &mut h.app,
@@ -685,7 +665,6 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     seed_session_images(&mut h.app, 2, true);
     let dummy_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
 
-    // 1. Duplicate slot visibility: hiding one slot of img-01 while another stays visible keeps it demanded.
     for (slot, vis) in [("m-img-01:0", true), ("m-img-dup:0", true), ("m-img-01:0", false)] {
         handle_conversation(
             &mut h.app,
@@ -699,7 +678,6 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     }
     assert!(h.app.images.visible_image_slots.iter().any(|(_, _, iid)| iid == "img-01"));
 
-    // 2. Corrupt image decode failure stops infinite retries until explicit OpenImage.
     let bad_draft_key = ImageDecodeKey::DraftThumb(1);
     h.app.images.pending_decode_keys.insert(bad_draft_key.clone());
     assert!(h.app.store.apply_bridge_event(
@@ -771,7 +749,6 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     assert!(!h.app.images.failed_decode_keys.contains(&img00_inline));
     assert!(h.app.image_lightbox.is_some());
 
-    // 3. Late read/decode after session deletion must NOT repopulate caches.
     h.app.store.sync.bootstrap.as_mut().unwrap().sessions_by_workspace.clear();
     assert!(!h.app.store.apply_bridge_event(
         BridgeEvent::SessionImageRead {

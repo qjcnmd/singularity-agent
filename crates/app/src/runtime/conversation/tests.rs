@@ -104,7 +104,6 @@ async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
         StreamEvent::TurnEvent { payload, .. } if matches!(payload.event, TurnEvent::ContextLoaded { .. })
     ));
 
-    // Invalidate PrefixCache + view (matching SessionCommand::InvalidatePrefix).
     prefix_cache.invalidate();
     actor.invalidate_context_view();
     assert!(actor.view.context.is_none());
@@ -114,12 +113,10 @@ async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
         StreamEvent::TurnEvent { payload, .. } if matches!(payload.event, TurnEvent::ContextInvalidated)
     ));
 
-    // A stale in-flight ContextLoaded from gen0 must be silently dropped and not overwrite invalidated UI state.
     actor.on_event(AgentEvent::ContextLoaded { generation: gen0, context: v1 });
     assert!(actor.view.context.is_none(), "stale ContextLoaded must not repopulate invalidated view");
     assert!(rx.try_recv().is_err(), "stale ContextLoaded must not emit a stream event");
 
-    // Fresh generation succeeds and publishes the new context.
     let gen1 = prefix_cache.generation();
     assert_ne!(gen0, gen1);
     let v2 = vec![sample_module("v2")];

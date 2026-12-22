@@ -25,7 +25,6 @@ const ACTIVE_CHAIN_BRANCH_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, 
      SELECT e.id, e.parent_id, e.seq, e.edit_origin_id FROM chain JOIN entries e ON e.id = chain.parent_id WHERE e.session_id = ?1
  ) SELECT id, seq, edit_origin_id FROM chain";
 
-/// Opens and shares the workbench's SQLite database and session attachment location.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     db: Arc<Mutex<Connection>>,
@@ -200,7 +199,6 @@ impl SessionStore {
         result
     }
 
-    /// Reconciles staged deletion directories left behind by an interrupted `delete`.
     /// Must only run after the exclusive data-directory lock is acquired and before serving requests.
     pub fn recover_staged_deletions(&self) {
         for category in super::ATTACHMENT_CATEGORIES {
@@ -657,7 +655,6 @@ pub(super) fn load_entries_and_branches(
     let mut branches = HashMap::new();
     let mut entries = Vec::new();
     if !has_edits {
-        // Sequential scan over session_entries when unedited; verify the parent chain matches the CTE.
         let mut linear = txn.prepare_cached(
             "SELECT parent_id, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq",
         )?;
@@ -683,7 +680,6 @@ pub(super) fn load_entries_and_branches(
             record_branch_row(txn, id, row, &mut edits_by_origin, &mut branches)?;
         }
     }
-    // Walking leaf -> parent_id visits rows in strictly descending seq order.
     entries.reverse();
     Ok((entries, branches))
 }

@@ -181,8 +181,6 @@ async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
     let (_tmp, full_reg, ctx) = make_env("admission-parity");
     std::fs::write(ctx.cwd.join("sample.rs"), "fn main() {}\n").expect("write sample");
 
-    // 1. With glob enabled: tools.glob is exposed, callable, and invalid args return argument error (not unknown tool).
-    // Disallowed tools (code_exec, ask_user_question, todo, skill) are neither exposed nor callable via __invoke_tool.
     let probe = r#"
         const exposed = Object.keys(tools).sort();
         const globResult = await tools.glob({ pattern: "*.rs" });
@@ -210,7 +208,6 @@ async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
         exec.content()
     );
 
-    // 2. When glob is NOT enabled in outer registry, it is neither on tools.* nor callable via __invoke_tool.
     let mut no_glob = ToolRegistrySnapshot::default();
     for tool in [
         BuiltinToolName::Bash,
@@ -323,9 +320,6 @@ async fn detached_inner_write_completes_before_code_exec_returns() {
     let (exec, _) = run_script(&reg, &ctx, code, None).await;
     assert!(!exec.is_error(), "expected success, got: {}", exec.content());
     assert!(exec.content().contains("returned-early"), "got: {}", exec.content());
-    // Wait-for-drain means either the write finished cleanly or was cancelled before mutating,
-    // and in either case no background task is still running after execute() returns.
-    // Let's also verify a long bash task fired via Promise.race is cancelled & drained cleanly.
     let code_race = r#"
         await Promise.race([
             tools.bash({ command: "sleep 30" }),
@@ -478,7 +472,6 @@ async fn inner_concurrency_gate_prevents_write_starvation_and_preserves_order() 
         .await
         .expect("read1 acquires");
 
-    // Disjoint path write must proceed in parallel with read("a").
     let disjoint = tokio::time::timeout(
         std::time::Duration::from_millis(80),
         gate.acquire(ToolConcurrency::PathWrite("b".into()), &signal),
@@ -488,7 +481,6 @@ async fn inner_concurrency_gate_prevents_write_starvation_and_preserves_order() 
     .expect("disjoint permit");
     drop(disjoint);
 
-    // Queue write("a"), then read("a"); later read must wait behind queued write.
     let gate_w = Arc::clone(&gate);
     let sig_w = signal.clone();
     let writer = tokio::spawn(async move {
@@ -509,7 +501,6 @@ async fn inner_concurrency_gate_prevents_write_starvation_and_preserves_order() 
     drop(jumped);
     assert!(!read2_jumped, "later read2 must NOT cut in line ahead of waiting write");
 
-    // Cancel a queued GlobalBarrier waiter and verify a subsequent waiter behind it wakes cleanly.
     let barrier_cancel = CancellationToken::new();
     let gate_b = Arc::clone(&gate);
     let sig_b = barrier_cancel.clone();
@@ -543,7 +534,6 @@ async fn inner_concurrency_gate_prevents_write_starvation_and_preserves_order() 
 async fn js_cpu_budget_kills_infinite_loop_including_with_detached_io_without_penalizing_awaited_io() {
     let (_tmp, reg, ctx) = make_env("cpu-budget");
 
-    // (a) Pure JS infinite loop hits CPU budget well before 5s wall-clock timeout.
     let started = Instant::now();
     let (exec_loop, _) = run_script_full(&reg, &ctx, "while (true) {}", None, Some(5_000), 250).await;
     assert!(exec_loop.is_error(), "infinite loop must error");
@@ -554,7 +544,6 @@ async fn js_cpu_budget_kills_infinite_loop_including_with_detached_io_without_pe
     );
     assert!(started.elapsed().as_secs() < 2, "took {:?}", started.elapsed());
 
-    // (b) Detached bash I/O does NOT hide an infinite JS loop.
     let started = Instant::now();
     let (exec_detached, _) = run_script_full(
         &reg,
@@ -573,7 +562,6 @@ async fn js_cpu_budget_kills_infinite_loop_including_with_detached_io_without_pe
     );
     assert!(started.elapsed().as_secs() < 3, "took {:?}", started.elapsed());
 
-    // (b2) Infinite loop AFTER awaiting a host tool and in a detached async branch must both hit JS CPU budget.
     std::fs::write(ctx.cwd.join("seed.txt"), "seed").expect("write seed.txt");
     let started = Instant::now();
     let (exec_after_await, _) = run_script_full(
@@ -611,7 +599,6 @@ async fn js_cpu_budget_kills_infinite_loop_including_with_detached_io_without_pe
     );
     assert!(started.elapsed().as_secs() < 3, "took {:?}", started.elapsed());
 
-    // (c) Awaited bash I/O totaling >250ms wall clock succeeds without draining JS CPU budget.
     let (exec_io, _) = run_script_full(
         &reg,
         &ctx,
@@ -664,7 +651,6 @@ async fn oversized_json_return_uses_structured_compaction_preserving_all_branche
     }
     assert_eq!(parsed["url"], "https://example.com/keep/me/verbatim");
 
-    // Also verify Pass 3 (multi-step wide object reaching keep_ends=2 + existing "__omitted__" key) & Pass 1 no-growth.
     let code_wide = r#"
         const wide = { __omitted__: "real-user-value", short121: "a".repeat(121) };
         for (let i = 0; i < 600; i++) {

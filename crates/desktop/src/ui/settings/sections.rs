@@ -1,9 +1,3 @@
-//! Settings modal (`860 x 630`, `184px` left sidebar) with Appearance, Models,
-//! Web Search, Instructions, Skills, and MCP tabs.
-//!
-//! Mirrors `Settings.tsx` and `settings.css`. Sub-pages, provider/model editors,
-//! protocol picker, and reusable dialogs live in `settings_tabs.rs`.
-
 use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
 use rune_kit::{Kit, TextInput};
@@ -29,7 +23,6 @@ use super::{
     fast_anim, field_col, has_pending_model_mutation, lbl, primary_button, settings_card, text_btn,
 };
 
-/// Renders the centered Settings modal over a dimmed scrim, including nested confirmation/editor dialogs.
 pub fn settings_modal_view<S: 'static>(
     store: &AppStore,
     theme: &CachedTheme,

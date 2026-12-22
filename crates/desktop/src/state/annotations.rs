@@ -57,9 +57,6 @@ pub enum AnnotationJumpTarget {
     Sent { message_id: String, quote: String },
 }
 
-/// Captures a trimmed character-offset annotation anchor from plain message text.
-///
-/// Offsets are Unicode scalar (`char`) indices, matching UTF-8 safety for Chinese & emoji text.
 pub fn capture_text_annotation(
     message_id: &str,
     full_text: &str,
@@ -91,7 +88,6 @@ pub fn capture_text_annotation(
     Some(DraftAnnotation::new(message_id, quote, "", start_offset, end_offset, prefix, suffix))
 }
 
-/// Resolves an annotation anchor back to `(start_char, end_char)` in `full_text`.
 pub fn resolve_annotation_char_range(
     full_text: &str,
     quote: &str,

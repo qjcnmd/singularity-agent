@@ -1,5 +1,3 @@
-//! Root native Rune desktop shell assembling all 13 ported UI modules and `AppStore`/`Bridge`.
-
 pub mod activity_icons;
 pub mod annotations;
 pub mod composer;
@@ -99,7 +97,6 @@ pub struct CachedTheme {
     pub markdown_style: rune_kit::markdown::MarkdownStyle,
 }
 
-/// Stable 64-bit FNV-1a content hash for compact image cache keys (avoids keying maps on 27 MB data URLs).
 pub fn image_content_hash(data_url: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (data_url.len() as u64);
     for &b in data_url.as_bytes() {
@@ -242,7 +239,6 @@ impl DesktopApp {
         if needs_rebuild {
             let mut tokens =
                 ThemeTokens::with_font_size(key.dark, key.accent, self.store.prefs.message_font_size);
-            // Rune skips backdrop blur when the OS disables transparency.
             if key.reduced_transparency {
                 tokens.glass_bg = tokens.glass_bg.alpha(1.0);
                 tokens.porcelain_bg = tokens.porcelain_bg.alpha(1.0);
@@ -446,7 +442,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             .child(main_stage),
     );
 
-    // Always anchor FilePanel as a right-edge overlay drawer below the unified titlebar.
     let file_panel_overlay = win_size.0 < 960.0;
     let clamped_fp_w = if file_panel_overlay {
         app.store.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
@@ -571,7 +566,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 .w(span)
                 .center()
                 .pin(Some(left), None, None, Some(bottom))
-                // Transform the composed menu so glyphs keep their final raster size.
                 .origin(0.5, 1.0)
                 .transform_matrix([scale, 0.0, 0.0, scale, 0.0, dy])
                 .opacity(alpha)

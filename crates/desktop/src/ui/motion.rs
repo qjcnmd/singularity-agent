@@ -1,7 +1,3 @@
-//! Shared CSS-matched interactive motion primitives for the native Rune desktop UI.
-//!
-//! All timers return `false` from `tick()` once settled so Rune draws zero idle frames at rest.
-
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -93,7 +89,6 @@ fn smooth_lut() -> &'static SpringLut {
     LUT.get_or_init(|| build_spring_lut(SPRING_SMOOTH_PRESET.0, SPRING_SMOOTH_PRESET.1))
 }
 
-/// Clamps frame delta seconds to `0.0..=0.25` (treating NaN/negative values as `0.0`).
 #[inline]
 pub(crate) fn clamp_dt(dt_sec: f64) -> f64 {
     if dt_sec.is_finite() && dt_sec > 0.0 {
@@ -103,7 +98,6 @@ pub(crate) fn clamp_dt(dt_sec: f64) -> f64 {
     }
 }
 
-/// Clamps frame delta seconds (`f32`) to `0.0..=0.25`.
 #[inline]
 pub(crate) fn clamp_dt_f32(dt_sec: f32) -> f32 {
     if dt_sec.is_finite() && dt_sec > 0.0 {
@@ -113,7 +107,6 @@ pub(crate) fn clamp_dt_f32(dt_sec: f32) -> f32 {
     }
 }
 
-/// Evaluates CSS `cubic-bezier(x1, y1, x2, y2)` y-value at progress `t` via bisection.
 pub(crate) fn ease_cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
     if t <= 0.0 {
         return 0.0;
@@ -133,17 +126,14 @@ pub(crate) fn ease_cubic_bezier_y(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) ->
     bez(0.5 * (lo + hi), y1, y2)
 }
 
-/// Critically-damped `--spring` (`damping: 1, response: 0.38`) matching `apps/desktop/src/motion.ts`.
 pub fn ease_spring(p: f64) -> f32 {
     sample_lut(pop_lut(), p)
 }
 
-/// Critically-damped `--smooth` (`damping: 1, response: 0.32`) matching `apps/desktop/src/motion.ts`.
 pub fn ease_smooth(p: f64) -> f32 {
     sample_lut(smooth_lut(), p)
 }
 
-/// `--ease-out`: `cubic-bezier(0.23, 1, 0.32, 1)`.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -152,7 +142,6 @@ pub fn ease_out(p: f64) -> f32 {
     ease_cubic_bezier_y(0.23, 1.0, 0.32, 1.0, p.clamp(0.0, 1.0)) as f32
 }
 
-/// CSS `ease-in-out`: `cubic-bezier(0.42, 0, 0.58, 1)`.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -161,7 +150,6 @@ pub fn ease_css_in_out(p: f64) -> f32 {
     ease_cubic_bezier_y(0.42, 0.0, 0.58, 1.0, p.clamp(0.0, 1.0)) as f32
 }
 
-/// Drawer/panel ease-out: `cubic-bezier(0.22, 1, 0.36, 1)`.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -170,7 +158,6 @@ pub fn ease_drawer(p: f64) -> f32 {
     ease_cubic_bezier_y(0.22, 1.0, 0.36, 1.0, p.clamp(0.0, 1.0)) as f32
 }
 
-/// Disclosures (~300ms critically-damped feel, matching `--disclosure-duration`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -179,7 +166,6 @@ pub fn disclosure_anim() -> Anim {
     Curve::tween_proportional(DUR_DISCLOSURE as f32, Easing::cubic(0.23, 1.0, 0.32, 1.0))
 }
 
-/// Rotating chevrons and calm transitions matching `--smooth` (`~500ms` spring duration).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -188,7 +174,6 @@ pub fn smooth_anim() -> Anim {
     Curve::tween_proportional((smooth_lut().duration * 0.6) as f32, Easing::cubic(0.23, 1.0, 0.32, 1.0))
 }
 
-/// Fast hover scale (`140ms cubic-bezier(0.23, 1, 0.32, 1)`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -197,12 +182,10 @@ pub fn fast_anim() -> Anim {
     Curve::tween_proportional(DUR_FAST as f32, Easing::cubic(0.23, 1.0, 0.32, 1.0))
 }
 
-/// Context capsule chevron overshoot (`220ms cubic-bezier(0.22, 1.14, 0.36, 1)`).
 pub fn capsule_chevron_anim() -> Anim {
     Curve::tween_proportional(0.22, Easing::cubic(0.22, 1.14, 0.36, 1.0))
 }
 
-/// Right-rail chevron (`180ms cubic-bezier(0.22, 1, 0.36, 1)`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -211,7 +194,6 @@ pub fn panel_chevron_anim() -> Anim {
     Curve::tween_proportional(DUR_FADE as f32, Easing::cubic(0.22, 1.0, 0.36, 1.0))
 }
 
-/// Todo list fold (`340ms cubic-bezier(0.22, 1, 0.36, 1)`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -220,7 +202,6 @@ pub fn todo_fold_anim() -> Anim {
     Curve::tween_proportional(DUR_TODO_FOLD as f32, Easing::cubic(0.22, 1.0, 0.36, 1.0))
 }
 
-/// Progress & context usage meters (`420ms cubic-bezier(0.22, 1, 0.36, 1)`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -229,7 +210,6 @@ pub fn bar_anim() -> Anim {
     Curve::tween_proportional(DUR_BAR as f32, Easing::cubic(0.22, 1.0, 0.36, 1.0))
 }
 
-/// Progressive 2-segment Lucide checkmark stroke (`progress` in `0.0..=1.0`).
 pub fn draw_check_shape(progress: f32, size: f32, stroke_w: f32, color: Color) -> Shape {
     let p = progress.clamp(0.0, 1.0);
     if p <= 0.01 {
@@ -254,7 +234,6 @@ pub fn draw_check_shape(progress: f32, size: f32, stroke_w: f32, color: Color) -
     Shape::new().stroke_path(&path, stroke_w, rune::shape::LineCap::Round, color)
 }
 
-/// Animation lifecycle shared by floating popovers and overlay panels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PopoverPhase {
     #[default]
@@ -264,7 +243,6 @@ pub enum PopoverPhase {
     Closing,
 }
 
-/// Per-popover open/close durations, cubic-bezier curves, and transform offsets.
 #[derive(Clone, Copy, Debug)]
 pub struct PopoverSpec {
     pub open_alpha_dur: f64,
@@ -283,7 +261,6 @@ pub struct PopoverSpec {
     pub close_scale: f32,
 }
 
-/// Shared open/close animation controller for floating popovers and overlay panels.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PopoverAnim {
     phase: PopoverPhase,
@@ -353,7 +330,6 @@ impl PopoverAnim {
         true
     }
 
-    /// Returns `(opacity, dx_px, dy_px, scale)`.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -391,7 +367,6 @@ impl PopoverAnim {
     }
 }
 
-/// Open/close drawer tween (`ease_drawer`) shared by sidebar collapse and file-panel slide.
 #[derive(Clone, Copy, Debug)]
 pub struct DrawerTween {
     last_state: Option<bool>,
@@ -489,7 +464,6 @@ impl DrawerTween {
     }
 }
 
-/// Deadline-backed flag that auto-clears without continuous 60fps polling.
 #[derive(Debug, Clone)]
 pub struct TimedFlag<T> {
     value: Option<T>,
@@ -560,7 +534,6 @@ pub(crate) fn next_expiry_delay(deadlines: &[Option<f64>], clock_sec: f64) -> Op
         .map(Duration::from_secs_f64)
 }
 
-/// Vertically gliding selection pill mirroring `SelectionSlider.tsx`.
 #[derive(Debug, Clone)]
 pub struct SlidingPill {
     from_y: f32,
@@ -636,7 +609,6 @@ impl SlidingPill {
     }
 }
 
-/// One-shot enter animation timer (`0.0 -> 1.0`) that returns `false` once settled.
 #[derive(Debug, Clone)]
 pub struct EnterAnim {
     elapsed: f64,
@@ -689,7 +661,6 @@ impl EnterAnim {
     }
 }
 
-/// `modal-pop`: opacity `0->1`, scale `0.96->1`, translateY `12->0`. Returns `el` untouched at rest.
 pub fn apply_modal_enter(el: El, progress: f32) -> El {
     if progress >= 1.0 {
         return el;
@@ -700,7 +671,6 @@ pub fn apply_modal_enter(el: El, progress: f32) -> El {
         .opacity(e)
 }
 
-/// Lift the sent message from the bottom right and settle after a short overshoot.
 pub fn apply_bubble_enter(el: El, progress: f32) -> El {
     if progress >= 1.0 {
         return el;
@@ -713,7 +683,6 @@ pub fn apply_bubble_enter(el: El, progress: f32) -> El {
         .opacity((progress * 5.0).min(1.0))
 }
 
-/// `pane-enter`: opacity `0->1`, translateY `dy->0`. Returns `el` untouched at rest.
 pub fn apply_slide_y_enter(el: El, progress: f32, dy: f32) -> El {
     if progress >= 1.0 {
         return el;
@@ -722,7 +691,6 @@ pub fn apply_slide_y_enter(el: El, progress: f32, dy: f32) -> El {
     el.transform_matrix([1.0, 0.0, 0.0, 1.0, 0.0, dy * (1.0 - e)]).opacity(e)
 }
 
-/// `slide-in-x`: opacity `0->1`, translateX `dx->0`. Returns `el` untouched at rest.
 pub fn apply_slide_x_enter(el: El, progress: f32, dx: f32) -> El {
     if progress >= 1.0 {
         return el;
@@ -731,7 +699,6 @@ pub fn apply_slide_x_enter(el: El, progress: f32, dx: f32) -> El {
     el.transform_matrix([1.0, 0.0, 0.0, 1.0, dx * (1.0 - e), 0.0]).opacity(e)
 }
 
-/// `menu-enter`: opacity `0->1`, scale `0.96->1` from top-left. Returns `el` untouched at rest.
 pub fn apply_menu_enter(el: El, progress: f32) -> El {
     if progress >= 1.0 {
         return el;
@@ -740,7 +707,6 @@ pub fn apply_menu_enter(el: El, progress: f32) -> El {
     el.origin(0.0, 0.0).scale(0.96 + 0.04 * e).opacity(e)
 }
 
-/// Computes `backdrop` opacity factor from modal enter progress (`0..=DUR_BACKDROP`).
 pub fn backdrop_alpha(modal_progress: f32) -> f32 {
     if modal_progress >= 1.0 {
         return 1.0;

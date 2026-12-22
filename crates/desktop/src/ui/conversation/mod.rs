@@ -1,8 +1,3 @@
-//! Primary Singularity conversation stream view with rich Markdown, Shiki, RaTeX, Mermaid,
-//! activity disclosures, tool/diff/question cards, cross-block selection, and scroll-to-latest.
-//!
-//! Mirrors `Conversation.tsx`, `TimelineItem.tsx`, `MarkdownBody.tsx`, and `conversation.css`.
-
 mod activity;
 mod assistant;
 mod cards;
@@ -62,7 +57,6 @@ pub(super) const USER_PREVIEW_LINE_COUNT: usize = 8;
 
 pub(super) type ConvCb<S> = Rc<dyn Fn(&mut S, ConversationAction)>;
 
-/// Ephemeral UI state owned by the conversation stream view.
 #[derive(Debug)]
 pub struct ConversationUi {
     pub expanded_keys: BTreeSet<String>,
@@ -143,7 +137,6 @@ impl Default for ConversationUi {
 }
 
 impl ConversationUi {
-    /// Clears expired copy checkmark (1.2s) flag without continuous polling.
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
         self.copied_key.clear_expired(clock_sec)
     }
@@ -156,7 +149,6 @@ impl ConversationUi {
         self.step_first_seen.get(key).map(|&seen| self.step_decode_clock - seen)
     }
 
-    /// Advances typing dots / running shimmer and enter animations ONLY while active.
     pub fn tick(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt_f32 = clamp_dt_f32(dt_sec);
         let dt_f64 = f64::from(dt_f32);
@@ -166,8 +158,6 @@ impl ConversationUi {
         animating |= self.question_enter.tick_with_reduced(dt_f64, rm);
         animating |= self.question_step_enter.tick_with_reduced(dt_f64, rm);
 
-        // Track newly appearing sessions, user bubbles, and question cards/steps only once the
-        // target session has actually loaded so async history switches never replay decode animations.
         let active_sid = store.sync.session.as_ref().map(|s| s.summary.thread_id.as_str());
         let timeline_rev = store.timeline_revision();
         let session_changed = self.seen_session_id.as_deref() != active_sid;
@@ -363,9 +353,6 @@ pub enum ConversationAction {
     Annotation(AnnotationsAction),
 }
 
-/// Applies pure local UI transitions for [`ConversationAction`].
-/// Host shell handles RPC actions (`OpenExternalUrl`, `SwitchBranch`, `SubmitEditMessage`,
-/// `RetrySession`, `Question(Submit)`).
 pub fn apply_conversation_action(
     store: &mut AppStore,
     ui: &mut ConversationUi,
@@ -477,7 +464,6 @@ pub(super) fn empty_question_draft(req: &PendingQuestion) -> QuestionDraft {
     }
 }
 
-/// Applies question interaction state and returns `Some(answers)` when ready to submit RPC.
 pub fn apply_question_event(
     store: &mut AppStore,
     ui: &mut ConversationUi,
@@ -593,7 +579,6 @@ pub fn apply_question_event(
     }
 }
 
-/// Renders Singularity's main scrollable conversation stream with cross-block selection support.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat top-level conversation view entry parameters"
@@ -637,8 +622,6 @@ pub fn conversation_view<S: 'static>(
         inline_lens: &inline_lens,
     };
 
-    // Per-assistant-message selection_group scopes annotation capture strictly to finished
-    // non-error assistant replies while leaving user/thinking/tool text selectable for Ctrl+C.
     let mut doc = col()
         .key(format!("conversation-doc-{session_id}"))
         .w_full()

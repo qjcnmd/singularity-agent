@@ -410,9 +410,6 @@ impl ToolRegistrySnapshot {
             .collect()
     }
 
-    /// Returns canonical names of all tools enabled in this snapshot.
-    /// For `code_exec`, the sandbox runs against a pre-filtered `script_snapshot()`, so JS exposure
-    /// and `__invoke_tool` execution automatically share the exact same admission set.
     pub(super) fn enabled_tool_names(&self) -> Vec<&'static str> {
         BuiltinToolName::ALL
             .iter()

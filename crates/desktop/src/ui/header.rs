@@ -1,6 +1,3 @@
-//! Native Rune port of Singularity's top conversation header (`app.tsx`, `HeaderActions.tsx`,
-//! `shell.css`, `background-tasks.css`).
-
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
@@ -18,10 +15,8 @@ use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 
 const RAIL_WIDTH: f32 = 24.0;
 const RAIL_HEIGHT: f32 = 2.0;
-/// Minimum visible rounded pill width for non-zero context usage so `1%` never renders as a ragged sliver.
 const MIN_NONZERO_FILL_WIDTH: f32 = 4.0;
 
-/// Ephemeral UI state owned by the host for the conversation header bar.
 #[derive(Clone, Debug)]
 pub struct HeaderUi {
     pub menu_open: bool,
@@ -59,7 +54,6 @@ impl HeaderUi {
     }
 }
 
-/// Every user interaction emitted by the conversation header and its actions menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderAction {
     ToggleStatusPanel,
@@ -72,8 +66,6 @@ pub enum HeaderAction {
     HoverStatusPill(bool),
 }
 
-/// Renders the 48pt conversation header bar with active session title, workspace tag, and
-/// context usage and status panel toggle.
 pub fn header_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -108,7 +100,6 @@ pub fn header_view<S: 'static>(
         let file_panel_visible = !store.file_tabs.tabs.is_empty() && !store.file_panel_hidden;
         let inspector_open = !file_panel_visible && store.prefs.background_open;
         let button = status_panel_button(store, tokens, ui, inspector_open, on_action);
-        // Reserve the toggle's header space while it sits above the panel backdrop.
         let session = store.sync.session.as_ref();
         let has_meter = session.is_some_and(|s| s.runtime.context_usage.is_some())
             || running_task_count(&store.sync.live_sessions, store.active_session_id()) > 0;
@@ -129,7 +120,6 @@ pub fn header_view<S: 'static>(
         .children(actions)
 }
 
-/// Floating header actions popover menu (render at window root when `ui.menu_open` is true).
 pub fn header_actions_menu<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,

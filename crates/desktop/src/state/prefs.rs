@@ -304,7 +304,6 @@ fn parse_viewport_anchor(value: &Value) -> Option<ViewportAnchor> {
     }
 }
 
-/// Deterministic `Instant`-driven debounce state machine for `app.savePrefs`.
 #[derive(Debug, Default)]
 pub struct PrefsDebouncer {
     due_at: Option<Instant>,

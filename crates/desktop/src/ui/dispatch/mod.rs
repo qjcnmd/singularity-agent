@@ -1,5 +1,3 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 mod composer;
 mod images;
 mod panels;
@@ -37,8 +35,6 @@ use super::{
 pub use images::ImageCacheUi;
 use images::{ensure_images_loaded, sync_active_draft_thumbnails, sync_decoded_images};
 
-/// Synchronizes ephemeral UI controls (composer draft text, settings fields, candidate lists)
-// after bootstrap, session switch, rewind, or failed submit restore.
 pub use composer::{
     handle_annotations, handle_composer, handle_conversation, handle_diagram, handle_model_picker,
 };
@@ -206,7 +202,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.right_rail.compact_done_timer = 1.4;
         app.right_rail.compact_confirming = false;
     }
-    // Sync non-optimistic sidebar dialogs (close only when RPC succeeded).
     sync_dialog(
         &mut app.rename_dialog,
         &app.store,
@@ -304,12 +299,10 @@ pub(super) fn workspace_changes_version(app: &DesktopApp, ws: &str) -> String {
     format!("{phase}:{fact_count}:{mutating}:{bg_sig}")
 }
 
-/// Revalidates context preview in place for the active workspace without flickering capsules.
 pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
     app.store.refresh_context_preview(app.bridge.as_ref());
 }
 
-/// Triggers a full resync (`Ctrl+R`, per `docs/decisions.md:17`).
 pub fn resync_all(app: &mut DesktopApp) {
     app.store.workspace_changes.clear(None);
     app.store.changes_version_by_ws.clear();
@@ -330,7 +323,6 @@ pub fn resync_all(app: &mut DesktopApp) {
     ensure_data_loaded(app);
 }
 
-/// Retries reading the currently selected session and clears per-session image decode failures.
 pub(super) fn retry_active_session(app: &mut DesktopApp) {
     if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
         app.images.clear_session_failures(&sid);
@@ -340,8 +332,6 @@ pub(super) fn retry_active_session(app: &mut DesktopApp) {
     }
 }
 
-/// Ensures active tabs/panels lazily fetch missing backend data (changed files, diffs, files,
-/// skills, MCP servers, instructions, context preview, session context, and image thumbnails).
 pub fn ensure_data_loaded(app: &mut DesktopApp) {
     if app.bridge.is_none() {
         return;
@@ -382,7 +372,6 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
                 }
             }
             if let Some(path) = focus_path {
-                // Consume one-shot focus_path so collapsing the file later never re-expands it.
                 if let Some(FileTab::Changes { focus_path: fp, .. }) = app.store.file_tabs.active_tab_mut() {
                     *fp = None;
                 }

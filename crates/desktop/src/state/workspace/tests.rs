@@ -57,7 +57,6 @@ fn store_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_s
     assert!(cache.store_diff("C:/repo", "readme.md", diff_seq, sample.clone()));
     assert!(cache.cached_diff("C:/repo", "readme.md").is_some());
 
-    // Newer per-path diff accepted; older out-of-order diff for the same path rejected.
     let newer_seq = cache.begin_request();
     let older_seq = diff_seq;
     let newer = SessionFileDiffResult {
@@ -80,7 +79,6 @@ fn unicode_case_folding_paths_and_platform_case_sensitivity() {
     assert_eq!(display_path("C:/İ/src/lib.rs", "C:/İ", None), "src/lib.rs");
     assert_eq!(display_path("C:/Users/İ/proj/a.rs", "C:/other", Some("C:/Users/İ")), "~/proj/a.rs");
     assert_eq!(display_path("C:/Users/İ", "C:/other", Some("C:/Users/İ")), "~");
-    // Boundary check: C:/repo-extra must NOT match C:/repo.
     assert_eq!(workspace_relative_path("C:/repo-extra/a.rs", "C:/repo"), None);
 
     let id_upper = resolve_tab_id("/tmp/README.md", "/tmp", None);

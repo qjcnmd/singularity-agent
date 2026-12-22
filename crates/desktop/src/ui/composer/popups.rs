@@ -1,6 +1,3 @@
-//! Native Rune port of Singularity's bottom composer (`Composer.tsx`, `ContextCapsules.tsx`,
-//! `composer.css`, `annotations.css`, `images.css`).
-
 use std::collections::BTreeMap;
 
 use protocol::{ImageUpload, SkillCatalog, SkillMetadata};

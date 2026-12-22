@@ -77,7 +77,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     );
     tasks_ref.set(Arc::downgrade(&tasks)).expect("set tasks weak ref");
 
-    // 1. Normal exit from backgrounded command (yield_time_ms = 0).
     let exit_exec = Box::pin(tasks.execute(
         BashCommand::Run(RunCommand {
             command: "echo bash_done".into(),
@@ -108,7 +107,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(matches!(state, BackgroundTaskState::Exited { exit_code: 0, .. }), "got {state:?}");
     assert!(!busy);
 
-    // 2. Explicit stop of a running background command.
     let stop_exec = Box::pin(tasks.execute(
         BashCommand::Run(RunCommand {
             command: "sleep 30".into(),
@@ -137,7 +135,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(matches!(state, BackgroundTaskState::Stopped { .. }), "got {state:?}");
     assert!(!busy);
 
-    // 3. Guard drop / failure transition.
     let drop_id = uuid::Uuid::now_v7().to_string();
     tasks.simulate_guard_drop(BackgroundTask {
         task_id: drop_id.clone(),
@@ -162,7 +159,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(!busy);
     assert!(!tasks.is_busy());
 
-    // 4. Foreground command exceeding spill threshold works under single-thread #[tokio::test] (no block_in_place panic).
     let spill_exec = Box::pin(tasks.execute(
         BashCommand::Run(RunCommand {
             command: "yes 0123456789abcdef0123456789abcdef | head -n 1000".into(),
@@ -257,7 +253,6 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     let spill_dir = TempDir::new("bash-oversized-edge-spill");
     let pad = format!("# {}\n", "p".repeat(INLINE_COMMAND_MAX_BYTES));
 
-    // 1. Near-4096B inline command works cleanly
     let inline_cmd = format!("x='{}'; printf 'INLINE_LEN=%d\\n' ${{#x}}", "a".repeat(4000));
     assert!(inline_cmd.len() <= 4096);
     let (exec, outcome, snap) =
@@ -265,7 +260,6 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     assert!(matches!(outcome, Outcome::Exited(0)) && !exec.is_error());
     assert!(snap.text.contains("INLINE_LEN=4000"));
 
-    // 2. Oversized CRLF heredoc + non-zero exit code 7
     #[cfg(windows)]
     let crlf_cmd = format!("{pad}cat <<'EOF'\r\nalpha\r\nbeta\r\nEOF\r\nexit 7\r\n");
     #[cfg(not(windows))]
@@ -276,14 +270,12 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     assert!(snap.text.contains("alpha") && snap.text.contains("beta"));
     assert_no_leftover_scripts(&spill_dir.0);
 
-    // 3. Oversized timeout cleanup
     let timeout_cmd = format!("{pad}sleep 5\n");
     let (exec, outcome, _) =
         Box::pin(run_cmd(timeout_cmd, &work_dir.0, &spill_dir.0, Some(300), CancellationToken::new())).await;
     assert!(matches!(outcome, Outcome::Failed(_)) && exec.is_error());
     assert_no_leftover_scripts(&spill_dir.0);
 
-    // 4. Oversized cancellation cleanup
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
@@ -385,7 +377,6 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
         }),
     );
 
-    // White-box fault injection: reject only task-2's notification insert so task-1 commits while task-2 rolls back.
     let conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open raw db");
     conn.execute_batch(
         "CREATE TRIGGER reject_task2_notif BEFORE INSERT ON entries \
@@ -408,7 +399,6 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
         "task-2 terminal state and notification must both roll back"
     );
 
-    // Drop trigger and retry: only task-2 reconciles, no duplicate for task-1.
     conn.execute_batch("DROP TRIGGER reject_task2_notif;").expect("drop trigger");
     tasks.reconcile_interrupted().await.expect("retry reconciles task-2");
     assert_eq!(*updates.lock().expect("updates lock"), vec!["task-1".to_string(), "task-2".to_string()]);

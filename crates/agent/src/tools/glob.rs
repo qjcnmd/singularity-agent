@@ -174,8 +174,6 @@ pub(super) struct WalkOptions {
     pub(super) include_hidden: bool,
 }
 
-/// Visits the regular files under `root` that `glob` accepts on parallel walker threads until cancelled or stopped,
-/// respecting ignore files and skipping `.git` and hidden entries unless opted in or targeted by the glob.
 pub(super) fn walk_files<'s, V>(
     root: &'s Path,
     glob: Option<&'s CompiledGlob>,
@@ -243,7 +241,6 @@ pub(super) fn walk_files<'s, V>(
         });
 }
 
-/// Claims one of `max` result slots and raises `stop` once the last one is taken.
 pub(super) fn claim_slot(claimed: &AtomicUsize, stop: &AtomicBool, max: usize) -> bool {
     let previous = claimed.fetch_add(1, Ordering::Relaxed);
     if previous + 1 >= max {

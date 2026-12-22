@@ -1,10 +1,3 @@
-//! Reusable conversation cards: tool cards, command output, edit diffs, turn changes,
-//! interactive question panel, todo checklist, disclosures, copy buttons, and attachments.
-//!
-//! Mirrors `ToolCard.tsx`, `CommandOutput.tsx`, `EditDiff.tsx`, `QuestionPanel.tsx`,
-//! `TodoList.tsx`, `CopyButton.tsx`, `ExpandChevron.tsx`, `Disclosure.tsx`, and `Images.tsx`.
-//! Bash output strips ANSI escapes via `plain_command_output` (per `docs/decisions.md`).
-
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -141,8 +134,6 @@ pub(super) fn tool_card_view<S: 'static>(
     let is_running = shown.status == ToolStatus::Running;
     let is_failed = shown.status == ToolStatus::Failed;
     let has_images = result.is_some_and(|r| !r.images.is_empty());
-    // Text file reads open directly in the File Panel (no inline code dump or expand chevron);
-    // failed reads and directory listings (no `read_source`) remain expandable.
     let direct_open_path = if spec.is_some_and(|s| s.openable_file)
         && !is_failed
         && !has_images

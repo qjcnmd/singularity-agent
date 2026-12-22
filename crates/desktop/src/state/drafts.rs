@@ -99,7 +99,6 @@ impl DraftStore {
         DraftWrite::Remove { session_keys }
     }
 
-    /// Clears `session_key` if unchanged, or removes only unchanged submitted annotations.
     pub fn clear_if_unchanged(
         &mut self,
         session_key: &str,
@@ -409,14 +408,11 @@ pub enum InputTriggerKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputTrigger {
     pub kind: InputTriggerKind,
-    /// Byte start offset of the trigger marker (`/` or `@`).
     pub start: usize,
-    /// Byte end offset (the caret position).
     pub end: usize,
     pub query: String,
 }
 
-/// Finds an active `/skill` or `@file` trigger immediately before `caret_byte`.
 pub fn input_trigger(text: &str, caret_byte: usize) -> Option<InputTrigger> {
     let before = text.get(..caret_byte)?;
     for (byte_idx, ch) in before.char_indices().rev() {

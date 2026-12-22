@@ -1,8 +1,3 @@
-//! Singularity design tokens, sRGB color mixing, kit/markdown styling, and frosted glass shells.
-//!
-//! Mirrors `apps/desktop/src/styles/*.css`, `bubbleColors.ts`, and `motion.ts` so every native
-//! Rune view reads from one source of truth.
-
 mod palettes;
 
 pub use palettes::{build_kit, build_markdown_style, build_syntax_theme};
@@ -11,22 +6,14 @@ use rune::color::{extended_srgb_decode, extended_srgb_encode};
 use rune::{BackdropBlur, Color, Easing, El, Shadow, Spring, col};
 use serde::{Deserialize, Serialize};
 
-// ---------------------------------------------------------------------------
-// Motion, radius, layout, and typography constants (motion.ts + tokens.css)
-// ---------------------------------------------------------------------------
-
-/// `popPreset = { damping: 1, response: 0.38 }` from `motion.ts`.
 pub const SPRING_POP: Spring = Spring::new(0.38, 0.0);
-/// `smoothPreset = { damping: 1, response: 0.32 }` from `motion.ts`.
 pub const SPRING_SMOOTH: Spring = Spring::new(0.32, 0.0);
-/// `--disclosure-duration` = 60% of smooth response from `motion.ts`.
 pub const SPRING_DISCLOSURE: Spring = Spring::new(0.192, 0.0);
 
 pub const DUR_FAST: f32 = 0.14;
 pub const DUR_SMOOTH: f32 = 0.22;
 pub const DUR_SPRING: f32 = 0.24;
 
-/// `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`.
 pub const EASE_OUT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
 
 pub const RADIUS_SM: f32 = 6.0;
@@ -51,10 +38,6 @@ pub const SETTINGS_SIDEBAR_WIDTH: f32 = 184.0;
 pub const FONT_SIZE_MESSAGE: f32 = 14.0;
 pub const FONT_SIZE_BLOCK: f32 = 13.0;
 pub const FONT_SIZE_META: f32 = 12.0;
-
-// ---------------------------------------------------------------------------
-// Accent palette (apps/desktop/src/bubbleColors.ts)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -181,16 +164,10 @@ impl AccentId {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Color & shadow helpers
-// ---------------------------------------------------------------------------
-
 pub fn hex(s: &str) -> Color {
     rune::color::hex(s).unwrap_or(Color::BLACK)
 }
 
-/// Premultiplied sRGB interpolation matching CSS Color 4 `color-mix(in srgb, a <weight_a*100>%, b)`.
-///
 /// `rune::Color` stores linear sRGB with straight alpha, so mixing directly via `Color::mix`
 /// would interpolate in linear light instead of CSS's sRGB space.
 pub fn color_mix_srgb(a: Color, b: Color, weight_a: f32) -> Color {
@@ -237,10 +214,6 @@ pub fn apply_shadows(mut el: El, shadows: &[Shadow]) -> El {
     }
     el
 }
-
-// ---------------------------------------------------------------------------
-// Complete theme token bundle
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct ThemeShadows {
@@ -326,7 +299,6 @@ pub struct ThemeTokens {
     pub dark: bool,
     pub accent_id: AccentId,
 
-    // Surfaces
     pub canvas: Color,
     pub sidebar: Color,
     pub surface_muted: Color,
@@ -338,10 +310,8 @@ pub struct ThemeTokens {
     pub button_hover: Color,
     pub surface_hover: Color,
     pub selected: Color,
-    /// G5 porcelain (light) / neutral obsidian (dark) status panel surface.
     pub porcelain_bg: Color,
 
-    // Ink hierarchy
     pub ink: Color,
     pub message_ink: Color,
     pub ink_soft: Color,
@@ -351,7 +321,6 @@ pub struct ThemeTokens {
     pub step_gleam: Color,
     pub ink_on_accent: Color,
 
-    // Lines & translucent fills
     pub line: Color,
     pub line_strong: Color,
     pub card_border: Color,
@@ -361,7 +330,6 @@ pub struct ThemeTokens {
     pub scrollbar_thumb: Color,
     pub scrollbar_thumb_hover: Color,
 
-    // Accent & derived tints
     pub accent: Color,
     pub accent_ink: Color,
     pub accent_soft: Color,
@@ -370,7 +338,6 @@ pub struct ThemeTokens {
     pub user_bubble_bg: Color,
     pub user_bubble_ink: Color,
 
-    // Semantic status colors
     pub warning: Color,
     pub danger: Color,
     pub danger_ink: Color,
@@ -379,7 +346,6 @@ pub struct ThemeTokens {
     pub panel_sage: Color,
     pub panel_warn: Color,
 
-    // Diff colors
     pub diff_added_ink: Color,
     pub diff_deleted_ink: Color,
     pub diff_added_bg: Color,
@@ -387,12 +353,10 @@ pub struct ThemeTokens {
     pub diff_added_bar: Color,
     pub diff_deleted_bar: Color,
 
-    // Annotation highlight tints
     pub annotation_bg: Color,
     pub annotation_active_bg: Color,
     pub annotation_flash_bg: Color,
 
-    // Glass & overlay chrome
     pub glass_bg: Color,
     pub glass_border: Color,
     pub glass_hover: Color,
@@ -402,7 +366,6 @@ pub struct ThemeTokens {
 
     pub shadows: ThemeShadows,
 
-    // Dynamic typography derived from user preference (tokens.css:17-19)
     pub message_font_size: f32,
     pub block_font_size: f32,
     pub meta_font_size: f32,
@@ -532,10 +495,6 @@ impl ThemeTokens {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Frosted glass & porcelain card shells
-// ---------------------------------------------------------------------------
-
 /// Separates outer `box_shadow` + `backdrop_blur` from inner `clip_rounded` + `fill` + inset
 /// highlights + `border`, matching Rune's `glass-panel` layering so shadows and clips never
 /// interfere with backdrop sampling or child rendering.
@@ -563,8 +522,6 @@ fn frosted_shell(
     apply_shadows(col().radius(radius).continuous_corners().backdrop_blur(blur), outer_shadows).child(inner)
 }
 
-/// iOS-style frosted glass shell matching `.sg-card` in `model-picker.css`
-/// (`backdrop-filter: blur(24px) saturate(185%)`).
 pub fn glass_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -> El {
     frosted_shell(
         radius,
@@ -577,8 +534,6 @@ pub fn glass_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -
     )
 }
 
-/// G5 frosted porcelain (light) / neutral obsidian (dark) status panel matching `.inspector-panel`
-/// in `background-tasks.css` (`backdrop-filter: blur(22px) saturate(135%)`).
 pub fn porcelain_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -> El {
     frosted_shell(
         radius,
@@ -590,7 +545,3 @@ pub fn porcelain_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: E
         content,
     )
 }
-
-// ---------------------------------------------------------------------------
-// rune-kit & Markdown style builders
-// ---------------------------------------------------------------------------

@@ -329,7 +329,6 @@ macro_rules! rpc_methods {
     };
 }
 
-/// Non-blocking typed facade over `app::EmbeddedServer` feeding the Rune render loop.
 pub struct Bridge {
     runtime: Option<Runtime>,
     server: Arc<app::EmbeddedServer>,
@@ -340,11 +339,6 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// Connects to `SINGULARITY_HOME` (or `~/.singularity`) with zero fake-data fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns Tokio runtime, lock, directory, or SQLite initialization failures.
     pub fn start(interactive_ui: bool, waker: Option<Waker>) -> Result<Self, String> {
         Self::start_with(waker, || app::EmbeddedServer::start(interactive_ui))
     }
@@ -390,7 +384,6 @@ impl Bridge {
         &self.queue
     }
 
-    /// Non-blocking drain of all completed RPC results and queued stream events.
     pub fn poll(&self) -> Vec<BridgeEvent> {
         self.queue.drain()
     }
@@ -573,7 +566,6 @@ impl Bridge {
         }
     }
 
-    /// Runs strict ordered shutdown: stop accepting -> server shutdown -> drain pump.
     pub fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;

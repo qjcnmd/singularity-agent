@@ -155,9 +155,6 @@ pub fn build_timeline(turns: &[ThreadTurn], runtime: Option<&SessionRuntime>) ->
         });
     }
 
-    // Pending `ask_user_question` stays inline as a normal running tool row inside its
-    // `ActivityGroup`, while the interactive prompt docks in the bottom composer slot.
-
     if !runtime.pending_messages.is_empty() {
         let saved: BTreeSet<String> = raw
             .iter()

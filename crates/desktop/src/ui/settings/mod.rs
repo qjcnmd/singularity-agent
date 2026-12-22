@@ -1,9 +1,3 @@
-//! Settings modal (`860 x 630`, `184px` left sidebar) with Appearance, Models,
-//! Web Search, Instructions, Skills, and MCP tabs.
-//!
-//! Mirrors `Settings.tsx` and `settings.css`. Sub-pages, provider/model editors,
-//! protocol picker, and reusable dialogs live in `settings_tabs.rs`.
-
 mod mcp;
 mod models;
 mod sections;
@@ -170,7 +164,6 @@ impl ProviderFormState {
         self.discovery.as_ref().map(|d| d.seq)
     }
 
-    /// Computes a non-reversible fingerprint of discovery inputs without copying plaintext secrets.
     pub fn current_discover_fingerprint(&self) -> DiscoverFingerprint {
         DiscoverFingerprint {
             provider_id: self.provider_id.text.trim().to_owned(),
@@ -352,7 +345,6 @@ pub enum SettingsAction {
     SaveInstructions,
 }
 
-/// Ephemeral UI state owned by the host for the Settings modal and nested editors/dialogs.
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -379,7 +371,6 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
-    /// In-flight web-search save `(seq, key_hash_at_submit)`.
     pub web_search_saving: Option<(u64, u64)>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
@@ -570,7 +561,6 @@ pub(crate) fn format_model_summary(m: &ModelConfigurationInput) -> String {
     parts.join(" · ")
 }
 
-// Shared compact primitives reused by `settings_tabs.rs`.
 pub(crate) fn field_col(label: &'static str, control: El, tokens: &ThemeTokens) -> El {
     col()
         .w_full()

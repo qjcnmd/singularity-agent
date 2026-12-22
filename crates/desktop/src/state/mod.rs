@@ -115,7 +115,6 @@ pub struct SubmissionState {
     pub blocked_reason: Option<&'static str>,
 }
 
-/// Complete single-source-of-truth frontend state store for the native Rune desktop app.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat independent UI/sync flags on store root"
@@ -479,7 +478,6 @@ impl AppStore {
     }
 
     pub fn apply_stream_frame(&mut self, frame: StreamEnvelope) -> bool {
-        // Per architecture.md & sync.ts: freeze stream consumption while bootstrap failed.
         if self.bootstrap_load.is_error() {
             return false;
         }
@@ -539,7 +537,6 @@ impl AppStore {
     }
 
     fn reduce_and_prune(&mut self, frame: StreamEnvelope) -> bool {
-        // Snapshot removed workspace session IDs before AppChanged drops them from bootstrap.
         if let StreamEvent::AppChanged { ref payload } = frame.event
             && let Some(prev) = self.sync.bootstrap.as_ref()
         {

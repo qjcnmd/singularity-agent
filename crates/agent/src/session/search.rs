@@ -91,7 +91,6 @@ fn fold(text: &str) -> Cow<'_, str> {
     }) {
         return Cow::Borrowed(text);
     }
-    // Lowercase each character independently so a substring folds like the same text in a document.
     Cow::Owned(text.chars().flat_map(char::to_lowercase).collect())
 }
 

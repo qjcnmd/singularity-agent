@@ -402,7 +402,6 @@ pub(crate) fn input_tokens(
         latest_reply_usage(session, transcript, cleared)
         && (provider, model) == identity
     {
-        // Provider usage anchors the actual input; rebase only the heuristic definitions delta, then add tail.
         let calibrated_usage = match recorded_definition_tokens {
             Some(recorded) if definition_tokens >= recorded => {
                 usage_total.saturating_add(definition_tokens - recorded)

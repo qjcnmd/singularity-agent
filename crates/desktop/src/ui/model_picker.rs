@@ -1,10 +1,3 @@
-//! Native Rune port of Singularity's frosted-glass `ModelPicker` popover and trigger pill.
-//!
-//! Mirrors `apps/desktop/src/components/ModelPicker.tsx` and
-//! `apps/desktop/src/styles/model-picker.css` with hover-follow glass highlighting, celestial-echo
-//! sliding selection pill across all 4 `theme × sky` combinations, grouped scrollable model list,
-//! keyboard navigation, and embedded [`effort_slider`].
-
 use protocol::{ModelSelection, RedactedModelCatalog};
 use rune::{Color, Cursor, El, Key, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -28,7 +21,6 @@ const PILL_RADIUS: f32 = 9.0;
 const ROW_HEIGHT: f32 = 29.0;
 const ROW_GAP: f32 = 1.0;
 const GROUP_TITLE_HEIGHT: f32 = 19.0;
-// `model-picker.css`: `.sg-group + .sg-group { margin-top: 7px; padding-top: 5px; border-top: 1px solid ... }`
 const GROUP_DIVIDER_GAP: f32 = 13.0;
 
 const DUR_HOVER_MOVE: f64 = 0.15;
@@ -52,7 +44,6 @@ const MODEL_PICKER_POPOVER_SPEC: PopoverSpec = PopoverSpec {
     close_scale: 0.97,
 };
 
-/// Semantic actions emitted by [`model_picker_popover`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelPickerAction {
     SelectModel { provider_id: String, model_id: String },
@@ -62,7 +53,6 @@ pub enum ModelPickerAction {
     OpenSettingsModels,
 }
 
-/// Ephemeral UI & animation state owned by the host for [`model_picker_popover`].
 #[derive(Clone, Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -89,7 +79,6 @@ impl ModelPickerUi {
         self.popover_anim.is_visible()
     }
 
-    /// Opens or closes the popover with CSS-matching open/close transitions.
     pub fn set_open(&mut self, open: bool, rm: bool) {
         if self.open == open {
             return;
@@ -108,14 +97,12 @@ impl ModelPickerUi {
         }
     }
 
-    /// Opens immediately at settled opacity (used for headless scene captures).
     pub fn snap_open(&mut self) {
         self.open = true;
         self.pending_scroll_selected = true;
         self.popover_anim.snap(true);
     }
 
-    /// Returns `(opacity, dy_px, scale)` matching `model-picker.css`.
     pub fn popover_motion(&self) -> (f32, f32, f32) {
         let (opacity, _, dy, scale) = self.popover_anim.motion(&MODEL_PICKER_POPOVER_SPEC);
         (opacity, dy, scale)
@@ -143,7 +130,6 @@ impl ModelPickerUi {
         }
     }
 
-    /// Synchronizes the sliding celestial-echo selection pill with the active model choice.
     pub fn sync_chosen(
         &mut self,
         provider_id: Option<&str>,
@@ -176,9 +162,6 @@ impl ModelPickerUi {
         }
     }
 
-    /// Advances popover open/close, pill animations, and embedded [`EffortSliderState`].
-    ///
-    /// Returns `false` when closed or completely idle so Rune schedules zero unnecessary frames.
     pub fn tick(&mut self, dt_sec: f64, sky: ModelPickerSky, is_max_effort: bool, rm: bool) -> bool {
         if !self.popover_anim.is_visible() {
             return false;
@@ -314,7 +297,6 @@ fn chosen_pill_el(sky: ModelPickerSky, dark: bool, width: f32, y: f32) -> El {
     )
 }
 
-/// Renders Singularity's frosted-glass `ModelPicker` popover, generic over host state `S`.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
@@ -595,7 +577,6 @@ pub fn model_picker_popover<S: 'static>(
         .child(glass_card(RADIUS_MODAL, tokens.dark, tokens, menu).w_full())
 }
 
-/// Flat option index and selection pill offset in the grouped list.
 pub(super) fn selected_model_row(
     catalog: Option<&RedactedModelCatalog>,
     selection: Option<&ModelSelection>,

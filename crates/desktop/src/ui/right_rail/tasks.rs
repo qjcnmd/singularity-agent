@@ -1,8 +1,3 @@
-//! Right rail floating status panel (G5 porcelain surface).
-//!
-//! Mirrors `RightRail.tsx`, `RunPanel.tsx`, `ContextPanel.tsx`, `ChangesBlock.tsx`,
-//! `TodoProgressPanel.tsx`, `TodoList.tsx`, `BackgroundTasks.tsx`, and `background-tasks.css`.
-
 use protocol::VisibleBackgroundTask;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, TextStyle, col, el, row, text};
 
@@ -74,7 +69,6 @@ pub(super) fn todo_section<S: 'static>(
             .child(lbl(ratio_txt, 11.0, 400.0, 12.0, tokens.ink_faint))
     };
 
-    // 8px rounded accent progress bar with sheen sweep when moving.
     let trough = trough_color(tokens);
     let fill_w = if ratio > 0.0 {
         (RAIL_INNER_W * ratio).min(RAIL_INNER_W)
@@ -153,7 +147,6 @@ pub(super) fn todo_section<S: 'static>(
         } else {
             tokens.ink_soft
         };
-        // `TodoProgressPanel.tsx`: render checkmark only on completed rows (no hollow circles).
         let slot = el().size(12.0, 12.0).center().children(done.then(|| {
             el().size(10.5, 10.5).shape(crate::ui::motion::draw_check_shape(
                 ui.todo_checks

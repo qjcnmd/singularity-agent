@@ -65,7 +65,6 @@ impl<K: Ord + Clone, V> LruMap<K, V> {
     }
 }
 
-/// UI-owned decoded image pixel caches, viewport visibility tracking, and decode deduplication.
 #[derive(Default)]
 pub struct ImageCacheUi {
     pub(crate) session_pixels: LruMap<(String, String), Pixels>,
@@ -282,7 +281,6 @@ fn collect_demanded_session_images(app: &DesktopApp, sid: &str) -> Vec<String> {
 }
 
 pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
-    // Decode draft image thumbnails off the UI thread (keyed by compact content hash).
     let draft_images: Vec<String> =
         app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
     for data_url in draft_images {
@@ -295,11 +293,9 @@ pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
         app.images.queue_decode(app.bridge.as_ref(), decode_key, data_url, 256, false);
     }
 
-    // Fetch & decode only demanded (visible or initial bounded prefetch) images in the active session.
     let active_sid = app.store.sync.session.as_ref().map(|s| s.summary.thread_id.clone());
     if let Some(sid) = active_sid {
         let demanded_ids = collect_demanded_session_images(app, &sid);
-        // Protect currently demanded cached entries from eviction by touching them first.
         for img_id in &demanded_ids {
             let img_key = (sid.clone(), img_id.clone());
             if app.images.session_pixels.contains_key(&img_key) {
@@ -345,7 +341,6 @@ pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
         }
     }
 
-    // If an open session-image lightbox just received its data_url, trigger crisp 1600px decode.
     if let Some(lb) = app.image_lightbox.as_ref()
         && let ImageDecodeKey::SessionLightbox { ref session_id, ref image_id } = lb.key
         && !app.images.lightbox_pixels.contains_key(&lb.key)

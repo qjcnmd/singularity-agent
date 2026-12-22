@@ -1,7 +1,3 @@
-//! Multi-tab file viewer and unified/split git diff panel.
-//!
-//! Mirrors `FilePanel.tsx`, `DocumentView.tsx`, `EditDiff.tsx`, `files.css`, and `edit-diff.css`.
-
 mod diff;
 #[cfg(test)]
 mod tests;
@@ -55,7 +51,6 @@ pub enum FilePanelAction {
     RetryDiff { cwd: String, path: String },
 }
 
-/// Ephemeral UI state owned by the host for the multi-tab file and diff panel.
 #[derive(Debug, Clone)]
 pub struct FilePanelUi {
     pub expanded_diff_files: BTreeSet<String>,

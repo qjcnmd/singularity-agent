@@ -12,8 +12,6 @@ pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Single source of truth for file extensions accepted as image uploads.
-/// Matches the 5 formats accepted by `InputImage::prepare` (PNG, JPEG, WebP, GIF, BMP).
 pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
     if extension.eq_ignore_ascii_case("png") {
         Some("image/png")
@@ -158,8 +156,6 @@ impl InputImage {
     }
 }
 
-/// Owns newly created session image files until the matching SQLite transaction commits.
-/// Any early return drops this guard and removes only the files created in this operation.
 pub(crate) struct StagedImages {
     paths: Vec<PathBuf>,
 }

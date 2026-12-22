@@ -114,7 +114,6 @@ impl AppStore {
                 true
             }
             BridgeEvent::SessionContextInspected { request_id, result } => {
-                // Successful inspections deliver modules separately via ContextLoaded.
                 if let Err(err) = result
                     && let Some(session) = self.sync.session.as_mut()
                     && session.context == SessionContext::Loading(request_id)
