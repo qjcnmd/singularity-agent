@@ -19,7 +19,7 @@ use crate::state::sync::selected_session_phase;
 use crate::state::workspace::workspace_key;
 use crate::theme::{CONVERSATION_MAX_WIDTH, FONT_SIZE_MESSAGE, RADIUS_COMPOSER, ThemeTokens, shadow};
 
-use super::motion::{PopoverAnim, PopoverSpec, clamp_dt, ease_cubic_bezier_y};
+use super::motion::{PopoverAnim, PopoverSpec, clamp_dt};
 use super::primitives::{icon_button, up_down_chevron};
 
 pub use capsules::capsule_popover_view;
@@ -31,12 +31,11 @@ use popups::{
 
 pub(super) const CANDIDATE_ROW_HEIGHT: f32 = 33.0;
 pub(super) const CANDIDATE_MAX_HEIGHT: f32 = 240.0;
-pub(super) const DUR_CHECKBOX_SCALE: f64 = 0.180;
 const CAPSULE_POPOVER_SPEC: PopoverSpec = PopoverSpec {
     open_alpha_dur: 0.180,
     open_transform_dur: 0.230,
     open_alpha_bezier: [0.0, 0.0, 0.58, 1.0],
-    open_transform_bezier: [0.22, 1.14, 0.36, 1.0],
+    open_transform_bezier: [0.22, 1.0, 0.36, 1.0],
     open_dx: 0.0,
     open_dy: 8.0,
     open_scale: 0.94,
@@ -64,13 +63,12 @@ pub struct ComposerUi {
     pub suggestions_open: bool,
     pub suggestion_index: usize,
     pub annotations_expanded: bool,
+    pub hovered_module: Option<String>,
+    pub hovered_capsule: Option<CapsulePopover>,
     pub open_capsule: Option<CapsulePopover>,
     pub capsule_visible_kind: Option<CapsulePopover>,
     capsule_anim: PopoverAnim,
-    pub capsule_time_sec: f64,
     pub capsule_rects: Vec<(CapsulePopover, [f32; 4])>,
-    pub capsule_popover_size: Option<[f32; 2]>,
-    pub capsule_toggle_anim: BTreeMap<String, (f64, bool)>,
     pub model_trigger_rect: Option<[f32; 4]>,
     pub skill_candidates: Vec<SkillMetadata>,
     pub file_candidates: Vec<String>,
@@ -88,13 +86,12 @@ impl Default for ComposerUi {
             suggestions_open: true,
             suggestion_index: 0,
             annotations_expanded: false,
+            hovered_module: None,
+            hovered_capsule: None,
             open_capsule: None,
             capsule_visible_kind: None,
             capsule_anim: PopoverAnim::default(),
-            capsule_time_sec: 0.0,
             capsule_rects: Vec::new(),
-            capsule_popover_size: None,
-            capsule_toggle_anim: BTreeMap::new(),
             model_trigger_rect: None,
             skill_candidates: Vec::new(),
             file_candidates: Vec::new(),
@@ -116,11 +113,11 @@ impl ComposerUi {
         if self.open_capsule == next {
             return;
         }
+        self.hovered_module = None;
         self.open_capsule = next;
         match next {
             Some(kind) => {
                 self.capsule_visible_kind = Some(kind);
-                self.capsule_popover_size = None;
                 self.capsule_anim.set_open(true, rm);
             }
             None => {
@@ -145,34 +142,9 @@ impl ComposerUi {
         self.capsule_rects.iter().find(|(k, _)| *k == kind).map(|(_, r)| *r)
     }
 
-    pub fn record_capsule_toggle(&mut self, module_id: &str, now_on: bool, rm: bool) {
-        if !rm {
-            self.capsule_toggle_anim.insert(module_id.to_owned(), (self.capsule_time_sec, now_on));
-        }
-    }
-
-    /// Returns `(opacity, dy_px, scale)` matching `composer.css:100-135`.
     pub fn capsule_motion(&self) -> (f32, f32, f32) {
-        let (opacity, _, dy, scale) = self.capsule_anim.motion(&CAPSULE_POPOVER_SPEC);
-        (opacity, dy, scale)
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-    )]
-    pub fn checkbox_anim(&self, module_id: &str, on: bool) -> (f32, f32) {
-        let Some(&(start, target_on)) = self.capsule_toggle_anim.get(module_id) else {
-            return (1.0, if on { 1.0 } else { 0.0 });
-        };
-        let p = ((self.capsule_time_sec - start) / DUR_CHECKBOX_SCALE).clamp(0.0, 1.0);
-        let e = ease_cubic_bezier_y(0.16, 1.0, 0.3, 1.0, p) as f32;
-        if target_on {
-            let draw_p = ((self.capsule_time_sec - start - 0.045) / 0.16).clamp(0.0, 1.0) as f32;
-            (0.6 + 0.4 * e, draw_p)
-        } else {
-            (1.0 - 0.4 * e, (1.0 - e).clamp(0.0, 1.0))
-        }
+        let (alpha, _, y, scale) = self.capsule_anim.motion(&CAPSULE_POPOVER_SPEC);
+        (alpha, y, scale)
     }
 
     /// Advances the busy send-button spinner clock ONLY while `Compacting | Stopping`.
@@ -188,7 +160,7 @@ impl ComposerUi {
         true
     }
 
-    /// Advances capsule popover open/close, popup enter, and checkbox scale animations.
+    /// Advances capsule popover open/close, and popup enter animations.
     pub fn tick_capsule(&mut self, dt_sec: f64, rm: bool) -> bool {
         let dt = clamp_dt(dt_sec);
         let mut active = self.popup_enter.tick_with_reduced(dt, rm);
@@ -197,18 +169,6 @@ impl ComposerUi {
             self.capsule_visible_kind = None;
         }
         active |= pop_active;
-        let animating_checks = !self.capsule_toggle_anim.is_empty();
-        if animating_checks {
-            if rm {
-                self.capsule_toggle_anim.clear();
-            } else {
-                self.capsule_time_sec += dt;
-                let now = self.capsule_time_sec;
-                self.capsule_toggle_anim
-                    .retain(|_, &mut (start, _)| now - start < DUR_CHECKBOX_SCALE + 0.05);
-            }
-            active = true;
-        }
         active
     }
 }
@@ -243,8 +203,10 @@ pub enum ComposerAction {
     AddWorkspace,
     ToggleContextModule { module_id: String, enabled: bool },
     ModelTriggerLayout([f32; 4]),
+    ManageMcp,
+    HoverModule(String, bool),
+    HoverCapsule(CapsulePopover, bool),
     CapsuleLayout { capsule: CapsulePopover, rect: [f32; 4] },
-    CapsulePopoverSize([f32; 2]),
 }
 
 pub(super) fn chevron(up_or_down: bool, size: f32, color: Color) -> El {

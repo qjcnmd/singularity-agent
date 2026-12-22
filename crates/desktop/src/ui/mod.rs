@@ -453,24 +453,13 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     if app.composer.is_capsule_visible()
         && app.store.active_session_id().is_none()
-        && let Some((kind, pop)) =
+        && let Some((kind, span, pop)) =
             composer::capsule_popover_view(&app.store, tokens, &app.composer, dispatch::handle_composer)
+        && let Some(r) = app.composer.capsule_rect(kind)
     {
-        let (opacity, dy, scale) = app.composer.capsule_motion();
-        let pop_w = app.composer.capsule_popover_size.map_or(116.0, |s| s[0]);
-        let (left, bottom) = if let Some(r) = app.composer.capsule_rect(kind) {
-            let centered = r[0] + r[2] * 0.5 - pop_w * 0.5;
-            let l = centered.clamp(8.0, (win_size.0 - pop_w - 8.0).max(8.0));
-            let b = (win_size.1 - r[1] + 8.0).max(8.0);
-            (l, b)
-        } else {
-            let sidebar_w = if app.store.prefs.sidebar_collapsed {
-                0.0
-            } else {
-                crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
-            };
-            (sidebar_w + 34.0, (win_size.1 * 0.5).max(120.0))
-        };
+        let (alpha, dy, scale) = app.composer.capsule_motion();
+        let left = (r[0] + (r[2] - span) * 0.5).clamp(8.0, (win_size.0 - span - 8.0).max(8.0));
+        let bottom = (win_size.1 - r[1] + 8.0).max(8.0);
         if app.composer.open_capsule.is_some() {
             let bd = el()
                 .key("capsule-popover-backdrop")
@@ -488,15 +477,22 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     if let Some(target) = hit {
                         dispatch::handle_composer(s, composer::ComposerAction::ToggleCapsulePopover(target));
                     } else {
-                        s.composer.set_capsule_open(None, s.reduced_motion.get());
+                        dispatch::handle_composer(s, composer::ComposerAction::CloseCapsulePopover);
                     }
                 });
             root = root.child(bd);
         }
         root = root.child(
-            el().key("capsule-popover-anchor")
-                .pin(Some(left), None, None, Some((bottom - dy).max(0.0)))
-                .child(pop.origin(0.5, 1.0).scale(scale).opacity(opacity)),
+            el().key(format!("capsule-popover-anchor-{kind:?}"))
+                .w(span)
+                .center()
+                .pin(Some(left), None, None, Some(bottom))
+                // Transform the composed menu so glyphs keep their final raster size.
+                .origin(0.5, 1.0)
+                .transform_matrix([scale, 0.0, 0.0, scale, 0.0, dy])
+                .opacity(alpha)
+                .opacity_motion(rune::Spring::NONE)
+                .child(pop),
         );
     }
 

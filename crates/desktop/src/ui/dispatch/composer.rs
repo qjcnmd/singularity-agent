@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use protocol::{HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
+use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
 use rune::TextEdit;
 
 use crate::state::annotations::AnnotationJumpTarget;
@@ -10,6 +10,7 @@ use crate::state::drafts::{InputTriggerKind, input_trigger};
 use crate::state::models::selected_model;
 use crate::state::workspace::workspace_key;
 use crate::state::{ORIGIN_ATTACHMENTS, origin_session};
+use crate::ui::composer::CapsulePopover;
 
 use super::{DesktopApp, image_content_hash};
 
@@ -236,6 +237,28 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 sync_picker_effort(app, true);
             }
         }
+        ComposerAction::ManageMcp => {
+            app.composer.set_capsule_open(None, true);
+            open_settings_section(app, SettingsSection::Mcp);
+        }
+        ComposerAction::ToggleCapsulePopover(CapsulePopover::Group(ContextGroup::Mcp))
+            if !app.store.active_context_modules().iter().any(|m| m.group == ContextGroup::Mcp) =>
+        {
+            handle_composer(app, ComposerAction::ManageMcp);
+        }
+        ComposerAction::ToggleCapsulePopover(CapsulePopover::Group(ContextGroup::Skills)) => {
+            app.composer.set_capsule_open(None, app.reduced_motion.get());
+            if let Some(module) = app
+                .store
+                .active_context_modules()
+                .iter()
+                .find(|m| m.group == ContextGroup::Skills && !m.locked)
+            {
+                let module_id = module.id.clone();
+                let enabled = app.store.prefs.disabled_modules.contains(&module_id);
+                handle_composer(app, ComposerAction::ToggleContextModule { module_id, enabled });
+            }
+        }
         ComposerAction::ToggleCapsulePopover(p) => {
             let rm = app.reduced_motion.get();
             let next = if app.composer.open_capsule == Some(p) {
@@ -244,11 +267,17 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 Some(p)
             };
             app.composer.set_capsule_open(next, rm);
+            if next.is_none() {
+                app.composer.pending_focus_input = true;
+            }
             if next.is_some() {
                 app.model_picker.set_open(false, rm);
             }
         }
-        ComposerAction::CloseCapsulePopover => app.composer.set_capsule_open(None, app.reduced_motion.get()),
+        ComposerAction::CloseCapsulePopover => {
+            app.composer.set_capsule_open(None, app.reduced_motion.get());
+            app.composer.pending_focus_input = true;
+        }
         ComposerAction::SelectWorkspace(root) => {
             app.composer.set_capsule_open(None, app.reduced_motion.get());
             app.store.new_task(Some(root), app.bridge.as_ref());
@@ -266,12 +295,21 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             } else if !disabled.contains(&module_id) {
                 disabled.push(module_id.clone());
             }
-            app.composer.record_capsule_toggle(&module_id, enabled, app.reduced_motion.get());
             app.store.schedule_prefs_save(now);
         }
         ComposerAction::ModelTriggerLayout(rect) => {
             if !rect_close(app.composer.model_trigger_rect, rect) {
                 app.composer.model_trigger_rect = Some(rect);
+            }
+        }
+        ComposerAction::HoverModule(id, over) => {
+            if over || app.composer.hovered_module.as_ref() == Some(&id) {
+                app.composer.hovered_module = over.then_some(id);
+            }
+        }
+        ComposerAction::HoverCapsule(kind, over) => {
+            if over || app.composer.hovered_capsule == Some(kind) {
+                app.composer.hovered_capsule = over.then_some(kind);
             }
         }
         ComposerAction::CapsuleLayout { capsule, rect } => {
@@ -282,15 +320,6 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 } else {
                     app.composer.capsule_rects.push((capsule, rect));
                 }
-            }
-        }
-        ComposerAction::CapsulePopoverSize(size) => {
-            let changed = app
-                .composer
-                .capsule_popover_size
-                .is_none_or(|p| (p[0] - size[0]).abs() > 0.5 || (p[1] - size[1]).abs() > 0.5);
-            if changed {
-                app.composer.capsule_popover_size = Some(size);
             }
         }
     }

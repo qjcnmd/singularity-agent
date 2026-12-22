@@ -343,7 +343,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
         if app.composer.open_capsule.is_some() {
-            app.composer.set_capsule_open(None, app.reduced_motion.get());
+            dispatch::handle_composer(app, super::composer::ComposerAction::CloseCapsulePopover);
             return true;
         }
         if app.store.settings_modal_open {
