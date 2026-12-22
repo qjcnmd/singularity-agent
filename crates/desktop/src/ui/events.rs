@@ -125,6 +125,11 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         };
         app.store.set_viewport_anchor(next, now);
     }
+    if let Some(form) = app.settings.provider_editor.as_mut()
+        && form.invalidate_discovery_if_changed(&mut app.store)
+    {
+        changed = true;
+    }
     let bridge_changed = if let Some(bridge) = app.bridge.take() {
         let c = app.store.poll_bridge(&bridge, now);
         app.bridge = Some(bridge);

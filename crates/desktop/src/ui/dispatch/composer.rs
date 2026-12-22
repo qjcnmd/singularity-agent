@@ -396,7 +396,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                         })
                     })
                     .unwrap_or_default();
-                if app.store.rewind_session(
+                if let Some(edit_seq) = app.store.rewind_session(
                     SessionRewindParams {
                         session_id: sid,
                         message_id,
@@ -411,6 +411,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                     bridge,
                 ) {
                     app.conversation.inline_edit_submitting = true;
+                    app.conversation.inline_edit_request_seq = Some(edit_seq);
                     app.conversation.inline_edit_error = None;
                 }
             }

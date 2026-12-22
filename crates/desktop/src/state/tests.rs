@@ -940,3 +940,321 @@ fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
         b.shutdown();
     }
 }
+
+#[test]
+fn rewind_completions_stay_scoped_across_sessions_reentry_and_same_batch() {
+    let now = Instant::now();
+    let mut app = crate::ui::DesktopApp::new();
+    seed_test_store(&mut app.store);
+    let sid_b = TEST_SESSION_ID.to_owned();
+    app.last_session_id = Some(sid_b.clone());
+
+    // User is editing msg-b in session B, and session B also has a buffered pending text delta.
+    app.conversation.editing_message_id = Some("msg-b".into());
+    app.conversation.inline_edit = rune::TextEdit::new("draft for B");
+    app.conversation.inline_edit_submitting = true;
+    app.conversation.inline_edit_request_seq = Some(20);
+    let delta_rev = app.store.sync.revision + 1;
+    app.store.apply_stream_frame(StreamEnvelope {
+        revision: delta_rev,
+        event: StreamEvent::TurnEvent {
+            session_id: sid_b.clone(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t-b".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TurnStarted {
+                    started_at: "2026-12-20T09:00:00Z".into(),
+                },
+            }),
+        },
+    });
+    app.store.apply_stream_frame(StreamEnvelope {
+        revision: delta_rev + 1,
+        event: StreamEvent::TurnEvent {
+            session_id: sid_b.clone(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t-b".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TextDelta {
+                    item_id: "a-b".into(),
+                    thinking: false,
+                    delta: "keep-me".into(),
+                },
+            }),
+        },
+    });
+
+    // Session A's failed AND successful rewinds arrive in the SAME batch before sync_after_state_change.
+    let mut read_a = test_session_read();
+    read_a.history.summary.thread_id = "sess-a".into();
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionRewound {
+            session_id: "sess-a".into(),
+            message_id: "msg-a".into(),
+            edit_seq: 10,
+            result: Err(RpcError::new("from A")),
+        },
+        None,
+        now,
+    );
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionRewound {
+            session_id: "sess-a".into(),
+            message_id: "msg-a".into(),
+            edit_seq: 11,
+            result: Ok(read_a),
+        },
+        None,
+        now,
+    );
+    // B's pending delta must survive A's apply_rewound_session!
+    assert!(app.store.flush_pending_delta(), "B's pending_delta must not be cleared by A's rewind");
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+
+    // Session B's editor is completely unaffected by A's completions.
+    assert_eq!(app.conversation.editing_message_id.as_deref(), Some("msg-b"));
+    assert_eq!(app.conversation.inline_edit.text, "draft for B");
+    assert_eq!(app.conversation.inline_edit_error, None);
+    assert!(app.conversation.inline_edit_submitting);
+    assert_eq!(app.conversation.inline_edit_request_seq, Some(20));
+
+    // Returning to B and editing a DIFFERENT message (or older seq=19) must not close seq=20.
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionRewound {
+            session_id: sid_b.clone(),
+            message_id: "msg-b".into(),
+            edit_seq: 19,
+            result: Ok(test_session_read()),
+        },
+        None,
+        now,
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert_eq!(app.conversation.editing_message_id.as_deref(), Some("msg-b"));
+    assert!(app.conversation.inline_edit_submitting);
+
+    // Same-batch: A fails and B (matching seq=20) succeeds -> Vec preserves B's completion.
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionRewound {
+            session_id: "sess-a".into(),
+            message_id: "msg-a".into(),
+            edit_seq: 12,
+            result: Err(RpcError::new("err A")),
+        },
+        None,
+        now,
+    );
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionRewound {
+            session_id: sid_b,
+            message_id: "msg-b".into(),
+            edit_seq: 20,
+            result: Ok(test_session_read()),
+        },
+        None,
+        now,
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert_eq!(app.conversation.editing_message_id, None);
+    assert!(!app.conversation.inline_edit_submitting);
+    assert_eq!(app.conversation.inline_edit_error, None);
+}
+
+#[test]
+fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
+    let tmp = TempQaDir::new("d4-search-jump");
+    let home = tmp.0.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let mut app = crate::ui::DesktopApp::new();
+    let bridge = crate::bridge::Bridge::start_in(&home, true, None).expect("start isolated bridge");
+    app.bridge = Some(bridge);
+    seed_test_store(&mut app.store);
+
+    // Seed two sessions A and B in bootstrap.
+    let sid_a = TEST_SESSION_ID.to_owned();
+    let sid_b = "sess-b-search".to_owned();
+    let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
+    let mut sum_b = app.store.sync.session.as_ref().unwrap().summary.clone();
+    sum_b.thread_id = sid_b.clone();
+    app.store
+        .sync
+        .bootstrap
+        .as_mut()
+        .unwrap()
+        .sessions_by_workspace
+        .get_mut(&ws_key)
+        .unwrap()
+        .push(sum_b);
+
+    // 1. Start on B, click search hit for A (not loaded yet), then switch back to B before A loads.
+    app.store.prefs.selected_session_id = Some(sid_b.clone());
+    app.store.sync.session = None;
+    crate::ui::dispatch::handle_sidebar(
+        &mut app,
+        crate::ui::sidebar::SidebarAction::OpenSearchHit {
+            session_id: sid_a.clone(),
+            entry_id: "entry-target".into(),
+        },
+    );
+    assert!(app.pending_branch_switch.is_some());
+
+    // User selects B before A loads -> pending_branch_switch must be invalidated.
+    crate::ui::dispatch::handle_sidebar(&mut app, crate::ui::sidebar::SidebarAction::SelectSession(sid_b));
+    assert_eq!(app.pending_branch_switch, None);
+
+    // Later normally selecting A and loading it must NOT trigger the old branch switch.
+    crate::ui::dispatch::handle_sidebar(
+        &mut app,
+        crate::ui::sidebar::SidebarAction::SelectSession(sid_a.clone()),
+    );
+    let req_id = app.store.latest_read_id.unwrap();
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionRead {
+            request_id: req_id,
+            session_id: sid_a.clone(),
+            result: Ok(test_session_read()),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert!(!app.store.is_pending(&crate::state::PendingAction::SwitchBranch(sid_a.clone())));
+
+    // 2. Clicking search hit on ALREADY loaded A executes switch_branch once immediately.
+    crate::ui::dispatch::handle_sidebar(
+        &mut app,
+        crate::ui::sidebar::SidebarAction::OpenSearchHit {
+            session_id: sid_a.clone(),
+            entry_id: "entry-live".into(),
+        },
+    );
+    assert_eq!(app.pending_branch_switch, None);
+    assert!(app.store.is_pending(&crate::state::PendingAction::SwitchBranch(sid_a)));
+
+    if let Some(b) = app.bridge.take() {
+        b.shutdown();
+    }
+}
+
+#[test]
+fn discover_models_and_settings_saves_invalidate_stale_results() {
+    let tmp = TempQaDir::new("d5-discover-settings");
+    let home = tmp.0.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let mut app = crate::ui::DesktopApp::new();
+    let bridge = crate::bridge::Bridge::start_in(&home, true, None).expect("start isolated bridge");
+    app.bridge = Some(bridge);
+    seed_test_store(&mut app.store);
+    app.store.settings_modal_open = true;
+
+    // 1. Real bridge discover against unreachable 127.0.0.1:1 with empty provider_id, then user edits provider_id.
+    crate::ui::dispatch::handle_settings(&mut app, crate::ui::settings::SettingsAction::OpenNewProvider);
+    {
+        let form = app.settings.provider_editor.as_mut().unwrap();
+        form.base_url = rune::TextEdit::new("http://127.0.0.1:1/v1");
+    }
+    crate::ui::dispatch::handle_settings(&mut app, crate::ui::settings::SettingsAction::DiscoverModels);
+    let seq1 = app.settings.provider_editor.as_ref().unwrap().discover_seq.unwrap();
+    assert!(app.settings.provider_editor.as_ref().unwrap().fetching);
+
+    // User fills provider_id while request is in flight -> immediately invalidates discovery and clears fetching!
+    app.settings.provider_editor.as_mut().unwrap().provider_id = rune::TextEdit::new("my-provider");
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert!(
+        !app.settings.provider_editor.as_ref().unwrap().fetching,
+        "editing provider_id must release fetching immediately"
+    );
+
+    // Even when real bridge error for seq1 arrives, form stays clean and unlocked.
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let batch = app.bridge.as_ref().unwrap().poll();
+        let saw_disc = batch
+            .iter()
+            .any(|e| matches!(e, BridgeEvent::ModelsDiscovered { seq, .. } if *seq == seq1));
+        for ev in batch {
+            app.store.apply_bridge_event(ev, app.bridge.as_ref(), Instant::now());
+        }
+        crate::ui::dispatch::sync_after_state_change(&mut app);
+        if saw_disc {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!app.settings.provider_editor.as_ref().unwrap().fetching);
+    assert_eq!(app.settings.provider_editor.as_ref().unwrap().failure, None);
+
+    // 2. Switching protocol or closing settings invalidates stale Ok(models) so it never pops up on reopen.
+    crate::ui::dispatch::handle_settings(&mut app, crate::ui::settings::SettingsAction::DiscoverModels);
+    let seq2 = app.settings.provider_editor.as_ref().unwrap().discover_seq.unwrap();
+    crate::ui::dispatch::handle_settings(
+        &mut app,
+        crate::ui::settings::SettingsAction::SetProviderProtocol(protocol::ProviderApiProtocol::Responses),
+    );
+    assert!(!app.settings.provider_editor.as_ref().unwrap().fetching);
+    app.store.apply_bridge_event(
+        BridgeEvent::ModelsDiscovered {
+            provider_id: "my-provider".into(),
+            seq: seq2,
+            result: Ok(vec!["stale-model".into()]),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert_eq!(app.settings.discovered_models, None);
+
+    // Closing settings invalidates an in-flight discovery as well.
+    crate::ui::dispatch::handle_settings(&mut app, crate::ui::settings::SettingsAction::DiscoverModels);
+    let seq3 = app.settings.provider_editor.as_ref().unwrap().discover_seq.unwrap();
+    crate::ui::dispatch::handle_settings(&mut app, crate::ui::settings::SettingsAction::Close);
+    app.store.apply_bridge_event(
+        BridgeEvent::ModelsDiscovered {
+            provider_id: "my-provider".into(),
+            seq: seq3,
+            result: Ok(vec!["ghost-model".into()]),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert_eq!(app.settings.discovered_models, None);
+
+    // 3. Adjacent saves: MCP form B is not closed by MCP A completion; instructions_saving survives unrelated sync.
+    app.store.settings_modal_open = true;
+    app.settings.mcp_editor = Some(crate::ui::settings::McpFormState::new_blank());
+    app.settings.mcp_editor.as_mut().unwrap().server_id = rune::TextEdit::new("mcp-b");
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-a".into(),
+            result: Ok(Vec::new()),
+        },
+        app.bridge.as_ref(),
+        Instant::now(),
+    );
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert!(app.settings.mcp_editor.is_some(), "MCP A completion must not close MCP B editor");
+
+    // Instructions saving must NOT be cleared prematurely by sync_instruction_draft on unrelated state sync.
+    app.store.instructions.insert(
+        None,
+        protocol::TextDocument {
+            path: "AGENTS.md".into(),
+            content: "old".into(),
+        },
+    );
+    app.settings.instructions_saving = true;
+    app.settings.instructions_save_seq = Some(99);
+    crate::ui::dispatch::sync_after_state_change(&mut app);
+    assert!(
+        app.settings.instructions_saving,
+        "sync_instruction_draft must not prematurely clear instructions_saving"
+    );
+
+    if let Some(b) = app.bridge.take() {
+        b.shutdown();
+    }
+}

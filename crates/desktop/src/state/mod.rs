@@ -183,6 +183,27 @@ impl PendingAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindCompletion {
+    pub session_id: String,
+    pub message_id: String,
+    pub edit_seq: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSaveCompletion {
+    pub server_id: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionsSaveCompletion {
+    pub seq: u64,
+    pub target_key: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Complete single-source-of-truth frontend state store for the native Rune desktop app.
 #[expect(
     clippy::struct_excessive_bools,
@@ -211,17 +232,14 @@ pub struct AppStore {
     pub skills_errors: BTreeMap<String, String>,
     pub instructions: BTreeMap<Option<String>, TextDocument>,
     pub instructions_errors: BTreeMap<Option<String>, String>,
-    pub instructions_saved_seq: u64,
-    pub instructions_saved_target: Option<Option<String>>,
-    pub provider_saved_seq: u64,
-    pub provider_removed_seq: u64,
+    pub instructions_save_completions: Vec<InstructionsSaveCompletion>,
+    pub provider_saved_ids: Vec<String>,
+    pub provider_removed_ids: Vec<String>,
     pub web_search_saved_seq: u64,
-    pub mcp_saved_seq: u64,
-    pub last_rewind_ok_seq: u64,
-    pub last_rewind_error: Option<(String, String)>,
+    pub mcp_save_completions: Vec<McpSaveCompletion>,
+    pub rewind_completions: Vec<RewindCompletion>,
     pub restore_draft_seq: u64,
-    pub discovered_models: Option<(String, Vec<String>)>,
-    pub discovered_models_error: Option<(String, String)>,
+    pub discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
     pub search_results: Vec<SessionSearchHit>,
     pub search_query: String,
     pub open_documents: BTreeMap<String, TextDocument>,
@@ -254,6 +272,10 @@ pub struct AppStore {
 }
 
 impl AppStore {
+    pub fn selection_request(&self) -> u64 {
+        self.selection_request
+    }
+
     pub fn viewport_width(&self) -> f32 {
         self.viewport_width
     }
@@ -288,17 +310,14 @@ impl AppStore {
             skills_errors: BTreeMap::new(),
             instructions: BTreeMap::new(),
             instructions_errors: BTreeMap::new(),
-            instructions_saved_seq: 0,
-            instructions_saved_target: None,
-            provider_saved_seq: 0,
-            provider_removed_seq: 0,
+            instructions_save_completions: Vec::new(),
+            provider_saved_ids: Vec::new(),
+            provider_removed_ids: Vec::new(),
             web_search_saved_seq: 0,
-            mcp_saved_seq: 0,
-            last_rewind_ok_seq: 0,
-            last_rewind_error: None,
+            mcp_save_completions: Vec::new(),
+            rewind_completions: Vec::new(),
             restore_draft_seq: 0,
-            discovered_models: None,
-            discovered_models_error: None,
+            discovered_models_result: None,
             search_results: Vec::new(),
             search_query: String::new(),
             open_documents: BTreeMap::new(),

@@ -87,6 +87,14 @@ pub enum McpTransportKind {
     Http,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverFingerprint {
+    provider_id: String,
+    protocol: ProviderApiProtocol,
+    base_url: String,
+    api_key_hash: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderFormState {
     pub is_new: bool,
@@ -99,6 +107,8 @@ pub struct ProviderFormState {
     pub protocol: ProviderApiProtocol,
     pub models: Vec<ModelConfigurationInput>,
     pub fetching: bool,
+    pub discover_seq: Option<u64>,
+    pub discover_fingerprint: Option<DiscoverFingerprint>,
     pub failure: Option<String>,
 }
 
@@ -115,6 +125,8 @@ impl ProviderFormState {
             protocol: ProviderApiProtocol::Messages,
             models: Vec::new(),
             fetching: false,
+            discover_seq: None,
+            discover_fingerprint: None,
             failure: None,
         }
     }
@@ -140,12 +152,50 @@ impl ProviderFormState {
                 })
                 .collect(),
             fetching: false,
+            discover_seq: None,
+            discover_fingerprint: None,
             failure: None,
         }
     }
 
     pub fn active_id(&self) -> &str {
         self.original_id.as_deref().unwrap_or_else(|| self.provider_id.text.trim())
+    }
+
+    /// Computes a non-reversible fingerprint of discovery inputs without copying plaintext secrets.
+    pub fn current_discover_fingerprint(&self) -> DiscoverFingerprint {
+        DiscoverFingerprint {
+            provider_id: self.provider_id.text.trim().to_owned(),
+            protocol: self.protocol,
+            base_url: self.base_url.text.trim().to_owned(),
+            api_key_hash: super::image_content_hash(self.api_key.text.trim()),
+        }
+    }
+
+    pub fn begin_discovery(&mut self, seq: u64) {
+        self.fetching = true;
+        self.failure = None;
+        self.discover_seq = Some(seq);
+        self.discover_fingerprint = Some(self.current_discover_fingerprint());
+    }
+
+    pub fn clear_discovery(&mut self) {
+        self.fetching = false;
+        self.discover_seq = None;
+        self.discover_fingerprint = None;
+    }
+
+    pub fn invalidate_discovery_if_changed(&mut self, store: &mut AppStore) -> bool {
+        if !self.fetching {
+            return false;
+        }
+        let current = self.current_discover_fingerprint();
+        if self.discover_fingerprint.as_ref() != Some(&current) {
+            self.clear_discovery();
+            store.cancel_discover_models();
+            return true;
+        }
+        false
     }
 }
 
@@ -325,10 +375,9 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
-    pub last_provider_saved_seq: u64,
-    pub last_provider_removed_seq: u64,
+    pub web_search_save_seq: Option<u64>,
+    pub web_search_key_hash_on_save: Option<u64>,
     pub last_web_search_saved_seq: u64,
-    pub last_mcp_saved_seq: u64,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -339,9 +388,9 @@ pub struct SettingsUi {
     pub instructions_drafts: BTreeMap<String, TextEdit>,
     pub instructions_loading: bool,
     pub instructions_saving: bool,
+    pub instructions_save_seq: Option<u64>,
     pub instructions_saved: bool,
     pub instructions_saved_timer: f64,
-    pub last_instructions_saved_seq: u64,
     pub instructions_error: Option<String>,
     pub nav_slider: SlidingPill,
     pub modal_enter: EnterAnim,
@@ -374,10 +423,9 @@ impl Default for SettingsUi {
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
-            last_provider_saved_seq: 0,
-            last_provider_removed_seq: 0,
+            web_search_save_seq: None,
+            web_search_key_hash_on_save: None,
             last_web_search_saved_seq: 0,
-            last_mcp_saved_seq: 0,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -388,9 +436,9 @@ impl Default for SettingsUi {
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
             instructions_saving: false,
+            instructions_save_seq: None,
             instructions_saved: false,
             instructions_saved_timer: 0.0,
-            last_instructions_saved_seq: 0,
             instructions_error: None,
             nav_slider: SlidingPill::new(DUR_SMOOTH),
             modal_enter: EnterAnim::settled(DUR_SPRING),
@@ -448,6 +496,8 @@ impl SettingsUi {
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
+        self.mcp_busy =
+            store.pending_actions.iter().any(|action| matches!(action, PendingAction::SaveMcp(_)));
         let cur_fs = store.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
             self.last_synced_font_size = cur_fs;

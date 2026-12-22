@@ -77,6 +77,13 @@ pub struct ImageLightboxState {
     pub pixels: Option<Pixels>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingBranchSwitch {
+    pub selection_request: u64,
+    pub session_id: String,
+    pub entry_id: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ThemeCacheKey {
     dark: bool,
@@ -131,10 +138,9 @@ pub struct DesktopApp {
     pub last_restore_draft_seq: u64,
     pub last_session_id: Option<String>,
     pub last_scroll_to_latest_seq: u64,
-    pub last_rewind_ok_seq: u64,
     pub pending_copy: Option<String>,
     pub pending_open_urls: Vec<String>,
-    pub pending_branch_switch: Option<(String, String)>,
+    pub pending_branch_switch: Option<PendingBranchSwitch>,
     pub pending_search_query: Option<(String, f64)>,
     pub inflight_diffs: BTreeSet<(String, String)>,
     pub diff_errors: BTreeMap<(String, String), String>,
@@ -199,7 +205,6 @@ impl DesktopApp {
             last_restore_draft_seq: 0,
             last_session_id: None,
             last_scroll_to_latest_seq: 0,
-            last_rewind_ok_seq: 0,
             pending_copy: None,
             pending_open_urls: Vec::new(),
             pending_branch_switch: None,

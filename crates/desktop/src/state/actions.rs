@@ -34,7 +34,7 @@ impl AppStore {
         true
     }
 
-    pub fn select_session(&mut self, session_id: &str, bridge: &Bridge) {
+    pub fn select_session(&mut self, session_id: &str, bridge: &Bridge) -> bool {
         self.flush_pending_delta();
         let workspace_root = self.sync.bootstrap.as_ref().and_then(|b| {
             b.sessions_by_workspace
@@ -43,14 +43,14 @@ impl AppStore {
                 .map(|(ws, _)| ws.clone())
         });
         let Some(workspace_root) = workspace_root else {
-            return;
+            return false;
         };
         self.selection_request += 1;
         if self.prefs.selected_session_id.as_deref() == Some(session_id) {
             if self.sync.session.is_none() {
                 self.request_session_read(session_id.to_owned(), bridge, true);
             }
-            return;
+            return true;
         }
         let ws_changed = self.prefs.selected_workspace_root.as_deref() != Some(workspace_root.as_str());
         self.prefs.selected_workspace_root = Some(workspace_root);
@@ -63,6 +63,7 @@ impl AppStore {
         }
         self.save_prefs_now(bridge);
         self.request_session_read(session_id.to_owned(), bridge, true);
+        true
     }
 
     pub fn new_task(&mut self, workspace_root: Option<String>, bridge: Option<&Bridge>) {
@@ -264,15 +265,16 @@ impl AppStore {
         true
     }
 
-    pub fn rewind_session(&mut self, params: SessionRewindParams, bridge: &Bridge) -> bool {
+    pub fn rewind_session(&mut self, params: SessionRewindParams, bridge: &Bridge) -> Option<u64> {
         let session_id = params.session_id.clone();
         if !self.begin_pending(PendingAction::RewindSession(session_id.clone())) {
-            return false;
+            return None;
         }
+        let edit_seq = self.next_rpc_seq();
         self.clear_pending_delta_for(&session_id);
         self.begin_buffering_session(&session_id);
-        bridge.rewind_session(params);
-        true
+        bridge.rewind_session(params, edit_seq);
+        Some(edit_seq)
     }
 
     pub fn switch_branch(&mut self, session_id: String, entry_id: String, bridge: &Bridge) -> bool {
@@ -417,7 +419,16 @@ impl AppStore {
     pub fn begin_discover_models(&mut self) -> u64 {
         let seq = self.next_rpc_seq();
         self.discover_models_req_seq = seq;
+        self.discovered_models_result = None;
         seq
+    }
+
+    pub fn cancel_discover_models(&mut self) {
+        let _ = self.begin_discover_models();
+    }
+
+    pub fn begin_save_web_search(&mut self) -> u64 {
+        self.next_rpc_seq()
     }
 
     pub fn begin_save_instructions(&mut self) -> u64 {

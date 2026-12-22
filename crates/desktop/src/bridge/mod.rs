@@ -113,6 +113,8 @@ pub enum BridgeEvent {
     },
     SessionRewound {
         session_id: String,
+        message_id: String,
+        edit_seq: u64,
         result: Result<SessionReadResult, RpcError>,
     },
     ContextPreviewLoaded {
@@ -137,6 +139,7 @@ pub enum BridgeEvent {
         result: Result<ModelCatalogResult, RpcError>,
     },
     WebSearchSaved {
+        seq: u64,
         result: Result<ModelCatalogResult, RpcError>,
     },
     ModelsDiscovered {
@@ -464,7 +467,7 @@ impl Bridge {
         remove_workspace(root: String) -> WorkspaceRemoved { root } => |s| s.remove_workspace(&root);
         start_session(params: SessionStartParams, selection_request: u64) -> SessionStarted { selection_request } => |s| s.start_session(params);
         submit_session(params: SessionTextParams) where { session_id = Some(params.session_id.clone()) } -> SessionSubmitted { session_id } => |s| s.submit(params);
-        rewind_session(params: SessionRewindParams) where { session_id = params.session_id.clone() } -> SessionRewound { session_id } => |s| s.rewind_session(params);
+        rewind_session(params: SessionRewindParams, edit_seq: u64) where { session_id = params.session_id.clone(), message_id = params.message_id.clone() } -> SessionRewound { session_id, message_id, edit_seq } => |s| s.rewind_session(params);
         save_provider(provider: ProviderConfigurationInput, api_key: Option<String>) where { provider_id = provider.provider_id.clone() } -> ProviderSaved { provider_id } => |s| s.save_provider(provider, api_key);
         inspect_session_context(session_id: String, request_id: u64) -> SessionContextInspected { request_id } => |s| s.inspect_session_context(&session_id);
         session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.image_data(&session_id, &image_id);
@@ -482,7 +485,7 @@ impl Bridge {
         stop_background_task(session_id: String, task_id: String) -> BackgroundTaskStopped { session_id, task_id } => |s| s.stop_background_task(&session_id, &task_id);
         read_models() -> ModelsRead {} => |s| s.read_models();
         remove_provider(provider_id: String) -> ProviderRemoved { provider_id } => |s| s.remove_provider(provider_id.clone());
-        save_web_search(base_url: String, api_key: Option<String>) -> WebSearchSaved {} => |s| s.save_web_search(base_url, api_key);
+        save_web_search(base_url: String, api_key: Option<String>, seq: u64) -> WebSearchSaved { seq } => |s| s.save_web_search(base_url, api_key);
         discover_models(provider_id: String, api_protocol: ProviderApiProtocol, base_url: String, api_key: Option<String>, seq: u64) -> ModelsDiscovered { provider_id, seq } => |s| s.discover_models(&provider_id, api_protocol, &base_url, api_key.as_deref());
         mcp_list(workspace_root: Option<String>) -> McpListed { workspace_root } => |s| s.mcp_list(workspace_root.clone());
         mcp_save(workspace_root: Option<String>, server: McpServerInput) where { server_id = server.server_id.clone() } -> McpSaved { workspace_root, server_id } => |s| s.mcp_save(workspace_root.clone(), server);

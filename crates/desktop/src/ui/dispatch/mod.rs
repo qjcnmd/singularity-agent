@@ -129,10 +129,6 @@ pub(super) fn sync_active_workspace_diff_ui(app: &mut DesktopApp) {
 }
 
 #[expect(
-    clippy::cognitive_complexity,
-    reason = "flat sequential event/action router kept together for readability"
-)]
-#[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
 )]
@@ -166,6 +162,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.annotations.selected_message_id = None;
         app.conversation.editing_message_id = None;
         app.conversation.inline_edit_submitting = false;
+        app.conversation.inline_edit_request_seq = None;
         app.conversation.inline_edit_error = None;
         app.conversation.pending_scroll_restore_y = sid
             .as_deref()
@@ -180,13 +177,17 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
             });
     }
 
-    if let Some((target_sid, entry_id)) = app.pending_branch_switch.clone()
-        && app.store.active_session_id() == Some(target_sid.as_str())
-        && app.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == target_sid)
-    {
-        app.pending_branch_switch = None;
-        if let Some(bridge) = app.bridge.as_ref() {
-            app.store.switch_branch(target_sid, entry_id, bridge);
+    if let Some(pending) = app.pending_branch_switch.as_ref() {
+        let stale = pending.selection_request != app.store.selection_request()
+            || app.store.active_session_id() != Some(pending.session_id.as_str())
+            || app.store.session_load.is_error();
+        if stale {
+            app.pending_branch_switch = None;
+        } else if app.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == pending.session_id)
+            && let Some(pending) = app.pending_branch_switch.take()
+            && let Some(bridge) = app.bridge.as_ref()
+        {
+            app.store.switch_branch(pending.session_id, pending.entry_id, bridge);
         }
     }
 
@@ -243,101 +244,28 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
             .retain(|k| k.split_once('\0').is_some_and(|(s, _)| valid_sessions.contains(s)));
     }
 
-    if app.store.last_rewind_ok_seq > app.last_rewind_ok_seq {
-        app.last_rewind_ok_seq = app.store.last_rewind_ok_seq;
-        app.conversation.inline_edit_submitting = false;
-        app.conversation.inline_edit_error = None;
-        app.conversation.editing_message_id = None;
-        app.conversation.inline_edit = TextEdit::new("");
-    }
-    if let Some((_rsid, err)) = app.store.last_rewind_error.take() {
-        app.conversation.inline_edit_submitting = false;
-        app.conversation.inline_edit_error = Some(err);
+    for comp in std::mem::take(&mut app.store.rewind_completions) {
+        let matches_editor = app.store.active_session_id() == Some(comp.session_id.as_str())
+            && app.conversation.editing_message_id.as_deref() == Some(comp.message_id.as_str())
+            && app.conversation.inline_edit_request_seq == Some(comp.edit_seq);
+        if matches_editor {
+            app.conversation.inline_edit_submitting = false;
+            app.conversation.inline_edit_request_seq = None;
+            if let Some(err) = comp.error {
+                app.conversation.inline_edit_error = Some(err);
+            } else {
+                app.conversation.inline_edit_error = None;
+                app.conversation.editing_message_id = None;
+                app.conversation.inline_edit = TextEdit::new("");
+            }
+        }
     }
 
     refresh_composer_candidates(app);
     app.composer.close_empty_group_popover(&app.store, app.reduced_motion.get());
     sync_picker_effort(app, true);
 
-    if app.store.settings_modal_open {
-        app.settings.sync_from_store(&app.store);
-        sync_instruction_draft(app);
-        if let Some(ws) = settings_workspace(app) {
-            let ws_key = workspace_key(&ws);
-            if app.store.skills.get(&ws, Instant::now()).is_some() {
-                app.settings.skill_loading = false;
-                app.settings.skill_error = None;
-            } else if let Some(err) = app.store.skills_errors.get(&ws_key) {
-                app.settings.skill_loading = false;
-                app.settings.skill_error = Some(err.clone());
-            }
-        }
-        let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if let Some(err) = app.store.instructions_errors.get(&inst_key) {
-            app.settings.instructions_loading = false;
-            app.settings.instructions_saving = false;
-            app.settings.instructions_error = Some(err.clone());
-        }
-    }
-    if let Some((pid, models)) = app.store.discovered_models.take()
-        && let Some(p) = app.settings.provider_editor.as_mut()
-        && p.provider_id.text.trim() == pid
-    {
-        p.fetching = false;
-        p.failure = None;
-        if models.is_empty() {
-            p.failure = Some("未获取到任何模型。".to_owned());
-        } else {
-            app.settings.discovered_models = Some(models);
-            app.settings.discovered_picked.clear();
-            app.settings.sub_dialog_enter.restart();
-        }
-    }
-    if let Some((pid, err)) = app.store.discovered_models_error.take()
-        && let Some(p) = app.settings.provider_editor.as_mut()
-        && p.provider_id.text.trim() == pid
-    {
-        p.fetching = false;
-        p.failure = Some(err);
-    }
-    let mut needs_context_refresh = false;
-    if app.store.provider_saved_seq > app.settings.last_provider_saved_seq {
-        app.settings.last_provider_saved_seq = app.store.provider_saved_seq;
-        app.settings.protocol_picker_open = false;
-        app.settings.provider_editor = None;
-        needs_context_refresh = true;
-    }
-    if app.store.provider_removed_seq > app.settings.last_provider_removed_seq {
-        app.settings.last_provider_removed_seq = app.store.provider_removed_seq;
-        app.settings.provider_confirm_remove = None;
-        app.settings.provider_editor = None;
-        app.settings.protocol_picker_open = false;
-        needs_context_refresh = true;
-    }
-    if app.store.web_search_saved_seq > app.settings.last_web_search_saved_seq {
-        app.settings.last_web_search_saved_seq = app.store.web_search_saved_seq;
-        app.settings.web_search_saved.set_pending(());
-        app.settings.web_search_key = TextEdit::new("");
-        app.settings.web_search_clear_key = false;
-        needs_context_refresh = true;
-    }
-    if app.store.mcp_saved_seq > app.settings.last_mcp_saved_seq {
-        app.settings.last_mcp_saved_seq = app.store.mcp_saved_seq;
-        app.settings.mcp_editor = None;
-        app.settings.mcp_error = None;
-        needs_context_refresh = true;
-    }
-    if app.store.instructions_saved_seq > app.settings.last_instructions_saved_seq {
-        app.settings.last_instructions_saved_seq = app.store.instructions_saved_seq;
-        let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if app.store.instructions_saved_target.as_ref() == Some(&current_inst_key) {
-            app.settings.instructions_saving = false;
-            app.settings.instructions_saved = true;
-            app.settings.instructions_saved_timer = 2.4;
-        }
-        needs_context_refresh = true;
-    }
-    if needs_context_refresh {
+    if settings::sync_settings_after_state_change(app) {
         refresh_context_preview(app);
     }
     if let Some(session) = app.store.sync.session.as_mut()
@@ -703,7 +631,6 @@ pub(super) fn sync_instruction_draft(app: &mut DesktopApp) {
         let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
         app.settings.ensure_instruction_draft(&target_key, &doc.content);
         app.settings.instructions_loading = false;
-        app.settings.instructions_saving = false;
     }
 }
 

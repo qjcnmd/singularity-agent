@@ -11,9 +11,9 @@ use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{accept_model_catalog, accept_session_read, accept_session_start};
 use crate::state::workspace::{self, workspace_key};
 use crate::state::{
-    AppStore, LoadStatus, ORIGIN_ATTACHMENTS, PendingAction, ToastKind, origin_control,
-    origin_delete_session, origin_remove_provider, origin_remove_workspace, origin_rename_session,
-    origin_rewind, origin_save_provider, origin_session,
+    AppStore, InstructionsSaveCompletion, LoadStatus, McpSaveCompletion, ORIGIN_ATTACHMENTS, PendingAction,
+    RewindCompletion, ToastKind, origin_control, origin_delete_session, origin_remove_provider,
+    origin_remove_workspace, origin_rename_session, origin_rewind, origin_save_provider, origin_session,
 };
 
 pub(super) fn dispatch_draft_write(bridge: &Bridge, write: DraftWrite) {
@@ -306,19 +306,28 @@ impl AppStore {
                 self.flush_queued_frames();
                 true
             }
-            BridgeEvent::SessionRewound { session_id, result } => {
+            BridgeEvent::SessionRewound { session_id, message_id, edit_seq, result } => {
                 let origin = origin_rewind(&session_id);
                 self.finish_pending(&PendingAction::RewindSession(session_id.clone()));
                 self.finish_buffering_session(&session_id);
                 match result {
                     Ok(read) => {
-                        self.last_rewind_ok_seq += 1;
-                        self.last_rewind_error = None;
                         self.apply_rewound_session(read, now, bridge);
+                        self.rewind_completions.push(RewindCompletion {
+                            session_id,
+                            message_id,
+                            edit_seq,
+                            error: None,
+                        });
                     }
                     Err(err) => {
-                        self.last_rewind_error = Some((session_id, err.message.clone()));
-                        self.report_error(err.message, origin);
+                        self.report_error(err.message.clone(), origin);
+                        self.rewind_completions.push(RewindCompletion {
+                            session_id,
+                            message_id,
+                            edit_seq,
+                            error: Some(err.message),
+                        });
                     }
                 }
                 self.flush_queued_frames();
@@ -366,11 +375,11 @@ impl AppStore {
             }
             BridgeEvent::ProviderSaved { provider_id, result } => {
                 let origin = origin_save_provider(&provider_id);
-                self.finish_pending(&PendingAction::SaveProvider(provider_id));
+                self.finish_pending(&PendingAction::SaveProvider(provider_id.clone()));
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
-                        self.provider_saved_seq += 1;
+                        self.provider_saved_ids.push(provider_id);
                     }
                     Err(err) => self.report_error(err.message, origin),
                 }
@@ -378,23 +387,23 @@ impl AppStore {
             }
             BridgeEvent::ProviderRemoved { provider_id, result } => {
                 let origin = origin_remove_provider(&provider_id);
-                self.finish_pending(&PendingAction::RemoveProvider(provider_id));
+                self.finish_pending(&PendingAction::RemoveProvider(provider_id.clone()));
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
-                        self.provider_removed_seq += 1;
+                        self.provider_removed_ids.push(provider_id);
                     }
                     Err(err) => self.report_error(err.message, origin),
                 }
                 true
             }
-            BridgeEvent::WebSearchSaved { result } => {
+            BridgeEvent::WebSearchSaved { seq, result } => {
                 let origin = PendingAction::SaveWebSearch.origin();
                 self.finish_pending(&PendingAction::SaveWebSearch);
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
-                        self.web_search_saved_seq += 1;
+                        self.web_search_saved_seq = seq;
                     }
                     Err(err) => self.report_error(err.message, origin),
                 }
@@ -420,13 +429,17 @@ impl AppStore {
                 true
             }
             BridgeEvent::McpSaved { workspace_root, server_id, result } => {
-                self.finish_pending(&PendingAction::SaveMcp(server_id));
+                self.finish_pending(&PendingAction::SaveMcp(server_id.clone()));
                 match result {
                     Ok(servers) => {
                         self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
-                        self.mcp_saved_seq += 1;
+                        self.mcp_save_completions.push(McpSaveCompletion { server_id, error: None });
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => {
+                        self.push_toast(ToastKind::Error, err.message.clone());
+                        self.mcp_save_completions
+                            .push(McpSaveCompletion { server_id, error: Some(err.message) });
+                    }
                 }
                 true
             }
@@ -484,12 +497,20 @@ impl AppStore {
                     Ok(doc) => {
                         self.instructions_errors.remove(&key);
                         self.instructions.insert(key.clone(), doc);
-                        self.instructions_saved_target = Some(key);
-                        self.instructions_saved_seq += 1;
+                        self.instructions_save_completions.push(InstructionsSaveCompletion {
+                            seq,
+                            target_key: key,
+                            error: None,
+                        });
                     }
                     Err(err) => {
-                        self.instructions_errors.insert(key, err.message.clone());
-                        self.push_toast(ToastKind::Error, err.message);
+                        self.instructions_errors.insert(key.clone(), err.message.clone());
+                        self.push_toast(ToastKind::Error, err.message.clone());
+                        self.instructions_save_completions.push(InstructionsSaveCompletion {
+                            seq,
+                            target_key: key,
+                            error: Some(err.message),
+                        });
                     }
                 }
                 true
@@ -580,20 +601,11 @@ impl AppStore {
                     false
                 }
             }
-            BridgeEvent::ModelsDiscovered { provider_id, seq, result } => {
+            BridgeEvent::ModelsDiscovered { provider_id: _, seq, result } => {
                 if seq < self.discover_models_req_seq {
                     return false;
                 }
-                match result {
-                    Ok(models) => {
-                        self.discovered_models_error = None;
-                        self.discovered_models = Some((provider_id, models));
-                    }
-                    Err(err) => {
-                        self.discovered_models_error = Some((provider_id, err.message.clone()));
-                        self.push_toast(ToastKind::Error, err.message);
-                    }
-                }
+                self.discovered_models_result = Some((seq, result.map_err(|err| err.message)));
                 true
             }
         }
