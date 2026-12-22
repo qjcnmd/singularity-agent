@@ -320,9 +320,9 @@ impl SkillCatalog {
             .iter()
             .map(|skill| (skill.name.as_str(), normalize_catalog_description(&skill.description)))
             .collect();
-        for desc_cap in [MAX_CATALOG_DESCRIPTION_CHARS, 100, 60, 0] {
+        for desc_cap in [MAX_CATALOG_DESCRIPTION_CHARS, 100, 60] {
             let rendered = render_skill_catalog(&normalized, desc_cap);
-            if desc_cap == 0 || crate::estimate_tokens_of(&rendered) <= budget_tokens {
+            if crate::estimate_tokens_of(&rendered) <= budget_tokens {
                 return rendered;
             }
         }

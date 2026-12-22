@@ -20,11 +20,17 @@ pub struct McpError {
 
 impl McpError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), contract_changed: false }
+        Self {
+            message: message.into(),
+            contract_changed: false,
+        }
     }
 
     pub(crate) fn contract_changed(message: impl Into<String>) -> Self {
-        Self { message: message.into(), contract_changed: true }
+        Self {
+            message: message.into(),
+            contract_changed: true,
+        }
     }
 
     pub fn is_contract_changed(&self) -> bool {
@@ -105,10 +111,8 @@ fn describe_contract_diff(old: &ServerContract, new: &ServerContract) -> String 
             None => changes.push(format!("removed '{name}'")),
             Some(new_tool) => {
                 if old_tool.read_only != new_tool.read_only {
-                    changes.push(format!(
-                        "'{name}' read_only {} -> {}",
-                        old_tool.read_only, new_tool.read_only
-                    ));
+                    changes
+                        .push(format!("'{name}' read_only {} -> {}", old_tool.read_only, new_tool.read_only));
                 }
                 if old_tool.parameters_schema != new_tool.parameters_schema {
                     changes.push(format!("'{name}' schema changed"));
