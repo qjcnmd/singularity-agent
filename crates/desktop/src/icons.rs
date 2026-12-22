@@ -50,7 +50,7 @@ pub fn lucide(ic: &'static Icon, size: f32, color: Color) -> El {
 
 lucide_icon!(ARROW_DOWN, arrow_down, "arrow-down", r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#);
 lucide_icon!(ARROW_LEFT, arrow_left, "arrow-left", r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#);
-lucide_icon!(ARROW_UP, arrow_up, "arrow-up", r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#);
+lucide_icon!(ARROW_UP, arrow_up, "arrow-up", r#"<path d="M12 20V4M5 11l7-7 7 7"/>"#);
 lucide_icon!(
     BRAIN,
     brain,

@@ -17,9 +17,7 @@ use crate::state::AppStore;
 use crate::state::drafts::{InputTrigger, input_trigger};
 use crate::state::sync::selected_session_phase;
 use crate::state::workspace::workspace_key;
-use crate::theme::{
-    CONVERSATION_MAX_WIDTH, FONT_SIZE_MESSAGE, RADIUS_COMPOSER, ThemeTokens, apply_shadows, color_mix_srgb,
-};
+use crate::theme::{CONVERSATION_MAX_WIDTH, FONT_SIZE_MESSAGE, RADIUS_COMPOSER, ThemeTokens, shadow};
 
 use super::motion::{PopoverAnim, PopoverSpec, clamp_dt, ease_cubic_bezier_y};
 use super::primitives::{icon_button, up_down_chevron};
@@ -281,7 +279,7 @@ pub fn active_composer_trigger(ui: &ComposerUi) -> Option<InputTrigger> {
     input_trigger(&ui.input.text, clamp_char_boundary(&ui.input.text, ui.input.focus))
 }
 
-/// Renders the bottom composer region (context capsules, candidate popup, and 20pt rounded card).
+/// Renders the bottom composer region (context capsules, candidate popup, and rounded card).
 pub fn composer_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -341,12 +339,6 @@ pub fn composer_view<S: 'static>(
     let has_popup = popup.is_some();
     let has_cands = popup.as_ref().is_some_and(|(_, _, count)| *count > 0);
 
-    let ring_base = if tokens.dark {
-        Color::WHITE.alpha(0.14)
-    } else {
-        Color::BLACK.alpha(0.12)
-    };
-    let ring = color_mix_srgb(tokens.accent, ring_base, if tokens.dark { 0.50 } else { 0.42 });
     let (on_chg, on_key, on_sub, on_paste, edit_for_key, edit_for_paste) = (
         on_action.clone(),
         on_action.clone(),
@@ -361,7 +353,7 @@ pub fn composer_view<S: 'static>(
         .label("任务说明")
         .placeholder("输入任务或 / 调用技能", tokens.ink_faint)
         .color(tokens.ink)
-        .caret_color(tokens.accent)
+        .caret_color(tokens.ink)
         .enter_key_hint(EnterKeyHint::Send)
         .no_focus_ring()
         .disabled(input_disabled)
@@ -451,16 +443,21 @@ pub fn composer_view<S: 'static>(
     let body = col()
         .key("composer-card")
         .w_full()
-        .pt(12.0)
-        .pr(12.0)
-        .pb(10.0)
-        .pl(16.0)
+        .pt(14.0)
+        .pr(7.0)
+        .pb(6.0)
+        .pl(14.0)
         .radius(RADIUS_COMPOSER)
-        .continuous_corners()
         .fill(tokens.raised)
-        .border(if ui.drop_hovered { 1.5 } else { 0.0 }, tokens.accent)
-        .focus_within_ring(1.0, -1.0, ring)
-        .focus_ring_radius(RADIUS_COMPOSER)
+        .border(
+            if ui.drop_hovered { 1.5 } else { 1.0 },
+            if ui.drop_hovered {
+                tokens.accent
+            } else {
+                tokens.ink.alpha(0.075)
+            },
+        )
+        .no_focus_ring()
         .on_press(move |_s: &mut S, tx: &mut rune::Tx| {
             if !input_disabled {
                 tx.focus("composer-input", false);
@@ -481,7 +478,9 @@ pub fn composer_view<S: 'static>(
         .children((!draft.files.is_empty()).then(|| file_chips_row(&draft.files, tokens, on_action.clone())))
         .child(auto_grow(field, 1, 8))
         .child(tb);
-    let card = apply_shadows(body, &tokens.shadows.glass_drop);
+    let card = body
+        .box_shadow(shadow(1.0, 6.0, 0.0, Color::BLACK.alpha(0.035), false))
+        .box_shadow(shadow(0.0, 32.0, 0.0, Color::BLACK.alpha(0.03), false));
 
     let mut anchor = col().key("composer-card-anchor").w_full().child(card);
     if let Some((p, est_h, _)) = popup {
@@ -496,6 +495,13 @@ pub fn composer_view<S: 'static>(
         };
         anchor = anchor.child(el().absolute(0.0, -(est_h + 8.0)).w_full().child(animated));
     }
+    let stopped = !busy
+        && session_id.is_some()
+        && store
+            .sync
+            .session
+            .as_ref()
+            .is_some_and(|session| session.summary.status == Some(protocol::TurnStatus::Stopped));
     let region = col()
         .key("composer-region")
         .w_full()
@@ -503,6 +509,10 @@ pub fn composer_view<S: 'static>(
         .px(24.0)
         .pb(16.0)
         .children(session_id.is_none().then(|| context_capsules_bar(store, tokens, ui, on_action)))
+        .children(
+            stopped
+                .then(|| super::primitives::lbl("已停止生成", 12.0, 400.0, 18.0, tokens.ink_faint).mb(6.0)),
+        )
         .child(anchor);
     row().w_full().center().child(region)
 }

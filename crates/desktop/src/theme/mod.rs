@@ -36,7 +36,7 @@ pub const RADIUS_XL: f32 = 12.0;
 pub const RADIUS_PANEL: f32 = 14.0;
 pub const RADIUS_MODAL: f32 = 16.0;
 pub const RADIUS_PORCELAIN: f32 = 18.0;
-pub const RADIUS_COMPOSER: f32 = 20.0;
+pub const RADIUS_COMPOSER: f32 = 22.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
 pub const HEADER_HEIGHT: f32 = 48.0;

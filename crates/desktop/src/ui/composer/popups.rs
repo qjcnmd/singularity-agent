@@ -12,7 +12,7 @@ use crate::state::annotations::DraftAnnotation;
 use crate::state::drafts::{InputTrigger, InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::models::selected_model;
 use crate::state::workspace::{path_base_name, split_path_name_dir};
-use crate::theme::{FONT_SIZE_META, RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows, hex};
+use crate::theme::{FONT_SIZE_META, RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows};
 use crate::ui::primitives::{file_chip, inline_error_retry_row, lbl, skills_cache_read_instant};
 
 use super::{CANDIDATE_ROW_HEIGHT, ComposerAction, ComposerUi, chevron, circle_x};
@@ -455,13 +455,13 @@ pub(super) fn composer_toolbar<S: 'static>(
             }
         })
         .child(icons::plus(
-            16.0,
+            18.0,
             if attach_off {
                 tokens.ink_soft.alpha(0.45)
             } else {
-                tokens.ink_soft
+                tokens.ink
             },
-            1.8,
+            1.9,
         ));
 
     let catalog = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
@@ -474,12 +474,12 @@ pub(super) fn composer_toolbar<S: 'static>(
     let mut picker = row()
         .key("model-picker-trigger")
         .h(26.0)
-        .w(crate::theme::MODEL_PICKER_WIDTH)
+        .max_w(crate::theme::MODEL_PICKER_WIDTH)
         .min_w(0.0)
         .justify_end()
         .px(8.0)
         .gap(5.0)
-        .radius(RADIUS_PILL)
+        .radius(6.0)
         .fill(if model_picker_open {
             tokens.fill
         } else {
@@ -524,28 +524,14 @@ pub(super) fn composer_toolbar<S: 'static>(
     }
 
     let (core_bg, core_icon) = match mode {
-        SendMode::Send => (tokens.accent, icons::arrow_up(16.0, tokens.ink_on_accent, 2.2)),
-        SendMode::Stop => (tokens.ink, icons::stop_square_icon(10.0, tokens.canvas)),
+        SendMode::Send => (tokens.accent, icons::arrow_up(17.0, tokens.ink_on_accent, 1.6)),
+        SendMode::Stop => (tokens.ink, el().size(9.0, 9.0).radius(1.25).fill(tokens.canvas)),
         SendMode::Busy => (
             tokens.fill,
-            el().rotate((ui.busy_spin_sec / 0.75) * std::f32::consts::TAU).child(icons::loader_circle(
-                15.0,
-                tokens.ink_soft,
-                2.0,
-            )),
+            icons::loader_circle(15.0, tokens.ink_soft, 2.0)
+                .rotate((ui.busy_spin_sec / 0.75) * std::f32::consts::TAU),
         ),
-        SendMode::Idle => (
-            if tokens.dark { hex("#2d2d2d") } else { tokens.fill },
-            icons::arrow_up(
-                16.0,
-                if tokens.dark {
-                    hex("#888888")
-                } else {
-                    tokens.ink_faint
-                },
-                2.2,
-            ),
-        ),
+        SendMode::Idle => (tokens.accent.alpha(0.38), icons::arrow_up(17.0, tokens.ink_on_accent, 1.6)),
     };
     let on = matches!(mode, SendMode::Send | SendMode::Stop);
     let label = match mode {
@@ -554,7 +540,7 @@ pub(super) fn composer_toolbar<S: 'static>(
         SendMode::Busy => "正在处理",
         SendMode::Idle => store.submission_state().blocked_reason.unwrap_or("发送消息"),
     };
-    let core = el().size(30.0, 30.0).radius(15.0).fill(core_bg).center().child(core_icon);
+    let core = el().size(28.0, 28.0).radius(14.0).fill(core_bg).center().child(core_icon);
     let send_btn = el()
         .key("composer-send-button")
         .size(32.0, 32.0)
@@ -576,12 +562,11 @@ pub(super) fn composer_toolbar<S: 'static>(
 
     row()
         .w_full()
-        .mt(8.0)
-        .ml(-7.0)
+        .mt(25.5)
         .center_y()
-        .child(attach_btn)
+        .child(attach_btn.ml(-7.0))
         .child(el().grow(1.0))
-        .child(row().min_w(0.0).gap(6.0).center_y().child(picker).child(send_btn.shrink_by(0.0)))
+        .child(row().min_w(0.0).gap(10.0).center_y().child(picker).child(send_btn.shrink_by(0.0)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
