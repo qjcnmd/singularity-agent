@@ -28,10 +28,10 @@ use crate::state::{
     timeline::plain_command_output,
 };
 
-const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
-const TEST_SESSION_ID: &str = "test-session-1";
+pub(crate) const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
+pub(crate) const TEST_SESSION_ID: &str = "test-session-1";
 
-fn test_summary() -> ThreadSummary {
+pub(crate) fn test_summary() -> ThreadSummary {
     ThreadSummary {
         thread_id: TEST_SESSION_ID.into(),
         cwd: TEST_WORKSPACE_ROOT.into(),
@@ -42,7 +42,7 @@ fn test_summary() -> ThreadSummary {
     }
 }
 
-fn test_bootstrap() -> AppBootstrap {
+pub(crate) fn test_bootstrap() -> AppBootstrap {
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     AppBootstrap {
         drafts: Some(BTreeMap::new()),
@@ -70,7 +70,7 @@ fn test_bootstrap() -> AppBootstrap {
     }
 }
 
-fn test_session_read() -> SessionReadResult {
+pub(crate) fn test_session_read() -> SessionReadResult {
     SessionReadResult {
         revision: 1,
         history: ThreadHistory {
@@ -103,7 +103,7 @@ fn test_session_read() -> SessionReadResult {
     }
 }
 
-fn seed_test_store(store: &mut AppStore) {
+pub(crate) fn seed_test_store(store: &mut AppStore) {
     store.apply_bootstrap_result(test_bootstrap());
     store.apply_session_read_ok(test_session_read());
     store.bootstrap_load = LoadStatus::Idle;
@@ -449,11 +449,9 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     let origin_a = origin_session(Some("s-a"));
     let origin_b = origin_session(Some("s-b"));
 
-    // Simulate concurrent in-flight submits for two sessions (P1 #2).
     store.in_flight_submits.insert(origin_a, ("s-a".into(), draft_a));
     store.in_flight_submits.insert(origin_b.clone(), ("s-b".into(), draft_b));
 
-    // Session A succeeds: must NOT clear Session B's in-flight slot.
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
             session_id: Some("s-a".into()),
@@ -464,7 +462,6 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     );
     assert!(store.in_flight_submits.contains_key(&origin_b));
 
-    // Session B fails: restores B's draft and bumps restore_draft_seq (P1 #1).
     let seq_before = store.restore_draft_seq;
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
@@ -477,7 +474,6 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     assert_eq!(store.drafts.get("s-b").text, "msg B");
     assert_eq!(store.restore_draft_seq, seq_before + 1);
 
-    // Syncing composer restores empty input when restore_draft_seq advances (P1 #1).
     let mut app = crate::ui::DesktopApp::new();
     seed_test_store(&mut app.store);
     app.last_draft_key = app.store.draft_key().map(str::to_owned);
@@ -513,7 +509,6 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     seed_test_store(&mut store);
     store.latest_read_id = Some(42);
 
-    // Bootstrap arrives with empty workspaces, pruning selected_session_id (P1 #3).
     let mut empty_boot = test_bootstrap();
     empty_boot.revision += 5;
     empty_boot.workspaces.clear();
@@ -522,7 +517,6 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     assert_eq!(store.latest_read_id, None);
     assert_eq!(store.active_session_id(), None);
 
-    // Stream frames must not remain frozen behind a leaked latest_read_id.
     let next_rev = store.sync.revision + 1;
     assert!(store.apply_stream_frame(StreamEnvelope {
         revision: next_rev,
@@ -538,7 +532,6 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
     let read = test_session_read();
     let sid = read.history.summary.thread_id.clone();
 
-    // Simulate select_session clearing state.session while live_sessions already has a newer revision (P1 #4).
     store.sync.session = None;
     store.sync.live_sessions.insert(
         sid.clone(),
@@ -567,12 +560,11 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     store.prefs.viewport_anchors.insert(
         TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
-            anchor_item_id: "__scroll__".into(),
+            anchor_item_id: crate::state::prefs::SCROLL_ANCHOR_ID.into(),
             offset: 120.0,
         },
     );
 
-    // AppChanged drops the workspace BEFORE WorkspaceRemoved arrives (P1 #9).
     let mut next_boot = test_bootstrap();
     next_boot.revision += 2;
     next_boot.workspaces.clear();
@@ -606,7 +598,6 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     let session = store.sync.session.as_ref().unwrap();
     assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
 
-    // Stream delta updates cached timeline and bumps revision.
     let start_rev = store.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 1,
@@ -625,7 +616,6 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     let session = store.sync.session.as_ref().unwrap();
     assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
 
-    // Switching to new task clears cached timeline.
     store.new_task(Some(TEST_WORKSPACE_ROOT.into()), None);
     assert!(store.active_timeline().is_empty());
 }

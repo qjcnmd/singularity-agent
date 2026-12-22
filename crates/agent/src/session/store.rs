@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::format::{Result, SessionEntry, SessionError, SessionMetadata};
 use super::manager::{SessionData, SessionManager};
-use super::{new_entry_id, session_images_directory, session_outputs_directory};
+use super::{new_entry_id, session_images_directory};
 
 const DATABASE_VERSION: u32 = 1;
 const ACTIVE_CHAIN_ENTRIES_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id, payload_json) AS (
@@ -25,7 +25,6 @@ const ACTIVE_CHAIN_BRANCH_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, 
      SELECT e.id, e.parent_id, e.seq, e.edit_origin_id FROM chain JOIN entries e ON e.id = chain.parent_id WHERE e.session_id = ?1
  ) SELECT id, seq, edit_origin_id FROM chain";
 
-/// Opens and shares the workbench's SQLite database and session attachment location.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     db: Arc<Mutex<Connection>>,
@@ -169,11 +168,11 @@ impl SessionStore {
             return Err(SessionError::NotFound(id.into()));
         }
         txn.execute("DELETE FROM drafts WHERE session_key = ?1", [id])?;
-        let paths = [
-            session_images_directory(&self.attachments, id),
-            session_outputs_directory(&self.attachments, id),
-        ];
-        let staging_name = format!(".delete-{}", Uuid::new_v4());
+        let paths: Vec<PathBuf> = super::ATTACHMENT_CATEGORIES
+            .iter()
+            .map(|category| self.attachments.join(category).join(id))
+            .collect();
+        let staging_name = staged_delete_name(id, Uuid::new_v4());
         let mut staged = Vec::new();
         let result = (|| -> Result<()> {
             for original in &paths {
@@ -198,6 +197,125 @@ impl SessionStore {
             }
         }
         result
+    }
+
+    /// Must only run after the exclusive data-directory lock is acquired and before serving requests.
+    pub fn recover_staged_deletions(&self) {
+        for category in super::ATTACHMENT_CATEGORIES {
+            self.recover_staged_category(&self.attachments.join(category));
+        }
+    }
+
+    fn recover_staged_category(&self, root: &Path) {
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(?root, %error, "failed to scan attachment directory for staged deletions");
+                return;
+            }
+        };
+
+        let mut candidates: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(?root, %error, "failed to read attachment directory entry during recovery");
+                    continue;
+                }
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(".delete-") {
+                continue;
+            }
+            let path = entry.path();
+            let Some((session_id, _op_id)) = parse_staged_delete_name(name) else {
+                tracing::warn!(?path, "preserving unrecognized staged deletion entry");
+                continue;
+            };
+            if !is_real_directory(&path) {
+                tracing::warn!(?path, "preserving non-directory or reparse-point staged deletion entry");
+                continue;
+            }
+            candidates.entry(session_id.to_owned()).or_default().push(path);
+        }
+
+        for (session_id, staged_dirs) in candidates {
+            let exists = {
+                let db = self.lock();
+                db.prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")
+                    .and_then(|mut stmt| stmt.exists([session_id.as_str()]))
+            };
+            match exists {
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        ?staged_dirs,
+                        %error,
+                        "database query failed during staged deletion recovery; preserving directories"
+                    );
+                }
+                Ok(false) => {
+                    for staged in staged_dirs {
+                        if let Err(error) = std::fs::remove_dir_all(&staged) {
+                            tracing::warn!(
+                                %session_id,
+                                ?staged,
+                                %error,
+                                "failed to clean up committed staged deletion directory"
+                            );
+                        }
+                    }
+                }
+                Ok(true) => {
+                    let original = root.join(&session_id);
+                    match std::fs::symlink_metadata(&original) {
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound && staged_dirs.len() == 1 =>
+                        {
+                            let staged = &staged_dirs[0];
+                            if let Err(error) = std::fs::rename(staged, &original) {
+                                tracing::warn!(
+                                    %session_id,
+                                    ?staged,
+                                    ?original,
+                                    %error,
+                                    "failed to restore staged session directory"
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            tracing::warn!(
+                                %session_id,
+                                ?original,
+                                ?staged_dirs,
+                                "both original and staged session directories exist; preserving both"
+                            );
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            tracing::warn!(
+                                %session_id,
+                                ?staged_dirs,
+                                "multiple staged deletion candidates exist for live session; preserving all"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %session_id,
+                                ?original,
+                                ?staged_dirs,
+                                %error,
+                                "cannot inspect original session directory during recovery; preserving staged directories"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn image_data(&self, id: &str, image_id: &str) -> Result<String> {
@@ -326,6 +444,41 @@ impl SessionStore {
     pub(super) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().expect("session database lock poisoned")
     }
+}
+
+fn staged_delete_name(session_id: &str, op_id: Uuid) -> String {
+    format!(".delete-{session_id}-{op_id}")
+}
+
+fn parse_staged_delete_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix(".delete-")?;
+    if rest.len() != 73 || rest.as_bytes()[36] != b'-' {
+        return None;
+    }
+    let session_id = &rest[..36];
+    let op_id = &rest[37..];
+    validate_id(session_id).ok()?;
+    validate_id(op_id).ok()?;
+    Some((session_id, op_id))
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if !ft.is_dir() || ft.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -502,7 +655,6 @@ pub(super) fn load_entries_and_branches(
     let mut branches = HashMap::new();
     let mut entries = Vec::new();
     if !has_edits {
-        // Sequential scan over session_entries when unedited; verify the parent chain matches the CTE.
         let mut linear = txn.prepare_cached(
             "SELECT parent_id, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq",
         )?;
@@ -528,7 +680,6 @@ pub(super) fn load_entries_and_branches(
             record_branch_row(txn, id, row, &mut edits_by_origin, &mut branches)?;
         }
     }
-    // Walking leaf -> parent_id visits rows in strictly descending seq order.
     entries.reverse();
     Ok((entries, branches))
 }

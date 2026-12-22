@@ -118,7 +118,10 @@ pub const fn provider_protocol_label(protocol: ProviderApiProtocol) -> &'static 
 }
 
 pub const fn provider_supports_thinking_toggle(protocol: ProviderApiProtocol) -> bool {
-    matches!(protocol, ProviderApiProtocol::Messages)
+    match protocol {
+        ProviderApiProtocol::Messages => true,
+        ProviderApiProtocol::Responses => false,
+    }
 }
 
 pub const PROVIDER_PROTOCOL_LIST: [ProviderApiProtocol; 2] =

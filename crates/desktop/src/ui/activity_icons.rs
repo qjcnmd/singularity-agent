@@ -1,9 +1,3 @@
-//! Native Rune vector icons & semantic micro-animations for Singularity.
-//!
-//! All 14 icons match the finalized `24x24` SVG geometry and ~1.44s continuous cadence.
-//! Conversation activity icons animate strictly when `running == true`; at rest (`running == false`)
-//! they render crisp, completely still vector strokes.
-
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
 
@@ -161,9 +155,6 @@ fn push_dot(shape: Shape, c: [f32; 2], r: f32, color: Color) -> Shape {
     shape.segment([c[0] - 0.01, c[1]], [c[0] + 0.01, c[1]], r * 2.0, LineCap::Round, color)
 }
 
-/// Renders one of the 14 finalized icons at `size` points.
-/// For `PanelP13`, `time_sec` is the one-shot animation progress `0.0..=1.0`.
-/// For all conversation icons, `running == false` renders the crisp static rest pose.
 pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running: bool, time_sec: f32) -> El {
     let w = stroke_w(size, 1.85);
     let shape = match kind {
@@ -286,7 +277,6 @@ fn build_thinking(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     s
 }
 
-/// 运行命令 T4: 终端框内稀疏双行清晰上滚（大行距 4.6，14.5px 不粘连；静止态为经典 `>_`）
 #[expect(clippy::cast_precision_loss, reason = "small loop indices fit exactly in f32")]
 fn build_command(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     static BOX: OnceLock<Path> = OnceLock::new();
@@ -545,7 +535,6 @@ fn build_mcp(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     push_dot(s, [x2, y2], w * 0.72, color)
 }
 
-/// 上下文压缩 C4（改）: 两侧方括号 `[` `]` 固定静止；静止态居中两条短横线，执行时括号内稀疏内容行像 T4 一样清晰上滚并两端淡入淡出。
 #[expect(clippy::cast_precision_loss, reason = "small loop indices fit exactly in f32")]
 fn build_compaction(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     let mut s = Shape::new()

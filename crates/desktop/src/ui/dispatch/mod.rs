@@ -1,20 +1,20 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 mod composer;
+mod images;
 mod panels;
 mod settings;
 mod sidebar;
+#[cfg(test)]
+mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use protocol::HistoryItem;
-use rune::{Pixels, TextEdit};
+use rune::TextEdit;
 
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::execution::SessionContext;
-use crate::state::workspace::{FileTab, normalize_path, workspace_key};
-use crate::state::{origin_delete_session, origin_remove_workspace, origin_rename_session};
+use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
 use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
@@ -32,12 +32,9 @@ use super::{
     image_content_hash,
 };
 
-const MAX_SESSION_IMAGE_PIXELS: usize = 32;
-const MAX_DRAFT_THUMB_PIXELS: usize = 24;
-const MAX_LIGHTBOX_PIXELS: usize = 8;
+pub use images::ImageCacheUi;
+use images::{ensure_images_loaded, sync_active_draft_thumbnails, sync_decoded_images};
 
-/// Synchronizes ephemeral UI controls (composer draft text, settings fields, candidate lists)
-// after bootstrap, session switch, rewind, or failed submit restore.
 pub use composer::{
     handle_annotations, handle_composer, handle_conversation, handle_diagram, handle_model_picker,
 };
@@ -47,28 +44,10 @@ pub use panels::{handle_file_panel, handle_right_rail};
 pub use settings::handle_settings;
 pub use sidebar::{handle_header, handle_sidebar};
 
-fn insert_lru<K: Ord + Clone, V>(
-    map: &mut BTreeMap<K, V>,
-    order: &mut Vec<K>,
-    key: K,
-    value: V,
-    limit: usize,
-) {
-    if let Some(pos) = order.iter().position(|k| k == &key) {
-        order.remove(pos);
-    } else if map.len() >= limit && !order.is_empty() {
-        let oldest = order.remove(0);
-        map.remove(&oldest);
-    }
-    order.push(key.clone());
-    map.insert(key, value);
-}
-
 fn sync_dialog<T>(
     slot: &mut Option<T>,
     store: &crate::state::AppStore,
-    method: &str,
-    origin: impl FnOnce(&T) -> String,
+    action: impl FnOnce(&T) -> crate::state::PendingAction,
     pending: impl Fn(&mut T) -> &mut bool,
     error: impl Fn(&mut T) -> &mut Option<String>,
 ) {
@@ -78,29 +57,16 @@ fn sync_dialog<T>(
     if !*pending(dlg) {
         return;
     }
-    let orig = origin(dlg);
-    if store.pending_actions.contains(&crate::state::pending_key(method, &orig)) {
+    let pending_action = action(dlg);
+    if store.is_pending(&pending_action) {
         return;
     }
     *pending(dlg) = false;
+    let orig = pending_action.origin();
     if let Some(err) = store.action_errors.get(&orig) {
         *error(dlg) = Some(err.clone());
     } else {
         *slot = None;
-    }
-}
-
-pub(super) fn sync_active_draft_thumbnails(app: &mut DesktopApp) {
-    let active_urls: Vec<String> =
-        app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
-    app.composer.decoded_images.retain(|url, _| active_urls.iter().any(|u| u == url));
-    for url in active_urls {
-        if !app.composer.decoded_images.contains_key(&url) {
-            let hash = image_content_hash(&url);
-            if let Some(px) = app.draft_thumb_pixels.get(&hash).cloned() {
-                app.composer.decoded_images.insert(url, px);
-            }
-        }
     }
 }
 
@@ -129,10 +95,6 @@ pub(super) fn sync_active_workspace_diff_ui(app: &mut DesktopApp) {
     }
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "flat sequential event/action router kept together for readability"
-)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -166,14 +128,15 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.annotations.selected_text = None;
         app.annotations.selected_message_id = None;
         app.conversation.editing_message_id = None;
-        app.conversation.inline_edit_submitting = false;
+        app.conversation.inline_edit_request_seq = None;
         app.conversation.inline_edit_error = None;
+        app.images.reset_for_session(sid.as_deref());
         app.conversation.pending_scroll_restore_y = sid
             .as_deref()
             .and_then(|id| app.store.prefs.viewport_anchors.get(id))
             .and_then(|a| match a {
                 crate::state::prefs::ViewportAnchor::Anchored { anchor_item_id, offset }
-                    if anchor_item_id == "__scroll__" && *offset > 0.0 =>
+                    if anchor_item_id == crate::state::prefs::SCROLL_ANCHOR_ID && *offset > 0.0 =>
                 {
                     Some(*offset as f32)
                 }
@@ -181,53 +144,21 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
             });
     }
 
-    if let Some((target_sid, entry_id)) = app.pending_branch_switch.clone()
-        && app.store.active_session_id() == Some(target_sid.as_str())
-        && app.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == target_sid)
-    {
-        app.pending_branch_switch = None;
-        if let Some(bridge) = app.bridge.as_ref() {
-            app.store.switch_branch(target_sid, entry_id, bridge);
+    if let Some(pending) = app.pending_branch_switch.as_ref() {
+        let stale = pending.selection_request != app.store.selection_request()
+            || app.store.active_session_id() != Some(pending.session_id.as_str())
+            || app.store.session_load.is_error();
+        if stale {
+            app.pending_branch_switch = None;
+        } else if app.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == pending.session_id)
+            && let Some(pending) = app.pending_branch_switch.take()
+            && let Some(bridge) = app.bridge.as_ref()
+        {
+            app.store.switch_branch(pending.session_id, pending.entry_id, bridge);
         }
     }
 
-    for (key, w, h, rgba) in std::mem::take(&mut app.store.decoded_image_queue) {
-        app.pending_decode_keys.remove(&key);
-        let px = Pixels::from_rgba(w, h, rgba);
-        if let Some(hex) = key.strip_prefix("draft-thumb:") {
-            if let Ok(hash) = u64::from_str_radix(hex, 16) {
-                insert_lru(
-                    &mut app.draft_thumb_pixels,
-                    &mut app.draft_thumb_pixels_order,
-                    hash,
-                    px,
-                    MAX_DRAFT_THUMB_PIXELS,
-                );
-            }
-        } else if let Some(sess_key) = key.strip_prefix("sess-inline:") {
-            insert_lru(
-                &mut app.session_images_pixels,
-                &mut app.session_images_pixels_order,
-                sess_key.to_owned(),
-                px,
-                MAX_SESSION_IMAGE_PIXELS,
-            );
-        } else if key.starts_with("draft-full:") || key.starts_with("sess-full:") {
-            if app.image_lightbox.as_ref().is_some_and(|lb| lb.key == key)
-                && let Some(lb) = app.image_lightbox.as_mut()
-            {
-                lb.pixels = Some(px.clone());
-            }
-            insert_lru(
-                &mut app.lightbox_pixels,
-                &mut app.lightbox_pixels_order,
-                key,
-                px,
-                MAX_LIGHTBOX_PIXELS,
-            );
-        }
-    }
-    sync_active_draft_thumbnails(app);
+    sync_decoded_images(app);
 
     if let Some(bootstrap) = app.store.sync.bootstrap.as_ref() {
         let valid_ws_keys: BTreeSet<String> =
@@ -238,107 +169,30 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.inflight_diffs.retain(|(ws, _)| valid_ws_keys.contains(ws));
         app.diff_errors.retain(|(ws, _), _| valid_ws_keys.contains(ws));
         app.expanded_diff_files_by_ws.retain(|ws, _| valid_ws_keys.contains(ws));
-        app.session_images_pixels
-            .retain(|k, _| k.split_once('\0').is_some_and(|(s, _)| valid_sessions.contains(s)));
-        app.session_images_pixels_order
-            .retain(|k| k.split_once('\0').is_some_and(|(s, _)| valid_sessions.contains(s)));
+        app.images.prune_sessions(&valid_sessions);
     }
 
-    if app.store.last_rewind_ok_seq > app.last_rewind_ok_seq {
-        app.last_rewind_ok_seq = app.store.last_rewind_ok_seq;
-        app.conversation.inline_edit_submitting = false;
-        app.conversation.inline_edit_error = None;
-        app.conversation.editing_message_id = None;
-        app.conversation.inline_edit = TextEdit::new("");
-    }
-    if let Some((_rsid, err)) = app.store.last_rewind_error.take() {
-        app.conversation.inline_edit_submitting = false;
-        app.conversation.inline_edit_error = Some(err);
+    for comp in std::mem::take(&mut app.store.rewind_completions) {
+        let matches_editor = app.store.active_session_id() == Some(comp.session_id.as_str())
+            && app.conversation.editing_message_id.as_deref() == Some(comp.message_id.as_str())
+            && app.conversation.inline_edit_request_seq == Some(comp.edit_seq);
+        if matches_editor {
+            app.conversation.inline_edit_request_seq = None;
+            if let Some(err) = comp.error {
+                app.conversation.inline_edit_error = Some(err);
+            } else {
+                app.conversation.inline_edit_error = None;
+                app.conversation.editing_message_id = None;
+                app.conversation.inline_edit = TextEdit::new("");
+            }
+        }
     }
 
     refresh_composer_candidates(app);
     app.composer.close_empty_group_popover(&app.store, app.reduced_motion.get());
     sync_picker_effort(app, true);
 
-    if app.store.settings_modal_open {
-        app.settings.sync_from_store(&app.store);
-        sync_instruction_draft(app);
-        if let Some(ws) = settings_workspace(app) {
-            let ws_key = workspace_key(&ws);
-            if app.store.skills.get(&ws, Instant::now()).is_some() {
-                app.settings.skill_loading = false;
-                app.settings.skill_error = None;
-            } else if let Some(err) = app.store.skills_errors.get(&ws_key) {
-                app.settings.skill_loading = false;
-                app.settings.skill_error = Some(err.clone());
-            }
-        }
-        let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if let Some(err) = app.store.instructions_errors.get(&inst_key) {
-            app.settings.instructions_loading = false;
-            app.settings.instructions_saving = false;
-            app.settings.instructions_error = Some(err.clone());
-        }
-    }
-    if let Some((pid, models)) = app.store.discovered_models.take()
-        && let Some(p) = app.settings.provider_editor.as_mut()
-        && p.provider_id.text.trim() == pid
-    {
-        p.fetching = false;
-        p.failure = None;
-        if models.is_empty() {
-            p.failure = Some("未获取到任何模型。".to_owned());
-        } else {
-            app.settings.discovered_models = Some(models);
-            app.settings.discovered_picked.clear();
-            app.settings.sub_dialog_enter.restart();
-        }
-    }
-    if let Some((pid, err)) = app.store.discovered_models_error.take()
-        && let Some(p) = app.settings.provider_editor.as_mut()
-        && p.provider_id.text.trim() == pid
-    {
-        p.fetching = false;
-        p.failure = Some(err);
-    }
-    let mut needs_context_refresh = false;
-    if app.store.provider_saved_seq > app.settings.last_provider_saved_seq {
-        app.settings.last_provider_saved_seq = app.store.provider_saved_seq;
-        app.settings.protocol_picker_open = false;
-        app.settings.provider_editor = None;
-        needs_context_refresh = true;
-    }
-    if app.store.provider_removed_seq > app.settings.last_provider_removed_seq {
-        app.settings.last_provider_removed_seq = app.store.provider_removed_seq;
-        app.settings.provider_confirm_remove = None;
-        app.settings.provider_editor = None;
-        app.settings.protocol_picker_open = false;
-        needs_context_refresh = true;
-    }
-    if app.store.web_search_saved_seq > app.settings.last_web_search_saved_seq {
-        app.settings.last_web_search_saved_seq = app.store.web_search_saved_seq;
-        app.settings.web_search_saved.set_pending(());
-        app.settings.web_search_key = TextEdit::new("");
-        app.settings.web_search_clear_key = false;
-        needs_context_refresh = true;
-    }
-    if app.store.mcp_saved_seq > app.settings.last_mcp_saved_seq {
-        app.settings.last_mcp_saved_seq = app.store.mcp_saved_seq;
-        app.settings.mcp_editor = None;
-        app.settings.mcp_error = None;
-        needs_context_refresh = true;
-    }
-    if app.store.instructions_saved_seq > app.settings.last_instructions_saved_seq {
-        app.settings.last_instructions_saved_seq = app.store.instructions_saved_seq;
-        let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if app.store.instructions_saved_target.as_ref() == Some(&current_inst_key) {
-            app.settings.instructions_saving = false;
-            app.settings.instructions_saved = true;
-            app.settings.instructions_saved_timer = 2.4;
-        }
-        needs_context_refresh = true;
-    }
-    if needs_context_refresh {
+    if settings::sync_settings_after_state_change(app) {
         refresh_context_preview(app);
     }
     if let Some(session) = app.store.sync.session.as_mut()
@@ -348,28 +202,24 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.right_rail.compact_done_timer = 1.4;
         app.right_rail.compact_confirming = false;
     }
-    // Sync non-optimistic sidebar dialogs (close only when RPC succeeded).
     sync_dialog(
         &mut app.rename_dialog,
         &app.store,
-        "session.rename",
-        |d| origin_rename_session(&d.session_id),
+        |d| crate::state::PendingAction::RenameSession(d.session_id.clone()),
         |d| &mut d.pending,
         |d| &mut d.error,
     );
     sync_dialog(
         &mut app.delete_dialog,
         &app.store,
-        "session.delete",
-        |d| origin_delete_session(&d.session_id),
+        |d| crate::state::PendingAction::DeleteSession(d.session_id.clone()),
         |d| &mut d.pending,
         |d| &mut d.error,
     );
     sync_dialog(
         &mut app.remove_workspace_dialog,
         &app.store,
-        "workspace.remove",
-        |d| origin_remove_workspace(&d.workspace.root),
+        |d| crate::state::PendingAction::RemoveWorkspace(d.workspace.root.clone()),
         |d| &mut d.pending,
         |d| &mut d.error,
     );
@@ -391,7 +241,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     app.file_panel.prune_tabs(&open_tab_ids);
     for tab in tabs {
         if let FileTab::File { id, cwd, path, .. } = tab {
-            let key = format!("{}\0{}", workspace_key(cwd), normalize_path(path));
+            let key = workspace_doc_key(cwd, path);
             if let Some(err) = failed_docs.get(&key) {
                 app.file_panel.loading_tabs.remove(id);
                 app.file_panel.tab_errors.insert(id.clone(), err.clone());
@@ -404,7 +254,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     app.file_panel.loading_tabs.retain(|id| {
         tabs.iter().any(|t| match t {
             FileTab::File { id: tid, cwd, path, .. } if tid == id => {
-                let key = format!("{}\0{}", workspace_key(cwd), normalize_path(path));
+                let key = workspace_doc_key(cwd, path);
                 !open_docs.contains_key(&key) && !failed_docs.contains_key(&key)
             }
             _ => false,
@@ -449,12 +299,10 @@ pub(super) fn workspace_changes_version(app: &DesktopApp, ws: &str) -> String {
     format!("{phase}:{fact_count}:{mutating}:{bg_sig}")
 }
 
-/// Revalidates context preview in place for the active workspace without flickering capsules.
 pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
     app.store.refresh_context_preview(app.bridge.as_ref());
 }
 
-/// Triggers a full resync (`Ctrl+R`, per `docs/decisions.md:17`).
 pub fn resync_all(app: &mut DesktopApp) {
     app.store.workspace_changes.clear(None);
     app.store.changes_version_by_ws.clear();
@@ -463,6 +311,7 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.failed_file_tabs.clear();
     app.store.failed_session_images.clear();
     app.store.pending_session_image_reads.clear();
+    app.images.clear_all_failures();
     app.inflight_diffs.clear();
     app.diff_errors.clear();
     app.file_panel.inflight_diffs.clear();
@@ -474,95 +323,38 @@ pub fn resync_all(app: &mut DesktopApp) {
     ensure_data_loaded(app);
 }
 
-/// Ensures active tabs/panels lazily fetch missing backend data (changed files, diffs, files,
-/// skills, MCP servers, instructions, context preview, session context, and image thumbnails).
+pub(super) fn retry_active_session(app: &mut DesktopApp) {
+    if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
+        app.images.clear_session_failures(&sid);
+    }
+    if let Some(bridge) = app.bridge.as_ref() {
+        app.store.retry_session(bridge);
+    }
+}
+
 pub fn ensure_data_loaded(app: &mut DesktopApp) {
     if app.bridge.is_none() {
         return;
     }
-    ensure_images_and_session_context_loaded(app);
+    ensure_images_loaded(app);
+    ensure_session_context_loaded(app);
     ensure_active_file_tab_loaded(app);
     ensure_active_workspace_data_loaded(app);
     sync_active_workspace_diff_ui(app);
 }
 
-fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
-    // Decode draft image thumbnails off the UI thread (keyed by compact content hash).
-    let draft_images: Vec<String> =
-        app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
-    for data_url in draft_images {
-        let hash = image_content_hash(&data_url);
-        if let Some(px) = app.draft_thumb_pixels.get(&hash).cloned() {
-            app.composer.decoded_images.entry(data_url).or_insert(px);
-            continue;
-        }
-        let decode_key = format!("draft-thumb:{hash:016x}");
-        if app.pending_decode_keys.insert(decode_key.clone())
-            && let Some(bridge) = app.bridge.as_ref()
-        {
-            bridge.decode_data_url_image_async(decode_key, data_url, 256);
-        }
-    }
-
-    // Fetch & decode images attached to messages or tool outputs in the active session.
-    if let Some(session) = app.store.sync.session.as_mut() {
-        let sid = session.summary.thread_id.clone();
-        let mut needed_ids = Vec::new();
-        for turn in &session.facts {
-            for item in &turn.items {
-                match item {
-                    HistoryItem::Message { images, .. } => {
-                        needed_ids.extend(images.iter().map(|img| img.id.clone()));
-                    }
-                    HistoryItem::Tool { result: Some(res), .. } => {
-                        needed_ids.extend(res.images.iter().map(|img| img.id.clone()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for img_id in needed_ids {
-            let sess_key = format!("{sid}\0{img_id}");
-            if app.session_images_pixels.contains_key(&sess_key) {
-                continue;
-            }
-            let img_key = (sid.clone(), img_id.clone());
-            if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
-                let decode_key = format!("sess-inline:{sess_key}");
-                if app.pending_decode_keys.insert(decode_key.clone())
-                    && let Some(bridge) = app.bridge.as_ref()
-                {
-                    bridge.decode_data_url_image_async(decode_key, data_url, 1024);
-                }
-            } else if !app.store.failed_session_images.contains(&img_key)
-                && app.store.pending_session_image_reads.insert(img_key)
-                && let Some(bridge) = app.bridge.as_ref()
-            {
-                bridge.session_image_read(sid.clone(), img_id);
-            }
-        }
-        if app.store.prefs.background_open
-            && app.right_rail.context_open
-            && session.runtime.phase == protocol::SessionPhase::Idle
-            && session.context == SessionContext::Missing
-            && let Some(bridge) = app.bridge.as_ref()
-        {
-            let request_id = bridge.next_request_id();
-            session.context = SessionContext::Loading(request_id);
-            bridge.inspect_session_context(sid, request_id);
-        }
-    }
-
-    // If an open session-image lightbox just received its data_url, trigger crisp 1600px decode.
-    if let Some(lb) = app.image_lightbox.as_ref()
-        && let Some(sess_key) = lb.key.strip_prefix("sess-full:")
-        && !app.lightbox_pixels.contains_key(&lb.key)
-        && let Some((sid, img_id)) = sess_key.split_once('\0')
-        && let Some(data_url) = app.store.session_images.get(&(sid.to_owned(), img_id.to_owned())).cloned()
-        && app.pending_decode_keys.insert(lb.key.clone())
+fn ensure_session_context_loaded(app: &mut DesktopApp) {
+    if let Some(session) = app.store.sync.session.as_mut()
+        && app.store.prefs.background_open
+        && app.right_rail.context_open
+        && session.runtime.phase == protocol::SessionPhase::Idle
+        && session.context == SessionContext::Missing
         && let Some(bridge) = app.bridge.as_ref()
     {
-        bridge.decode_data_url_image_async(lb.key.clone(), data_url, 1600);
+        let sid = session.summary.thread_id.clone();
+        let request_id = bridge.next_request_id();
+        session.context = SessionContext::Loading(request_id);
+        bridge.inspect_session_context(sid, request_id);
     }
 }
 
@@ -580,7 +372,6 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
                 }
             }
             if let Some(path) = focus_path {
-                // Consume one-shot focus_path so collapsing the file later never re-expands it.
                 if let Some(FileTab::Changes { focus_path: fp, .. }) = app.store.file_tabs.active_tab_mut() {
                     *fp = None;
                 }
@@ -605,7 +396,7 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
         }
         FileTab::File { id, cwd, path, .. } => {
             let norm = normalize_path(&path);
-            let doc_key = format!("{}\0{norm}", workspace_key(&cwd));
+            let doc_key = workspace_doc_key(&cwd, &norm);
             if !app.store.open_documents.contains_key(&doc_key)
                 && !app.store.failed_file_tabs.contains_key(&doc_key)
                 && !app.file_panel.loading_tabs.contains(&id)
@@ -707,7 +498,6 @@ pub(super) fn sync_instruction_draft(app: &mut DesktopApp) {
         let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
         app.settings.ensure_instruction_draft(&target_key, &doc.content);
         app.settings.instructions_loading = false;
-        app.settings.instructions_saving = false;
     }
 }
 

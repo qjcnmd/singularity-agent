@@ -1,5 +1,3 @@
-//! Native Rune port of Singularity's left sidebar (`Sidebar.tsx`, `Menu.tsx`, `shell.css`).
-
 mod rows;
 
 use std::collections::BTreeSet;
@@ -52,7 +50,6 @@ pub struct SidebarUi {
     pub context_menu: Option<SidebarContextMenu>,
     pub resizing: bool,
     pub resize_start_width: f32,
-    /// Optional Unix epoch seconds override for deterministic relative timestamps.
     pub now_epoch_secs: Option<i64>,
     drawer: DrawerTween,
     pub session_slider_ws: Option<String>,
@@ -142,7 +139,6 @@ impl SidebarUi {
         self.drawer.is_active()
     }
 
-    /// Smoothly animates sidebar width on collapse/expand toggles. Returns `false` at rest.
     pub fn tick(&mut self, dt_sec: f64, collapsed: bool, expanded_width: f32, rm: bool) -> bool {
         let target = if collapsed {
             0.0
@@ -236,7 +232,6 @@ pub(super) fn sidebar_toggle_btn<S: 'static>(
     icon_btn(key, 28.0, 7.0, label, tokens, ic, move |s| on_action(s, SidebarAction::ToggleCollapse))
 }
 
-/// Renders the collapsible sidebar column (returns a zero-width placeholder when collapsed).
 pub fn sidebar_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -303,7 +298,6 @@ pub fn sidebar_view<S: 'static>(
     }
 }
 
-/// Sidebar toggle placed in the top-left of the unified window titlebar so it never shifts when collapsing.
 pub fn titlebar_sidebar_toggle<S: 'static>(
     expanded: bool,
     tokens: &ThemeTokens,
@@ -312,7 +306,6 @@ pub fn titlebar_sidebar_toggle<S: 'static>(
     sidebar_toggle_btn(expanded, tokens, "sidebar-titlebar-toggle", on_action)
 }
 
-/// Zero-width slot housing an interactive drag handle centered on the sidebar/main seam.
 pub fn sidebar_resize_handle<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -364,7 +357,6 @@ pub fn sidebar_resize_handle<S: 'static>(
     el().key("sidebar-resize-slot").w(0.0).h_full().child(handle)
 }
 
-/// Floating right-click context menu overlay for workspaces and sessions (render at window root).
 pub fn sidebar_context_menu<S: 'static>(
     tokens: &ThemeTokens,
     ui: &SidebarUi,

@@ -153,7 +153,6 @@ impl BashTasks {
         self.project_tasks(clone_task)
     }
 
-    /// 进程崩溃重启或切回旧分支后，把账本中仍标记 Running 但无活进程的任务落盘为 Interrupted 并通知模型。
     pub(crate) async fn reconcile_interrupted(self: &Arc<Self>) -> Result<(), SessionError> {
         let has_orphans = {
             let table = self.lock_table();
@@ -166,7 +165,7 @@ impl BashTasks {
             return Ok(());
         }
         let manager = Arc::clone(self);
-        let reconciled = self
+        let (committed, failure) = self
             .writer
             .write_async(move |writer| {
                 let orphans: Vec<BackgroundTask> = {
@@ -178,18 +177,38 @@ impl BashTasks {
                         .map(|task| clone_task(task, &BackgroundTaskState::Interrupted))
                         .collect()
                 };
-                for task in &orphans {
-                    writer.append_record(LedgerRecord::BackgroundTaskUpdated { task: task.clone() })?;
-                    let (text, display) = interrupted_notification(task);
-                    let message = Message::Notification { content: vec![ContentBlock::text(text)] };
-                    writer.append_message_with_id(&new_entry_id(), message, None, Some(display))?;
+                let mut committed = Vec::with_capacity(orphans.len());
+                for task in orphans {
+                    let timestamp = app_core::now_iso();
+                    let (text, display) = interrupted_notification(&task);
+                    let entries = vec![
+                        SessionEntry::Record {
+                            id: new_entry_id(),
+                            timestamp: timestamp.clone(),
+                            record: LedgerRecord::BackgroundTaskUpdated { task: task.clone() },
+                        },
+                        SessionEntry::Message {
+                            id: new_entry_id(),
+                            timestamp,
+                            message: Message::Notification { content: vec![ContentBlock::text(text)] },
+                            observation: None,
+                            display: Some(display),
+                        },
+                    ];
+                    if let Err(error) = writer.append_entries(entries) {
+                        return Ok((committed, Some(error)));
+                    }
                     manager.lock_table().recorded.insert(task.task_id.clone(), task.clone());
+                    committed.push(task);
                 }
-                Ok(orphans)
+                Ok((committed, None))
             })
             .await?;
-        for task in reconciled {
+        for task in committed {
             (self.on_update)(BashTaskUpdate::Updated(task));
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(())
     }
@@ -561,7 +580,7 @@ fn notification_header(task: &BackgroundTask) -> String {
 fn interrupted_notification(task: &BackgroundTask) -> (String, MessageDisplay) {
     let header = notification_header(task);
     let text = format!(
-        "{header}\n[previous background command was interrupted when the application exited; it is no longer running.]\n</background-task>",
+        "{header}\n[previous background command was interrupted and is no longer running.]\n</background-task>",
     );
     (text, MessageDisplay::Notification { header, spill_path: None })
 }

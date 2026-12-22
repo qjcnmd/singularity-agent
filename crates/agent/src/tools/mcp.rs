@@ -302,7 +302,14 @@ pub(super) async fn execute(
                 }
                 execution
             }
-            Err(error) => error_result(error.to_string()),
+            Err(error) => {
+                let invalidate = error.is_contract_changed();
+                let mut execution = error_result(error.to_string());
+                if invalidate {
+                    execution.mark_invalidate_prefix();
+                }
+                execution
+            }
         };
         match output_budget {
             OutputBudget::Model => {

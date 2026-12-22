@@ -28,7 +28,6 @@ pub fn estimate_tokens_of(text: &str) -> u64 {
     token_sixths(text.as_bytes()).div_ceil(TOKEN_SIXTHS_DENOM)
 }
 
-/// Estimates the tokens of a value's compact JSON text without building the string.
 pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     struct Sixths(u64);
     impl std::io::Write for Sixths {
@@ -49,7 +48,6 @@ pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     sixths.0.div_ceil(TOKEN_SIXTHS_DENOM)
 }
 
-/// Returns the longest UTF-8 prefix of `text` whose `estimate_tokens_of` is `<= max_tokens`.
 pub fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
     let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
     let (mut sixths, mut end) = (0u64, 0usize);
@@ -68,7 +66,6 @@ pub fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
     &text[..end]
 }
 
-/// Returns the longest UTF-8 suffix of `text` whose `estimate_tokens_of` is `<= max_tokens`.
 pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
     let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
     let (mut sixths, mut start) = (0u64, text.len());
@@ -87,7 +84,6 @@ pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
     &text[start..]
 }
 
-/// Counts an ASCII character as 2/6 and any other character as 9/6 of a token, charged on its UTF-8 leading byte.
 fn token_sixths(bytes: &[u8]) -> u64 {
     if bytes.len() >= 16 && bytes.is_ascii() {
         return bytes.len() as u64 * ASCII_TOKEN_SIXTHS;

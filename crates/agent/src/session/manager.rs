@@ -157,34 +157,64 @@ impl SessionManager {
         observation: Option<super::ledger::RequestObservation>,
         display: Option<MessageDisplay>,
     ) -> Result<&SessionEntry> {
-        self.append_entry(SessionEntry::Message {
+        self.append_message_with_images(id, message, observation, display, &[])
+    }
+
+    pub(crate) fn append_message_with_images(
+        &mut self,
+        id: &str,
+        message: Message,
+        observation: Option<super::ledger::RequestObservation>,
+        display: Option<MessageDisplay>,
+        images: &[crate::image::InputImage],
+    ) -> Result<&SessionEntry> {
+        let staged = crate::image::StagedImages::stage(&self.data.image_directory(), images)?;
+        let entry = SessionEntry::Message {
             id: id.to_string(),
             timestamp: now_iso(),
             message,
             observation,
             display,
-        })
-    }
-
-    fn append_entry(&mut self, entry: SessionEntry) -> Result<&SessionEntry> {
-        let mut summary = self.data.summary.clone();
-        observe_summary(&mut summary, &entry);
-        let selection = entry_selection(&entry).unwrap_or(&self.data.model);
-        let mut db = self.store.lock();
-        let txn = db.transaction()?;
-        insert_entry(&txn, self.data.session_id(), self.data.leaf(), None, &entry)?;
-        update_session(&txn, &summary, selection, self.data.leaf(), Some(entry.id()))?;
-        txn.commit()?;
-        if let Some(selection) = entry_selection(&entry) {
-            self.data.model = selection.clone();
-        }
-        self.data.summary = summary;
-        self.data.summary_version += 1;
-        self.data.entries.push(entry);
+        };
+        self.append_entry(entry)?;
+        staged.commit();
         Ok(self.data.entries.last().expect("entry was just pushed"))
     }
 
-    /// Saves the edited input and its turn boundary before selecting the new branch.
+    pub(crate) fn append_entries(&mut self, entries: Vec<SessionEntry>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut summary = self.data.summary.clone();
+        let mut selection = self.data.model.clone();
+        for entry in &entries {
+            observe_summary(&mut summary, entry);
+            if let Some(next) = entry_selection(entry) {
+                selection = next.clone();
+            }
+        }
+        let previous_leaf = self.data.leaf();
+        let mut db = self.store.lock();
+        let txn = db.transaction()?;
+        let mut leaf = previous_leaf;
+        for entry in &entries {
+            insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
+            leaf = Some(entry.id());
+        }
+        update_session(&txn, &summary, &selection, previous_leaf, leaf)?;
+        txn.commit()?;
+        self.data.model = selection;
+        self.data.summary = summary;
+        self.data.summary_version += 1;
+        self.data.entries.extend(entries);
+        Ok(())
+    }
+
+    fn append_entry(&mut self, entry: SessionEntry) -> Result<&SessionEntry> {
+        self.append_entries(vec![entry])?;
+        Ok(self.data.entries.last().expect("entry was just pushed"))
+    }
+
     pub fn rewind_before_message(
         &mut self,
         message_id: &str,
@@ -212,14 +242,8 @@ impl SessionManager {
             display,
         };
         let (summary, selection) = self.project_branch(kept.iter().chain(&new_entries).chain([&replacement]));
-        let directory = self.data.image_directory();
-        for (saved_count, image) in images.iter().enumerate() {
-            if let Err(error) = image.save(&directory) {
-                cleanup_uncommitted_images(&directory, &images[..saved_count]);
-                return Err(error.into());
-            }
-        }
-        let saved = {
+        let staged = crate::image::StagedImages::stage(&self.data.image_directory(), &images)?;
+        let branches = {
             let mut db = self.store.lock();
             let txn = db.transaction()?;
             let origin_id: String = txn
@@ -236,15 +260,10 @@ impl SessionManager {
             let leaf = Some(replacement.id());
             update_session(&txn, &summary, &selection, self.data.leaf(), leaf)?;
             let branches = branch_info(&txn, self.data.session_id(), leaf)?;
-            txn.commit().map(|()| branches).map_err(SessionError::from)
+            txn.commit()?;
+            branches
         };
-        let branches = match saved {
-            Ok(branches) => branches,
-            Err(error) => {
-                cleanup_uncommitted_images(&directory, &images);
-                return Err(error);
-            }
-        };
+        staged.commit();
         self.data.summary = summary;
         self.data.summary_version += 1;
         self.data.model = selection;
@@ -255,7 +274,6 @@ impl SessionManager {
         Ok(started_at)
     }
 
-    /// Selects the newest descendant of an entry in this session.
     pub fn switch_branch(&mut self, entry_id: &str) -> Result<bool> {
         let mut db = self.store.lock();
         let txn = db.transaction()?;
@@ -306,17 +324,6 @@ impl SessionManager {
             }
         }
         (summary, selection.clone())
-    }
-}
-
-fn cleanup_uncommitted_images(directory: &Path, images: &[crate::image::InputImage]) {
-    for image in images {
-        let path = directory.join(&image.attachment.id);
-        if let Err(cleanup) = std::fs::remove_file(&path)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(?path, %cleanup, "failed to clean up uncommitted edit image");
-        }
     }
 }
 

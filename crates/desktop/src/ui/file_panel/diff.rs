@@ -1,7 +1,3 @@
-//! Multi-tab file viewer and unified/split git diff panel.
-//!
-//! Mirrors `FilePanel.tsx`, `DocumentView.tsx`, `EditDiff.tsx`, `files.css`, and `edit-diff.css`.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -244,7 +240,6 @@ pub(super) fn highlight_hunks(
                     old_src.push('\n');
                     oi += 1;
                 }
-                // Feed context lines into both old and new grammars so deleted lines keep surrounding state.
                 DiffLineKind::Context => {
                     has_new = true;
                     maps.push((false, ni));
@@ -329,7 +324,6 @@ pub(super) fn cached_highlight_code(
     rc
 }
 
-/// Renders a syntax-highlighted unified diff body matching `EditDiff.tsx` & `edit-diff.css`.
 pub fn edit_diff_view(
     path: &str,
     output: &str,
@@ -387,8 +381,6 @@ pub fn edit_diff_view(
 }
 
 pub(super) fn render_unified_hunk(lines: &[CachedDiffLine], tokens: &ThemeTokens) -> El {
-    // Fixed non-selectable left gutter + horizontally scrollable selectable code column keeps
-    // line numbers and diff accent bars pinned on horizontal scroll (matching `position: sticky`).
     let mut gutter_rows = Vec::with_capacity(lines.len());
     let mut code_rows = Vec::with_capacity(lines.len());
     let style = TextStyle::new(tokens.block_font_size, 400.0).lh(DIFF_ROW_HEIGHT);
@@ -449,7 +441,6 @@ fn highlighted_line(
     el.font(style).color(default_color).selectable(true)
 }
 
-/// Syntax-highlighted code viewer matching `DocumentView.tsx::CodeView`.
 pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, syn_theme: &SyntaxTheme) -> El {
     let lines = cached_highlight_code(code, path_or_lang, tokens.dark, syn_theme);
     let mut gutter_rows = Vec::with_capacity(lines.len());
@@ -484,7 +475,6 @@ pub fn code_view(code: &str, path_or_lang: &str, tokens: &ThemeTokens, syn_theme
     )
 }
 
-/// Renders Markdown file content (with optional YAML frontmatter hiding/fencing).
 pub fn markdown_document_view(content: &str, hide_frontmatter: bool, md_style: &MarkdownStyle) -> El {
     Markdown::new(transform_frontmatter(content, hide_frontmatter))
         .selectable(true)
@@ -492,7 +482,6 @@ pub fn markdown_document_view(content: &str, hide_frontmatter: bool, md_style: &
         .render(md_style)
 }
 
-/// Interactive Markdown document view with links, copyable code blocks, and zoomable diagrams.
 pub fn markdown_document_view_interactive<S: 'static>(
     content: &str,
     hide_frontmatter: bool,

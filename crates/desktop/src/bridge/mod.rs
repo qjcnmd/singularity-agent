@@ -30,6 +30,14 @@ pub const STREAM_QUEUE_CAPACITY: usize = 4096;
 pub const STREAM_CONTROL_RESERVE: usize = 1024;
 const STREAM_TELEMETRY_LIMIT: usize = STREAM_QUEUE_CAPACITY - STREAM_CONTROL_RESERVE;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImageDecodeKey {
+    DraftThumb(u64),
+    SessionInline { session_id: String, image_id: String },
+    DraftLightbox(u64),
+    SessionLightbox { session_id: String, image_id: String },
+}
+
 #[derive(Debug)]
 pub enum BridgeEvent {
     Stream(StreamEnvelope),
@@ -113,6 +121,8 @@ pub enum BridgeEvent {
     },
     SessionRewound {
         session_id: String,
+        message_id: String,
+        edit_seq: u64,
         result: Result<SessionReadResult, RpcError>,
     },
     ContextPreviewLoaded {
@@ -137,6 +147,7 @@ pub enum BridgeEvent {
         result: Result<ModelCatalogResult, RpcError>,
     },
     WebSearchSaved {
+        seq: u64,
         result: Result<ModelCatalogResult, RpcError>,
     },
     ModelsDiscovered {
@@ -199,7 +210,7 @@ pub enum BridgeEvent {
         result: Result<(), String>,
     },
     ImageDecoded {
-        key: String,
+        key: ImageDecodeKey,
         result: Result<(u32, u32, Vec<u8>), String>,
     },
 }
@@ -318,7 +329,6 @@ macro_rules! rpc_methods {
     };
 }
 
-/// Non-blocking typed facade over `app::EmbeddedServer` feeding the Rune render loop.
 pub struct Bridge {
     runtime: Option<Runtime>,
     server: Arc<app::EmbeddedServer>,
@@ -329,12 +339,23 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// Connects to `SINGULARITY_HOME` (or `~/.singularity`) with zero fake-data fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns Tokio runtime, lock, directory, or SQLite initialization failures.
     pub fn start(interactive_ui: bool, waker: Option<Waker>) -> Result<Self, String> {
+        Self::start_with(waker, || app::EmbeddedServer::start(interactive_ui))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in(
+        home: &std::path::Path,
+        interactive_ui: bool,
+        waker: Option<Waker>,
+    ) -> Result<Self, String> {
+        Self::start_with(waker, || app::EmbeddedServer::start_in(home, interactive_ui))
+    }
+
+    fn start_with(
+        waker: Option<Waker>,
+        init_server: impl FnOnce() -> Result<app::EmbeddedServer, String>,
+    ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -343,7 +364,7 @@ impl Bridge {
         let mut server = {
             // Required so MCP initialization inside EmbeddedServer::start sees an active reactor.
             let _enter = runtime.enter();
-            app::EmbeddedServer::start(interactive_ui)?
+            init_server()?
         };
         let events = server.take_events();
         let server = Arc::new(server);
@@ -363,7 +384,6 @@ impl Bridge {
         &self.queue
     }
 
-    /// Non-blocking drain of all completed RPC results and queued stream events.
     pub fn poll(&self) -> Vec<BridgeEvent> {
         self.queue.drain()
     }
@@ -414,6 +434,7 @@ impl Bridge {
         });
     }
 
+    #[must_use]
     pub fn read_session(&self, session_id: String, focus_seq: Option<u64>) -> u64 {
         let request_id = self.next_request_id();
         self.spawn_rpc(move |s| async move {
@@ -447,7 +468,7 @@ impl Bridge {
         remove_workspace(root: String) -> WorkspaceRemoved { root } => |s| s.remove_workspace(&root);
         start_session(params: SessionStartParams, selection_request: u64) -> SessionStarted { selection_request } => |s| s.start_session(params);
         submit_session(params: SessionTextParams) where { session_id = Some(params.session_id.clone()) } -> SessionSubmitted { session_id } => |s| s.submit(params);
-        rewind_session(params: SessionRewindParams) where { session_id = params.session_id.clone() } -> SessionRewound { session_id } => |s| s.rewind_session(params);
+        rewind_session(params: SessionRewindParams, edit_seq: u64) where { session_id = params.session_id.clone(), message_id = params.message_id.clone() } -> SessionRewound { session_id, message_id, edit_seq } => |s| s.rewind_session(params);
         save_provider(provider: ProviderConfigurationInput, api_key: Option<String>) where { provider_id = provider.provider_id.clone() } -> ProviderSaved { provider_id } => |s| s.save_provider(provider, api_key);
         inspect_session_context(session_id: String, request_id: u64) -> SessionContextInspected { request_id } => |s| s.inspect_session_context(&session_id);
         session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.image_data(&session_id, &image_id);
@@ -465,7 +486,7 @@ impl Bridge {
         stop_background_task(session_id: String, task_id: String) -> BackgroundTaskStopped { session_id, task_id } => |s| s.stop_background_task(&session_id, &task_id);
         read_models() -> ModelsRead {} => |s| s.read_models();
         remove_provider(provider_id: String) -> ProviderRemoved { provider_id } => |s| s.remove_provider(provider_id.clone());
-        save_web_search(base_url: String, api_key: Option<String>) -> WebSearchSaved {} => |s| s.save_web_search(base_url, api_key);
+        save_web_search(base_url: String, api_key: Option<String>, seq: u64) -> WebSearchSaved { seq } => |s| s.save_web_search(base_url, api_key);
         discover_models(provider_id: String, api_protocol: ProviderApiProtocol, base_url: String, api_key: Option<String>, seq: u64) -> ModelsDiscovered { provider_id, seq } => |s| s.discover_models(&provider_id, api_protocol, &base_url, api_key.as_deref());
         mcp_list(workspace_root: Option<String>) -> McpListed { workspace_root } => |s| s.mcp_list(workspace_root.clone());
         mcp_save(workspace_root: Option<String>, server: McpServerInput) where { server_id = server.server_id.clone() } -> McpSaved { workspace_root, server_id } => |s| s.mcp_save(workspace_root.clone(), server);
@@ -517,7 +538,7 @@ impl Bridge {
         });
     }
 
-    pub fn decode_data_url_image_async(&self, key: String, data_url: String, max_side: u32) {
+    pub fn decode_data_url_image_async(&self, key: ImageDecodeKey, data_url: String, max_side: u32) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
@@ -545,7 +566,6 @@ impl Bridge {
         }
     }
 
-    /// Runs strict ordered shutdown: stop accepting -> server shutdown -> drain pump.
     pub fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;

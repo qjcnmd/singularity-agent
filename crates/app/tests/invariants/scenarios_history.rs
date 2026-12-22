@@ -45,7 +45,6 @@ async fn git_diff_and_rewind_invariants() {
     run_git(&env.workspace, &["config", "user.name", "Test"]);
     run_git(&env.workspace, &["add", "-A"]);
     run_git(&env.workspace, &["commit", "-q", "-m", "baseline"]);
-    // Hostile user git config must not break batch diff parsing or path matching.
     run_git(&env.workspace, &["config", "diff.noprefix", "true"]);
     run_git(&env.workspace, &["config", "diff.mnemonicPrefix", "true"]);
     run_git(&env.workspace, &["config", "diff.relative", "true"]);
@@ -79,7 +78,6 @@ async fn git_diff_and_rewind_invariants() {
         .await;
     client.rpc_ok("workspace.add", json!({ "root": plain_ws })).await;
 
-    // Non-git workspace returns empty changedFiles cleanly.
     let s_plain = client.start_session(&plain_ws, "local", "demo", None, "plain turn", vec![], vec![]).await;
     client.wait_settled(&s_plain).await;
     let plain_changed = client.rpc_ok("session.changedFiles", json!({ "workspaceRoot": plain_ws })).await;
@@ -101,7 +99,6 @@ async fn git_diff_and_rewind_invariants() {
     assert_eq!(std::fs::read_to_string(&tracked).expect("read mutated file"), "v2\n");
     assert!(extra.exists(), "extra.txt must exist after turn 2");
 
-    // Rename after turn 2 to verify rewind preserves ThreadName and ThreadSettings.
     client.rpc_ok("session.rename", json!({ "sessionId": s_git, "name": "Keep Title" })).await;
 
     let before_rewind = client.read_session(&s_git).await;
@@ -215,7 +212,6 @@ async fn git_diff_and_rewind_invariants() {
         "oversized tracked diff must bound stdout and mark truncation: {large_diff}"
     );
 
-    // Failed turn with a queued steering input clears unconsumed input so rewind & workspace.remove work.
     let fail_gate = Arc::new(Notify::new());
     server.enqueue(ScriptedResponse::sse_gated(
         vec![
@@ -237,7 +233,6 @@ async fn git_diff_and_rewind_invariants() {
         "failed turn must clear unconsumed steering input"
     );
 
-    // Atomic rewind with invalid message input (missing file attachment) must fail without changing the active branch.
     let missing_file = app_core::display_path(&env.workspace.join("missing_file.txt"));
     let invalid_err = client
         .rpc_err(
@@ -312,7 +307,6 @@ async fn git_diff_and_rewind_invariants() {
     client.shutdown().await;
 
     let mut restarted = BackendClient::spawn(&env.home).await;
-    // Concurrent cold-open reads on the same session must deduplicate cleanly via RegistryActor.
     let mut pending_reads = Vec::with_capacity(4);
     for _ in 0..4 {
         pending_reads.push(restarted.rpc_send("session.read", json!({ "sessionId": s_git })).await);
@@ -381,7 +375,6 @@ async fn git_diff_and_rewind_invariants() {
     assert_eq!(removed, 0);
     restarted.shutdown().await;
 
-    // Verify git_diff classifies non-git and unborn-HEAD stderr cleanly even under non-English LC_ALL/LANGUAGE.
     let mut localized =
         BackendClient::spawn_with_env(&env.home, &[("LC_ALL", "zh_CN.UTF-8"), ("LANGUAGE", "zh_CN:zh")])
             .await;

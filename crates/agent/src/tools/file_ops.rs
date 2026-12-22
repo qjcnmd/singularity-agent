@@ -64,8 +64,6 @@ impl FileReadTracker {
         }
     }
 
-    /// Reset and re-hydrate disk stamps from active-branch `read`/`write`/`edit` tool calls
-    /// whose current disk `mtime` is at or before the last recorded tool result (+2s FS grace).
     pub(crate) fn rehydrate_from_session(&self, data: &SessionData) {
         const MTIME_GRACE: Duration = Duration::from_secs(2);
         let cwd = data.cwd();

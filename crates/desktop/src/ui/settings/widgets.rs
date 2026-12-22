@@ -1,10 +1,3 @@
-//! Settings sub-pages (Models, ProviderEditor, ModelEditor, ProtocolPicker, MCP, Skills,
-//! Instructions) and reusable Dialog / ConfirmDialog shells.
-//!
-//! Mirrors `ManagePages.tsx`, `McpSettings.tsx`, `ProviderEditor.tsx`, `ModelEditor.tsx`,
-//! `ProtocolPicker.tsx`, and `Dialog.tsx`.
-//! Per `docs/decisions.md`, MCP setting cards never display approximate token counts.
-
 use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Kit, TextArea, TextInput};

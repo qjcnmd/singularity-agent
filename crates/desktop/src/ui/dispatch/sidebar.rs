@@ -1,5 +1,3 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 use std::time::Instant;
 
 use rune::TextEdit;
@@ -39,11 +37,16 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             app.store.search_results.clear();
         }
         SidebarAction::OpenSearchHit { session_id, entry_id } => {
-            if !entry_id.is_empty() {
-                app.pending_branch_switch = Some((session_id.clone(), entry_id));
-            }
-            if let Some(bridge) = app.bridge.as_ref() {
-                app.store.select_session(&session_id, bridge);
+            app.pending_branch_switch = None;
+            if let Some(bridge) = app.bridge.as_ref()
+                && app.store.select_session(&session_id, bridge)
+                && !entry_id.is_empty()
+            {
+                app.pending_branch_switch = Some(super::super::PendingBranchSwitch {
+                    selection_request: app.store.selection_request(),
+                    session_id,
+                    entry_id,
+                });
             }
             sync_after_state_change(app);
             ensure_data_loaded(app);
@@ -176,8 +179,10 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
             }
         }
         HeaderAction::CompactContext => {
-            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
-                bridge.compact_session(sid.to_owned());
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.compact_session(sid, bridge);
             }
         }
         HeaderAction::ToggleTheme => handle_sidebar(app, SidebarAction::ToggleTheme),

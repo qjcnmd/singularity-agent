@@ -1,6 +1,7 @@
 mod bash;
 mod code_exec;
 mod edit;
+mod execution;
 mod file_ops;
 mod glob;
 mod grep;
@@ -24,8 +25,8 @@ pub use file_ops::FileReadTracker;
 #[cfg(test)]
 pub(crate) use output::{CaptureState, format_head_bounded};
 pub(crate) use registry::{
-    ABORTED_MESSAGE, BuiltinToolGroup, DispatchedTool, OutputBudget, ToolConcurrency, ToolContext,
-    ToolExecution, ToolRegistrySnapshot, error_result, tool_group, tool_schema,
+    ABORTED_MESSAGE, BuiltinToolGroup, DispatchedTool, OutputBudget, StaticToolMeta, ToolConcurrency,
+    ToolContext, ToolExecution, ToolRegistrySnapshot, error_result, tool_policy, tool_schema,
 };
 #[cfg(test)]
 pub(crate) use registry::{

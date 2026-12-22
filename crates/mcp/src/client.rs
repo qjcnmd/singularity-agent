@@ -125,11 +125,15 @@ impl Connection {
         let handler = Handler { root };
         let startup = Duration::from_secs(config.startup_timeout_sec);
         let (result, stderr) = match &config.transport {
-            McpTransportConfig::Stdio { .. } => {
+            McpTransportConfig::Stdio { command, args, cwd: configured_cwd, env } => {
                 let stderr_capture = StderrCapture::default();
-                let res =
-                    connect_stdio(cwd, handler, &stderr_capture, &config.transport, startup, cancel, signal)
-                        .await;
+                let stdio = StdioTransport {
+                    command,
+                    args,
+                    configured_cwd: configured_cwd.as_deref(),
+                    env,
+                };
+                let res = connect_stdio(cwd, handler, &stderr_capture, stdio, startup, cancel, signal).await;
                 (res, Some(stderr_capture))
             }
             McpTransportConfig::Http { url, headers } => {
@@ -336,21 +340,26 @@ async fn either_cancelled(cancel: &CancellationToken, signal: &CancellationToken
     }
 }
 
+struct StdioTransport<'a> {
+    command: &'a str,
+    args: &'a [String],
+    configured_cwd: Option<&'a str>,
+    env: &'a std::collections::BTreeMap<String, String>,
+}
+
 async fn connect_stdio(
     cwd: &Path,
     handler: Handler,
     stderr_capture: &StderrCapture,
-    transport: &McpTransportConfig,
+    transport: StdioTransport<'_>,
     startup: Duration,
     cancel: &CancellationToken,
     signal: &CancellationToken,
 ) -> Result<RunningService<RoleClient, Handler>, McpError> {
-    let McpTransportConfig::Stdio { command, args, cwd: configured_cwd, env } = transport else {
-        unreachable!("connect_stdio only receives stdio transport config")
-    };
+    let StdioTransport { command, args, configured_cwd, env } = transport;
     // 剥离 Windows verbatim 前缀后再拼接相对路径与设置 current_dir，避免 Win32/cmd.exe 拒绝。
     let base = PathBuf::from(app_core::display_path(cwd));
-    let directory = configured_cwd.as_deref().map(|path| base.join(path)).unwrap_or(base);
+    let directory = configured_cwd.map(|path| base.join(path)).unwrap_or(base);
     let directory = std::path::absolute(&directory).unwrap_or(directory);
     let executable: PathBuf = if Path::new(command).components().count() > 1 {
         directory.join(command)

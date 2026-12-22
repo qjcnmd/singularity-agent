@@ -81,7 +81,6 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
     }
 }
 
-/// Returns `None` if a NUL byte is found, otherwise counts `\n` bytes.
 pub(super) fn scan_text_newlines(bytes: &[u8]) -> Option<usize> {
     if memchr::memchr(0, bytes).is_some() {
         return None;

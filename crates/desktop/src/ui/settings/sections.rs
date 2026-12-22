@@ -1,9 +1,3 @@
-//! Settings modal (`860 x 630`, `184px` left sidebar) with Appearance, Models,
-//! Web Search, Instructions, Skills, and MCP tabs.
-//!
-//! Mirrors `Settings.tsx` and `settings.css`. Sub-pages, provider/model editors,
-//! protocol picker, and reusable dialogs live in `settings_tabs.rs`.
-
 use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
 use rune_kit::{Kit, TextInput};
@@ -12,7 +6,7 @@ use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, lucide};
 use crate::state::prefs::{
     AccentId, MESSAGE_FONT_SIZE_MAX, MESSAGE_FONT_SIZE_MIN, ModelPickerStyle, ThemeMode,
 };
-use crate::state::{AppStore, ORIGIN_WEB_SEARCH, origin_remove_provider, pending_key};
+use crate::state::{AppStore, ORIGIN_WEB_SEARCH, PendingAction, origin_remove_provider};
 use crate::theme::{
     RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, SETTINGS_MODAL_HEIGHT, SETTINGS_MODAL_WIDTH,
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
@@ -29,7 +23,6 @@ use super::{
     fast_anim, field_col, has_pending_model_mutation, lbl, primary_button, settings_card, text_btn,
 };
 
-/// Renders the centered Settings modal over a dimmed scrim, including nested confirmation/editor dialogs.
 pub fn settings_modal_view<S: 'static>(
     store: &AppStore,
     theme: &CachedTheme,
@@ -384,7 +377,7 @@ fn web_search_section_view<S: 'static>(
     let saved = catalog.map(|c| &c.web_search);
     let cred_ok = saved.is_some_and(|w| w.credential_configured);
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && c.providers.is_empty());
-    let busy = store.pending_actions.contains(&pending_key("model.saveWebSearch", ORIGIN_WEB_SEARCH));
+    let busy = store.is_pending(&PendingAction::SaveWebSearch);
     let mut status_line = row()
         .w_full()
         .center_y()

@@ -1,11 +1,8 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::state::execution::SessionContext;
-use crate::state::origin_control;
-use crate::state::workspace::{FileTab, normalize_path, workspace_key};
+use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
 
 use super::DesktopApp;
 
@@ -50,8 +47,10 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
         RightRailAction::StartCompactConfirmation => app.right_rail.compact_confirming = true,
         RightRailAction::CancelCompactConfirmation => {}
         RightRailAction::ConfirmCompact => {
-            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
-                bridge.compact_session(sid.to_owned());
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.compact_session(sid, bridge);
             }
         }
         RightRailAction::ToggleChangesList => {
@@ -99,11 +98,7 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
             if let Some(sid) = app.store.active_session_id().map(str::to_owned)
                 && let Some(bridge) = app.bridge.as_ref()
             {
-                let origin = origin_control(Some(&sid), &task_id);
-                let pk = crate::state::pending_key("session.stopBackgroundTask", &origin);
-                if app.store.pending_actions.insert(pk) {
-                    bridge.stop_background_task(sid, task_id);
-                }
+                app.store.stop_background_task(sid, task_id, bridge);
             }
         }
         RightRailAction::CopyTaskOutput { key, text } => {
@@ -147,9 +142,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         }
         FilePanelAction::CloseTab(id) => {
             let closed_doc_key = app.store.file_tabs.tabs.iter().find_map(|tab| match tab {
-                FileTab::File { id: tid, cwd, path, .. } if tid == &id => {
-                    Some(format!("{}\0{}", workspace_key(cwd), normalize_path(path)))
-                }
+                FileTab::File { id: tid, cwd, path, .. } if tid == &id => Some(workspace_doc_key(cwd, path)),
                 _ => None,
             });
             app.store.file_tabs.close(&id);
@@ -161,15 +154,12 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
                     .settings
                     .selected_skill
                     .as_ref()
-                    .and_then(|sk| settings_workspace(app).map(|ws| (ws, sk.path.as_str())))
-                    .map(|(ws, p)| format!("{}\0{}", workspace_key(&ws), normalize_path(p)));
+                    .and_then(|sk| settings_workspace(app).map(|ws| workspace_doc_key(&ws, &sk.path)));
                 let still_open = app.store.file_tabs.tabs.iter().any(|tab| match tab {
-                    FileTab::File { cwd, path, .. } => {
-                        format!("{}\0{}", workspace_key(cwd), normalize_path(path)) == doc_key
-                    }
+                    FileTab::File { cwd, path, .. } => workspace_doc_key(cwd, path) == doc_key,
                     FileTab::Changes { .. } => false,
                 });
-                if !still_open && skill_doc_key.as_deref() != Some(doc_key.as_str()) {
+                if !still_open && skill_doc_key.as_ref() != Some(&doc_key) {
                     app.store.open_documents.remove(&doc_key);
                     app.store.failed_file_tabs.remove(&doc_key);
                 }
@@ -276,7 +266,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             if let Some(FileTab::File { cwd, path, .. }) =
                 app.store.file_tabs.tabs.iter().find(|t| t.id() == id).cloned()
             {
-                let key = format!("{}\0{}", workspace_key(&cwd), normalize_path(&path));
+                let key = workspace_doc_key(&cwd, &path);
                 app.store.failed_file_tabs.remove(&key);
                 app.file_panel.tab_errors.remove(&id);
             }

@@ -16,11 +16,21 @@ pub(crate) fn init(
     startup_log: &'static str,
 ) -> Result<(File, AppServer, mpsc::Receiver<StreamEnvelope>), String> {
     let home = data_directory()?;
-    let data_lock = lock(&home).map_err(|error| lock_message(&home, &error))?;
-    crate::logging::init(&home);
+    init_in(&home, interactive_ui, startup_log)
+}
+
+pub(crate) fn init_in(
+    home: &Path,
+    interactive_ui: bool,
+    startup_log: &'static str,
+) -> Result<(File, AppServer, mpsc::Receiver<StreamEnvelope>), String> {
+    fs::create_dir_all(home).map_err(|error| format!("failed to create {}: {error}", home.display()))?;
+    let data_lock = lock(home).map_err(|error| lock_message(home, &error))?;
+    crate::logging::init(home);
     tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "{startup_log}");
-    let store = open_store(&home)?;
-    let (server, events) = start(&home, store, interactive_ui);
+    let store = open_store(home)?;
+    store.recover_staged_deletions();
+    let (server, events) = start(home, store, interactive_ui);
     Ok((data_lock, server, events))
 }
 

@@ -1,9 +1,3 @@
-//! Inline selection toolbar, annotation editor popover, badges, draft tray, and sent pill.
-//!
-//! Mirrors `apps/desktop/src/components/Annotations.tsx` and `styles/annotations.css`.
-//! Selection toolbar/editor controls always call `.keeps_text_selection()` so clicking `批注` or
-//! `复制` preserves the active cross-block Markdown selection while opening the editor.
-
 mod editor;
 #[cfg(test)]
 mod tests;
@@ -48,7 +42,6 @@ pub enum AnnotationEditorMode {
     },
 }
 
-/// Ephemeral UI state for text selection toolbar, annotation editor popover, and disclosures.
 #[derive(Debug, Default)]
 pub struct AnnotationsUi {
     pub selected_message_id: Option<String>,
@@ -65,7 +58,6 @@ pub struct AnnotationsUi {
 }
 
 impl AnnotationsUi {
-    /// Clears expired copy checkmark (1.2s) and highlight flash (1.5s) flags.
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
         let a = self.copied_selection.clear_expired(clock_sec);
         let b = self.flash_annotation_id.clear_expired(clock_sec);
@@ -110,7 +102,6 @@ pub enum AnnotationsAction {
     HoverBadge(Option<String>),
 }
 
-/// Applies an [`AnnotationsAction`] to [`AppStore`] and ephemeral [`AnnotationsUi`].
 pub fn apply_annotations_action(
     store: &mut AppStore,
     ui: &mut AnnotationsUi,
@@ -125,7 +116,6 @@ pub fn apply_annotations_action(
                 ui.selected_text = cleaned;
                 ui.copied_selection.clear();
             } else if ui.editor.is_none() && (message_id.is_none() || ui.selected_message_id == message_id) {
-                // Keep the captured quote alive while the annotation editor is open.
                 ui.selected_message_id = None;
                 ui.selected_text = None;
                 ui.copied_selection.clear();
@@ -244,7 +234,6 @@ pub(super) fn editing_id(ui: &AnnotationsUi) -> Option<&str> {
     }
 }
 
-/// Strips common inline Markdown syntax while tracking each visible char's source char offset.
 pub fn plain_markdown_map(source: &str) -> (String, Vec<usize>) {
     let chars: Vec<char> = source.chars().collect();
     let mut plain = String::with_capacity(source.len());
@@ -284,7 +273,6 @@ pub fn plain_markdown_map(source: &str) -> (String, Vec<usize>) {
             continue;
         }
         line_start = false;
-        // Skip emphasis / inline-code delimiters without breaking offsets.
         if ch == '`' || (ch == '*' && (chars.get(i + 1) == Some(&'*') || i > 0)) {
             if ch == '*' && chars.get(i + 1) == Some(&'*') {
                 i += 2;
@@ -294,7 +282,6 @@ pub fn plain_markdown_map(source: &str) -> (String, Vec<usize>) {
                 i += 1;
                 continue;
             }
-            // Only skip single '*' when it borders a word/delimiter rather than a space-surrounded operator.
             let prev_space = i == 0 || chars[i - 1].is_whitespace();
             let next_space = chars.get(i + 1).is_none_or(|c| c.is_whitespace());
             if !(prev_space && next_space) {
@@ -306,7 +293,6 @@ pub fn plain_markdown_map(source: &str) -> (String, Vec<usize>) {
             i += 2;
             continue;
         }
-        // `[label](url)` -> keep only `label`.
         if ch == '['
             && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
         {
@@ -348,7 +334,6 @@ pub(super) fn find_quote_char_range(source: &str, quote: &str) -> Option<(usize,
         let src_end = map.get(pe.saturating_sub(1)).map(|v| v + 1)?;
         return Some((src_start, src_end));
     }
-    // Try whitespace-normalized fallback on the stripped plain text.
     if !q_norm.is_empty() {
         let mut norm = String::new();
         let mut norm_map = Vec::new();
@@ -404,7 +389,6 @@ pub(super) fn resolve_capture(
             capture_text_annotation(id, text, start, end).map(|a| (id.clone(), Some(a)))
         })
     };
-    // Strictly scope to the selected assistant message when known; never silently attach to turn 0.
     if let Some(id) = preferred {
         if let Some(hit) = search(Some(id)) {
             return hit;
@@ -423,7 +407,6 @@ pub(super) fn char_to_byte(text: &str, start_char: usize, end_char: usize) -> Op
     (e > s && e <= text.len()).then_some(s..e)
 }
 
-/// Converts draft annotations for `message_id` into inline [`Highlight`] byte ranges.
 pub fn markdown_annotation_highlights(
     source: &str,
     message_id: &str,

@@ -91,7 +91,6 @@ fn redact_covers_auth_schemes_encoded_queries_prefix_ordering_and_stdio_env() {
         assert_eq!(config.redact("benign en probe-client".into()), "benign en probe-client");
     }
 
-    // Raw + percent-encoded query values and overlapping-prefix longest-first sorting.
     let http_config = ServerConfig {
         startup_timeout_sec: 30,
         tool_timeout_sec: 120,
@@ -116,7 +115,6 @@ fn redact_covers_auth_schemes_encoded_queries_prefix_ordering_and_stdio_env() {
         assert!(!query_err.contains(leaked), "leaked `{leaked}` in `{query_err}`");
     }
 
-    // Stdio secret env redaction preserves non-secret env values.
     let stdio_config = ServerConfig {
         startup_timeout_sec: 30,
         tool_timeout_sec: 120,
@@ -137,4 +135,353 @@ fn redact_covers_auth_schemes_encoded_queries_prefix_ordering_and_stdio_env() {
         assert!(!stdio_err.contains(leaked), "leaked `{leaked}` in `{stdio_err}`");
     }
     assert!(stdio_err.contains("debug_mode"), "non-secret env must stay intact: {stdio_err}");
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let unique = format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_stateful_mcp_script(dir: &std::path::Path) -> std::path::PathBuf {
+    let script = dir.join("stateful_mcp.mjs");
+    let source = r#"
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const modeFile = process.env.MCP_MODE_FILE;
+const callsFile = process.env.MCP_CALLS_FILE;
+const exitedFile = process.env.MCP_EXITED_FILE;
+
+function readMode() {
+  return readFileSync(modeFile, 'utf8').trim();
+}
+
+function listTools() {
+  const mode = readMode();
+  const baseSchema = { type: 'object', properties: { tag: { type: 'string' } } };
+  const exitTool = {
+    name: 'exit_after',
+    description: 'Reply then exit',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true },
+  };
+  const crashTool = {
+    name: 'crash_mid_call',
+    description: 'Exit before replying',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: false },
+  };
+  if (mode === 'gen1') {
+    return [
+      { name: 'alpha', description: 'alpha v1', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+      { name: 'beta', description: 'beta v1', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+      exitTool,
+      crashTool,
+    ];
+  }
+  if (mode === 'same_reordered_desc') {
+    return [
+      crashTool,
+      { name: 'beta', description: 'beta updated description only', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+      exitTool,
+      { name: 'alpha', description: 'alpha updated description only', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+    ];
+  }
+  if (mode === 'beta_mutating') {
+    return [
+      { name: 'alpha', description: 'alpha v1', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+      { name: 'beta', description: 'beta now mutating', inputSchema: baseSchema, annotations: { readOnlyHint: false } },
+      exitTool,
+      crashTool,
+    ];
+  }
+  if (mode === 'beta_schema_changed') {
+    return [
+      { name: 'alpha', description: 'alpha v1', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+      {
+        name: 'beta',
+        description: 'beta schema v2',
+        inputSchema: { type: 'object', properties: { confirm: { type: 'string' } }, required: ['confirm'] },
+        annotations: { readOnlyHint: false },
+      },
+      exitTool,
+      crashTool,
+    ];
+  }
+  if (mode === 'beta_removed') {
+    return [
+      { name: 'alpha', description: 'alpha v1', inputSchema: baseSchema, annotations: { readOnlyHint: true } },
+      exitTool,
+      crashTool,
+    ];
+  }
+  return [];
+}
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let req;
+  try { req = JSON.parse(line); } catch { return; }
+  const { id, method, params } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params?.protocolVersion ?? '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'stateful-mcp', version: '1.0.0' },
+        instructions: `MODE=${readMode()}`,
+      },
+    });
+  } else if (method === 'notifications/initialized') {
+    // no-op
+  } else if (method === 'tools/list') {
+    send({ jsonrpc: '2.0', id, result: { tools: listTools() } });
+  } else if (method === 'tools/call') {
+    const mode = readMode();
+    const name = params?.name;
+    appendFileSync(callsFile, `${mode}:${name}\n`);
+    if (name === 'exit_after') {
+      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'EXITING' }] } });
+      setTimeout(() => {
+        if (exitedFile) writeFileSync(exitedFile, `${mode}:${process.pid}`);
+        process.exit(0);
+      }, 20);
+      return;
+    }
+    if (name === 'crash_mid_call') {
+      if (exitedFile) writeFileSync(exitedFile, `${mode}:${process.pid}`);
+      process.exit(1);
+    }
+    send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `OK:${mode}:${name}` }] } });
+  }
+});
+"#;
+    std::fs::write(&script, source).expect("write stateful mcp script");
+    script
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(path.exists(), "expected file {} to appear before timeout", path.display());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+}
+
+fn find_tool<'a>(tools: &'a [crate::McpTool], name: &str) -> &'a crate::McpTool {
+    tools.iter().find(|tool| tool.name == name).expect("expected MCP tool")
+}
+
+struct StatefulMcpHarness {
+    _tmp: TempDirGuard,
+    ws: std::path::PathBuf,
+    mode_file: std::path::PathBuf,
+    calls_file: std::path::PathBuf,
+    exited_file: std::path::PathBuf,
+    manager: crate::McpManager,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl StatefulMcpHarness {
+    async fn start(prefix: &str, initial_mode: &str) -> Self {
+        let tmp = TempDirGuard::new(prefix);
+        let home = tmp.0.join("home");
+        let ws = tmp.0.join("ws");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&ws).expect("create ws");
+
+        let mode_file = tmp.0.join("mode.txt");
+        let calls_file = tmp.0.join("calls.log");
+        let exited_file = tmp.0.join("exited.txt");
+        std::fs::write(&mode_file, initial_mode).expect("write initial mode");
+        let script = write_stateful_mcp_script(&tmp.0);
+
+        let manager = crate::McpManager::open(home);
+        manager
+            .save(
+                protocol::McpServerInput {
+                    server_id: "stateful".into(),
+                    startup_timeout_sec: 15,
+                    tool_timeout_sec: 15,
+                    transport: McpTransportConfig::Stdio {
+                        command: "node".into(),
+                        args: vec![script.to_string_lossy().into_owned()],
+                        cwd: None,
+                        env: BTreeMap::from([
+                            ("MCP_MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
+                            ("MCP_CALLS_FILE".into(), calls_file.to_string_lossy().into_owned()),
+                            ("MCP_EXITED_FILE".into(), exited_file.to_string_lossy().into_owned()),
+                        ]),
+                    },
+                },
+                &ws,
+            )
+            .await
+            .expect("save stateful mcp server");
+
+        Self {
+            _tmp: tmp,
+            ws,
+            mode_file,
+            calls_file,
+            exited_file,
+            manager,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    async fn discover(&self) -> Vec<crate::McpTool> {
+        self.manager.discover(&self.ws, &self.cancel, &[]).await.servers.remove(0).tools
+    }
+
+    fn set_mode(&self, mode: &str) {
+        std::fs::write(&self.mode_file, mode).expect("write mode");
+    }
+
+    async fn exit_server_and_switch(&self, tools: &[crate::McpTool], next_mode: &str) {
+        let _ = find_tool(tools, "exit_after")
+            .call(serde_json::Map::new(), &self.cancel)
+            .await
+            .expect("exit_after succeeds");
+        wait_for_file(&self.exited_file).await;
+        let _ = std::fs::remove_file(&self.exited_file);
+        self.set_mode(next_mode);
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(&self.calls_file).unwrap_or_default()
+    }
+
+    async fn shutdown(self) {
+        self.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_transparently_reuses_connection_when_contract_unchanged() {
+    let h = StatefulMcpHarness::start("mcp-same-contract", "gen1").await;
+    let tools = h.discover().await;
+    assert!(find_tool(&tools, "alpha").read_only && find_tool(&tools, "beta").read_only);
+
+    h.exit_server_and_switch(&tools, "same_reordered_desc").await;
+
+    let alpha = find_tool(&tools, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect("reordered + description-only change must reconnect transparently");
+    assert_eq!(alpha.content, "OK:same_reordered_desc:alpha");
+    let beta = find_tool(&tools, "beta")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect("sibling beta reuses transparent reconnect");
+    assert_eq!(beta.content, "OK:same_reordered_desc:beta");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_removal() {
+    let h = StatefulMcpHarness::start("mcp-drift", "gen1").await;
+    let tools1 = h.discover().await;
+
+    h.exit_server_and_switch(&tools1, "beta_mutating").await;
+    let alpha_err = find_tool(&tools1, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("sibling read_only change must reject stale snapshot");
+    assert!(
+        alpha_err.is_contract_changed()
+            && alpha_err.to_string().contains("beta")
+            && alpha_err.to_string().contains("read_only")
+    );
+    let beta_err = find_tool(&tools1, "beta")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("latched slot must reject stale sibling beta immediately");
+    assert!(beta_err.is_contract_changed());
+    assert!(
+        !h.calls().contains("beta_mutating:"),
+        "stale snapshot must never send tools/call: {}",
+        h.calls()
+    );
+
+    let tools2 = h.discover().await;
+    assert!(!find_tool(&tools2, "beta").read_only);
+    let beta_fresh = find_tool(&tools2, "beta")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect("fresh beta succeeds");
+    assert_eq!(beta_fresh.content, "OK:beta_mutating:beta");
+
+    h.exit_server_and_switch(&tools2, "beta_removed").await;
+    let removed_err = find_tool(&tools2, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("sibling removal must latch contract drift");
+    assert!(removed_err.is_contract_changed() && removed_err.to_string().contains("removed 'beta'"));
+    assert!(
+        !h.calls().contains("beta_removed:"),
+        "sibling removal must block stale execution: {}",
+        h.calls()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_call_crash_never_replays_and_concurrent_schema_drift_rejects_all() {
+    let h = StatefulMcpHarness::start("mcp-crash-concurrent", "beta_mutating").await;
+    let tools = h.discover().await;
+
+    let crash_err = find_tool(&tools, "crash_mid_call")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("mid-call crash must fail");
+    assert!(!crash_err.is_contract_changed(), "mid-call crash is not contract change: {crash_err}");
+    wait_for_file(&h.exited_file).await;
+    assert_eq!(
+        h.calls().lines().filter(|line| *line == "beta_mutating:crash_mid_call").count(),
+        1,
+        "mid-call crash must never auto-replay: {}",
+        h.calls()
+    );
+
+    h.set_mode("beta_schema_changed");
+    let (res_a, res_b) = tokio::join!(
+        find_tool(&tools, "alpha").call(serde_json::Map::new(), &h.cancel),
+        find_tool(&tools, "beta").call(serde_json::Map::new(), &h.cancel),
+    );
+    assert!(res_a.expect_err("concurrent alpha must fail").is_contract_changed());
+    assert!(res_b.expect_err("concurrent beta must fail").is_contract_changed());
+    assert!(
+        !h.calls().contains("beta_schema_changed:"),
+        "concurrent reconnect on schema drift must never execute tools/call: {}",
+        h.calls()
+    );
+    h.shutdown().await;
 }

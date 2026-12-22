@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::io::{Cursor, Read};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -11,8 +12,6 @@ pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Single source of truth for file extensions accepted as image uploads.
-/// Matches the 5 formats accepted by `InputImage::prepare` (PNG, JPEG, WebP, GIF, BMP).
 pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
     if extension.eq_ignore_ascii_case("png") {
         Some("image/png")
@@ -155,10 +154,44 @@ impl InputImage {
             bytes: Arc::from(bytes),
         })
     }
+}
 
-    pub(crate) fn save(&self, directory: &Path) -> std::io::Result<()> {
+pub(crate) struct StagedImages {
+    paths: Vec<PathBuf>,
+}
+
+impl StagedImages {
+    pub(crate) fn stage(directory: &Path, images: &[InputImage]) -> std::io::Result<Self> {
+        if images.is_empty() {
+            return Ok(Self { paths: Vec::new() });
+        }
         std::fs::create_dir_all(directory)?;
-        std::fs::write(directory.join(&self.attachment.id), &self.bytes)
+        let mut staged = Self { paths: Vec::with_capacity(images.len()) };
+        for image in images {
+            uuid::Uuid::parse_str(&image.attachment.id)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let path = directory.join(&image.attachment.id);
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+            staged.paths.push(path);
+            file.write_all(&image.bytes)?;
+        }
+        Ok(staged)
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for StagedImages {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(?path, %error, "failed to clean up uncommitted session image");
+            }
+        }
     }
 }
 

@@ -85,7 +85,6 @@ async fn write_and_tool_validation_contracts() {
     let ui = &updated.display().expect("ui").output;
     assert!(ui.contains("-beta") && ui.contains("+gamma"));
 
-    // Untracked existing files (including binary files) can be overwritten directly without prior read.
     std::fs::write(tmp.0.join("bin.dat"), b"abc\0def").expect("write bin");
     let Ok(DispatchedTool::Worker(WorkerTool::Write(bin_args))) =
         reg.preflight("write", &json!({ "path": "bin.dat", "content": "replacement\n" }))
@@ -96,13 +95,10 @@ async fn write_and_tool_validation_contracts() {
     assert!(!bin_res.is_error(), "untracked overwrite should succeed: {}", bin_res.content());
     assert_eq!(std::fs::read_to_string(tmp.0.join("bin.dat")).expect("read replaced"), "replacement\n");
 
-    // Tracked files modified externally on disk are still rejected to prevent clobbering concurrent edits.
     std::fs::write(tmp.0.join("note.txt"), "external modification with different length\n").expect("ext mod");
     let conflict = run_write("stale overwrite\n").await;
     assert!(conflict.is_error() && conflict.content().contains("changed on disk"));
 
-    // Untracked files can be edited directly even with a short single-line unique old_text;
-    // tracked files modified externally on disk are still rejected.
     std::fs::write(tmp.0.join("direct.txt"), "x = 1\ny = 2\n").expect("write direct");
     let Ok(DispatchedTool::Worker(WorkerTool::Edit(direct_edit))) = reg.preflight(
         "edit",
@@ -124,7 +120,6 @@ async fn write_and_tool_validation_contracts() {
     let edit_conflict = edit_execute(stale_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
     assert!(edit_conflict.is_error() && edit_conflict.content().contains("changed on disk"));
 
-    // Todo allows multiple concurrent in_progress items.
     let mut todo_reg = registry();
     todo_reg.enable_static(BuiltinToolName::Todo);
     assert!(
@@ -142,7 +137,6 @@ async fn write_and_tool_validation_contracts() {
         "todo should allow multiple in_progress items"
     );
 
-    // Typed BashCommand validation & null-tolerance on grep / ask_user_question.
     assert!(matches!(
         reg.preflight("bash", &json!({ "command": "echo hi" })),
         Ok(DispatchedTool::Worker(WorkerTool::Bash(bash::BashCommand::Run(_))))
@@ -179,7 +173,6 @@ async fn write_and_tool_validation_contracts() {
     };
     assert!(q.questions[0].options.is_empty() && !q.questions[0].multi_select);
 
-    // Compact MCP schema strips metadata keys when >16KB while keeping property names, defaults, and valid JSON.
     let mut props = Map::new();
     props.insert(
         "title".into(),
@@ -212,7 +205,6 @@ async fn write_and_tool_validation_contracts() {
             && !schema_body.contains("DropDefTitle")
     );
 
-    // Even when a huge schema exceeds 16KB after stripping descriptions, output remains valid JSON (never sliced).
     let mut huge_props = Map::new();
     for idx in 0..600 {
         huge_props.insert(
@@ -229,7 +221,6 @@ async fn write_and_tool_validation_contracts() {
     let huge_body = huge_section.split("Input schema:\n").nth(1).expect("huge body");
     assert!(serde_json::from_str::<Value>(huge_body).is_ok(), "oversized schema must stay valid JSON");
 
-    // glob and grep respect .gitignore and skip hidden files by default, and expose opt-in include_ignored/include_hidden.
     let mut search_reg = registry();
     search_reg.enable_static(BuiltinToolName::Glob);
     std::fs::write(tmp.0.join(".gitignore"), "ignored.rs\n").expect("write gitignore");
@@ -405,7 +396,6 @@ proptest! {
         reg.enable_static(BuiltinToolName::Read);
         let sig = CancellationToken::new();
 
-        // Reference model state.
         let mut tracked = false;
 
         for op in ops {
@@ -445,7 +435,6 @@ proptest! {
                     prop_assert_eq!(tracker.check_status(&key, &meta), super::file_ops::FileTrackStatus::Unchanged);
                 }
                 TrackerOp::EditFile { suffix } => {
-                    // Change file size so FileStamp strictly changes even within the same NTFS mtime tick.
                     extra_len += 1;
                     current_body = render_body(suffix, extra_len);
                     std::fs::write(&path, &current_body).expect("write edit");

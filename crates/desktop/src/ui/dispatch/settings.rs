@@ -1,13 +1,11 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 use std::time::Instant;
 
 use protocol::{McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderConfigurationInput};
 use rune::TextEdit;
 
+use crate::state::PendingAction;
 use crate::state::models::parse_capacity;
-use crate::state::workspace::{normalize_path, workspace_key};
-use crate::state::{ORIGIN_WEB_SEARCH, origin_remove_provider, origin_save_mcp, origin_save_provider};
+use crate::state::workspace::{normalize_path, workspace_doc_key, workspace_key};
 
 use super::DesktopApp;
 
@@ -23,6 +21,12 @@ use super::{
 pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
     match action {
         SettingsAction::Close => {
+            app.store.cancel_discover_models();
+            if let Some(form) = app.settings.provider_editor.as_mut() {
+                form.clear_discovery();
+            }
+            app.settings.discovered_models = None;
+            app.settings.discovered_picked.clear();
             app.settings.protocol_picker_open = false;
             app.store.settings_modal_open = false;
             refresh_context_preview(app);
@@ -63,12 +67,16 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::OpenNewProvider => {
-            app.store.begin_discover_models();
+            app.store.cancel_discover_models();
+            app.settings.discovered_models = None;
+            app.settings.discovered_picked.clear();
             app.settings.protocol_picker_open = false;
             app.settings.provider_editor = Some(crate::ui::settings::ProviderFormState::new_blank());
         }
         SettingsAction::ToggleProvider(id) => {
-            app.store.begin_discover_models();
+            app.store.cancel_discover_models();
+            app.settings.discovered_models = None;
+            app.settings.discovered_picked.clear();
             app.settings.protocol_picker_open = false;
             if app
                 .settings
@@ -87,13 +95,16 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::CloseProviderEditor => {
-            app.store.begin_discover_models();
+            app.store.cancel_discover_models();
+            app.settings.discovered_models = None;
+            app.settings.discovered_picked.clear();
             app.settings.protocol_picker_open = false;
             app.settings.provider_editor = None;
         }
         SettingsAction::SetProviderProtocol(proto) => {
             if let Some(form) = app.settings.provider_editor.as_mut() {
                 form.protocol = proto;
+                form.invalidate_discovery_if_changed(&mut app.store);
             }
             app.settings.protocol_picker_open = false;
         }
@@ -107,8 +118,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::DiscoverModels => {
             if let Some(form) = app.settings.provider_editor.as_mut() {
-                form.fetching = true;
-                form.failure = None;
                 let provider_id = form.provider_id.text.trim().to_owned();
                 let protocol = form.protocol;
                 let base_url = form.base_url.text.trim().to_owned();
@@ -117,6 +126,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     (!t.is_empty()).then(|| t.to_owned())
                 };
                 let seq = app.store.begin_discover_models();
+                form.begin_discovery(seq);
                 if let Some(bridge) = app.bridge.as_ref() {
                     bridge.discover_models(provider_id, protocol, base_url, key, seq);
                 }
@@ -238,7 +248,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     let t = form.api_key.text.trim();
                     (!t.is_empty()).then(|| t.to_owned())
                 };
-                app.store.begin_pending("model.saveProvider", &origin_save_provider(&pid));
+                if !app.store.begin_pending(PendingAction::SaveProvider(pid)) {
+                    return;
+                }
                 bridge.save_provider(provider, key);
             }
         }
@@ -250,7 +262,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             if let (Some(p), Some(bridge)) =
                 (app.settings.provider_confirm_remove.as_ref(), app.bridge.as_ref())
             {
-                app.store.begin_pending("model.removeProvider", &origin_remove_provider(&p.provider_id));
+                if !app.store.begin_pending(PendingAction::RemoveProvider(p.provider_id.clone())) {
+                    return;
+                }
                 bridge.remove_provider(p.provider_id.clone());
             }
         }
@@ -260,14 +274,19 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::SaveWebSearch => {
             if let Some(bridge) = app.bridge.as_ref() {
+                if !app.store.begin_pending(PendingAction::SaveWebSearch) {
+                    return;
+                }
+                let seq = app.store.begin_save_web_search();
+                app.settings.web_search_saving =
+                    Some((seq, super::image_content_hash(&app.settings.web_search_key.text)));
                 let key = if app.settings.web_search_clear_key {
                     Some(String::new())
                 } else {
                     let t = app.settings.web_search_key.text.trim();
                     (!t.is_empty()).then(|| t.to_owned())
                 };
-                app.store.begin_pending("model.saveWebSearch", ORIGIN_WEB_SEARCH);
-                bridge.save_web_search(app.settings.web_search_url.text.trim().to_owned(), key);
+                bridge.save_web_search(app.settings.web_search_url.text.trim().to_owned(), key, seq);
             }
         }
         SettingsAction::ToggleMcpServer(id) => app.settings.toggle_mcp_expanded(&id),
@@ -357,8 +376,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     }
                 };
                 app.settings.mcp_error = None;
-                let origin = origin_save_mcp(&sid);
-                if !app.store.begin_pending("mcp.save", &origin) {
+                if !app.store.begin_pending(PendingAction::SaveMcp(sid.clone())) {
                     return;
                 }
                 let server = McpServerInput {
@@ -412,13 +430,13 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             if let (Some(skill), Some(ws), Some(bridge)) =
                 (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
             {
-                let key = format!("{}\0{}", workspace_key(&ws), normalize_path(&skill.path));
+                let key = workspace_doc_key(&ws, &skill.path);
                 app.store.failed_file_tabs.remove(&key);
                 bridge.read_text_file(ws, normalize_path(&skill.path));
             }
         }
         SettingsAction::SelectInstructionsTarget(target) => {
-            app.settings.instructions_saving = false;
+            app.settings.instructions_save_seq = None;
             app.settings.instructions_saved = false;
             app.settings.instructions_error = None;
             app.settings.instructions_target = target.clone();
@@ -438,14 +456,135 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.text.clone())
                 && app.bridge.is_some()
             {
-                app.settings.instructions_saving = true;
+                let seq = app.store.begin_save_instructions(target.as_deref());
+                app.settings.instructions_save_seq = Some(seq);
                 app.settings.instructions_saved = false;
                 app.settings.instructions_saved_timer = 0.0;
-                let seq = app.store.begin_save_instructions();
                 if let Some(bridge) = app.bridge.as_ref() {
                     bridge.save_instructions(target, content, seq);
                 }
             }
         }
     }
+}
+
+pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
+    if let Some(form) = app.settings.provider_editor.as_mut() {
+        form.invalidate_discovery_if_changed(&mut app.store);
+    }
+
+    if app.store.settings_modal_open {
+        app.settings.sync_from_store(&app.store);
+        sync_instruction_draft(app);
+        if let Some(ws) = settings_workspace(app) {
+            let ws_key = workspace_key(&ws);
+            if app.store.skills.get(&ws, Instant::now()).is_some() {
+                app.settings.skill_loading = false;
+                app.settings.skill_error = None;
+            } else if let Some(err) = app.store.skills_errors.get(&ws_key) {
+                app.settings.skill_loading = false;
+                app.settings.skill_error = Some(err.clone());
+            }
+        }
+        let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
+        if let Some(err) = app.store.instructions_errors.get(&inst_key) {
+            app.settings.instructions_loading = false;
+            app.settings.instructions_error = Some(err.clone());
+        }
+    }
+    if let Some((seq, result)) = app.store.discovered_models_result.take()
+        && app.store.settings_modal_open
+        && let Some(p) = app.settings.provider_editor.as_mut()
+        && p.discover_seq() == Some(seq)
+    {
+        p.clear_discovery();
+        match result {
+            Ok(models) => {
+                p.failure = None;
+                if models.is_empty() {
+                    p.failure = Some("未获取到任何模型。".to_owned());
+                } else {
+                    app.settings.discovered_models = Some(models);
+                    app.settings.discovered_picked.clear();
+                    app.settings.sub_dialog_enter.restart();
+                }
+            }
+            Err(err) => {
+                p.failure = Some(err);
+            }
+        }
+    }
+    let mut needs_context_refresh = false;
+    let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
+    for comp in std::mem::take(&mut app.store.settings_completions) {
+        match comp {
+            crate::state::SettingsCompletion::ProviderSaved(saved_pid) => {
+                if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == saved_pid) {
+                    app.settings.protocol_picker_open = false;
+                    app.settings.provider_editor = None;
+                }
+                needs_context_refresh = true;
+            }
+            crate::state::SettingsCompletion::ProviderRemoved(removed_pid) => {
+                if app
+                    .settings
+                    .provider_confirm_remove
+                    .as_ref()
+                    .is_some_and(|p| p.provider_id == removed_pid)
+                {
+                    app.settings.provider_confirm_remove = None;
+                }
+                if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == removed_pid) {
+                    app.settings.provider_editor = None;
+                    app.settings.protocol_picker_open = false;
+                }
+                needs_context_refresh = true;
+            }
+            crate::state::SettingsCompletion::WebSearchSaved { seq } => {
+                if let Some((pending_seq, key_hash)) = app.settings.web_search_saving
+                    && pending_seq == seq
+                {
+                    app.settings.web_search_saving = None;
+                    app.settings.web_search_saved.set_pending(());
+                    if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
+                        app.settings.web_search_key = TextEdit::new("");
+                        app.settings.web_search_clear_key = false;
+                    }
+                }
+                needs_context_refresh = true;
+            }
+            crate::state::SettingsCompletion::McpSaved { server_id, error } => {
+                let matches_editor =
+                    app.settings.mcp_editor.as_ref().is_some_and(|e| e.server_id.text.trim() == server_id);
+                if let Some(err) = error {
+                    if matches_editor {
+                        app.settings.mcp_error = Some(err);
+                    }
+                } else {
+                    if matches_editor {
+                        app.settings.mcp_editor = None;
+                        app.settings.mcp_error = None;
+                    }
+                    needs_context_refresh = true;
+                }
+            }
+            crate::state::SettingsCompletion::InstructionsSaved { seq, target_key, error } => {
+                let succeeded = error.is_none();
+                if app.settings.instructions_save_seq == Some(seq) && target_key == current_inst_key {
+                    app.settings.instructions_save_seq = None;
+                    if let Some(err) = error {
+                        app.settings.instructions_error = Some(err);
+                    } else {
+                        app.settings.instructions_error = None;
+                        app.settings.instructions_saved = true;
+                        app.settings.instructions_saved_timer = 2.4;
+                    }
+                }
+                if succeeded {
+                    needs_context_refresh = true;
+                }
+            }
+        }
+    }
+    needs_context_refresh
 }

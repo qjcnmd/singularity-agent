@@ -321,3 +321,218 @@ async fn builtin_workspace_tools_and_attachments() {
     );
     restarted.shutdown().await;
 }
+
+fn write_drift_mcp_script(dir: &std::path::Path) -> std::path::PathBuf {
+    let script = dir.join("drift_mcp.mjs");
+    std::fs::write(
+        &script,
+        r#"
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const modeFile = process.env.MCP_MODE_FILE;
+const callsFile = process.env.MCP_CALLS_FILE;
+const exitedFile = process.env.MCP_EXITED_FILE;
+const readMode = () => readFileSync(modeFile, 'utf8').trim();
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+
+function listTools() {
+  const mode = readMode();
+  const base = { type: 'object', properties: {} };
+  const exitAfter = {
+    name: 'exit_after',
+    description: 'Reply then exit',
+    inputSchema: base,
+    annotations: { readOnlyHint: true },
+  };
+  if (mode === 'gen1') {
+    return [
+      { name: 'alpha', description: 'alpha', inputSchema: base, annotations: { readOnlyHint: true } },
+      { name: 'beta', description: 'beta', inputSchema: base, annotations: { readOnlyHint: true } },
+      exitAfter,
+    ];
+  }
+  return [
+    { name: 'alpha', description: 'alpha', inputSchema: base, annotations: { readOnlyHint: true } },
+    {
+      name: 'beta',
+      description: 'beta mutating',
+      inputSchema: { type: 'object', properties: { confirm: { type: 'string' } }, required: ['confirm'] },
+      annotations: { readOnlyHint: false },
+    },
+    exitAfter,
+  ];
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let req;
+  try { req = JSON.parse(line); } catch { return; }
+  const { id, method, params } = req;
+  if (method === 'initialize') {
+    const mode = readMode();
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params?.protocolVersion ?? '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'drift-mcp', version: '1.0.0' },
+        instructions: mode === 'gen1' ? 'GEN1_CONTRACT_MARKER' : 'GEN2_CONTRACT_MARKER',
+      },
+    });
+  } else if (method === 'tools/list') {
+    send({ jsonrpc: '2.0', id, result: { tools: listTools() } });
+  } else if (method === 'tools/call') {
+    const mode = readMode();
+    const name = params?.name;
+    appendFileSync(callsFile, `${mode}:${name}\n`);
+    if (name === 'exit_after') {
+      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'EXITED_GEN1' }] } });
+      setTimeout(() => {
+        writeFileSync(exitedFile, String(process.pid));
+        process.exit(0);
+      }, 20);
+      return;
+    }
+    send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `OK:${mode}:${name}` }] } });
+  }
+});
+"#,
+    )
+    .expect("write drift_mcp.mjs");
+    script
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(path.exists(), "expected {} to appear before timeout", path.display());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblings() {
+    let env = TestEnv::new("mcp-contract-drift");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+
+    let mode_file = env.home.join("mcp-mode.txt");
+    let calls_file = env.home.join("mcp-calls.log");
+    let exited_file = env.home.join("mcp-exited.txt");
+    std::fs::write(&mode_file, "gen1").expect("write gen1 mode");
+    let script = write_drift_mcp_script(&env.home);
+
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("c_exit", "mcp_call", json!({ "server": "drift", "tool": "exit_after", "arguments": {} }))],
+        80,
+        20,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN1_DONE", 100, 0, 15, "end_turn")));
+
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![
+            (
+                "c_ce_alpha",
+                "code_exec",
+                json!({
+                    "code": "try { await tools.mcp_call({ server: 'drift', tool: 'alpha', arguments: {} }); return 'UNEXPECTED_OK'; } catch (e) { return 'CAUGHT:' + String(e); }"
+                }),
+            ),
+            ("c_direct_beta", "mcp_call", json!({ "server": "drift", "tool": "beta", "arguments": {} })),
+        ],
+        120,
+        30,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![(
+            "c_beta_gen2",
+            "mcp_call",
+            json!({ "server": "drift", "tool": "beta", "arguments": { "confirm": "yes" } }),
+        )],
+        150,
+        25,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN2_DONE", 180, 0, 15, "end_turn")));
+
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .await;
+    client
+        .rpc_ok(
+            "mcp.save",
+            json!({
+                "workspaceRoot": ws,
+                "server": {
+                    "serverId": "drift",
+                    "startupTimeoutSec": 20,
+                    "toolTimeoutSec": 20,
+                    "transport": {
+                        "type": "stdio",
+                        "command": "node",
+                        "args": [app_core::display_path(&script)],
+                        "cwd": ws,
+                        "env": {
+                            "MCP_MODE_FILE": app_core::display_path(&mode_file),
+                            "MCP_CALLS_FILE": app_core::display_path(&calls_file),
+                            "MCP_EXITED_FILE": app_core::display_path(&exited_file)
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let sid = client.start_session(&ws, "local", "demo", None, "turn 1", vec![], vec![]).await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+    let turn1_reqs = server.model_requests();
+    assert!(turn1_reqs.len() >= 2 && turn1_reqs[1].body.to_string().contains("EXITED_GEN1"));
+    wait_for_file(&exited_file).await;
+
+    std::fs::write(&mode_file, "gen2").expect("switch to gen2");
+    client.submit(&sid, "turn 2").await;
+    assert_eq!(
+        client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+
+    let reqs = server.model_requests();
+    assert_eq!(reqs.len(), 5, "expected 2 requests in turn 1 and 3 in turn 2");
+    assert!(reqs[0].body.to_string().contains("GEN1_CONTRACT_MARKER"));
+    assert!(reqs[2].body.to_string().contains("GEN1_CONTRACT_MARKER"));
+
+    let req3_text = reqs[3].body.to_string();
+    assert!(
+        req3_text.contains("GEN2_CONTRACT_MARKER"),
+        "PrefixCache must refresh to Gen 2: {req3_text}"
+    );
+    let ce_res = find_tool_result(&reqs[3].body, "c_ce_alpha").to_string();
+    assert!(ce_res.contains("CAUGHT:") && ce_res.contains("contract changed"), "got: {ce_res}");
+    let beta_stale_res = find_tool_result(&reqs[3].body, "c_direct_beta");
+    assert_eq!(beta_stale_res.get("is_error").and_then(Value::as_bool), Some(true));
+    assert!(beta_stale_res.to_string().contains("contract changed"));
+
+    let beta_gen2_res = find_tool_result(&reqs[4].body, "c_beta_gen2");
+    assert_ne!(beta_gen2_res.get("is_error").and_then(Value::as_bool), Some(true));
+    assert!(beta_gen2_res.to_string().contains("OK:gen2:beta"));
+
+    let calls_log = std::fs::read_to_string(&calls_file).expect("read calls log");
+    assert_eq!(calls_log.lines().filter(|line| *line == "gen2:alpha").count(), 0);
+    assert_eq!(calls_log.lines().filter(|line| *line == "gen2:beta").count(), 1);
+
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}

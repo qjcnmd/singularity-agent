@@ -1,9 +1,3 @@
-//! Exact Lucide v1.42 SVG icons and file-type badges ported from `apps/desktop/src/`.
-//!
-//! All Lucide paths match `node_modules/lucide-react/dist/esm/icons/*.mjs` so native Rune views
-//! keep pixel-faithful iconography across Sidebar, Header, Composer, Conversation, ToolCard,
-//! Annotations, RightRail, FilePanel, Settings, ManagePages, and Dialogs.
-
 use rune::{Color, El, Icon, TextStyle, el, icon, text};
 
 use crate::theme::hex;
@@ -27,7 +21,6 @@ macro_rules! lucide_icon {
     };
 }
 
-/// Renders a static Lucide `Icon` at `size` points tinted with `color` and scaled stroke width.
 #[inline]
 fn render_lucide(ic: &'static Icon, size: f32, color: Color, stroke_width: f32) -> El {
     let scale = if stroke_width.is_finite() && stroke_width > 0.0 {
@@ -38,15 +31,10 @@ fn render_lucide(ic: &'static Icon, size: f32, color: Color, stroke_width: f32) 
     icon(ic, size).color(color).icon_stroke_scale(scale)
 }
 
-/// Convenience helper using Lucide's standard `1.75` optical stroke weight for compact UI icons.
 #[inline]
 pub fn lucide(ic: &'static Icon, size: f32, color: Color) -> El {
     render_lucide(ic, size, color, 1.75)
 }
-
-// ---------------------------------------------------------------------------
-// Complete Lucide icon catalog (all 45 icons used in apps/desktop/src/)
-// ---------------------------------------------------------------------------
 
 lucide_icon!(ARROW_DOWN, arrow_down, "arrow-down", r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#);
 lucide_icon!(ARROW_LEFT, arrow_left, "arrow-left", r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#);
@@ -204,10 +192,6 @@ lucide_icon!(
 );
 lucide_icon!(X, x, "x", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
 
-// ---------------------------------------------------------------------------
-// Custom inline SVGs from apps/desktop/src/components/
-// ---------------------------------------------------------------------------
-
 pub const STEP_CHECK: Icon = Icon::svg(
     "step-check",
     r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="8" cy="8" r="6.25" stroke-width="1.45"/><path d="M5.1 8.2l2 2 3.8-4.2" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
@@ -263,10 +247,6 @@ pub fn stop_square_icon(size: f32, color: Color) -> El {
     icon(&STOP_SQUARE, size).color(color)
 }
 
-// ---------------------------------------------------------------------------
-// File-type icon helper (apps/desktop/src/components/FileTypeIcon.tsx)
-// ---------------------------------------------------------------------------
-
 fn file_extension(path: &str) -> &str {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     match base.rfind('.') {
@@ -283,12 +263,10 @@ fn badge(label: &'static str, size: f32, color: Color) -> El {
     )
 }
 
-/// Renders a file-type badge or icon matching `FileTypeIcon.tsx` and `files.css`.
 pub fn file_type_icon(filename: &str, size: f32, dark: bool) -> El {
     file_type_icon_with_deleted(filename, size, dark, false)
 }
 
-/// Renders a file-type badge or icon with optional deleted-status coloring matching `FileTypeIcon.tsx`.
 pub fn file_type_icon_with_deleted(filename: &str, size: f32, dark: bool, deleted: bool) -> El {
     let ext = file_extension(filename).to_ascii_lowercase();
     let deleted_color = hex(if dark { "#ff938a" } else { "#dc2626" });

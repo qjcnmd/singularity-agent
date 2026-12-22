@@ -121,7 +121,6 @@ fn encode_if_fits(value: &Value, budget: usize) -> Option<String> {
 }
 
 fn compact_json_value(original: &Value, budget: usize) -> Option<String> {
-    // Pass 1: shorten long strings from original (keep head & tail; never grow strings).
     let mut stage = original.clone();
     for max_chars in STRING_CAPS {
         let mut candidate = original.clone();
@@ -132,7 +131,6 @@ fn compact_json_value(original: &Value, budget: usize) -> Option<String> {
             stage = candidate;
         }
     }
-    // Pass 2: trim long arrays from post-Pass-1 snapshot (exact omitted counts, no cascading loss).
     let pass2_base = stage.clone();
     for keep_ends in ARRAY_KEEP_ENDS {
         let mut candidate = pass2_base.clone();
@@ -143,7 +141,6 @@ fn compact_json_value(original: &Value, budget: usize) -> Option<String> {
             stage = candidate;
         }
     }
-    // Pass 3: trim wide objects from post-Pass-2 snapshot (exact omitted counts, collision-free marker).
     let pass3_base = stage.clone();
     for keep_ends in OBJECT_KEEP_ENDS {
         let mut candidate = pass3_base.clone();
@@ -154,7 +151,6 @@ fn compact_json_value(original: &Value, budget: usize) -> Option<String> {
             stage = candidate;
         }
     }
-    // Pass 4: collapse deeply nested containers from post-Pass-3 snapshot.
     for max_depth in MAX_DEPTHS {
         let mut candidate = stage.clone();
         if collapse_deep_nesting(&mut candidate, 0, max_depth)

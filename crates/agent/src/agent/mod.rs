@@ -325,14 +325,8 @@ impl Agent {
         let id = id.to_string();
         let images = images.to_vec();
         Ok(tokio::task::spawn_blocking(move || {
-            if !images.is_empty() {
-                let directory = session.with_sync(|writer| writer.data().image_directory());
-                for image in images {
-                    image.save(&directory)?;
-                }
-            }
             session.with_sync(|writer| {
-                let entry = writer.append_message_with_id(&id, message, None, display)?.clone();
+                let entry = writer.append_message_with_images(&id, message, None, display, &images)?.clone();
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
                 }

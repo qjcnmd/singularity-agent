@@ -1,5 +1,3 @@
-//! Native Rune port of Singularity's left sidebar (`Sidebar.tsx`, `Menu.tsx`, `shell.css`).
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::{SessionPhase, ThreadSummary, Workspace};

@@ -26,7 +26,7 @@ Windows 本地单用户原生桌面端 + Windows/Linux 无头服务 AI 编程工
 
 ## 决策边界
 
-* **先问再做**：不越出[架构说明#运行边界](docs/architecture.md#运行边界)；未明确要求的界面/文案变化、常驻测试套件新增独立场景或依赖、大块删改既有机制、`architecture.html` 结构改版前先确认。
+* **先问再做**：不越出[架构说明#运行边界](docs/architecture.md#运行边界)；未明确要求的界面/文案变化、常驻测试套件新增独立场景/夹具或依赖（在已有测试文件追加最小回归断言除外）、大块删改既有机制、`architecture.html` 结构改版前先确认。
 * **存储与锁**：不写 SQLite 旧格式迁移（改存储格式直接退出应用并清空 `~/.singularity/singularity.db*` 与 `sessions/`）；仅更新运行包或改存储格式时先退出占锁实例。
 * **模型与验证**：生产代码与功能验收只用真实模型，进程内不做 Mock。按[开发指南](docs/development.md#选择检查范围)选择检查，按[研发执行流程](.agents/skills/wf-dev/SKILL.md)判断审查、实机验收和交付路径。
 * **架构图**：仅在架构或主流程结构变化、用户明确要求时更新 `architecture.html`。

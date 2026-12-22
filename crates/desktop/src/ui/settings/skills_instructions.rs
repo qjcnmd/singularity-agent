@@ -1,10 +1,3 @@
-//! Settings sub-pages (Models, ProviderEditor, ModelEditor, ProtocolPicker, MCP, Skills,
-//! Instructions) and reusable Dialog / ConfirmDialog shells.
-//!
-//! Mirrors `ManagePages.tsx`, `McpSettings.tsx`, `ProviderEditor.tsx`, `ModelEditor.tsx`,
-//! `ProtocolPicker.tsx`, and `Dialog.tsx`.
-//! Per `docs/decisions.md`, MCP setting cards never display approximate token counts.
-
 use protocol::SkillMetadata;
 use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Kit, TextArea, TextInput};
@@ -200,11 +193,8 @@ pub(super) fn skill_detail_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
-    let norm = crate::state::workspace::normalize_path(&skill.path);
-    let doc = store
-        .open_documents
-        .get(&norm)
-        .or_else(|| root.and_then(|r| store.open_documents.get(&format!("{}\0{norm}", workspace_key(r)))));
+    let doc = root
+        .and_then(|r| store.open_documents.get(&crate::state::workspace::workspace_doc_key(r, &skill.path)));
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()
@@ -376,12 +366,12 @@ pub(crate) fn instructions_section_view<S: 'static>(
             .child(status)
             .child(el().grow(1.0))
             .child(primary_button(
-                if ui.instructions_saving {
+                if ui.is_instructions_saving() {
                     "保存中…"
                 } else {
                     "保存"
                 },
-                !dirty || ui.instructions_saving || ui.instructions_loading,
+                !dirty || ui.is_instructions_saving() || ui.instructions_loading,
                 tokens,
                 move |s| on_action(s, SettingsAction::SaveInstructions),
             )),

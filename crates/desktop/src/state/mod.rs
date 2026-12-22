@@ -6,6 +6,7 @@ pub mod drafts;
 mod events;
 pub mod execution;
 pub mod models;
+pub mod pending;
 pub mod prefs;
 pub mod sync;
 pub mod timeline;
@@ -14,7 +15,7 @@ pub mod tool_catalog;
 pub mod workspace;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -45,6 +46,12 @@ use todos::{TodoItem, latest_todos};
 use workspace::{FileTabState, WorkspaceChangesCache, workspace_key};
 
 pub use annotations::AnnotationJumpTarget;
+pub use pending::{
+    DecodedImageEvent, ORIGIN_ATTACHMENTS, ORIGIN_DIRECTORY_PICKER, ORIGIN_WEB_SEARCH, PendingAction,
+    RewindCompletion, SettingsCompletion, origin_control, origin_delete_session, origin_remove_provider,
+    origin_remove_workspace, origin_rename_session, origin_rewind, origin_save_mcp, origin_save_provider,
+    origin_session,
+};
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
 const MAX_SESSION_IMAGE_ENTRIES: usize = 32;
@@ -108,43 +115,6 @@ pub struct SubmissionState {
     pub blocked_reason: Option<&'static str>,
 }
 
-pub fn origin_session(id: Option<&str>) -> String {
-    format!("session:{}", id.unwrap_or("none"))
-}
-pub fn origin_control(session_id: Option<&str>, control_id: &str) -> String {
-    format!("control:{}:{control_id}", session_id.unwrap_or("none"))
-}
-pub fn origin_rename_session(session_id: &str) -> String {
-    format!("inline:session.rename:{session_id}")
-}
-pub fn origin_delete_session(session_id: &str) -> String {
-    format!("inline:session.delete:{session_id}")
-}
-pub fn origin_rewind(session_id: &str) -> String {
-    format!("inline:session.rewind:{session_id}")
-}
-pub fn origin_remove_workspace(root: &str) -> String {
-    format!("inline:workspace.remove:{root}")
-}
-pub fn origin_save_provider(provider_id: &str) -> String {
-    format!("inline:model.saveProvider:{provider_id}")
-}
-pub fn origin_remove_provider(provider_id: &str) -> String {
-    format!("inline:model.removeProvider:{provider_id}")
-}
-pub fn origin_save_mcp(server_id: &str) -> String {
-    format!("inline:mcp.save:{server_id}")
-}
-
-pub const ORIGIN_WEB_SEARCH: &str = "inline:model.saveWebSearch:web";
-pub const ORIGIN_DIRECTORY_PICKER: &str = "directory:picker";
-pub const ORIGIN_ATTACHMENTS: &str = "attachments";
-
-pub fn pending_key(method: &str, origin: &str) -> String {
-    format!("{method}:{origin}")
-}
-
-/// Complete single-source-of-truth frontend state store for the native Rune desktop app.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat independent UI/sync flags on store root"
@@ -157,14 +127,14 @@ pub struct AppStore {
     pub bootstrap_load: LoadStatus,
     pub session_load: LoadStatus,
     pub unread_sessions: BTreeSet<String>,
-    pub pending_actions: BTreeSet<String>,
+    pub pending_actions: BTreeSet<PendingAction>,
     pub action_errors: BTreeMap<String, String>,
     pub settings_modal_open: bool,
     pub file_tabs: FileTabState,
     pub file_panel_hidden: bool,
     pub workspace_changes: WorkspaceChangesCache,
     pub failed_diffs: Vec<(String, String, String)>,
-    pub failed_file_tabs: BTreeMap<String, String>,
+    pub failed_file_tabs: BTreeMap<(String, String), String>,
     pub context_preview: BTreeMap<String, Vec<ContextModule>>,
     pub context_preview_errors: BTreeMap<String, String>,
     pub mcp_servers: BTreeMap<Option<String>, Vec<McpServerState>>,
@@ -172,25 +142,18 @@ pub struct AppStore {
     pub skills_errors: BTreeMap<String, String>,
     pub instructions: BTreeMap<Option<String>, TextDocument>,
     pub instructions_errors: BTreeMap<Option<String>, String>,
-    pub instructions_saved_seq: u64,
-    pub instructions_saved_target: Option<Option<String>>,
-    pub provider_saved_seq: u64,
-    pub provider_removed_seq: u64,
-    pub web_search_saved_seq: u64,
-    pub mcp_saved_seq: u64,
-    pub last_rewind_ok_seq: u64,
-    pub last_rewind_error: Option<(String, String)>,
+    pub settings_completions: Vec<SettingsCompletion>,
+    pub rewind_completions: Vec<RewindCompletion>,
     pub restore_draft_seq: u64,
-    pub discovered_models: Option<(String, Vec<String>)>,
-    pub discovered_models_error: Option<(String, String)>,
+    pub discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
     pub search_results: Vec<SessionSearchHit>,
     pub search_query: String,
-    pub open_documents: BTreeMap<String, TextDocument>,
+    pub open_documents: BTreeMap<(String, String), TextDocument>,
     pub session_images: BTreeMap<(String, String), String>,
     session_images_order: Vec<(String, String)>,
     pub failed_session_images: BTreeSet<(String, String)>,
     pub pending_session_image_reads: BTreeSet<(String, String)>,
-    pub decoded_image_queue: Vec<(String, u32, u32, Vec<u8>)>,
+    pub decoded_image_queue: Vec<DecodedImageEvent>,
     pub changes_version_by_ws: BTreeMap<String, String>,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -201,7 +164,6 @@ pub struct AppStore {
     prefs_debouncer: PrefsDebouncer,
     viewport_width: f32,
     system_dark: bool,
-    buffering_session_frames: usize,
     resyncing: bool,
     focus_seq: u64,
     selection_request: u64,
@@ -210,11 +172,41 @@ pub struct AppStore {
     rpc_seq: u64,
     context_preview_req_seq: BTreeMap<String, u64>,
     discover_models_req_seq: u64,
-    instructions_save_req_seq: u64,
+    instructions_save_req_seq: BTreeMap<Option<String>, u64>,
     recently_removed_ws_sessions: BTreeMap<String, Vec<String>>,
 }
 
 impl AppStore {
+    pub fn selection_request(&self) -> u64 {
+        self.selection_request
+    }
+
+    pub(crate) fn clear_failed_session_images(&mut self, session_id: &str) {
+        self.failed_session_images.retain(|(sid, _)| sid != session_id);
+    }
+
+    pub(crate) fn touch_session_image(&mut self, session_id: &str, image_id: &str) {
+        if let Some(pos) = self
+            .session_images_order
+            .iter()
+            .position(|(sid, iid)| sid == session_id && iid == image_id)
+        {
+            let entry = self.session_images_order.remove(pos);
+            self.session_images_order.push(entry);
+        }
+    }
+
+    pub(super) fn session_exists_in_bootstrap(&self, session_id: &str) -> bool {
+        let Some(bootstrap) = self.sync.bootstrap.as_ref() else {
+            return true;
+        };
+        bootstrap
+            .sessions_by_workspace
+            .values()
+            .flatten()
+            .any(|summary| summary.thread_id == session_id)
+    }
+
     pub fn viewport_width(&self) -> f32 {
         self.viewport_width
     }
@@ -249,17 +241,10 @@ impl AppStore {
             skills_errors: BTreeMap::new(),
             instructions: BTreeMap::new(),
             instructions_errors: BTreeMap::new(),
-            instructions_saved_seq: 0,
-            instructions_saved_target: None,
-            provider_saved_seq: 0,
-            provider_removed_seq: 0,
-            web_search_saved_seq: 0,
-            mcp_saved_seq: 0,
-            last_rewind_ok_seq: 0,
-            last_rewind_error: None,
+            settings_completions: Vec::new(),
+            rewind_completions: Vec::new(),
             restore_draft_seq: 0,
-            discovered_models: None,
-            discovered_models_error: None,
+            discovered_models_result: None,
             search_results: Vec::new(),
             search_query: String::new(),
             open_documents: BTreeMap::new(),
@@ -278,7 +263,6 @@ impl AppStore {
             prefs_debouncer: PrefsDebouncer::default(),
             viewport_width,
             system_dark,
-            buffering_session_frames: 0,
             resyncing: false,
             focus_seq: 0,
             selection_request: 0,
@@ -287,7 +271,7 @@ impl AppStore {
             rpc_seq: 0,
             context_preview_req_seq: BTreeMap::new(),
             discover_models_req_seq: 0,
-            instructions_save_req_seq: 0,
+            instructions_save_req_seq: BTreeMap::new(),
             recently_removed_ws_sessions: BTreeMap::new(),
         }
     }
@@ -403,8 +387,9 @@ impl AppStore {
         let draft = self.input_draft();
         let phase = selected_session_phase(&self.sync, self.prefs.selected_session_id.as_deref());
         let active = matches!(phase, SessionPhase::Running | SessionPhase::Compacting);
-        let submit_key = pending_key("session.submit", &origin_session(self.active_session_id()));
-        let submit_pending = self.pending_actions.contains(&submit_key);
+        let submit_pending =
+            self.is_pending(&PendingAction::SubmitSession(self.active_session_id().map(str::to_owned)));
+        let aborting = self.is_aborting_session(self.active_session_id());
 
         let blocked_reason = if self.prefs.selected_workspace_root.is_none() {
             Some(SELECT_WORKSPACE_FIRST)
@@ -422,7 +407,7 @@ impl AppStore {
             Some(SESSION_LOADING)
         } else if self.prefs.selected_session_id.is_some() && self.sync.session.is_none() {
             Some(SESSION_LOAD_FAILED)
-        } else if phase == SessionPhase::Stopping {
+        } else if phase == SessionPhase::Stopping || aborting {
             Some(STOPPING_LABEL)
         } else if self.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some()) {
             Some(ANSWER_QUESTION_FIRST)
@@ -493,13 +478,12 @@ impl AppStore {
     }
 
     pub fn apply_stream_frame(&mut self, frame: StreamEnvelope) -> bool {
-        // Per architecture.md & sync.ts: freeze stream consumption while bootstrap failed.
         if self.bootstrap_load.is_error() {
             return false;
         }
         if self.resyncing
             || self.latest_read_id.is_some()
-            || self.buffering_session_frames > 0
+            || self.is_buffering_selected_session()
             || (!matches!(frame.event, StreamEvent::Ready) && self.sync.bootstrap.is_none())
         {
             self.queued_frames.push(frame);
@@ -553,7 +537,6 @@ impl AppStore {
     }
 
     fn reduce_and_prune(&mut self, frame: StreamEnvelope) -> bool {
-        // Snapshot removed workspace session IDs before AppChanged drops them from bootstrap.
         if let StreamEvent::AppChanged { ref payload } = frame.event
             && let Some(prev) = self.sync.bootstrap.as_ref()
         {
@@ -641,30 +624,32 @@ impl AppStore {
         }
     }
 
-    pub(super) fn apply_session_read_ok(&mut self, read: SessionReadResult) {
+    pub(super) fn apply_session_read_ok(&mut self, read: SessionReadResult) -> bool {
         let id = read.history.summary.thread_id.clone();
         let prev_phase = self.sync.live_sessions.get(&id).map(|l| l.phase);
-        if accept_session_read(&mut self.sync, read) {
-            self.refresh_timeline_cache();
-            let pending = self.sync.session.as_ref().map(|session| {
-                (
-                    session.summary.thread_id.clone(),
-                    session.runtime.pending_question.as_ref().map(|q| q.item_id.clone()),
-                )
-            });
-            if let Some((thread_id, item_id)) = pending {
-                self.retain_question_draft(&thread_id, item_id.as_deref());
-            }
-            if let Some(next_phase) = self.sync.live_sessions.get(&id).map(|l| l.phase) {
-                reduce_unread_single(
-                    &mut self.unread_sessions,
-                    &id,
-                    prev_phase,
-                    next_phase,
-                    self.prefs.selected_session_id.as_deref(),
-                );
-            }
+        if !accept_session_read(&mut self.sync, read) {
+            return false;
         }
+        self.refresh_timeline_cache();
+        let pending = self.sync.session.as_ref().map(|session| {
+            (
+                session.summary.thread_id.clone(),
+                session.runtime.pending_question.as_ref().map(|q| q.item_id.clone()),
+            )
+        });
+        if let Some((thread_id, item_id)) = pending {
+            self.retain_question_draft(&thread_id, item_id.as_deref());
+        }
+        if let Some(next_phase) = self.sync.live_sessions.get(&id).map(|l| l.phase) {
+            reduce_unread_single(
+                &mut self.unread_sessions,
+                &id,
+                prev_phase,
+                next_phase,
+                self.prefs.selected_session_id.as_deref(),
+            );
+        }
+        true
     }
 
     pub(super) fn flush_queued_frames(&mut self) {
@@ -673,18 +658,50 @@ impl AppStore {
         }
     }
 
-    pub(crate) fn begin_pending(&mut self, method: &str, origin: &str) -> bool {
-        let key = pending_key(method, origin);
-        if self.pending_actions.contains(&key) {
+    #[must_use]
+    pub(crate) fn begin_pending(&mut self, action: PendingAction) -> bool {
+        if self.pending_actions.contains(&action) {
             return false;
         }
-        self.pending_actions.insert(key);
-        self.action_errors.remove(origin);
+        let origin = action.origin();
+        self.pending_actions.insert(action);
+        self.action_errors.remove(&origin);
         true
     }
 
-    pub(super) fn finish_pending(&mut self, method: &str, origin: &str) {
-        self.pending_actions.remove(&pending_key(method, origin));
+    pub(super) fn finish_pending(&mut self, action: &PendingAction) {
+        self.pending_actions.remove(action);
+    }
+
+    pub(super) fn finish_pending_origin(&mut self, action: &PendingAction) -> String {
+        let origin = action.origin();
+        self.finish_pending(action);
+        origin
+    }
+
+    pub fn is_pending(&self, action: &PendingAction) -> bool {
+        self.pending_actions.contains(action)
+    }
+
+    pub fn is_aborting_session(&self, session_id: Option<&str>) -> bool {
+        session_id.is_some_and(|sid| self.is_pending(&PendingAction::AbortSession(sid.to_owned())))
+    }
+
+    pub fn is_compacting_session(&self, session_id: Option<&str>) -> bool {
+        session_id.is_some_and(|sid| self.is_pending(&PendingAction::CompactSession(sid.to_owned())))
+    }
+
+    pub(super) fn is_buffering_selected_session(&self) -> bool {
+        self.prefs.selected_session_id.as_deref().is_some_and(|sid| {
+            self.is_pending(&PendingAction::RewindSession(sid.to_owned()))
+                || self.is_pending(&PendingAction::SwitchBranch(sid.to_owned()))
+        })
+    }
+
+    pub(super) fn clear_pending_delta_for(&mut self, session_id: &str) {
+        if self.pending_delta.as_ref().is_some_and(|delta| delta.session_id == session_id) {
+            self.pending_delta = None;
+        }
     }
 
     pub fn schedule_prefs_save(&mut self, now: Instant) {

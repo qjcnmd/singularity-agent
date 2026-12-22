@@ -2,14 +2,18 @@
 .SYNOPSIS
     Manage an isolated SINGULARITY_HOME environment for wf-qa exploratory testing of the native desktop client.
 .PARAMETER Action
-    prepare : verify build freshness, clean prior worktree QA process, create temp home/workspace Git fixture, copy config.json, write state JSON.
-    launch  : start singularity-desktop.exe in a background terminal, wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
-    status  : print current worktree QA state JSON and process liveness without modifying state.
-    cleanup : terminate lingering desktop process, retry-delete temp dir (up to 12s), and remove state JSON.
-.PARAMETER BuildProfile
-    Binary directory selected at prepare time (debug by default).
+    prepare : build/verify current worktree desktop binary via Cargo, clean prior owned QA environment, create temp home/workspace Git fixture, copy config.json, write state JSON.
+    launch  : verify owned QA state, stop prior owned desktop process, start singularity-desktop.exe, wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
+    status  : print current worktree QA state JSON, ownership status, and process liveness without modifying state.
+    cleanup : verify owned QA state, terminate owned desktop process, retry-delete owned temp dir (up to 12s), and remove state JSON.
 .PARAMETER StateFile
-    Optional path to the QA state JSON file (default: $env:TEMP\singularity-qa-state-<worktree-hash>.json).
+    Optional path to the QA state JSON file (default: <QaParentDir>\singularity-qa-state-<worktree-hash>.json).
+.PARAMETER BuildProfile
+    Cargo profile used to build and locate singularity-desktop.exe (debug by default).
+.PARAMETER Tooling
+    Enable desktop crate 'tooling' feature when building/verifying the binary.
+.PARAMETER QaParentDir
+    Expected parent directory for isolated QA temp directories (default: $env:TEMP). Must match across prepare/launch/status/cleanup when customized.
 #>
 [CmdletBinding()]
 param(
@@ -20,174 +24,344 @@ param(
     [string]$StateFile = '',
 
     [ValidateSet('debug', 'release-fast', 'release', 'dist')]
-    [string]$BuildProfile = 'debug'
+    [string]$BuildProfile = 'debug',
+
+    [switch]$Tooling,
+
+    [string]$QaParentDir = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot 'rust-source.ps1')
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
+function Get-NormalizedPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd('\', '/') }
+    return $full
+}
+
 function Get-WorktreeHash([string]$RootPath) {
-    $normalized = [System.IO.Path]::GetFullPath($RootPath).TrimEnd('\', '/').Replace('\', '/').ToLowerInvariant()
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalized)
-    $hashBytes = [System.Security.Cryptography.SHA256]::HashData($bytes)
+    $normalized = (Get-NormalizedPath $RootPath).Replace('\', '/').ToLowerInvariant()
+    $hashBytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($normalized))
     return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()).Substring(0, 8)
 }
 
-$worktreeHash = Get-WorktreeHash $repoRoot
-$defaultSessionName = "qa-$worktreeHash"
-if (-not $StateFile) {
-    $StateFile = Join-Path $env:TEMP "singularity-qa-state-$worktreeHash.json"
+function Test-PathsEqual([string]$Left, [string]$Right) {
+    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
+    return [string]::Equals((Get-NormalizedPath $Left), (Get-NormalizedPath $Right), [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-IsReparsePoint([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    return (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function Get-Prop([object]$Obj, [string]$Name) {
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+$normalizedRepoRoot = Get-NormalizedPath $repoRoot
+$worktreeHash = Get-WorktreeHash $normalizedRepoRoot
+$defaultSessionName = "qa-$worktreeHash"
+$expectedQaParent = Get-NormalizedPath $(if ($QaParentDir) { $QaParentDir } else { [System.IO.Path]::GetTempPath() })
+if (-not $StateFile) {
+    $StateFile = Join-Path $expectedQaParent "singularity-qa-state-$worktreeHash.json"
+}
+$normalizedStateFile = Get-NormalizedPath $StateFile
+
 function Write-Utf8File([string]$Path, [string]$Text) {
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        [void][System.IO.Directory]::CreateDirectory($parent)
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $utf8NoBom)
 }
 
-function Get-NewestFileUtc([string]$BaseDir, [scriptblock]$Filter = { $true }) {
-    if (-not (Test-Path -LiteralPath $BaseDir -PathType Container)) { return $null }
-    $newest = $null
-    foreach ($f in Get-ChildItem -Path $BaseDir -Recurse -File) {
-        if (-not (& $Filter $f)) { continue }
-        if ($null -eq $newest -or $f.LastWriteTimeUtc -gt $newest.LastWriteTimeUtc) {
-            $newest = $f
-        }
+function Read-QaStateFile([string]$Path) {
+    try {
+        return ([System.IO.File]::ReadAllText($Path, $utf8NoBom) | ConvertFrom-Json)
+    } catch {
+        throw "Failed to parse QA state file '$Path': $_"
     }
-    return $newest
 }
 
-function Stop-QaDesktopProcess([object]$PidValue) {
-    if ($null -eq $PidValue) { return }
+function Test-OwnedQaState([object]$State) {
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    $stateRoot = [string](Get-Prop $State 'worktreeRoot')
+    $stateId = [string](Get-Prop $State 'id')
+    $stateQaRoot = [string](Get-Prop $State 'qaRoot')
+
+    if (-not (Test-PathsEqual $stateRoot $normalizedRepoRoot)) {
+        $reasons.Add("worktreeRoot mismatch (expected '$normalizedRepoRoot', found '$stateRoot')")
+    }
+    if ($stateId -notmatch '^[0-9a-f]{8}$') {
+        $reasons.Add("invalid instance id '$stateId'")
+    } else {
+        $expectedQaRoot = Join-Path $expectedQaParent "singularity-qa-$worktreeHash-$stateId"
+        if (-not (Test-PathsEqual $stateQaRoot $expectedQaRoot)) {
+            $reasons.Add("qaRoot '$stateQaRoot' does not match expected '$expectedQaRoot'")
+        } elseif (Test-IsReparsePoint $expectedQaRoot) {
+            $reasons.Add("qaRoot '$expectedQaRoot' is a reparse point (symlink/junction)")
+        } else {
+            if (-not (Test-PathsEqual ([string](Get-Prop $State 'qaHome')) (Join-Path $expectedQaRoot 'home'))) {
+                $reasons.Add('qaHome does not match qaRoot/home')
+            }
+            if (-not (Test-PathsEqual ([string](Get-Prop $State 'qaWs')) (Join-Path $expectedQaRoot 'workspace'))) {
+                $reasons.Add('qaWs does not match qaRoot/workspace')
+            }
+        }
+    }
+
+    return [pscustomobject]@{ Owned = ($reasons.Count -eq 0); Reasons = @($reasons) }
+}
+
+function Assert-OwnedQaState([object]$State, [string]$Context) {
+    $check = Test-OwnedQaState $State
+    if (-not $check.Owned) {
+        throw "Refusing $Context for '$normalizedStateFile': QA state ownership check failed ($($check.Reasons -join '; ')). State and files were preserved."
+    }
+}
+
+function New-ProcInfo([bool]$Running, [bool]$Verified, [object]$ProcessId, [string]$Reason) {
+    return [pscustomobject]@{ Running = $Running; Verified = $Verified; Pid = $ProcessId; Reason = $Reason }
+}
+
+function Inspect-QaDesktopProcess([object]$State) {
+    $pidValue = Get-Prop $State 'pid'
+    if ($null -eq $pidValue -or [string]::IsNullOrWhiteSpace([string]$pidValue)) {
+        return New-ProcInfo $false $true $null 'no recorded pid'
+    }
     $pidInt = 0
-    if (-not [int]::TryParse([string]$PidValue, [ref]$pidInt) -or $pidInt -le 0) { return }
-    $p = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
-    if ($p -and $p.ProcessName -like 'singularity-desktop*') {
-        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-        Wait-Process -Id $p.Id -Timeout 5 -ErrorAction SilentlyContinue
+    if (-not [int]::TryParse([string]$pidValue, [ref]$pidInt) -or $pidInt -le 0) {
+        return New-ProcInfo $false $false $pidValue "invalid recorded pid '$pidValue'"
+    }
+    $proc = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
+    if (-not $proc) {
+        return New-ProcInfo $false $true $pidInt 'process already exited'
+    }
+
+    $expectedPath = [string](Get-Prop $State 'exe')
+    $expectedTicksRaw = Get-Prop $State 'processStartTicks'
+    $expectedTicks = [int64]0
+    if (-not $expectedPath -or $null -eq $expectedTicksRaw -or -not [int64]::TryParse([string]$expectedTicksRaw, [ref]$expectedTicks)) {
+        return New-ProcInfo $true $false $pidInt "missing or invalid exe/processStartTicks for live PID $pidInt"
+    }
+
+    try {
+        $actualPath = [string]$proc.MainModule.FileName
+        $actualTicks = $proc.StartTime.ToUniversalTime().Ticks
+    } catch {
+        return New-ProcInfo $true $false $pidInt "unable to inspect live PID $pidInt ($($proc.ProcessName)): $_"
+    }
+
+    if (-not (Test-PathsEqual $actualPath $expectedPath)) {
+        return New-ProcInfo $true $false $pidInt "PID $pidInt executable mismatch (expected '$expectedPath', actual '$actualPath')"
+    }
+    if ([Math]::Abs($actualTicks - $expectedTicks) -gt [TimeSpan]::FromSeconds(2).Ticks) {
+        return New-ProcInfo $true $false $pidInt "PID $pidInt start time mismatch"
+    }
+    return New-ProcInfo $true $true $pidInt 'verified owned process'
+}
+
+function Stop-OwnedQaDesktopProcess([object]$State, [string]$Context) {
+    $info = Inspect-QaDesktopProcess $State
+    if (-not $info.Verified) {
+        throw "Refusing to stop process during ${Context}: $($info.Reason). State file '$normalizedStateFile' was preserved."
+    }
+    if (-not $info.Running) { return }
+    Stop-Process -Id $info.Pid -Force -ErrorAction SilentlyContinue
+    Wait-Process -Id $info.Pid -Timeout 5 -ErrorAction SilentlyContinue
+    if (Get-Process -Id $info.Pid -ErrorAction SilentlyContinue) {
+        throw "Timed out waiting for owned QA process $($info.Pid) to exit during ${Context}."
     }
 }
 
 function Remove-QaDirWithRetry([string]$DirPath) {
     if (-not $DirPath -or -not (Test-Path -LiteralPath $DirPath)) { return }
+    $normDir = Get-NormalizedPath $DirPath
+    if (Test-IsReparsePoint $normDir) {
+        throw "Refusing to remove reparse point directory '$normDir'."
+    }
     for ($i = 0; $i -lt 60; $i++) {
         try {
-            Remove-Item -LiteralPath $DirPath -Recurse -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $normDir -Recurse -Force -ErrorAction Stop
             return
         } catch {
-            if ($i -eq 59) { throw "Failed to remove QA temp dir '$DirPath': $_" }
+            if ($i -eq 59) { throw "Failed to remove QA temp dir '$normDir': $_" }
             Start-Sleep -Milliseconds 200
         }
     }
 }
 
-function Invoke-Prepare {
-    Push-Location $repoRoot
+function Get-WorktreeGitHead {
+    Push-Location $normalizedRepoRoot
     try {
-        $metaRaw = (& cargo metadata --no-deps --locked --format-version 1) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
-        $targetDir = ($metaRaw | ConvertFrom-Json).target_directory
+        $head = (& git rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $head) { return ([string]$head).Trim() }
+        $global:LASTEXITCODE = 0
+        return ''
     } finally {
         Pop-Location
     }
-    $exe = Join-Path $targetDir "$BuildProfile\singularity-desktop.exe"
-    $build = 'cargo build -p desktop --bin singularity-desktop --locked'
-    if ($BuildProfile -ne 'debug') { $build += " --profile $BuildProfile" }
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        throw "Desktop binary missing: $exe; run '$build' first."
-    }
-    $exeTimeUtc = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
-    $newestCrate = Get-NewestFileUtc (Join-Path $repoRoot 'crates') {
-        param($f)
-        $rel = $f.FullName.Replace('\', '/')
-        if ($rel -match '/(tests|gen|examples)/' -or (Test-RustModuleTestFile $f.Name) -or $rel -match '/crates/app/src/main\.rs$') { return $false }
-        $f.Extension -eq '.rs' -or $f.Name -eq 'Cargo.toml'
-    }
-    if ($null -ne $newestCrate -and $newestCrate.LastWriteTimeUtc -gt $exeTimeUtc) {
-        throw "Desktop binary is stale ($exe is older than $($newestCrate.FullName)); run '$build' first."
-    }
+}
 
-    if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
-        try {
-            $prevState = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
-            Stop-QaDesktopProcess $prevState.pid
-            Remove-QaDirWithRetry ([string]$prevState.qaRoot)
-        } catch {
-            Write-Warning "Failed to clean previous QA state '$StateFile': $_"
+function Build-WorktreeDesktopBinary {
+    Push-Location $normalizedRepoRoot
+    try {
+        $cargoArgs = [System.Collections.Generic.List[string]]::new()
+        foreach ($arg in @('build', '-p', 'desktop', '--bin', 'singularity-desktop', '--locked', '--message-format=json-render-diagnostics')) {
+            $cargoArgs.Add($arg)
         }
-        Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+        if ($BuildProfile -ne 'debug') {
+            $cargoArgs.Add('--profile'); $cargoArgs.Add($BuildProfile)
+        }
+        if ($Tooling) {
+            $cargoArgs.Add('--features'); $cargoArgs.Add('tooling')
+        }
+
+        $stdoutLines = @(& cargo @cargoArgs)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Cargo build failed ($LASTEXITCODE): cargo $($cargoArgs -join ' ')"
+        }
+
+        $exePath = ''
+        foreach ($line in $stdoutLines) {
+            if (-not $line -or -not $line.TrimStart().StartsWith('{')) { continue }
+            $msg = try { $line | ConvertFrom-Json } catch { continue }
+            if ((Get-Prop $msg 'reason') -cne 'compiler-artifact') { continue }
+            $target = Get-Prop $msg 'target'
+            $exe = [string](Get-Prop $msg 'executable')
+            if ($target -and ([string](Get-Prop $target 'name') -ceq 'singularity-desktop') -and $exe) {
+                $exePath = Get-NormalizedPath $exe
+            }
+        }
+        if (-not $exePath -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw 'Cargo build succeeded but did not report an existing singularity-desktop executable.'
+        }
+        return $exePath
+    } finally {
+        Pop-Location
+    }
+}
+
+function Invoke-Prepare {
+    if (-not (Test-Path -LiteralPath $expectedQaParent -PathType Container)) {
+        [void][System.IO.Directory]::CreateDirectory($expectedQaParent)
     }
 
     $srcConfig = $null
-    if ($env:SINGULARITY_HOME) {
-        $envConfig = Join-Path $env:SINGULARITY_HOME 'config.json'
-        if (Test-Path -LiteralPath $envConfig -PathType Leaf) {
-            $srcConfig = $envConfig
-        }
-    }
-    if (-not $srcConfig) {
-        $fallbackConfig = Join-Path $env:USERPROFILE '.singularity\config.json'
-        if (Test-Path -LiteralPath $fallbackConfig -PathType Leaf) {
-            $srcConfig = $fallbackConfig
+    foreach ($candidate in @(
+        $(if ($env:SINGULARITY_HOME) { Join-Path $env:SINGULARITY_HOME 'config.json' }),
+        (Join-Path $env:USERPROFILE '.singularity\config.json')
+    )) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $srcConfig = Get-NormalizedPath $candidate
+            break
         }
     }
     if (-not $srcConfig) {
         throw "User model config not found in `$env:SINGULARITY_HOME\config.json or $(Join-Path $env:USERPROFILE '.singularity\config.json')"
     }
 
+    $prevState = $null
+    if (Test-Path -LiteralPath $normalizedStateFile -PathType Leaf) {
+        $prevState = Read-QaStateFile $normalizedStateFile
+        Assert-OwnedQaState $prevState 'prepare cleanup of previous state'
+        $prevProc = Inspect-QaDesktopProcess $prevState
+        if (-not $prevProc.Verified) {
+            throw "Refusing prepare cleanup of previous process: $($prevProc.Reason). State file '$normalizedStateFile' was preserved."
+        }
+    }
+
+    $exePath = Build-WorktreeDesktopBinary
+    $gitHead = Get-WorktreeGitHead
+
+    if ($null -ne $prevState) {
+        Stop-OwnedQaDesktopProcess $prevState 'prepare cleanup of previous process'
+        Remove-QaDirWithRetry ([string]$prevState.qaRoot)
+        Remove-Item -LiteralPath $normalizedStateFile -Force -ErrorAction Stop
+    }
+
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $qaRoot = Join-Path $env:TEMP "singularity-qa-$worktreeHash-$id"
+    $qaRoot = Get-NormalizedPath (Join-Path $expectedQaParent "singularity-qa-$worktreeHash-$id")
     $qaHome = Join-Path $qaRoot 'home'
     $qaWs = Join-Path $qaRoot 'workspace'
-    [void][System.IO.Directory]::CreateDirectory($qaHome)
-    [void][System.IO.Directory]::CreateDirectory($qaWs)
 
-    Copy-Item -LiteralPath $srcConfig -Destination (Join-Path $qaHome 'config.json') -Force
+    try {
+        [void][System.IO.Directory]::CreateDirectory($qaHome)
+        [void][System.IO.Directory]::CreateDirectory($qaWs)
 
-    $sample = @'
+        $sample = @'
 export function clampPercent(value) {
   if (value < 0) return 0;
   if (value > 100) return 99;
   return value;
 }
 '@
-    Write-Utf8File (Join-Path $qaWs 'math.js') ($sample + "`n")
+        Write-Utf8File (Join-Path $qaWs 'math.js') ($sample + "`n")
 
-    Push-Location $qaWs
-    try {
-        & git init -q
-        if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
-        & git -c core.autocrlf=false add -A
-        & git -c user.name='QA Tester' -c user.email='qa@example.invalid' commit -q -m 'init'
-        if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
-    } finally {
-        Pop-Location
-    }
+        Push-Location $qaWs
+        try {
+            & git init -q
+            if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
+            & git -c core.autocrlf=false add -A
+            if ($LASTEXITCODE -ne 0) { throw 'git add failed' }
+            & git -c user.name='QA Tester' -c user.email='qa@example.invalid' commit -q -m 'init'
+            if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+        } finally {
+            Pop-Location
+        }
 
-    $state = [ordered]@{
-        id          = $id
-        sessionName = $defaultSessionName
-        stateFile   = $StateFile
-        exe         = $exe
-        qaRoot      = $qaRoot
-        qaHome      = $qaHome
-        qaWs        = $qaWs
-        pid         = $null
+        Copy-Item -LiteralPath $srcConfig -Destination (Join-Path $qaHome 'config.json') -Force
+
+        $state = [ordered]@{
+            id                = $id
+            worktreeRoot      = $normalizedRepoRoot
+            worktreeHash      = $worktreeHash
+            gitHead           = $gitHead
+            sessionName       = $defaultSessionName
+            stateFile         = $normalizedStateFile
+            buildProfile      = $BuildProfile
+            tooling           = [bool]$Tooling
+            exe               = $exePath
+            qaRoot            = $qaRoot
+            qaHome            = $qaHome
+            qaWs              = $qaWs
+            pid               = $null
+            processStartTicks = $null
+        }
+        $json = $state | ConvertTo-Json -Depth 4
+        Write-Utf8File $normalizedStateFile $json
+        Write-Output $json
+    } catch {
+        if (Test-Path -LiteralPath $qaRoot) {
+            try { Remove-QaDirWithRetry $qaRoot } catch { Write-Warning "Failed to roll back partial QA dir '$qaRoot': $_" }
+        }
+        throw
     }
-    $json = $state | ConvertTo-Json -Depth 4
-    Write-Utf8File $StateFile $json
-    Write-Output $json
 }
 
 function Invoke-Launch {
-    if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
-        throw "State file not found: $StateFile; run '-Action prepare' first."
+    if (-not (Test-Path -LiteralPath $normalizedStateFile -PathType Leaf)) {
+        throw "State file not found: $normalizedStateFile; run '-Action prepare' first."
     }
-    $state = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
-    $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
-    Stop-QaDesktopProcess $state.pid
+    $state = Read-QaStateFile $normalizedStateFile
+    Assert-OwnedQaState $state 'launch'
+    $sessionName = if (Get-Prop $state 'sessionName') { [string]$state.sessionName } else { $defaultSessionName }
+
+    Stop-OwnedQaDesktopProcess $state 'launch restart'
+
+    $exePath = Get-NormalizedPath ([string]$state.exe)
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        throw "Prepared desktop binary is missing: $exePath; re-run '-Action prepare'."
+    }
 
     $env:SINGULARITY_HOME = [string]$state.qaHome
     # An inherited warn-only filter would hide the INFO readiness marker.
@@ -199,9 +373,11 @@ function Invoke-Launch {
     if (Test-Path -LiteralPath $logPath -PathType Leaf) {
         Move-Item -LiteralPath $logPath -Destination (Join-Path $state.qaRoot "previous-$([guid]::NewGuid()).log")
     }
-    $proc = Start-Process -FilePath ([string]$state.exe) -PassThru
+
+    $proc = Start-Process -FilePath $exePath -PassThru
     $state.pid = $proc.Id
-    Write-Utf8File $StateFile ($state | ConvertTo-Json -Depth 4)
+    $state.processStartTicks = $proc.StartTime.ToUniversalTime().Ticks
+    Write-Utf8File $normalizedStateFile ($state | ConvertTo-Json -Depth 4)
 
     $deadline = (Get-Date).AddSeconds(20)
     $ready = $false
@@ -224,54 +400,62 @@ function Invoke-Launch {
         }
         throw $failReason
     }
-    Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot)"
+    Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')"
     Wait-Process -Id $proc.Id
 }
 
 function Invoke-Status {
-    if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
-        $empty = [ordered]@{
-            sessionName = $defaultSessionName
-            stateFile   = $StateFile
-            exists      = $false
-            running     = $false
-        }
-        Write-Output ($empty | ConvertTo-Json -Depth 4)
+    if (-not (Test-Path -LiteralPath $normalizedStateFile -PathType Leaf)) {
+        Write-Output ([ordered]@{
+            sessionName  = $defaultSessionName
+            worktreeRoot = $normalizedRepoRoot
+            worktreeHash = $worktreeHash
+            stateFile    = $normalizedStateFile
+            exists       = $false
+            owned        = $true
+            running      = $false
+        } | ConvertTo-Json -Depth 4)
         return
     }
-    $state = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
-    $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
-    $running = $false
-    if ($null -ne $state.pid) {
-        $p = Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue
-        if ($p -and $p.ProcessName -like 'singularity-desktop*') { $running = $true }
-    }
-    $report = [ordered]@{
-        sessionName = $sessionName
-        stateFile   = $StateFile
-        exists      = $true
-        running     = $running
-        exe         = $state.exe
-        pid         = $state.pid
-        qaRoot      = $state.qaRoot
-        qaHome      = $state.qaHome
-        qaWs        = $state.qaWs
-    }
-    Write-Output ($report | ConvertTo-Json -Depth 4)
+    $state = Read-QaStateFile $normalizedStateFile
+    $ownership = Test-OwnedQaState $state
+    $procInfo = Inspect-QaDesktopProcess $state
+    $sessionName = if (Get-Prop $state 'sessionName') { [string]$state.sessionName } else { $defaultSessionName }
+    Write-Output ([ordered]@{
+        sessionName     = $sessionName
+        worktreeRoot    = Get-Prop $state 'worktreeRoot'
+        worktreeHash    = Get-Prop $state 'worktreeHash'
+        gitHead         = Get-Prop $state 'gitHead'
+        stateFile       = $normalizedStateFile
+        exists          = $true
+        owned           = $ownership.Owned
+        ownershipIssues = $ownership.Reasons
+        running         = ($procInfo.Running -and $procInfo.Verified)
+        processVerified = $procInfo.Verified
+        processDetail   = $procInfo.Reason
+        buildProfile    = Get-Prop $state 'buildProfile'
+        tooling         = Get-Prop $state 'tooling'
+        exe             = Get-Prop $state 'exe'
+        pid             = Get-Prop $state 'pid'
+        qaRoot          = Get-Prop $state 'qaRoot'
+        qaHome          = Get-Prop $state 'qaHome'
+        qaWs            = Get-Prop $state 'qaWs'
+    } | ConvertTo-Json -Depth 4)
 }
 
 function Invoke-Cleanup {
-    if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $normalizedStateFile -PathType Leaf)) {
         Write-Host "QA_CLEANED sessionName=$defaultSessionName state_exists=False (already clean)"
         return
     }
-    $state = [System.IO.File]::ReadAllText($StateFile, $utf8NoBom) | ConvertFrom-Json
-    $sessionName = if ($state.PSObject.Properties['sessionName'] -and $state.sessionName) { [string]$state.sessionName } else { $defaultSessionName }
-    Stop-QaDesktopProcess $state.pid
+    $state = Read-QaStateFile $normalizedStateFile
+    Assert-OwnedQaState $state 'cleanup'
+    $sessionName = if (Get-Prop $state 'sessionName') { [string]$state.sessionName } else { $defaultSessionName }
+    Stop-OwnedQaDesktopProcess $state 'cleanup'
     $qaRoot = [string]$state.qaRoot
     Remove-QaDirWithRetry $qaRoot
-    Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
-    Write-Host "QA_CLEANED sessionName=$sessionName qaRoot_exists=$(Test-Path -LiteralPath $qaRoot) state_exists=$(Test-Path -LiteralPath $StateFile)"
+    Remove-Item -LiteralPath $normalizedStateFile -Force -ErrorAction Stop
+    Write-Host "QA_CLEANED sessionName=$sessionName qaRoot_exists=$(Test-Path -LiteralPath $qaRoot) state_exists=$(Test-Path -LiteralPath $normalizedStateFile)"
 }
 
 switch ($Action) {

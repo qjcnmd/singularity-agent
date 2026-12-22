@@ -149,7 +149,6 @@ const GITHUB_DARK_PALETTE: [(Syntax, &str); 16] = [
     (Syntax::Deleted, "#fdaeb7"),
 ];
 
-/// GitHub Light/Dark syntax palette matching WebView2's Shiki `github-light` / `github-dark`.
 pub fn build_syntax_theme(kit: &Kit, dark: bool) -> SyntaxTheme {
     let mut theme = SyntaxTheme::from_kit(kit);
     let palette = if dark {
@@ -163,8 +162,6 @@ pub fn build_syntax_theme(kit: &Kit, dark: bool) -> SyntaxTheme {
     theme
 }
 
-/// Builds Singularity's Markdown rendering style matching `conversation.css` typography,
-/// spacing, inline code chips, blockquotes, full-width GFM tables, diff hues, and Mermaid styling.
 pub fn build_markdown_style(kit: &Kit, tokens: &ThemeTokens) -> MarkdownStyle {
     let msg = tokens.message_font_size;
     let blk = tokens.block_font_size;

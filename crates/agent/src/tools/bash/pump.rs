@@ -53,7 +53,6 @@ impl OutputStreams {
 struct TerminalStripper {
     decoder: Utf8Decoder,
     terminal: vte::Parser,
-    /// The terminal parser leaves its ground state only on ESC, so this stays true until one reaches it.
     ground: bool,
 }
 
@@ -82,7 +81,6 @@ impl TerminalStripper {
         if self.ground {
             let mut previous = 0u8;
             let printable = text.bytes().all(|byte| {
-                // C0 controls other than tab/newline/CR, DEL, or a C1 control encoded as 0xC2 0x80..=0x9F.
                 let control = (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r'))
                     || byte == 0x7F
                     || (previous == 0xC2 && byte <= 0x9F);
@@ -90,7 +88,6 @@ impl TerminalStripper {
                 !control
             });
             if printable {
-                // In the ground state the parser prints every other character verbatim and drops carriage returns.
                 let bytes = text.as_bytes();
                 let Some(first_cr) = memchr::memchr(b'\r', bytes) else {
                     return text.to_owned();

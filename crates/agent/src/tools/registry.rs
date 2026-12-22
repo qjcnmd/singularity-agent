@@ -9,11 +9,11 @@ use model::ToolDefinition;
 use protocol::BuiltinToolName;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 
 use super::bash;
 use super::code_exec;
 use super::edit;
+pub(crate) use super::execution::{OutputBudget, ToolConcurrency, ToolContext, ToolDisplay, ToolExecution};
 use super::glob;
 use super::grep;
 use super::mcp;
@@ -43,253 +43,6 @@ pub(crate) fn default_cap_summary() -> String {
 
 pub(crate) fn command_cap_summary() -> String {
     format!("{COMMAND_MODEL_MAX_LINES} lines or {}KB", COMMAND_MODEL_MAX_BYTES / 1024)
-}
-
-#[derive(Debug, Default)]
-pub(crate) enum ToolOutcomeMeta {
-    #[default]
-    Plain,
-    Read(protocol::ReadSource),
-    Edited(protocol::DiffStats),
-    Written {
-        file_created: bool,
-        diff_stats: protocol::DiffStats,
-    },
-    Background,
-}
-
-#[derive(Debug)]
-enum ToolOutcome {
-    Ok(ToolOutcomeMeta),
-    Error,
-}
-
-#[derive(Debug, Default)]
-struct ToolClearingMeta {
-    spill_path: Option<String>,
-    bash_status: Option<crate::session::BashStatus>,
-    task_header: Option<String>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ToolExecution {
-    content: String,
-    display: Option<Box<ToolDisplay>>,
-    clearing: Option<Box<ToolClearingMeta>>,
-    images: Vec<crate::image::InputImage>,
-    outcome: ToolOutcome,
-    duration_ms: Option<u64>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ToolDisplay {
-    pub output: String,
-    pub background_task_id: Option<String>,
-}
-
-impl ToolExecution {
-    pub(crate) fn text(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            display: None,
-            clearing: None,
-            images: Vec::new(),
-            outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
-            duration_ms: None,
-        }
-    }
-
-    pub(crate) fn error(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            display: None,
-            clearing: None,
-            images: Vec::new(),
-            outcome: ToolOutcome::Error,
-            duration_ms: None,
-        }
-    }
-
-    pub(crate) fn with_display(mut self, display: ToolDisplay) -> Self {
-        self.display = Some(Box::new(display));
-        self
-    }
-
-    pub(crate) fn with_spill_path(mut self, spill_path: Option<String>) -> Self {
-        self.set_spill_path(spill_path);
-        self
-    }
-
-    pub(crate) fn set_spill_path(&mut self, spill_path: Option<String>) {
-        if let Some(path) = spill_path {
-            self.clearing.get_or_insert_with(Default::default).spill_path = Some(path);
-        }
-    }
-
-    pub(crate) fn with_bash_status(mut self, status: crate::session::BashStatus) -> Self {
-        self.clearing.get_or_insert_with(Default::default).bash_status = Some(status);
-        self
-    }
-
-    pub(crate) fn with_task_header(mut self, header: String) -> Self {
-        self.clearing.get_or_insert_with(Default::default).task_header = Some(header);
-        self
-    }
-
-    fn with_outcome_meta(mut self, meta: ToolOutcomeMeta) -> Self {
-        if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(meta);
-        }
-        self
-    }
-
-    pub(crate) fn with_read_source(self, source: protocol::ReadSource) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Read(source))
-    }
-
-    pub(crate) fn with_diff_stats(self, diff_stats: protocol::DiffStats) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Edited(diff_stats))
-    }
-
-    pub(crate) fn with_write_outcome(self, file_created: bool, diff_stats: protocol::DiffStats) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Written { file_created, diff_stats })
-    }
-
-    pub(crate) fn with_background_yield(self) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Background)
-    }
-
-    pub(crate) fn mark_error(&mut self) {
-        self.outcome = ToolOutcome::Error;
-    }
-
-    pub(crate) fn set_duration_ms(&mut self, duration_ms: u64) {
-        self.duration_ms = Some(duration_ms);
-    }
-
-    pub(crate) fn push_image(&mut self, image: crate::image::InputImage) {
-        self.images.push(image);
-    }
-
-    pub(crate) fn append_content(&mut self, suffix: &str) {
-        self.content.push_str(suffix);
-    }
-
-    pub(crate) fn replace_content(&mut self, content: String) {
-        self.content = content;
-    }
-
-    pub(crate) fn content(&self) -> &str {
-        &self.content
-    }
-
-    pub(crate) fn display(&self) -> Option<&ToolDisplay> {
-        self.display.as_deref()
-    }
-
-    pub(crate) fn into_display_or_content(self) -> String {
-        self.display.map_or(self.content, |display| display.output)
-    }
-
-    pub(crate) fn images(&self) -> &[crate::image::InputImage] {
-        &self.images
-    }
-
-    pub(crate) fn take_images(&mut self) -> Vec<crate::image::InputImage> {
-        std::mem::take(&mut self.images)
-    }
-
-    pub(crate) fn is_error(&self) -> bool {
-        matches!(self.outcome, ToolOutcome::Error)
-    }
-
-    pub(crate) fn duration_ms(&self) -> Option<u64> {
-        self.duration_ms
-    }
-
-    pub(crate) fn spill_path(&self) -> Option<&str> {
-        self.clearing.as_deref().and_then(|meta| meta.spill_path.as_deref())
-    }
-
-    pub(crate) fn bash_status(&self) -> Option<crate::session::BashStatus> {
-        self.clearing.as_deref().and_then(|meta| meta.bash_status)
-    }
-
-    pub(crate) fn task_header(&self) -> Option<&str> {
-        self.clearing.as_deref().and_then(|meta| meta.task_header.as_deref())
-    }
-
-    pub(crate) fn read_source(&self) -> Option<protocol::ReadSource> {
-        match self.outcome {
-            ToolOutcome::Ok(ToolOutcomeMeta::Read(source)) => Some(source),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn file_created(&self) -> Option<bool> {
-        match self.outcome {
-            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, .. }) => Some(file_created),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn diff_stats(&self) -> Option<protocol::DiffStats> {
-        match self.outcome {
-            ToolOutcome::Ok(
-                ToolOutcomeMeta::Edited(diff_stats) | ToolOutcomeMeta::Written { diff_stats, .. },
-            ) => Some(diff_stats),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn yielded_to_background(&self) -> bool {
-        matches!(self.outcome, ToolOutcome::Ok(ToolOutcomeMeta::Background))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputBudget {
-    Model,
-    Sandbox { max_bytes: usize },
-}
-
-#[derive(Clone)]
-pub(crate) struct ToolContext {
-    pub cwd: std::path::PathBuf,
-    pub output_directory: std::path::PathBuf,
-    pub output_budget: OutputBudget,
-    pub signal: CancellationToken,
-    pub bash_tasks: Arc<bash::BashTasks>,
-    pub file_reads: Arc<super::FileReadTracker>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ToolConcurrency {
-    Parallel,
-    PathRead(String),
-    WorkspaceRead,
-    PathWrite(String),
-    Serial,
-    GlobalBarrier,
-}
-
-impl ToolConcurrency {
-    pub(crate) const fn is_read_only(&self) -> bool {
-        matches!(self, Self::Parallel | Self::PathRead(_) | Self::WorkspaceRead)
-    }
-
-    pub(crate) fn is_compatible_with(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::GlobalBarrier, _) | (_, Self::GlobalBarrier) => false,
-            (Self::Parallel, _) | (_, Self::Parallel) => true,
-            (Self::Serial, Self::Serial) => false,
-            (Self::Serial, _) | (_, Self::Serial) => true,
-            (Self::PathWrite(pa), Self::PathWrite(pb)) => pa != pb,
-            (Self::PathWrite(pw), Self::PathRead(pr)) | (Self::PathRead(pr), Self::PathWrite(pw)) => pw != pr,
-            (Self::PathWrite(_), Self::WorkspaceRead) | (Self::WorkspaceRead, Self::PathWrite(_)) => false,
-            (Self::PathRead(_) | Self::WorkspaceRead, Self::PathRead(_) | Self::WorkspaceRead) => true,
-        }
-    }
 }
 
 fn normalized_joined_path_key(joined: &Path) -> String {
@@ -484,28 +237,122 @@ pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticToolMeta {
+    pub module_id: &'static str,
+    pub detail: &'static str,
+    pub locked: bool,
+    pub interactive_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinToolGroup {
-    Static { interactive_only: bool },
+    Static(StaticToolMeta),
     Web,
     Skills,
     Mcp,
 }
 
-pub(crate) const fn tool_group(tool: BuiltinToolName) -> BuiltinToolGroup {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BuiltinToolPolicy {
+    pub group: BuiltinToolGroup,
+    pub scriptable: bool,
+}
+
+pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
     match tool {
-        BuiltinToolName::Bash
-        | BuiltinToolName::CodeExec
-        | BuiltinToolName::Read
-        | BuiltinToolName::Grep
-        | BuiltinToolName::Glob
-        | BuiltinToolName::Edit
-        | BuiltinToolName::Write => BuiltinToolGroup::Static { interactive_only: false },
-        BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion => {
-            BuiltinToolGroup::Static { interactive_only: true }
-        }
-        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolGroup::Web,
-        BuiltinToolName::Skill => BuiltinToolGroup::Skills,
-        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolGroup::Mcp,
+        BuiltinToolName::Bash => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "bash",
+                detail: "在工作目录执行命令与管理后台任务",
+                locked: true,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::CodeExec => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "code-exec",
+                detail: "在 QuickJS 沙箱中自由编排多工具串并行调用",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: false,
+        },
+        BuiltinToolName::Read => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "read",
+                detail: "读取文本、图片或目录",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Grep => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "grep",
+                detail: "在工作区搜索文件内容",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Glob => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "glob",
+                detail: "按通配符查找工作区文件",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Edit => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "edit",
+                detail: "精确替换文本文件内容",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Write => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "write",
+                detail: "创建或覆盖写入文本文件",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Todo => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "todo",
+                detail: "管理多步骤任务待办清单",
+                locked: false,
+                interactive_only: true,
+            }),
+            scriptable: false,
+        },
+        BuiltinToolName::AskUserQuestion => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "ask-user-question",
+                detail: "向用户提问",
+                locked: false,
+                interactive_only: true,
+            }),
+            scriptable: false,
+        },
+        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Web,
+            scriptable: true,
+        },
+        BuiltinToolName::Skill => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Skills,
+            scriptable: false,
+        },
+        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Mcp,
+            scriptable: true,
+        },
     }
 }
 
@@ -515,11 +362,12 @@ pub(crate) struct ToolRegistrySnapshot {
     mcp_servers: BTreeMap<String, Vec<McpTool>>,
     skills: Option<Arc<SkillCatalog>>,
     web: Option<Arc<model::WebSearchAccess>>,
+    script_only: bool,
 }
 
 impl ToolRegistrySnapshot {
     pub(crate) fn enable_static(&mut self, tool: BuiltinToolName) {
-        let is_static = matches!(tool_group(tool), BuiltinToolGroup::Static { .. });
+        let is_static = matches!(tool_policy(tool).group, BuiltinToolGroup::Static(_));
         debug_assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
         if is_static {
             self.enabled_static.insert(tool);
@@ -541,8 +389,12 @@ impl ToolRegistrySnapshot {
     }
 
     pub(crate) fn is_enabled(&self, tool: BuiltinToolName) -> bool {
-        match tool_group(tool) {
-            BuiltinToolGroup::Static { .. } => self.enabled_static.contains(&tool),
+        let policy = tool_policy(tool);
+        if self.script_only && !policy.scriptable {
+            return false;
+        }
+        match policy.group {
+            BuiltinToolGroup::Static(_) => self.enabled_static.contains(&tool),
             BuiltinToolGroup::Skills => self.skills.is_some(),
             BuiltinToolGroup::Web => self.web.is_some(),
             BuiltinToolGroup::Mcp => !self.mcp_servers.is_empty(),
@@ -558,22 +410,17 @@ impl ToolRegistrySnapshot {
             .collect()
     }
 
-    pub(super) fn scriptable_tool_names(&self) -> Vec<&'static str> {
+    pub(super) fn enabled_tool_names(&self) -> Vec<&'static str> {
         BuiltinToolName::ALL
             .iter()
             .copied()
-            .filter(|&tool| {
-                self.is_enabled(tool)
-                    && !matches!(
-                        tool,
-                        BuiltinToolName::CodeExec
-                            | BuiltinToolName::AskUserQuestion
-                            | BuiltinToolName::Todo
-                            | BuiltinToolName::Skill
-                    )
-            })
+            .filter(|&tool| self.is_enabled(tool))
             .map(BuiltinToolName::as_str)
             .collect()
+    }
+
+    fn script_snapshot(&self) -> Self {
+        Self { script_only: true, ..self.clone() }
     }
 
     pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<DispatchedTool, ToolExecution> {
@@ -588,12 +435,7 @@ impl ToolRegistrySnapshot {
                 .map(|args| DispatchedTool::Worker(WorkerTool::Bash(args))),
             BuiltinToolName::CodeExec => {
                 let parsed = deserialize_args_or_error::<code_exec::CodeExecArgs>(args)?.validate()?;
-                let mut inner_registry = self.clone();
-                inner_registry.enabled_static.remove(&BuiltinToolName::CodeExec);
-                inner_registry.enabled_static.remove(&BuiltinToolName::AskUserQuestion);
-                inner_registry.enabled_static.remove(&BuiltinToolName::Todo);
-                inner_registry.skills = None;
-                Ok(DispatchedTool::Worker(WorkerTool::CodeExec(parsed, Arc::new(inner_registry))))
+                Ok(DispatchedTool::Worker(WorkerTool::CodeExec(parsed, Arc::new(self.script_snapshot()))))
             }
             BuiltinToolName::Read => {
                 deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::Read(args)))

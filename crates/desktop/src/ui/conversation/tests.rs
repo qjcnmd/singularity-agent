@@ -68,7 +68,6 @@ fn apply_question_event_handles_multistep_custom_prev_next_skip_and_submit() {
     );
     let mut ui = ConversationUi::default();
 
-    // Multi-select toggles A on then moves next.
     assert!(
         apply_question_event(
             &mut store,
@@ -88,7 +87,6 @@ fn apply_question_event_handles_multistep_custom_prev_next_skip_and_submit() {
             .is_none()
     );
 
-    // Enter custom text on q2, step back, confirm custom edit syncs, step forward again.
     ui.question_custom_edit = TextEdit::new("custom-val");
     assert!(
         apply_question_event(&mut store, &mut ui, QuestionCardEvent::Prev { item_id: item_id.clone() },)
@@ -101,7 +99,6 @@ fn apply_question_event_handles_multistep_custom_prev_next_skip_and_submit() {
     );
     assert_eq!(ui.question_custom_edit.text, "custom-val");
 
-    // Final submit returns both answers.
     let answers =
         apply_question_event(&mut store, &mut ui, QuestionCardEvent::Submit { item_id: item_id.clone() })
             .expect("submit returns answers");
@@ -110,7 +107,6 @@ fn apply_question_event_handles_multistep_custom_prev_next_skip_and_submit() {
     assert_eq!(answers[1].text, "custom-val");
     assert!(!answers[1].skipped);
 
-    // Skipping last question also submits with skipped=true.
     let skipped =
         apply_question_event(&mut store, &mut ui, QuestionCardEvent::Skip { item_id, question_index: 1 })
             .expect("skip on last submits");
@@ -159,10 +155,8 @@ fn conversation_tick_tracks_timeline_revision_and_stops_when_settled() {
     seed_session(&mut store, None);
     let mut ui = ConversationUi::default();
 
-    // First tick records session + revision and starts fade (with rm=false).
     assert!(ui.tick(&store, 0.016, false));
     assert_eq!(ui.seen_timeline_revision, Some(store.timeline_revision()));
-    // Snapping under reduced_motion repaints once to settled opacity, then stays idle (false).
     assert!(ui.tick(&store, 0.016, true));
     assert!(!ui.tick(&store, 0.016, false));
 }

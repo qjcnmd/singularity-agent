@@ -166,7 +166,7 @@ impl Agent {
                 else {
                     break;
                 };
-                let plan = plans.into_iter().nth(index).expect("chosen plan exists");
+                let plan = plans.into_iter().nth(index).expect("chosen dispatch plan exists");
                 let (item_id, call, tool) = pending.remove(index).expect("chosen pending tool exists");
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: protocol::HistoryItem::Tool {
@@ -287,6 +287,9 @@ impl Agent {
         execution: ToolExecution,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
+        if execution.should_invalidate_prefix() {
+            self.requests.handles.prefix_cache.invalidate();
+        }
         let (message, display) = tool_result_message(&call_id, &execution);
         let result = crate::message::public_tool_result(&message, display.as_ref())
             .expect("tool execution produces a tool result");

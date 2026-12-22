@@ -248,7 +248,6 @@ fn accept_live_session(
                 }
                 TurnEvent::ContextInvalidated => selected.context = SessionContext::Missing,
                 _ => {
-                    // The compact RPC only starts the operation. This event follows the durable write.
                     selected.compaction_committed |= matches!(
                         envelope.event,
                         TurnEvent::ItemUpdated {

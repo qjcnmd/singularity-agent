@@ -22,12 +22,14 @@ pub use ledger::{BackgroundTask, ProviderAttemptStatus, RequestObservation, Requ
 pub use manager::{RewindMessage, SessionData, SessionManager};
 pub use store::SessionStore;
 
+pub(super) const ATTACHMENT_CATEGORIES: [&str; 2] = ["images", "outputs"];
+
 fn session_images_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
-    sessions_dir.join("images").join(session_id)
+    sessions_dir.join(ATTACHMENT_CATEGORIES[0]).join(session_id)
 }
 
 fn session_outputs_directory(sessions_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
-    sessions_dir.join("outputs").join(session_id)
+    sessions_dir.join(ATTACHMENT_CATEGORIES[1]).join(session_id)
 }
 
 pub(crate) fn new_entry_id() -> String {

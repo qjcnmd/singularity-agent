@@ -1,15 +1,13 @@
-//! Action dispatchers mapping every UI module's `*Action` enum onto `AppStore` and `Bridge`.
-
 use std::time::Instant;
 
 use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
 use rune::TextEdit;
 
+use crate::state::ORIGIN_ATTACHMENTS;
 use crate::state::annotations::AnnotationJumpTarget;
 use crate::state::drafts::{InputTriggerKind, input_trigger};
 use crate::state::models::selected_model;
 use crate::state::workspace::workspace_key;
-use crate::state::{ORIGIN_ATTACHMENTS, origin_session};
 use crate::ui::composer::CapsulePopover;
 
 use super::{DesktopApp, image_content_hash};
@@ -60,8 +58,10 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::Abort => {
-            if let (Some(sid), Some(bridge)) = (app.store.active_session_id(), app.bridge.as_ref()) {
-                bridge.abort_session(sid.to_owned());
+            if let (Some(sid), Some(bridge)) =
+                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
+            {
+                app.store.abort_session(sid, bridge);
             }
         }
         ComposerAction::Attach => {
@@ -94,24 +94,19 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             let mut draft = app.store.drafts.get(&key).clone();
             draft.images.push(upload);
             app.store.drafts.set(&key, draft, now);
-            if let Some(bridge) = app.bridge.as_ref() {
-                let hash = image_content_hash(&data_url);
-                let dk = format!("draft-thumb:{hash:016x}");
-                if app.pending_decode_keys.insert(dk.clone()) {
-                    bridge.decode_data_url_image_async(dk, data_url, 256);
-                }
-            }
+            let hash = image_content_hash(&data_url);
+            let dk = crate::bridge::ImageDecodeKey::DraftThumb(hash);
+            app.images.queue_decode(app.bridge.as_ref(), dk, data_url, 256, true);
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
         ComposerAction::OpenImage { name, data_url } => {
             let hash = image_content_hash(&data_url);
-            let full_key = format!("draft-full:{hash:016x}");
-            let full_pixels = app.lightbox_pixels.get(&full_key).cloned();
-            if full_pixels.is_none()
-                && let Some(bridge) = app.bridge.as_ref()
-                && app.pending_decode_keys.insert(full_key.clone())
-            {
-                bridge.decode_data_url_image_async(full_key.clone(), data_url.clone(), 1600);
+            let full_key = crate::bridge::ImageDecodeKey::DraftLightbox(hash);
+            app.images.clear_failure(&full_key);
+            let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
+            if full_pixels.is_none() {
+                app.images
+                    .queue_decode(app.bridge.as_ref(), full_key.clone(), data_url.clone(), 1600, true);
             }
             let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(&data_url).cloned());
             app.dialog_enter.restart();
@@ -332,24 +327,29 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
         }
         ConversationAction::OpenImage { session_id, image } => {
-            let sess_key = format!("{session_id}\0{}", image.id);
-            let full_key = format!("sess-full:{sess_key}");
-            let full_pixels = app.lightbox_pixels.get(&full_key).cloned();
+            let img_key = (session_id.clone(), image.id.clone());
+            let full_key = crate::bridge::ImageDecodeKey::SessionLightbox {
+                session_id: session_id.clone(),
+                image_id: image.id.clone(),
+            };
+            let inline_key = crate::bridge::ImageDecodeKey::SessionInline {
+                session_id: session_id.clone(),
+                image_id: image.id.clone(),
+            };
+            app.store.failed_session_images.remove(&img_key);
+            app.images.clear_failure(&full_key);
+            app.images.clear_failure(&inline_key);
+            let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
             if full_pixels.is_none() {
-                let img_key = (session_id.clone(), image.id.clone());
                 if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
-                    if app.pending_decode_keys.insert(full_key.clone())
-                        && let Some(bridge) = app.bridge.as_ref()
-                    {
-                        bridge.decode_data_url_image_async(full_key.clone(), data_url, 1600);
-                    }
-                } else if app.store.pending_session_image_reads.insert(img_key)
-                    && let Some(bridge) = app.bridge.as_ref()
+                    app.images.queue_decode(app.bridge.as_ref(), full_key.clone(), data_url, 1600, true);
+                } else if let Some(bridge) = app.bridge.as_ref()
+                    && app.store.pending_session_image_reads.insert(img_key.clone())
                 {
                     bridge.session_image_read(session_id, image.id.clone());
                 }
             }
-            let pixels = full_pixels.or_else(|| app.session_images_pixels.get(&sess_key).cloned());
+            let pixels = full_pixels.or_else(|| app.images.session_pixels(&img_key).cloned());
             app.dialog_enter.restart();
             app.image_lightbox = Some(super::ImageLightboxState {
                 key: full_key,
@@ -357,6 +357,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 dimensions: Some((image.width, image.height)),
                 pixels,
             });
+        }
+        ConversationAction::ImageVisibilityChanged { session_id, slot_key, image_id, visible } => {
+            if app.store.active_session_id() == Some(session_id.as_str())
+                && app.images.set_slot_visible(session_id, slot_key, image_id, visible)
+            {
+                ensure_data_loaded(app);
+            }
         }
         ConversationAction::OpenExternalUrl { url } => {
             app.pending_open_urls.push(url);
@@ -367,13 +374,12 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             }
         }
         ConversationAction::SubmitEditMessage { message_id, text } => {
-            if app.conversation.inline_edit_submitting {
+            if app.conversation.inline_edit_request_seq.is_some() {
                 return;
             }
             if let (Some(sid), Some(bridge)) =
                 (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
             {
-                // Preserve original attachments and annotations on rewind (`appStore.ts:210-217`).
                 let (orig_files, orig_anns, keep_ids) = app
                     .store
                     .sync
@@ -394,9 +400,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                         })
                     })
                     .unwrap_or_default();
-                app.conversation.inline_edit_submitting = true;
-                app.conversation.inline_edit_error = None;
-                app.store.rewind_session(
+                if let Some(edit_seq) = app.store.rewind_session(
                     SessionRewindParams {
                         session_id: sid,
                         message_id,
@@ -409,16 +413,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                         keep_image_ids: keep_ids,
                     },
                     bridge,
-                );
+                ) {
+                    app.conversation.inline_edit_request_seq = Some(edit_seq);
+                    app.conversation.inline_edit_error = None;
+                }
             }
         }
-        ConversationAction::RetrySession => {
-            if let (Some(sid), Some(bridge)) =
-                (app.store.active_session_id().map(str::to_owned), app.bridge.as_ref())
-            {
-                bridge.read_session(sid, None);
-            }
-        }
+        ConversationAction::RetrySession => super::retry_active_session(app),
         ConversationAction::Question(ev) => {
             if let Some(answers) = crate::ui::conversation::apply_question_event(
                 &mut app.store,
@@ -431,12 +432,9 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 else {
                     return;
                 };
-                let origin = crate::state::origin_control(Some(&sid), &item_id);
-                if !app.store.begin_pending("session.answerQuestion", &origin) {
-                    return;
+                if app.store.answer_question(sid, item_id, answers, bridge) {
+                    app.conversation.question_custom_edit = rune::TextEdit::default();
                 }
-                app.conversation.question_custom_edit = rune::TextEdit::default();
-                bridge.answer_question(sid, item_id, answers);
             }
         }
         ConversationAction::Annotation(ann) => {
@@ -544,11 +542,8 @@ pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
 
 fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
     if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
-        let origin = origin_session(Some(&sid));
-        if app.store.begin_pending("session.updateSettings", &origin)
-            && let Some(bridge) = app.bridge.as_ref()
-        {
-            bridge.update_session_settings(sid, selection);
+        if let Some(bridge) = app.bridge.as_ref() {
+            app.store.update_session_settings(sid, selection, bridge);
         }
     } else {
         app.store.prefs.last_model_selection = Some(selection);

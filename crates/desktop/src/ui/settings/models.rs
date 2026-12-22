@@ -1,10 +1,3 @@
-//! Settings sub-pages (Models, ProviderEditor, ModelEditor, ProtocolPicker, MCP, Skills,
-//! Instructions) and reusable Dialog / ConfirmDialog shells.
-//!
-//! Mirrors `ManagePages.tsx`, `McpSettings.tsx`, `ProviderEditor.tsx`, `ModelEditor.tsx`,
-//! `ProtocolPicker.tsx`, and `Dialog.tsx`.
-//! Per `docs/decisions.md`, MCP setting cards never display approximate token counts.
-
 use std::collections::BTreeSet;
 
 use protocol::{ModelConfigurationInput, ProviderApiProtocol, RedactedProvider};
@@ -40,10 +33,12 @@ pub(crate) fn models_section_view<S: 'static>(
     let catalog = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && providers.is_empty());
-    let busy = store
-        .pending_actions
-        .iter()
-        .any(|k| k.starts_with("model.saveProvider:") || k.starts_with("model.removeProvider:"));
+    let busy = store.pending_actions.iter().any(|action| {
+        matches!(
+            action,
+            crate::state::PendingAction::SaveProvider(_) | crate::state::PendingAction::RemoveProvider(_)
+        )
+    });
     let mut rows = Vec::new();
     for p in providers {
         let expanded = ui
@@ -254,7 +249,7 @@ pub(super) fn provider_editor_view<S: 'static>(
             move |s| l_key(s).provider_editor.as_mut().map(|p| &mut p.api_key),
         ));
 
-    let can_disc = !form.fetching && !form.base_url.text.trim().is_empty();
+    let can_disc = !form.is_fetching() && !form.base_url.text.trim().is_empty();
     let d_act = on_action.clone();
     let mut catalog = col().w_full().pt(12.0).gap(6.0).child(hline(tokens.line)).child(
         row()
@@ -263,7 +258,7 @@ pub(super) fn provider_editor_view<S: 'static>(
             .child(lbl("模型目录", 13.0, 600.0, 18.0, tokens.ink))
             .child(el().grow(1.0))
             .child(text_btn(
-                if form.fetching {
+                if form.is_fetching() {
                     "获取中…"
                 } else {
                     "获取模型"

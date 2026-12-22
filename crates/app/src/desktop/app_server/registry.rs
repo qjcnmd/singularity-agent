@@ -176,7 +176,6 @@ impl RegistryActor {
         .await;
     }
 
-    // Run I/O and cross-actor requests independently, then apply the result on the registry mailbox.
     fn run_job<T: Send + 'static>(
         &mut self,
         kind: JobKind,

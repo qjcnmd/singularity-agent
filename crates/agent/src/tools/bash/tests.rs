@@ -77,7 +77,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     );
     tasks_ref.set(Arc::downgrade(&tasks)).expect("set tasks weak ref");
 
-    // 1. Normal exit from backgrounded command (yield_time_ms = 0).
     let exit_exec = Box::pin(tasks.execute(
         BashCommand::Run(RunCommand {
             command: "echo bash_done".into(),
@@ -108,7 +107,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(matches!(state, BackgroundTaskState::Exited { exit_code: 0, .. }), "got {state:?}");
     assert!(!busy);
 
-    // 2. Explicit stop of a running background command.
     let stop_exec = Box::pin(tasks.execute(
         BashCommand::Run(RunCommand {
             command: "sleep 30".into(),
@@ -137,7 +135,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(matches!(state, BackgroundTaskState::Stopped { .. }), "got {state:?}");
     assert!(!busy);
 
-    // 3. Guard drop / failure transition.
     let drop_id = uuid::Uuid::now_v7().to_string();
     tasks.simulate_guard_drop(BackgroundTask {
         task_id: drop_id.clone(),
@@ -162,7 +159,6 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(!busy);
     assert!(!tasks.is_busy());
 
-    // 4. Foreground command exceeding spill threshold works under single-thread #[tokio::test] (no block_in_place panic).
     let spill_exec = Box::pin(tasks.execute(
         BashCommand::Run(RunCommand {
             command: "yes 0123456789abcdef0123456789abcdef | head -n 1000".into(),
@@ -257,7 +253,6 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     let spill_dir = TempDir::new("bash-oversized-edge-spill");
     let pad = format!("# {}\n", "p".repeat(INLINE_COMMAND_MAX_BYTES));
 
-    // 1. Near-4096B inline command works cleanly
     let inline_cmd = format!("x='{}'; printf 'INLINE_LEN=%d\\n' ${{#x}}", "a".repeat(4000));
     assert!(inline_cmd.len() <= 4096);
     let (exec, outcome, snap) =
@@ -265,7 +260,6 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     assert!(matches!(outcome, Outcome::Exited(0)) && !exec.is_error());
     assert!(snap.text.contains("INLINE_LEN=4000"));
 
-    // 2. Oversized CRLF heredoc + non-zero exit code 7
     #[cfg(windows)]
     let crlf_cmd = format!("{pad}cat <<'EOF'\r\nalpha\r\nbeta\r\nEOF\r\nexit 7\r\n");
     #[cfg(not(windows))]
@@ -276,14 +270,12 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     assert!(snap.text.contains("alpha") && snap.text.contains("beta"));
     assert_no_leftover_scripts(&spill_dir.0);
 
-    // 3. Oversized timeout cleanup
     let timeout_cmd = format!("{pad}sleep 5\n");
     let (exec, outcome, _) =
         Box::pin(run_cmd(timeout_cmd, &work_dir.0, &spill_dir.0, Some(300), CancellationToken::new())).await;
     assert!(matches!(outcome, Outcome::Failed(_)) && exec.is_error());
     assert_no_leftover_scripts(&spill_dir.0);
 
-    // 4. Oversized cancellation cleanup
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
@@ -294,4 +286,129 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     let (exec, outcome, _) = Box::pin(run_cmd(cancel_cmd, &work_dir.0, &spill_dir.0, None, cancel)).await;
     assert!(matches!(outcome, Outcome::Stopped) && exec.is_error());
     assert_no_leftover_scripts(&spill_dir.0);
+}
+
+fn orphan_task(id: &str, cmd: &str) -> BackgroundTask {
+    BackgroundTask {
+        task_id: id.into(),
+        command: cmd.into(),
+        description: cmd.into(),
+        output: String::new(),
+        model_output: CommandOutputSnapshot {
+            text: "".into(),
+            total_bytes: 0,
+            full_output: None,
+            file_error: None,
+            incomplete: false,
+        },
+        state: BackgroundTaskState::Running,
+    }
+}
+
+fn reconcile_counts(data: &crate::session::SessionData, tid: &str) -> (usize, Vec<String>) {
+    let mut interrupted = 0;
+    let mut notifications = Vec::new();
+    let needle = format!("Task {tid}: interrupted");
+    for entry in data.entries() {
+        match entry {
+            crate::session::SessionEntry::Record {
+                record: crate::session::LedgerRecord::BackgroundTaskUpdated { task },
+                ..
+            } if task.task_id == tid && matches!(task.state, BackgroundTaskState::Interrupted) => {
+                interrupted += 1;
+            }
+            crate::session::SessionEntry::Message {
+                message: model::Message::Notification { content },
+                ..
+            } => {
+                let text: String = content
+                    .iter()
+                    .filter_map(|b| match b {
+                        model::ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if text.contains(&needle) {
+                    notifications.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    (interrupted, notifications)
+}
+
+#[tokio::test]
+async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_failure() {
+    let tmp = TempDir::new("reconcile-atomic");
+    let home = tmp.0.join("home");
+    let ws = tmp.0.join("ws");
+    std::fs::create_dir_all(&ws).expect("ws");
+
+    let store = SessionStore::open(&home).expect("open store");
+    let sel = ModelSelection {
+        provider: "p".into(),
+        model: "m".into(),
+        reasoning: None,
+    };
+    let sid = uuid::Uuid::now_v7();
+    let sid_str = sid.to_string();
+    let mut mgr = store.create(&ws, sid, sel, Vec::new()).expect("create session");
+
+    mgr.append_record(crate::session::LedgerRecord::BackgroundTaskUpdated {
+        task: orphan_task("task-1", "sleep 10"),
+    })
+    .expect("seed t1");
+    mgr.append_record(crate::session::LedgerRecord::BackgroundTaskUpdated {
+        task: orphan_task("task-2", "sleep 20"),
+    })
+    .expect("seed t2");
+
+    let writer = SessionWriter::new(mgr);
+    let updates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let updates_cb = Arc::clone(&updates);
+    let tasks = BashTasks::new(
+        writer.clone(),
+        Arc::new(|_| {}),
+        Arc::new(move |update| {
+            if let BashTaskUpdate::Updated(task) = update {
+                updates_cb.lock().expect("updates lock").push(task.task_id);
+            }
+        }),
+    );
+
+    let conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open raw db");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_task2_notif BEFORE INSERT ON entries \
+         WHEN instr(NEW.payload_json, 'Task task-2: interrupted') > 0 \
+         BEGIN SELECT RAISE(ABORT, 'notif reject'); END;",
+    )
+    .expect("create trigger");
+
+    let err = tasks.reconcile_interrupted().await.expect_err("task-2 notif must fail");
+    assert!(err.to_string().contains("notif reject"), "unexpected err: {err}");
+    assert_eq!(*updates.lock().expect("updates lock"), vec!["task-1".to_string()]);
+
+    let reopened = store.open_session(&sid_str).expect("reopen after partial failure");
+    let (t1_int, t1_notifs) = reconcile_counts(reopened.data(), "task-1");
+    let (t2_int, t2_notifs) = reconcile_counts(reopened.data(), "task-2");
+    assert_eq!((t1_int, t1_notifs.len()), (1, 1));
+    assert_eq!(
+        (t2_int, t2_notifs.len()),
+        (0, 0),
+        "task-2 terminal state and notification must both roll back"
+    );
+
+    conn.execute_batch("DROP TRIGGER reject_task2_notif;").expect("drop trigger");
+    tasks.reconcile_interrupted().await.expect("retry reconciles task-2");
+    assert_eq!(*updates.lock().expect("updates lock"), vec!["task-1".to_string(), "task-2".to_string()]);
+    tasks.reconcile_interrupted().await.expect("repeat no-op");
+    assert_eq!(updates.lock().expect("updates lock").len(), 2);
+
+    let reopened2 = store.open_session(&sid_str).expect("reopen after retry");
+    for tid in ["task-1", "task-2"] {
+        let (int_count, notifs) = reconcile_counts(reopened2.data(), tid);
+        assert_eq!((int_count, notifs.len()), (1, 1));
+        assert!(notifs[0].contains("was interrupted and is no longer running"));
+    }
 }

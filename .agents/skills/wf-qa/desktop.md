@@ -2,16 +2,14 @@
 
 ## 准备同一版本
 
-在待测工作树根目录启动独立 PowerShell。先执行 `pwsh -File scripts/qa-env.ps1 -Action status`。同工作树的 prepare 会清理上次环境，launch 会停止该环境的旧进程。已有其他任务时各命令统一指定独立的 `-StateFile`。并行构建用独立的 `CARGO_TARGET_DIR`，保持各终端配置一致。
+在待测工作树根目录启动独立 PowerShell。先执行 `pwsh -File scripts/qa-env.ps1 -Action status`。同工作树的 `prepare` 会从当前工作树调用 Cargo 构建产物并记录工作树归属与进程身份（清理同工作树上次环境），`launch` 会先核对归属再停旧启新。已有其他任务时各命令（`prepare`/`launch`/`status`/`cleanup`）统一指定相同的 `-StateFile`（若自定义根目录，也须在每次命令中传相同的 `-QaParentDir`）。并行构建用独立的 `CARGO_TARGET_DIR`，保持各终端配置一致。
 
 ```powershell
-cargo build -p desktop --bin singularity-desktop --locked --features tooling
-if ($LASTEXITCODE) { throw '构建失败' }
-$qa = pwsh -File scripts/qa-env.ps1 -Action prepare | ConvertFrom-Json
+$qa = pwsh -File scripts/qa-env.ps1 -Action prepare -Tooling | ConvertFrom-Json
 if ($LASTEXITCODE -or !$qa.qaHome) { throw '隔离环境准备失败' }
 ```
 
-性能复验改用 `cargo build -p desktop --bin singularity-desktop --locked --profile release-fast` 并在 prepare 加 `-BuildProfile release-fast`。记录版本、配置、窗口尺寸、缩放和负载。在相同条件下比较改前改后的响应时间、帧间隔或资源占用，覆盖首次、重复操作与回到空闲。需要 Rune 追踪时单独启用 tooling，说明采集开销。
+性能复验使用 `pwsh -File scripts/qa-env.ps1 -Action prepare -BuildProfile release-fast`（不带 `-Tooling`），记录版本、配置、窗口尺寸、缩放和负载。在相同条件下比较改前改后的响应时间、帧间隔或资源占用，覆盖首次、重复操作与回到空闲。需要 Rune 追踪时单独加 `-Tooling`，说明采集开销。
 
 ## 真实窗口
 

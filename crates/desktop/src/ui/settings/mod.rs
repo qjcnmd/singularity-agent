@@ -1,9 +1,3 @@
-//! Settings modal (`860 x 630`, `184px` left sidebar) with Appearance, Models,
-//! Web Search, Instructions, Skills, and MCP tabs.
-//!
-//! Mirrors `Settings.tsx` and `settings.css`. Sub-pages, provider/model editors,
-//! protocol picker, and reusable dialogs live in `settings_tabs.rs`.
-
 mod mcp;
 mod models;
 mod sections;
@@ -23,7 +17,7 @@ use rune::{Color, Cursor, El, TextEdit, col, el};
 use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
 use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
-use crate::state::{AppStore, origin_save_provider, pending_key};
+use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 use super::motion::{
@@ -87,6 +81,20 @@ pub enum McpTransportKind {
     Http,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverFingerprint {
+    provider_id: String,
+    protocol: ProviderApiProtocol,
+    base_url: String,
+    api_key_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDiscovery {
+    pub seq: u64,
+    pub fingerprint: DiscoverFingerprint,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderFormState {
     pub is_new: bool,
@@ -98,7 +106,7 @@ pub struct ProviderFormState {
     pub api_key: TextEdit,
     pub protocol: ProviderApiProtocol,
     pub models: Vec<ModelConfigurationInput>,
-    pub fetching: bool,
+    pub discovery: Option<ActiveDiscovery>,
     pub failure: Option<String>,
 }
 
@@ -114,7 +122,7 @@ impl ProviderFormState {
             api_key: TextEdit::new(""),
             protocol: ProviderApiProtocol::Messages,
             models: Vec::new(),
-            fetching: false,
+            discovery: None,
             failure: None,
         }
     }
@@ -139,13 +147,54 @@ impl ProviderFormState {
                     reasoning_variants: m.reasoning_variants.clone(),
                 })
                 .collect(),
-            fetching: false,
+            discovery: None,
             failure: None,
         }
     }
 
     pub fn active_id(&self) -> &str {
         self.original_id.as_deref().unwrap_or_else(|| self.provider_id.text.trim())
+    }
+
+    pub fn is_fetching(&self) -> bool {
+        self.discovery.is_some()
+    }
+
+    pub fn discover_seq(&self) -> Option<u64> {
+        self.discovery.as_ref().map(|d| d.seq)
+    }
+
+    pub fn current_discover_fingerprint(&self) -> DiscoverFingerprint {
+        DiscoverFingerprint {
+            provider_id: self.provider_id.text.trim().to_owned(),
+            protocol: self.protocol,
+            base_url: self.base_url.text.trim().to_owned(),
+            api_key_hash: super::image_content_hash(self.api_key.text.trim()),
+        }
+    }
+
+    pub fn begin_discovery(&mut self, seq: u64) {
+        self.failure = None;
+        self.discovery = Some(ActiveDiscovery {
+            seq,
+            fingerprint: self.current_discover_fingerprint(),
+        });
+    }
+
+    pub fn clear_discovery(&mut self) {
+        self.discovery = None;
+    }
+
+    pub fn invalidate_discovery_if_changed(&mut self, store: &mut AppStore) -> bool {
+        let Some(active) = self.discovery.as_ref() else {
+            return false;
+        };
+        if active.fingerprint != self.current_discover_fingerprint() {
+            self.clear_discovery();
+            store.cancel_discover_models();
+            return true;
+        }
+        false
     }
 }
 
@@ -196,7 +245,6 @@ pub struct McpFormState {
     pub headers_json: TextEdit,
     pub startup_timeout: TextEdit,
     pub tool_timeout: TextEdit,
-    pub error: Option<String>,
 }
 
 impl McpFormState {
@@ -213,7 +261,6 @@ impl McpFormState {
             headers_json: TextEdit::new("{}"),
             startup_timeout: TextEdit::new("30"),
             tool_timeout: TextEdit::new("120"),
-            error: None,
         }
     }
 
@@ -298,7 +345,6 @@ pub enum SettingsAction {
     SaveInstructions,
 }
 
-/// Ephemeral UI state owned by the host for the Settings modal and nested editors/dialogs.
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -325,10 +371,7 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
-    pub last_provider_saved_seq: u64,
-    pub last_provider_removed_seq: u64,
-    pub last_web_search_saved_seq: u64,
-    pub last_mcp_saved_seq: u64,
+    pub web_search_saving: Option<(u64, u64)>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -338,10 +381,9 @@ pub struct SettingsUi {
     pub instructions_target: Option<String>,
     pub instructions_drafts: BTreeMap<String, TextEdit>,
     pub instructions_loading: bool,
-    pub instructions_saving: bool,
+    pub instructions_save_seq: Option<u64>,
     pub instructions_saved: bool,
     pub instructions_saved_timer: f64,
-    pub last_instructions_saved_seq: u64,
     pub instructions_error: Option<String>,
     pub nav_slider: SlidingPill,
     pub modal_enter: EnterAnim,
@@ -374,10 +416,7 @@ impl Default for SettingsUi {
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
-            last_provider_saved_seq: 0,
-            last_provider_removed_seq: 0,
-            last_web_search_saved_seq: 0,
-            last_mcp_saved_seq: 0,
+            web_search_saving: None,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -387,10 +426,9 @@ impl Default for SettingsUi {
             instructions_target: None,
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
-            instructions_saving: false,
+            instructions_save_seq: None,
             instructions_saved: false,
             instructions_saved_timer: 0.0,
-            last_instructions_saved_seq: 0,
             instructions_error: None,
             nav_slider: SlidingPill::new(DUR_SMOOTH),
             modal_enter: EnterAnim::settled(DUR_SPRING),
@@ -403,6 +441,10 @@ impl Default for SettingsUi {
 }
 
 impl SettingsUi {
+    pub fn is_instructions_saving(&self) -> bool {
+        self.instructions_save_seq.is_some()
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -448,6 +490,8 @@ impl SettingsUi {
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
+        self.mcp_busy =
+            store.pending_actions.iter().any(|action| matches!(action, PendingAction::SaveMcp(_)));
         let cur_fs = store.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
             self.last_synced_font_size = cur_fs;
@@ -517,7 +561,6 @@ pub(crate) fn format_model_summary(m: &ModelConfigurationInput) -> String {
     parts.join(" · ")
 }
 
-// Shared compact primitives reused by `settings_tabs.rs`.
 pub(crate) fn field_col(label: &'static str, control: El, tokens: &ThemeTokens) -> El {
     col()
         .w_full()
@@ -653,14 +696,13 @@ pub(crate) fn danger_button<S: 'static>(
     )
 }
 pub(crate) fn provider_is_busy(store: &AppStore, provider_id: &str) -> bool {
-    store
-        .pending_actions
-        .contains(&pending_key("model.saveProvider", &origin_save_provider(provider_id.trim())))
+    store.is_pending(&PendingAction::SaveProvider(provider_id.trim().to_owned()))
 }
 pub(super) fn has_pending_model_mutation(store: &AppStore) -> bool {
-    store.pending_actions.iter().any(|k| {
-        k.starts_with("model.saveProvider:")
-            || k.starts_with("model.removeProvider:")
-            || k.starts_with("model.saveWebSearch:")
+    store.pending_actions.iter().any(|action| {
+        matches!(
+            action,
+            PendingAction::SaveProvider(_) | PendingAction::RemoveProvider(_) | PendingAction::SaveWebSearch
+        )
     })
 }

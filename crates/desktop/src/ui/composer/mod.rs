@@ -1,6 +1,3 @@
-//! Native Rune port of Singularity's bottom composer (`Composer.tsx`, `ContextCapsules.tsx`,
-//! `composer.css`, `annotations.css`, `images.css`).
-
 mod capsules;
 mod popups;
 
@@ -129,7 +126,6 @@ impl ComposerUi {
         }
     }
 
-    /// Closes an open `Group` popover if the latest context preview dropped all modules in that group.
     pub fn close_empty_group_popover(&mut self, store: &AppStore, rm: bool) {
         if let Some(CapsulePopover::Group(g)) = self.open_capsule
             && !store.active_context_modules().iter().any(|m| m.group == g)
@@ -147,7 +143,6 @@ impl ComposerUi {
         (alpha, y, scale)
     }
 
-    /// Advances the busy send-button spinner clock ONLY while `Compacting | Stopping`.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -160,7 +155,6 @@ impl ComposerUi {
         true
     }
 
-    /// Advances capsule popover open/close, and popup enter animations.
     pub fn tick_capsule(&mut self, dt_sec: f64, rm: bool) -> bool {
         let dt = clamp_dt(dt_sec);
         let mut active = self.popup_enter.tick_with_reduced(dt, rm);
@@ -241,7 +235,6 @@ pub fn active_composer_trigger(ui: &ComposerUi) -> Option<InputTrigger> {
     input_trigger(&ui.input.text, clamp_char_boundary(&ui.input.text, ui.input.focus))
 }
 
-/// Renders the bottom composer region (context capsules, candidate popup, and rounded card).
 pub fn composer_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -384,7 +377,10 @@ pub fn composer_view<S: 'static>(
 
     let mode = if !shows_stop && can_send {
         SendMode::Send
-    } else if matches!(phase, SessionPhase::Compacting | SessionPhase::Stopping) {
+    } else if matches!(phase, SessionPhase::Compacting | SessionPhase::Stopping)
+        || store.is_aborting_session(session_id)
+        || store.is_compacting_session(session_id)
+    {
         SendMode::Busy
     } else if shows_stop {
         SendMode::Stop

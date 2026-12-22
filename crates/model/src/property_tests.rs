@@ -274,7 +274,6 @@ proptest! {
             for (prefix, body) in lines {
                 let raw_val = format!("{prefix}{body}");
                 raw.extend_from_slice(format!("data:{raw_val}{eol}").as_bytes());
-                // RFC 8895: strip at most one leading space after `:`.
                 let stripped = raw_val.strip_prefix(' ').unwrap_or(&raw_val);
                 if !joined.is_empty() {
                     joined.push('\n');

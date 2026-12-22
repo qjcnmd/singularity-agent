@@ -21,63 +21,6 @@ const MCP_PREFIX: &str = "mcp:";
 
 const MCP_SUMMARY_MAX_CHARS: usize = 120;
 
-struct StaticToolMeta {
-    module_id: &'static str,
-    detail: &'static str,
-    locked: bool,
-}
-
-fn static_tool_meta(name: BuiltinToolName) -> StaticToolMeta {
-    match name {
-        BuiltinToolName::Bash => StaticToolMeta {
-            module_id: "bash",
-            detail: "在工作目录执行命令与管理后台任务",
-            locked: true,
-        },
-        BuiltinToolName::CodeExec => StaticToolMeta {
-            module_id: "code-exec",
-            detail: "在 QuickJS 沙箱中自由编排多工具串并行调用",
-            locked: false,
-        },
-        BuiltinToolName::Edit => StaticToolMeta {
-            module_id: "edit",
-            detail: "精确替换文本文件内容",
-            locked: false,
-        },
-        BuiltinToolName::Write => StaticToolMeta {
-            module_id: "write",
-            detail: "创建或覆盖写入文本文件",
-            locked: false,
-        },
-        BuiltinToolName::Read => StaticToolMeta {
-            module_id: "read",
-            detail: "读取文本、图片或目录",
-            locked: false,
-        },
-        BuiltinToolName::Grep => StaticToolMeta {
-            module_id: "grep",
-            detail: "在工作区搜索文件内容",
-            locked: false,
-        },
-        BuiltinToolName::Glob => StaticToolMeta {
-            module_id: "glob",
-            detail: "按通配符查找工作区文件",
-            locked: false,
-        },
-        BuiltinToolName::Todo => StaticToolMeta {
-            module_id: "todo",
-            detail: "管理多步骤任务待办清单",
-            locked: false,
-        },
-        BuiltinToolName::AskUserQuestion => StaticToolMeta {
-            module_id: "ask-user-question",
-            detail: "向用户提问",
-            locked: false,
-        },
-        _ => unreachable!("static_tool_meta called for non-static tool `{}`", name.as_str()),
-    }
-}
-
 fn mcp_proxy_tokens() -> u64 {
     let schema = tools::tool_schema(BuiltinToolName::McpSchema);
     let call = tools::tool_schema(BuiltinToolName::McpCall);
@@ -229,13 +172,18 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     }
 
     for &name in BuiltinToolName::ALL {
-        let tools::BuiltinToolGroup::Static { interactive_only } = tools::tool_group(name) else {
+        let tools::BuiltinToolGroup::Static(tools::StaticToolMeta {
+            module_id,
+            detail,
+            locked,
+            interactive_only,
+        }) = tools::tool_policy(name).group
+        else {
             continue;
         };
         if interactive_only && !interactive_ui {
             continue;
         }
-        let StaticToolMeta { module_id, detail, locked } = static_tool_meta(name);
         let schema = tools::tool_schema(name);
         let tokens = estimate_tool_tokens([&schema]);
         if collector.push(module_id, ContextGroup::Tools, &schema.name, detail.into(), tokens, locked) {

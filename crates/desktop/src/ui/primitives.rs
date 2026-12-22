@@ -1,5 +1,3 @@
-//! Shared flat UI primitives reused across Singularity desktop views.
-
 use std::collections::BTreeSet;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::OnceLock;
@@ -273,7 +271,6 @@ fn looks_like_inline_code_file_path(raw: &str) -> bool {
     {
         return false;
     }
-    // Strip optional `:line` or `:line:col` suffix.
     let mut base = trimmed;
     for _ in 0..2 {
         if let Some((head, tail)) = base.rsplit_once(':')
@@ -290,12 +287,9 @@ fn looks_like_inline_code_file_path(raw: &str) -> bool {
         return false;
     }
     let normalized = base.replace('\\', "/");
-    // Must contain at least one ASCII alphanumeric character (rejects bare symbols like `∞` or `/`).
     if !normalized.chars().any(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
-    // Relative/absolute path containing a slash: require non-empty segments and either a file extension
-    // or trailing slash / multi-segment directory path (e.g. `crates/desktop/src/ui/conversation/`).
     if normalized.contains('/') {
         let segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         if segs.is_empty() {
@@ -312,7 +306,6 @@ fn looks_like_inline_code_file_path(raw: &str) -> bool {
             || segs.len() >= 3;
         return has_ext || explicit_dir;
     }
-    // Bare filename without slash: require a clear filename with a recognized extension (e.g. `activity.rs`, `Cargo.toml`).
     let Some((stem, ext)) = normalized.rsplit_once('.') else {
         return false;
     };

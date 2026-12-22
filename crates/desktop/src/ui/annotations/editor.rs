@@ -1,9 +1,3 @@
-//! Inline selection toolbar, annotation editor popover, badges, draft tray, and sent pill.
-//!
-//! Mirrors `apps/desktop/src/components/Annotations.tsx` and `styles/annotations.css`.
-//! Selection toolbar/editor controls always call `.keeps_text_selection()` so clicking `批注` or
-//! `复制` preserves the active cross-block Markdown selection while opening the editor.
-
 use std::rc::Rc;
 
 use protocol::MessageAnnotation;
@@ -101,7 +95,6 @@ pub(super) fn chevron(expanded: bool, tokens: &ThemeTokens) -> El {
     rotating_chevron(expanded, 12.0, tokens.ink_soft, 1.8, crate::ui::motion::smooth_anim())
 }
 
-/// Renders the floating selection pill (`批注` + `复制`) or active annotation editor popover.
 pub fn selection_toolbar_view<S: 'static>(
     tokens: &ThemeTokens,
     ui: &AnnotationsUi,
@@ -272,7 +265,6 @@ pub fn selection_toolbar_view<S: 'static>(
     Some(el().absolute(x, y).keeps_text_selection().child(pill))
 }
 
-/// Renders compact numbered inline annotation badges for one assistant message.
 pub fn annotation_badges_view<S: 'static>(
     annotations: &[DraftAnnotation],
     message_id: &str,
@@ -353,7 +345,6 @@ pub fn annotation_badges_view<S: 'static>(
     Some(strip)
 }
 
-/// Renders the right-aligned sent annotations pill above a user message bubble.
 pub fn sent_annotations_view<S: 'static>(
     group_key: &str,
     annotations: &[MessageAnnotation],

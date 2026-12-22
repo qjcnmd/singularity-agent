@@ -1,13 +1,3 @@
-//! Bottom-docked interactive Question Card (`Q1-C` finalized style) rendered in the
-//! composer slot whenever `ask_user_question` pauses the turn.
-//!
-//! Design invariants:
-//! - Composer-matched width, continuous corners, surface fill, and soft elevation
-//! - Zero click-recoil / `press_scale`; calm color & border feedback only
-//! - Fixed outer width & height across multi-question steps (only the question title +
-//!   option list slide smoothly; footer pager, custom input, and action buttons stay rock-solid)
-//! - Inline "可多选" tag placed directly to the right of multi-select question titles
-
 use std::rc::Rc;
 
 use protocol::PendingQuestion;
@@ -114,7 +104,6 @@ fn fixed_action_btn<S: 'static>(
     b
 }
 
-/// Renders the finalized `Q1-C` question prompt docked in the bottom composer slot.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat view builder parameters; single-use props struct adds boilerplate"
@@ -262,7 +251,6 @@ pub(crate) fn question_dock_view<S: 'static>(
         }
     };
 
-    // Stable-key custom input whose left & right bounds never shift across question changes.
     let (id_c, id_k, cb_c, cb_k, edit_c, edit_k) = (
         request.item_id.clone(),
         request.item_id.clone(),

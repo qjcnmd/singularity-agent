@@ -419,8 +419,6 @@ pub(super) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &s
     select_clearable_entry_ids(&transcript, &already_cleared)
 }
 
-/// Extreme overflow fallback: when the final balanced unit alone exceeds the budget,
-/// clear its largest eligible tool results in descending size order even within the recent-5 window.
 pub(crate) fn select_overflow_tail_clearable_entry_ids(
     session: &SessionData,
     identity: (&str, &str),

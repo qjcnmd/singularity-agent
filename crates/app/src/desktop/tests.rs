@@ -62,7 +62,6 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
     let hub = StreamHub::new(tx.clone());
     hub.set_focused_session(Some("s1".into()), Some(1));
 
-    // Fill down to the exact LIFECYCLE_RESERVE boundary with focused telemetry frames.
     for i in 0..4u64 {
         let rev = hub.emit(StreamEvent::TurnEvent {
             session_id: "s1".into(),
@@ -80,8 +79,6 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
 
-    // Additional telemetry (TextDelta, ToolOutput, running BackgroundTaskUpdated) must drop cleanly
-    // without consuming the reserved lifecycle slots or advancing revision.
     let baseline_rev = hub.revision();
     for i in 0..20 {
         let event = match i % 3 {
@@ -114,7 +111,6 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
 
-    // State-critical lifecycle and fact frames must still be delivered into the reserved headroom.
     let critical = vec![
         StreamEvent::SessionChanged {
             session_id: "s1".into(),
@@ -243,7 +239,6 @@ fn format_git_diff_handles_multi_section_typechange_and_trailing_empty_section()
         )
     );
 
-    // A trailing section without hunks (e.g. empty file creation after deletion) must not erase prior hunks.
     let trailing_empty = concat!(
         "diff --git a/f.txt b/f.txt\n",
         "deleted file mode 120000\n",
@@ -277,22 +272,18 @@ fn stream_hub_focus_seq_ordering_and_reset_focus() {
         })
     };
 
-    // Unfocused: telemetry dropped.
     assert_eq!(emit_delta("s1"), 0);
 
-    // Focus s1 at seq 5; stale seq 4 must be ignored.
     hub.set_focused_session(Some("s1".into()), Some(5));
     assert_eq!(emit_delta("s1"), 1);
     hub.set_focused_session(Some("s2".into()), Some(4));
     assert_eq!(emit_delta("s2"), 1);
     assert_eq!(emit_delta("s1"), 2);
 
-    // Equal or higher seq updates focus.
     hub.set_focused_session(Some("s2".into()), Some(5));
     assert_eq!(emit_delta("s2"), 3);
     assert_eq!(emit_delta("s1"), 3);
 
-    // Reset clears focus and sequence floor so seq 1 is accepted again.
     hub.reset_focus();
     assert_eq!(emit_delta("s2"), 3);
     hub.set_focused_session(Some("s1".into()), Some(1));

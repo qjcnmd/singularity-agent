@@ -1,5 +1,3 @@
-//! Root native Rune desktop shell assembling all 13 ported UI modules and `AppStore`/`Bridge`.
-
 pub mod activity_icons;
 pub mod annotations;
 pub mod composer;
@@ -71,10 +69,17 @@ pub struct RemoveWorkspaceDialogState {
 }
 
 pub struct ImageLightboxState {
-    pub key: String,
+    pub key: crate::bridge::ImageDecodeKey,
     pub name: String,
     pub dimensions: Option<(u32, u32)>,
     pub pixels: Option<Pixels>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingBranchSwitch {
+    pub selection_request: u64,
+    pub session_id: String,
+    pub entry_id: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,7 +97,6 @@ pub struct CachedTheme {
     pub markdown_style: rune_kit::markdown::MarkdownStyle,
 }
 
-/// Stable 64-bit FNV-1a content hash for compact image cache keys (avoids keying maps on 27 MB data URLs).
 pub fn image_content_hash(data_url: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (data_url.len() as u64);
     for &b in data_url.as_bytes() {
@@ -131,22 +135,15 @@ pub struct DesktopApp {
     pub last_restore_draft_seq: u64,
     pub last_session_id: Option<String>,
     pub last_scroll_to_latest_seq: u64,
-    pub last_rewind_ok_seq: u64,
     pub pending_copy: Option<String>,
     pub pending_open_urls: Vec<String>,
-    pub pending_branch_switch: Option<(String, String)>,
+    pub pending_branch_switch: Option<PendingBranchSwitch>,
     pub pending_search_query: Option<(String, f64)>,
     pub inflight_diffs: BTreeSet<(String, String)>,
     pub diff_errors: BTreeMap<(String, String), String>,
     pub expanded_diff_files_by_ws: BTreeMap<String, BTreeSet<String>>,
     pub last_changes_ws_key: Option<String>,
-    pub session_images_pixels: BTreeMap<String, Pixels>,
-    pub session_images_pixels_order: Vec<String>,
-    pub draft_thumb_pixels: BTreeMap<u64, Pixels>,
-    pub draft_thumb_pixels_order: Vec<u64>,
-    pub lightbox_pixels: BTreeMap<String, Pixels>,
-    pub lightbox_pixels_order: Vec<String>,
-    pub pending_decode_keys: BTreeSet<String>,
+    pub images: dispatch::ImageCacheUi,
     pub next_relative_time_at: f64,
     pub reduced_motion: std::cell::Cell<bool>,
     reduced_transparency: std::cell::Cell<bool>,
@@ -199,7 +196,6 @@ impl DesktopApp {
             last_restore_draft_seq: 0,
             last_session_id: None,
             last_scroll_to_latest_seq: 0,
-            last_rewind_ok_seq: 0,
             pending_copy: None,
             pending_open_urls: Vec::new(),
             pending_branch_switch: None,
@@ -208,13 +204,7 @@ impl DesktopApp {
             diff_errors: BTreeMap::new(),
             expanded_diff_files_by_ws: BTreeMap::new(),
             last_changes_ws_key: None,
-            session_images_pixels: BTreeMap::new(),
-            session_images_pixels_order: Vec::new(),
-            draft_thumb_pixels: BTreeMap::new(),
-            draft_thumb_pixels_order: Vec::new(),
-            lightbox_pixels: BTreeMap::new(),
-            lightbox_pixels_order: Vec::new(),
-            pending_decode_keys: BTreeSet::new(),
+            images: dispatch::ImageCacheUi::default(),
             next_relative_time_at: 0.0,
             reduced_motion: std::cell::Cell::new(false),
             reduced_transparency: std::cell::Cell::new(false),
@@ -249,7 +239,6 @@ impl DesktopApp {
         if needs_rebuild {
             let mut tokens =
                 ThemeTokens::with_font_size(key.dark, key.accent, self.store.prefs.message_font_size);
-            // Rune skips backdrop blur when the OS disables transparency.
             if key.reduced_transparency {
                 tokens.glass_bg = tokens.glass_bg.alpha(1.0);
                 tokens.porcelain_bg = tokens.porcelain_bg.alpha(1.0);
@@ -333,7 +322,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         reduced_motion,
         &app.conversation,
         &app.annotations,
-        &app.session_images_pixels,
+        app.images.session_pixels_map(),
         dispatch::handle_conversation,
         |s: &mut DesktopApp| &mut s.conversation.inline_edit,
     );
@@ -342,14 +331,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     {
         let sid = session.summary.thread_id.as_str();
         let origin = crate::state::origin_control(Some(sid), &req.item_id);
-        let submitting = app
-            .store
-            .pending_actions
-            .contains(&crate::state::pending_key("session.answerQuestion", &origin));
-        let stopping = app
-            .store
-            .pending_actions
-            .contains(&crate::state::pending_key("session.abort", &crate::state::origin_session(Some(sid))));
+        let submitting = app.store.is_pending(&crate::state::PendingAction::AnswerQuestion {
+            session_id: sid.to_owned(),
+            item_id: req.item_id.clone(),
+        });
+        let stopping = app.store.is_aborting_session(Some(sid));
         let step_p = if app.conversation.question_step_enter.is_active() {
             app.conversation.question_step_enter.progress()
         } else {
@@ -456,7 +442,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             .child(main_stage),
     );
 
-    // Always anchor FilePanel as a right-edge overlay drawer below the unified titlebar.
     let file_panel_overlay = win_size.0 < 960.0;
     let clamped_fp_w = if file_panel_overlay {
         app.store.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
@@ -581,7 +566,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 .w(span)
                 .center()
                 .pin(Some(left), None, None, Some(bottom))
-                // Transform the composed menu so glyphs keep their final raster size.
                 .origin(0.5, 1.0)
                 .transform_matrix([scale, 0.0, 0.0, scale, 0.0, dy])
                 .opacity(alpha)
@@ -718,10 +702,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     && let Some(bridge) = s.bridge.as_ref()
                 {
                     let sid = d.session_id.clone();
-                    d.pending = true;
-                    d.error = None;
-                    s.store.begin_pending("session.delete", &crate::state::origin_delete_session(&sid));
-                    bridge.delete_session(sid);
+                    if s.store.begin_pending(crate::state::PendingAction::DeleteSession(sid.clone())) {
+                        d.pending = true;
+                        d.error = None;
+                        bridge.delete_session(sid);
+                    }
                 }
             },
         ));
@@ -748,11 +733,12 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     && let Some(bridge) = s.bridge.as_ref()
                 {
                     let root = d.workspace.root.clone();
-                    d.pending = true;
-                    d.error = None;
-                    s.store.record_workspace_removal(&root);
-                    s.store.begin_pending("workspace.remove", &crate::state::origin_remove_workspace(&root));
-                    bridge.remove_workspace(root);
+                    if s.store.begin_pending(crate::state::PendingAction::RemoveWorkspace(root.clone())) {
+                        d.pending = true;
+                        d.error = None;
+                        s.store.record_workspace_removal(&root);
+                        bridge.remove_workspace(root);
+                    }
                 }
             },
         ));
