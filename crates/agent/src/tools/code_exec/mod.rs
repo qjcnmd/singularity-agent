@@ -242,6 +242,7 @@ struct BridgeState {
     tasks_drained: Notify,
     console: Mutex<ConsoleBuffer>,
     images: Mutex<Vec<InputImage>>,
+    invalidate_prefix: AtomicBool,
     progress: mpsc::Sender<String>,
 }
 
@@ -335,6 +336,9 @@ async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: Str
     let mut execution = Box::pin(worker.execute(state.context.clone(), |_| async {})).await;
     let elapsed_ms = app_core::duration_millis(started.elapsed());
     let is_error = execution.is_error();
+    if execution.should_invalidate_prefix() {
+        state.invalidate_prefix.store(true, Ordering::Release);
+    }
     let status = if is_error { "err" } else { "done" };
     state.emit_progress(format!("[{status} #{call_index}] {name} ({elapsed_ms}ms)"));
     let extra_images = execution.take_images();
@@ -631,6 +635,7 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
         tasks_drained: Notify::new(),
         console: Mutex::new(ConsoleBuffer::default()),
         images: Mutex::new(Vec::new()),
+        invalidate_prefix: AtomicBool::new(false),
         progress: progress_tx,
     });
 
@@ -678,9 +683,14 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
 
     let console = state.take_console();
     let images = state.take_images();
+    let invalidate_prefix = state.invalidate_prefix.load(Ordering::Acquire);
 
     if outer_signal.is_cancelled() {
-        return error_result(ABORTED_MESSAGE);
+        let mut execution = error_result(ABORTED_MESSAGE);
+        if invalidate_prefix {
+            execution.mark_invalidate_prefix();
+        }
+        return execution;
     }
 
     let (returned, is_error) = if cpu_budget.is_exceeded() {
@@ -709,6 +719,9 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
     execution.set_spill_path(bounded.spill_path);
     for image in images {
         execution.push_image(image);
+    }
+    if invalidate_prefix {
+        execution.mark_invalidate_prefix();
     }
     execution
 }

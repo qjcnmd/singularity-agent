@@ -79,6 +79,7 @@ pub(crate) struct ToolExecution {
     images: Vec<crate::image::InputImage>,
     outcome: ToolOutcome,
     duration_ms: Option<u64>,
+    invalidate_prefix: bool,
 }
 
 #[derive(Debug)]
@@ -96,6 +97,7 @@ impl ToolExecution {
             images: Vec::new(),
             outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
             duration_ms: None,
+            invalidate_prefix: false,
         }
     }
 
@@ -107,6 +109,7 @@ impl ToolExecution {
             images: Vec::new(),
             outcome: ToolOutcome::Error,
             duration_ms: None,
+            invalidate_prefix: false,
         }
     }
 
@@ -161,6 +164,14 @@ impl ToolExecution {
 
     pub(crate) fn mark_error(&mut self) {
         self.outcome = ToolOutcome::Error;
+    }
+
+    pub(crate) fn mark_invalidate_prefix(&mut self) {
+        self.invalidate_prefix = true;
+    }
+
+    pub(crate) fn should_invalidate_prefix(&self) -> bool {
+        self.invalidate_prefix
     }
 
     pub(crate) fn set_duration_ms(&mut self, duration_ms: u64) {

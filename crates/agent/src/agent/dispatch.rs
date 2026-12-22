@@ -287,6 +287,9 @@ impl Agent {
         execution: ToolExecution,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
+        if execution.should_invalidate_prefix() {
+            self.requests.handles.prefix_cache.invalidate();
+        }
         let (message, display) = tool_result_message(&call_id, &execution);
         let result = crate::message::public_tool_result(&message, display.as_ref())
             .expect("tool execution produces a tool result");

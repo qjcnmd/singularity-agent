@@ -16,6 +16,7 @@ use crate::{
     McpError, McpServerDiscovery, McpTool,
     client::Connection,
     config::{self, Configuration, ServerConfig},
+    result::{ServerContract, SharedServerSlot, ToolContract},
 };
 
 type Reply<T> = oneshot::Sender<Result<T, McpError>>;
@@ -400,7 +401,21 @@ fn discovery_result(
                     description: tool.description.as_deref().unwrap_or_default().into(),
                 })
                 .collect();
-            let shared_connection = Arc::new(std::sync::Mutex::new(Arc::clone(connection)));
+            let contract: ServerContract = listed
+                .iter()
+                .map(|tool| {
+                    let read_only =
+                        tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false);
+                    (
+                        tool.name.to_string(),
+                        ToolContract {
+                            parameters_schema: Arc::clone(&tool.input_schema),
+                            read_only,
+                        },
+                    )
+                })
+                .collect();
+            let shared_slot = Arc::new(SharedServerSlot::new(id.clone(), contract, Arc::clone(connection)));
             let tools = listed
                 .into_iter()
                 .map(|tool| {
@@ -411,7 +426,7 @@ fn discovery_result(
                         tool.description.map(String::from).unwrap_or_default(),
                         tool.input_schema,
                         read_only,
-                        Arc::clone(&shared_connection),
+                        Arc::clone(&shared_slot),
                         reconnect.clone(),
                     )
                 })
