@@ -352,13 +352,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             let full_pixels = app.lightbox_pixels.get(&full_key).cloned();
             if full_pixels.is_none() {
                 if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
-                    if app.pending_decode_keys.insert(full_key.clone())
-                        && let Some(bridge) = app.bridge.as_ref()
+                    if let Some(bridge) = app.bridge.as_ref()
+                        && app.pending_decode_keys.insert(full_key.clone())
                     {
                         bridge.decode_data_url_image_async(full_key.clone(), data_url, 1600);
                     }
-                } else if app.store.pending_session_image_reads.insert(img_key.clone())
-                    && let Some(bridge) = app.bridge.as_ref()
+                } else if let Some(bridge) = app.bridge.as_ref()
+                    && app.store.pending_session_image_reads.insert(img_key.clone())
                 {
                     bridge.session_image_read(session_id, image.id.clone());
                 }

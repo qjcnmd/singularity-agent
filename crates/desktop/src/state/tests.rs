@@ -1254,6 +1254,41 @@ fn discover_models_and_settings_saves_invalidate_stale_results() {
         "sync_instruction_draft must not prematurely clear instructions_saving"
     );
 
+    // Concurrent instruction saves for different targets (global vs project) must NOT drop the earlier target's reply.
+    let seq_global = app.store.begin_save_instructions(None);
+    let seq_proj = app.store.begin_save_instructions(Some("D:/proj"));
+    assert!(seq_proj > seq_global);
+    let accepted_global = app.store.apply_bridge_event(
+        BridgeEvent::InstructionsSaved {
+            workspace_root: None,
+            seq: seq_global,
+            result: Ok(protocol::TextDocument {
+                path: "AGENTS.md".into(),
+                content: "global-updated".into(),
+            }),
+        },
+        None,
+        Instant::now(),
+    );
+    assert!(accepted_global, "different-target concurrent save must not drop global reply");
+    assert_eq!(app.store.instructions.get(&None).map(|d| d.content.as_str()), Some("global-updated"));
+    // Same-target older seq IS still dropped.
+    let seq_global_2 = app.store.begin_save_instructions(None);
+    assert!(seq_global_2 > seq_global);
+    assert!(!app.store.apply_bridge_event(
+        BridgeEvent::InstructionsSaved {
+            workspace_root: None,
+            seq: seq_global,
+            result: Ok(protocol::TextDocument {
+                path: "AGENTS.md".into(),
+                content: "stale-global".into(),
+            }),
+        },
+        None,
+        Instant::now(),
+    ));
+    assert_eq!(app.store.instructions.get(&None).map(|d| d.content.as_str()), Some("global-updated"));
+
     if let Some(b) = app.bridge.take() {
         b.shutdown();
     }

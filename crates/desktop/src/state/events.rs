@@ -488,10 +488,10 @@ impl AppStore {
                 true
             }
             BridgeEvent::InstructionsSaved { workspace_root, seq, result } => {
-                if seq < self.instructions_save_req_seq {
+                let key = workspace_root.map(|r| workspace_key(&r));
+                if self.instructions_save_req_seq.get(&key).is_some_and(|&latest| seq < latest) {
                     return false;
                 }
-                let key = workspace_root.map(|r| workspace_key(&r));
                 match result {
                     Ok(doc) => {
                         self.instructions_errors.remove(&key);

@@ -167,8 +167,8 @@ pub(super) fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
         }
         let decode_key = ImageDecodeKey::DraftThumb(hash);
         if !app.failed_decode_keys.contains(&decode_key)
-            && app.pending_decode_keys.insert(decode_key.clone())
             && let Some(bridge) = app.bridge.as_ref()
+            && app.pending_decode_keys.insert(decode_key.clone())
         {
             bridge.decode_data_url_image_async(decode_key, data_url, 256);
         }
@@ -212,15 +212,15 @@ pub(super) fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
                 continue;
             }
             if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
-                if app.pending_decode_keys.insert(decode_key.clone())
-                    && let Some(bridge) = app.bridge.as_ref()
+                if let Some(bridge) = app.bridge.as_ref()
+                    && app.pending_decode_keys.insert(decode_key.clone())
                 {
                     inflight += 1;
                     bridge.decode_data_url_image_async(decode_key, data_url, 1024);
                 }
             } else if !app.store.failed_session_images.contains(&img_key)
-                && app.store.pending_session_image_reads.insert(img_key)
                 && let Some(bridge) = app.bridge.as_ref()
+                && app.store.pending_session_image_reads.insert(img_key)
             {
                 inflight += 1;
                 bridge.session_image_read(sid.clone(), img_id);
@@ -245,8 +245,8 @@ pub(super) fn ensure_images_and_session_context_loaded(app: &mut DesktopApp) {
         && !app.lightbox_pixels.contains_key(&lb.key)
         && !app.failed_decode_keys.contains(&lb.key)
         && let Some(data_url) = app.store.session_images.get(&(session_id.clone(), image_id.clone())).cloned()
-        && app.pending_decode_keys.insert(lb.key.clone())
         && let Some(bridge) = app.bridge.as_ref()
+        && app.pending_decode_keys.insert(lb.key.clone())
     {
         bridge.decode_data_url_image_async(lb.key.clone(), data_url, 1600);
     }

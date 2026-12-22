@@ -433,9 +433,10 @@ impl AppStore {
         self.next_rpc_seq()
     }
 
-    pub fn begin_save_instructions(&mut self) -> u64 {
+    pub fn begin_save_instructions(&mut self, workspace_root: Option<&str>) -> u64 {
         let seq = self.next_rpc_seq();
-        self.instructions_save_req_seq = seq;
+        let key = workspace_root.map(workspace_key);
+        self.instructions_save_req_seq.insert(key, seq);
         seq
     }
 

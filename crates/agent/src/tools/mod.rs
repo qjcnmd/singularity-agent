@@ -1,6 +1,7 @@
 mod bash;
 mod code_exec;
 mod edit;
+mod execution;
 mod file_ops;
 mod glob;
 mod grep;

@@ -460,7 +460,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.text.clone())
                 && app.bridge.is_some()
             {
-                let seq = app.store.begin_save_instructions();
+                let seq = app.store.begin_save_instructions(target.as_deref());
                 app.settings.instructions_saving = true;
                 app.settings.instructions_save_seq = Some(seq);
                 app.settings.instructions_saved = false;

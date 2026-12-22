@@ -178,7 +178,7 @@ pub struct AppStore {
     rpc_seq: u64,
     context_preview_req_seq: BTreeMap<String, u64>,
     discover_models_req_seq: u64,
-    instructions_save_req_seq: u64,
+    instructions_save_req_seq: BTreeMap<Option<String>, u64>,
     recently_removed_ws_sessions: BTreeMap<String, Vec<String>>,
 }
 
@@ -282,7 +282,7 @@ impl AppStore {
             rpc_seq: 0,
             context_preview_req_seq: BTreeMap::new(),
             discover_models_req_seq: 0,
-            instructions_save_req_seq: 0,
+            instructions_save_req_seq: BTreeMap::new(),
             recently_removed_ws_sessions: BTreeMap::new(),
         }
     }
