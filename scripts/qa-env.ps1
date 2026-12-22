@@ -5,20 +5,27 @@
     prepare : build/verify current worktree desktop binary via Cargo, clean prior owned QA environment, create temp home/workspace Git fixture, copy config.json, write state JSON.
     launch  : verify owned QA state, stop prior owned desktop process, start singularity-desktop.exe, wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
     status  : print current worktree QA state JSON, ownership status, and process liveness without modifying state.
+    inspect : send one or a batch of Rune --inspect-socket JSON-RPC 2.0 requests to the running owned tooling instance.
     cleanup : verify owned QA state, terminate owned desktop process, retry-delete owned temp dir (up to 12s), and remove state JSON.
 .PARAMETER StateFile
     Optional path to the QA state JSON file (default: <QaParentDir>\singularity-qa-state-<worktree-hash>.json).
 .PARAMETER BuildProfile
     Cargo profile used to build and locate singularity-desktop.exe (debug by default).
 .PARAMETER Tooling
-    Enable desktop crate 'tooling' feature when building/verifying the binary.
+    Enable desktop crate 'tooling' feature when building/verifying the binary (also enables --inspect-socket on launch).
 .PARAMETER QaParentDir
-    Expected parent directory for isolated QA temp directories (default: $env:TEMP). Must match across prepare/launch/status/cleanup when customized.
+    Expected parent directory for isolated QA temp directories (default: $env:TEMP). Must match across prepare/launch/status/inspect/cleanup when customized.
+.PARAMETER Method
+    JSON-RPC method name for '-Action inspect' (e.g. hello, tree, tree.diff, find, input, action, wait, snap, window.resize, window.appearance, a11y.audit, quit).
+.PARAMETER ParamsJson
+    Optional JSON object string for '-Action inspect -Method <name>'.
+.PARAMETER BatchFile
+    Optional path to a JSON array file of {"method":"...","params":{...}} steps for '-Action inspect' (runs over one pipe connection).
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('prepare', 'launch', 'status', 'cleanup')]
+    [ValidateSet('prepare', 'launch', 'status', 'inspect', 'cleanup')]
     [string]$Action,
 
     [string]$StateFile = '',
@@ -28,7 +35,13 @@ param(
 
     [switch]$Tooling,
 
-    [string]$QaParentDir = ''
+    [string]$QaParentDir = '',
+
+    [string]$Method = '',
+
+    [string]$ParamsJson = '',
+
+    [string]$BatchFile = ''
 )
 
 Set-StrictMode -Version Latest
@@ -330,6 +343,7 @@ export function clampPercent(value) {
             stateFile         = $normalizedStateFile
             buildProfile      = $BuildProfile
             tooling           = [bool]$Tooling
+            inspectPipe       = $(if ($Tooling) { "\\.\pipe\singularity-qa-$worktreeHash-$id" } else { $null })
             exe               = $exePath
             qaRoot            = $qaRoot
             qaHome            = $qaHome
@@ -374,7 +388,16 @@ function Invoke-Launch {
         Move-Item -LiteralPath $logPath -Destination (Join-Path $state.qaRoot "previous-$([guid]::NewGuid()).log")
     }
 
-    $proc = Start-Process -FilePath $exePath -PassThru
+    $inspectPipe = [string](Get-Prop $state 'inspectPipe')
+    $startArgs = @()
+    if ($inspectPipe) {
+        $startArgs = @('--inspect-socket', $inspectPipe)
+    }
+    $proc = if ($startArgs.Count -gt 0) {
+        Start-Process -FilePath $exePath -ArgumentList $startArgs -PassThru
+    } else {
+        Start-Process -FilePath $exePath -PassThru
+    }
     $state.pid = $proc.Id
     $state.processStartTicks = $proc.StartTime.ToUniversalTime().Ticks
     Write-Utf8File $normalizedStateFile ($state | ConvertTo-Json -Depth 4)
@@ -400,8 +423,69 @@ function Invoke-Launch {
         }
         throw $failReason
     }
-    Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')"
+    $pipeNote = if ($inspectPipe) { " inspectPipe=$inspectPipe" } else { '' }
+    Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
     Wait-Process -Id $proc.Id
+}
+
+function Invoke-Inspect {
+    if (-not (Test-Path -LiteralPath $normalizedStateFile -PathType Leaf)) {
+        throw "State file not found: $normalizedStateFile; run '-Action prepare -Tooling' and '-Action launch' first."
+    }
+    $state = Read-QaStateFile $normalizedStateFile
+    Assert-OwnedQaState $state 'inspect'
+    $procInfo = Inspect-QaDesktopProcess $state
+    if (-not ($procInfo.Running -and $procInfo.Verified)) {
+        throw "Owned QA desktop process is not running ($($procInfo.Reason)); run '-Action launch' first."
+    }
+    $inspectPipe = [string](Get-Prop $state 'inspectPipe')
+    if (-not $inspectPipe) {
+        throw "QA environment was prepared without '-Tooling' (no inspectPipe); re-run '-Action prepare -Tooling'."
+    }
+    $pipeName = $inspectPipe -replace '^\\\\\.\\pipe\\', ''
+
+    $steps = [System.Collections.Generic.List[object]]::new()
+    if ($BatchFile) {
+        $parsed = [System.IO.File]::ReadAllText($BatchFile, $utf8NoBom) | ConvertFrom-Json
+        foreach ($item in @($parsed)) { $steps.Add($item) }
+    } elseif ($Method) {
+        $paramsObj = if ($ParamsJson) { $ParamsJson | ConvertFrom-Json } else { [pscustomobject]@{} }
+        $steps.Add([pscustomobject]@{ method = $Method; params = $paramsObj })
+    } else {
+        throw "'-Action inspect' requires either '-Method <name>' or '-BatchFile <path>'."
+    }
+
+    $client = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $client.Connect(5000)
+        $writer = [System.IO.StreamWriter]::new($client, $utf8NoBom); $writer.AutoFlush = $true
+        $reader = [System.IO.StreamReader]::new($client, $utf8NoBom)
+        $results = [System.Collections.Generic.List[object]]::new()
+        $id = 0
+        foreach ($step in $steps) {
+            $id++
+            $m = [string](Get-Prop $step 'method')
+            if (-not $m) { throw "Inspect step #$id is missing 'method'." }
+            $p = Get-Prop $step 'params'
+            if ($null -eq $p) { $p = [pscustomobject]@{} }
+            $req = [ordered]@{ jsonrpc = '2.0'; id = $id; method = $m; params = $p } | ConvertTo-Json -Depth 12 -Compress
+            $writer.WriteLine($req)
+            $line = $reader.ReadLine()
+            if (-not $line) { throw "Inspect pipe closed while waiting for reply to '$m' (step #$id)." }
+            $resp = $line | ConvertFrom-Json
+            if ($null -ne $resp.PSObject.Properties['error']) {
+                throw "Inspect RPC '$m' (step #$id) failed: $($resp.error | ConvertTo-Json -Depth 6 -Compress)"
+            }
+            $results.Add($resp.result)
+        }
+        if ($BatchFile) {
+            Write-Output ($results | ConvertTo-Json -Depth 12)
+        } else {
+            Write-Output ($results[0] | ConvertTo-Json -Depth 12)
+        }
+    } finally {
+        $client.Dispose()
+    }
 }
 
 function Invoke-Status {
@@ -435,6 +519,7 @@ function Invoke-Status {
         processDetail   = $procInfo.Reason
         buildProfile    = Get-Prop $state 'buildProfile'
         tooling         = Get-Prop $state 'tooling'
+        inspectPipe     = Get-Prop $state 'inspectPipe'
         exe             = Get-Prop $state 'exe'
         pid             = Get-Prop $state 'pid'
         qaRoot          = Get-Prop $state 'qaRoot'
@@ -462,5 +547,6 @@ switch ($Action) {
     'prepare' { Invoke-Prepare }
     'launch'  { Invoke-Launch }
     'status'  { Invoke-Status }
+    'inspect' { Invoke-Inspect }
     'cleanup' { Invoke-Cleanup }
 }
