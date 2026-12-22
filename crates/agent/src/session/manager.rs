@@ -181,21 +181,37 @@ impl SessionManager {
         Ok(self.data.entries.last().expect("entry was just pushed"))
     }
 
-    fn append_entry(&mut self, entry: SessionEntry) -> Result<&SessionEntry> {
+    pub(crate) fn append_entries(&mut self, entries: Vec<SessionEntry>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let mut summary = self.data.summary.clone();
-        observe_summary(&mut summary, &entry);
-        let selection = entry_selection(&entry).unwrap_or(&self.data.model);
+        let mut selection = self.data.model.clone();
+        for entry in &entries {
+            observe_summary(&mut summary, entry);
+            if let Some(next) = entry_selection(entry) {
+                selection = next.clone();
+            }
+        }
+        let previous_leaf = self.data.leaf();
         let mut db = self.store.lock();
         let txn = db.transaction()?;
-        insert_entry(&txn, self.data.session_id(), self.data.leaf(), None, &entry)?;
-        update_session(&txn, &summary, selection, self.data.leaf(), Some(entry.id()))?;
-        txn.commit()?;
-        if let Some(selection) = entry_selection(&entry) {
-            self.data.model = selection.clone();
+        let mut leaf = previous_leaf;
+        for entry in &entries {
+            insert_entry(&txn, self.data.session_id(), leaf, None, entry)?;
+            leaf = Some(entry.id());
         }
+        update_session(&txn, &summary, &selection, previous_leaf, leaf)?;
+        txn.commit()?;
+        self.data.model = selection;
         self.data.summary = summary;
         self.data.summary_version += 1;
-        self.data.entries.push(entry);
+        self.data.entries.extend(entries);
+        Ok(())
+    }
+
+    fn append_entry(&mut self, entry: SessionEntry) -> Result<&SessionEntry> {
+        self.append_entries(vec![entry])?;
         Ok(self.data.entries.last().expect("entry was just pushed"))
     }
 
