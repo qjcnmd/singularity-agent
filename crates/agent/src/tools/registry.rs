@@ -484,28 +484,122 @@ pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticToolMeta {
+    pub module_id: &'static str,
+    pub detail: &'static str,
+    pub locked: bool,
+    pub interactive_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinToolGroup {
-    Static { interactive_only: bool },
+    Static(StaticToolMeta),
     Web,
     Skills,
     Mcp,
 }
 
-pub(crate) const fn tool_group(tool: BuiltinToolName) -> BuiltinToolGroup {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BuiltinToolPolicy {
+    pub group: BuiltinToolGroup,
+    pub scriptable: bool,
+}
+
+pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
     match tool {
-        BuiltinToolName::Bash
-        | BuiltinToolName::CodeExec
-        | BuiltinToolName::Read
-        | BuiltinToolName::Grep
-        | BuiltinToolName::Glob
-        | BuiltinToolName::Edit
-        | BuiltinToolName::Write => BuiltinToolGroup::Static { interactive_only: false },
-        BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion => {
-            BuiltinToolGroup::Static { interactive_only: true }
-        }
-        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolGroup::Web,
-        BuiltinToolName::Skill => BuiltinToolGroup::Skills,
-        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolGroup::Mcp,
+        BuiltinToolName::Bash => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "bash",
+                detail: "在工作目录执行命令与管理后台任务",
+                locked: true,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::CodeExec => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "code-exec",
+                detail: "在 QuickJS 沙箱中自由编排多工具串并行调用",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: false,
+        },
+        BuiltinToolName::Read => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "read",
+                detail: "读取文本、图片或目录",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Grep => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "grep",
+                detail: "在工作区搜索文件内容",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Glob => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "glob",
+                detail: "按通配符查找工作区文件",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Edit => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "edit",
+                detail: "精确替换文本文件内容",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Write => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "write",
+                detail: "创建或覆盖写入文本文件",
+                locked: false,
+                interactive_only: false,
+            }),
+            scriptable: true,
+        },
+        BuiltinToolName::Todo => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "todo",
+                detail: "管理多步骤任务待办清单",
+                locked: false,
+                interactive_only: true,
+            }),
+            scriptable: false,
+        },
+        BuiltinToolName::AskUserQuestion => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Static(StaticToolMeta {
+                module_id: "ask-user-question",
+                detail: "向用户提问",
+                locked: false,
+                interactive_only: true,
+            }),
+            scriptable: false,
+        },
+        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Web,
+            scriptable: true,
+        },
+        BuiltinToolName::Skill => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Skills,
+            scriptable: false,
+        },
+        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolPolicy {
+            group: BuiltinToolGroup::Mcp,
+            scriptable: true,
+        },
     }
 }
 
@@ -519,7 +613,7 @@ pub(crate) struct ToolRegistrySnapshot {
 
 impl ToolRegistrySnapshot {
     pub(crate) fn enable_static(&mut self, tool: BuiltinToolName) {
-        let is_static = matches!(tool_group(tool), BuiltinToolGroup::Static { .. });
+        let is_static = matches!(tool_policy(tool).group, BuiltinToolGroup::Static(_));
         debug_assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
         if is_static {
             self.enabled_static.insert(tool);
@@ -541,8 +635,8 @@ impl ToolRegistrySnapshot {
     }
 
     pub(crate) fn is_enabled(&self, tool: BuiltinToolName) -> bool {
-        match tool_group(tool) {
-            BuiltinToolGroup::Static { .. } => self.enabled_static.contains(&tool),
+        match tool_policy(tool).group {
+            BuiltinToolGroup::Static(_) => self.enabled_static.contains(&tool),
             BuiltinToolGroup::Skills => self.skills.is_some(),
             BuiltinToolGroup::Web => self.web.is_some(),
             BuiltinToolGroup::Mcp => !self.mcp_servers.is_empty(),
@@ -558,22 +652,41 @@ impl ToolRegistrySnapshot {
             .collect()
     }
 
-    pub(super) fn scriptable_tool_names(&self) -> Vec<&'static str> {
+    /// Returns canonical names of all tools enabled in this snapshot.
+    /// For `code_exec`, the sandbox runs against a pre-filtered `script_snapshot()`, so JS exposure
+    /// and `__invoke_tool` execution automatically share the exact same admission set.
+    pub(super) fn enabled_tool_names(&self) -> Vec<&'static str> {
         BuiltinToolName::ALL
             .iter()
             .copied()
-            .filter(|&tool| {
-                self.is_enabled(tool)
-                    && !matches!(
-                        tool,
-                        BuiltinToolName::CodeExec
-                            | BuiltinToolName::AskUserQuestion
-                            | BuiltinToolName::Todo
-                            | BuiltinToolName::Skill
-                    )
-            })
+            .filter(|&tool| self.is_enabled(tool))
             .map(BuiltinToolName::as_str)
             .collect()
+    }
+
+    fn script_snapshot(&self) -> Self {
+        let mut inner = Self::default();
+        for &tool in BuiltinToolName::ALL {
+            let policy = tool_policy(tool);
+            if !policy.scriptable || !self.is_enabled(tool) {
+                continue;
+            }
+            match policy.group {
+                BuiltinToolGroup::Static(_) => {
+                    inner.enabled_static.insert(tool);
+                }
+                BuiltinToolGroup::Web => {
+                    inner.web = self.web.clone();
+                }
+                BuiltinToolGroup::Skills => {
+                    inner.skills = self.skills.clone();
+                }
+                BuiltinToolGroup::Mcp => {
+                    inner.mcp_servers = self.mcp_servers.clone();
+                }
+            }
+        }
+        inner
     }
 
     pub(crate) fn preflight(&self, name: &str, args: &Value) -> Result<DispatchedTool, ToolExecution> {
@@ -588,12 +701,7 @@ impl ToolRegistrySnapshot {
                 .map(|args| DispatchedTool::Worker(WorkerTool::Bash(args))),
             BuiltinToolName::CodeExec => {
                 let parsed = deserialize_args_or_error::<code_exec::CodeExecArgs>(args)?.validate()?;
-                let mut inner_registry = self.clone();
-                inner_registry.enabled_static.remove(&BuiltinToolName::CodeExec);
-                inner_registry.enabled_static.remove(&BuiltinToolName::AskUserQuestion);
-                inner_registry.enabled_static.remove(&BuiltinToolName::Todo);
-                inner_registry.skills = None;
-                Ok(DispatchedTool::Worker(WorkerTool::CodeExec(parsed, Arc::new(inner_registry))))
+                Ok(DispatchedTool::Worker(WorkerTool::CodeExec(parsed, Arc::new(self.script_snapshot()))))
             }
             BuiltinToolName::Read => {
                 deserialize_args_or_error(args).map(|args| DispatchedTool::Worker(WorkerTool::Read(args)))

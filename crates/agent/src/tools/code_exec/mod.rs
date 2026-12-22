@@ -614,7 +614,7 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
         })
     };
 
-    let tool_names = registry.scriptable_tool_names();
+    let tool_names = registry.enabled_tool_names();
     let output_directory = context.output_directory.clone();
     let outer_signal = context.signal.clone();
     let mut inner_context = context;

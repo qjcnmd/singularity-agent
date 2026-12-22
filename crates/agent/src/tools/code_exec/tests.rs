@@ -177,6 +177,60 @@ async fn inner_errors_reject_promises_and_disallow_recursion_or_control_tools() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
+    let (_tmp, full_reg, ctx) = make_env("admission-parity");
+    std::fs::write(ctx.cwd.join("sample.rs"), "fn main() {}\n").expect("write sample");
+
+    // 1. With glob enabled: tools.glob is exposed, callable, and invalid args return argument error (not unknown tool).
+    // Disallowed tools (code_exec, ask_user_question, todo, skill) are neither exposed nor callable via __invoke_tool.
+    let probe = r#"
+        const exposed = Object.keys(tools).sort();
+        const globResult = await tools.glob({ pattern: "*.rs" });
+        const rawGlobBadArgs = JSON.parse(await __invoke_tool("glob", JSON.stringify({})));
+        const rawCodeExec = JSON.parse(await __invoke_tool("code_exec", JSON.stringify({ code: "return 1;" })));
+        const rawAsk = JSON.parse(await __invoke_tool("ask_user_question", JSON.stringify({ questions: [] })));
+        return { exposed, globResult, rawGlobBadArgs, rawCodeExec, rawAsk };
+    "#;
+    let (exec, _) = run_script(&full_reg, &ctx, probe, None).await;
+    assert!(!exec.is_error(), "probe failed: {}", exec.content());
+    assert!(
+        exec.content().contains("sample.rs"),
+        "glob must work inside code_exec: {}",
+        exec.content()
+    );
+    assert!(
+        exec.content().contains("invalid tool arguments"),
+        "enabled tool with bad args must report invalid arguments, not unknown tool: {}",
+        exec.content()
+    );
+    assert!(
+        exec.content().contains("unknown tool: code_exec")
+            && exec.content().contains("unknown tool: ask_user_question"),
+        "disallowed tools must be rejected by inner preflight: {}",
+        exec.content()
+    );
+
+    // 2. When glob is NOT enabled in outer registry, it is neither on tools.* nor callable via __invoke_tool.
+    let mut no_glob = ToolRegistrySnapshot::default();
+    for tool in [
+        BuiltinToolName::Bash,
+        BuiltinToolName::CodeExec,
+        BuiltinToolName::Read,
+    ] {
+        no_glob.enable_static(tool);
+    }
+    let disabled_probe = r#"
+        const hasGlob = typeof tools.glob !== "undefined";
+        const rawGlob = JSON.parse(await __invoke_tool("glob", JSON.stringify({ pattern: "*.rs" })));
+        return { hasGlob, rawGlob };
+    "#;
+    let (exec2, _) = run_script(&no_glob, &ctx, disabled_probe, None).await;
+    assert!(!exec2.is_error(), "disabled probe failed: {}", exec2.content());
+    assert!(exec2.content().contains(r#""hasGlob":false"#), "got: {}", exec2.content());
+    assert!(exec2.content().contains("unknown tool: glob"), "got: {}", exec2.content());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_same_file_edits_serialize_safely_without_clobbering() {
     let (_tmp, reg, ctx) = make_env("gate");
     std::fs::write(ctx.cwd.join("same.txt"), "first=1\nsecond=2\nthird=3\n").expect("write same");
