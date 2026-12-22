@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::io::{Cursor, Read};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -155,10 +156,46 @@ impl InputImage {
             bytes: Arc::from(bytes),
         })
     }
+}
 
-    pub(crate) fn save(&self, directory: &Path) -> std::io::Result<()> {
+/// Owns newly created session image files until the matching SQLite transaction commits.
+/// Any early return drops this guard and removes only the files created in this operation.
+pub(crate) struct StagedImages {
+    paths: Vec<PathBuf>,
+}
+
+impl StagedImages {
+    pub(crate) fn stage(directory: &Path, images: &[InputImage]) -> std::io::Result<Self> {
+        if images.is_empty() {
+            return Ok(Self { paths: Vec::new() });
+        }
         std::fs::create_dir_all(directory)?;
-        std::fs::write(directory.join(&self.attachment.id), &self.bytes)
+        let mut staged = Self { paths: Vec::with_capacity(images.len()) };
+        for image in images {
+            uuid::Uuid::parse_str(&image.attachment.id)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let path = directory.join(&image.attachment.id);
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+            staged.paths.push(path);
+            file.write_all(&image.bytes)?;
+        }
+        Ok(staged)
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for StagedImages {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(?path, %error, "failed to clean up uncommitted session image");
+            }
+        }
     }
 }
 

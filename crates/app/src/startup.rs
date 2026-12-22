@@ -20,6 +20,7 @@ pub(crate) fn init(
     crate::logging::init(&home);
     tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "{startup_log}");
     let store = open_store(&home)?;
+    store.recover_staged_deletions();
     let (server, events) = start(&home, store, interactive_ui);
     Ok((data_lock, server, events))
 }
