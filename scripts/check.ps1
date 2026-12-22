@@ -347,7 +347,7 @@ function Invoke-SizeCheck {
     }
 
     if ($changedProdFiles.Count -gt $batchFileWarnCount -or $net -gt $batchNetWarnLines) {
-        Write-Host "  Warning: Large working-tree batch ($($changedProdFiles.Count) prod files, net $netText lines; threshold: >$batchFileWarnCount files or >+$batchNetWarnLines lines). Review diff for removable bloat or split by topic." -ForegroundColor Yellow
+        Write-Host "  Warning: Large change batch ($($changedProdFiles.Count) prod files, net $netText lines; $($changeSet.DeltaLabel); threshold: >$batchFileWarnCount files or >+$batchNetWarnLines lines). Review diff for removable bloat or split by topic." -ForegroundColor Yellow
     }
 
     if ($hasBusinessChange -and $hasWorkflowChange) {
