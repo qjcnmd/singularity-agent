@@ -20,7 +20,7 @@ cargo run -p app --bin singularity --locked               # 无头 stdio JSON-RP
 本地用以下命令，`-Check` 校验格式（不改写工作区文件）。
 
 ```powershell
-pwsh -File scripts/check.ps1 -Scope <rust|desktop|size|arch|all> [-Check]
+pwsh -File scripts/check.ps1 -Scope <rust|desktop|size|arch|all> [-Check] [-BaseRef <ref>]
 ```
 
 | 影响面 | Scope 与验收 |
@@ -31,11 +31,11 @@ pwsh -File scripts/check.ps1 -Scope <rust|desktop|size|arch|all> [-Check]
 | Rust 后端或跨 crate | `rust -Check`，跑全工作区格式、Clippy、测试与依赖审计 |
 | 跨端改动或发版 | `all -Check`，核对实际平台与执行项 |
 
-`size`（也包含在 `rust`、`desktop`、`all`）输出规模提示和 `GATE_DECISION`。其中 `review_required`、`pr_required` 只给出路径触发的最低要求。分流前确认差异基线覆盖本次任务；缺少结果时运行 `size`，结合[实际行为风险](../.agents/skills/wf-dev/SKILL.md#按风险验证)决定是否升级。单文件行数上限（800 行）仍由脚本检查。
+`size`（也包含在 `rust`、`desktop`、`all`）输出差异基点、规模提示和 `GATE_DECISION`。其中 `review_required`、`pr_required` 只给出路径触发的最低要求；需要复核已提交区间或固定对比基线时传 `-BaseRef <ref>`（无效基点直接报错）。缺少结果时运行 `size`，结合[实际行为风险](../.agents/skills/wf-dev/SKILL.md#按风险验证)决定是否升级。单文件行数上限（800 行）仍由脚本检查。
 
 ### 测试保留与清理标准
 
-* 长期保留能独立发现真实回归的系统行为、跨模块契约和复杂纯逻辑不变量。按风险选择可执行程序黑盒测试、属性测试或最小确定性契约样例。复用现有套件，新增独立场景或依赖按[决策边界](../AGENTS.md#决策边界)处理。
+* 长期保留能独立发现真实回归的系统行为、跨模块契约和复杂纯逻辑不变量。按风险选择可执行程序黑盒测试、属性测试或最小确定性契约样例。修复缺陷时优先在已有测试套件追加能独立抓住本次错误的最小回归断言（无需额外审批）；新增独立测试套件/夹具或依赖按[决策边界](../AGENTS.md#决策边界)先确认。
 * Rust 黑盒测试放在 `crates/app/tests/`，模块内的确定性测试用 `tests.rs`，属性测试用 `property_tests.rs`，通过 `#[cfg(test)]` 声明独立模块。按断言内容判断价值。临时复现脚本和只绑定内部拆分、偶然阈值或动画参数的探针验证后清理。合并或删除测试前核对原有行为覆盖。
 * 仅测试目录可用本地 HTTP SSE 桩与测试 MCP stdio 脚本。涉及应用数据时隔离 `SINGULARITY_HOME` 并在结束后清理。功能验收遵循[模型与验证约束](../AGENTS.md#决策边界)。
 

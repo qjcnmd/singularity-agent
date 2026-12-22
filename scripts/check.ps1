@@ -5,13 +5,18 @@
     Check scope: rust, desktop, size, arch, or all (default: all).
 .PARAMETER Check
     Run in read-only mode without modifying working-tree files (cargo fmt --check).
+.PARAMETER BaseRef
+    Optional explicit Git base ref/commit for diff-based checks (size, GATE_DECISION, cargo-deny trigger).
+    Fails immediately if the ref cannot be resolved.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('rust', 'desktop', 'size', 'arch', 'all')]
     [string]$Scope = 'all',
 
-    [switch]$Check
+    [switch]$Check,
+
+    [string]$BaseRef = ''
 )
 
 Set-StrictMode -Version Latest
@@ -79,13 +84,32 @@ function Test-HighRiskPath([string]$RelPath) {
         ($p -match '^crates/protocol/') -or
         ($p -match '^crates/app/src/((local_ops|embedded|desktop|runtime)(/|\.rs$)|startup\.rs$)') -or
         ($p -match '^crates/agent/src/(agent|session|compaction)/') -or
-        ($p -match '^crates/agent/src/tools/bash/') -or
+        ($p -match '^crates/agent/src/tools/((bash|code_exec)/|registry\.rs$)') -or
         ($p -match '^crates/mcp/src/') -or
-        ($p -match '^crates/desktop/src/((bridge|ui/dispatch)/|state/(mod|sync|events)\.rs$)') -or
+        ($p -match '^crates/model/src/(messages|responses)(/|\.rs$)') -or
+        ($p -match '^crates/desktop/src/((bridge|ui/dispatch)/|state/(mod|sync|events|actions|pending)\.rs$)') -or
         ($p -match '^scripts/.+\.ps1$')
 }
 
-function Get-GitDiffBase([string]$HeadSha) {
+function Get-GitDiffBase([string]$HeadSha, [string]$ExplicitBaseRef) {
+    $trimmedExplicit = if ($null -ne $ExplicitBaseRef) { $ExplicitBaseRef.Trim() } else { '' }
+    if ($trimmedExplicit) {
+        $resolved = (& git rev-parse --verify "${trimmedExplicit}^{commit}" 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $resolved) {
+            throw "Invalid -BaseRef '$trimmedExplicit': Git commit or ref could not be resolved."
+        }
+        $resolvedSha = ([string]$resolved).Trim()
+        $mb = (& git merge-base $resolvedSha HEAD 2>$null)
+        $baseSha = if ($LASTEXITCODE -eq 0 -and $mb) { ([string]$mb).Trim() } else { $resolvedSha }
+        $global:LASTEXITCODE = 0
+        return [pscustomobject]@{
+            Base         = $baseSha
+            BaseShort    = $baseSha.Substring(0, [Math]::Min(12, $baseSha.Length))
+            DeltaLabel   = "Explicit delta vs $trimmedExplicit"
+            TestDeltaRef = $trimmedExplicit
+        }
+    }
+
     $candidates = [System.Collections.Generic.List[string]]::new()
     if ($env:GITHUB_BASE_REF) {
         $baseRef = $env:GITHUB_BASE_REF.Trim()
@@ -95,10 +119,11 @@ function Get-GitDiffBase([string]$HeadSha) {
         }
     }
     $candidates.Add('origin/main')
+    $candidates.Add('main')
 
     $foundMergeBase = $false
     foreach ($ref in $candidates) {
-        $null = & git rev-parse --verify $ref 2>$null
+        $null = & git rev-parse --verify "${ref}^{commit}" 2>$null
         if ($LASTEXITCODE -eq 0) {
             $mb = (& git merge-base $ref HEAD 2>$null)
             if ($LASTEXITCODE -eq 0 -and $mb) {
@@ -107,6 +132,7 @@ function Get-GitDiffBase([string]$HeadSha) {
                 if ($mbSha -cne $HeadSha) {
                     return [pscustomobject]@{
                         Base         = $mbSha
+                        BaseShort    = $mbSha.Substring(0, [Math]::Min(12, $mbSha.Length))
                         DeltaLabel   = "Branch/unpushed delta vs $ref"
                         TestDeltaRef = $ref
                     }
@@ -117,10 +143,12 @@ function Get-GitDiffBase([string]$HeadSha) {
     }
 
     if (-not $foundMergeBase) {
-        $prev = (& git rev-parse --verify 'HEAD~1' 2>$null)
+        $prev = (& git rev-parse --verify 'HEAD~1^{commit}' 2>$null)
         if ($LASTEXITCODE -eq 0 -and $prev) {
+            $prevSha = ([string]$prev).Trim()
             return [pscustomobject]@{
-                Base         = ([string]$prev).Trim()
+                Base         = $prevSha
+                BaseShort    = $prevSha.Substring(0, [Math]::Min(12, $prevSha.Length))
                 DeltaLabel   = 'Fallback delta vs HEAD~1 (shallow/no base ref)'
                 TestDeltaRef = 'HEAD~1'
             }
@@ -129,10 +157,73 @@ function Get-GitDiffBase([string]$HeadSha) {
 
     $global:LASTEXITCODE = 0
     return [pscustomobject]@{
-        Base         = 'HEAD'
+        Base         = $HeadSha
+        BaseShort    = $HeadSha.Substring(0, [Math]::Min(12, $HeadSha.Length))
         DeltaLabel   = 'Working-tree delta vs HEAD'
         TestDeltaRef = 'HEAD'
     }
+}
+
+$script:CachedGitChangeSet = $null
+
+function Get-GitChangeSet([string]$ExplicitBaseRef) {
+    if ($null -ne $script:CachedGitChangeSet) {
+        return $script:CachedGitChangeSet
+    }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        if ($ExplicitBaseRef -and $ExplicitBaseRef.Trim()) {
+            throw "Cannot resolve -BaseRef '$ExplicitBaseRef': 'git' is not available."
+        }
+        $script:CachedGitChangeSet = [pscustomobject]@{ Available = $false }
+        return $script:CachedGitChangeSet
+    }
+    $headRef = (& git rev-parse --verify HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $headRef) {
+        if ($ExplicitBaseRef -and $ExplicitBaseRef.Trim()) {
+            throw "Cannot resolve -BaseRef '$ExplicitBaseRef': HEAD is not a valid Git commit."
+        }
+        $global:LASTEXITCODE = 0
+        $script:CachedGitChangeSet = [pscustomobject]@{ Available = $false }
+        return $script:CachedGitChangeSet
+    }
+    $headSha = ([string]$headRef).Trim()
+    $baseInfo = Get-GitDiffBase $headSha $ExplicitBaseRef
+    $diffBase = $baseInfo.Base
+    $gitOpts = @('-c', 'core.quotepath=false', '-c', 'core.safecrlf=false')
+    $numstat = @(& git @gitOpts diff --numstat --no-renames $diffBase)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git diff --numstat failed against base '$diffBase'."
+    }
+    $added = @(& git @gitOpts diff --name-only --no-renames --diff-filter=A $diffBase)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git diff --diff-filter=A failed against base '$diffBase'."
+    }
+    $untracked = @(& git @gitOpts ls-files --others --exclude-standard)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git ls-files --others failed."
+    }
+    $allPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in $numstat) {
+        $parts = $line -split "`t", 3
+        if ($parts.Count -eq 3 -and $parts[2]) { $null = $allPaths.Add($parts[2].Replace('\', '/')) }
+    }
+    foreach ($rel in $untracked) {
+        if ($rel) { $null = $allPaths.Add($rel.Replace('\', '/')) }
+    }
+    $global:LASTEXITCODE = 0
+    $script:CachedGitChangeSet = [pscustomobject]@{
+        Available           = $true
+        Base                = $diffBase
+        BaseShort           = $baseInfo.BaseShort
+        DeltaLabel          = $baseInfo.DeltaLabel
+        TestDeltaRef        = $baseInfo.TestDeltaRef
+        IncludesWorkingTree = $true
+        Numstat             = $numstat
+        Added               = $added
+        Untracked           = $untracked
+        AllPaths            = $allPaths
+    }
+    return $script:CachedGitChangeSet
 }
 
 function Get-RepoRelativePath([string]$BaseDir, [string]$FullPath) {
@@ -182,61 +273,53 @@ function Invoke-SizeCheck {
     $hasBusinessChange = $false; $hasWorkflowChange = $false
     $hasHighRiskChange = $false; $hasDepOrCiChange = $false
 
-    if (Get-Command git -ErrorAction SilentlyContinue) {
-        $headRef = (& git rev-parse --verify HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $headRef) {
-            $headSha = ([string]$headRef).Trim()
-            $baseInfo = Get-GitDiffBase $headSha
-            $diffBase = $baseInfo.Base
-            $deltaLabel = $baseInfo.DeltaLabel
-            $testDeltaRef = $baseInfo.TestDeltaRef
-            $gitOpts = @('-c', 'core.quotepath=false', '-c', 'core.safecrlf=false')
-            $ins = 0; $del = 0; $newFiles = 0
-            $testIns = 0; $testDel = 0; $newTestFiles = 0
-            foreach ($line in @(& git @gitOpts diff --numstat --no-renames $diffBase)) {
-                $parts = $line -split "`t", 3
-                if ($parts.Count -ne 3) { continue }
-                $rel = $parts[2]
-                if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
-                if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
-                if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
-                if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
-                if ($parts[0] -match '^\d+$') {
-                    if (Test-ProdSourcePath $rel) {
-                        $ins += [int]$parts[0]; $del += [int]$parts[1]
-                        $null = $changedProdFiles.Add($rel)
-                    } elseif (Test-TestSourcePath $rel) {
-                        $testIns += [int]$parts[0]; $testDel += [int]$parts[1]
-                    }
-                }
-            }
-            foreach ($rel in @(& git @gitOpts diff --name-only --diff-filter=A $diffBase)) {
-                if (Test-ProdSourcePath $rel) { $newFiles++; $null = $changedProdFiles.Add($rel) }
-                elseif (Test-TestSourcePath $rel) { $newTestFiles++ }
-            }
-            foreach ($rel in @(& git @gitOpts ls-files --others --exclude-standard)) {
-                if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
-                if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
-                if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
-                if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
+    $changeSet = Get-GitChangeSet $BaseRef
+    if ($changeSet.Available) {
+        $ins = 0; $del = 0; $newFiles = 0
+        $testIns = 0; $testDel = 0; $newTestFiles = 0
+        foreach ($line in $changeSet.Numstat) {
+            $parts = $line -split "`t", 3
+            if ($parts.Count -ne 3) { continue }
+            $rel = $parts[2]
+            if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
+            if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
+            if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
+            if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
+            if ($parts[0] -match '^\d+$') {
                 if (Test-ProdSourcePath $rel) {
-                    $newFiles++
+                    $ins += [int]$parts[0]; $del += [int]$parts[1]
                     $null = $changedProdFiles.Add($rel)
-                    $ins += [System.IO.File]::ReadAllLines((Join-Path $repoRoot $rel)).Length
                 } elseif (Test-TestSourcePath $rel) {
-                    $newTestFiles++
-                    $testIns += [System.IO.File]::ReadAllLines((Join-Path $repoRoot $rel)).Length
+                    $testIns += [int]$parts[0]; $testDel += [int]$parts[1]
                 }
             }
-            $net = $ins - $del
-            $netText = if ($net -gt 0) { "+$net" } else { "$net" }
-            Write-Host "  ${deltaLabel}: +$ins / -$del (net $netText), touched prod files: $($changedProdFiles.Count), new files: $newFiles"
-
-            $testNet = $testIns - $testDel
-            $testNetText = if ($testNet -gt 0) { "+$testNet" } else { "$testNet" }
-            Write-Host "  Test delta vs ${testDeltaRef}: +$testIns / -$testDel (net $testNetText), new test files: $newTestFiles"
         }
-        $global:LASTEXITCODE = 0
+        foreach ($rel in $changeSet.Added) {
+            if (Test-ProdSourcePath $rel) { $newFiles++; $null = $changedProdFiles.Add($rel) }
+            elseif (Test-TestSourcePath $rel) { $newTestFiles++ }
+        }
+        foreach ($rel in $changeSet.Untracked) {
+            if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
+            if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
+            if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
+            if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
+            if (Test-ProdSourcePath $rel) {
+                $newFiles++
+                $null = $changedProdFiles.Add($rel)
+                $ins += [System.IO.File]::ReadAllLines((Join-Path $repoRoot $rel)).Length
+            } elseif (Test-TestSourcePath $rel) {
+                $newTestFiles++
+                $testIns += [System.IO.File]::ReadAllLines((Join-Path $repoRoot $rel)).Length
+            }
+        }
+        Write-Host "  Diff base: $($changeSet.BaseShort) ($($changeSet.DeltaLabel); includes working tree: yes)"
+        $net = $ins - $del
+        $netText = if ($net -gt 0) { "+$net" } else { "$net" }
+        Write-Host "  $($changeSet.DeltaLabel): +$ins / -$del (net $netText), touched prod files: $($changedProdFiles.Count), new files: $newFiles"
+
+        $testNet = $testIns - $testDel
+        $testNetText = if ($testNet -gt 0) { "+$testNet" } else { "$testNet" }
+        Write-Host "  Test delta vs $($changeSet.TestDeltaRef): +$testIns / -$testDel (net $testNetText), new test files: $newTestFiles"
     }
 
     $overWarn = @($files | Where-Object { $_.Lines -gt $warnLines -and $_.Lines -le $maxLines } | Sort-Object Lines -Descending)
@@ -478,16 +561,10 @@ function Get-LineNumberAt([string]$Text, [int]$Index) {
 . (Join-Path $PSScriptRoot 'check-arch.ps1')
 
 function Test-CargoManifestOrLockChanged {
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
-    $headRef = (& git rev-parse --verify HEAD 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $headRef) { return $false }
-    $headSha = ([string]$headRef).Trim()
-    $diffBase = (Get-GitDiffBase $headSha).Base
-    $changed = @(& git -c core.quotepath=false diff --name-only $diffBase 2>$null) +
-        @(& git -c core.quotepath=false ls-files --others --exclude-standard 2>$null)
-    $global:LASTEXITCODE = 0
-    foreach ($rel in $changed) {
-        if ($rel -and ($rel.Replace('\', '/') -match '(^|/)Cargo\.(toml|lock)$')) {
+    $changeSet = Get-GitChangeSet $BaseRef
+    if (-not $changeSet.Available) { return $false }
+    foreach ($rel in $changeSet.AllPaths) {
+        if ($rel -match '(^|/)Cargo\.(toml|lock)$') {
             return $true
         }
     }
@@ -496,6 +573,9 @@ function Test-CargoManifestOrLockChanged {
 
 Push-Location $repoRoot
 try {
+    if ($BaseRef -and $BaseRef.Trim()) {
+        $null = Get-GitChangeSet $BaseRef
+    }
     if ($Scope -in @('rust', 'desktop', 'size', 'all')) {
         Invoke-Step 'Check production source size (soft guideline ~600, hard limit <= 800 lines)' {
             Invoke-SizeCheck
