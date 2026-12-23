@@ -111,13 +111,12 @@ function Test-HighRiskPath([string]$RelPath) {
         ($p -match '^scripts/.+\.ps1$')
 }
 
-function New-DiffBaseInfo([string]$Sha, [string]$Label, [string]$TestRef, [bool]$IsAncestor) {
+function New-DiffBaseInfo([string]$Sha, [string]$Label, [string]$TestRef) {
     return [pscustomobject]@{
         Base         = $Sha
         BaseShort    = $Sha.Substring(0, [Math]::Min(12, $Sha.Length))
         DeltaLabel   = $Label
         TestDeltaRef = $TestRef
-        IsAncestor   = $IsAncestor
     }
 }
 
@@ -135,10 +134,10 @@ function Get-GitDiffBase([string]$HeadSha, [string]$ExplicitBaseRef, [bool]$UseD
 
         if ($UseDirectBase) {
             $label = if ($isAncestor) { "Explicit direct delta vs $trimmedExplicit" } else { "Non-ancestor direct delta vs $trimmedExplicit" }
-            return New-DiffBaseInfo $resolvedSha $label $trimmedExplicit $isAncestor
+            return New-DiffBaseInfo $resolvedSha $label $trimmedExplicit
         }
         if ($isAncestor) {
-            return New-DiffBaseInfo $resolvedSha "Explicit delta vs $trimmedExplicit" $trimmedExplicit $true
+            return New-DiffBaseInfo $resolvedSha "Explicit delta vs $trimmedExplicit" $trimmedExplicit
         }
         $mb = (& git merge-base $resolvedSha $HeadSha 2>$null)
         $hasMb = ($LASTEXITCODE -eq 0 -and $mb)
@@ -149,7 +148,7 @@ function Get-GitDiffBase([string]$HeadSha, [string]$ExplicitBaseRef, [bool]$UseD
         } else {
             "Non-ancestor direct delta vs $trimmedExplicit (no common ancestor)"
         }
-        return New-DiffBaseInfo $baseSha $label $trimmedExplicit $hasMb
+        return New-DiffBaseInfo $baseSha $label $trimmedExplicit
     }
 
     $candidates = [System.Collections.Generic.List[string]]::new()
@@ -172,7 +171,7 @@ function Get-GitDiffBase([string]$HeadSha, [string]$ExplicitBaseRef, [bool]$UseD
                 $foundMergeBase = $true
                 $mbSha = ([string]$mb).Trim()
                 if ($mbSha -cne $HeadSha) {
-                    return New-DiffBaseInfo $mbSha "Branch/unpushed delta vs $ref" $ref $true
+                    return New-DiffBaseInfo $mbSha "Branch/unpushed delta vs $ref" $ref
                 }
                 break
             }
@@ -182,12 +181,12 @@ function Get-GitDiffBase([string]$HeadSha, [string]$ExplicitBaseRef, [bool]$UseD
     if (-not $foundMergeBase) {
         $prev = (& git rev-parse --verify "${HeadSha}~1^{commit}" 2>$null)
         if ($LASTEXITCODE -eq 0 -and $prev) {
-            return New-DiffBaseInfo ([string]$prev).Trim() 'Fallback delta vs HEAD~1 (shallow/no base ref)' 'HEAD~1' $true
+            return New-DiffBaseInfo ([string]$prev).Trim() 'Fallback delta vs HEAD~1 (shallow/no base ref)' 'HEAD~1'
         }
     }
 
     $global:LASTEXITCODE = 0
-    return New-DiffBaseInfo $HeadSha 'Working-tree delta vs HEAD' 'HEAD' $true
+    return New-DiffBaseInfo $HeadSha 'Working-tree delta vs HEAD' 'HEAD'
 }
 
 $script:CachedGitChangeSet = $null
@@ -239,19 +238,13 @@ function Get-GitChangeSet([string]$ExplicitBaseRef) {
     $baseInfo = Get-GitDiffBase $headSha $ExplicitBaseRef $DirectBase.IsPresent
     $diffBase = $baseInfo.Base
     $gitOpts = @('-c', 'core.quotepath=false', '-c', 'core.safecrlf=false')
-    $numstat = if ($includesWorkingTree) {
-        @(& git @gitOpts diff --numstat --no-renames $diffBase)
-    } else {
-        @(& git @gitOpts diff --numstat --no-renames $diffBase $headSha)
-    }
+    $diffRefs = @($diffBase)
+    if (-not $includesWorkingTree) { $diffRefs += $headSha }
+    $numstat = @(& git @gitOpts diff --numstat --no-renames @diffRefs)
     if ($LASTEXITCODE -ne 0) {
         throw "git diff --numstat failed against base '$diffBase'."
     }
-    $added = if ($includesWorkingTree) {
-        @(& git @gitOpts diff --name-only --no-renames --diff-filter=A $diffBase)
-    } else {
-        @(& git @gitOpts diff --name-only --no-renames --diff-filter=A $diffBase $headSha)
-    }
+    $added = @(& git @gitOpts diff --name-only --no-renames --diff-filter=A @diffRefs)
     if ($LASTEXITCODE -ne 0) {
         throw "git diff --diff-filter=A failed against base '$diffBase'."
     }
@@ -277,13 +270,10 @@ function Get-GitChangeSet([string]$ExplicitBaseRef) {
         Available           = $true
         Unknown             = $false
         Reason              = ''
-        Base                = $diffBase
         BaseShort           = $baseInfo.BaseShort
-        Head                = $headSha
         HeadShort           = $headShort
         DeltaLabel          = $baseInfo.DeltaLabel
         TestDeltaRef        = $baseInfo.TestDeltaRef
-        IsAncestor          = $baseInfo.IsAncestor
         IncludesWorkingTree = $includesWorkingTree
         Numstat             = $numstat
         Added               = $added
@@ -344,14 +334,16 @@ function Invoke-SizeCheck {
     if ($changeSet.Available) {
         $ins = 0; $del = 0; $newFiles = 0
         $testIns = 0; $testDel = 0; $newTestFiles = 0
-        foreach ($line in $changeSet.Numstat) {
-            $parts = $line -split "`t", 3
-            if ($parts.Count -ne 3) { continue }
-            $rel = $parts[2]
+        foreach ($rel in $changeSet.AllPaths) {
             if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
             if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
             if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
             if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
+        }
+        foreach ($line in $changeSet.Numstat) {
+            $parts = $line -split "`t", 3
+            if ($parts.Count -ne 3) { continue }
+            $rel = $parts[2]
             if ($parts[0] -match '^\d+$') {
                 if (Test-ProdSourcePath $rel) {
                     $ins += [int]$parts[0]; $del += [int]$parts[1]
@@ -366,10 +358,6 @@ function Invoke-SizeCheck {
             elseif (Test-TestSourcePath $rel) { $newTestFiles++ }
         }
         foreach ($rel in $changeSet.Untracked) {
-            if (Test-BusinessPath $rel) { $hasBusinessChange = $true }
-            if (Test-WorkflowPath $rel) { $hasWorkflowChange = $true }
-            if (Test-HighRiskPath $rel) { $hasHighRiskChange = $true }
-            if (Test-DepOrCiPath $rel) { $hasDepOrCiChange = $true }
             if (Test-ProdSourcePath $rel) {
                 $newFiles++
                 $null = $changedProdFiles.Add($rel)
