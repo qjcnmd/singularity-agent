@@ -274,10 +274,13 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
     ];
     let segments = segment_activity_group(&mixed);
     assert_eq!(segments.len(), 4);
+    fn image_ids(imgs: &[ImageAttachment]) -> Vec<&str> {
+        imgs.iter().map(|img| img.id.as_str()).collect()
+    }
     match &segments[0] {
         ActivityGroupSegment::Images { run_key, images } => {
             assert_eq!(run_key, "img-run:r1");
-            assert_eq!(images.len(), 2);
+            assert_eq!(image_ids(images), vec!["i1", "i2"]);
         }
         ActivityGroupSegment::Row(_) => panic!("expected merged image run at segment 0"),
     }
@@ -285,7 +288,7 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
     match &segments[2] {
         ActivityGroupSegment::Images { run_key, images } => {
             assert_eq!(run_key, "img-run:r9");
-            assert_eq!(images.len(), 1);
+            assert_eq!(image_ids(images), vec!["i9"]);
         }
         ActivityGroupSegment::Row(_) => panic!("expected standalone image run at segment 2"),
     }

@@ -42,6 +42,8 @@ fn find_model_icon_matches_known_ids_case_insensitively() {
         assert_eq!(lookup.id, spec.id);
         assert_eq!(lookup.label, spec.label);
     }
+    assert_eq!(find_model_icon("deepseek").map(|s| s.id), Some("deepseek"));
+    assert_eq!(find_model_icon("  Gemini ").map(|s| s.id), Some("gemini"));
     assert!(find_model_icon("").is_none());
     assert!(find_model_icon("   ").is_none());
     assert!(find_model_icon("unknown").is_none());
