@@ -22,9 +22,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use protocol::{
-    ContextModule, McpServerState, ModelSelection, SessionPhase, SessionReadResult, SessionSearchHit,
-    StreamEnvelope, StreamEvent, TextDocument, ThreadSummary, TurnEvent, UserQuestionAnswer,
-    VisibleBackgroundTask, Workspace,
+    ContextModule, HistoryItem, McpServerState, ModelSelection, SessionPhase, SessionReadResult,
+    SessionSearchHit, StreamEnvelope, StreamEvent, TextDocument, ThreadSummary, TurnEvent,
+    UserQuestionAnswer, VisibleBackgroundTask, Workspace,
 };
 
 use crate::bridge::Bridge;
@@ -556,18 +556,25 @@ impl AppStore {
             .sync
             .session
             .as_ref()
-            .and_then(|session| timeline::continuing_text(&mut self.cached_timeline, session, &frame));
+            .and_then(|session| timeline::continuing_item(&mut self.cached_timeline, session, &frame));
         let outcome = reduce_stream(&mut self.sync, frame);
-        // Only mirror accepted text. The animation revision tracks row and status changes.
+        // Only mirror accepted updates that preserve row grouping and status.
         if outcome.timeline_dirty
             && let Some(cached) = tail
             && let Some(session) = &self.sync.session
             && session.runtime.failure.is_none()
-            && let Some(
-                protocol::HistoryItem::Message { text, .. } | protocol::HistoryItem::Thinking { text, .. },
-            ) = session.facts.last().and_then(|turn| turn.items.last())
+            && let Some(current) = session.facts.last().and_then(|turn| turn.items.last())
         {
-            cached.push_str(&text[cached.len()..]);
+            match (cached, current) {
+                (HistoryItem::Message { text, .. }, HistoryItem::Message { text: source, .. })
+                | (HistoryItem::Thinking { text, .. }, HistoryItem::Thinking { text: source, .. }) => {
+                    text.push_str(&source[text.len()..]);
+                }
+                (HistoryItem::Tool { result, .. }, HistoryItem::Tool { result: source, .. }) => {
+                    result.clone_from(source);
+                }
+                _ => unreachable!("continuing items keep their kind"),
+            }
             // Different background tasks may be running even when their count is unchanged.
             if !self.active_background_tasks().is_empty() {
                 self.timeline_revision = self.timeline_revision.wrapping_add(1);

@@ -83,17 +83,13 @@ pub(super) fn tool_card_view<S: 'static>(
             .as_object()
             .and_then(|o| o.get("task_action"))
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false) && v.as_str() != Some(""));
-    let shown = tool_display(
-        name,
-        status,
-        args,
-        result,
-        if tracks_live && !is_task_action {
-            tasks
-        } else {
-            &[]
-        },
-    );
+    // Only live background tasks can override a saved result. Borrow ordinary tool
+    // output, including images and file contents, even when the card is expanded.
+    let has_background_id = result.is_some_and(|r| r.background_task_id.is_some());
+    let live = (has_background_id && tracks_live && !is_task_action && !tasks.is_empty())
+        .then(|| tool_display(name, status, args, result, tasks));
+    let status = live.as_ref().map_or(status, |view| view.status);
+    let shown = live.as_ref().and_then(|view| view.result.as_ref()).or(result);
     let argument = tool_argument(name, args);
     let file_path = spec
         .is_some_and(|s| s.file_arg)
@@ -111,33 +107,28 @@ pub(super) fn tool_card_view<S: 'static>(
         |fp| display_path(fp, cwd, user_home),
     );
     if spec.is_some_and(|s| s.openable_file)
-        && let Some(range) = read_line_range_suffix(args, shown.result.as_ref())
+        && let Some(range) = read_line_range_suffix(args, shown)
     {
         summary.push_str(&range);
     }
-    let duration = shown
-        .result
-        .as_ref()
-        .and_then(|r| r.duration_ms)
-        .filter(|&ms| ms >= 1_000)
-        .map(format_turn_duration);
+    let duration = shown.and_then(|r| r.duration_ms).filter(|&ms| ms >= 1_000).map(format_turn_duration);
     let is_bash = spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Command))
         && !is_task_action
         && argument.is_some();
     let inline_diff = spec
         .is_some_and(|s| s.diff_output)
-        .then_some(shown.result.as_ref())
+        .then_some(shown)
         .flatten()
-        .filter(|r| shown.status == ToolStatus::Completed && !r.is_error)
+        .filter(|r| status == ToolStatus::Completed && !r.is_error)
         .and_then(|r| r.diff_stats);
 
-    let is_running = shown.status == ToolStatus::Running;
-    let is_failed = shown.status == ToolStatus::Failed;
+    let is_running = status == ToolStatus::Running;
+    let is_failed = status == ToolStatus::Failed;
     let has_images = result.is_some_and(|r| !r.images.is_empty());
     let direct_open_path = if spec.is_some_and(|s| s.openable_file)
         && !is_failed
         && !has_images
-        && (is_running || shown.result.as_ref().is_some_and(|r| r.read_source.is_some()))
+        && (is_running || shown.is_some_and(|r| r.read_source.is_some()))
     {
         file_path.map(str::to_owned)
     } else {
@@ -146,11 +137,7 @@ pub(super) fn tool_card_view<S: 'static>(
     let is_empty_question = spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Question))
         && !is_failed
         && (is_running
-            || shown
-                .result
-                .as_ref()
-                .and_then(|r| parse_question_answers(&r.output))
-                .is_some_and(|a| a.is_empty()));
+            || shown.and_then(|r| parse_question_answers(&r.output)).is_some_and(|a| a.is_empty()));
     let can_expand = direct_open_path.is_none() && !is_empty_question;
     let interactive = direct_open_path.is_some() || can_expand;
     let expanded = can_expand && expanded;
@@ -187,7 +174,7 @@ pub(super) fn tool_card_view<S: 'static>(
             Cursor::Default
         })
         .focusable(interactive)
-        .label(format!("{title}，{}", tool_status_text(shown.status)))
+        .label(format!("{title}，{}", tool_status_text(status)))
         .center_y()
         .on_hover_change(move |s: &mut S, over, _| {
             cb_h(s, ConversationAction::HoverStep { key: kh.clone(), over });
@@ -231,7 +218,7 @@ pub(super) fn tool_card_view<S: 'static>(
     }
 
     let is_diff =
-        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && shown.status == ToolStatus::Completed;
+        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && status == ToolStatus::Completed;
     let body_el = if expanded {
         let images = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty());
         let mut body = col()
@@ -253,9 +240,9 @@ pub(super) fn tool_card_view<S: 'static>(
         let output_el = render_tool_output(
             item_key,
             spec,
-            shown.status,
+            status,
             args,
-            shown.result.as_ref(),
+            shown,
             file_path,
             is_bash.then_some(argument.as_deref()).flatten(),
             duration.as_deref(),

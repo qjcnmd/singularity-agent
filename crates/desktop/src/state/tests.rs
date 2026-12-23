@@ -618,6 +618,23 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     let session = store.sync.session.as_ref().unwrap();
     assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
 
+    let apply = |store: &mut AppStore, event| {
+        let is_delta = matches!(event, TurnEvent::TextDelta { .. });
+        store.apply_stream_frame(StreamEnvelope {
+            revision: store.sync.revision + 1,
+            event: StreamEvent::TurnEvent {
+                session_id: TEST_SESSION_ID.into(),
+                payload: Box::new(TurnEventEnvelope {
+                    turn_id: Some("t-cache".into()),
+                    phase: SessionPhase::Running,
+                    event,
+                }),
+            },
+        });
+        assert_eq!(store.flush_pending_delta(), is_delta);
+        let session = store.sync.session.as_ref().unwrap();
+        assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)));
+    };
     for (id, thinking, delta) in [
         ("a", true, "想"),
         ("a", true, "法"),
@@ -628,24 +645,45 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         ("c", false, "案"),
         ("a", true, "补充"),
     ] {
-        store.apply_stream_frame(StreamEnvelope {
-            revision: store.sync.revision + 1,
-            event: StreamEvent::TurnEvent {
-                session_id: TEST_SESSION_ID.into(),
-                payload: Box::new(TurnEventEnvelope {
-                    turn_id: Some("t-cache".into()),
-                    phase: SessionPhase::Running,
-                    event: TurnEvent::TextDelta {
-                        item_id: id.into(),
-                        thinking,
-                        delta: delta.into(),
-                    },
-                }),
+        apply(
+            &mut store,
+            TurnEvent::TextDelta {
+                item_id: id.into(),
+                thinking,
+                delta: delta.into(),
             },
-        });
-        assert!(store.flush_pending_delta());
-        let session = store.sync.session.as_ref().unwrap();
-        assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)));
+        );
+    }
+    let session = store.sync.session.as_mut().unwrap();
+    session.runtime.pending_messages.push(protocol::PendingUserMessage {
+        item_id: "queued".into(),
+        text: "稍后发送".into(),
+        images: vec![],
+        files: vec![],
+        annotations: vec![],
+        skills: vec![],
+    });
+    store.refresh_timeline_cache();
+    apply(
+        &mut store,
+        TurnEvent::ItemUpdated {
+            item: HistoryItem::Tool {
+                id: "cmd".into(),
+                status: ToolStatus::Running,
+                name: "bash".into(),
+                args: json!({"command": "echo test"}),
+                result: None,
+            },
+        },
+    );
+    for output in ["first", "second"] {
+        apply(
+            &mut store,
+            TurnEvent::ToolOutput {
+                item_id: "cmd".into(),
+                output: output.into(),
+            },
+        );
     }
 
     store.new_task(Some(TEST_WORKSPACE_ROOT.into()), None);

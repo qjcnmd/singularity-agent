@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use protocol::{
     HistoryItem, HistoryMessageRole, SessionModelUsage, SessionOperation, SessionRuntime, ThreadTurn,
-    ToolStatus, TurnStatus,
+    ToolStatus, TurnEvent, TurnStatus,
 };
 
 use crate::state::copy::{
@@ -132,27 +132,32 @@ impl RawContent {
 
 // Only a continuation of the visible running tail preserves row keys, grouping and activity.
 // A new item, a hidden blank message or merged thinking must go through build_timeline.
-pub(super) fn continuing_text<'a>(
+pub(super) fn continuing_item<'a>(
     rows: &'a mut [TimelineRow],
     session: &super::execution::SessionView,
     frame: &protocol::StreamEnvelope,
-) -> Option<&'a mut String> {
+) -> Option<&'a mut HistoryItem> {
     let protocol::StreamEvent::TurnEvent { payload, .. } = &frame.event else {
         return None;
     };
-    let protocol::TurnEvent::TextDelta { item_id, thinking, .. } = &payload.event else {
+    let (TurnEvent::TextDelta { item_id, .. } | TurnEvent::ToolOutput { item_id, .. }) = &payload.event
+    else {
         return None;
     };
     let turn = session.facts.last()?;
     if session.runtime.failure.is_some()
-        || !session.runtime.pending_messages.is_empty()
         || turn.status != TurnStatus::Running
         || payload.turn_id.as_ref().is_some_and(|id| id != &turn.turn_id)
     {
         return None;
     }
     let current = turn.items.last()?;
-    let cached = match &mut rows.last_mut()?.item {
+    // Queued user messages sit after the active turn and survive both events.
+    let tail = rows.iter_mut().rev().find(|row| {
+        !matches!(&row.item, TimelineItem::History(item)
+            if !row.stable && matches!(item.as_ref(), HistoryItem::Message { role: HistoryMessageRole::User, .. }))
+    })?;
+    let cached = match &mut tail.item {
         TimelineItem::History(item) => item,
         TimelineItem::ActivityGroup { rows } => {
             let ActivityRowItem::History(item) = &mut rows.last_mut()?.item else {
@@ -165,9 +170,9 @@ pub(super) fn continuing_text<'a>(
     if current.id() != item_id || cached.id() != item_id {
         return None;
     }
-    match (thinking, current, cached.as_mut()) {
+    match (&payload.event, current, cached.as_ref()) {
         (
-            false,
+            TurnEvent::TextDelta { thinking: false, .. },
             HistoryItem::Message {
                 status: TurnStatus::Running,
                 role: HistoryMessageRole::Assistant,
@@ -177,14 +182,19 @@ pub(super) fn continuing_text<'a>(
             HistoryItem::Message { text, .. },
         )
         | (
-            true,
+            TurnEvent::TextDelta { thinking: true, .. },
             HistoryItem::Thinking {
                 status: TurnStatus::Running,
                 text: original,
                 ..
             },
             HistoryItem::Thinking { text, .. },
-        ) => (text.len() == original.len()).then_some(text),
+        ) if text.len() == original.len() => Some(cached),
+        (
+            TurnEvent::ToolOutput { .. },
+            HistoryItem::Tool { status: ToolStatus::Running, .. },
+            HistoryItem::Tool { .. },
+        ) => Some(cached),
         _ => None,
     }
 }
