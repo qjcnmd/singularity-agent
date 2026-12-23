@@ -158,6 +158,14 @@ fn thinking_tail_preview_matches_full_whitespace_collapse_tail() {
     let second = tick("分析  next");
     assert!(first > second && second > 0.0);
     assert_eq!(tick("重试"), 0.0);
+    let suffix = "流".repeat(36);
+    let width = rune::text::measure(&suffix, &[], rune::TextStyle::new(14.0, 400.0), None).0;
+    let burst = format!("重试{suffix}");
+    assert!(tick(&burst) > width * 0.9);
+    for _ in 0..60 {
+        tick(&burst);
+    }
+    assert_eq!(tick(&burst), 0.0);
 }
 
 #[test]

@@ -53,7 +53,9 @@ impl ThinkingFlow {
             // Measure only the new suffix, including the collapsed space between chunks.
             let suffix = thinking_tail_preview(&text[self.seen_bytes..], 400);
             let width = rune::text::measure(&suffix, &[], TextStyle::new(size, 400.0), None).0;
-            self.pending = (self.pending + width).min(size * 16.0);
+            // Allow several chunks to queue without snapping. Bound catch-up for bulk
+            // snapshots so the 400-character tail still has visible text.
+            self.pending = (self.pending + width).min(size * 96.0);
             self.seen_bytes = text.len();
         }
         self.advance(dt);
@@ -61,7 +63,7 @@ impl ThinkingFlow {
 
     // Critically damped follow. Keep velocity across chunks and settle without overshoot.
     fn advance(&mut self, dt: f32) {
-        let rate = 36.0;
+        let rate = 16.0;
         let decay = (-rate * dt).exp();
         let change = (rate * self.pending - self.speed) * dt;
         self.pending = (self.pending + change) * decay;
