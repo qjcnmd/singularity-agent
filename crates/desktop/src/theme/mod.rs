@@ -371,6 +371,10 @@ pub struct ThemeTokens {
     pub meta_font_size: f32,
 }
 
+pub(crate) fn block_font_size(message_font_size: f32) -> f32 {
+    (message_font_size - 1.0).max(12.0)
+}
+
 impl ThemeTokens {
     pub fn new(dark: bool, accent: AccentId) -> Self {
         Self::with_font_size(dark, accent, FONT_SIZE_MESSAGE)
@@ -405,8 +409,8 @@ impl ThemeTokens {
             message_ink,
             ink_soft: pick("#4c4e56", "#a1a1aa"),
             ink_faint: pick("#6e7078", "#7c7c87"),
-            step_done: pick("#5c5e66", "#a4a7b2"),
-            step_faint: pick("#686b74", "#848894"),
+            step_done: pick("#72747c", "#9497a1"),
+            step_faint: pick("#757780", "#888c98"),
             step_gleam: pick("#babec8", "#d2d5de"),
             ink_on_accent: accent.ink(),
             line: pick_a(Color::BLACK.alpha(0.065), Color::WHITE.alpha(0.075)),
@@ -452,7 +456,7 @@ impl ThemeTokens {
                 ThemeShadows::light()
             },
             message_font_size: msg,
-            block_font_size: (msg - 1.0).max(12.0),
+            block_font_size: block_font_size(msg),
             meta_font_size: (msg - 2.0).max(11.0),
         };
         base.with_accent(accent)

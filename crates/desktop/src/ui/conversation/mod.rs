@@ -5,6 +5,7 @@ pub(crate) mod question;
 mod rows;
 #[cfg(test)]
 mod tests;
+mod thinking;
 mod tool_cards;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,6 +92,7 @@ pub struct ConversationUi {
     pub last_question_step: Option<(String, usize)>,
     pub pending_scroll_save: Option<(String, f32)>,
     pub pending_scroll_restore_y: Option<f32>,
+    thinking_flow: thinking::ThinkingFlow,
     pub step_decode_clock: f32,
     pub step_first_seen: BTreeMap<String, f32>,
 }
@@ -130,6 +132,7 @@ impl Default for ConversationUi {
             last_question_step: None,
             pending_scroll_save: None,
             pending_scroll_restore_y: None,
+            thinking_flow: thinking::ThinkingFlow::default(),
             step_decode_clock: 0.0,
             step_first_seen: BTreeMap::new(),
         }
@@ -264,6 +267,15 @@ impl ConversationUi {
                     ActivityRowItem::Terminal { .. } => false,
                 })
             });
+        }
+        if rm || session_changed || !self.cached_has_running_activity {
+            self.thinking_flow = thinking::ThinkingFlow::default();
+        } else {
+            self.thinking_flow.tick(
+                store.active_timeline(),
+                dt_f32,
+                crate::theme::block_font_size(store.prefs.message_font_size),
+            );
         }
         let has_active_decode = !rm
             && self

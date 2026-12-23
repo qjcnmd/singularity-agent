@@ -17,6 +17,7 @@ use super::cards::{
 };
 use super::tool_cards::{attached_images_view, read_line_range_suffix, tool_card_view};
 
+use super::thinking::thinking_tail_preview;
 use super::{ConvCb, ConvCtx, ConversationAction};
 
 struct LiveHeaderMirror {
@@ -24,7 +25,7 @@ struct LiveHeaderMirror {
     icon_el: El,
     title: String,
     preview: Option<String>,
-    ticker: bool,
+    ticker: Option<f32>,
 }
 
 fn latest_running_header_mirror<S: 'static>(
@@ -76,7 +77,7 @@ fn latest_running_header_mirror<S: 'static>(
                 ),
                 title: "思考中".to_owned(),
                 preview,
-                ticker: true,
+                ticker: Some(ctx.ui.thinking_flow.offset(source_key)),
             })
         }
         HistoryItem::CompactionResult { .. } | HistoryItem::Compaction { .. } => Some(LiveHeaderMirror {
@@ -84,7 +85,7 @@ fn latest_running_header_mirror<S: 'static>(
             icon_el: render_activity_icon(ActivityIcon::Compaction, 14.5, icon_color, anim_running, time_sec),
             title: COMPACTION_RUNNING.to_owned(),
             preview: None,
-            ticker: false,
+            ticker: None,
         }),
         HistoryItem::Tool { name, args, result, .. } => {
             let spec = get_tool_spec(name);
@@ -116,7 +117,7 @@ fn latest_running_header_mirror<S: 'static>(
                 icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
                 title,
                 preview: (!summary.is_empty()).then_some(summary),
-                ticker: false,
+                ticker: None,
             })
         }
         HistoryItem::Message { .. } => None,
@@ -307,7 +308,7 @@ pub(super) fn render_activity_group<S: 'static>(
         let r = render_step_texts(
             &summary.label,
             None,
-            false,
+            None,
             None,
             is_running,
             h_verb_c,
@@ -515,7 +516,7 @@ pub(super) struct DisclosureArgs<'a> {
     in_group: bool,
     hovered: bool,
     running: bool,
-    ticker: bool,
+    ticker: Option<f32>,
     time_sec: f32,
     body: Option<El>,
 }
@@ -619,32 +620,6 @@ pub(super) fn disclosure_block<S: 'static>(
     block
 }
 
-pub(super) fn thinking_tail_preview(trimmed: &str, max_chars: usize) -> String {
-    if trimmed.is_empty() || max_chars == 0 {
-        return String::new();
-    }
-    let mut rev_chars = Vec::with_capacity(max_chars.min(trimmed.len()));
-    let mut in_ws = false;
-    for ch in trimmed.chars().rev() {
-        if ch.is_whitespace() {
-            if !in_ws && !rev_chars.is_empty() {
-                rev_chars.push(' ');
-                in_ws = true;
-                if rev_chars.len() >= max_chars {
-                    break;
-                }
-            }
-        } else {
-            in_ws = false;
-            rev_chars.push(ch);
-            if rev_chars.len() >= max_chars {
-                break;
-            }
-        }
-    }
-    rev_chars.into_iter().rev().collect()
-}
-
 pub(super) fn render_thinking_row<S: 'static>(
     item_key: &str,
     status: TurnStatus,
@@ -701,7 +676,7 @@ pub(super) fn render_thinking_row<S: 'static>(
             in_group,
             hovered,
             running,
-            ticker: running && !expanded,
+            ticker: (running && !expanded).then(|| ui.thinking_flow.offset(item_key)),
             time_sec: ui.anim_time_sec,
             body,
         },
@@ -761,7 +736,7 @@ pub(super) fn render_compaction_row<S: 'static>(
             in_group,
             hovered,
             running,
-            ticker: false,
+            ticker: None,
             time_sec: ui.anim_time_sec,
             body,
         },

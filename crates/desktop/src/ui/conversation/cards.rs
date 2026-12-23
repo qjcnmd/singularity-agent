@@ -172,7 +172,7 @@ pub(super) struct StepTextsRender {
 pub(super) fn render_step_texts(
     title: &str,
     preview: Option<&str>,
-    ticker: bool,
+    ticker: Option<f32>,
     age_sec: Option<f32>,
     running: bool,
     verb_c: Color,
@@ -182,7 +182,22 @@ pub(super) fn render_step_texts(
     time_sec: f32,
     reduced_motion: bool,
 ) -> StepTextsRender {
-    let preview_active = if ticker {
+    let ticker_text = |p: &str, pending: f32| {
+        let line = txt(p, font_size, 400.0, arg_c);
+        if reduced_motion {
+            return line.truncate_head();
+        }
+        // Hide the pending suffix past the right edge. Once full, the line moves left
+        // continuously instead of dropping a whole glyph at each head truncation.
+        row()
+            .max_w_full()
+            .shrink_by(1.0)
+            .min_w(0.0)
+            .justify_end()
+            .clip_rounded(0.0)
+            .child(line.shrink_by(0.0).mr(-pending))
+    };
+    let preview_active = if ticker.is_some() {
         None
     } else {
         preview.filter(|s| !s.is_empty())
@@ -203,8 +218,11 @@ pub(super) fn render_step_texts(
         )
         .shrink_by(0.0);
         let preview_el = preview.filter(|s| !s.is_empty()).map(|p| {
-            let t = txt(p, font_size, 400.0, arg_c);
-            if ticker { t.truncate_head() } else { t.truncate() }
+            if let Some(pending) = ticker {
+                ticker_text(p, pending)
+            } else {
+                txt(p, font_size, 400.0, arg_c).truncate()
+            }
         });
         return StepTextsRender { title_el, preview_el, icon_opacity: 1.0 };
     };
@@ -217,8 +235,8 @@ pub(super) fn render_step_texts(
             .shrink_by(0.0);
 
     let preview_el = preview.filter(|s| !s.is_empty()).map(|p| {
-        if ticker {
-            txt(p, font_size, 400.0, arg_c).truncate_head().opacity(u_title)
+        if let Some(pending) = ticker {
+            ticker_text(p, pending).opacity(u_title)
         } else {
             let u_prev = ((u - split) / (1.0 - split).max(0.01)).clamp(0.0, 1.0);
             let display = if u_prev > 0.001 && u_prev < 0.999 {

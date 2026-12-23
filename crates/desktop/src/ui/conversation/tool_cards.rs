@@ -160,7 +160,7 @@ pub(super) fn tool_card_view<S: 'static>(
     let rendered = render_step_texts(
         title,
         (!summary.is_empty()).then_some(summary.as_str()),
-        false,
+        None,
         age,
         is_running,
         verb_c,

@@ -135,7 +135,7 @@ fn typing_breathe_frame_matches_keyframes_and_staggers() {
 
 #[test]
 fn thinking_tail_preview_matches_full_whitespace_collapse_tail() {
-    use super::activity::thinking_tail_preview;
+    use super::thinking::thinking_tail_preview;
     for raw in [
         "",
         "hello   world\n\t你好  世界",
@@ -147,6 +147,17 @@ fn thinking_tail_preview_matches_full_whitespace_collapse_tail() {
             expected_full.chars().skip(expected_full.chars().count().saturating_sub(400)).collect();
         assert_eq!(thinking_tail_preview(trimmed, 400), expected);
     }
+
+    let mut flow = super::thinking::ThinkingFlow::default();
+    let mut tick = |text: &str| {
+        flow.follow("step", text, 0.016, 14.0);
+        flow.offset("step")
+    };
+    assert_eq!(tick("分析"), 0.0);
+    let first = tick("分析  next");
+    let second = tick("分析  next");
+    assert!(first > second && second > 0.0);
+    assert_eq!(tick("重试"), 0.0);
 }
 
 #[test]
