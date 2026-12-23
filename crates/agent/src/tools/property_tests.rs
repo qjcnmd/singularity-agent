@@ -342,25 +342,18 @@ proptest! {
         unicode in any::<bool>(),
     ) {
         let text = segments.concat();
-        let (norm, byte_start, byte_end) = edit::normalize_with_map(&text, unicode);
-        prop_assert_eq!(byte_start.len(), norm.len() + 1);
-        prop_assert_eq!(byte_end.len(), norm.len() + 1);
-        for &pos in &byte_start {
-            prop_assert!(pos <= text.len() && text.is_char_boundary(pos), "invalid byte_start {pos}");
-        }
-        for &pos in &byte_end {
-            prop_assert!(pos <= text.len() && text.is_char_boundary(pos), "invalid byte_end {pos}");
-        }
-        for win in byte_start.windows(2) {
-            prop_assert!(win[0] <= win[1], "byte_start not monotonic: {} > {}", win[0], win[1]);
-        }
-        for win in byte_end.windows(2) {
-            prop_assert!(win[0] <= win[1], "byte_end not monotonic: {} > {}", win[0], win[1]);
-        }
-        for (idx, ch) in norm.char_indices() {
-            let next = idx + ch.len_utf8();
-            prop_assert!(byte_start[idx] < byte_end[next]);
-            let _ = &text[byte_start[idx]..byte_end[next]];
+        let mapped = edit::normalize_with_map(&text, unicode);
+        prop_assert_eq!(mapped.source_offset(mapped.norm.len()), text.len());
+        for (idx, ch) in mapped.norm.char_indices() {
+            let start = mapped.source_offset(idx);
+            let end = mapped.source_offset(idx + ch.len_utf8());
+            prop_assert!(start < end && text.is_char_boundary(start) && text.is_char_boundary(end));
+            let original = &text[start..end];
+            if ch == '\n' {
+                prop_assert!(original.starts_with('\n'));
+            } else {
+                prop_assert!(!original.contains('\n'));
+            }
         }
     }
 

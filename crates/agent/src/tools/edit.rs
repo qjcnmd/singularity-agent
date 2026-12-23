@@ -298,10 +298,17 @@ fn ambiguous_error(index: usize, path: &str, mode_label: Option<&str>) -> String
     format!("edits[{index}].old_text matches more than once in {path}{mode}; add surrounding lines.")
 }
 
-struct NormalizedView {
-    norm: String,
-    byte_start: Vec<usize>,
-    byte_end: Vec<usize>,
+pub(super) struct NormalizedView {
+    pub(super) norm: String,
+    // Only trimming or shortening a Unicode character changes the byte offset.
+    shifts: Vec<(usize, usize)>,
+}
+
+impl NormalizedView {
+    pub(super) fn source_offset(&self, offset: usize) -> usize {
+        let count = self.shifts.partition_point(|&(at, _)| at <= offset);
+        offset + self.shifts[..count].last().map_or(0, |&(_, removed)| removed)
+    }
 }
 
 #[derive(Default)]
@@ -318,10 +325,7 @@ impl MatchCache<'_> {
         } else {
             &mut self.norm_ws
         };
-        slot.get_or_insert_with(|| {
-            let (norm, byte_start, byte_end) = normalize_with_map(view, unicode);
-            NormalizedView { norm, byte_start, byte_end }
-        })
+        slot.get_or_insert_with(|| normalize_with_map(view, unicode))
     }
 }
 
@@ -374,7 +378,7 @@ fn find_matches<'a>(
         (true, "normalizing Unicode punctuation/spaces"),
     ] {
         let normalized = cache.normalized(view, unicode);
-        let plans = find_normalized_matches(view, normalized, &target, unicode, label)?;
+        let plans = find_normalized_matches(normalized, &target, unicode, label)?;
         if !plans.is_empty() {
             return Ok(plans);
         }
@@ -388,14 +392,13 @@ fn find_matches<'a>(
 }
 
 fn find_normalized_matches(
-    view: &str,
     normalized: &NormalizedView,
     target: &EditTarget<'_>,
     unicode: bool,
     mode_label: &str,
 ) -> Result<Vec<MatchPlan>, String> {
     let EditTarget { old, replace_all, index, path } = *target;
-    let (norm_old, _, _) = normalize_with_map(old, unicode);
+    let norm_old = normalize_with_map(old, unicode).norm;
     if !norm_old.chars().any(|ch| !ch.is_whitespace()) {
         return Ok(Vec::new());
     }
@@ -405,8 +408,7 @@ fn find_normalized_matches(
             .next()
             .and_then(|segment| segment.chars().next_back())
             .is_some_and(|ch| matches!(normalize_char(ch, unicode), ' ' | '\t'));
-    let (norm_view, byte_start, byte_end) =
-        (normalized.norm.as_str(), &normalized.byte_start, &normalized.byte_end);
+    let norm_view = &normalized.norm;
     let mut matched = Vec::new();
     let mut offset = 0usize;
     while let Some(rel) = norm_view[offset..].find(&norm_old) {
@@ -420,16 +422,9 @@ fn find_normalized_matches(
         if !replace_all && !matched.is_empty() {
             return Err(ambiguous_error(index, path, Some(mode_label)));
         }
-        let orig_end = if ne == norm_view.len() {
-            view.len()
-        } else if norm_view.as_bytes()[ne] == b'\n' {
-            byte_start[ne]
-        } else {
-            byte_end[ne]
-        };
         matched.push(MatchPlan {
-            start: byte_start[ns],
-            end: orig_end,
+            start: normalized.source_offset(ns),
+            end: normalized.source_offset(ne),
             reindent: None,
             fuzzy: true,
         });
@@ -470,32 +465,35 @@ fn trimmed_norm_end(segment: &str, unicode: bool) -> usize {
     trimmed_end
 }
 
-pub(super) fn normalize_with_map(text: &str, unicode: bool) -> (String, Vec<usize>, Vec<usize>) {
+pub(super) fn normalize_with_map(text: &str, unicode: bool) -> NormalizedView {
     let mut norm = String::with_capacity(text.len());
-    let mut byte_start = Vec::with_capacity(text.len() + 1);
-    let mut byte_end = Vec::with_capacity(text.len() + 1);
-    byte_end.push(0);
+    let mut shifts = Vec::new();
     let mut line_start = 0usize;
     for segment in text.split('\n') {
         let trimmed_end = trimmed_norm_end(segment, unicode);
-        for (rel, ch) in segment[..trimmed_end].char_indices() {
-            let (orig_s, orig_e, prev) = (line_start + rel, line_start + rel + ch.len_utf8(), norm.len());
-            norm.push(normalize_char(ch, unicode));
-            for _ in prev..norm.len() {
-                byte_start.push(orig_s);
-                byte_end.push(orig_e);
+        let trimmed = &segment[..trimmed_end];
+        if unicode && !trimmed.is_ascii() {
+            for (rel, ch) in trimmed.char_indices() {
+                let mapped = normalize_char(ch, true);
+                norm.push(mapped);
+                if mapped.len_utf8() != ch.len_utf8() {
+                    shifts.push((norm.len(), line_start + rel + ch.len_utf8() - norm.len()));
+                }
             }
+        } else {
+            norm.push_str(trimmed);
         }
         let nl_pos = line_start + segment.len();
+        // A match ending at a newline or EOF consumes the line's trailing spaces.
+        if trimmed_end < segment.len() {
+            shifts.push((norm.len(), nl_pos - norm.len()));
+        }
         if nl_pos < text.len() {
             norm.push('\n');
-            byte_start.push(nl_pos);
-            byte_end.push(nl_pos + 1);
             line_start = nl_pos + 1;
         }
     }
-    byte_start.push(text.len());
-    (norm, byte_start, byte_end)
+    NormalizedView { norm, shifts }
 }
 
 fn split_line_spans(view: &str) -> Vec<LineSpan<'_>> {
