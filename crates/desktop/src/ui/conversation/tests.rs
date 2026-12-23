@@ -204,17 +204,14 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
         }
     };
 
-    // Direct `read` succeeds with image even if output text prefix changes.
     let read_changed_prefix =
         tool_row("r1", "read", ToolStatus::Completed, "已读取图片: a.png", false, vec![sample_img("i1")]);
     assert_eq!(viewed_images_for_row(&read_changed_prefix).map(<[_]>::len), Some(1));
 
-    // Legacy `view_image` still renders as image step when completed with image.
     let legacy_view =
         tool_row("r2", "view_image", ToolStatus::Completed, "legacy note", false, vec![sample_img("i2")]);
     assert_eq!(viewed_images_for_row(&legacy_view).map(<[_]>::len), Some(1));
 
-    // `code_exec` and `mcp_call` keep tool identity even when output starts with "Read image:".
     let code_exec_with_prefix = tool_row(
         "r3",
         "code_exec",
@@ -234,7 +231,6 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
     assert!(viewed_images_for_row(&code_exec_with_prefix).is_none());
     assert!(viewed_images_for_row(&mcp_with_prefix).is_none());
 
-    // Without images, failed, error result, or still running must not be treated as completed image read.
     let read_no_img = tool_row("r5", "read", ToolStatus::Completed, "Read image: text.rs", false, vec![]);
     let read_failed =
         tool_row("r6", "read", ToolStatus::Failed, "Read image: bad.png", true, vec![sample_img("i6")]);
@@ -258,39 +254,37 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
     assert!(viewed_images_for_row(&read_running).is_none());
     assert!(viewed_images_for_row(&read_no_result).is_none());
 
-    // Pure image group vs mixed group with consecutive merging separated by edit.
-    assert!(is_pure_image_read_group(&[read_changed_prefix.clone(), legacy_view.clone()]));
-    assert!(!is_pure_image_read_group(&[read_changed_prefix.clone(), code_exec_with_prefix.clone()]));
-
     let edit_row = tool_row("e1", "edit", ToolStatus::Completed, "ok", false, vec![]);
     let read_third =
         tool_row("r9", "read", ToolStatus::Completed, "Read image: c.png", false, vec![sample_img("i9")]);
     let mixed = [
+        edit_row,
         read_changed_prefix,
         legacy_view,
-        edit_row,
-        read_third,
         code_exec_with_prefix,
+        read_third,
     ];
+    assert!(is_pure_image_read_group(&mixed[1..3]));
+    assert!(!is_pure_image_read_group(&mixed[2..4]));
+
+    use ActivityGroupSegment::{Images, Row};
     let segments = segment_activity_group(&mixed);
-    assert_eq!(segments.len(), 4);
-    fn image_ids(imgs: &[ImageAttachment]) -> Vec<&str> {
-        imgs.iter().map(|img| img.id.as_str()).collect()
-    }
-    match &segments[0] {
-        ActivityGroupSegment::Images { run_key, images } => {
-            assert_eq!(run_key, "img-run:r1");
-            assert_eq!(image_ids(images), vec!["i1", "i2"]);
-        }
-        ActivityGroupSegment::Row(_) => panic!("expected merged image run at segment 0"),
-    }
-    assert!(matches!(&segments[1], ActivityGroupSegment::Row(r) if r.key == "e1"));
-    match &segments[2] {
-        ActivityGroupSegment::Images { run_key, images } => {
-            assert_eq!(run_key, "img-run:r9");
-            assert_eq!(image_ids(images), vec!["i9"]);
-        }
-        ActivityGroupSegment::Row(_) => panic!("expected standalone image run at segment 2"),
-    }
-    assert!(matches!(&segments[3], ActivityGroupSegment::Row(r) if r.key == "r3"));
+    let [
+        Row(edit),
+        Images { run_key: first, images: pair },
+        Row(script),
+        Images { run_key: second, images: single },
+    ] = segments.as_slice()
+    else {
+        panic!("expected an edit, two merged reads, a script and a separate read");
+    };
+    assert_eq!(edit.key, "e1");
+    assert_eq!(pair.iter().map(|img| img.id.as_str()).collect::<Vec<_>>(), ["i1", "i2"]);
+    assert_eq!(script.key, "r3");
+    assert!(matches!(single.as_slice(), [img] if img.id == "i9"));
+    assert_ne!(first, second);
+
+    // Appending a read must preserve the group's expand/collapse key.
+    let initial = segment_activity_group(&mixed[..2]);
+    assert!(matches!(initial.as_slice(), [Row(_), Images { run_key, .. }] if run_key == first));
 }
