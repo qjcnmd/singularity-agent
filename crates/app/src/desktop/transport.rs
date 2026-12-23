@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use protocol::{RpcError, RpcRequest, RpcResponse, StreamEvent};
-use serde::{Deserialize, Serialize};
+use protocol::{RpcError, RpcRequest, StreamEvent};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::{app_server::AppServer, rpc};
+use super::app_server::AppServer;
+use super::rpc::{self, encode_error, encode_line};
 
 #[derive(Deserialize)]
 struct Request {
@@ -19,12 +20,6 @@ struct Request {
 #[derive(Deserialize)]
 struct RequestEnvelopeId {
     id: u64,
-}
-
-#[derive(Serialize)]
-struct Response {
-    id: u64,
-    response: RpcResponse<Box<RawValue>>,
 }
 
 const STDOUT_WRITER_CAPACITY: usize = 512;
@@ -83,14 +78,10 @@ pub(crate) async fn run(
                         Err(error) => {
                             tracing::warn!(%error, "invalid stdio rpc envelope");
                             if let Ok(envelope) = serde_json::from_str::<RequestEnvelopeId>(&line) {
-                                pending_write = Some(encode_line(&Response {
-                                    id: envelope.id,
-                                    response: RpcResponse::Error {
-                                        error: RpcError::new(format!(
-                                            "invalid stdio rpc envelope: {error}"
-                                        )),
-                                    },
-                                })?);
+                                pending_write = Some(encode_error(
+                                    envelope.id,
+                                    RpcError::new(format!("invalid stdio rpc envelope: {error}")),
+                                )?);
                             }
                             continue;
                         }
@@ -98,15 +89,11 @@ pub(crate) async fn run(
                     let app = app.clone_handle();
                     let call_id = call.id;
                     let handle = requests.spawn(async move {
-                        let response = match serde_json::from_str::<RpcRequest>(call.request.get()) {
-                            Ok(request) => rpc::handle(&app, request).await,
+                        let result = match serde_json::from_str::<RpcRequest>(call.request.get()) {
+                            Ok(request) => rpc::handle(&app, call_id, request).await,
                             Err(error) => Err(RpcError::new(error)),
                         };
-                        let response = match response {
-                            Ok(result) => RpcResponse::Success { result },
-                            Err(error) => RpcResponse::Error { error },
-                        };
-                        encode_line(&Response { id: call_id, response })
+                        result.or_else(|error| encode_error(call_id, error))
                     });
                     pending_requests.insert(handle.id(), call_id);
                 }
@@ -120,14 +107,7 @@ pub(crate) async fn run(
                             tracing::error!(error = %join_error, "RPC task failed");
                             pending_requests
                                 .remove(&join_error.id())
-                                .map(|id| {
-                                    encode_line(&Response {
-                                        id,
-                                        response: RpcResponse::Error {
-                                            error: RpcError::new("internal RPC task failed"),
-                                        },
-                                    })
-                                })
+                                .map(|id| encode_error(id, RpcError::new("internal RPC task failed")))
                                 .transpose()?
                         }
                     };
@@ -175,10 +155,4 @@ pub(crate) async fn run(
         .map_err(|error| format!("stdio rpc writer task failed: {error}"))
         .and_then(|res| res);
     write_result.and(result)
-}
-
-fn encode_line(value: &impl Serialize) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    Ok(bytes)
 }
