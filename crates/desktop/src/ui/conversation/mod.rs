@@ -40,6 +40,7 @@ pub(super) struct ConvCtx<'a, S: 'static> {
     pub store: &'a AppStore,
     pub theme: &'a CachedTheme,
     pub reduced_motion: bool,
+    pub windowed: bool,
     pub session_id: &'a str,
     pub cwd: &'a str,
     pub user_home: Option<&'a str>,
@@ -92,7 +93,7 @@ pub struct ConversationUi {
     pub last_question_step: Option<(String, usize)>,
     pub pending_scroll_save: Option<(String, f32)>,
     pub(super) pending_restore: Option<crate::state::prefs::ViewportAnchor>,
-    pub(super) absolute_scroll: bool,
+    pub(super) initial_anchor: crate::state::prefs::ViewportAnchor,
     thinking_flow: thinking::ThinkingFlow,
     pub step_decode_clock: f32,
     pub step_first_seen: BTreeMap<String, f32>,
@@ -134,7 +135,7 @@ impl Default for ConversationUi {
             last_question_step: None,
             pending_scroll_save: None,
             pending_restore: None,
-            absolute_scroll: false,
+            initial_anchor: Default::default(),
             thinking_flow: thinking::ThinkingFlow::default(),
             step_decode_clock: 0.0,
             step_first_seen: BTreeMap::new(),
@@ -191,7 +192,7 @@ impl ConversationUi {
                 animating = true;
             }
         } else if rev_changed && active_sid.is_some() {
-            for r in store.active_timeline() {
+            for r in store.changed_timeline_rows(self.seen_timeline_revision) {
                 if let TimelineItem::ActivityGroup { rows } = &r.item {
                     for ar in rows {
                         self.step_first_seen.entry(ar.key.clone()).or_insert(self.step_decode_clock);
@@ -253,7 +254,7 @@ impl ConversationUi {
         if session_changed || rev_changed || running_tasks != self.seen_running_tasks {
             self.seen_timeline_revision = Some(timeline_rev);
             self.seen_running_tasks = running_tasks;
-            self.cached_has_running_activity = store.active_timeline().iter().any(|row| {
+            self.cached_has_running_activity = store.active_timeline().iter().rev().any(|row| {
                 let TimelineItem::ActivityGroup { rows } = &row.item else {
                     return false;
                 };

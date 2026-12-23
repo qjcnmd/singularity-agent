@@ -159,6 +159,7 @@ pub struct AppStore {
     next_toast_id: u64,
     cached_timeline: Vec<TimelineRow>,
     timeline_revision: u64,
+    timeline_changed_from: usize,
     queued_frames: Vec<StreamEnvelope>,
     pending_delta: Option<PendingTextDelta>,
     prefs_debouncer: PrefsDebouncer,
@@ -258,6 +259,7 @@ impl AppStore {
             next_toast_id: 1,
             cached_timeline: Vec::new(),
             timeline_revision: 0,
+            timeline_changed_from: 0,
             queued_frames: Vec::new(),
             pending_delta: None,
             prefs_debouncer: PrefsDebouncer::default(),
@@ -327,19 +329,32 @@ impl AppStore {
         self.timeline_revision
     }
 
+    pub(crate) fn changed_timeline_rows(&self, previous: Option<u64>) -> &[TimelineRow] {
+        if previous == Some(self.timeline_revision.wrapping_sub(1)) {
+            &self.cached_timeline[self.timeline_changed_from..]
+        } else {
+            self.active_timeline()
+        }
+    }
+
+    fn mark_timeline_changed(&mut self, start: usize) {
+        self.timeline_changed_from = start;
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+    }
+
     pub(super) fn refresh_timeline_cache(&mut self) {
         self.cached_timeline = self
             .sync
             .session
             .as_ref()
             .map_or_else(Vec::new, |s| build_timeline(&s.facts, Some(&s.runtime)));
-        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.mark_timeline_changed(0);
     }
 
     pub(super) fn clear_timeline_cache(&mut self) {
         if !self.cached_timeline.is_empty() {
             self.cached_timeline.clear();
-            self.timeline_revision = self.timeline_revision.wrapping_add(1);
+            self.mark_timeline_changed(0);
         }
     }
 
@@ -557,6 +572,11 @@ impl AppStore {
             .session
             .as_ref()
             .and_then(|session| timeline::continuing_item(&mut self.cached_timeline, session, &frame));
+        let users = if tail.is_none() {
+            self.sync.session.as_ref().and_then(|s| timeline::tail_user_count(s, &frame))
+        } else {
+            None
+        };
         let outcome = reduce_stream(&mut self.sync, frame);
         // Only mirror accepted updates that preserve row grouping and status.
         if outcome.timeline_dirty
@@ -577,10 +597,17 @@ impl AppStore {
             }
             // Different background tasks may be running even when their count is unchanged.
             if !self.active_background_tasks().is_empty() {
-                self.timeline_revision = self.timeline_revision.wrapping_add(1);
+                self.mark_timeline_changed(self.cached_timeline.len());
             }
         } else if outcome.timeline_dirty {
-            self.refresh_timeline_cache();
+            if let Some(count) = users
+                && let Some(session) = &self.sync.session
+                && let Some(start) = timeline::rebuild_tail(&mut self.cached_timeline, session, count)
+            {
+                self.mark_timeline_changed(start);
+            } else {
+                self.refresh_timeline_cache();
+            }
         }
         if let Some(error) = outcome.bootstrap_failed {
             self.bootstrap_load = LoadStatus::Error(error.message);

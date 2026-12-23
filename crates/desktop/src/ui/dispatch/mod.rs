@@ -14,7 +14,7 @@ use rune::TextEdit;
 
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::execution::SessionContext;
-use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
+use crate::state::prefs::ViewportAnchor;
 use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
 use crate::state::{PendingAction, TimelineItem, TimelineRow};
 
@@ -192,10 +192,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.conversation.pending_restore = sid
             .as_deref()
             .map(|id| app.store.prefs.viewport_anchors.get(id).cloned().unwrap_or_default());
-        app.conversation.absolute_scroll = matches!(
-            &app.conversation.pending_restore,
-            Some(ViewportAnchor::Anchored { anchor_item_id, .. }) if anchor_item_id == SCROLL_ANCHOR_ID
-        );
+        app.conversation.initial_anchor = app.conversation.pending_restore.clone().unwrap_or_default();
     }
     sync_search_landing(app);
 

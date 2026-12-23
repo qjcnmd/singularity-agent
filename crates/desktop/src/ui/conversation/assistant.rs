@@ -88,7 +88,8 @@ pub(super) fn render_assistant_message<S: 'static>(
         .filter(|k| k.starts_with(diag_prefix.as_str()))
         .map(str::to_owned);
 
-    let mut md_builder = Markdown::new(body_text)
+    let mut md_builder = Markdown::borrowed()
+        .windowed(ctx.windowed)
         .key(format!("md-{message_id}"))
         .selectable(true)
         .scroll_wide(true)
@@ -265,7 +266,7 @@ pub(super) fn render_assistant_message<S: 'static>(
             }
             wrap
         })
-        .render(md_style);
+        .render_str(md_style, body_text);
 
     let mut content = col().key(item_key.to_owned()).w_full().min_w(0.0).gap(8.0);
     let cb_a = std::rc::Rc::clone(cb);

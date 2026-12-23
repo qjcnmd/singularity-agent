@@ -130,6 +130,52 @@ impl RawContent {
     }
 }
 
+// A leading user message separates activity groups across turns. Without that
+// boundary, or when runtime rows depend on earlier turns, regroup the full history.
+pub(super) fn tail_user_count(
+    session: &super::execution::SessionView,
+    frame: &protocol::StreamEnvelope,
+) -> Option<usize> {
+    let protocol::StreamEvent::TurnEvent { payload, .. } = &frame.event else {
+        return None;
+    };
+    let turn = session.facts.last()?;
+    if session.runtime.failure.is_some()
+        || !session.runtime.pending_messages.is_empty()
+        || payload.turn_id.as_ref().is_some_and(|id| id != &turn.turn_id)
+    {
+        return None;
+    }
+    if !is_user(turn.items.first()?) {
+        return None;
+    }
+    Some(turn.items.iter().filter(|item| is_user(item)).count())
+}
+
+fn is_user(item: &HistoryItem) -> bool {
+    matches!(item, HistoryItem::Message { role: HistoryMessageRole::User, .. })
+}
+
+pub(super) fn rebuild_tail(
+    rows: &mut Vec<TimelineRow>,
+    session: &super::execution::SessionView,
+    user_count: usize,
+) -> Option<usize> {
+    let turn = session.facts.last()?;
+    if session.runtime.failure.is_some() || !is_user(turn.items.first()?) {
+        return None;
+    }
+    let (start, _) = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| matches!(&row.item, TimelineItem::History(item) if is_user(item)))
+        .nth(user_count - 1)?;
+    rows.truncate(start);
+    rows.extend(group_activity_runs(turn_rows(turn, false)));
+    Some(start)
+}
+
 // Only a continuation of the visible running tail preserves row keys, grouping and activity.
 // A new item, a hidden blank message or merged thinking must go through build_timeline.
 pub(super) fn continuing_item<'a>(

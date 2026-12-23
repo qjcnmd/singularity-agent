@@ -3,11 +3,13 @@ use super::{
     ConversationUi, EditLens, Pixels, Rc, SessionPhase, TextEdit, render_no_session, render_timeline_row,
 };
 use crate::icons;
-use crate::state::prefs::ViewportAnchor;
+use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
 use crate::theme::{CONVERSATION_MAX_WIDTH, RADIUS_PILL, apply_shadows};
 use crate::ui::{DesktopApp, dispatch};
 use rune::{Cursor, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row};
 use std::time::Instant;
+
+const ROW_ESTIMATE: f32 = 112.0;
 
 pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_reader: bool) -> El {
     let store = &app.store;
@@ -20,24 +22,46 @@ pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_
     let doc = document(&ctx);
     // Screen readers need the full accessibility tree. Old absolute positions
     // need every preceding row measured for this visit.
-    let windowed = !screen_reader && !ctx.ui.absolute_scroll;
+    let initial = &ctx.ui.initial_anchor;
+    let windowed = !screen_reader
+        && !matches!(initial, ViewportAnchor::Anchored { anchor_item_id, .. } if anchor_item_id == SCROLL_ANCHOR_ID);
     let doc = if !windowed {
         all_rows(doc, &ctx)
     } else {
         // Continuing deltas keep their keys. A structural refresh bumps the revision.
         let build_cb = Rc::clone(&cb);
         let build_lens = Rc::clone(&lens);
-        doc.virtual_rows(
-            store.active_timeline().len(),
-            112.0,
-            |app: &DesktopApp, i| app.store.active_timeline()[i].key.as_str().into(),
-            move |app: &DesktopApp, i| {
-                let theme = app.cached_theme();
-                let ctx = desktop_context(app, &theme, &build_cb, &build_lens);
-                render_row(&ctx, i)
-            },
-        )
-        .virtual_rows_version(store.timeline_revision())
+        let doc = doc
+            .virtual_rows(
+                store.active_timeline().len(),
+                ROW_ESTIMATE,
+                |app: &DesktopApp, i| app.store.active_timeline()[i].key.as_str().into(),
+                move |app: &DesktopApp, i| {
+                    let theme = app.cached_theme();
+                    let mut ctx = desktop_context(app, &theme, &build_cb, &build_lens);
+                    ctx.windowed = true;
+                    render_row(&ctx, i)
+                },
+            )
+            .virtual_rows_version(store.timeline_revision());
+        // A deep offset can land several rows past an unmeasured message.
+        // Give that row room to mount before Rune resolves the exact anchor.
+        if let ViewportAnchor::Anchored { anchor_item_id, offset } = initial
+            && *offset >= f64::from(ROW_ESTIMATE)
+        {
+            let key = anchor_item_id.clone();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "only the layout estimate uses f32, the anchor remains f64"
+            )]
+            let estimate = *offset as f32 + ROW_ESTIMATE;
+            doc.virtual_row_estimates(move |app: &DesktopApp, i| {
+                (app.store.active_timeline()[i].key == key).then_some(estimate)
+            })
+            .virtual_row_estimates_version((anchor_item_id, offset.to_bits()))
+        } else {
+            doc
+        }
     };
     let sid = ctx.session_id.to_owned();
     surface(doc, &ctx, move |app, pos, tx| save_position(app, &sid, windowed, pos, tx))
@@ -145,6 +169,7 @@ fn context<'a, S: 'static>(
         store,
         theme,
         reduced_motion,
+        windowed: false,
         session_id,
         cwd,
         user_home,

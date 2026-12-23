@@ -635,6 +635,20 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         let session = store.sync.session.as_ref().unwrap();
         assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)));
     };
+    let user = HistoryItem::Message {
+        id: "u-cache".into(),
+        status: TurnStatus::Completed,
+        role: HistoryMessageRole::User,
+        text: "check".into(),
+        branch: None,
+        at: None,
+        stats: None,
+        images: vec![],
+        files: vec![],
+        annotations: vec![],
+        skills: vec![],
+    };
+    apply(&mut store, TurnEvent::ItemUpdated { item: user });
     for (id, thinking, delta) in [
         ("a", true, "想"),
         ("a", true, "法"),
@@ -654,16 +668,6 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
             },
         );
     }
-    let session = store.sync.session.as_mut().unwrap();
-    session.runtime.pending_messages.push(protocol::PendingUserMessage {
-        item_id: "queued".into(),
-        text: "稍后发送".into(),
-        images: vec![],
-        files: vec![],
-        annotations: vec![],
-        skills: vec![],
-    });
-    store.refresh_timeline_cache();
     apply(
         &mut store,
         TurnEvent::ItemUpdated {
@@ -676,6 +680,17 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
             },
         },
     );
+    apply(&mut store, TurnEvent::MessageDiscarded { message_id: "u-cache".into() });
+    let session = store.sync.session.as_mut().unwrap();
+    session.runtime.pending_messages.push(protocol::PendingUserMessage {
+        item_id: "queued".into(),
+        text: "稍后发送".into(),
+        images: vec![],
+        files: vec![],
+        annotations: vec![],
+        skills: vec![],
+    });
+    store.refresh_timeline_cache();
     for output in ["first", "second"] {
         apply(
             &mut store,
