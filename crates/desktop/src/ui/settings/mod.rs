@@ -145,6 +145,7 @@ impl ProviderFormState {
                     max_context_tokens: Some(m.max_context_tokens),
                     max_output_tokens: Some(m.max_output_tokens),
                     reasoning_variants: m.reasoning_variants.clone(),
+                    icon: m.icon.clone(),
                 })
                 .collect(),
             discovery: None,
@@ -205,6 +206,7 @@ pub struct ModelFormState {
     pub context_text: TextEdit,
     pub output_text: TextEdit,
     pub reasoning_variants: Vec<String>,
+    pub icon: Option<String>,
     pub error: Option<String>,
 }
 
@@ -216,6 +218,7 @@ impl ModelFormState {
             context_text: TextEdit::new(""),
             output_text: TextEdit::new(""),
             reasoning_variants: Vec::new(),
+            icon: None,
             error: None,
         }
     }
@@ -227,6 +230,7 @@ impl ModelFormState {
             context_text: TextEdit::new(format_capacity_input(m.max_context_tokens)),
             output_text: TextEdit::new(format_capacity_input(m.max_output_tokens)),
             reasoning_variants: m.reasoning_variants.clone().unwrap_or_default(),
+            icon: m.icon.clone(),
             error: None,
         }
     }
@@ -316,6 +320,7 @@ pub enum SettingsAction {
     OpenNewModel,
     EditModel(usize),
     ToggleModelReasoning(String),
+    SetModelIcon(Option<String>),
     ConfirmModelEditor,
     CloseModelEditor,
     RemoveModel(usize),
@@ -536,6 +541,7 @@ impl SettingsUi {
                         max_context_tokens: None,
                         max_output_tokens: None,
                         reasoning_variants: None,
+                        icon: None,
                     });
                 }
             }

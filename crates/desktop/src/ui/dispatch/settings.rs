@@ -157,6 +157,11 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 }
             }
         }
+        SettingsAction::SetModelIcon(icon) => {
+            if let Some(m) = app.settings.model_editor.as_mut() {
+                m.icon = icon;
+            }
+        }
         SettingsAction::ConfirmModelEditor => {
             if let (Some(m_form), Some(p_form)) =
                 (app.settings.model_editor.as_mut(), app.settings.provider_editor.as_mut())
@@ -193,6 +198,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                     max_output_tokens: max_out,
                     reasoning_variants: (!m_form.reasoning_variants.is_empty())
                         .then_some(m_form.reasoning_variants.clone()),
+                    icon: m_form.icon.clone(),
                 };
                 let idx = m_form.index;
                 if let Some(idx) = idx

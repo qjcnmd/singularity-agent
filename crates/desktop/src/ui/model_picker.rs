@@ -1,6 +1,7 @@
 use protocol::{ModelSelection, RedactedModelCatalog};
 use rune::{Color, Cursor, El, Key, ScrollSpec, TextStyle, col, el, row, text};
 
+use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::models::{selected_model, sort_reasoning_variants};
 use crate::state::prefs::ModelPickerSky;
 use crate::theme::{
@@ -385,6 +386,9 @@ pub fn model_picker_popover<S: 'static>(
             stack = stack.child(chosen_pill_el(sky, tokens.dark, pill_w, draw_y));
         }
 
+        let any_icon = providers
+            .iter()
+            .any(|p| p.models.iter().any(|m| m.icon.as_deref().and_then(find_model_icon).is_some()));
         let mut rows_col = col().w_full();
         let mut flat_idx = 0usize;
         for (gi, provider) in providers.iter().enumerate() {
@@ -417,6 +421,13 @@ pub fn model_picker_popover<S: 'static>(
                 let (pid, mid) = (provider.provider_id.clone(), model.model_id.clone());
                 let (ui_hover, act_select) = (ui_mut.clone(), on_action.clone());
 
+                let icon_slot = any_icon.then(|| {
+                    if let Some(spec) = model.icon.as_deref().and_then(find_model_icon) {
+                        render_model_icon(spec, 15.0, tokens.ink)
+                    } else {
+                        el().size(15.0, 15.0).shrink_by(0.0)
+                    }
+                });
                 let mut option = row()
                     .key(format!("sg-option-{row_idx}"))
                     .w_full()
@@ -463,6 +474,7 @@ pub fn model_picker_popover<S: 'static>(
                             );
                         }
                     })
+                    .children(icon_slot)
                     .child(
                         text(model.model_id.clone())
                             .font(TextStyle::new(12.5, if is_selected { 560.0 } else { 400.0 }).lh(16.0))

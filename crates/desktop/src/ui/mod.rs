@@ -450,30 +450,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     };
     let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
 
-    if right_rail_visible && app.store.prefs.background_open {
-        let bd = el()
-            .key("right-rail-backdrop")
-            .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
-            .on_press(|s: &mut DesktopApp| {
-                if s.right_rail.compact_confirming {
-                    s.right_rail.compact_confirming = false;
-                } else {
-                    s.store.prefs.background_open = false;
-                    dispatch::sync_right_rail_open(s);
-                    s.store.schedule_prefs_save(Instant::now());
-                }
-            });
-        root = root.child(bd);
-    }
-    root = root.child(
-        row()
-            .key("status-toggle-layer")
-            .overlay_target("status-toggle")
-            .pin(None, Some(TITLEBAR_HEIGHT), Some(16.0), None)
-            .h(HEADER_HEIGHT)
-            .center_y(),
-    );
-
     if app.file_panel.is_visible(file_panel_visible) {
         let factor = app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
         let panel = file_panel_view(

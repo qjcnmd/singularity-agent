@@ -47,6 +47,8 @@ pub(super) struct UserConfigModel {
     pub(super) max_output_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reasoning_variants: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) icon: Option<String>,
 }
 
 pub(super) fn read_user_config_file(directory: &Path) -> Result<Option<UserConfigFile>, ProviderError> {

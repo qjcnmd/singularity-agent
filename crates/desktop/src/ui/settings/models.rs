@@ -5,11 +5,12 @@ use rune::{Cursor, El, ScrollSpec, col, el, row};
 use rune_kit::{Checkbox, Kit};
 
 use crate::icons::{PLUS, TRASH_2, lucide};
+use crate::model_icons::{MODEL_ICONS, find_model_icon, render_model_icon};
 use crate::state::models::{
     provider_protocol_label, provider_supports_thinking_toggle, reasoning_options_for,
 };
 use crate::state::{AppStore, origin_save_provider};
-use crate::theme::{RADIUS_PILL, RADIUS_SM, ThemeTokens};
+use crate::theme::{RADIUS_MD, RADIUS_PILL, RADIUS_SM, ThemeTokens};
 use crate::ui::CachedTheme;
 use crate::ui::primitives::{close_button, dialog_body_max_h, dialog_footer, icon_button};
 
@@ -274,6 +275,11 @@ pub(super) fn provider_editor_view<S: 'static>(
     } else {
         for (idx, m) in form.models.iter().enumerate() {
             let (e_act, r_act) = (on_action.clone(), on_action.clone());
+            let icon_el = m
+                .icon
+                .as_deref()
+                .and_then(find_model_icon)
+                .map(|spec| render_model_icon(spec, 15.0, tokens.ink));
             catalog = catalog.child(
                 row()
                     .w_full()
@@ -285,6 +291,7 @@ pub(super) fn provider_editor_view<S: 'static>(
                     .radius(10.0)
                     .center_y()
                     .hover_fill(tokens.fill_hover)
+                    .children(icon_el)
                     .child(lbl(&m.model_id, 13.0, 400.0, 18.0, tokens.ink).max_w(240.0).min_w(0.0).truncate())
                     .child(
                         lbl(format_model_summary(m), 12.0, 400.0, 16.0, tokens.ink_faint)
@@ -409,6 +416,50 @@ pub(crate) fn model_editor_dialog<S: 'static>(
                 .child(lbl(opt, 13.0, 400.0, 14.0, if active { tokens.ink_on_accent } else { tokens.ink })),
         );
     }
+    let icon_chip = |active: bool, icon_el: Option<El>, label_text: &'static str, value: Option<String>| {
+        let act = on_action.clone();
+        row()
+            .role("button")
+            .h(30.0)
+            .px(10.0)
+            .gap(6.0)
+            .radius(RADIUS_MD)
+            .fill(if active { tokens.accent_soft } else { tokens.card })
+            .hover_fill(if active {
+                tokens.accent_soft
+            } else {
+                tokens.fill_hover
+            })
+            .border(if active { 1.25 } else { 1.0 }, if active { tokens.accent } else { tokens.line_strong })
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut S| act(s, SettingsAction::SetModelIcon(value.clone())))
+            .children(icon_el)
+            .child(lbl(
+                label_text,
+                12.5,
+                if active { 500.0 } else { 400.0 },
+                14.0,
+                if active { tokens.accent_ink } else { tokens.ink },
+            ))
+    };
+    let active_icon = form.icon.as_deref().and_then(find_model_icon).map(|spec| spec.id);
+    let mut icon_chips =
+        row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .child(icon_chip(active_icon.is_none(), None, "无", None));
+    for spec in MODEL_ICONS {
+        let active = active_icon == Some(spec.id);
+        icon_chips = icon_chips.child(icon_chip(
+            active,
+            Some(render_model_icon(spec, 15.0, tokens.ink)),
+            spec.label,
+            Some(spec.id.to_owned()),
+        ));
+    }
+
     let (li, lc, lo) = (on_ui.clone(), on_ui.clone(), on_ui);
     let mut body = col()
         .w_full()
@@ -418,6 +469,7 @@ pub(crate) fn model_editor_dialog<S: 'static>(
         .child(input_field("模型 ID", &form.model_id, "", false, false, tokens, kit, move |s| {
             li(s).model_editor.as_mut().map(|m| &mut m.model_id)
         }))
+        .child(field_col("模型图标", icon_chips, tokens))
         .child(
             row()
                 .w_full()

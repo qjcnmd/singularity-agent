@@ -4,6 +4,7 @@ use protocol::{ImageUpload, SkillCatalog, SkillMetadata};
 use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
 
 use crate::icons;
+use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::AppStore;
 use crate::state::annotations::DraftAnnotation;
 use crate::state::drafts::{InputTrigger, InputTriggerKind, filter_file_candidates, filter_skill_candidates};
@@ -466,6 +467,12 @@ pub(super) fn composer_toolbar<S: 'static>(
     let choice = selected_model(catalog, sel.as_ref());
     let model_lbl = choice.as_ref().map_or("选择模型", |c| c.model.model_id.as_str());
     let trig_off = store.active_workspace().is_none();
+    let model_icon_el =
+        choice.as_ref().and_then(|c| {
+            c.model.icon.as_deref().and_then(find_model_icon).map(|spec| {
+                render_model_icon(spec, 14.5, tokens.ink).opacity(if trig_off { 0.45 } else { 1.0 })
+            })
+        });
     let picker_act = on_action.clone();
     let picker_lay = on_action.clone();
     let mut picker = row()
@@ -475,7 +482,7 @@ pub(super) fn composer_toolbar<S: 'static>(
         .min_w(0.0)
         .justify_end()
         .px(8.0)
-        .gap(5.0)
+        .gap(6.0)
         .radius(6.0)
         .fill(if model_picker_open {
             tokens.fill
@@ -501,6 +508,7 @@ pub(super) fn composer_toolbar<S: 'static>(
                 picker_act(s, ComposerAction::ToggleModelPicker);
             }
         })
+        .children(model_icon_el)
         .child(
             lbl(
                 model_lbl,

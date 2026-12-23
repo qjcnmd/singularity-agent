@@ -375,12 +375,6 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.store.file_panel_hidden = true;
             return true;
         }
-        if app.store.prefs.background_open {
-            app.store.prefs.background_open = false;
-            dispatch::sync_right_rail_open(app);
-            app.store.schedule_prefs_save(Instant::now());
-            return true;
-        }
     }
     if ev.is_command('b') || (ev.mods.ctrl && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("b")))
     {

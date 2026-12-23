@@ -482,7 +482,7 @@ pub fn session_metrics_items(stats: Option<&SessionModelUsage>) -> Vec<SessionMe
         let secs = stats.ttft_ms as f64 / stats.ttft_requests as f64 / 1_000.0;
         items.push(SessionMetricItem {
             key: MetricKey::Ttft,
-            short_label: "首",
+            short_label: "首字",
             value: format!("{secs:.1}s"),
             title: "平均首 token 时间",
         });
@@ -495,7 +495,7 @@ pub fn session_metrics_items(stats: Option<&SessionModelUsage>) -> Vec<SessionMe
         let tps = (stats.decode_tokens as f64 * 1_000.0 / stats.decode_ms as f64).round() as u64;
         items.push(SessionMetricItem {
             key: MetricKey::Tps,
-            short_label: "速",
+            short_label: "速度",
             value: format!("{tps}/s"),
             title: "平均输出速度 (tok/s)",
         });
@@ -503,7 +503,7 @@ pub fn session_metrics_items(stats: Option<&SessionModelUsage>) -> Vec<SessionMe
     if let Some(tokens) = stats.tokens {
         items.push(SessionMetricItem {
             key: MetricKey::Tokens,
-            short_label: "量",
+            short_label: "用量",
             value: format_token_count(tokens.total_tokens).to_ascii_lowercase(),
             title: "会话总 token 用量",
         });
@@ -517,7 +517,7 @@ pub fn session_metrics_items(stats: Option<&SessionModelUsage>) -> Vec<SessionMe
             let pct = ((cached as f64 / tokens.input_tokens as f64) * 100.0).floor().clamp(0.0, 100.0) as u64;
             items.push(SessionMetricItem {
                 key: MetricKey::Cache,
-                short_label: "缓",
+                short_label: "缓存",
                 value: format!("{pct}%"),
                 title: "缓存命中率",
             });

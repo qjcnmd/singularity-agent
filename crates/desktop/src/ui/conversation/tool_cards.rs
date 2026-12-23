@@ -234,68 +234,55 @@ pub(super) fn tool_card_view<S: 'static>(
         spec.is_some_and(|s| s.diff_output) && file_path.is_some() && shown.status == ToolStatus::Completed;
     let body_el = if expanded {
         let images = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty());
-        let is_pure_image_output =
-            images.is_some() && shown.result.as_ref().is_some_and(|r| r.output.starts_with("Read image:"));
-        if is_pure_image_output {
-            el().pl(22.0).py(4.0).child(attached_images_view(
-                images.unwrap_or(&[]),
+        let mut body = col()
+            .w_full()
+            .min_w(0.0)
+            .radius(RADIUS_LG)
+            .continuous_corners()
+            .fill(tokens.card)
+            .border(0.75, tokens.line_strong)
+            .clip_rounded(RADIUS_LG);
+        if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
+            body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
+                format!("耗时 {dur}"),
+                11.5,
+                400.0,
+                tokens.ink_faint,
+            )));
+        }
+        let output_el = render_tool_output(
+            item_key,
+            spec,
+            shown.status,
+            args,
+            shown.result.as_ref(),
+            file_path,
+            is_bash.then_some(argument.as_deref()).flatten(),
+            duration.as_deref(),
+            ctx,
+            &on_cp,
+        );
+        body = body.child(if is_diff {
+            output_el
+        } else {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_h(260.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(output_el)
+        });
+        if let Some(imgs) = images {
+            body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(
+                imgs,
                 session_id,
                 item_key,
                 session_images,
                 tokens,
                 ctx.cb,
-            ))
-        } else {
-            let mut body = col()
-                .w_full()
-                .min_w(0.0)
-                .radius(RADIUS_LG)
-                .continuous_corners()
-                .fill(tokens.card)
-                .border(0.75, tokens.line_strong)
-                .clip_rounded(RADIUS_LG);
-            if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
-                body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
-                    format!("耗时 {dur}"),
-                    11.5,
-                    400.0,
-                    tokens.ink_faint,
-                )));
-            }
-            let output_el = render_tool_output(
-                item_key,
-                spec,
-                shown.status,
-                args,
-                shown.result.as_ref(),
-                file_path,
-                is_bash.then_some(argument.as_deref()).flatten(),
-                duration.as_deref(),
-                ctx,
-                &on_cp,
-            );
-            body = body.child(if is_diff {
-                output_el
-            } else {
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .max_h(260.0)
-                    .scroll(ScrollSpec { stick_bottom: false })
-                    .child(output_el)
-            });
-            if let Some(imgs) = images {
-                body = body.child(el().px(14.0).pb(10.0).child(attached_images_view(
-                    imgs,
-                    session_id,
-                    item_key,
-                    session_images,
-                    tokens,
-                    ctx.cb,
-                )));
-            }
-            el().w_full().min_w(0.0).pt(4.0).child(body)
+            )));
         }
+        el().w_full().min_w(0.0).pt(4.0).child(body)
     } else {
         el()
     };

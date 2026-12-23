@@ -21,3 +21,13 @@ fn reasoning_sort_and_options() {
     let toggle = reasoning_options_for(Some(&["off".into(), "on".into()]), ProviderApiProtocol::Messages);
     assert_eq!(toggle, vec!["off", "on"]);
 }
+
+#[test]
+fn find_model_icon_matches_known_ids_case_insensitively() {
+    use crate::model_icons::{MODEL_ICONS, find_model_icon};
+    assert_eq!(MODEL_ICONS.len(), 12);
+    assert_eq!(find_model_icon("deepseek").map(|s| s.id), Some("deepseek"));
+    assert_eq!(find_model_icon("  Gemini ").map(|s| s.id), Some("gemini"));
+    assert_eq!(find_model_icon("").map(|s| s.id), None);
+    assert_eq!(find_model_icon("unknown").map(|s| s.id), None);
+}

@@ -124,37 +124,29 @@ fn latest_running_header_mirror<S: 'static>(
     }
 }
 
-fn collect_tool_images(rows: &[ActivityRow]) -> Vec<ImageAttachment> {
-    let mut out = Vec::new();
-    for r in rows {
-        if let ActivityRowItem::History(h) = &r.item
-            && let HistoryItem::Tool { result: Some(res), .. } = h.as_ref()
-            && !res.images.is_empty()
-        {
-            out.extend(res.images.iter().cloned());
-        }
-    }
-    out
+fn viewed_images_for_row(row: &ActivityRow) -> Option<&[ImageAttachment]> {
+    let ActivityRowItem::History(h) = &row.item else {
+        return None;
+    };
+    let HistoryItem::Tool {
+        status: protocol::ToolStatus::Completed,
+        result: Some(res),
+        ..
+    } = h.as_ref()
+    else {
+        return None;
+    };
+    (!res.images.is_empty() && res.output.starts_with("Read image:")).then_some(res.images.as_slice())
 }
 
 fn is_pure_image_read_group(rows: &[ActivityRow]) -> bool {
-    !rows.is_empty()
-        && rows.iter().all(|r| {
-            matches!(
-                &r.item,
-                ActivityRowItem::History(h)
-                    if matches!(
-                        h.as_ref(),
-                        HistoryItem::Tool { status: protocol::ToolStatus::Completed, result: Some(res), .. }
-                            if !res.images.is_empty()
-                    )
-            )
-        })
+    !rows.is_empty() && rows.iter().all(|r| viewed_images_for_row(r).is_some())
 }
 
 fn render_viewed_images_block<S: 'static>(
     block_key: &str,
     images: &[ImageAttachment],
+    in_group: bool,
     ctx: &ConvCtx<'_, S>,
 ) -> El {
     let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
@@ -172,7 +164,7 @@ fn render_viewed_images_block<S: 'static>(
         .w_fit()
         .max_w_full()
         .min_w(0.0)
-        .min_h(28.0)
+        .min_h(if in_group { 26.0 } else { 28.0 })
         .px(6.0)
         .py(2.0)
         .gap(8.0)
@@ -202,7 +194,7 @@ fn render_viewed_images_block<S: 'static>(
         );
 
     let body = if expanded {
-        el().w_full().min_w(0.0).pl(22.0).pt(4.0).pb(2.0).child(attached_images_view(
+        el().w_full().min_w(0.0).pl(28.5).pt(4.0).pb(2.0).child(attached_images_view(
             images,
             ctx.session_id,
             block_key,
@@ -232,9 +224,10 @@ pub(super) fn render_activity_group<S: 'static>(
     ctx: &ConvCtx<'_, S>,
 ) -> El {
     let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
-    let viewed_images = collect_tool_images(rows);
     if is_pure_image_read_group(rows) {
-        return render_viewed_images_block(group_key, &viewed_images, ctx);
+        let images: Vec<ImageAttachment> =
+            rows.iter().filter_map(viewed_images_for_row).flatten().cloned().collect();
+        return render_viewed_images_block(group_key, &images, false, ctx);
     }
     if rows.len() == 1 {
         return col()
@@ -357,15 +350,32 @@ pub(super) fn render_activity_group<S: 'static>(
     let open_group = expanded || !collapsible;
     let body = if open_group {
         let mut inner = col().w_full().min_w(0.0).pl(18.0).pt(3.0).gap(3.0);
-        for item in rows {
-            inner = inner.child(render_activity_row(item, true, ctx));
+        let mut idx = 0;
+        while idx < rows.len() {
+            if let Some(first_imgs) = viewed_images_for_row(&rows[idx]) {
+                let run_key = format!("img-run:{}", rows[idx].key);
+                let mut run_imgs = first_imgs.to_vec();
+                idx += 1;
+                while idx < rows.len() {
+                    if let Some(more) = viewed_images_for_row(&rows[idx]) {
+                        run_imgs.extend_from_slice(more);
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                inner = inner.child(render_viewed_images_block(&run_key, &run_imgs, true, ctx));
+            } else {
+                inner = inner.child(render_activity_row(&rows[idx], true, ctx));
+                idx += 1;
+            }
         }
         inner
     } else {
         el()
     };
 
-    let mut group_col = col().key(group_key.to_owned()).w_full().min_w(0.0).child(head).child(
+    col().key(group_key.to_owned()).w_full().min_w(0.0).child(head).child(
         col()
             .key(format!("activity-body-{group_key}"))
             .w_full()
@@ -374,12 +384,7 @@ pub(super) fn render_activity_group<S: 'static>(
             .opacity(if open_group { 1.0 } else { 0.0 })
             .opacity_motion(crate::ui::motion::fast_anim())
             .child(body),
-    );
-    if !viewed_images.is_empty() {
-        group_col =
-            group_col.child(el().pt(4.0).child(render_viewed_images_block(group_key, &viewed_images, ctx)));
-    }
-    group_col
+    )
 }
 
 pub(super) fn render_activity_row<S: 'static>(

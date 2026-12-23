@@ -179,6 +179,7 @@ fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, Pat
                     max_context_tokens: Some(32_000),
                     max_output_tokens: Some(4_000),
                     reasoning_variants: None,
+                    icon: None,
                 }],
             },
             Some("sk-test"),

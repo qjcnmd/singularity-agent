@@ -398,7 +398,7 @@ pub fn right_rail_view<S: 'static>(
     let scroll_max_h = if metrics.is_empty() {
         max_height
     } else {
-        (max_height - 30.0).max(120.0)
+        (max_height - 52.0).max(120.0)
     };
     let mut inner = col()
         .w_full()
@@ -408,25 +408,27 @@ pub fn right_rail_view<S: 'static>(
         let mut r = row()
             .w_full()
             .px(12.0)
-            .pt(5.0)
+            .pt(8.0)
             .pb(10.0)
-            .gap(4.0)
-            .justify_between()
-            .clip_soft(0.0)
-            .center_y()
+            .gap(8.0)
             .help("平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率");
         for item in metrics {
             r = r.child(
-                row()
-                    .gap(2.5)
-                    .shrink_by(0.0)
-                    .center_y()
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
                     .help(item.title)
-                    .child(lbl(item.short_label, 9.5, 400.0, 12.0, tokens.ink_faint))
-                    .child(lbl(item.value, 10.5, 500.0, 13.0, tokens.ink_soft)),
+                    .child(lbl(item.short_label, 10.5, 400.0, 14.0, tokens.ink_faint))
+                    .child(
+                        text(item.value)
+                            .font(TextStyle::new(12.0, 520.0).lh(15.0).features("'tnum' 1"))
+                            .color(tokens.ink_soft)
+                            .truncate(),
+                    ),
             );
         }
-        inner = inner.child(r);
+        inner = inner.child(el().w_full().px(12.0).child(hline(tokens.line))).child(r);
     }
     porcelain_card(RADIUS_PORCELAIN, tokens.dark, tokens, inner)
         .key("right-rail-panel")

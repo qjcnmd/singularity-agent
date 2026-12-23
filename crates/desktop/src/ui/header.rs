@@ -99,11 +99,7 @@ pub fn header_view<S: 'static>(
     let actions = has_status_content.then(|| {
         let file_panel_visible = !store.file_tabs.tabs.is_empty() && !store.file_panel_hidden;
         let inspector_open = !file_panel_visible && store.prefs.background_open;
-        let button = status_panel_button(store, tokens, ui, inspector_open, on_action);
-        let session = store.sync.session.as_ref();
-        let has_meter = session.is_some_and(|s| s.runtime.context_usage.is_some())
-            || running_task_count(&store.sync.live_sessions, store.active_session_id()) > 0;
-        el().w(if has_meter { 72.0 } else { 31.0 }).portal("status-toggle", button).shrink_by(0.0)
+        status_panel_button(store, tokens, ui, inspector_open, on_action).shrink_by(0.0)
     });
 
     row()

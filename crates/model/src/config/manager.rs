@@ -215,6 +215,7 @@ fn model_definition(
             .max_output_tokens
             .ok_or_else(|| configuration_error(format!("模型 {} 请填写最大输出 Token。", model.model_id)))?,
         reasoning_variants: model.reasoning_variants,
+        icon: model.icon.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
     };
     resolve_model_definition(&configured, provider_protocol, &model.model_id, None)?;
     Ok((model.model_id, configured))
@@ -336,6 +337,7 @@ fn catalog_from_data(data: &UserConfigFile) -> RedactedModelCatalog {
                     max_context_tokens: model.max_context_tokens,
                     max_output_tokens: model.max_output_tokens,
                     reasoning_variants: model.reasoning_variants.clone(),
+                    icon: model.icon.clone(),
                 })
                 .collect(),
         })
