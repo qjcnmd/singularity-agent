@@ -45,8 +45,7 @@ pwsh -File scripts/check.ps1 -Scope <rust|desktop|size|arch|all> [-Check] [-Base
 cargo build --profile release-fast --locked -p desktop --bin singularity-desktop # 日常快速 release 迭代
 cargo build --release --locked -p desktop --bin singularity-desktop              # 标准均衡 release
 cargo build --profile dist --locked -p desktop --bin singularity-desktop         # 最小体积发布包（fat LTO）
-$targetDirectory = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).target_directory
-Get-Item (Join-Path $targetDirectory 'dist/singularity-desktop.exe')
+pwsh -File scripts/update-desktop.ps1 -TargetPath <path\to\Singularity.exe> [-BuildProfile release-fast|release|dist] [-SourcePath <cargo-artifact-exe>]
 ```
 
-发布文件为原生单文件 `singularity-desktop.exe`（更新前先退出占锁实例；本机路径与构建缓存阈值见 `AGENTS.local.md`）。升级 `rune` / `rune-kit` 时手测行内/独立/矩阵公式、流程图/时序图/宽图、diff 选中复制与深浅色动效，并在系统“减少动态效果”下核查一次。
+发布文件为原生单文件 `singularity-desktop.exe`。Windows 本地包更新统一通过 `scripts/update-desktop.ps1` 执行：脚本从当前工作树 Cargo 构建（或显式 `-SourcePath`）获取产物，仅对路径完全匹配 `-TargetPath` 的进程请求正常关闭（不按进程名强杀，不触碰其他路径同名实例或无头服务；无法核实归属、拒绝退出或文件占锁时保留原包并中止），替换后校验 SHA-256 并在隔离临时 `SINGULARITY_HOME` 验证 `[desktop-ready]`、0 子进程、0 `ERROR`/`WARN` 日志与退出码 0，失败自动回滚原包。本机目标路径与构建缓存阈值见 `AGENTS.local.md`。升级 `rune` / `rune-kit` 时手测行内/独立/矩阵公式、流程图/时序图/宽图、diff 选中复制与深浅色动效，并在系统“减少动态效果”下核查一次。
