@@ -35,57 +35,78 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check production source size
-        run: pwsh -File scripts/check.ps1 -Scope size
-
-      - name: Check workspace architecture and docs
-        run: pwsh -File scripts/check.ps1 -Scope arch -Check
-
-      - name: Detect changed scopes
+      - name: Check production source size & detect changed scopes
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = "Stop"
-          $base = if ($env:EVENT_NAME -eq "pull_request") { $env:BASE_SHA } else { $env:BEFORE_SHA }
-          $head = $env:HEAD_SHA
-          $runRust = $false
+          $zeroSha = "0" * 40
+          $head = (& git rev-parse --verify "HEAD^{commit}" 2>$null)
+          if ($LASTEXITCODE -ne 0 -or -not $head) {
+            throw "Failed to resolve checked-out HEAD commit."
+          }
+          $head = ([string]$head).Trim()
 
-          $baseValid = $false
-          if ($base -and $base -ne ("0" * 40)) {
-            $null = & git cat-file -e "$base^{commit}" 2>$null
-            $baseValid = ($LASTEXITCODE -eq 0)
+          $resolvedBase = ""
+          $unknownReason = ""
+
+          if ($env:EVENT_NAME -eq "pull_request") {
+            $p2 = (& git rev-parse --verify "HEAD^2^{commit}" 2>$null)
+            $isSyntheticPrMerge = ($LASTEXITCODE -eq 0 -and $p2 -and $env:PR_HEAD_SHA -and ([string]$p2).Trim() -ceq $env:PR_HEAD_SHA.Trim())
             $global:LASTEXITCODE = 0
-          }
-
-          if (-not $baseValid) {
-            Write-Host "Base commit unavailable ($base); falling back to full CI."
-            $runRust = $true
-          } else {
-            $files = @(& git -c core.quotepath=false diff --name-only --no-renames $base $head)
-            if ($LASTEXITCODE -ne 0) {
-              $global:LASTEXITCODE = 0
-              Write-Host "git diff failed; falling back to full CI."
-              $runRust = $true
-            } else {
-              Write-Host "Changed files ($($files.Count)):"
-              foreach ($f in $files) {
-                $p = $f.Replace('\', '/')
-                Write-Host "  $p"
-                if ($p -match '^((README\.md|AGENTS\.md|LICENSE|\.gitignore|architecture\.html)$|(docs|\.agents|\.reviews)/)') {
-                  continue
-                }
-                $runRust = $true
+            if ($isSyntheticPrMerge) {
+              $p1 = (& git rev-parse --verify "HEAD^1^{commit}" 2>$null)
+              if ($LASTEXITCODE -eq 0 -and $p1) {
+                $resolvedBase = ([string]$p1).Trim()
+              } else {
+                $unknownReason = "Synthetic PR merge commit missing first parent."
               }
+            } elseif ($env:PR_BASE_SHA -and $env:PR_BASE_SHA -ne $zeroSha) {
+              $null = & git cat-file -e "$($env:PR_BASE_SHA)^{commit}" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $mb = (& git merge-base $env:PR_BASE_SHA $head 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $mb) {
+                  $resolvedBase = ([string]$mb).Trim()
+                } else {
+                  $unknownReason = "No common ancestor between PR base ($($env:PR_BASE_SHA)) and HEAD ($head)."
+                }
+              } else {
+                $unknownReason = "PR base commit unavailable ($($env:PR_BASE_SHA))."
+              }
+            } else {
+              $unknownReason = "PR base SHA missing."
             }
+            $global:LASTEXITCODE = 0
+          } elseif ($env:EVENT_NAME -eq "push") {
+            if ($env:BEFORE_SHA -and $env:BEFORE_SHA -ne $zeroSha) {
+              $null = & git cat-file -e "$($env:BEFORE_SHA)^{commit}" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $resolvedBase = $env:BEFORE_SHA.Trim()
+              } else {
+                $unknownReason = "Push before commit unavailable ($($env:BEFORE_SHA))."
+              }
+              $global:LASTEXITCODE = 0
+            } else {
+              $unknownReason = "Push before SHA missing or zero ($($env:BEFORE_SHA))."
+            }
+          } else {
+            $unknownReason = "No diff base defined for event '$($env:EVENT_NAME)'."
           }
 
-          $rustOut = if ($runRust) { "true" } else { "false" }
-          Write-Host "Scope outputs: rust=$rustOut"
-          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "rust=$rustOut"
+          if ($unknownReason) {
+            pwsh -File scripts/check.ps1 -Scope size -BaseUnknown -BaseUnknownReason $unknownReason -CiScopeOutput $env:GITHUB_OUTPUT
+          } else {
+            pwsh -File scripts/check.ps1 -Scope size -BaseRef $resolvedBase -HeadRef $head -DirectBase -CiScopeOutput $env:GITHUB_OUTPUT
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check workspace architecture and docs
+        run: pwsh -File scripts/check.ps1 -Scope arch -Check
 
   supply-chain:
     name: Supply-chain policy
