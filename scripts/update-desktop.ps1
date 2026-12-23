@@ -272,13 +272,15 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
 
     $prevHome = $env:SINGULARITY_HOME
     $prevLog = $env:SINGULARITY_LOG
+    $prevRustLog = $env:RUST_LOG
     $proc = $null
     $procStartTicks = [int64]0
 
     try {
         $env:SINGULARITY_HOME = $verifyHome
-        $filter = if ($env:SINGULARITY_LOG) { $env:SINGULARITY_LOG } else { $env:RUST_LOG }
-        if ($filter) { $env:SINGULARITY_LOG = "$filter,desktop::ui::events=info" }
+        # Do not inherit caller log filters (e.g. SINGULARITY_LOG=off / RUST_LOG=off) that could hide WARN/ERROR or [desktop-ready].
+        Remove-Item Env:SINGULARITY_LOG -ErrorAction SilentlyContinue
+        Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue
 
         $logPath = Join-Path $verifyHome 'logs\singularity.log'
         $proc = Start-Process -FilePath $ExePath -PassThru
@@ -301,7 +303,11 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
             throw "Verification launch timed out waiting for [desktop-ready] in '$logPath'."
         }
 
-        $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($proc.Id)" -ErrorAction SilentlyContinue)
+        try {
+            $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($proc.Id)" -ErrorAction Stop)
+        } catch {
+            throw "Verification launch failed: unable to query child processes for PID $($proc.Id): $_"
+        }
         $childCount = $children.Count
         if ($childCount -gt 0) {
             $childNames = ($children | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '
@@ -338,7 +344,13 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
             throw "Verification launch exited with non-zero code $exitCode."
         }
 
-        $logLines = if (Test-Path -LiteralPath $logPath -PathType Leaf) { [System.IO.File]::ReadAllLines($logPath) } else { @() }
+        if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) {
+            throw "Verification log file is missing after exit: '$logPath'."
+        }
+        $logLines = [System.IO.File]::ReadAllLines($logPath)
+        if (-not ($logLines | Where-Object { $_.Contains('[desktop-ready]') })) {
+            throw "Verification log at '$logPath' does not contain [desktop-ready]."
+        }
         $errLines = @($logLines | Where-Object { $_ -cmatch '^\S+\s+ERROR(?:\s|$)' })
         $warnLines = @($logLines | Where-Object { $_ -cmatch '^\S+\s+WARN(?:\s|$)' })
         if ($errLines.Count -gt 0 -or $warnLines.Count -gt 0) {
@@ -370,8 +382,88 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
         }
         if ($null -eq $prevHome) { Remove-Item Env:SINGULARITY_HOME -ErrorAction SilentlyContinue } else { $env:SINGULARITY_HOME = $prevHome }
         if ($null -eq $prevLog) { Remove-Item Env:SINGULARITY_LOG -ErrorAction SilentlyContinue } else { $env:SINGULARITY_LOG = $prevLog }
+        if ($null -eq $prevRustLog) { Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue } else { $env:RUST_LOG = $prevRustLog }
         Remove-DirWithRetry $verifyRoot
     }
+}
+
+function Format-FileDiagnostic([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $hashNote = try { "sha256=$(Get-Sha256 $Path)" } catch { "sha256=unreadable ($($_.Exception.Message))" }
+    return "'$Path' ($hashNote)"
+}
+
+function Restore-VerifiedBackup([string]$TargetPath, [string]$BackupPath, [string]$FailedCopyPath, [string]$ExpectedOriginalHash) {
+    $targetDiag = Format-FileDiagnostic $TargetPath
+    $backupExists = Test-Path -LiteralPath $BackupPath -PathType Leaf
+    if (-not $backupExists) {
+        $surviving = if ($targetDiag) {
+            "Preserved current file at $targetDiag."
+        } else {
+            "Target '$TargetPath' is also absent."
+        }
+        Write-Warning "Rollback skipped: backup '$BackupPath' is missing. $surviving"
+        return
+    }
+
+    $backupHash = try { Get-Sha256 $BackupPath } catch {
+        $targetNote = if ($targetDiag) { " target=$targetDiag" } else { '' }
+        Write-Warning "Rollback aborted: unable to read backup '$BackupPath' ($($_.Exception.Message)). Preserved recoverable files: backup='$BackupPath'$targetNote."
+        return
+    }
+    if ($backupHash -cne $ExpectedOriginalHash) {
+        $targetNote = if ($targetDiag) { " target=$targetDiag" } else { '' }
+        Write-Warning "Rollback aborted: backup '$BackupPath' hash ($backupHash) does not match original ($ExpectedOriginalHash). Preserved recoverable files: backup='$BackupPath'$targetNote."
+        return
+    }
+
+    $restored = $false
+    $lastErr = ''
+    for ($i = 0; $i -lt 15; $i++) {
+        try {
+            if (Test-Path -LiteralPath $TargetPath -PathType Leaf) {
+                [System.IO.File]::Replace($BackupPath, $TargetPath, $FailedCopyPath, $true)
+            } else {
+                [System.IO.File]::Move($BackupPath, $TargetPath)
+            }
+            $restored = $true
+            break
+        } catch {
+            $lastErr = $_.Exception.Message
+            if ($i -lt 14) { Start-Sleep -Milliseconds 150 }
+        }
+    }
+
+    if (-not $restored) {
+        $afterTargetDiag = Format-FileDiagnostic $TargetPath
+        $targetNote = if ($afterTargetDiag) { " target=$afterTargetDiag" } else { '' }
+        Write-Warning "Rollback failed for '$TargetPath' ($lastErr). Preserved recoverable files: backup='$BackupPath' (sha256=$backupHash)$targetNote."
+        return
+    }
+
+    $restoredHash = Get-Sha256 $TargetPath
+    if ($restoredHash -cne $ExpectedOriginalHash) {
+        $failedNote = if (Test-Path -LiteralPath $FailedCopyPath -PathType Leaf) { " previousAttempt='$FailedCopyPath'" } else { '' }
+        Write-Warning "Rollback restored '$TargetPath' but hash ($restoredHash) differed from original ($ExpectedOriginalHash).$failedNote"
+        return
+    }
+
+    if (Test-Path -LiteralPath $FailedCopyPath -PathType Leaf) {
+        Remove-Item -LiteralPath $FailedCopyPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-FileWithRetry([string]$FilePath) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $true }
+    for ($i = 0; $i -lt 15; $i++) {
+        try {
+            Remove-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+            return $true
+        } catch {
+            if ($i -lt 14) { Start-Sleep -Milliseconds 150 }
+        }
+    }
+    return $false
 }
 
 # --- Main flow ---
@@ -428,73 +520,89 @@ Assert-TargetUnlocked $normalizedTarget $unlockRetries
 $runId = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $stagePath = "$normalizedTarget.stage-$runId.tmp"
 $backupPath = "$normalizedTarget.bak-$runId.tmp"
+$rollbackFailedPath = "$normalizedTarget.failed-$runId.tmp"
 $hadOriginal = Test-Path -LiteralPath $normalizedTarget -PathType Leaf
 $originalHash = if ($hadOriginal) { Get-Sha256 $normalizedTarget } else { '' }
-$swapped = $false
+$targetHash = ''
+$verify = $null
 
-try {
-    Copy-Item -LiteralPath $resolvedSource -Destination $stagePath -Force -ErrorAction Stop
-    $stagedHash = Get-Sha256 $stagePath
-    if ($stagedHash -cne $sourceHash) {
-        throw "Staged hash mismatch (expected $sourceHash, got $stagedHash)."
-    }
-
-    if ($hadOriginal) {
-        [System.IO.File]::Move($normalizedTarget, $backupPath)
-    }
-    [System.IO.File]::Move($stagePath, $normalizedTarget)
-    $swapped = $true
-
-    $targetHash = Get-Sha256 $normalizedTarget
-    if ($targetHash -cne $sourceHash) {
-        throw "Target hash mismatch after replace (expected $sourceHash, got $targetHash)."
-    }
-
-    $verify = Test-IsolatedDesktopStartup $normalizedTarget $verifyParent $runId $ReadyTimeoutSeconds $GracefulTimeoutSeconds
-
-    if ($hadOriginal -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
-        Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
-    }
-
-    [ordered]@{
-        targetPath          = $normalizedTarget
-        sourcePath          = $resolvedSource
-        sha256              = $targetHash
-        replaced            = $true
-        hadOriginal         = $hadOriginal
-        closedTargetPids    = $closeInfo.ClosedPids
-        untouchedOtherCount = $closeInfo.UntouchedOtherCount
-        verification        = $verify
-    } | ConvertTo-Json -Depth 4
-} catch {
-    $err = $_
-    if ($swapped) {
-        try {
-            for ($i = 0; $i -lt 15; $i++) {
-                if (-not (Test-Path -LiteralPath $normalizedTarget -PathType Leaf)) { break }
-                try {
-                    Remove-Item -LiteralPath $normalizedTarget -Force -ErrorAction Stop
-                    break
-                } catch {
-                    if ($i -eq 14) { throw }
-                    Start-Sleep -Milliseconds 150
-                }
-            }
-            if ($hadOriginal -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
-                [System.IO.File]::Move($backupPath, $normalizedTarget)
-                $restoredHash = Get-Sha256 $normalizedTarget
-                if ($restoredHash -cne $originalHash) {
-                    Write-Warning "Rollback restored '$normalizedTarget' but hash ($restoredHash) differed from original ($originalHash)."
-                }
-            }
-        } catch {
-            Write-Warning "Rollback failed for '$normalizedTarget' (backup at '$backupPath'): $_"
+if ($hadOriginal) {
+    $replaced = $false
+    try {
+        Copy-Item -LiteralPath $resolvedSource -Destination $stagePath -Force -ErrorAction Stop
+        $stagedHash = Get-Sha256 $stagePath
+        if ($stagedHash -cne $sourceHash) {
+            throw "Staged hash mismatch (expected $sourceHash, got $stagedHash)."
         }
-    } elseif ($hadOriginal -and -not (Test-Path -LiteralPath $normalizedTarget -PathType Leaf) -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
-        try { [System.IO.File]::Move($backupPath, $normalizedTarget) } catch { Write-Warning "Failed to restore backup '$backupPath': $_" }
+
+        # Atomic same-directory replacement eliminates any absent-target gap between removing old and moving new.
+        [System.IO.File]::Replace($stagePath, $normalizedTarget, $backupPath, $true)
+        $replaced = $true
+
+        $targetHash = Get-Sha256 $normalizedTarget
+        if ($targetHash -cne $sourceHash) {
+            throw "Target hash mismatch after replace (expected $sourceHash, got $targetHash)."
+        }
+
+        $verify = Test-IsolatedDesktopStartup $normalizedTarget $verifyParent $runId $ReadyTimeoutSeconds $GracefulTimeoutSeconds
+    } catch {
+        $err = $_
+        if ($replaced) {
+            Restore-VerifiedBackup $normalizedTarget $backupPath $rollbackFailedPath $originalHash
+        }
+        if (Test-Path -LiteralPath $stagePath -PathType Leaf) {
+            Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
+        }
+        throw $err
     }
-    if (Test-Path -LiteralPath $stagePath -PathType Leaf) {
-        Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
+} else {
+    $installed = $false
+    try {
+        Copy-Item -LiteralPath $resolvedSource -Destination $stagePath -Force -ErrorAction Stop
+        $stagedHash = Get-Sha256 $stagePath
+        if ($stagedHash -cne $sourceHash) {
+            throw "Staged hash mismatch (expected $sourceHash, got $stagedHash)."
+        }
+
+        [System.IO.File]::Move($stagePath, $normalizedTarget)
+        $installed = $true
+
+        $targetHash = Get-Sha256 $normalizedTarget
+        if ($targetHash -cne $sourceHash) {
+            throw "Target hash mismatch after first install (expected $sourceHash, got $targetHash)."
+        }
+
+        $verify = Test-IsolatedDesktopStartup $normalizedTarget $verifyParent $runId $ReadyTimeoutSeconds $GracefulTimeoutSeconds
+    } catch {
+        $err = $_
+        if ($installed) {
+            if (-not (Remove-FileWithRetry $normalizedTarget)) {
+                Write-Warning "First-install cleanup could not remove unverified file at '$normalizedTarget'."
+            }
+        }
+        if (Test-Path -LiteralPath $stagePath -PathType Leaf) {
+            Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
+        }
+        throw $err
     }
-    throw $err
 }
+
+# Verification succeeded: rollback scope is closed; never delete or roll back the verified target below.
+if ($hadOriginal -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+    try {
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+    } catch {
+        Write-Warning "Verified new package at '$normalizedTarget' was kept, but removing backup '$backupPath' failed: $_"
+    }
+}
+
+[ordered]@{
+    targetPath          = $normalizedTarget
+    sourcePath          = $resolvedSource
+    sha256              = $targetHash
+    replaced            = $true
+    hadOriginal         = $hadOriginal
+    closedTargetPids    = $closeInfo.ClosedPids
+    untouchedOtherCount = $closeInfo.UntouchedOtherCount
+    verification        = $verify
+} | ConvertTo-Json -Depth 4
