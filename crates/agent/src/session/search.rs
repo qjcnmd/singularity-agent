@@ -36,7 +36,18 @@ const SEARCH_TRIGRAM_SQL: &str =
     search_sql!("entries_fts f JOIN search_docs d ON d.rowid = f.rowid", "entries_fts MATCH ?1");
 const SEARCH_CJK_SQL: &str =
     search_sql!("entries_cjk_fts f JOIN search_docs d ON d.rowid = f.rowid", "entries_cjk_fts MATCH ?1");
-const SEARCH_INSTR_SQL: &str = search_sql!("search_docs d", "instr(d.content_folded, ?1) > 0");
+// Walk sessions in display order. The (session_id, rowid) index lets each
+// short query stop at the newest match and the whole search stop at 50.
+const SEARCH_INSTR_SQL: &str = "
+    SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
+    FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
+    JOIN search_docs d ON d.rowid = (
+        SELECT rowid FROM search_docs
+        WHERE session_id = s.id AND instr(content_folded, ?1) > 0
+        ORDER BY rowid DESC LIMIT 1
+    )
+    WHERE ?2 IS NULL OR w.root_key = ?2
+    ORDER BY s.updated_at DESC, s.id LIMIT 50";
 
 impl SessionStore {
     pub fn search(&self, query: &str, workspace_root: Option<&str>) -> Result<Vec<SessionSearchHit>> {
