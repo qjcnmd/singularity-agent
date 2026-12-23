@@ -188,6 +188,7 @@ impl HistoryProjector {
                 turn.finished_at = Some(timestamp.clone());
                 turn.status = *outcome;
                 turn.error.clone_from(error);
+                turn.items.shrink_to_fit();
             }
             SessionEntry::Record { .. } => {}
         }

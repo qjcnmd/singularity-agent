@@ -38,15 +38,18 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
         }
         SidebarAction::OpenSearchHit { session_id, entry_id } => {
             app.pending_branch_switch = None;
+            app.search_landing = None;
             if let Some(bridge) = app.bridge.as_ref()
                 && app.store.select_session(&session_id, bridge)
                 && !entry_id.is_empty()
             {
-                app.pending_branch_switch = Some(super::super::PendingBranchSwitch {
+                let target = super::super::PendingBranchSwitch {
                     selection_request: app.store.selection_request(),
                     session_id,
                     entry_id,
-                });
+                };
+                app.pending_branch_switch = Some(target.clone());
+                app.search_landing = Some((target, app.store.search_query.clone()));
             }
             sync_after_state_change(app);
             ensure_data_loaded(app);

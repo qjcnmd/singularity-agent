@@ -16,7 +16,7 @@ use protocol::{
     BackgroundTaskState, HistoryItem, HistoryMessageRole, ImageAttachment, PendingQuestion, SessionPhase,
     TurnStatus, UserQuestionAnswer,
 };
-use rune::{Cursor, El, GrowthSpec, Pixels, ScrollPos, ScrollSpec, TextEdit, col, el, row};
+use rune::{Cursor, El, Pixels, TextEdit, col, el};
 
 use super::CachedTheme;
 use super::annotations::{
@@ -25,11 +25,10 @@ use super::annotations::{
 };
 use super::motion::{TimedFlag, clamp_dt_f32};
 use super::primitives::toggle_set;
-use crate::icons;
 use crate::state::annotations::DraftAnnotation;
 use crate::state::timeline::{ActivityRowItem, TimelineItem};
 use crate::state::{AppStore, LoadStatus, QuestionDraft};
-use crate::theme::{CONVERSATION_MAX_WIDTH, RADIUS_MD, RADIUS_PILL, ThemeTokens, apply_shadows};
+use crate::theme::{RADIUS_MD, ThemeTokens};
 use protocol::VisibleBackgroundTask;
 
 use cards::{EditLens, txt};
@@ -76,6 +75,7 @@ pub struct ConversationUi {
     pub hovered_turn_key: Option<String>,
     pub hovered_step_key: Option<String>,
     pub anim_time_sec: f32,
+    revealing_changes: Option<String>,
     pub away_from_latest: bool,
     pub scroll_to_latest_seq: u64,
     pub seen_session_id: Option<String>,
@@ -91,7 +91,8 @@ pub struct ConversationUi {
     pub question_step_dir: f32,
     pub last_question_step: Option<(String, usize)>,
     pub pending_scroll_save: Option<(String, f32)>,
-    pub pending_scroll_restore_y: Option<f32>,
+    pub(super) pending_restore: Option<crate::state::prefs::ViewportAnchor>,
+    pub(super) absolute_scroll: bool,
     thinking_flow: thinking::ThinkingFlow,
     pub step_decode_clock: f32,
     pub step_first_seen: BTreeMap<String, f32>,
@@ -116,6 +117,7 @@ impl Default for ConversationUi {
             hovered_turn_key: None,
             hovered_step_key: None,
             anim_time_sec: 0.0,
+            revealing_changes: None,
             away_from_latest: false,
             scroll_to_latest_seq: 0,
             seen_session_id: None,
@@ -131,7 +133,8 @@ impl Default for ConversationUi {
             question_step_dir: 1.0,
             last_question_step: None,
             pending_scroll_save: None,
-            pending_scroll_restore_y: None,
+            pending_restore: None,
+            absolute_scroll: false,
             thinking_flow: thinking::ThinkingFlow::default(),
             step_decode_clock: 0.0,
             step_first_seen: BTreeMap::new(),
@@ -166,6 +169,7 @@ impl ConversationUi {
         let session_changed = self.seen_session_id.as_deref() != active_sid;
         let rev_changed = self.seen_timeline_revision != Some(timeline_rev);
         if session_changed {
+            self.revealing_changes = None;
             self.seen_session_id = active_sid.map(str::to_owned);
             self.seen_timeline_keys.clear();
             self.step_first_seen.clear();
@@ -296,6 +300,10 @@ impl ConversationUi {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConversationAction {
+    ToggleChanges {
+        key: String,
+    },
+    ChangesRevealed,
     ToggleExpanded {
         key: String,
     },
@@ -372,6 +380,11 @@ pub fn apply_conversation_action(
     now: Instant,
 ) {
     match action {
+        ConversationAction::ToggleChanges { key } => {
+            toggle_set(&mut ui.expanded_keys, &key);
+            ui.revealing_changes = ui.expanded_keys.contains(&key).then_some(key);
+        }
+        ConversationAction::ChangesRevealed => ui.revealing_changes = None,
         ConversationAction::ToggleExpanded { key } => toggle_set(&mut ui.expanded_keys, &key),
         ConversationAction::ToggleActivityGroup { key } => toggle_set(&mut ui.toggled_activity_groups, &key),
         ConversationAction::ToggleMermaidSource { key } => {
@@ -590,127 +603,9 @@ pub fn apply_question_event(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat top-level conversation view entry parameters"
-)]
-pub fn conversation_view<S: 'static>(
-    store: &AppStore,
-    theme: &CachedTheme,
-    reduced_motion: bool,
-    ui: &ConversationUi,
-    annotations_ui: &AnnotationsUi,
-    session_images: &BTreeMap<(String, String), Pixels>,
-    on_action: impl Fn(&mut S, ConversationAction) + Clone + 'static,
-    on_inline_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Clone + 'static,
-) -> El {
-    let tokens = &theme.tokens;
-    let cb: ConvCb<S> = Rc::new(on_action);
-    let inline_lens: EditLens<S> = Rc::new(on_inline_edit);
-    let Some(session) = store.sync.session.as_ref() else {
-        return render_no_session(store, tokens, &cb);
-    };
-    let timeline = store.active_timeline();
-    let (session_id, cwd) = (session.summary.thread_id.as_str(), session.summary.cwd.as_str());
-    let user_home = store.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
-    let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
-    let can_edit = session.runtime.phase == SessionPhase::Idle
-        && !tasks.iter().any(|t| matches!(t.state, BackgroundTaskState::Running));
-    let ctx = ConvCtx {
-        store,
-        theme,
-        reduced_motion,
-        session_id,
-        cwd,
-        user_home,
-        tasks,
-        annotations,
-        can_edit,
-        ui,
-        annotations_ui,
-        session_images,
-        cb: &cb,
-        inline_lens: &inline_lens,
-    };
-
-    let mut doc = col()
-        .key(format!("conversation-doc-{session_id}"))
-        .w_full()
-        .max_w(CONVERSATION_MAX_WIDTH)
-        .min_w(0.0)
-        .px(24.0)
-        .pt(24.0)
-        .pb(24.0)
-        .gap(10.0);
-    if !reduced_motion {
-        let mut growth = GrowthSpec::default();
-        growth.edge.mask_max = 0.0;
-        growth.edge.floor = 0.0;
-        growth.edge.clip = false;
-        growth.edge.overflow = true;
-        doc = doc.growth(growth);
-    }
-    if ui.session_fade.is_active() {
-        doc = doc.opacity(super::motion::ease_out(f64::from(ui.session_fade.progress())));
-    }
-    for (idx, row_data) in timeline.iter().enumerate() {
-        let prev_key = idx.checked_sub(1).map(|i| timeline[i].key.as_str());
-        doc = doc.child(render_timeline_row(row_data, prev_key, idx == 0, &ctx));
-    }
-    let cb_far = std::rc::Rc::clone(&cb);
-    let cb_scr = std::rc::Rc::clone(&cb);
-    let sid_scr = session_id.to_owned();
-    let stick_bottom = ui.cached_has_running_activity
-        || ui.new_bubble_enter.is_active()
-        || store
-            .sync
-            .session
-            .as_ref()
-            .is_some_and(|s| matches!(s.runtime.phase, SessionPhase::Running | SessionPhase::Compacting));
-    let scroll = col()
-        .key("conversation-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .scroll(ScrollSpec { stick_bottom })
-        .on_far_from_bottom(48.0, move |s: &mut S, away: bool| {
-            cb_far(s, ConversationAction::SetAwayFromLatest(away));
-        })
-        .on_scroll_offset_state(move |s: &mut S, pos: ScrollPos, _tx| {
-            let y = if pos.offset[1] >= (pos.max[1] - 4.0).max(0.0) {
-                0.0
-            } else {
-                pos.offset[1]
-            };
-            cb_scr(s, ConversationAction::ScrollOffsetChanged { session_id: sid_scr.clone(), y });
-        })
-        .child(doc);
-    let mut surface = col().key("conversation-surface").w_full().grow(1.0).min_w(0.0).child(scroll);
-    if ui.away_from_latest {
-        let cb_j = cb;
-        let btn = apply_shadows(
-            el().key("return-to-latest")
-                .size(34.0, 34.0)
-                .radius(RADIUS_PILL)
-                .fill(tokens.raised)
-                .border(0.75, tokens.line)
-                .hover_fill(tokens.fill)
-                .press_fill(tokens.fill_hover)
-                .press_scale(0.94)
-                .cursor(Cursor::Pointer)
-                .focusable(true)
-                .role("button")
-                .label("回到最新消息")
-                .center()
-                .on_press(move |s: &mut S| cb_j(s, ConversationAction::ReturnToLatest))
-                .child(icons::arrow_down(16.0, tokens.ink_soft, 1.8)),
-            &tokens.shadows.soft,
-        );
-        surface = surface.child(row().pin(Some(0.0), None, Some(0.0), Some(12.0)).center().child(btn));
-    }
-    surface
-}
+mod viewport;
+pub use viewport::conversation_view;
+pub(super) use viewport::desktop_view;
 
 pub(super) fn render_no_session<S: 'static>(store: &AppStore, tokens: &ThemeTokens, cb: &ConvCb<S>) -> El {
     let LoadStatus::Error(msg) = &store.session_load else {

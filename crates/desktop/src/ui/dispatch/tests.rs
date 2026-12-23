@@ -476,6 +476,20 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     );
     assert_eq!(h.app.pending_branch_switch, None);
     assert!(h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a)));
+    assert_eq!(h.app.search_landing.as_ref().unwrap().0.entry_id, "entry-live");
+    h.app.store.search_query = "needle".into();
+    handle_sidebar(
+        &mut h.app,
+        SidebarAction::OpenSearchHit {
+            session_id: TEST_SESSION_ID.into(),
+            entry_id: "entry-next".into(),
+        },
+    );
+    handle_sidebar(&mut h.app, SidebarAction::ClearSearch);
+    assert_eq!(h.app.pending_branch_switch.as_ref().unwrap().entry_id, "entry-next");
+    assert_eq!(h.app.search_landing.as_ref().unwrap().1, "needle");
+    handle_sidebar(&mut h.app, SidebarAction::SelectSession("sess-b-search".into()));
+    assert!(h.app.search_landing.is_none());
 }
 
 #[test]

@@ -4,6 +4,8 @@ use protocol::McpConnectionState;
 use rune::{Key, KeyEvent, Tx, Waker};
 
 use crate::bridge::Bridge;
+use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
+use crate::state::timeline::TimelineItem;
 use crate::state::{LoadStatus, ToastKind};
 
 use super::DesktopApp;
@@ -53,6 +55,68 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     }
 }
 
+fn update_conversation_scroll(app: &mut DesktopApp, tx: &mut Tx, now: Instant) {
+    if app.conversation.scroll_to_latest_seq != app.last_scroll_to_latest_seq {
+        app.last_scroll_to_latest_seq = app.conversation.scroll_to_latest_seq;
+        tx.scroll_to_bottom("conversation-scroll");
+    }
+    if app.conversation.pending_restore.is_some()
+        && app
+            .store
+            .sync
+            .session
+            .as_ref()
+            .is_some_and(|s| app.store.active_session_id() == Some(s.summary.thread_id.as_str()))
+        && let Some(anchor) = app.conversation.pending_restore.take()
+    {
+        match anchor {
+            ViewportAnchor::Anchored { anchor_item_id, offset } if anchor_item_id == SCROLL_ANCHOR_ID => {
+                tx.scroll_to_instant_f64("conversation-scroll", 0.0, offset);
+            }
+            ViewportAnchor::Anchored { anchor_item_id, offset }
+                if app.store.active_timeline().iter().any(|row| row.key == anchor_item_id) =>
+            {
+                tx.scroll_to_anchor(rune::ScrollAnchor::new(anchor_item_id, offset));
+            }
+            _ => tx.scroll_to_bottom_instant("conversation-scroll"),
+        }
+    }
+    if let Some(req) = app.annotations.jump_request.take() {
+        let message_id = match req {
+            crate::state::annotations::AnnotationJumpTarget::Sent { message_id, .. } => Some(message_id),
+            crate::state::annotations::AnnotationJumpTarget::Draft { annotation_id } => app
+                .store
+                .active_annotations()
+                .iter()
+                .find(|a| a.id == annotation_id)
+                .map(|a| a.message_id.clone()),
+        };
+        if let Some(id) = message_id
+            && let Some(row) = app
+                .store
+                .active_timeline()
+                .iter()
+                .find(|row| matches!(&row.item, TimelineItem::History(item) if item.id() == id))
+        {
+            tx.scroll_into_view(row.key.clone());
+        }
+    }
+
+    if let Some((sid, y)) = app.conversation.pending_scroll_save.take()
+        && app.store.active_session_id() == Some(sid.as_str())
+    {
+        let next = if y > 0.0 {
+            ViewportAnchor::Anchored {
+                anchor_item_id: SCROLL_ANCHOR_ID.to_owned(),
+                offset: f64::from(y),
+            }
+        } else {
+            ViewportAnchor::Following
+        };
+        app.store.set_viewport_anchor(next, now);
+    }
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "flat sequential event/action router kept together for readability"
@@ -87,52 +151,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         app.composer.pending_focus_input = false;
         tx.focus("composer-input", false);
     }
-    if app.conversation.scroll_to_latest_seq != app.last_scroll_to_latest_seq {
-        app.last_scroll_to_latest_seq = app.conversation.scroll_to_latest_seq;
-        tx.scroll_to_bottom("conversation-scroll");
-    }
-    if app.conversation.pending_scroll_restore_y.is_some()
-        && app
-            .store
-            .sync
-            .session
-            .as_ref()
-            .is_some_and(|s| app.store.active_session_id() == Some(s.summary.thread_id.as_str()))
-        && let Some(y) = app.conversation.pending_scroll_restore_y.take()
-    {
-        tx.scroll_to_y("conversation-scroll", y);
-    }
-    if let Some(req) = app.annotations.jump_request.take() {
-        let target_key = match req {
-            crate::state::annotations::AnnotationJumpTarget::Sent { message_id, .. } => {
-                Some(format!("md-{message_id}"))
-            }
-            crate::state::annotations::AnnotationJumpTarget::Draft { annotation_id } => app
-                .store
-                .active_annotations()
-                .iter()
-                .find(|a| a.id == annotation_id)
-                .map(|a| format!("md-{}", a.message_id)),
-        };
-        if let Some(key) = target_key {
-            tx.scroll_into_view(key);
-        }
-    }
-
     let now = Instant::now();
-    if let Some((sid, y)) = app.conversation.pending_scroll_save.take()
-        && app.store.active_session_id() == Some(sid.as_str())
-    {
-        let next = if y > 0.0 {
-            crate::state::prefs::ViewportAnchor::Anchored {
-                anchor_item_id: crate::state::prefs::SCROLL_ANCHOR_ID.to_owned(),
-                offset: f64::from(y),
-            }
-        } else {
-            crate::state::prefs::ViewportAnchor::Following
-        };
-        app.store.set_viewport_anchor(next, now);
-    }
     if let Some(form) = app.settings.provider_editor.as_mut()
         && form.invalidate_discovery_if_changed(&mut app.store)
     {
@@ -155,6 +174,17 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         if flushed {
             changed = true;
         }
+    }
+
+    update_conversation_scroll(app, tx, now);
+    // A newly opened changes tab may still be waiting for its file list.
+    if let Some(crate::state::workspace::FileTab::Changes { cwd, focus_path, .. }) =
+        app.store.file_tabs.active_tab_mut()
+        && focus_path.is_some()
+        && app.store.workspace_changes.latest_changed_files(cwd).is_some()
+        && let Some(path) = focus_path.take()
+    {
+        tx.scroll_center(format!("diff-file-{path}"));
     }
 
     let live_w = app.viewport_size.get().0;

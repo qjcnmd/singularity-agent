@@ -40,9 +40,7 @@ pub(super) fn render_timeline_row<S: 'static>(
                 && store.file_tabs.active_tab().is_some_and(
                     |t| matches!(t, FileTab::Changes { cwd: tc, .. } if workspace_key(tc) == ws_key),
                 );
-            let (kt, cb_t, cb_c, cb_f, hk, cb_h) = (
-                row_data.key.clone(),
-                std::rc::Rc::clone(cb),
+            let (cb_c, cb_f, hk, cb_h) = (
                 std::rc::Rc::clone(cb),
                 std::rc::Rc::clone(cb),
                 row_data.key.clone(),
@@ -53,23 +51,12 @@ pub(super) fn render_timeline_row<S: 'static>(
             });
             let on_f: super::cards::StrCb<S> =
                 Rc::new(move |s: &mut S, path| cb_f(s, ConversationAction::OpenFile { path }));
-            turn_changes_card(
-                &row_data.key,
-                edits,
-                ctx.cwd,
-                ui.expanded_keys.contains(&row_data.key),
-                has_git,
-                visible,
-                tokens,
-                Rc::new(move |s: &mut S| cb_t(s, ConversationAction::ToggleExpanded { key: kt.clone() })),
-                &on_c,
-                &on_f,
-            )
-            .unwrap_or_else(el)
-            .arrives_whole()
-            .on_hover_change(move |s: &mut S, inside, _| {
-                cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
-            })
+            turn_changes_card(&row_data.key, edits, ctx.cwd, ui, has_git, visible, tokens, cb, &on_c, &on_f)
+                .unwrap_or_else(el)
+                .arrives_whole()
+                .on_hover_change(move |s: &mut S, inside, _| {
+                    cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
+                })
         }
         TimelineItem::Stats { at } => {
             let hovered = ui.hovered_turn_key.as_deref() == Some(row_data.key.as_str())

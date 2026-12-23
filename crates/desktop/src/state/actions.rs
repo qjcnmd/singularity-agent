@@ -340,7 +340,9 @@ impl AppStore {
         }
         match anchor {
             ViewportAnchor::Following => {
-                self.prefs.viewport_anchors.remove(&id);
+                if self.prefs.viewport_anchors.remove(&id).is_none() {
+                    return;
+                }
             }
             anchored @ ViewportAnchor::Anchored { .. } => {
                 self.prefs.viewport_anchors.insert(id, anchored);

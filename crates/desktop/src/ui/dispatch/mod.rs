@@ -14,7 +14,9 @@ use rune::TextEdit;
 
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::execution::SessionContext;
+use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
 use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
+use crate::state::{PendingAction, TimelineItem, TimelineRow};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
 use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
@@ -95,10 +97,61 @@ pub(super) fn sync_active_workspace_diff_ui(app: &mut DesktopApp) {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
-)]
+fn search_row<'a>(rows: &'a [TimelineRow], entry_id: &str, query: &str) -> Option<&'a str> {
+    // The search index combines text blocks. History gives each block its own row.
+    let prefix = format!("{entry_id}:text:");
+    let needle = query.to_lowercase();
+    let mut first = None;
+    for row in rows {
+        if let TimelineItem::History(item) = &row.item
+            && let HistoryItem::Message { id, text, .. } = item.as_ref()
+            && id.starts_with(&prefix)
+        {
+            first.get_or_insert(row.key.as_str());
+            if text.to_lowercase().contains(&needle) {
+                return Some(&row.key);
+            }
+        }
+    }
+    first
+}
+
+fn sync_search_landing(app: &mut DesktopApp) {
+    let Some((target, query)) = app.search_landing.as_ref() else {
+        return;
+    };
+    if target.selection_request != app.store.selection_request()
+        || app.store.active_session_id() != Some(target.session_id.as_str())
+        || app.store.session_load.is_error()
+    {
+        app.search_landing = None;
+        app.pending_branch_switch = None;
+        return;
+    }
+    let action = PendingAction::SwitchBranch(target.session_id.clone());
+    if app.store.is_pending(&action)
+        || app.store.session_load.is_loading()
+        || app.store.sync.session.as_ref().is_none_or(|s| s.summary.thread_id != target.session_id)
+    {
+        return;
+    }
+    if let Some(pending) = app.pending_branch_switch.take() {
+        if let Some(bridge) = app.bridge.as_ref() {
+            app.store.switch_branch(pending.session_id, pending.entry_id, bridge);
+        }
+        return;
+    }
+    if !app.store.action_errors.contains_key(&action.origin())
+        && let Some(key) = search_row(app.store.active_timeline(), &target.entry_id, query)
+    {
+        app.conversation.pending_restore = Some(ViewportAnchor::Anchored {
+            anchor_item_id: key.to_owned(),
+            offset: -24.0,
+        });
+    }
+    app.search_landing = None;
+}
+
 pub fn sync_after_state_change(app: &mut DesktopApp) {
     let key = app.store.draft_key().map(str::to_owned);
     let draft_text = app.store.input_draft().text.clone();
@@ -121,7 +174,8 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     }
 
     let sid = app.store.active_session_id().map(str::to_owned);
-    if app.last_session_id != sid {
+    let selection_changed = app.last_session_id != sid;
+    if selection_changed {
         app.last_session_id = sid.clone();
         app.right_rail.reset_for_session();
         app.annotations.editor = None;
@@ -131,32 +185,19 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         app.conversation.inline_edit_request_seq = None;
         app.conversation.inline_edit_error = None;
         app.images.reset_for_session(sid.as_deref());
-        app.conversation.pending_scroll_restore_y = sid
+    }
+    // A refresh can unmount the document while the selection stays the same.
+    if app.store.sync.session.is_none() || selection_changed {
+        app.conversation.pending_scroll_save = None;
+        app.conversation.pending_restore = sid
             .as_deref()
-            .and_then(|id| app.store.prefs.viewport_anchors.get(id))
-            .and_then(|a| match a {
-                crate::state::prefs::ViewportAnchor::Anchored { anchor_item_id, offset }
-                    if anchor_item_id == crate::state::prefs::SCROLL_ANCHOR_ID && *offset > 0.0 =>
-                {
-                    Some(*offset as f32)
-                }
-                _ => None,
-            });
+            .map(|id| app.store.prefs.viewport_anchors.get(id).cloned().unwrap_or_default());
+        app.conversation.absolute_scroll = matches!(
+            &app.conversation.pending_restore,
+            Some(ViewportAnchor::Anchored { anchor_item_id, .. }) if anchor_item_id == SCROLL_ANCHOR_ID
+        );
     }
-
-    if let Some(pending) = app.pending_branch_switch.as_ref() {
-        let stale = pending.selection_request != app.store.selection_request()
-            || app.store.active_session_id() != Some(pending.session_id.as_str())
-            || app.store.session_load.is_error();
-        if stale {
-            app.pending_branch_switch = None;
-        } else if app.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == pending.session_id)
-            && let Some(pending) = app.pending_branch_switch.take()
-            && let Some(bridge) = app.bridge.as_ref()
-        {
-            app.store.switch_branch(pending.session_id, pending.entry_id, bridge);
-        }
-    }
+    sync_search_landing(app);
 
     sync_decoded_images(app);
 
@@ -369,15 +410,10 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
                 }
             }
             if let Some(path) = focus_path {
-                if let Some(FileTab::Changes { focus_path: fp, .. }) = app.store.file_tabs.active_tab_mut() {
-                    *fp = None;
-                }
                 let norm_path = normalize_path(&path);
                 let expanded_set = app.expanded_diff_files_by_ws.entry(ws_key.clone()).or_default();
-                if expanded_set.is_empty() {
-                    expanded_set.insert(path.clone());
-                    app.file_panel.expanded_diff_files.insert(path.clone());
-                }
+                expanded_set.insert(path.clone());
+                app.file_panel.expanded_diff_files.insert(path.clone());
                 let diff_key = (ws_key, norm_path);
                 if app.store.workspace_changes.cached_diff(&cwd, &path).is_none()
                     && !app.inflight_diffs.contains(&diff_key)

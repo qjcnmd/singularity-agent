@@ -31,7 +31,7 @@ const APP_TITLE: &str = app_core::identity::APP_NAME;
 
 use annotations::{AnnotationsUi, selection_toolbar_view};
 use composer::{ComposerUi, composer_view};
-use conversation::{ConversationUi, conversation_view};
+use conversation::ConversationUi;
 use diagram_viewer::{DiagramViewerUi, diagram_viewer_view};
 use file_panel::file_panel_view;
 use header::{HeaderUi, header_actions_menu, header_view};
@@ -138,6 +138,7 @@ pub struct DesktopApp {
     pub pending_copy: Option<String>,
     pub pending_open_urls: Vec<String>,
     pub pending_branch_switch: Option<PendingBranchSwitch>,
+    search_landing: Option<(PendingBranchSwitch, String)>,
     pub pending_search_query: Option<(String, f64)>,
     pub inflight_diffs: BTreeSet<(String, String)>,
     pub diff_errors: BTreeMap<(String, String), String>,
@@ -199,6 +200,7 @@ impl DesktopApp {
             pending_copy: None,
             pending_open_urls: Vec::new(),
             pending_branch_switch: None,
+            search_landing: None,
             pending_search_query: None,
             inflight_diffs: BTreeSet::new(),
             diff_errors: BTreeMap::new(),
@@ -316,16 +318,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let resize_el = sidebar_resize_handle(&app.store, tokens, &app.sidebar, dispatch::handle_sidebar);
 
     let header_el = header_view(&app.store, tokens, kit, &app.header, dispatch::handle_header);
-    let conv_el = conversation_view(
-        &app.store,
-        &theme,
-        reduced_motion,
-        &app.conversation,
-        &app.annotations,
-        app.images.session_pixels_map(),
-        dispatch::handle_conversation,
-        |s: &mut DesktopApp| &mut s.conversation.inline_edit,
-    );
+    let conv_el = conversation::desktop_view(app, &theme, cx.system_screen_reader());
     let bottom_dock_el = if let Some(session) = app.store.sync.session.as_ref()
         && let Some(req) = session.runtime.pending_question.as_ref()
     {

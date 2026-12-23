@@ -14,7 +14,6 @@ use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 pub(super) use crate::ui::primitives::txt;
 use crate::ui::primitives::{diff_counts_row, rotating_chevron};
 
-pub(super) type PressCb<S> = Rc<dyn Fn(&mut S)>;
 pub(super) type StrCb<S> = Rc<dyn Fn(&mut S, String)>;
 pub(super) type OptStrCb<S> = Rc<dyn Fn(&mut S, Option<String>)>;
 pub(super) type TxCb<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
@@ -495,14 +494,18 @@ pub(super) fn turn_changes_card<S: 'static>(
     item_key: &str,
     edits: &[TurnFileEdit],
     cwd: &str,
-    expanded: bool,
+    ui: &super::ConversationUi,
     has_git_changes: bool,
     changes_visible: bool,
     tokens: &ThemeTokens,
-    on_toggle: PressCb<S>,
+    cb: &super::ConvCb<S>,
     on_open_changes: &OptStrCb<S>,
     on_open_file: &StrCb<S>,
 ) -> Option<El> {
+    const HEADER_HEIGHT: f32 = 34.0;
+    const ROW_HEIGHT: f32 = 30.0;
+    const GAP: f32 = 1.0;
+    const BOTTOM_PAD: f32 = 6.0;
     let files = summarize_turn_files(edits, cwd);
     if files.is_empty() {
         return None;
@@ -510,7 +513,10 @@ pub(super) fn turn_changes_card<S: 'static>(
     let (added, deleted): (u32, u32) =
         (files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.deleted).sum());
     let on_review = std::rc::Rc::clone(on_open_changes);
-    let mut head = row().w_full().h(34.0).px(12.0).gap(8.0).center_y().child(
+    let expanded = ui.expanded_keys.contains(item_key);
+    let card_key = item_key.to_owned();
+    let on_toggle = Rc::clone(cb);
+    let mut head = row().w_full().h(HEADER_HEIGHT).px(12.0).gap(8.0).center_y().child(
         row()
             .key(format!("turn-changes-toggle-{item_key}"))
             .grow(1.0)
@@ -521,7 +527,12 @@ pub(super) fn turn_changes_card<S: 'static>(
             .role("button")
             .label(format!("本轮改动 {} 个文件", files.len()))
             .center_y()
-            .on_press(move |s: &mut S| on_toggle(s))
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                on_toggle(s, super::ConversationAction::ToggleChanges { key: card_key.clone() });
+                if !expanded {
+                    tx.release_stick_bottom("conversation-scroll");
+                }
+            })
             .child(txt(format!("本轮改动 {} 个文件", files.len()), FONT_SIZE_BLOCK, 500.0, tokens.ink))
             .children(diff_counts(added, deleted, false, tokens))
             .child(expand_chevron(expanded, 13.0, tokens.ink_faint)),
@@ -544,8 +555,10 @@ pub(super) fn turn_changes_card<S: 'static>(
                 .child(txt("查看改动", 12.0, 500.0, tokens.ink_soft)),
         );
     }
-    let mut list = col().w_full().pb(6.0).gap(1.0);
+    let mut list = col().w_full().pb(BOTTOM_PAD).gap(GAP);
+    let mut list_height = BOTTOM_PAD - GAP;
     for file in files {
+        list_height += ROW_HEIGHT + GAP;
         let (open_c, open_f, focus, raw) = (
             std::rc::Rc::clone(on_open_changes),
             std::rc::Rc::clone(on_open_file),
@@ -568,7 +581,7 @@ pub(super) fn turn_changes_card<S: 'static>(
             list.child(
                 row()
                     .w_full()
-                    .h(30.0)
+                    .h(ROW_HEIGHT)
                     .px(12.0)
                     .gap(8.0)
                     .cursor(Cursor::Pointer)
@@ -592,6 +605,32 @@ pub(super) fn turn_changes_card<S: 'static>(
                     .children(stats),
             );
     }
+    let mut panel = el()
+        .key(format!("turn-changes-list-{item_key}"))
+        .w_full()
+        .animated_height_auto(expanded, crate::ui::motion::smooth_anim())
+        .child(list);
+    // Early reveals clamp to the partially expanded scroll range. Reveal once at full height.
+    if ui.revealing_changes.as_deref() == Some(item_key) {
+        let key = item_key.to_owned();
+        let done = Rc::clone(cb);
+        panel = panel.on_layout_tx(move |s: &mut S, [_, _, _, h], tx| {
+            if h < list_height - 0.5 {
+                tx.live_only();
+                return;
+            }
+            done(s, super::ConversationAction::ChangesRevealed);
+            let target = key.clone();
+            tx.read_layout("conversation-scroll", move |_: &mut S, rect, tx| {
+                if rect.is_some_and(|r| h + HEADER_HEIGHT > r[3]) {
+                    // Rune aligns oversized centered rows at their leading edge.
+                    tx.scroll_center(target);
+                } else {
+                    tx.scroll_into_view(target);
+                }
+            });
+        });
+    }
     let card = col()
         .key(item_key.to_owned())
         .w_full()
@@ -601,12 +640,7 @@ pub(super) fn turn_changes_card<S: 'static>(
         .fill(tokens.card)
         .border(0.75, tokens.line_strong)
         .child(head)
-        .child(
-            el().key(format!("turn-changes-list-{item_key}"))
-                .w_full()
-                .animated_height_auto(expanded, crate::ui::motion::smooth_anim())
-                .child(list),
-        );
+        .child(panel);
     Some(card)
 }
 

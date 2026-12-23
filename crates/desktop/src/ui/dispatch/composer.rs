@@ -51,6 +51,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             if let Some(bridge) = app.bridge.as_ref()
                 && app.store.submit_draft(bridge, now)
             {
+                app.conversation.pending_restore = Some(crate::state::prefs::ViewportAnchor::Following);
                 app.composer.input = TextEdit::new("");
                 app.composer.suggestions_open = false;
                 app.composer.suggestion_index = 0;
