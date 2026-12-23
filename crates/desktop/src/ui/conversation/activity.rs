@@ -1,4 +1,4 @@
-use protocol::{HistoryItem, ImageAttachment, TurnStatus};
+use protocol::{BuiltinToolName, HistoryItem, ImageAttachment, TurnStatus};
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Markdown;
 
@@ -124,11 +124,16 @@ fn latest_running_header_mirror<S: 'static>(
     }
 }
 
-fn viewed_images_for_row(row: &ActivityRow) -> Option<&[ImageAttachment]> {
+fn is_direct_image_read_tool(name: &str) -> bool {
+    BuiltinToolName::from_name(name) == Some(BuiltinToolName::Read) || name == "view_image"
+}
+
+pub(super) fn viewed_images_for_row(row: &ActivityRow) -> Option<&[ImageAttachment]> {
     let ActivityRowItem::History(h) = &row.item else {
         return None;
     };
     let HistoryItem::Tool {
+        name,
         status: protocol::ToolStatus::Completed,
         result: Some(res),
         ..
@@ -136,11 +141,45 @@ fn viewed_images_for_row(row: &ActivityRow) -> Option<&[ImageAttachment]> {
     else {
         return None;
     };
-    (!res.images.is_empty() && res.output.starts_with("Read image:")).then_some(res.images.as_slice())
+    (is_direct_image_read_tool(name) && !res.is_error && !res.images.is_empty())
+        .then_some(res.images.as_slice())
 }
 
-fn is_pure_image_read_group(rows: &[ActivityRow]) -> bool {
+pub(super) fn is_pure_image_read_group(rows: &[ActivityRow]) -> bool {
     !rows.is_empty() && rows.iter().all(|r| viewed_images_for_row(r).is_some())
+}
+
+pub(super) enum ActivityGroupSegment<'a> {
+    Images {
+        run_key: String,
+        images: Vec<ImageAttachment>,
+    },
+    Row(&'a ActivityRow),
+}
+
+pub(super) fn segment_activity_group(rows: &[ActivityRow]) -> Vec<ActivityGroupSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut idx = 0;
+    while idx < rows.len() {
+        if let Some(first_imgs) = viewed_images_for_row(&rows[idx]) {
+            let run_key = format!("img-run:{}", rows[idx].key);
+            let mut run_imgs = first_imgs.to_vec();
+            idx += 1;
+            while idx < rows.len() {
+                if let Some(more) = viewed_images_for_row(&rows[idx]) {
+                    run_imgs.extend_from_slice(more);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            segments.push(ActivityGroupSegment::Images { run_key, images: run_imgs });
+        } else {
+            segments.push(ActivityGroupSegment::Row(&rows[idx]));
+            idx += 1;
+        }
+    }
+    segments
 }
 
 fn render_viewed_images_block<S: 'static>(
@@ -350,25 +389,13 @@ pub(super) fn render_activity_group<S: 'static>(
     let open_group = expanded || !collapsible;
     let body = if open_group {
         let mut inner = col().w_full().min_w(0.0).pl(18.0).pt(3.0).gap(3.0);
-        let mut idx = 0;
-        while idx < rows.len() {
-            if let Some(first_imgs) = viewed_images_for_row(&rows[idx]) {
-                let run_key = format!("img-run:{}", rows[idx].key);
-                let mut run_imgs = first_imgs.to_vec();
-                idx += 1;
-                while idx < rows.len() {
-                    if let Some(more) = viewed_images_for_row(&rows[idx]) {
-                        run_imgs.extend_from_slice(more);
-                        idx += 1;
-                    } else {
-                        break;
-                    }
+        for segment in segment_activity_group(rows) {
+            inner = match segment {
+                ActivityGroupSegment::Images { run_key, images } => {
+                    inner.child(render_viewed_images_block(&run_key, &images, true, ctx))
                 }
-                inner = inner.child(render_viewed_images_block(&run_key, &run_imgs, true, ctx));
-            } else {
-                inner = inner.child(render_activity_row(&rows[idx], true, ctx));
-                idx += 1;
-            }
+                ActivityGroupSegment::Row(row) => inner.child(render_activity_row(row, true, ctx)),
+            };
         }
         inner
     } else {

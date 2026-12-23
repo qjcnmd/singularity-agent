@@ -15,7 +15,7 @@ if ($LASTEXITCODE -or !$qa.qaHome) { throw '隔离环境准备失败' }
 
 常规实机旅程、真实模型交互、界面核验与截图**默认使用 Rune 内置的 `--inspect-socket` 实时控制管道**，无需外部桌面驱动 CLI。带 `-Tooling` 准备的环境在 `launch` 时会自动挂载当前用户专属命名管道（`inspectPipe`），通过 `-Action inspect` 直接与运行中的真实窗口通信（毫秒级、不抢焦点、不依赖屏幕坐标）：
 
-1. 后台运行 `pwsh -File scripts/qa-env.ps1 -Action launch`，等待输出 `QA_READY`。
+1. 后台运行 `pwsh -File scripts/qa-env.ps1 -Action launch`，等待输出 `QA_READY`。发 `quit` 正常退出后，等该进程输出 `QA_EXITED ... exitCode=0` 再同目录重开核查恢复（异常退出与主动 `cleanup` 的强制清理目的不同，勿混用）。
 2. 用 `-Action inspect` 执行单步调用或 `-BatchFile <steps.json>`（同一管道连接内连续跑完多步，几秒完成）：
 
 ```powershell
@@ -27,7 +27,7 @@ pwsh -File scripts/qa-env.ps1 -Action inspect -Method snap -ParamsJson "{`"path`
 
 常用方法：`hello`、`tree`、`tree.diff`、`find`、`input`（`{"events":[{"type":"tap","key":"..."}]}` / `focus_key` / `type` / `key`）、`action`、`wait`（支持 `key`/`text`/`idle`/`frame`/`timeout`，优先用条件等待而非硬 sleep）、`snap`（支持 `rect` 裁剪）、`window.resize`、`window.appearance`（`scheme`: `light`/`dark`/`system`）、`a11y.audit`、`record.start`/`record.stop`、`quit`（`{"confirm":true}`）。
 
-涉及模型或工具时可先向 `qaHome` 的无头入口或界面登记 `qaWs` 示例项目，核对模型回复、工具结果、文件及 `qaHome/logs/singularity.log`。发送 `quit` 正常退出后再 `launch` 可复查重启恢复，上次日志保留在 `qaRoot` 下。仅当改动直接涉及 Windows 中文输入法（IME）、系统原生文件弹窗或系统 DPI 缩放等 OS 外壳行为时，才需要真实桌面手测。
+验收按具体用户结果判断，启动就绪、操作生效与持久化恢复须各有对应证据（`find` 有时正是为了确认 `Esc` 后弹层已消失）。涉及模型或工具时在隔离 `qaWs` 用真实模型走正常工具链：例如用户意图是“看见缩略图”，终点就是截图里能看到实际图像像素、点击打开大图、折叠/展开与重启后仍可读，而非只看占位符；模型图标须走完设置、保存提供商、正常重启、核查各展示入口、清空再保存，并用旧配置核查兼容；交互检查覆盖输入框继续输入、`Esc` 后核对面板及取消压缩确认，并核对 `qaHome/logs/singularity.log`（上次日志保留在 `qaRoot` 下）。仅当改动直接涉及 Windows 中文输入法（IME）、系统原生文件弹窗或系统 DPI 缩放等 OS 外壳行为时，才需要真实桌面手测。
 
 ## 重放与连续观察
 

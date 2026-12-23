@@ -3,7 +3,7 @@
     Manage an isolated SINGULARITY_HOME environment for wf-qa exploratory testing of the native desktop client.
 .PARAMETER Action
     prepare : build/verify current worktree desktop binary via Cargo, clean prior owned QA environment, create temp home/workspace Git fixture, copy config.json, write state JSON.
-    launch  : verify owned QA state, stop prior owned desktop process, start singularity-desktop.exe, wait for [desktop-ready] in logs/singularity.log, then Wait-Process.
+    launch  : verify owned QA state, stop prior owned desktop process, start singularity-desktop.exe, wait for [desktop-ready] in logs/singularity.log, then wait on the process handle and fail on non-zero exit.
     status  : print current worktree QA state JSON, ownership status, and process liveness without modifying state.
     inspect : send one or a batch of Rune --inspect-socket JSON-RPC 2.0 requests to the running owned tooling instance.
     cleanup : verify owned QA state, terminate owned desktop process, retry-delete owned temp dir (up to 12s), and remove state JSON.
@@ -425,7 +425,12 @@ function Invoke-Launch {
     }
     $pipeNote = if ($inspectPipe) { " inspectPipe=$inspectPipe" } else { '' }
     Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
-    Wait-Process -Id $proc.Id
+    $proc.WaitForExit()
+    $exitCode = $proc.ExitCode
+    Write-Host "QA_EXITED sessionName=$sessionName pid=$($proc.Id) exitCode=$exitCode"
+    if ($exitCode -ne 0) {
+        throw "QA desktop process $($proc.Id) exited with non-zero code $exitCode."
+    }
 }
 
 function Invoke-Inspect {

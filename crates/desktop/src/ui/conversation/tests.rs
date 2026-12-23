@@ -160,3 +160,131 @@ fn conversation_tick_tracks_timeline_revision_and_stops_when_settled() {
     assert!(ui.tick(&store, 0.016, true));
     assert!(!ui.tick(&store, 0.016, false));
 }
+
+#[test]
+fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() {
+    use super::activity::{
+        ActivityGroupSegment, is_pure_image_read_group, segment_activity_group, viewed_images_for_row,
+    };
+    use crate::state::timeline::{ActivityRow, ActivityRowItem};
+    use protocol::{HistoryItem, ImageAttachment, ToolResult, ToolStatus};
+    use serde_json::json;
+
+    let sample_img = |id: &str| ImageAttachment {
+        id: id.into(),
+        name: format!("{id}.png"),
+        mime_type: "image/png".into(),
+        width: 120,
+        height: 80,
+    };
+    let tool_row = |key: &str,
+                    name: &str,
+                    status: ToolStatus,
+                    output: &str,
+                    is_error: bool,
+                    imgs: Vec<ImageAttachment>| {
+        ActivityRow {
+            key: key.into(),
+            item: ActivityRowItem::History(Box::new(HistoryItem::Tool {
+                id: key.into(),
+                status,
+                name: name.into(),
+                args: json!({}),
+                result: Some(ToolResult {
+                    output: output.into(),
+                    background_task_id: None,
+                    images: imgs,
+                    read_source: None,
+                    file_created: None,
+                    diff_stats: None,
+                    is_error,
+                    duration_ms: None,
+                }),
+            })),
+        }
+    };
+
+    let read_changed_prefix =
+        tool_row("r1", "read", ToolStatus::Completed, "已读取图片: a.png", false, vec![sample_img("i1")]);
+    assert_eq!(viewed_images_for_row(&read_changed_prefix).map(<[_]>::len), Some(1));
+
+    let legacy_view =
+        tool_row("r2", "view_image", ToolStatus::Completed, "legacy note", false, vec![sample_img("i2")]);
+    assert_eq!(viewed_images_for_row(&legacy_view).map(<[_]>::len), Some(1));
+
+    let code_exec_with_prefix = tool_row(
+        "r3",
+        "code_exec",
+        ToolStatus::Completed,
+        "Read image: a.png (120 × 80)\n这里还有一段必须能看到的分析",
+        false,
+        vec![sample_img("i3")],
+    );
+    let mcp_with_prefix = tool_row(
+        "r4",
+        "mcp_call",
+        ToolStatus::Completed,
+        "Read image: screenshot.png\nMCP detail",
+        false,
+        vec![sample_img("i4")],
+    );
+    assert!(viewed_images_for_row(&code_exec_with_prefix).is_none());
+    assert!(viewed_images_for_row(&mcp_with_prefix).is_none());
+
+    let read_no_img = tool_row("r5", "read", ToolStatus::Completed, "Read image: text.rs", false, vec![]);
+    let read_failed =
+        tool_row("r6", "read", ToolStatus::Failed, "Read image: bad.png", true, vec![sample_img("i6")]);
+    let read_error_flag =
+        tool_row("r7", "read", ToolStatus::Completed, "Read image: err.png", true, vec![sample_img("i7")]);
+    let read_running =
+        tool_row("r8", "read", ToolStatus::Running, "Read image: slow.png", false, vec![sample_img("i8")]);
+    let read_no_result = ActivityRow {
+        key: "r8b".into(),
+        item: ActivityRowItem::History(Box::new(HistoryItem::Tool {
+            id: "r8b".into(),
+            status: ToolStatus::Completed,
+            name: "read".into(),
+            args: json!({}),
+            result: None,
+        })),
+    };
+    assert!(viewed_images_for_row(&read_no_img).is_none());
+    assert!(viewed_images_for_row(&read_failed).is_none());
+    assert!(viewed_images_for_row(&read_error_flag).is_none());
+    assert!(viewed_images_for_row(&read_running).is_none());
+    assert!(viewed_images_for_row(&read_no_result).is_none());
+
+    let edit_row = tool_row("e1", "edit", ToolStatus::Completed, "ok", false, vec![]);
+    let read_third =
+        tool_row("r9", "read", ToolStatus::Completed, "Read image: c.png", false, vec![sample_img("i9")]);
+    let mixed = [
+        edit_row,
+        read_changed_prefix,
+        legacy_view,
+        code_exec_with_prefix,
+        read_third,
+    ];
+    assert!(is_pure_image_read_group(&mixed[1..3]));
+    assert!(!is_pure_image_read_group(&mixed[2..4]));
+
+    use ActivityGroupSegment::{Images, Row};
+    let segments = segment_activity_group(&mixed);
+    let [
+        Row(edit),
+        Images { run_key: first, images: pair },
+        Row(script),
+        Images { run_key: second, images: single },
+    ] = segments.as_slice()
+    else {
+        panic!("expected an edit, two merged reads, a script and a separate read");
+    };
+    assert_eq!(edit.key, "e1");
+    assert_eq!(pair.iter().map(|img| img.id.as_str()).collect::<Vec<_>>(), ["i1", "i2"]);
+    assert_eq!(script.key, "r3");
+    assert!(matches!(single.as_slice(), [img] if img.id == "i9"));
+    assert_ne!(first, second);
+
+    // Appending a read must preserve the group's expand/collapse key.
+    let initial = segment_activity_group(&mixed[..2]);
+    assert!(matches!(initial.as_slice(), [Row(_), Images { run_key, .. }] if run_key == first));
+}

@@ -24,10 +24,27 @@ fn reasoning_sort_and_options() {
 
 #[test]
 fn find_model_icon_matches_known_ids_case_insensitively() {
+    use std::collections::BTreeSet;
+
     use crate::model_icons::{MODEL_ICONS, find_model_icon};
-    assert_eq!(MODEL_ICONS.len(), 12);
+
+    assert!(!MODEL_ICONS.is_empty());
+    let mut seen = BTreeSet::new();
+    for spec in MODEL_ICONS {
+        let normalized = spec.id.trim().to_ascii_lowercase();
+        assert!(!normalized.is_empty(), "model icon id must not be empty");
+        assert!(seen.insert(normalized), "duplicate normalized model icon id '{}'", spec.id);
+        let exact = find_model_icon(spec.id).expect("exact model icon id should resolve");
+        assert_eq!(exact.id, spec.id);
+        assert_eq!(exact.label, spec.label);
+        let padded = format!("  {} ", spec.id.to_ascii_uppercase());
+        let lookup = find_model_icon(&padded).expect("case-insensitive padded id should resolve");
+        assert_eq!(lookup.id, spec.id);
+        assert_eq!(lookup.label, spec.label);
+    }
     assert_eq!(find_model_icon("deepseek").map(|s| s.id), Some("deepseek"));
     assert_eq!(find_model_icon("  Gemini ").map(|s| s.id), Some("gemini"));
-    assert_eq!(find_model_icon("").map(|s| s.id), None);
-    assert_eq!(find_model_icon("unknown").map(|s| s.id), None);
+    assert!(find_model_icon("").is_none());
+    assert!(find_model_icon("   ").is_none());
+    assert!(find_model_icon("unknown").is_none());
 }
