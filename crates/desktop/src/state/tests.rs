@@ -224,6 +224,8 @@ fn draft_serialization_debounce_and_clear_if_unchanged() {
     assert_eq!(due.len(), 1);
     assert!(matches!(due[0], DraftWrite::Save { .. }));
 
+    store.edit("s1", now, |_| false);
+    assert!(!store.has_pending_save("s1"));
     let mut modified = draft.clone();
     modified.text = "新草稿".into();
     store.set("s1", modified, now);
@@ -615,6 +617,36 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     assert!(store.timeline_revision() > rev_loaded);
     let session = store.sync.session.as_ref().unwrap();
     assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
+
+    for (id, thinking, delta) in [
+        ("a", true, "想"),
+        ("a", true, "法"),
+        ("b", true, "继续"),
+        ("b", true, "思考"),
+        ("c", false, " "),
+        ("c", false, "答"),
+        ("c", false, "案"),
+        ("a", true, "补充"),
+    ] {
+        store.apply_stream_frame(StreamEnvelope {
+            revision: store.sync.revision + 1,
+            event: StreamEvent::TurnEvent {
+                session_id: TEST_SESSION_ID.into(),
+                payload: Box::new(TurnEventEnvelope {
+                    turn_id: Some("t-cache".into()),
+                    phase: SessionPhase::Running,
+                    event: TurnEvent::TextDelta {
+                        item_id: id.into(),
+                        thinking,
+                        delta: delta.into(),
+                    },
+                }),
+            },
+        });
+        assert!(store.flush_pending_delta());
+        let session = store.sync.session.as_ref().unwrap();
+        assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)));
+    }
 
     store.new_task(Some(TEST_WORKSPACE_ROOT.into()), None);
     assert!(store.active_timeline().is_empty());

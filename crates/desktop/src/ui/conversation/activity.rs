@@ -3,7 +3,7 @@ use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use rune_kit::Markdown;
 
 use crate::icons;
-use crate::state::activity::{summarize_activity, tool_display};
+use crate::state::activity::{summarize_activity, tool_state};
 use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED, COMPACTION_RUNNING};
 use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus, compaction_result_text};
 use crate::state::tool_catalog::{first_line, get_tool_spec, tool_argument, tool_summary};
@@ -39,8 +39,7 @@ fn latest_running_header_mirror<S: 'static>(
                 *status == TurnStatus::Running
             }
             HistoryItem::Tool { name, status, args, result, .. } => {
-                tool_display(name, *status, args, result.as_ref(), ctx.tasks).status
-                    == protocol::ToolStatus::Running
+                tool_state(name, *status, args, result.as_ref(), ctx.tasks).0 == protocol::ToolStatus::Running
             }
             HistoryItem::Compaction { .. } | HistoryItem::Message { .. } => false,
         }

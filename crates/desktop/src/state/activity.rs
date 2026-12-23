@@ -51,13 +51,13 @@ pub struct ToolDisplayView {
     pub result: Option<ToolResult>,
 }
 
-pub fn tool_display(
+pub(crate) fn tool_state<'a>(
     name: &str,
     status: ToolStatus,
     args: &Value,
     result: Option<&ToolResult>,
-    tasks: &[VisibleBackgroundTask],
-) -> ToolDisplayView {
+    tasks: &'a [VisibleBackgroundTask],
+) -> (ToolStatus, Option<&'a VisibleBackgroundTask>) {
     let tracks_live = tool_tracks_live_tasks(name);
     let has_task_action = tracks_live
         && args.as_object().and_then(|obj| obj.get("task_action")).is_some_and(|v| match v {
@@ -71,7 +71,7 @@ pub fn tool_display(
         None
     };
     let Some(task) = bg_id.and_then(|id| tasks.iter().find(|t| t.task_id == id)) else {
-        return ToolDisplayView { status, result: result.cloned() };
+        return (status, None);
     };
     let live_status = match &task.state {
         BackgroundTaskState::Running => ToolStatus::Running,
@@ -79,6 +79,20 @@ pub fn tool_display(
         BackgroundTaskState::Failed { .. } => ToolStatus::Failed,
         BackgroundTaskState::Exited { exit_code, .. } if *exit_code != 0 => ToolStatus::Failed,
         BackgroundTaskState::Exited { .. } => ToolStatus::Completed,
+    };
+    (live_status, Some(task))
+}
+
+pub fn tool_display(
+    name: &str,
+    status: ToolStatus,
+    args: &Value,
+    result: Option<&ToolResult>,
+    tasks: &[VisibleBackgroundTask],
+) -> ToolDisplayView {
+    let (live_status, task) = tool_state(name, status, args, result, tasks);
+    let Some(task) = task else {
+        return ToolDisplayView { status, result: result.cloned() };
     };
     let (output, duration_ms) = match &task.state {
         BackgroundTaskState::Failed { message, duration_ms } => {
@@ -157,7 +171,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
                 step_count += 1;
                 let status = match history_item.as_ref() {
                     HistoryItem::Tool { name, status, args, result, .. } => {
-                        tool_display(name, *status, args, result.as_ref(), tasks).status
+                        tool_state(name, *status, args, result.as_ref(), tasks).0
                     }
                     HistoryItem::Compaction { .. } => ToolStatus::Completed,
                     HistoryItem::Thinking { status, .. }

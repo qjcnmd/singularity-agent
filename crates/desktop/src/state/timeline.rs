@@ -130,6 +130,65 @@ impl RawContent {
     }
 }
 
+// Only a continuation of the visible running tail preserves row keys, grouping and activity.
+// A new item, a hidden blank message or merged thinking must go through build_timeline.
+pub(super) fn continuing_text<'a>(
+    rows: &'a mut [TimelineRow],
+    session: &super::execution::SessionView,
+    frame: &protocol::StreamEnvelope,
+) -> Option<&'a mut String> {
+    let protocol::StreamEvent::TurnEvent { payload, .. } = &frame.event else {
+        return None;
+    };
+    let protocol::TurnEvent::TextDelta { item_id, thinking, .. } = &payload.event else {
+        return None;
+    };
+    let turn = session.facts.last()?;
+    if session.runtime.failure.is_some()
+        || !session.runtime.pending_messages.is_empty()
+        || turn.status != TurnStatus::Running
+        || payload.turn_id.as_ref().is_some_and(|id| id != &turn.turn_id)
+    {
+        return None;
+    }
+    let current = turn.items.last()?;
+    let cached = match &mut rows.last_mut()?.item {
+        TimelineItem::History(item) => item,
+        TimelineItem::ActivityGroup { rows } => {
+            let ActivityRowItem::History(item) = &mut rows.last_mut()?.item else {
+                return None;
+            };
+            item
+        }
+        _ => return None,
+    };
+    if current.id() != item_id || cached.id() != item_id {
+        return None;
+    }
+    match (thinking, current, cached.as_mut()) {
+        (
+            false,
+            HistoryItem::Message {
+                status: TurnStatus::Running,
+                role: HistoryMessageRole::Assistant,
+                text: original,
+                ..
+            },
+            HistoryItem::Message { text, .. },
+        )
+        | (
+            true,
+            HistoryItem::Thinking {
+                status: TurnStatus::Running,
+                text: original,
+                ..
+            },
+            HistoryItem::Thinking { text, .. },
+        ) => (text.len() == original.len()).then_some(text),
+        _ => None,
+    }
+}
+
 pub fn build_timeline(turns: &[ThreadTurn], runtime: Option<&SessionRuntime>) -> Vec<TimelineRow> {
     let failure_from_runtime = runtime.is_some_and(|r| r.failure.is_some());
     let mut raw = build_history_rows(turns, failure_from_runtime);

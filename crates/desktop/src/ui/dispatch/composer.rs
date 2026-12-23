@@ -79,9 +79,9 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::PasteImagePng { png, width: _, height: _ } => {
-            let Some(key) = app.store.draft_key().map(str::to_owned) else {
+            if app.store.draft_key().is_none() {
                 return;
-            };
+            }
             if png.len() > MAX_IMAGE_BYTES {
                 app.store.report_error("图片大小不能超过 20 MB。", ORIGIN_ATTACHMENTS.to_owned());
                 return;
@@ -91,9 +91,10 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url: data_url.clone(),
             };
-            let mut draft = app.store.drafts.get(&key).clone();
-            draft.images.push(upload);
-            app.store.drafts.set(&key, draft, now);
+            app.store.edit_draft(now, |draft| {
+                draft.images.push(upload);
+                true
+            });
             let hash = image_content_hash(&data_url);
             let dk = crate::bridge::ImageDecodeKey::DraftThumb(hash);
             app.images.queue_decode(app.bridge.as_ref(), dk, data_url, 256, true);
@@ -135,33 +136,30 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::RemoveImage(idx) => {
-            if let Some(key) = app.store.draft_key().map(str::to_owned) {
-                let mut draft = app.store.drafts.get(&key).clone();
-                if idx < draft.images.len() {
+            if idx < app.store.input_draft().images.len() {
+                app.store.edit_draft(now, |draft| {
                     draft.images.remove(idx);
-                    app.store.drafts.set(&key, draft, now);
-                    sync_active_draft_thumbnails(app);
-                }
+                    true
+                });
+                sync_active_draft_thumbnails(app);
             }
         }
         ComposerAction::RemoveFile(idx) => {
-            if let Some(key) = app.store.draft_key().map(str::to_owned) {
-                let mut draft = app.store.drafts.get(&key).clone();
-                if idx < draft.files.len() {
+            if idx < app.store.input_draft().files.len() {
+                app.store.edit_draft(now, |draft| {
                     draft.files.remove(idx);
-                    app.store.drafts.set(&key, draft, now);
-                }
+                    true
+                });
             }
         }
         ComposerAction::ToggleAnnotationsTray => {
             app.composer.annotations_expanded = !app.composer.annotations_expanded;
         }
         ComposerAction::ClearAnnotations => {
-            if let Some(key) = app.store.draft_key().map(str::to_owned) {
-                let mut draft = app.store.drafts.get(&key).clone();
+            app.store.edit_draft(now, |draft| {
                 draft.annotations.clear();
-                app.store.drafts.set(&key, draft, now);
-            }
+                true
+            });
         }
         ComposerAction::JumpToAnnotation(id) => {
             handle_annotations(

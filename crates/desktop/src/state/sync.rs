@@ -213,8 +213,8 @@ fn accept_live_session(
     let tasks = update.background_tasks.unwrap_or_else(|| {
         state
             .live_sessions
-            .get(session_id)
-            .map(|p| p.background_tasks.clone())
+            .get_mut(session_id)
+            .map(|p| std::mem::take(&mut p.background_tasks))
             .unwrap_or_default()
     });
     state.live_sessions.insert(

@@ -552,19 +552,22 @@ impl AppStore {
             }
             BridgeEvent::AttachmentRead { draft_key, path, result } => match result {
                 Ok(Some(image)) => {
-                    let mut draft = self.drafts.get(&draft_key).clone();
-                    draft.images.push(image);
-                    self.drafts.set(&draft_key, draft, now);
+                    self.drafts.edit(&draft_key, now, |draft| {
+                        draft.images.push(image);
+                        true
+                    });
                     true
                 }
                 Ok(None) => {
                     let norm = workspace::normalize_path(&path.to_string_lossy());
                     if !norm.is_empty() {
-                        let mut draft = self.drafts.get(&draft_key).clone();
-                        if !draft.files.contains(&norm) {
+                        self.drafts.edit(&draft_key, now, |draft| {
+                            if draft.files.contains(&norm) {
+                                return false;
+                            }
                             draft.files.push(norm);
-                            self.drafts.set(&draft_key, draft, now);
-                        }
+                            true
+                        });
                         true
                     } else {
                         false
@@ -616,12 +619,11 @@ impl AppStore {
                         _ => None,
                     })
                     .collect();
-                let mut draft = self.drafts.get(&id).clone();
-                let before = draft.annotations.len();
-                draft.annotations.retain(|a| valid_ids.contains(&a.message_id));
-                if draft.annotations.len() != before {
-                    self.drafts.set(&id, draft, now);
-                }
+                self.drafts.edit(&id, now, |draft| {
+                    let before = draft.annotations.len();
+                    draft.annotations.retain(|a| valid_ids.contains(&a.message_id));
+                    draft.annotations.len() != before
+                });
             }
             self.set_viewport_anchor(ViewportAnchor::Following, now);
         } else if let Some(b) = bridge {

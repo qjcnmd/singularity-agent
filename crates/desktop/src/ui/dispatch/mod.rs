@@ -163,13 +163,10 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     if let Some(bootstrap) = app.store.sync.bootstrap.as_ref() {
         let valid_ws_keys: BTreeSet<String> =
             bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-        let valid_sessions: BTreeSet<&str> =
-            bootstrap.sessions_by_workspace.values().flatten().map(|s| s.thread_id.as_str()).collect();
         app.sidebar.expanded_workspaces.retain(|r| valid_ws_keys.contains(&workspace_key(r)));
         app.inflight_diffs.retain(|(ws, _)| valid_ws_keys.contains(ws));
         app.diff_errors.retain(|(ws, _), _| valid_ws_keys.contains(ws));
         app.expanded_diff_files_by_ws.retain(|ws, _| valid_ws_keys.contains(ws));
-        app.images.prune_sessions(&valid_sessions);
     }
 
     for comp in std::mem::take(&mut app.store.rewind_completions) {

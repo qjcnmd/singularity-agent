@@ -552,7 +552,29 @@ impl AppStore {
                 self.record_removed_ws_sessions(k, ids);
             }
         }
+        let tail = self
+            .sync
+            .session
+            .as_ref()
+            .and_then(|session| timeline::continuing_text(&mut self.cached_timeline, session, &frame));
         let outcome = reduce_stream(&mut self.sync, frame);
+        // Only mirror accepted text. The animation revision tracks row and status changes.
+        if outcome.timeline_dirty
+            && let Some(cached) = tail
+            && let Some(session) = &self.sync.session
+            && session.runtime.failure.is_none()
+            && let Some(
+                protocol::HistoryItem::Message { text, .. } | protocol::HistoryItem::Thinking { text, .. },
+            ) = session.facts.last().and_then(|turn| turn.items.last())
+        {
+            cached.push_str(&text[cached.len()..]);
+            // Different background tasks may be running even when their count is unchanged.
+            if !self.active_background_tasks().is_empty() {
+                self.timeline_revision = self.timeline_revision.wrapping_add(1);
+            }
+        } else if outcome.timeline_dirty {
+            self.refresh_timeline_cache();
+        }
         if let Some(error) = outcome.bootstrap_failed {
             self.bootstrap_load = LoadStatus::Error(error.message);
         }
@@ -587,9 +609,6 @@ impl AppStore {
                         bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
                     self.file_tabs.retain_existing_workspaces(&ws_set);
                 }
-            }
-            if outcome.timeline_dirty {
-                self.refresh_timeline_cache();
             }
         }
         outcome.accepted

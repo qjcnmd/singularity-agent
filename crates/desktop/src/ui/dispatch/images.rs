@@ -175,26 +175,26 @@ impl ImageCacheUi {
 }
 
 pub(super) fn sync_active_draft_thumbnails(app: &mut DesktopApp) {
-    let active_urls: Vec<String> =
-        app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
-    app.composer.decoded_images.retain(|url, _| active_urls.iter().any(|u| u == url));
-    for url in active_urls {
-        if !app.composer.decoded_images.contains_key(&url) {
-            let hash = image_content_hash(&url);
-            if let Some(px) = app.images.draft_thumbs.get(&hash).cloned() {
-                app.composer.decoded_images.insert(url, px);
-            }
+    let images = &app.store.input_draft().images;
+    app.composer
+        .decoded_images
+        .retain(|url, _| images.iter().any(|image| &image.data_url == url));
+    for image in images {
+        if !app.composer.decoded_images.contains_key(&image.data_url)
+            && let Some(px) = app.images.draft_thumbs.get(&image_content_hash(&image.data_url))
+        {
+            app.composer.decoded_images.insert(image.data_url.clone(), px.clone());
         }
     }
 }
 
 pub(super) fn sync_decoded_images(app: &mut DesktopApp) {
-    let valid_sessions_for_decode: Option<BTreeSet<String>> = app
+    let valid_sessions: Option<BTreeSet<&str>> = app
         .store
         .sync
         .bootstrap
         .as_ref()
-        .map(|b| b.sessions_by_workspace.values().flatten().map(|s| s.thread_id.clone()).collect());
+        .map(|b| b.sessions_by_workspace.values().flatten().map(|s| s.thread_id.as_str()).collect());
     for (key, result) in std::mem::take(&mut app.store.decoded_image_queue) {
         app.images.pending_decode_keys.remove(&key);
         let (w, h, rgba) = match result {
@@ -213,14 +213,14 @@ pub(super) fn sync_decoded_images(app: &mut DesktopApp) {
                 app.images.draft_thumbs.insert(hash, px, MAX_DRAFT_THUMB_PIXELS);
             }
             ImageDecodeKey::SessionInline { session_id, image_id } => {
-                if valid_sessions_for_decode.as_ref().is_some_and(|valid| !valid.contains(&session_id)) {
+                if valid_sessions.as_ref().is_some_and(|valid| !valid.contains(session_id.as_str())) {
                     continue;
                 }
                 app.images.session_pixels.insert((session_id, image_id), px, MAX_SESSION_IMAGE_PIXELS);
             }
             ImageDecodeKey::DraftLightbox(_) | ImageDecodeKey::SessionLightbox { .. } => {
                 if let ImageDecodeKey::SessionLightbox { ref session_id, .. } = key
-                    && valid_sessions_for_decode.as_ref().is_some_and(|valid| !valid.contains(session_id))
+                    && valid_sessions.as_ref().is_some_and(|valid| !valid.contains(session_id.as_str()))
                 {
                     continue;
                 }
@@ -232,6 +232,9 @@ pub(super) fn sync_decoded_images(app: &mut DesktopApp) {
                 app.images.lightbox_pixels.insert(key, px, MAX_LIGHTBOX_PIXELS);
             }
         }
+    }
+    if let Some(valid) = valid_sessions {
+        app.images.prune_sessions(&valid);
     }
     sync_active_draft_thumbnails(app);
 }
@@ -281,16 +284,18 @@ fn collect_demanded_session_images(app: &DesktopApp, sid: &str) -> Vec<String> {
 }
 
 pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
-    let draft_images: Vec<String> =
-        app.store.input_draft().images.iter().map(|i| i.data_url.clone()).collect();
-    for data_url in draft_images {
-        let hash = image_content_hash(&data_url);
-        if let Some(px) = app.images.draft_thumbs.get(&hash).cloned() {
-            app.composer.decoded_images.entry(data_url).or_insert(px);
+    for image in &app.store.input_draft().images {
+        if app.composer.decoded_images.contains_key(&image.data_url) {
+            continue;
+        }
+        let hash = image_content_hash(&image.data_url);
+        if let Some(px) = app.images.draft_thumbs.get(&hash) {
+            app.composer.decoded_images.insert(image.data_url.clone(), px.clone());
             continue;
         }
         let decode_key = ImageDecodeKey::DraftThumb(hash);
-        app.images.queue_decode(app.bridge.as_ref(), decode_key, data_url, 256, false);
+        app.images
+            .queue_decode(app.bridge.as_ref(), decode_key, image.data_url.clone(), 256, false);
     }
 
     let active_sid = app.store.sync.session.as_ref().map(|s| s.summary.thread_id.clone());

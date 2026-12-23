@@ -256,8 +256,7 @@ impl ConversationUi {
                         HistoryItem::Thinking { status: TurnStatus::Running, .. }
                         | HistoryItem::CompactionResult { status: TurnStatus::Running, .. } => true,
                         HistoryItem::Tool { name, status, args, result, .. } => {
-                            crate::state::activity::tool_display(name, *status, args, result.as_ref(), tasks)
-                                .status
+                            crate::state::activity::tool_state(name, *status, args, result.as_ref(), tasks).0
                                 == protocol::ToolStatus::Running
                         }
                         _ => false,

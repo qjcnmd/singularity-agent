@@ -154,12 +154,9 @@ impl AppStore {
         true
     }
 
-    fn edit_draft(&mut self, now: Instant, f: impl FnOnce(&mut Draft) -> bool) {
+    pub(crate) fn edit_draft(&mut self, now: Instant, f: impl FnOnce(&mut Draft) -> bool) {
         if let Some(key) = self.draft_key().map(str::to_owned) {
-            let mut draft = self.drafts.get(&key).clone();
-            if f(&mut draft) {
-                self.drafts.set(&key, draft, now);
-            }
+            self.drafts.edit(&key, now, f);
         }
     }
 

@@ -83,12 +83,21 @@ impl DraftStore {
     }
 
     pub fn set(&mut self, session_key: &str, draft: Draft, now: Instant) {
-        if draft.is_non_empty() {
-            self.entries.insert(session_key.to_owned(), draft);
-        } else {
+        self.edit(session_key, now, |current| {
+            *current = draft;
+            true
+        });
+    }
+
+    pub(super) fn edit(&mut self, session_key: &str, now: Instant, edit: impl FnOnce(&mut Draft) -> bool) {
+        let draft = self.entries.entry(session_key.to_owned()).or_default();
+        let changed = edit(draft);
+        if !draft.is_non_empty() {
             self.entries.remove(session_key);
         }
-        self.pending_saves.insert(session_key.to_owned(), now + DRAFT_SAVE_DEBOUNCE);
+        if changed {
+            self.pending_saves.insert(session_key.to_owned(), now + DRAFT_SAVE_DEBOUNCE);
+        }
     }
 
     pub fn remove(&mut self, session_keys: Vec<String>) -> DraftWrite {
