@@ -89,22 +89,73 @@ pub(super) fn render_timeline_row<S: 'static>(
                 )))
         }
         TimelineItem::History(item) => {
-            let HistoryItem::Message { role, .. } = item.as_ref() else {
+            let HistoryItem::Message {
+                id,
+                role,
+                status,
+                text,
+                images,
+                annotations,
+                ..
+            } = item.as_ref()
+            else {
                 return el();
             };
+            // Only running text can change without a new timeline revision. Image loading,
+            // annotation controls and inline editing have their own update lifetimes.
+            let version = (
+                ctx.session_id,
+                store.timeline_revision(),
+                tokens.dark,
+                tokens.accent_id,
+                tokens.message_font_size.to_bits(),
+                ui.copied_key.get(),
+            );
+            let key = row_data.key.as_str();
+            let reusable = *status == TurnStatus::Completed && images.is_empty();
             match role {
                 HistoryMessageRole::User => {
-                    let msg_el =
-                        render_user_message(&row_data.key, item.as_ref(), is_first, ctx).arrives_whole();
-                    if ui.new_bubble_key.as_deref() == Some(row_data.key.as_str())
-                        && ui.new_bubble_enter.is_active()
-                    {
-                        crate::ui::motion::apply_bubble_enter(msg_el, ui.new_bubble_enter.progress())
+                    let build = || render_user_message(key, item, is_first, ctx).arrives_whole();
+                    if ui.new_bubble_key.as_deref() == Some(key) && ui.new_bubble_enter.is_active() {
+                        return crate::ui::motion::apply_bubble_enter(
+                            build(),
+                            ui.new_bubble_enter.progress(),
+                        );
+                    }
+                    if reusable && annotations.is_empty() && ui.editing_message_id.as_ref() != Some(id) {
+                        let inputs = (
+                            version,
+                            is_first,
+                            ctx.can_edit,
+                            ui.expanded_keys.contains(key),
+                            ui.hovered_user_msg.as_ref() == Some(id),
+                        );
+                        rune::memo(key, inputs, build)
                     } else {
-                        msg_el
+                        build()
                     }
                 }
-                HistoryMessageRole::Assistant => render_assistant_message(&row_data.key, item.as_ref(), ctx),
+                HistoryMessageRole::Assistant => {
+                    let build = || render_assistant_message(key, item, ctx);
+                    if !reusable || ctx.annotations.iter().any(|a| a.message_id == *id) {
+                        return build();
+                    }
+                    let inputs = (
+                        version,
+                        ui.hovered_turn_key.as_deref() == Some(key),
+                        &ui.hovered_code_key,
+                        &ui.mermaid_source_shown,
+                        &ui.mermaid_menu_key,
+                        rune_kit::math::version(key),
+                    );
+                    rune::memo(key, inputs, || {
+                        if rune_kit::math::may_have_math(text) {
+                            rune_kit::math::collect(key, build)
+                        } else {
+                            build()
+                        }
+                    })
+                }
             }
         }
     }
