@@ -31,21 +31,21 @@ pub(crate) fn openai_responses_stream_request_payload(
         openai_responses_input(&request.messages, &request.images, selection, provider_name, endpoint)?;
     let mut payload = json!({
         "model": selection.model_name,
-        "input": input,
         "stream": true,
         "store": false,
         "include": ["reasoning.encrypted_content"],
     });
+    payload["input"] = Value::Array(input);
     let reasoning = reasoning_wire_decision(selection);
     if let Some(instructions) = instructions {
-        payload["instructions"] = json!(instructions);
+        payload["instructions"] = Value::String(instructions);
     }
     if let Some(prompt_cache_key) = request.prompt_cache_key.as_deref().filter(|key| !key.trim().is_empty()) {
         payload["prompt_cache_key"] = json!(prompt_cache_key);
     }
     payload["max_output_tokens"] = json!(request.max_output_tokens);
     if !request.tools.is_empty() {
-        payload["tools"] = json!(
+        payload["tools"] = Value::Array(
             request
                 .tools
                 .iter()
@@ -59,7 +59,7 @@ pub(crate) fn openai_responses_stream_request_payload(
                         "strict": false,
                     })
                 })
-                .collect::<Vec<_>>()
+                .collect(),
         );
     }
     match reasoning.enabled {
@@ -259,11 +259,12 @@ pub(crate) fn openai_responses_input(
     for message in rest {
         match message {
             Message::ToolResult { tool_call_id, is_error, .. } => {
-                items.push(json!({
+                let mut item = json!({
                     "type": "function_call_output",
                     "call_id": tool_call_id,
-                    "output": responses_content(message, images, *is_error)?,
-                }));
+                });
+                item["output"] = responses_content(message, images, *is_error)?;
+                items.push(item);
             }
             Message::Assistant { content, .. } => {
                 let same_provider =
@@ -296,7 +297,7 @@ pub(crate) fn openai_responses_input(
                                 vec![json!({"type": "summary_text", "text": thinking})]
                             };
                             (
-                                vec![("type", json!("reasoning")), ("summary", json!(summary))],
+                                vec![("type", json!("reasoning")), ("summary", Value::Array(summary))],
                                 metadata.as_ref(),
                             )
                         }
@@ -305,7 +306,7 @@ pub(crate) fn openai_responses_input(
                                 ("type", json!("function_call")),
                                 ("call_id", json!(call.tool_call_id)),
                                 ("name", json!(call.tool_name)),
-                                ("arguments", json!(serialize_tool_call_arguments(&call.arguments))),
+                                ("arguments", Value::String(serialize_tool_call_arguments(&call.arguments))),
                             ],
                             call.metadata.as_ref(),
                         ),
@@ -331,11 +332,9 @@ pub(crate) fn openai_responses_input(
                 } else {
                     "user"
                 };
-                items.push(json!({
-                    "type": "message",
-                    "role": role,
-                    "content": responses_content(message, images, false)?,
-                }));
+                let mut item = json!({"type": "message", "role": role});
+                item["content"] = responses_content(message, images, false)?;
+                items.push(item);
             }
         }
     }
@@ -361,7 +360,11 @@ fn responses_content(
     images: &std::collections::HashMap<String, std::sync::Arc<str>>,
     is_tool_error: bool,
 ) -> Result<Value, ProviderError> {
-    let mut text = String::new();
+    let mut text = if is_tool_error {
+        "[Tool error]".to_string()
+    } else {
+        String::new()
+    };
     let mut image_parts = Vec::new();
     for block in message.content() {
         match block {
@@ -373,22 +376,15 @@ fn responses_content(
             ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
         }
     }
-    let text = if is_tool_error {
-        if text.is_empty() {
-            "[Tool error]".to_string()
-        } else {
-            format!("[Tool error]\n{text}")
-        }
-    } else {
-        text
-    };
     if image_parts.is_empty() {
-        return Ok(json!(text));
+        return Ok(Value::String(text));
     }
     let mut parts = Vec::with_capacity(1 + image_parts.len());
-    parts.push(json!({"type": "input_text", "text": text}));
+    let mut input = json!({"type": "input_text"});
+    input["text"] = Value::String(text);
+    parts.push(input);
     parts.extend(image_parts);
-    Ok(json!(parts))
+    Ok(Value::Array(parts))
 }
 
 fn summary_part_separator(existing: &str, next: &str) -> &'static str {

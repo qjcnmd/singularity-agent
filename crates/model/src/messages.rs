@@ -22,14 +22,20 @@ pub(crate) fn messages_stream_request_payload(
     endpoint: &str,
 ) -> Result<Value, ProviderError> {
     let (system, rest) = split_leading_instructions(&request.messages);
-    let system_json = system.map(|text| {
-        json!([{
-            "type": "text",
-            "text": text,
-            "cache_control": { "type": "ephemeral" },
-        }])
+    let mut messages = encode_messages(rest, &request.images, selection, provider_name, endpoint)?;
+    apply_rolling_message_cache_control(&mut messages);
+    let mut payload = json!({
+        "model": selection.model_name,
+        "max_tokens": request.max_output_tokens,
+        "stream": true,
     });
-    let tools_json = (!request.tools.is_empty()).then(|| {
+    payload["messages"] = Value::Array(messages);
+    if let Some(text) = system {
+        let mut block = json!({"type": "text", "cache_control": {"type": "ephemeral"}});
+        block["text"] = Value::String(text);
+        payload["system"] = Value::Array(vec![block]);
+    }
+    if !request.tools.is_empty() {
         let last_index = request.tools.len() - 1;
         let tools: Vec<Value> = request
             .tools
@@ -47,22 +53,7 @@ pub(crate) fn messages_stream_request_payload(
                 item
             })
             .collect();
-        json!(tools)
-    });
-    let mut messages = encode_messages(rest, &request.images, selection, provider_name, endpoint)?;
-    apply_rolling_message_cache_control(&mut messages);
-
-    let mut payload = json!({
-        "model": selection.model_name,
-        "max_tokens": request.max_output_tokens,
-        "stream": true,
-        "messages": messages,
-    });
-    if let Some(system_json) = system_json {
-        payload["system"] = system_json;
-    }
-    if let Some(tools_json) = tools_json {
-        payload["tools"] = tools_json;
+        payload["tools"] = Value::Array(tools);
     }
     let reasoning = reasoning_wire_decision(selection);
     match reasoning.enabled {
@@ -96,7 +87,9 @@ fn encode_messages(
                          current_role: &mut Option<&'static str>,
                          current_blocks: &mut Vec<Value>| {
         if let Some(role) = current_role.take() {
-            encoded.push(json!({ "role": role, "content": std::mem::take(current_blocks) }));
+            let mut message = json!({ "role": role });
+            message["content"] = Value::Array(std::mem::take(current_blocks));
+            encoded.push(message);
         }
     };
 
@@ -113,8 +106,8 @@ fn encode_messages(
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": tool_call_id,
-                    "content": encode_tool_result_content(message, images)?,
                 });
+                block["content"] = encode_tool_result_content(message, images)?;
                 if *is_error {
                     block["is_error"] = json!(true);
                 }
@@ -189,7 +182,8 @@ fn encode_user_blocks(
     }
     let mut blocks = Vec::with_capacity(usize::from(!text.is_empty()) + image_blocks.len());
     if !text.is_empty() {
-        let mut block = json!({ "type": "text", "text": text });
+        let mut block = json!({ "type": "text" });
+        block["text"] = Value::String(text);
         if cache_breakpoint {
             block["cache_control"] = json!({ "type": "ephemeral" });
         }
@@ -204,9 +198,9 @@ fn encode_tool_result_content(
     images: &HashMap<String, std::sync::Arc<str>>,
 ) -> Result<Value, ProviderError> {
     if message.images().next().is_none() {
-        return Ok(json!(message.content_text()));
+        return Ok(Value::String(message.content_text()));
     }
-    Ok(json!(encode_user_blocks(message, images, false)?))
+    Ok(Value::Array(encode_user_blocks(message, images, false)?))
 }
 
 fn requires_thinking_signature(selection: &SelectedModel, endpoint: &str) -> bool {
@@ -251,12 +245,13 @@ fn encode_assistant_blocks(
                     Value::Object(_) => call.arguments.clone(),
                     _ => json!({}),
                 };
-                blocks.push(json!({
+                let mut block = json!({
                     "type": "tool_use",
                     "id": call.tool_call_id,
                     "name": call.tool_name,
-                    "input": input,
-                }));
+                });
+                block["input"] = input;
+                blocks.push(block);
             }
             ContentBlock::Thinking { .. } | ContentBlock::Text { .. } | ContentBlock::Image(_) => {}
         }

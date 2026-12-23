@@ -86,7 +86,7 @@ impl ModelClient {
                 );
             }
         };
-        let response = match self.send_request(&endpoint, &payload, cancellation).await {
+        let response = match self.send_request(&endpoint, payload, cancellation).await {
             Ok(response) => response,
             Err(error) => {
                 return ModelTurnOutcome::failed(
@@ -117,14 +117,16 @@ impl ModelClient {
     async fn send_request(
         &self,
         endpoint: &str,
-        payload: &serde_json::Value,
+        payload: serde_json::Value,
         cancellation: &CancellationToken,
     ) -> Result<reqwest::Response, ProviderError> {
         let request = apply_provider_auth(
-            self.client.post(endpoint).json(payload),
+            self.client.post(endpoint).json(&payload),
             self.selected_model.protocol,
             &self.config.api_key,
         )?;
+        // reqwest 已生成独立的请求体，在等待网络前释放包含图片的 JSON。
+        drop(payload);
         let response = provider_future(cancellation, request.send()).await?;
         if response.status().is_success() {
             Ok(response)
