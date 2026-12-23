@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use memchr::{memchr, memchr_iter, memchr2};
+use memchr::{memchr, memchr2_iter};
 use reqwest::Response;
 use serde::de;
 use serde_json::Value;
@@ -24,45 +24,7 @@ struct SseFrameDecoder {
 }
 
 impl SseFrameDecoder {
-    fn push_into(&mut self, mut rest: &[u8], complete: &mut Vec<u8>) -> Result<(), &'static str> {
-        complete.clear();
-        self.pending.reserve(rest.len());
-        let mut last_newline = None;
-        let mut line_len = self.pending.len();
-        while !rest.is_empty() {
-            if self.previous_cr {
-                self.previous_cr = false;
-                if rest[0] == b'\n' {
-                    rest = &rest[1..];
-                    continue;
-                }
-            }
-            let Some(pos) = memchr2(b'\r', b'\n', rest) else {
-                if line_len.saturating_add(rest.len()) > MAX_SSE_FRAME_BYTES {
-                    return Err("event_frame_too_large");
-                }
-                self.pending.extend_from_slice(rest);
-                break;
-            };
-            if line_len.saturating_add(pos) > MAX_SSE_FRAME_BYTES {
-                return Err("event_frame_too_large");
-            }
-            self.pending.extend_from_slice(&rest[..pos]);
-            self.pending.push(b'\n');
-            last_newline = Some(self.pending.len());
-            line_len = 0;
-            self.previous_cr = rest[pos] == b'\r';
-            rest = &rest[pos + 1..];
-        }
-        if let Some(end) = last_newline {
-            complete.extend_from_slice(&self.pending[..end]);
-            self.pending.drain(..end);
-        }
-        Ok(())
-    }
-
     fn process_line(&mut self, line: &[u8]) -> Result<bool, &'static str> {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = if self.first_line_processed {
             line
         } else {
@@ -95,35 +57,6 @@ impl SseFrameDecoder {
         Ok(false)
     }
 
-    fn feed_chunk<D: SseStreamDecoder>(
-        &mut self,
-        chunk: &[u8],
-        complete: &mut Vec<u8>,
-        decoder: &mut D,
-    ) -> Result<bool, ProviderError> {
-        if chunk.is_empty() {
-            return Ok(false);
-        }
-        if memchr(b'\r', chunk).is_none() {
-            let slice = if self.previous_cr && chunk[0] == b'\n' {
-                &chunk[1..]
-            } else {
-                chunk
-            };
-            self.previous_cr = false;
-            return self.feed_lf_chunk(slice, decoder);
-        }
-        self.push_into(chunk, complete).map_err(D::frame_malformed)?;
-        let mut start = 0;
-        for pos in memchr_iter(b'\n', complete) {
-            if self.dispatch_line(&complete[start..pos], decoder)? {
-                return Ok(true);
-            }
-            start = pos + 1;
-        }
-        Ok(false)
-    }
-
     fn dispatch_line<D: SseStreamDecoder>(
         &mut self,
         line: &[u8],
@@ -137,15 +70,32 @@ impl SseFrameDecoder {
         Ok(false)
     }
 
-    fn feed_lf_chunk<D: SseStreamDecoder>(
+    fn feed_chunk<D: SseStreamDecoder>(
         &mut self,
         chunk: &[u8],
         decoder: &mut D,
     ) -> Result<bool, ProviderError> {
+        // CR normalization historically rejected oversized lines before dispatching
+        // any event in the chunk, even when it started with a terminal event.
+        if chunk.len() > MAX_SSE_FRAME_BYTES && memchr(b'\r', chunk).is_some() {
+            let mut start = 0;
+            for end in memchr2_iter(b'\r', b'\n', chunk).chain([chunk.len()]) {
+                if end - start > MAX_SSE_FRAME_BYTES {
+                    return Err(D::frame_malformed("event_frame_too_large"));
+                }
+                start = end + 1;
+            }
+        }
+        // Dispatch CR immediately and swallow the optional LF, even across chunks.
         let mut start = 0;
-        for pos in memchr_iter(b'\n', chunk) {
+        for pos in memchr2_iter(b'\r', b'\n', chunk) {
             let body = &chunk[start..pos];
             start = pos + 1;
+            let skip_lf = self.previous_cr && body.is_empty() && chunk[pos] == b'\n';
+            self.previous_cr = chunk[pos] == b'\r';
+            if skip_lf {
+                continue;
+            }
             if self.pending.len().saturating_add(body.len()) > MAX_SSE_FRAME_BYTES {
                 return Err(D::frame_malformed("event_frame_too_large"));
             }
@@ -165,6 +115,7 @@ impl SseFrameDecoder {
         }
         let tail = &chunk[start..];
         if !tail.is_empty() {
+            self.previous_cr = false;
             if self.pending.len().saturating_add(tail.len()) > MAX_SSE_FRAME_BYTES {
                 return Err(D::frame_malformed("event_frame_too_large"));
             }
@@ -206,7 +157,6 @@ pub(crate) async fn read_sse_stream<D: SseStreamDecoder>(
     decoder: &mut D,
 ) -> Result<(), ProviderError> {
     let mut frames = SseFrameDecoder::default();
-    let mut complete = Vec::new();
 
     loop {
         let chunk = provider_future(cancellation, response.chunk()).await?;
@@ -216,7 +166,7 @@ pub(crate) async fn read_sse_stream<D: SseStreamDecoder>(
         let Some(chunk) = chunk else {
             return frames.finish(decoder);
         };
-        if frames.feed_chunk(&chunk, &mut complete, decoder)? {
+        if frames.feed_chunk(&chunk, decoder)? {
             return Ok(());
         }
     }
@@ -323,9 +273,8 @@ pub(crate) fn drive_sse_decoder_chunks<D: SseStreamDecoder>(
     decoder: &mut D,
 ) -> Result<(), ProviderError> {
     let mut frames = SseFrameDecoder::default();
-    let mut complete = Vec::new();
     for chunk in chunks {
-        if frames.feed_chunk(chunk, &mut complete, decoder)? {
+        if frames.feed_chunk(chunk, decoder)? {
             return Ok(());
         }
     }

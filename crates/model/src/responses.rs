@@ -122,7 +122,7 @@ pub(crate) fn parse_openai_responses_response(
     let mut content = Vec::new();
     let mut has_refusal = false;
     for item in output {
-        let Value::Object(item) = item else {
+        let Value::Object(mut item) = item else {
             return Err(provider_response_validation_error(
                 "provider Responses output item type was missing",
                 &["responses_output_item_type_missing"],
@@ -137,7 +137,7 @@ pub(crate) fn parse_openai_responses_response(
         let block = match item_type {
             "message" => {
                 let (text, item_refusal) =
-                    parse_responses_message_content(item.get("content")).map_err(|evidence| {
+                    parse_responses_message_content(item.remove("content")).map_err(|evidence| {
                         provider_response_validation_error(
                             "provider Responses message content was invalid",
                             &[evidence],
@@ -146,7 +146,7 @@ pub(crate) fn parse_openai_responses_response(
                 has_refusal |= item_refusal;
                 ContentBlock::Text {
                     text,
-                    metadata: Some(block_metadata(item, &["content"])),
+                    metadata: Some(ProviderBlockMetadata(item)),
                     cache_breakpoint: false,
                 }
             }
@@ -222,24 +222,30 @@ fn parse_responses_usage(usage: Option<&Value>) -> Option<ModelUsage> {
     })
 }
 
-fn parse_responses_message_content(content: Option<&Value>) -> Result<(String, bool), &'static str> {
+fn parse_responses_message_content(content: Option<Value>) -> Result<(String, bool), &'static str> {
     match content {
         None | Some(Value::Null) => Err("responses_message_content_missing"),
-        Some(Value::String(text)) => Ok((text.clone(), false)),
+        Some(Value::String(text)) => Ok((text, false)),
         Some(Value::Array(parts)) => {
             let mut content = String::new();
             let mut refusal = false;
-            for part in parts {
-                let text = match part.get("type").and_then(Value::as_str) {
-                    Some("text" | "output_text") => part.get("text").and_then(Value::as_str),
+            for mut part in parts {
+                let key = match part.get("type").and_then(Value::as_str) {
+                    Some("text" | "output_text") => "text",
                     Some("refusal") => {
                         refusal = true;
-                        part.get("refusal").and_then(Value::as_str)
+                        "refusal"
                     }
                     _ => return Err("responses_message_content_part_unsupported"),
+                };
+                let Some(Value::String(text)) = part.get_mut(key).map(Value::take) else {
+                    return Err("responses_message_content_text_missing");
+                };
+                if content.is_empty() {
+                    content = text;
+                } else {
+                    content.push_str(&text);
                 }
-                .ok_or("responses_message_content_text_missing")?;
-                content.push_str(text);
             }
             Ok((content, refusal))
         }
