@@ -448,8 +448,12 @@ fn turn_rows(
         });
     }
 
-    let split_at = last_step_index.map_or(0, |idx| idx + 1).min(result.len());
-    let trailing_compactions = result.split_off(split_at);
+    // A new tool call belongs after any compaction that preceded this request.
+    let trailing_compactions = if preparing.is_some() {
+        Vec::new()
+    } else {
+        result.split_off(last_step_index.map_or(0, |idx| idx + 1))
+    };
 
     if turn.status == TurnStatus::Running && (!working || preparing.is_some()) {
         result.push(RawTimelineRow {
