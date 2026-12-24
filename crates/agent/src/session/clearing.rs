@@ -422,8 +422,8 @@ pub(super) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &s
 pub(crate) fn select_overflow_tail_clearable_entry_ids(
     session: &SessionData,
     identity: (&str, &str),
-    definition_tokens: u64,
-    target_input_limit: u64,
+    message_window: u64,
+    target_message_tokens: u64,
 ) -> Vec<String> {
     let transcript = ActiveTranscript::from_session(session);
     let active = transcript.entries();
@@ -433,14 +433,21 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
     };
     let already_cleared = cleared_tool_result_ids(session);
     let image_directory = session.image_directory();
-    let mut current_tokens =
-        context_token_estimate_with_dir(active, &image_directory, Some(identity), &already_cleared)
-            .saturating_add(definition_tokens);
-    if current_tokens <= target_input_limit {
+    let (prefix, tail) = active.split_at(last_unit.start);
+    let tail_tokens =
+        context_token_estimate_with_dir(tail, &image_directory, Some(identity), &already_cleared);
+    // Only the final unit itself exceeding the window lifts recent-result and skill protection.
+    if tail_tokens <= message_window {
         return Vec::new();
     }
+    let mut current_tokens = tail_tokens.saturating_add(context_token_estimate_with_dir(
+        prefix,
+        &image_directory,
+        Some(identity),
+        &already_cleared,
+    ));
     let mut candidates: Vec<(&SessionEntry, &Message, Option<&ModelToolCall>, usize)> =
-        collect_clearable_candidates(&active[last_unit.clone()], true)
+        collect_clearable_candidates(tail, true)
             .into_iter()
             .filter(|(entry, message, _)| {
                 !already_cleared.contains(entry.id()) && is_large_clearable(message)
@@ -473,7 +480,7 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
             let delta = i128::from(after) - i128::from(before);
             current_tokens = u64::try_from((i128::from(current_tokens) + delta).max(0)).unwrap_or(u64::MAX);
         }
-        if current_tokens <= target_input_limit {
+        if current_tokens <= target_message_tokens {
             reached_target = true;
             break;
         }
