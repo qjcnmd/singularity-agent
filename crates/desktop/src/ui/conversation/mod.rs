@@ -259,7 +259,7 @@ impl ConversationUi {
                     return false;
                 };
                 rows.iter().any(|r| match &r.item {
-                    ActivityRowItem::Typing => true,
+                    ActivityRowItem::Typing(_) => true,
                     ActivityRowItem::History(h) => match h.as_ref() {
                         HistoryItem::Thinking { status: TurnStatus::Running, .. }
                         | HistoryItem::CompactionResult { status: TurnStatus::Running, .. } => true,

@@ -127,7 +127,7 @@ impl StreamHub {
 
 fn is_high_frequency_turn_event(event: &TurnEvent) -> bool {
     match event {
-        TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } => true,
+        TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } | TurnEvent::ToolPreparing(_) => true,
         TurnEvent::ContextLoaded { .. }
         | TurnEvent::ContextInvalidated
         | TurnEvent::TurnStarted { .. }

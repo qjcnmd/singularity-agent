@@ -372,7 +372,7 @@ proptest! {
         );
         prop_assert!(before_u2 >= reported_total, "calibrated estimate must adopt real usage");
 
-        mgr.append_record(LedgerRecord::OperationStarted).expect("append turn boundary");
+        mgr.append_operation_started("turn2".into()).expect("append turn boundary");
         mgr.append_message_with_id("u2", Message::user(turn2_user.as_str()), None, None).expect("u2");
         plain_mgr.append_message_with_id("u2", Message::user(turn2_user.as_str()), None, None).expect("u2");
 
@@ -401,6 +401,15 @@ proptest! {
             &empty_cleared,
         );
         prop_assert!(after_cp < reported_total && after_cp > 300, "checkpoint must truncate stale usage");
+        mgr.append_record(LedgerRecord::OperationFinished {
+            turn_id: "turn2".into(),
+            outcome: protocol::TurnStatus::Stopped,
+            error: None,
+        }).expect("stop after checkpoint");
+        let active = ActiveTranscript::from_session(mgr.data());
+        let messages = project_messages(active.entries(), &empty_cleared);
+        prop_assert_eq!(messages.len(), 3);
+        prop_assert_eq!(messages[2].content_text(), "[Request interrupted by user.]");
     }
 
     #[test]
@@ -436,7 +445,7 @@ proptest! {
             }
             mgr.append_record(LedgerRecord::OperationFinished {
                 turn_id: tid,
-                outcome: protocol::TurnStatus::Completed,
+                outcome: if t == rewind_idx { protocol::TurnStatus::Stopped } else { protocol::TurnStatus::Completed },
                 error: None,
             }).expect("finish turn");
         }
@@ -453,6 +462,14 @@ proptest! {
         let store = SessionStore::open(&tmp.0.join("home")).expect("reopen database");
         let mut mgr = store.open_session(&sid).expect("reopen session");
         let reloaded = mgr.data();
+        let marker_count = |data: &crate::session::SessionData| {
+            let active = ActiveTranscript::from_session(data);
+            project_messages(active.entries(), &cleared_tool_result_ids(data)).iter()
+                .filter(|message| matches!(message, Message::Assistant { .. })
+                    && message.content_text() == "[Request interrupted by user.]")
+                .count()
+        };
+        prop_assert_eq!(marker_count(reloaded), 0);
         let raw_target = target_id.strip_suffix(":text:0").unwrap_or(&target_id);
         prop_assert!(!reloaded.entries().iter().any(|e| e.id() == raw_target));
         if mid_turn {
@@ -483,6 +500,7 @@ proptest! {
         prop_assert_eq!((branch.index, branch.total), (2, 2));
         prop_assert_eq!(&branch.sibling_entry_ids, &[raw_target, edited_id.as_str()]);
         prop_assert!(mgr.switch_branch(raw_target).expect("switch to original branch"));
+        prop_assert_eq!(marker_count(mgr.data()), 1);
         prop_assert_eq!(mgr.data().branch_info(raw_target).expect("original branch").index, 1);
         prop_assert!(!mgr.data().entries().iter().any(|e| e.id() == edited_id));
         let tail_id = format!("a_{}", turns - 1);

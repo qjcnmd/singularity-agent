@@ -251,6 +251,7 @@ impl SessionActor {
                 self.view.context = None;
             }
             TurnEvent::TurnStarted { .. }
+            | TurnEvent::ToolPreparing(_)
             | TurnEvent::ItemUpdated { .. }
             | TurnEvent::TextDelta { .. }
             | TurnEvent::MessageDiscarded { .. }

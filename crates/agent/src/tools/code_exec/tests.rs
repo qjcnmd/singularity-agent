@@ -131,6 +131,7 @@ async fn mixed_parallel_and_serial_orchestration_with_local_filtering() {
     assert!(exec.content().contains("loaded both"), "missing console log: {}", exec.content());
     assert!(exec.content().contains(r#""ok":true"#), "missing JSON return: {}", exec.content());
     assert!(!updates.is_empty(), "expected live progress updates");
+    assert!(updates.last().is_some_and(|text| text.contains("[log] loaded both")));
     assert_eq!(
         std::fs::read_to_string(ctx.cwd.join("combined.txt")).expect("read combined"),
         "alpha=10\nbeta=20\n"
@@ -146,8 +147,6 @@ async fn inner_errors_reject_promises_and_disallow_recursion_or_control_tools() 
         const hasAsk = typeof tools.ask_user_question !== "undefined";
         const hasTodo = typeof tools.todo !== "undefined";
         const hasSkill = typeof tools.skill !== "undefined";
-        const rawTodo = JSON.parse(await __invoke_tool("todo", JSON.stringify({ items: [] })));
-        const rawSkill = JSON.parse(await __invoke_tool("skill", JSON.stringify({ name: "demo" })));
         let caught = "";
         try {
             await tools.read({ path: "does_not_exist.txt" });
@@ -159,8 +158,6 @@ async fn inner_errors_reject_promises_and_disallow_recursion_or_control_tools() 
             hasAsk,
             hasTodo,
             hasSkill,
-            rawTodoOk: rawTodo.ok,
-            rawSkillOk: rawSkill.ok,
             caught,
         };
     "#;
@@ -171,23 +168,36 @@ async fn inner_errors_reject_promises_and_disallow_recursion_or_control_tools() 
     assert!(exec.content().contains(r#""hasAsk":false"#), "got: {}", exec.content());
     assert!(exec.content().contains(r#""hasTodo":false"#), "got: {}", exec.content());
     assert!(exec.content().contains(r#""hasSkill":false"#), "got: {}", exec.content());
-    assert!(exec.content().contains(r#""rawTodoOk":false"#), "got: {}", exec.content());
-    assert!(exec.content().contains(r#""rawSkillOk":false"#), "got: {}", exec.content());
     assert!(exec.content().contains("Could not read file"), "got: {}", exec.content());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
-    let (_tmp, full_reg, ctx) = make_env("admission-parity");
+    fn check_rejected(reg: &ToolRegistrySnapshot, names: &[&str]) {
+        let Ok(DispatchedTool::Worker(WorkerTool::CodeExec(_, inner))) =
+            reg.preflight("code_exec", &json!({"code": "return 1"}))
+        else {
+            panic!("code_exec preflight");
+        };
+        for name in names {
+            let Err(error) = inner.preflight(name, &json!({})) else {
+                panic!("unexpectedly allowed {name}");
+            };
+            assert!(error.content().contains(&format!("unknown tool: {name}")));
+        }
+    }
+
+    let (_tmp, mut full_reg, ctx) = make_env("admission-parity");
+    full_reg.set_skills(Arc::new(app_core::skills::SkillCatalog::default()));
+    check_rejected(&full_reg, &["code_exec", "ask_user_question", "skill", "todo"]);
     std::fs::write(ctx.cwd.join("sample.rs"), "fn main() {}\n").expect("write sample");
 
     let probe = r#"
         const exposed = Object.keys(tools).sort();
         const globResult = await tools.glob({ pattern: "*.rs" });
-        const rawGlobBadArgs = JSON.parse(await __invoke_tool("glob", JSON.stringify({})));
-        const rawCodeExec = JSON.parse(await __invoke_tool("code_exec", JSON.stringify({ code: "return 1;" })));
-        const rawAsk = JSON.parse(await __invoke_tool("ask_user_question", JSON.stringify({ questions: [] })));
-        return { exposed, globResult, rawGlobBadArgs, rawCodeExec, rawAsk };
+        let error;
+        try { await tools.glob({}); } catch (e) { error = e.message; }
+        return { exposed, globResult, error, bridge: typeof __invoke_tool };
     "#;
     let (exec, _) = run_script(&full_reg, &ctx, probe, None).await;
     assert!(!exec.is_error(), "probe failed: {}", exec.content());
@@ -201,12 +211,7 @@ async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
         "enabled tool with bad args must report invalid arguments, not unknown tool: {}",
         exec.content()
     );
-    assert!(
-        exec.content().contains("unknown tool: code_exec")
-            && exec.content().contains("unknown tool: ask_user_question"),
-        "disallowed tools must be rejected by inner preflight: {}",
-        exec.content()
-    );
+    assert!(exec.content().contains(r#""bridge":"undefined""#));
 
     let mut no_glob = ToolRegistrySnapshot::default();
     for tool in [
@@ -216,15 +221,11 @@ async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
     ] {
         no_glob.enable_static(tool);
     }
-    let disabled_probe = r#"
-        const hasGlob = typeof tools.glob !== "undefined";
-        const rawGlob = JSON.parse(await __invoke_tool("glob", JSON.stringify({ pattern: "*.rs" })));
-        return { hasGlob, rawGlob };
-    "#;
+    check_rejected(&no_glob, &["glob"]);
+    let disabled_probe = r#"return {hasGlob: typeof tools.glob !== "undefined"};"#;
     let (exec2, _) = run_script(&no_glob, &ctx, disabled_probe, None).await;
     assert!(!exec2.is_error(), "disabled probe failed: {}", exec2.content());
     assert!(exec2.content().contains(r#""hasGlob":false"#), "got: {}", exec2.content());
-    assert!(exec2.content().contains("unknown tool: glob"), "got: {}", exec2.content());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -310,16 +311,55 @@ async fn timeout_output_and_live_log_are_bounded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn detached_inner_write_completes_before_code_exec_returns() {
+async fn unfinished_write_is_reported_and_race_losers_are_drained() {
     let (_tmp, reg, ctx) = make_env("drain");
     let code = r#"
-        // Intentionally do not await write before returning; execute() must drain in-flight inner tasks.
         tools.write({ path: "detached.txt", content: "drained-ok\n" });
         return "returned-early";
     "#;
     let (exec, _) = run_script(&reg, &ctx, code, None).await;
-    assert!(!exec.is_error(), "expected success, got: {}", exec.content());
-    assert!(exec.content().contains("returned-early"), "got: {}", exec.content());
+    assert!(
+        exec.is_error() && exec.content().contains("Unfinished tools: write"),
+        "{}",
+        exec.content()
+    );
+    let (ok, _) = run_script(
+        &reg,
+        &ctx,
+        &code.replace("tools.write", "await tools.write").replace("detached.txt", "awaited.txt"),
+        None,
+    )
+    .await;
+    assert!(!ok.is_error() && ok.content().contains("returned-early"));
+    assert_eq!(std::fs::read_to_string(ctx.cwd.join("awaited.txt")).unwrap(), "drained-ok\n");
+    let (bad, _) = run_script(
+        &reg,
+        &ctx,
+        r#"await tools.write({path:"bad.txt", content:tools.read({path:"awaited.txt"})})"#,
+        None,
+    )
+    .await;
+    assert!(
+        bad.is_error() && bad.content().contains("write.content is a Promise"),
+        "{}",
+        bad.content()
+    );
+    assert!(!ctx.cwd.join("bad.txt").exists());
+    let (failed, _) = run_script(
+        &reg,
+        &ctx,
+        r#"tools.write({path:"bad.txt", content:Promise.resolve("x")}); return "done";"#,
+        None,
+    )
+    .await;
+    assert!(failed.is_error() && failed.content().contains("Unhandled promise rejection"));
+    for code in [
+        "console.log({data:Promise.resolve(5)})",
+        "return {data:Promise.resolve(5)}",
+    ] {
+        let (bad, _) = run_script(&reg, &ctx, code, None).await;
+        assert!(bad.is_error() && bad.content().contains("data is a Promise"), "{}", bad.content());
+    }
     let code_race = r#"
         await Promise.race([
             tools.bash({ command: "sleep 30" }),

@@ -20,7 +20,7 @@
 .PARAMETER ParamsJson
     Optional JSON object string for '-Action inspect -Method <name>'.
 .PARAMETER BatchFile
-    Optional path to a JSON array file of {"method":"...","params":{...}} steps for '-Action inspect' (runs over one pipe connection).
+    Optional path to a JSON array file of {"method":"...","params":{...}} steps for inspect or launch. Launch runs the batch on readiness, then waits for exit. End with quit for unattended runs.
 #>
 [CmdletBinding()]
 param(
@@ -370,6 +370,9 @@ function Invoke-Launch {
     Assert-OwnedQaState $state 'launch'
     $sessionName = if (Get-Prop $state 'sessionName') { [string]$state.sessionName } else { $defaultSessionName }
 
+    if ($BatchFile -and -not (Get-Prop $state 'inspectPipe')) {
+        throw "Launch batches require prepare -Tooling."
+    }
     Stop-OwnedQaDesktopProcess $state 'launch restart'
 
     $exePath = Get-NormalizedPath ([string]$state.exe)
@@ -425,6 +428,14 @@ function Invoke-Launch {
     }
     $pipeNote = if ($inspectPipe) { " inspectPipe=$inspectPipe" } else { '' }
     Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
+    if ($BatchFile) {
+        try {
+            Invoke-Inspect
+        } catch {
+            Stop-OwnedQaDesktopProcess $state 'failed launch batch'
+            throw
+        }
+    }
     $proc.WaitForExit()
     $exitCode = $proc.ExitCode
     Write-Host "QA_EXITED sessionName=$sessionName pid=$($proc.Id) exitCode=$exitCode"
@@ -474,9 +485,11 @@ function Invoke-Inspect {
             $p = Get-Prop $step 'params'
             if ($null -eq $p) { $p = [pscustomobject]@{} }
             $req = [ordered]@{ jsonrpc = '2.0'; id = $id; method = $m; params = $p } | ConvertTo-Json -Depth 12 -Compress
+            $timer = [Diagnostics.Stopwatch]::StartNew()
             $writer.WriteLine($req)
             $line = $reader.ReadLine()
             if (-not $line) { throw "Inspect pipe closed while waiting for reply to '$m' (step #$id)." }
+            Write-Verbose "Inspect #$id $m $($timer.ElapsedMilliseconds) ms"
             $resp = $line | ConvertFrom-Json
             if ($null -ne $resp.PSObject.Properties['error']) {
                 throw "Inspect RPC '$m' (step #$id) failed: $($resp.error | ConvertTo-Json -Depth 6 -Compress)"
@@ -550,7 +563,14 @@ function Invoke-Cleanup {
 
 switch ($Action) {
     'prepare' { Invoke-Prepare }
-    'launch'  { Invoke-Launch }
+    'launch' {
+        $previousHome = $env:SINGULARITY_HOME
+        $previousLog = $env:SINGULARITY_LOG
+        try { Invoke-Launch } finally {
+            $env:SINGULARITY_HOME = $previousHome
+            $env:SINGULARITY_LOG = $previousLog
+        }
+    }
     'status'  { Invoke-Status }
     'inspect' { Invoke-Inspect }
     'cleanup' { Invoke-Cleanup }

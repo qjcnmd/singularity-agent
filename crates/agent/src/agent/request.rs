@@ -161,9 +161,13 @@ impl RequestContext {
         let min_out = min_compaction_output_tokens(model);
         let base_limit = window.saturating_sub(min_out);
         let margin = input_safety_margin(window, base_limit);
-        let window_limit = base_limit.saturating_sub(margin);
+        let message_window = base_limit.saturating_sub(margin).saturating_sub(definition_tokens);
+        if message_window == 0 {
+            return Ok(false);
+        }
         let shrink = min_out.max(overflow_input_tokens / 5).max(1);
-        let target_limit = window_limit.min(overflow_input_tokens.saturating_sub(shrink));
+        let target_limit = message_window
+            .min(overflow_input_tokens.saturating_sub(shrink).saturating_sub(definition_tokens));
         let identity = self.model_identity();
         let cleared_summary = self
             .handles
@@ -172,7 +176,7 @@ impl RequestContext {
                 let entry_ids = context::select_overflow_tail_clearable_entry_ids(
                     writer.data(),
                     (&identity.0, &identity.1),
-                    definition_tokens,
+                    message_window,
                     target_limit,
                 );
                 if entry_ids.is_empty() {

@@ -47,7 +47,7 @@ impl SessionActor {
         self.view.failure = None;
         self.publish_changed();
         if self.lifecycle.is_shutting_down() {
-            let _ = self.abort();
+            self.interrupt_for_shutdown();
         }
     }
 
@@ -103,6 +103,11 @@ impl SessionActor {
         }
         self.start_operation(SessionOperation::Compaction);
         Ok(())
+    }
+
+    pub(super) fn interrupt_for_shutdown(&mut self) {
+        self.state.pause_background_resume(&self.resources.steering_inbox);
+        self.publish_changed();
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {

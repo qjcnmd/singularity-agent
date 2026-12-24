@@ -304,7 +304,10 @@ impl BridgeQueue {
 fn is_high_frequency_frame(envelope: &StreamEnvelope) -> bool {
     match &envelope.event {
         StreamEvent::TurnEvent { payload, .. } => {
-            matches!(payload.event, TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. })
+            matches!(
+                payload.event,
+                TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } | TurnEvent::ToolPreparing(_)
+            )
         }
         StreamEvent::BackgroundTaskUpdated { payload, .. } => payload.task.state.is_running(),
         _ => false,

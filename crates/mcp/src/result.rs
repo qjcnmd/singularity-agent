@@ -5,14 +5,14 @@ use std::{
     fmt,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type ReconnectSender =
     mpsc::UnboundedSender<(CancellationToken, oneshot::Sender<McpServerDiscovery>)>;
 
 #[must_use]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct McpError {
     message: String,
     contract_changed: bool,
@@ -62,15 +62,12 @@ pub(crate) struct ToolContract {
 
 pub(crate) type ServerContract = BTreeMap<String, ToolContract>;
 
-enum ServerSlotState {
-    Active(Arc<Connection>),
-    ContractChanged(String),
-}
+type ConnectionAttempt = OnceCell<Result<Arc<Connection>, McpError>>;
 
 pub(crate) struct SharedServerSlot {
     server_id: String,
     contract: ServerContract,
-    state: Mutex<ServerSlotState>,
+    attempt: Mutex<Arc<ConnectionAttempt>>,
 }
 
 impl SharedServerSlot {
@@ -78,7 +75,7 @@ impl SharedServerSlot {
         Self {
             server_id,
             contract,
-            state: Mutex::new(ServerSlotState::Active(connection)),
+            attempt: Mutex::new(Arc::new(OnceCell::new_with(Some(Ok(connection))))),
         }
     }
 }
@@ -154,11 +151,48 @@ impl McpTool {
         }
     }
 
-    fn active_connection(&self) -> Result<Arc<Connection>, McpError> {
-        match &*self.slot.state.lock().expect("MCP tool slot lock poisoned") {
-            ServerSlotState::Active(connection) => Ok(Arc::clone(connection)),
-            ServerSlotState::ContractChanged(reason) => Err(McpError::contract_changed(reason.clone())),
+    async fn connection(&self, signal: &CancellationToken) -> Result<Arc<Connection>, McpError> {
+        let attempt = {
+            let mut current = self.slot.attempt.lock().expect("MCP tool slot lock poisoned");
+            match current.get() {
+                Some(Ok(connection)) if !connection.is_closed() => return Ok(Arc::clone(connection)),
+                Some(Err(error)) if error.is_contract_changed() => return Err(error.clone()),
+                Some(_) => *current = Arc::new(OnceCell::new()),
+                None => {}
+            }
+            Arc::clone(&current)
+        };
+        // Concurrent siblings share one result. A cancelled initializer yields to the next live caller.
+        tokio::select! {
+            biased;
+            () = signal.cancelled() => Err(McpError::new("Operation aborted")),
+            result = attempt.get_or_init(|| self.rediscover()) => result.clone(),
         }
+    }
+
+    async fn rediscover(&self) -> Result<Arc<Connection>, McpError> {
+        let (reply, response) = oneshot::channel();
+        let signal = CancellationToken::new();
+        let _cancel_on_drop = signal.clone().drop_guard();
+        self.reconnect
+            .send((signal, reply))
+            .map_err(|_| McpError::new("MCP server connection closed."))?;
+        let discovery = response.await.map_err(|_| McpError::new("MCP server reconnect cancelled."))?;
+        if let Some(error) = discovery.error {
+            return Err(McpError::new(error));
+        }
+        let empty_contract = ServerContract::new();
+        let refreshed_contract = discovery.tools.first().map_or(&empty_contract, |tool| &tool.slot.contract);
+        if *refreshed_contract != self.slot.contract {
+            let diff = describe_contract_diff(&self.slot.contract, refreshed_contract);
+            return Err(McpError::contract_changed(format!(
+                "MCP server '{}' tool contract changed after reconnect ({diff}); tool snapshot invalidated, retry on the next turn.",
+                self.slot.server_id
+            )));
+        }
+        let refreshed = discovery.tools.first().expect("matching contract includes the requested tool");
+        let current = refreshed.slot.attempt.lock().expect("MCP tool slot lock poisoned");
+        current.get().expect("fresh discovery owns an initialized connection").clone()
     }
 
     pub fn has_no_args(&self) -> bool {
@@ -184,46 +218,7 @@ impl McpTool {
         arguments: serde_json::Map<String, serde_json::Value>,
         signal: &CancellationToken,
     ) -> Result<McpToolResult, McpError> {
-        let mut connection = self.active_connection()?;
-        if connection.is_closed() {
-            if signal.is_cancelled() {
-                return Err(McpError::new("Operation aborted"));
-            }
-            let (reply, response) = oneshot::channel();
-            self.reconnect
-                .send((signal.clone(), reply))
-                .map_err(|_| McpError::new("MCP server connection closed."))?;
-            let discovery = tokio::select! {
-                biased;
-                () = signal.cancelled() => return Err(McpError::new("Operation aborted")),
-                result = response => result.map_err(|_| McpError::new("MCP server reconnect cancelled."))?,
-            };
-            if let Some(error) = discovery.error {
-                return Err(McpError::new(error));
-            }
-            let empty_contract = ServerContract::new();
-            let refreshed_contract =
-                discovery.tools.first().map_or(&empty_contract, |tool| &tool.slot.contract);
-            let mut state = self.slot.state.lock().expect("MCP tool slot lock poisoned");
-            if let ServerSlotState::ContractChanged(reason) = &*state {
-                return Err(McpError::contract_changed(reason.clone()));
-            }
-            if *refreshed_contract != self.slot.contract {
-                let diff = describe_contract_diff(&self.slot.contract, refreshed_contract);
-                let reason = format!(
-                    "MCP server '{}' tool contract changed after reconnect ({diff}); tool snapshot invalidated, retry on the next turn.",
-                    self.slot.server_id
-                );
-                *state = ServerSlotState::ContractChanged(reason.clone());
-                return Err(McpError::contract_changed(reason));
-            }
-            let refreshed = discovery.tools.first().ok_or_else(|| {
-                McpError::new(format!("MCP tool {} unavailable after reconnect.", self.name))
-            })?;
-            let new_connection = refreshed.active_connection()?;
-            *state = ServerSlotState::Active(Arc::clone(&new_connection));
-            connection = new_connection;
-        }
+        let connection = self.connection(signal).await?;
         let result = connection.call(&self.name, arguments, signal).await?;
         Ok(convert(result))
     }

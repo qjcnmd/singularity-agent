@@ -98,7 +98,7 @@ pub(crate) enum WorkerTool {
     Todo(todo::TodoArgs),
     Bash(bash::BashCommand),
     CodeExec(code_exec::ValidatedCodeExecArgs, Arc<ToolRegistrySnapshot>),
-    McpSchema(Vec<McpTool>),
+    McpSchema(mcp::SchemaLookup),
     Mcp(McpTool, serde_json::Map<String, Value>),
     WebSearch(web::WebSearchArgs, Arc<model::WebSearchAccess>),
     WebFetch(web::WebFetchArgs, Arc<model::WebSearchAccess>),
@@ -109,7 +109,7 @@ enum BlockingTool {
     Grep(grep::GrepArgs),
     Glob(glob::GlobArgs),
     Skill(skill::SkillArgs, Arc<SkillCatalog>),
-    McpSchema(Vec<McpTool>),
+    McpSchema(mcp::SchemaLookup),
 }
 
 impl DispatchedTool {
@@ -359,7 +359,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
 #[derive(Default, Clone)]
 pub(crate) struct ToolRegistrySnapshot {
     enabled_static: BTreeSet<BuiltinToolName>,
-    mcp_servers: BTreeMap<String, Vec<McpTool>>,
+    mcp_servers: BTreeMap<String, Arc<[McpTool]>>,
     skills: Option<Arc<SkillCatalog>>,
     web: Option<Arc<model::WebSearchAccess>>,
     script_only: bool,
@@ -384,8 +384,14 @@ impl ToolRegistrySnapshot {
 
     pub(crate) fn add_mcp_server(&mut self, server_id: String, tools: Vec<McpTool>) {
         if !tools.is_empty() {
-            self.mcp_servers.insert(server_id, tools);
+            self.mcp_servers.insert(server_id, tools.into());
         }
+    }
+
+    fn server_tools(&self, server: &str) -> Result<&Arc<[McpTool]>, ToolExecution> {
+        self.mcp_servers
+            .get(server)
+            .ok_or_else(|| error_result(format!("Unknown MCP server: {server}")))
     }
 
     pub(crate) fn is_enabled(&self, tool: BuiltinToolName) -> bool {
@@ -479,12 +485,16 @@ impl ToolRegistrySnapshot {
             }
             BuiltinToolName::McpSchema => {
                 let args: mcp::McpSchemaArgs = deserialize_args_or_error(args)?;
-                let tools = mcp::lookup_tools(&self.mcp_servers, &args.server, &args.tools)?;
-                Ok(DispatchedTool::Worker(WorkerTool::McpSchema(tools)))
+                if args.tools.is_empty() {
+                    return Err(error_result("tools must contain at least one tool name"));
+                }
+                let tools = Arc::clone(self.server_tools(&args.server)?);
+                Ok(DispatchedTool::Worker(WorkerTool::McpSchema(mcp::SchemaLookup { tools, args })))
             }
             BuiltinToolName::McpCall => {
                 let args: mcp::McpCallArgs = deserialize_args_or_error(args)?;
-                let tool = mcp::lookup_tool(&self.mcp_servers, &args.server, &args.tool)?;
+                let tools = self.server_tools(&args.server)?;
+                let tool = mcp::lookup_tool(tools, &args.server, &args.tool).map_err(error_result)?;
                 Ok(DispatchedTool::Worker(WorkerTool::Mcp(tool.clone(), args.arguments)))
             }
         }

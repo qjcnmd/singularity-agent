@@ -36,6 +36,7 @@ struct ResponsesSseDecoder<'a> {
     last_summary_index: Option<u64>,
     pending_reasoning_separator: bool,
     received_event: bool,
+    tools: crate::provider::ToolProgress,
     api_key: &'a str,
     on_event: &'a mut (dyn FnMut(ProviderStreamEvent) + Send),
 }
@@ -48,6 +49,10 @@ struct ResponsesSseEvent<'a> {
     delta: Option<&'a RawValue>,
     #[serde(default, borrow)]
     summary_index: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    output_index: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    item: Option<&'a RawValue>,
     #[serde(default, borrow)]
     response: Option<&'a RawValue>,
     #[serde(default, borrow)]
@@ -74,9 +79,26 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
             .ok_or_else(|| provider_responses_stream_malformed_error("event_type_missing"))?;
         let completed = payload_type == "response.completed";
         match payload_type.as_ref() {
+            "response.output_item.added" => {
+                #[derive(Deserialize)]
+                struct AddedItem {
+                    r#type: String,
+                    name: String,
+                }
+                if let Some(index) = raw_u64(event.output_index)
+                    && let Ok(Some(item)) = raw_obj::<AddedItem>(event.item)
+                    && item.r#type == "function_call"
+                {
+                    self.tools.start(index, item.name);
+                }
+            }
             "response.function_call_arguments.delta" => {
-                if raw_str(event.delta).is_some_and(|text| !text.is_empty()) {
-                    (self.on_event)(ProviderStreamEvent::ToolCallDelta);
+                if let Some(chunk) = raw_str(event.delta).filter(|s| !s.is_empty()) {
+                    let signal = match raw_u64(event.output_index) {
+                        Some(index) => self.tools.delta(index, &chunk),
+                        None => ProviderStreamEvent::ToolCallDelta(None),
+                    };
+                    (self.on_event)(signal);
                 }
             }
             "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
@@ -184,6 +206,7 @@ impl<'a> ResponsesSseDecoder<'a> {
             last_summary_index: None,
             pending_reasoning_separator: false,
             received_event: false,
+            tools: crate::provider::ToolProgress::default(),
             api_key,
             on_event,
         }

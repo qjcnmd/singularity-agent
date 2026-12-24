@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use mcp::McpTool;
 use serde::Deserialize;
@@ -62,35 +63,33 @@ pub(crate) fn call_spec() -> model::ToolDefinition {
     }
 }
 
-pub(crate) fn lookup_tool<'a>(
-    servers: &'a BTreeMap<String, Vec<McpTool>>,
-    server: &str,
-    tool: &str,
-) -> Result<&'a McpTool, ToolExecution> {
-    let tools = servers.get(server).ok_or_else(|| error_result(format!("Unknown MCP server: {server}")))?;
-    tools
+pub(super) fn lookup_tool<'a>(tools: &'a [McpTool], server: &str, name: &str) -> Result<&'a McpTool, String> {
+    if let Some(tool) = tools.iter().find(|tool| tool.name == name) {
+        return Ok(tool);
+    }
+    let mut message = format!("Unknown tool '{name}' on MCP server '{server}'");
+    let name_len = name.chars().count();
+    let nearest = tools
         .iter()
-        .find(|candidate| candidate.name == tool)
-        .ok_or_else(|| error_result(format!("Unknown tool '{tool}' on MCP server '{server}'")))
+        .filter_map(|tool| {
+            let candidate = tool.name.as_str();
+            let equal = |(a, b): &(char, char)| a.eq_ignore_ascii_case(b);
+            let prefix = candidate.chars().zip(name.chars()).take_while(equal).count();
+            let suffix = candidate.chars().rev().zip(name.chars().rev()).take_while(equal).count();
+            let shared = prefix + suffix;
+            let length = name_len.max(candidate.chars().count());
+            (shared >= 2 && shared + 2 >= length).then_some((shared, candidate))
+        })
+        .max();
+    if let Some((_, candidate)) = nearest {
+        let _ = write!(message, ". Did you mean '{candidate}'?");
+    }
+    Err(message)
 }
 
-pub(crate) fn lookup_tools(
-    servers: &BTreeMap<String, Vec<McpTool>>,
-    server: &str,
-    names: &[String],
-) -> Result<Vec<McpTool>, ToolExecution> {
-    if names.is_empty() {
-        return Err(error_result("tools must contain at least one tool name"));
-    }
-    let mut resolved = Vec::with_capacity(names.len());
-    let mut seen = std::collections::HashSet::new();
-    for name in names {
-        if !seen.insert(name.as_str()) {
-            continue;
-        }
-        resolved.push(lookup_tool(servers, server, name)?.clone());
-    }
-    Ok(resolved)
+pub(crate) struct SchemaLookup {
+    pub(super) tools: Arc<[McpTool]>,
+    pub(super) args: McpSchemaArgs,
 }
 
 const MAX_MCP_SCHEMA_BYTES: usize = 16_000;
@@ -235,13 +234,27 @@ pub(super) fn format_schema_section(name: &str, description: &str, schema: &Map<
 }
 
 pub(crate) fn execute_schema(
-    tools: &[McpTool],
+    lookup: &SchemaLookup,
     output_directory: &std::path::Path,
     output_budget: OutputBudget,
 ) -> ToolExecution {
     let mut joined = String::new();
-    for (idx, tool) in tools.iter().enumerate() {
-        if idx > 0 {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in &lookup.args.tools {
+        if !seen.insert(name) {
+            continue;
+        }
+        match lookup_tool(&lookup.tools, &lookup.args.server, name) {
+            Ok(tool) => found.push(tool),
+            Err(message) => {
+                let _ = writeln!(joined, "{message}");
+            }
+        }
+    }
+    // Report misses first so a large schema cannot hide them behind the output limit.
+    for tool in &found {
+        if !joined.is_empty() {
             joined.push_str("\n\n---\n\n");
         }
         joined.push_str(&format_schema_section(
@@ -250,7 +263,7 @@ pub(crate) fn execute_schema(
             tool.parameters_schema.as_ref(),
         ));
     }
-    match output_budget {
+    let mut result = match output_budget {
         OutputBudget::Model => {
             let bounded = super::output::format_head_bounded_with_spill(&joined, output_directory);
             ToolExecution::text(bounded.display).with_spill_path(bounded.spill_path)
@@ -269,7 +282,11 @@ pub(crate) fn execute_schema(
                 .with_spill_path(spill.path)
             }
         }
+    };
+    if found.is_empty() {
+        result.mark_error();
     }
+    result
 }
 
 pub(super) async fn execute(

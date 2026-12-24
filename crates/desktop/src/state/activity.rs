@@ -158,7 +158,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
 
     for row in rows {
         match &row.item {
-            ActivityRowItem::Typing => has_typing = true,
+            ActivityRowItem::Typing(_) => has_typing = true,
             ActivityRowItem::Terminal { status, text, .. } => {
                 if *status == TerminalStatus::Failed {
                     turn_failed = true;

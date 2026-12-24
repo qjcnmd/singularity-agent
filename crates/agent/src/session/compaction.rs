@@ -10,7 +10,7 @@ use super::clearing::first_or_joined_text;
 use super::context::{
     ActiveTranscript, ContextEntry, PairedEntry, cleared_tool_result_ids, context_entry,
     context_token_estimate_with_dir, frame_compacted_summary, iter_paired_entries, message_content_mut,
-    message_token_estimate, message_with_captions_tokens, project_messages,
+    message_token_estimate, message_with_captions_tokens, project_messages, transcript_entries,
 };
 use super::format::SessionEntry;
 use super::ledger::BackgroundTask;
@@ -28,8 +28,10 @@ pub(super) fn balanced_units(transcript: &ActiveTranscript<'_>) -> Vec<std::ops:
     let msg_start = usize::from(matches!(active.first(), Some(SessionEntry::Compaction { .. })));
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, entry) in active.iter().enumerate().skip(msg_start) {
-        if matches!(context_entry(entry), Some(ContextEntry::Message(Message::ToolResult { .. }, _)))
-            && let Some(previous) = units.last_mut()
+        if matches!(
+            context_entry(entry),
+            Some(ContextEntry::Message(Message::ToolResult { .. }, _) | ContextEntry::Stopped)
+        ) && let Some(previous) = units.last_mut()
         {
             previous.end = index + 1;
         } else {
@@ -118,11 +120,18 @@ pub(crate) struct PlannedCompactionStep {
     pub(crate) skills_snapshot: Option<String>,
 }
 
-fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> Option<TodoArgs> {
+fn latest_successful_todo<'a>(
+    entries: impl IntoIterator<Item = &'a SessionEntry>,
+) -> Option<(TodoArgs, bool)> {
     let mut latest = None;
+    let mut interrupted = false;
     for item in iter_paired_entries(entries) {
-        let PairedEntry::ToolBatch { assistant_message, results, .. } = item else {
-            continue;
+        let (assistant_message, results) = match item {
+            PairedEntry::Single(entry) => {
+                interrupted |= matches!(context_entry(entry), Some(ContextEntry::Stopped));
+                continue;
+            }
+            PairedEntry::ToolBatch { assistant_message, results, .. } => (assistant_message, results),
         };
         if !assistant_message
             .tool_calls()
@@ -136,10 +145,11 @@ fn latest_successful_todo<'a>(entries: impl IntoIterator<Item = &'a SessionEntry
                 && let Ok(args) = TodoArgs::deserialize(&call.arguments)
             {
                 latest = Some(args);
+                interrupted = false;
             }
         }
     }
-    latest
+    latest.map(|todo| (todo, interrupted))
 }
 
 fn kept_pos_in_session(data: &SessionData, active: &[&SessionEntry], split_idx: usize) -> usize {
@@ -159,11 +169,15 @@ pub(crate) fn unfinished_todo_snapshot(
         return None;
     }
     let kept_pos = kept_pos_in_session(data, active, split_idx);
-    let todo = latest_successful_todo(data.entries()[..kept_pos].iter())?;
+    let (todo, interrupted) = latest_successful_todo(transcript_entries(&data.entries()[..kept_pos], 0))?;
     if !todo.todos.iter().any(|item| item.status != TodoStatus::Completed) {
         return None;
     }
-    let mut section = String::from("\n\n## Active Todo Snapshot");
+    let mut section = String::from(if interrupted {
+        "\n\n## Todo Snapshot Before Interruption"
+    } else {
+        "\n\n## Active Todo Snapshot"
+    });
     for item in &todo.todos {
         let status = match item.status {
             TodoStatus::Pending => "pending",

@@ -25,7 +25,7 @@ use crate::state::todos::{TodoProgress, latest_todos, todo_progress, todo_summar
 use crate::state::workspace::workspace_key;
 use crate::state::{
     AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity,
-    timeline::plain_command_output,
+    timeline::{self, plain_command_output},
 };
 
 pub(crate) const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
@@ -313,7 +313,7 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
     assert_eq!(todo_summary(&todos), "1/3 · B");
     assert_eq!(plain_command_output("\x1b[31merr\x1b[0m ok"), "err ok");
 
-    let rows = build_timeline(&[turn], None);
+    let rows = build_timeline(&[turn], None, None);
     assert_eq!(rows.len(), 2);
     match &rows[1].item {
         TimelineItem::ActivityGroup { rows: act } => {
@@ -598,7 +598,10 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     let rev_loaded = store.timeline_revision();
     assert!(rev_loaded > 0);
     let session = store.sync.session.as_ref().unwrap();
-    assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
+    assert_eq!(
+        store.active_timeline(),
+        build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref()).as_slice()
+    );
 
     let start_rev = store.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
@@ -616,7 +619,10 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     });
     assert!(store.timeline_revision() > rev_loaded);
     let session = store.sync.session.as_ref().unwrap();
-    assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)).as_slice());
+    assert_eq!(
+        store.active_timeline(),
+        build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref()).as_slice()
+    );
 
     let apply = |store: &mut AppStore, event| {
         let is_delta = matches!(event, TurnEvent::TextDelta { .. });
@@ -633,7 +639,10 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         });
         assert_eq!(store.flush_pending_delta(), is_delta);
         let session = store.sync.session.as_ref().unwrap();
-        assert_eq!(store.active_timeline(), build_timeline(&session.facts, Some(&session.runtime)));
+        assert_eq!(
+            store.active_timeline(),
+            build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref())
+        );
     };
     let user = HistoryItem::Message {
         id: "u-cache".into(),
@@ -649,6 +658,12 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         skills: vec![],
     };
     apply(&mut store, TurnEvent::ItemUpdated { item: user });
+    let progress = protocol::ToolPreparation {
+        ordinal: 1,
+        name: "write".into(),
+        path: Some("out.rs".into()),
+        argument_bytes: 2048,
+    };
     for (id, thinking, delta) in [
         ("a", true, "想"),
         ("a", true, "法"),
@@ -667,7 +682,31 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
                 delta: delta.into(),
             },
         );
+        if delta == "想" {
+            let group_key = store.active_timeline().last().unwrap().key.clone();
+            apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
+            let last = store.active_timeline().last().unwrap();
+            assert_eq!(last.key, group_key);
+            assert!(matches!(&last.item, TimelineItem::ActivityGroup { rows } if rows.len() == 2));
+        }
     }
+    let preparing = |store: &AppStore| {
+        let TimelineItem::ActivityGroup { rows } = &store.active_timeline().last()?.item else {
+            return None;
+        };
+        match &rows.last()?.item {
+            timeline::ActivityRowItem::Typing(Some(p)) => Some(p.clone()),
+            _ => None,
+        }
+    };
+    apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
+    assert_eq!(preparing(&store), Some(progress.clone()));
+    apply(
+        &mut store,
+        TurnEvent::ToolPreparing(protocol::ToolPreparation { argument_bytes: 4096, ..progress }),
+    );
+    apply(&mut store, TurnEvent::MessageDiscarded { message_id: "a".into() });
+    assert_eq!(preparing(&store), None);
     apply(
         &mut store,
         TurnEvent::ItemUpdated {

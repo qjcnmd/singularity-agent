@@ -8,6 +8,15 @@ pub struct TurnErrorDetail {
     pub item_id: Option<String>,
 }
 
+/// Desktop telemetry only. Never part of saved history or the stdio protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPreparation {
+    pub ordinal: usize,
+    pub name: String,
+    pub path: Option<String>,
+    pub argument_bytes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "method", content = "params", rename_all_fields = "camelCase")]
 pub enum TurnEvent {
@@ -32,6 +41,8 @@ pub enum TurnEvent {
     },
     #[serde(rename = "message/discarded")]
     MessageDiscarded { message_id: String },
+    #[serde(skip)]
+    ToolPreparing(ToolPreparation),
     #[serde(rename = "tool/output")]
     ToolOutput { item_id: String, output: String },
     #[serde(rename = "tool/finished")]

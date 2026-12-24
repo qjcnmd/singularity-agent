@@ -473,9 +473,17 @@ proptest! {
 
         let current_tokens =
             context::context_token_estimate_for(active.entries(), mgr.data(), Some(("p", "m")), &empty);
+        let tail_tokens = context::context_token_estimate_for(
+            &active.entries()[prior_large * 2..], mgr.data(), Some(("p", "m")), &empty,
+        );
         let target_limit = (current_tokens * target_ratio_pct / 100).max(1);
-        let overflow_ids =
-            clearing::select_overflow_tail_clearable_entry_ids(mgr.data(), ("p", "m"), 0, target_limit);
+        let fitting_ids = clearing::select_overflow_tail_clearable_entry_ids(
+            mgr.data(), ("p", "m"), tail_tokens, target_limit.min(tail_tokens),
+        );
+        prop_assert!(fitting_ids.is_empty(), "the shrink target must not lift tail protection");
+        let overflow_ids = clearing::select_overflow_tail_clearable_entry_ids(
+            mgr.data(), ("p", "m"), target_limit, target_limit,
+        );
         let mut cleared_overflow = empty.clone();
         cleared_overflow.extend(overflow_ids.iter().map(String::as_str));
         let tokens_after_overflow = context::context_token_estimate_for(
@@ -493,7 +501,9 @@ proptest! {
             &cleared_all_tail,
         );
         let overflow_reachable = tokens_after_all_tail <= target_limit;
-        if prior_large == 0 {
+        if tail_tokens <= target_limit {
+            prop_assert!(overflow_ids.is_empty(), "a fitting final unit must remain protected");
+        } else if prior_large == 0 {
             prop_assert!(
                 !overflow_ids.is_empty(),
                 "single-unit overflow must clear at least one tail result"
@@ -522,7 +532,7 @@ proptest! {
         } else {
             prop_assert!(
                 overflow_ids.is_empty(),
-                "unreachable multi-unit overflow must leave the prefix for fallback compaction"
+                "unreachable multi-unit overflow must preserve the tail"
             );
         }
         let mut prev_size = usize::MAX;
