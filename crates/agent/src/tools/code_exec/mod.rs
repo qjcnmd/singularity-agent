@@ -669,37 +669,45 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
         Arc::clone(&cpu_budget),
     );
     let mut live_log = String::new();
-    let mut live_log_truncated = false;
+    let mut batch = Vec::new();
     let run_result = loop {
-        tokio::select! {
+        // A fast sandbox can finish before we poll its first progress message.
+        let completed = tokio::select! {
+            biased;
             joined = &mut sandbox_handle => {
-                break match joined {
-                    Ok(result) => result,
-                    Err(join_err) => Err(format!("QuickJS sandbox task failed: {join_err}")),
-                };
-            }
-            Some(line) = progress_rx.recv() => {
-                if !live_log_truncated {
-                    let extra = usize::from(!live_log.is_empty()) + line.len();
-                    if live_log.len() + extra > COMMAND_MAX_BYTES {
-                        live_log_truncated = true;
-                        if !live_log.is_empty() {
-                            live_log.push('\n');
-                        }
-                        live_log.push_str("[live log truncated]");
-                    } else {
-                        if !live_log.is_empty() {
-                            live_log.push('\n');
-                        }
-                        live_log.push_str(&line);
+                watchdog.abort();
+                inner_signal.cancel();
+                if !progress_rx.is_closed() {
+                    progress_rx.close();
+                    while let Ok(line) = progress_rx.try_recv() {
+                        batch.push(line);
                     }
-                    on_update(live_log.clone()).await;
                 }
+                Some(joined)
             }
+            _ = progress_rx.recv_many(&mut batch, progress_rx.max_capacity()), if !progress_rx.is_closed() && !outer_signal.is_cancelled() => None,
+        };
+        if !batch.is_empty() && !outer_signal.is_cancelled() {
+            for line in batch.drain(..) {
+                if !live_log.is_empty() {
+                    live_log.push('\n');
+                }
+                if live_log.len() + line.len() > COMMAND_MAX_BYTES {
+                    live_log.push_str("[live log truncated]");
+                    progress_rx.close();
+                    break;
+                }
+                live_log.push_str(&line);
+            }
+            on_update(live_log.clone()).await;
+        }
+        if let Some(joined) = completed {
+            break match joined {
+                Ok(result) => result,
+                Err(join_err) => Err(format!("QuickJS sandbox task failed: {join_err}")),
+            };
         }
     };
-    inner_signal.cancel();
-    watchdog.abort();
     state.wait_for_inner_tasks().await;
 
     let console = state.take_console();

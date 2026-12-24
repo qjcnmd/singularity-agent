@@ -131,6 +131,7 @@ async fn mixed_parallel_and_serial_orchestration_with_local_filtering() {
     assert!(exec.content().contains("loaded both"), "missing console log: {}", exec.content());
     assert!(exec.content().contains(r#""ok":true"#), "missing JSON return: {}", exec.content());
     assert!(!updates.is_empty(), "expected live progress updates");
+    assert!(updates.last().is_some_and(|text| text.contains("[log] loaded both")));
     assert_eq!(
         std::fs::read_to_string(ctx.cwd.join("combined.txt")).expect("read combined"),
         "alpha=10\nbeta=20\n"
