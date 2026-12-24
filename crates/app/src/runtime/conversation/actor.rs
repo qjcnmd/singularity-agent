@@ -460,7 +460,7 @@ impl SessionActor {
         self.state.inspect_cancel.cancel();
         if matches!(self.state.phase(), protocol::SessionPhase::Running | protocol::SessionPhase::Compacting)
         {
-            let _ = self.abort();
+            self.interrupt_for_shutdown();
         }
         let (was_exiting, mut state) = match std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced)
         {

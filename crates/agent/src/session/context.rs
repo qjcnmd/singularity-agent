@@ -10,11 +10,15 @@ pub(crate) use super::clearing::{
     clear_idle_tool_results, cleared_tool_result_ids, is_session_idle_cold,
     select_overflow_tail_clearable_entry_ids,
 };
-use super::format::{MessageDisplay, SessionEntry};
+use super::format::{LedgerRecord, MessageDisplay, SessionEntry};
 use super::manager::SessionData;
 
 const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
 const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
+
+fn interrupted_request() -> Message {
+    Message::assistant("[Request interrupted by user.]".into(), String::new(), Vec::new(), None)
+}
 
 const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat it as historical background, not as new requests—build on it without restating it or redoing completed work. If files or state on disk differ from this summary, re-read them and trust the current disk state. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
 
@@ -38,30 +42,56 @@ impl<'a> ActiveTranscript<'a> {
         let entries = session.entries();
         let latest_compact =
             entries.iter().rposition(|entry| matches!(entry, SessionEntry::Compaction { .. }));
-        let active = match latest_compact {
-            None => entries.iter().filter(|entry| context_entry(entry).is_some()).collect(),
-            Some(compact_idx) => {
-                let mut active = vec![&entries[compact_idx]];
-                if let SessionEntry::Compaction { compaction, .. } = &entries[compact_idx]
-                    && let Some(kept_idx) =
-                        entries[..compact_idx].iter().rposition(|e| e.id() == compaction.first_kept_entry_id)
-                {
-                    active.extend(entries[kept_idx..compact_idx].iter().filter(|entry| {
-                        matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
-                    }));
-                }
-                active.extend(entries[compact_idx + 1..].iter().filter(|entry| {
-                    matches!(entry, SessionEntry::Message { .. }) && context_entry(entry).is_some()
-                }));
-                active
-            }
-        };
+        let mut active = Vec::new();
+        let mut start = 0;
+        if let Some(index) = latest_compact
+            && let SessionEntry::Compaction { compaction, .. } = &entries[index]
+        {
+            active.push(&entries[index]);
+            start = entries[..index]
+                .iter()
+                .rposition(|e| e.id() == compaction.first_kept_entry_id)
+                .unwrap_or(index + 1);
+        }
+        active.extend(transcript_entries(entries, start));
         Self { entries: active }
     }
 
     pub(crate) fn entries(&self) -> &[&'a SessionEntry] {
         &self.entries
     }
+}
+
+pub(super) fn transcript_entries(
+    entries: &[SessionEntry],
+    start: usize,
+) -> impl Iterator<Item = &SessionEntry> {
+    entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(index, entry)| match context_entry(entry) {
+            Some(ContextEntry::Message(..)) => Some(entry),
+            // A stop can race the first user message, or follow a checkpoint inside the turn.
+            Some(ContextEntry::Stopped) if has_user_input(&entries[..index]) => Some(entry),
+            _ => None,
+        })
+}
+
+fn has_user_input(prefix: &[SessionEntry]) -> bool {
+    prefix
+        .iter()
+        .rev()
+        .take_while(|entry| {
+            !matches!(
+                entry,
+                SessionEntry::Record {
+                    record: LedgerRecord::OperationStarted | LedgerRecord::OperationFinished { .. },
+                    ..
+                }
+            )
+        })
+        .any(|entry| matches!(entry, SessionEntry::Message { message: Message::User { .. }, .. }))
 }
 
 #[derive(Clone, Copy)]
@@ -263,6 +293,7 @@ pub(super) fn context_token_estimate_with_dir(
 }
 
 pub(super) enum ContextEntry<'a> {
+    Stopped,
     Message(&'a Message, Option<&'a MessageDisplay>),
     Summary(&'a str),
 }
@@ -278,6 +309,13 @@ pub(super) fn context_entry(entry: &SessionEntry) -> Option<ContextEntry<'_>> {
             Some(ContextEntry::Message(message, display.as_ref()))
         }
         SessionEntry::Compaction { compaction, .. } => Some(ContextEntry::Summary(&compaction.summary)),
+        SessionEntry::Record {
+            record:
+                LedgerRecord::OperationFinished {
+                    outcome: protocol::TurnStatus::Stopped, ..
+                },
+            ..
+        } => Some(ContextEntry::Stopped),
         SessionEntry::Metadata { .. } | SessionEntry::Record { .. } => None,
     }
 }
@@ -314,6 +352,7 @@ pub(super) fn entry_token_estimate_for(
             message_with_captions_tokens(message, image_directory, target)
         }
         Some(ContextEntry::Summary(summary)) => message_token_estimate(&frame_compacted_summary(summary)),
+        Some(ContextEntry::Stopped) => message_token_estimate(&interrupted_request()),
         None => 0,
     }
 }
@@ -445,6 +484,7 @@ fn model_message(entry: &SessionEntry, call: Option<&ModelToolCall>, cleared: &H
         }
         ContextEntry::Message(message, _) => message.clone(),
         ContextEntry::Summary(summary) => frame_compacted_summary(summary),
+        ContextEntry::Stopped => interrupted_request(),
     }
 }
 
