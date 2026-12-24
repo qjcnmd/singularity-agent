@@ -89,7 +89,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::CodeExec.as_str().to_string(),
         description: format!(
-            "Run async JS in QuickJS (`await tools.<name>(args)`, `Promise.all`). Inner tools return raw strings up to {inner_mib} MiB (`read` omits line prefixes; `bash` waits unless `yield_time_ms` is set) and reject on error. Use `console.log` or `return` ({timeout_secs}s timeout, max {MAX_INNER_TOOL_CALLS} calls)."
+            "Batch independent reads with `await Promise.all(...)` or filter and combine tool results in QuickJS (no Node.js or fetch). Use direct tools for simple calls. `await tools.<name>(args)` returns raw text up to {inner_mib} MiB or throws. Read omits line prefixes, bash waits unless yield_time_ms is set. Return final data directly or use console.log. Default {timeout_secs}s, max {MAX_INNER_TOOL_CALLS} calls."
         ),
         parameters_schema: json!({
             "type": "object",
@@ -357,6 +357,7 @@ async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: Str
 fn build_bootstrap_script(tool_names: &[&str]) -> String {
     let mut script = String::from(
         r#"
+((__log, __invoke_tool, raw) => {
 globalThis.console = Object.freeze({
   log: (...args) => __log("log", __fmt(args)),
   info: (...args) => __log("log", __fmt(args)),
@@ -369,7 +370,7 @@ function __fmt(args) {
     try { return JSON.stringify(arg); } catch (_) { return String(arg); }
   }).join(" ");
 }
-globalThis.__install_inputs = (raw) => {
+{
   const stack = [raw];
   while (stack.length > 0) {
     const val = stack.pop();
@@ -384,14 +385,24 @@ globalThis.__install_inputs = (raw) => {
     configurable: false,
     enumerable: true,
   });
-  delete globalThis.__install_inputs;
-};
-async function __call(name, args) {
-  const payload = JSON.stringify(args === undefined ? {} : args);
-  const raw = await __invoke_tool(name, payload);
-  const res = JSON.parse(raw);
-  if (!res.ok) throw new Error(res.content);
-  return res.content;
+}
+const pending = new Set();
+async function __call(name, args = {}) {
+  const payload = JSON.stringify(args, (key, value) => {
+    if (value instanceof Promise) {
+      throw new TypeError(name + "." + (key || "args") + " is a Promise. Await it before passing it to the tool.");
+    }
+    return value;
+  });
+  const call = { name };
+  pending.add(call);
+  try {
+    const res = JSON.parse(await __invoke_tool(name, payload));
+    if (!res.ok) throw new Error(res.content);
+    return res.content;
+  } finally {
+    pending.delete(call);
+  }
 }
 globalThis.tools = Object.freeze({
 "#,
@@ -399,7 +410,17 @@ globalThis.tools = Object.freeze({
     for &name in tool_names {
         let _ = writeln!(script, "  {name}: (args) => __call({name:?}, args),");
     }
-    script.push_str("});\n");
+    script.push_str(
+        r#"});
+return () => {
+  if (!pending.size) return;
+  const names = [...new Set(Array.from(pending, call => call.name))];
+  const message = "Unfinished tools: " + names.join(", ") + ". Await calls before returning. Verify side effects before retrying.";
+  if (names.includes("write") || names.includes("edit")) throw new Error(message);
+  __log("warn", message);
+};
+})"#,
+    );
     script
 }
 
@@ -458,6 +479,18 @@ async fn run_js_sandbox(
         AsyncRuntime::new().map_err(|err| format!("Failed to initialize QuickJS runtime: {err}"))?;
     runtime.set_memory_limit(JS_MEMORY_LIMIT_BYTES).await;
     runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES).await;
+    // A detached call may already have failed and left the pending set before the script returns.
+    let unhandled = Arc::new(AtomicUsize::new(0));
+    let rejections = Arc::clone(&unhandled);
+    runtime
+        .set_host_promise_rejection_tracker(Some(Box::new(move |_, _, _, handled| {
+            if handled {
+                rejections.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                rejections.fetch_add(1, Ordering::Relaxed);
+            }
+        })))
+        .await;
     let interrupt_budget = Arc::clone(&cpu_budget);
     runtime
         .set_interrupt_handler(Some(Box::new(move || {
@@ -470,18 +503,16 @@ async fn run_js_sandbox(
         .map_err(|err| format!("Failed to initialize QuickJS context: {err}"))?;
 
     let bootstrap = build_bootstrap_script(&tool_names);
-    let wrapped = format!("(async () => {{\n{code}\n}})()");
+    let wrapped = format!("(async () => {{{code}\n}})()");
     let cancel = state.context.signal.clone();
 
     let eval_fut = context.async_with(async |ctx| -> Result<Option<JsReturn>, String> {
-        let globals = ctx.globals();
         let log_state = Arc::clone(&state);
         let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
             log_state.record_log(&level, &message);
         })
         .catch(&ctx)
         .map_err(|err| format_caught_error(&ctx, err))?;
-        globals.set("__log", log_fn).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
 
         let invoke_state = Arc::clone(&state);
         let invoke_handle = tokio_handle.clone();
@@ -507,21 +538,13 @@ async fn run_js_sandbox(
         )
         .catch(&ctx)
         .map_err(|err| format_caught_error(&ctx, err))?;
-        globals
-            .set("__invoke_tool", invoke_fn)
-            .catch(&ctx)
-            .map_err(|err| format_caught_error(&ctx, err))?;
-
-        ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
+        let install: Function<'_> =
+            ctx.eval(bootstrap).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
         let raw_inputs = inputs_json.as_deref().unwrap_or("{}");
         let parsed: Value<'_> =
             ctx.json_parse(raw_inputs).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
-        let installer: Function<'_> = globals
-            .get("__install_inputs")
-            .catch(&ctx)
-            .map_err(|err| format_caught_error(&ctx, err))?;
-        installer
-            .call::<_, ()>((parsed,))
+        let check_pending: Function<'_> = install
+            .call((log_fn, invoke_fn, parsed))
             .catch(&ctx)
             .map_err(|err| format_caught_error(&ctx, err))?;
         if cancel.is_cancelled() {
@@ -534,7 +557,12 @@ async fn run_js_sandbox(
             () = cancel.cancelled() => return Err(ABORTED_MESSAGE.to_string()),
             settled = promise.into_future() => settled.catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?,
         };
-        Ok(format_js_return(&ctx, value))
+        let returned = format_js_return(&ctx, value);
+        if unhandled.load(Ordering::Relaxed) > 0 {
+            return Err("Unhandled promise rejection. Await tool calls and handle errors before returning.".into());
+        }
+        check_pending.call::<_, ()>(()).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
+        Ok(returned)
     });
     let eval_result = BudgetedFuture {
         inner: Box::pin(eval_fut),
