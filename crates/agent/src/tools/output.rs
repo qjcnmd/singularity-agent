@@ -652,7 +652,11 @@ fn fold_command_lines<'a>(raw: &'a str) -> Vec<FoldedLine<'a>> {
     }
     let mut out = Vec::with_capacity((raw.len() / 64).min(512));
     let (mut prev, mut run_len, mut run_bytes) = (None::<&'a str>, 0usize, 0usize);
-    for raw_line in raw.split_inclusive('\n') {
+    let mut start = 0;
+    let ends = memchr_iter(b'\n', raw.as_bytes()).map(|index| index + 1);
+    for end in ends.chain((!raw.ends_with('\n')).then_some(raw.len())) {
+        let raw_line = &raw[start..end];
+        start = end;
         let cleaned = raw_line.strip_suffix('\n').unwrap_or(raw_line).trim_end_matches([' ', '\t']);
         if prev == Some(cleaned) {
             run_len += 1;
