@@ -24,12 +24,6 @@ impl JsReturn {
             Self::Text(text) | Self::Json(text) => text,
         }
     }
-
-    pub(super) fn into_string(self) -> String {
-        match self {
-            Self::Text(text) | Self::Json(text) => text,
-        }
-    }
 }
 
 fn assemble_output(console: &str, returned: Option<&str>) -> String {

@@ -89,7 +89,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::CodeExec.as_str().to_string(),
         description: format!(
-            "Batch independent reads with `await Promise.all(...)` or filter and combine tool results in QuickJS (no Node.js or fetch). Use direct tools for simple calls. `await tools.<name>(args)` returns raw text up to {inner_mib} MiB or throws. Read omits line prefixes, bash waits unless yield_time_ms is set. Return final data directly or use console.log. Default {timeout_secs}s, max {MAX_INNER_TOOL_CALLS} calls."
+            "Run async JavaScript in QuickJS to batch tool calls or process results locally. No Node.js or fetch. `await tools.<name>(args)` returns raw text up to {inner_mib} MiB or throws. `read` omits line prefixes, `bash` waits unless yield_time_ms is set. Use return or console.log for output. Default {timeout_secs}s, max {MAX_INNER_TOOL_CALLS} calls."
         ),
         parameters_schema: json!({
             "type": "object",
@@ -364,11 +364,24 @@ globalThis.console = Object.freeze({
   warn: (...args) => __log("warn", __fmt(args)),
   error: (...args) => __log("error", __fmt(args)),
 });
+class MissingAwait extends TypeError {}
+function stringify(value, source) {
+  return JSON.stringify(value, (key, item) => {
+    if (item instanceof Promise) {
+      throw new MissingAwait(source + (key ? "." + key : "") + " is a Promise. Await it first.");
+    }
+    return item;
+  });
+}
+function display(value, source) {
+  if (typeof value === "string") return value;
+  try { return stringify(value, source); } catch (err) {
+    if (err instanceof MissingAwait) throw err;
+    return String(value);
+  }
+}
 function __fmt(args) {
-  return args.map((arg) => {
-    if (typeof arg === "string") return arg;
-    try { return JSON.stringify(arg); } catch (_) { return String(arg); }
-  }).join(" ");
+  return args.map(arg => display(arg, "console")).join(" ");
 }
 {
   const stack = [raw];
@@ -388,12 +401,7 @@ function __fmt(args) {
 }
 const pending = new Set();
 async function __call(name, args = {}) {
-  const payload = JSON.stringify(args, (key, value) => {
-    if (value instanceof Promise) {
-      throw new TypeError(name + "." + (key || "args") + " is a Promise. Await it before passing it to the tool.");
-    }
-    return value;
-  });
+  const payload = stringify(args, name);
   const call = { name };
   pending.add(call);
   try {
@@ -412,12 +420,14 @@ globalThis.tools = Object.freeze({
     }
     script.push_str(
         r#"});
-return () => {
-  if (!pending.size) return;
+return value => {
+  const result = value === undefined ? undefined : (display(value, "return") ?? String(value));
+  if (!pending.size) return result;
   const names = [...new Set(Array.from(pending, call => call.name))];
   const message = "Unfinished tools: " + names.join(", ") + ". Await calls before returning. Verify side effects before retrying.";
   if (names.includes("write") || names.includes("edit")) throw new Error(message);
   __log("warn", message);
+  return result;
 };
 })"#,
     );
@@ -439,31 +449,14 @@ fn format_caught_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>) -> String {
                 _ => msg,
             }
         }
-        CaughtError::Value(val) => format_js_return(ctx, val)
-            .map(JsReturn::into_string)
+        CaughtError::Value(val) => val
+            .as_string()
+            .and_then(|s| s.to_string().ok())
+            .or_else(|| ctx.json_stringify(val.clone()).ok().flatten()?.to_string().ok())
+            .or_else(|| Coerced::<String>::from_js(ctx, val).ok().map(|s| s.0))
             .unwrap_or_else(|| "undefined".to_string()),
         CaughtError::Error(err) => err.to_string(),
     }
-}
-
-fn format_js_return<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<JsReturn> {
-    if value.is_undefined() {
-        return None;
-    }
-    if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
-        return Some(JsReturn::Text(text));
-    }
-    let is_structured = value.is_object() || value.is_array();
-    if let Ok(Some(json_str)) = ctx.json_stringify(value.clone())
-        && let Ok(text) = json_str.to_string()
-    {
-        return Some(if is_structured {
-            JsReturn::Json(text)
-        } else {
-            JsReturn::Text(text)
-        });
-    }
-    Coerced::<String>::from_js(ctx, value).ok().map(|coerced| JsReturn::Text(coerced.0))
 }
 
 async fn run_js_sandbox(
@@ -543,7 +536,7 @@ async fn run_js_sandbox(
         let raw_inputs = inputs_json.as_deref().unwrap_or("{}");
         let parsed: Value<'_> =
             ctx.json_parse(raw_inputs).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
-        let check_pending: Function<'_> = install
+        let finish: Function<'_> = install
             .call((log_fn, invoke_fn, parsed))
             .catch(&ctx)
             .map_err(|err| format_caught_error(&ctx, err))?;
@@ -557,12 +550,12 @@ async fn run_js_sandbox(
             () = cancel.cancelled() => return Err(ABORTED_MESSAGE.to_string()),
             settled = promise.into_future() => settled.catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?,
         };
-        let returned = format_js_return(&ctx, value);
+        let structured = value.is_object() || value.is_array();
+        let returned: Option<String> = finish.call((value,)).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
         if unhandled.load(Ordering::Relaxed) > 0 {
             return Err("Unhandled promise rejection. Await tool calls and handle errors before returning.".into());
         }
-        check_pending.call::<_, ()>(()).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
-        Ok(returned)
+        Ok(returned.map(if structured { JsReturn::Json } else { JsReturn::Text }))
     });
     let eval_result = BudgetedFuture {
         inner: Box::pin(eval_fut),

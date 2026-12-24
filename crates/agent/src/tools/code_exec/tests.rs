@@ -352,6 +352,13 @@ async fn unfinished_write_is_reported_and_race_losers_are_drained() {
     )
     .await;
     assert!(failed.is_error() && failed.content().contains("Unhandled promise rejection"));
+    for code in [
+        "console.log({data:Promise.resolve(5)})",
+        "return {data:Promise.resolve(5)}",
+    ] {
+        let (bad, _) = run_script(&reg, &ctx, code, None).await;
+        assert!(bad.is_error() && bad.content().contains("data is a Promise"), "{}", bad.content());
+    }
     let code_race = r#"
         await Promise.race([
             tools.bash({ command: "sleep 30" }),
