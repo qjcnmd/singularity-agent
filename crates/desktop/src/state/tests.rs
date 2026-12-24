@@ -25,7 +25,7 @@ use crate::state::todos::{TodoProgress, latest_todos, todo_progress, todo_summar
 use crate::state::workspace::workspace_key;
 use crate::state::{
     AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity,
-    timeline::plain_command_output,
+    timeline::{self, plain_command_output},
 };
 
 pub(crate) const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
@@ -658,6 +658,12 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         skills: vec![],
     };
     apply(&mut store, TurnEvent::ItemUpdated { item: user });
+    let progress = protocol::ToolPreparation {
+        ordinal: 1,
+        name: "write".into(),
+        path: Some("out.rs".into()),
+        argument_bytes: 2048,
+    };
     for (id, thinking, delta) in [
         ("a", true, "想"),
         ("a", true, "法"),
@@ -676,23 +682,31 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
                 delta: delta.into(),
             },
         );
+        if delta == "想" {
+            let group_key = store.active_timeline().last().unwrap().key.clone();
+            apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
+            let last = store.active_timeline().last().unwrap();
+            assert_eq!(last.key, group_key);
+            assert!(matches!(&last.item, TimelineItem::ActivityGroup { rows } if rows.len() == 2));
+        }
     }
-    let progress = protocol::ToolPreparation {
-        ordinal: 1,
-        name: "write".into(),
-        path: Some("out.rs".into()),
-        argument_bytes: 2048,
+    let preparing = |store: &AppStore| {
+        let TimelineItem::ActivityGroup { rows } = &store.active_timeline().last()?.item else {
+            return None;
+        };
+        match &rows.last()?.item {
+            timeline::ActivityRowItem::Typing(Some(p)) => Some(p.clone()),
+            _ => None,
+        }
     };
     apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
-    assert!(
-        matches!(store.active_timeline().last().map(|row| &row.item), Some(TimelineItem::Preparing(p)) if p == &progress)
-    );
+    assert_eq!(preparing(&store), Some(progress.clone()));
     apply(
         &mut store,
         TurnEvent::ToolPreparing(protocol::ToolPreparation { argument_bytes: 4096, ..progress }),
     );
     apply(&mut store, TurnEvent::MessageDiscarded { message_id: "a".into() });
-    assert!(!store.active_timeline().iter().any(|row| matches!(row.item, TimelineItem::Preparing(_))));
+    assert_eq!(preparing(&store), None);
     apply(
         &mut store,
         TurnEvent::ItemUpdated {

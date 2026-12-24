@@ -34,6 +34,26 @@ fn latest_running_header_mirror<S: 'static>(
     ctx: &ConvCtx<'_, S>,
 ) -> Option<LiveHeaderMirror> {
     let time_sec = ctx.ui.anim_time_sec;
+    let anim_running = !ctx.reduced_motion;
+    if let Some(row) = rows.last()
+        && let ActivityRowItem::Typing(Some(progress)) = &row.item
+    {
+        let spec = get_tool_spec(&progress.name);
+        let title = spec
+            .and_then(|s| s.title)
+            .map_or_else(|| "正在生成工具参数".to_owned(), |title| format!("准备{title}"));
+        return Some(LiveHeaderMirror {
+            source_key: row.key.clone(),
+            icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
+            title,
+            preview: Some(super::tool_cards::preparation_preview(
+                progress,
+                spec.is_some_and(|s| s.file_arg),
+                ctx,
+            )),
+            ticker: None,
+        });
+    }
     let is_item_running = |h: &HistoryItem| -> bool {
         match h {
             HistoryItem::Thinking { status, .. } | HistoryItem::CompactionResult { status, .. } => {
@@ -61,7 +81,6 @@ fn latest_running_header_mirror<S: 'static>(
             })
         })?;
 
-    let anim_running = !ctx.reduced_motion;
     match target {
         HistoryItem::Thinking { text: raw, .. } => {
             let trimmed = raw.trim();
@@ -268,7 +287,17 @@ pub(super) fn render_activity_group<S: 'static>(
             rows.iter().filter_map(viewed_images_for_row).flatten().cloned().collect();
         return render_viewed_images_block(group_key, &images, false, ctx);
     }
-    if rows.len() == 1 {
+    // Preparation is transient. Show it once in the live header, never as an executed step.
+    let body_rows = match rows.split_last() {
+        Some((
+            ActivityRow {
+                item: ActivityRowItem::Typing(Some(_)), ..
+            },
+            history,
+        )) => history,
+        _ => rows,
+    };
+    if rows.len() == 1 && !body_rows.is_empty() {
         return col()
             .key(group_key.to_owned())
             .w_full()
@@ -386,10 +415,13 @@ pub(super) fn render_activity_group<S: 'static>(
                 ))
         }));
 
+    if body_rows.is_empty() {
+        return head;
+    }
     let open_group = expanded || !collapsible;
     let body = if open_group {
         let mut inner = col().w_full().min_w(0.0).pl(18.0).pt(3.0).gap(3.0);
-        for segment in segment_activity_group(rows) {
+        for segment in segment_activity_group(body_rows) {
             inner = match segment {
                 ActivityGroupSegment::Images { run_key, images } => {
                     inner.child(render_viewed_images_block(&run_key, &images, true, ctx))
@@ -422,7 +454,7 @@ pub(super) fn render_activity_row<S: 'static>(
     let (tokens, ui) = (&ctx.theme.tokens, ctx.ui);
     let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
-        ActivityRowItem::Typing => typing_indicator(tokens, ui.anim_time_sec, ctx.reduced_motion),
+        ActivityRowItem::Typing(_) => typing_indicator(tokens, ui.anim_time_sec, ctx.reduced_motion),
         ActivityRowItem::Terminal { status, text: msg, .. } => {
             let is_failed = *status == TerminalStatus::Failed;
             row()

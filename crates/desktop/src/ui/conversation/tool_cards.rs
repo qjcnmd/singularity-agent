@@ -23,6 +23,27 @@ use super::cards::{
 };
 use super::{ConvCb, ConvCtx, ConversationAction};
 
+pub(super) fn preparation_preview<S: 'static>(
+    progress: &protocol::ToolPreparation,
+    file_arg: bool,
+    ctx: &ConvCtx<'_, S>,
+) -> String {
+    let mut preview = if progress.argument_bytes < 1_000 {
+        format!("{} B", progress.argument_bytes)
+    } else {
+        format!("{:.1} KB", progress.argument_bytes as f64 / 1_000.0)
+    };
+    if progress.ordinal > 1 {
+        preview = format!("第 {} 项 · {preview}", progress.ordinal);
+    }
+    if let Some(path) = progress.path.as_deref().filter(|_| file_arg) {
+        let path = display_path(path, ctx.cwd, ctx.user_home);
+        preview.push_str(" · ");
+        preview.push_str(&path);
+    }
+    preview
+}
+
 pub(super) fn read_line_range_suffix(args: &Value, result: Option<&ToolResult>) -> Option<String> {
     let obj = args.as_object();
     let offset = obj.and_then(|o| o.get("offset")).and_then(Value::as_u64).filter(|&v| v > 0);

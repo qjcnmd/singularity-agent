@@ -39,7 +39,7 @@ pub enum ActivityRowItem {
         text: String,
         at: Option<String>,
     },
-    Typing,
+    Typing(Option<protocol::ToolPreparation>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +52,6 @@ pub struct ActivityRow {
 pub enum TimelineItem {
     History(Box<HistoryItem>),
     ActivityGroup { rows: Vec<ActivityRow> },
-    Preparing(protocol::ToolPreparation),
     TurnChanges { edits: Vec<TurnFileEdit> },
     Stats { at: String },
 }
@@ -71,8 +70,7 @@ enum RawContent {
         text: String,
         at: Option<String>,
     },
-    Typing,
-    Preparing(protocol::ToolPreparation),
+    Typing(Option<protocol::ToolPreparation>),
     TurnChanges {
         edits: Vec<TurnFileEdit>,
     },
@@ -97,7 +95,7 @@ impl RawContent {
                     | HistoryItem::Compaction { .. }
                     | HistoryItem::CompactionResult { .. }
             ),
-            Self::Terminal { .. } | Self::Typing => true,
+            Self::Terminal { .. } | Self::Typing(_) => true,
             _ => false,
         }
     }
@@ -106,7 +104,7 @@ impl RawContent {
         match self {
             Self::History(item) => Some(ActivityRowItem::History(item)),
             Self::Terminal { status, text, at } => Some(ActivityRowItem::Terminal { status, text, at }),
-            Self::Typing => Some(ActivityRowItem::Typing),
+            Self::Typing(progress) => Some(ActivityRowItem::Typing(progress)),
             _ => None,
         }
     }
@@ -114,7 +112,6 @@ impl RawContent {
     fn into_timeline_item(self) -> TimelineItem {
         match self {
             Self::History(item) => TimelineItem::History(item),
-            Self::Preparing(progress) => TimelineItem::Preparing(progress),
             Self::TurnChanges { edits } => TimelineItem::TurnChanges { edits },
             Self::Stats { at } => TimelineItem::Stats { at },
             Self::Terminal { status, text, at } => TimelineItem::ActivityGroup {
@@ -123,10 +120,10 @@ impl RawContent {
                     item: ActivityRowItem::Terminal { status, text, at },
                 }],
             },
-            Self::Typing => TimelineItem::ActivityGroup {
+            Self::Typing(progress) => TimelineItem::ActivityGroup {
                 rows: vec![ActivityRow {
                     key: "typing".to_owned(),
-                    item: ActivityRowItem::Typing,
+                    item: ActivityRowItem::Typing(progress),
                 }],
             },
         }
@@ -454,17 +451,11 @@ fn turn_rows(
     let split_at = last_step_index.map_or(0, |idx| idx + 1).min(result.len());
     let trailing_compactions = result.split_off(split_at);
 
-    if let Some(progress) = preparing.filter(|_| turn.status == TurnStatus::Running) {
-        result.push(RawTimelineRow {
-            key: format!("content:{}:preparing", turn.turn_id),
-            stable: false,
-            item: RawContent::Preparing(progress.clone()),
-        });
-    } else if turn.status == TurnStatus::Running && !working {
+    if turn.status == TurnStatus::Running && (!working || preparing.is_some()) {
         result.push(RawTimelineRow {
             key: format!("content:{}:typing", turn.turn_id),
             stable: false,
-            item: RawContent::Typing,
+            item: RawContent::Typing(preparing.cloned()),
         });
     }
     if turn.status == TurnStatus::Interrupted {

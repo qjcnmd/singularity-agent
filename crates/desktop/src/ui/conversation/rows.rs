@@ -9,9 +9,7 @@ use crate::state::timeline::{TimelineItem, TimelineRow};
 use crate::state::workspace::{FileTab, workspace_key};
 use crate::theme::{RADIUS_MD, RADIUS_PORCELAIN, ThemeTokens, apply_shadows, color_mix_srgb};
 
-use super::cards::{
-    copy_button, icon_btn, render_step_texts, step_visual_colors, tool_step_icon, turn_changes_card, txt,
-};
+use super::cards::{copy_button, icon_btn, turn_changes_card, txt};
 use super::tool_cards::{attached_images_view, file_chips_view};
 
 use super::activity::{format_clock, render_activity_group};
@@ -33,58 +31,6 @@ pub(super) fn render_timeline_row<S: 'static>(
                     cb_h(s, ConversationAction::HoverTurnKey(inside.then(|| hk.clone())));
                 },
             )
-        }
-        TimelineItem::Preparing(progress) => {
-            let spec = crate::state::tool_catalog::get_tool_spec(&progress.name);
-            let title = spec
-                .and_then(|s| s.title)
-                .map_or_else(|| "正在生成工具参数".to_owned(), |title| format!("准备{title}"));
-            let mut preview = if progress.argument_bytes < 1_000 {
-                format!("{} B", progress.argument_bytes)
-            } else {
-                format!("{:.1} KB", progress.argument_bytes as f64 / 1_000.0)
-            };
-            if progress.ordinal > 1 {
-                preview = format!("第 {} 项 · {preview}", progress.ordinal);
-            }
-            if let Some(path) = progress.path.as_deref().filter(|_| spec.is_some_and(|s| s.file_arg)) {
-                let path = crate::state::workspace::display_path(path, ctx.cwd, ctx.user_home);
-                preview.push_str(" · ");
-                preview.push_str(&path);
-            }
-            let (icon, verb, gleam, arg) = step_visual_colors(true, false, false, tokens);
-            let rendered = render_step_texts(
-                &title,
-                Some(&preview),
-                None,
-                None,
-                true,
-                verb,
-                gleam,
-                arg,
-                tokens.block_font_size,
-                ui.anim_time_sec,
-                ctx.reduced_motion,
-            );
-            row()
-                .key(row_data.key.clone())
-                .role("status")
-                .label(format!("{title} {preview}"))
-                .w_full()
-                .min_w(0.0)
-                .h(28.0)
-                .px(6.0)
-                .gap(8.0)
-                .center_y()
-                .child(tool_step_icon(
-                    spec.map(|s| s.icon),
-                    14.5,
-                    icon,
-                    !ctx.reduced_motion,
-                    ui.anim_time_sec,
-                ))
-                .child(rendered.title_el)
-                .children(rendered.preview_el)
         }
         TimelineItem::TurnChanges { edits } => {
             let ws_key = workspace_key(ctx.cwd);

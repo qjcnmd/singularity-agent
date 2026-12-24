@@ -604,8 +604,10 @@ impl AppStore {
         } else if preparing
             && outcome.timeline_dirty
             && let Some(progress) = self.sync.session.as_ref().and_then(|s| s.preparing.as_ref())
-            && let Some(TimelineItem::Preparing(cached)) =
+            && let Some(TimelineItem::ActivityGroup { rows }) =
                 self.cached_timeline.last_mut().map(|r| &mut r.item)
+            && let Some(timeline::ActivityRowItem::Typing(Some(cached))) =
+                rows.last_mut().map(|row| &mut row.item)
         {
             cached.clone_from(progress);
         } else if outcome.timeline_dirty {
