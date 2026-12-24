@@ -255,6 +255,9 @@ impl ConversationUi {
             self.seen_timeline_revision = Some(timeline_rev);
             self.seen_running_tasks = running_tasks;
             self.cached_has_running_activity = store.active_timeline().iter().rev().any(|row| {
+                if matches!(row.item, TimelineItem::Preparing(_)) {
+                    return true;
+                }
                 let TimelineItem::ActivityGroup { rows } = &row.item else {
                     return false;
                 };

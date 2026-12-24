@@ -347,7 +347,7 @@ impl AppStore {
             .sync
             .session
             .as_ref()
-            .map_or_else(Vec::new, |s| build_timeline(&s.facts, Some(&s.runtime)));
+            .map_or_else(Vec::new, |s| build_timeline(&s.facts, Some(&s.runtime), s.preparing.as_ref()));
         self.mark_timeline_changed(0);
     }
 
@@ -567,6 +567,8 @@ impl AppStore {
                 self.record_removed_ws_sessions(k, ids);
             }
         }
+        let preparing = matches!(&frame.event, StreamEvent::TurnEvent { payload, .. }
+            if matches!(payload.event, TurnEvent::ToolPreparing(_)));
         let tail = self
             .sync
             .session
@@ -599,6 +601,13 @@ impl AppStore {
             if !self.active_background_tasks().is_empty() {
                 self.mark_timeline_changed(self.cached_timeline.len());
             }
+        } else if preparing
+            && outcome.timeline_dirty
+            && let Some(progress) = self.sync.session.as_ref().and_then(|s| s.preparing.as_ref())
+            && let Some(TimelineItem::Preparing(cached)) =
+                self.cached_timeline.last_mut().map(|r| &mut r.item)
+        {
+            cached.clone_from(progress);
         } else if outcome.timeline_dirty {
             if let Some(count) = users
                 && let Some(session) = &self.sync.session

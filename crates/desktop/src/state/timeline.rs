@@ -52,6 +52,7 @@ pub struct ActivityRow {
 pub enum TimelineItem {
     History(Box<HistoryItem>),
     ActivityGroup { rows: Vec<ActivityRow> },
+    Preparing(protocol::ToolPreparation),
     TurnChanges { edits: Vec<TurnFileEdit> },
     Stats { at: String },
 }
@@ -71,6 +72,7 @@ enum RawContent {
         at: Option<String>,
     },
     Typing,
+    Preparing(protocol::ToolPreparation),
     TurnChanges {
         edits: Vec<TurnFileEdit>,
     },
@@ -112,6 +114,7 @@ impl RawContent {
     fn into_timeline_item(self) -> TimelineItem {
         match self {
             Self::History(item) => TimelineItem::History(item),
+            Self::Preparing(progress) => TimelineItem::Preparing(progress),
             Self::TurnChanges { edits } => TimelineItem::TurnChanges { edits },
             Self::Stats { at } => TimelineItem::Stats { at },
             Self::Terminal { status, text, at } => TimelineItem::ActivityGroup {
@@ -172,7 +175,7 @@ pub(super) fn rebuild_tail(
         .filter(|(_, row)| matches!(&row.item, TimelineItem::History(item) if is_user(item)))
         .nth(user_count - 1)?;
     rows.truncate(start);
-    rows.extend(group_activity_runs(turn_rows(turn, false)));
+    rows.extend(group_activity_runs(turn_rows(turn, false, session.preparing.as_ref())));
     Some(start)
 }
 
@@ -245,9 +248,17 @@ pub(super) fn continuing_item<'a>(
     }
 }
 
-pub fn build_timeline(turns: &[ThreadTurn], runtime: Option<&SessionRuntime>) -> Vec<TimelineRow> {
+pub fn build_timeline(
+    turns: &[ThreadTurn],
+    runtime: Option<&SessionRuntime>,
+    preparing: Option<&protocol::ToolPreparation>,
+) -> Vec<TimelineRow> {
     let failure_from_runtime = runtime.is_some_and(|r| r.failure.is_some());
-    let mut raw = build_history_rows(turns, failure_from_runtime);
+    let mut raw = Vec::new();
+    for (idx, turn) in turns.iter().enumerate() {
+        let last = idx + 1 == turns.len();
+        raw.extend(turn_rows(turn, failure_from_runtime && last, preparing.filter(|_| last)));
+    }
     let Some(runtime) = runtime else {
         return group_activity_runs(raw);
     };
@@ -308,16 +319,11 @@ pub fn build_timeline(turns: &[ThreadTurn], runtime: Option<&SessionRuntime>) ->
     group_activity_runs(raw)
 }
 
-fn build_history_rows(turns: &[ThreadTurn], failure_from_runtime: bool) -> Vec<RawTimelineRow> {
-    let mut result = Vec::new();
-    let last_index = turns.len().saturating_sub(1);
-    for (idx, turn) in turns.iter().enumerate() {
-        result.extend(turn_rows(turn, failure_from_runtime && idx == last_index));
-    }
-    result
-}
-
-fn turn_rows(turn: &ThreadTurn, failure_from_runtime: bool) -> Vec<RawTimelineRow> {
+fn turn_rows(
+    turn: &ThreadTurn,
+    failure_from_runtime: bool,
+    preparing: Option<&protocol::ToolPreparation>,
+) -> Vec<RawTimelineRow> {
     let mut items: Vec<HistoryItem> = Vec::new();
     let mut turn_edits: Vec<TurnFileEdit> = Vec::new();
     let mut prev_was_thinking = false;
@@ -407,7 +413,7 @@ fn turn_rows(turn: &ThreadTurn, failure_from_runtime: bool) -> Vec<RawTimelineRo
     let total_items = items.len();
     let mut result = Vec::with_capacity(total_items + 2);
     for (i, mut item) in items.into_iter().enumerate() {
-        if i + 1 < total_items
+        if (i + 1 < total_items || preparing.is_some())
             && let HistoryItem::Thinking { status: s @ TurnStatus::Running, .. } = &mut item
         {
             *s = TurnStatus::Completed;
@@ -448,7 +454,13 @@ fn turn_rows(turn: &ThreadTurn, failure_from_runtime: bool) -> Vec<RawTimelineRo
     let split_at = last_step_index.map_or(0, |idx| idx + 1).min(result.len());
     let trailing_compactions = result.split_off(split_at);
 
-    if turn.status == TurnStatus::Running && !working {
+    if let Some(progress) = preparing.filter(|_| turn.status == TurnStatus::Running) {
+        result.push(RawTimelineRow {
+            key: format!("content:{}:preparing", turn.turn_id),
+            stable: false,
+            item: RawContent::Preparing(progress.clone()),
+        });
+    } else if turn.status == TurnStatus::Running && !working {
         result.push(RawTimelineRow {
             key: format!("content:{}:typing", turn.turn_id),
             stable: false,

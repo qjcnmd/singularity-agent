@@ -1,3 +1,6 @@
+mod tool_progress;
+pub(crate) use tool_progress::ToolProgress;
+
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -8,7 +11,7 @@ use crate::types::{CompletedTurn, Message, ModelStopKind, ModelTurnOutcome, Prov
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStreamEvent {
-    ToolCallDelta,
+    ToolCallDelta(Option<protocol::ToolPreparation>),
     OutputTextDelta { delta: String },
     ReasoningTextDelta { delta: String },
 }

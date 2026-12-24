@@ -251,7 +251,12 @@ fn handle_stream_event(
     match event {
         ProviderStreamEvent::OutputTextDelta { delta } => coalescer.push(false, delta, on_event),
         ProviderStreamEvent::ReasoningTextDelta { delta } => coalescer.push(true, delta, on_event),
-        ProviderStreamEvent::ToolCallDelta => coalescer.flush(on_event),
+        ProviderStreamEvent::ToolCallDelta(progress) => {
+            coalescer.flush(on_event);
+            if let Some(progress) = progress {
+                on_event(AgentEvent::Turn(TurnEvent::ToolPreparing(progress)));
+            }
+        }
     }
 }
 

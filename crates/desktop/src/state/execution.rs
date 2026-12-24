@@ -17,6 +17,7 @@ pub struct SessionView {
     pub summary: ThreadSummary,
     pub runtime: SessionRuntime,
     pub facts: Vec<ThreadTurn>,
+    pub preparing: Option<protocol::ToolPreparation>,
     pub context: SessionContext,
     pub compaction_committed: bool,
 }
@@ -42,6 +43,7 @@ pub fn read_execution(source: SessionReadResult) -> (SessionView, Vec<VisibleBac
         summary: source.history.summary,
         runtime: source.runtime,
         facts: source.history.turns,
+        preparing: None,
         compaction_committed: false,
         context: source.context.map_or(SessionContext::Missing, SessionContext::Loaded),
     };
@@ -95,7 +97,8 @@ fn upsert_item(turn: &mut ThreadTurn, item: HistoryItem) {
     }
 }
 
-pub fn accept_execution_event(facts: &mut Vec<ThreadTurn>, envelope: TurnEventEnvelope) {
+pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnvelope) {
+    let facts = &mut session.facts;
     if matches!(envelope.event, TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated) {
         return;
     }
@@ -116,11 +119,21 @@ pub fn accept_execution_event(facts: &mut Vec<ThreadTurn>, envelope: TurnEventEn
         }
         return;
     };
+    // Only the current request can own a transient preparation. Actual calls
+    // arrive atomically with MessageFinished, and retries discard the old attempt.
+    if idx + 1 == facts.len() {
+        session.preparing = match &envelope.event {
+            TurnEvent::ToolPreparing(progress) if envelope.phase == protocol::SessionPhase::Running => {
+                Some(progress.clone())
+            }
+            _ => None,
+        };
+    }
     let Some(turn) = facts.get_mut(idx) else {
         return;
     };
     match envelope.event {
-        TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated => {}
+        TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated | TurnEvent::ToolPreparing(_) => {}
         TurnEvent::TurnStarted { started_at } => {
             turn.status = TurnStatus::Running;
             turn.started_at = started_at;

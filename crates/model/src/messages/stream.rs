@@ -146,6 +146,7 @@ struct MessagesSseDecoder<'a> {
     stop_reason: Option<String>,
     completed: bool,
     received_event: bool,
+    tools: crate::provider::ToolProgress,
     api_key: &'a str,
     on_event: &'a mut (dyn FnMut(ProviderStreamEvent) + Send),
 }
@@ -227,6 +228,7 @@ impl<'a> MessagesSseDecoder<'a> {
             stop_reason: None,
             completed: false,
             received_event: false,
+            tools: crate::provider::ToolProgress::default(),
             api_key,
             on_event,
         }
@@ -276,7 +278,8 @@ impl<'a> MessagesSseDecoder<'a> {
                 let name = take_str(&mut content_block, "name")
                     .ok_or_else(|| provider_messages_stream_malformed_error("tool_use_name_missing"))?;
                 let initial_input = content_block.remove("input").filter(Value::is_object);
-                (self.on_event)(ProviderStreamEvent::ToolCallDelta);
+                self.tools.start(index, name.clone());
+                (self.on_event)(ProviderStreamEvent::ToolCallDelta(None));
                 MessagesBlock::ToolUse {
                     id,
                     name,
@@ -335,7 +338,7 @@ impl<'a> MessagesSseDecoder<'a> {
                     .ok_or_else(|| provider_messages_stream_malformed_error("input_json_delta_missing"))?;
                 if !chunk.is_empty() {
                     partial_json.push_str(&chunk);
-                    (self.on_event)(ProviderStreamEvent::ToolCallDelta);
+                    (self.on_event)(self.tools.delta(index, &chunk));
                 }
             }
             ("citations_delta", _) => {}

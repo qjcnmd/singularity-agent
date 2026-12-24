@@ -235,6 +235,9 @@ fn accept_live_session(
         {
             selected.context = SessionContext::Missing;
         }
+        if update.phase != SessionPhase::Running {
+            selected.preparing = None;
+        }
         if let Some(runtime) = update.full_runtime {
             selected.runtime = runtime;
         } else {
@@ -254,7 +257,7 @@ fn accept_live_session(
                             item: protocol::HistoryItem::Compaction { .. }
                         }
                     );
-                    accept_execution_event(&mut selected.facts, envelope);
+                    accept_execution_event(selected, envelope);
                 }
             }
         }

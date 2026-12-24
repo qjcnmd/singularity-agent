@@ -114,7 +114,10 @@ pub(crate) async fn run(
                 }
                 event = events.recv(), if pending_write.is_none() => {
                     let Some(frame) = event else { break };
-                    pending_write = Some(encode_line(&frame)?);
+                    if !matches!(&frame.event, StreamEvent::TurnEvent { payload, .. }
+                        if matches!(payload.event, protocol::TurnEvent::ToolPreparing(_))) {
+                        pending_write = Some(encode_line(&frame)?);
+                    }
                 }
             }
         }

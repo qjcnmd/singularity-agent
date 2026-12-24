@@ -74,6 +74,7 @@ impl Activity {
             }
             TurnEvent::ContextLoaded { .. }
             | TurnEvent::ContextInvalidated
+            | TurnEvent::ToolPreparing(_)
             | TurnEvent::TurnStarted { .. }
             | TurnEvent::TurnCompleted { .. }
             | TurnEvent::TurnFailed { .. } => {}
