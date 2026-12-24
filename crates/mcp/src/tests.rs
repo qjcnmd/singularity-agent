@@ -261,6 +261,7 @@ rl.on('line', (line) => {
   } else if (method === 'notifications/initialized') {
     // no-op
   } else if (method === 'tools/list') {
+    appendFileSync(callsFile, `list:${readMode()}\n`);
     send({ jsonrpc: '2.0', id, result: { tools: listTools() } });
   } else if (method === 'tools/call') {
     const mode = readMode();
@@ -284,15 +285,6 @@ rl.on('line', (line) => {
 "#;
     std::fs::write(&script, source).expect("write stateful mcp script");
     script
-}
-
-async fn wait_for_file(path: &std::path::Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !path.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(path.exists(), "expected file {} to appear before timeout", path.display());
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 }
 
 fn find_tool<'a>(tools: &'a [crate::McpTool], name: &str) -> &'a crate::McpTool {
@@ -365,12 +357,28 @@ impl StatefulMcpHarness {
         std::fs::write(&self.mode_file, mode).expect("write mode");
     }
 
+    async fn wait_for_exit(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let servers = self.manager.list(&self.ws).await.expect("read server status");
+                if self.exited_file.exists()
+                    && matches!(servers[0].connection, protocol::McpConnectionState::Failed { .. })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server exited and transport closed");
+    }
+
     async fn exit_server_and_switch(&self, tools: &[crate::McpTool], next_mode: &str) {
         let _ = find_tool(tools, "exit_after")
             .call(serde_json::Map::new(), &self.cancel)
             .await
             .expect("exit_after succeeds");
-        wait_for_file(&self.exited_file).await;
+        self.wait_for_exit().await;
         let _ = std::fs::remove_file(&self.exited_file);
         self.set_mode(next_mode);
     }
@@ -463,7 +471,7 @@ async fn mid_call_crash_never_replays_and_concurrent_schema_drift_rejects_all() 
         .await
         .expect_err("mid-call crash must fail");
     assert!(!crash_err.is_contract_changed(), "mid-call crash is not contract change: {crash_err}");
-    wait_for_file(&h.exited_file).await;
+    h.wait_for_exit().await;
     assert_eq!(
         h.calls().lines().filter(|line| *line == "beta_mutating:crash_mid_call").count(),
         1,
@@ -478,6 +486,7 @@ async fn mid_call_crash_never_replays_and_concurrent_schema_drift_rejects_all() 
     );
     assert!(res_a.expect_err("concurrent alpha must fail").is_contract_changed());
     assert!(res_b.expect_err("concurrent beta must fail").is_contract_changed());
+    assert_eq!(h.calls().lines().filter(|line| *line == "list:beta_schema_changed").count(), 1);
     assert!(
         !h.calls().contains("beta_schema_changed:"),
         "concurrent reconnect on schema drift must never execute tools/call: {}",
