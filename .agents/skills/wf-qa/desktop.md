@@ -15,15 +15,19 @@ if ($LASTEXITCODE -or !$qa.qaHome) { throw '隔离环境准备失败' }
 
 常规实机旅程、真实模型交互、界面核验与截图**默认使用 Rune 内置的 `--inspect-socket` 实时控制管道**，无需外部桌面驱动 CLI。带 `-Tooling` 准备的环境在 `launch` 时会自动挂载当前用户专属命名管道（`inspectPipe`），通过 `-Action inspect` 直接与运行中的真实窗口通信（毫秒级、不抢焦点、不依赖屏幕坐标）：
 
-1. 后台运行 `pwsh -File scripts/qa-env.ps1 -Action launch`，等待输出 `QA_READY`。发 `quit` 正常退出后，等该进程输出 `QA_EXITED ... exitCode=0` 再同目录重开核查恢复（异常退出与主动 `cleanup` 的强制清理目的不同，勿混用）。
-2. 用 `-Action inspect` 执行单步调用或 `-BatchFile <steps.json>`（同一管道连接内连续跑完多步，几秒完成）：
+已知路径优先在同一个 PowerShell 进程内批量执行。将操作、条件等待和关键帧截图写进一个批次，窗口就绪即执行，末尾发 `quit` 并核对 `QA_EXITED ... exitCode=0`。用 `-Verbose` 查看各步往返耗时。截图核对后再清理环境。
 
 ```powershell
-# 单步示例：等控件出现 / 查询树 / GPU 直接回读截图
-pwsh -File scripts/qa-env.ps1 -Action inspect -Method wait -ParamsJson '{"key":"sidebar-settings","timeout":10}'
-pwsh -File scripts/qa-env.ps1 -Action inspect -Method find -ParamsJson '{"role":"button"}'
-pwsh -File scripts/qa-env.ps1 -Action inspect -Method snap -ParamsJson "{`"path`":`"$($qa.qaRoot.Replace('\','/'))/home.png`"}"
+$batch = Join-Path $qa.qaRoot 'steps.json'
+@(
+    @{ method='wait'; params=@{ key='sidebar-settings'; timeout=10 } }
+    @{ method='snap'; params=@{ path=(Join-Path $qa.qaRoot 'home.png') } }
+    @{ method='quit'; params=@{ confirm=$true } }
+) | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $batch -Encoding utf8NoBOM
+& ./scripts/qa-env.ps1 -Action launch -BatchFile $batch -Verbose
 ```
+
+探索未知界面时后台执行 `launch`，等 `QA_READY` 后用 `inspect -Method find -ParamsJson '{"role":"button"}'` 定位控件。后续已知步骤用 `inspect -BatchFile` 复用窗口和管道。真实模型任务只生成足以触发目标状态的内容，按界面条件采集，避免逐帧拉取整棵树。正常退出后可在同一目录重开核查恢复。
 
 常用方法：`hello`、`tree`、`tree.diff`、`find`、`input`（`{"events":[{"type":"tap","key":"..."}]}` / `focus_key` / `type` / `key`）、`action`、`wait`（支持 `key`/`text`/`idle`/`frame`/`timeout`，优先用条件等待而非硬 sleep）、`snap`（支持 `rect` 裁剪）、`window.resize`、`window.appearance`（`scheme`: `light`/`dark`/`system`）、`a11y.audit`、`record.start`/`record.stop`、`quit`（`{"confirm":true}`）。
 
