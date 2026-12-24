@@ -89,7 +89,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
     model::ToolDefinition {
         name: BuiltinToolName::CodeExec.as_str().to_string(),
         description: format!(
-            "Run async JavaScript in QuickJS to batch tool calls or process results locally. No Node.js or fetch. `await tools.<name>(args)` returns raw text up to {inner_mib} MiB or throws. `read` omits line prefixes, `bash` waits unless yield_time_ms is set. Use return or console.log for output. Default {timeout_secs}s, max {MAX_INNER_TOOL_CALLS} calls."
+            "Run async JavaScript in QuickJS for batching tool calls and processing results. No Node.js or fetch. `await tools.<name>(args)` returns raw text (up to {inner_mib} MiB) or throws. `read` omits line prefixes; `bash` waits unless `yield_time_ms` is set. Output via `return` or `console.log`. Default timeout: {timeout_secs}s. Max {MAX_INNER_TOOL_CALLS} calls."
         ),
         parameters_schema: json!({
             "type": "object",
