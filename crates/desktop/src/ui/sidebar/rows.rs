@@ -7,7 +7,7 @@ use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{LiveSessionState, session_state_badge};
-use crate::state::workspace::{resolve_session_title, workspace_key};
+use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_LG, RADIUS_MD, ThemeTokens, apply_shadows};
 use crate::ui::primitives::lbl;
 
@@ -75,9 +75,31 @@ pub(super) fn workspace_section<S: 'static>(
             };
             let slider_active = ui.session_slider_ws.as_deref() == Some(root.as_str())
                 && visible.iter().any(|s| store.active_session_id() == Some(s.thread_id.as_str()));
+            let untitled = |s: &ThreadSummary| s.title.as_deref().is_none_or(|t| t.trim().is_empty());
+            let mut untitled_order = Vec::new();
+            if visible.iter().any(untitled) {
+                untitled_order.extend(
+                    sessions
+                        .iter()
+                        .filter(|s| untitled(s))
+                        .map(|s| (s.created_at.as_str(), s.thread_id.as_str())),
+                );
+                untitled_order.sort_unstable();
+            }
+            let untitled_total = untitled_order.len();
             let mut sc = col().w_full().py(2.0).gap(2.0);
             for session in visible {
-                let title = resolve_session_title(sessions, session);
+                let title = if let Some(trimmed) =
+                    session.title.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                {
+                    std::borrow::Cow::Borrowed(trimmed)
+                } else if untitled_total > 1 {
+                    let key = (session.created_at.as_str(), session.thread_id.as_str());
+                    let rank = untitled_order.partition_point(|entry| *entry < key);
+                    std::borrow::Cow::Owned(format!("{} {}", super::NEW_TASK_TITLE, rank + 1))
+                } else {
+                    std::borrow::Cow::Borrowed(super::NEW_TASK_TITLE)
+                };
                 let sel = store.active_session_id() == Some(session.thread_id.as_str());
                 let (live, unread) = (
                     store.sync.live_sessions.get(&session.thread_id),
@@ -279,7 +301,7 @@ pub(super) fn session_row<S: 'static>(
     let hovered = ui.hovered_session.as_deref() == Some(session.thread_id.as_str());
     let has_status_time = session.status.is_some();
     let show_rel = hovered || selected;
-    let rel = if has_status_time {
+    let rel = if has_status_time && show_rel {
         relative_time(&session.updated_at, now_secs)
     } else {
         String::new()

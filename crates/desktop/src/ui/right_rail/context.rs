@@ -350,7 +350,7 @@ pub(super) fn changes_section<S: 'static>(
         .child(split);
     let hover = hover_tint(tokens);
     let mut list = col().w_full().pt(4.0).gap(1.0).max_h(184.0).scroll(ScrollSpec { stick_bottom: false });
-    if is_changes {
+    if open && is_changes {
         for f in changed_files {
             let (name, _) = split_path_name_dir(&f.path);
             let (path, act) = (f.path.clone(), on_action.clone());
@@ -387,7 +387,7 @@ pub(super) fn changes_section<S: 'static>(
             }
             list = list.child(item);
         }
-    } else {
+    } else if open {
         for tab in file_tabs {
             let (tid, act) = (tab.id().to_owned(), on_action.clone());
             let ic = match tab {

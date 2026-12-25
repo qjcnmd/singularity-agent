@@ -280,19 +280,22 @@ pub fn accept_bootstrap(state: &mut SyncState, mut incoming: AppBootstrap) -> bo
             let Some(prev_list) = prev.sessions_by_workspace.get(ws_key) else {
                 continue;
             };
-            let mut by_id: BTreeMap<String, ThreadSummary> =
-                incoming_list.iter().map(|item| (item.thread_id.clone(), item.clone())).collect();
-            let mut changed = false;
+            let mut merged = None;
             for prev_item in prev_list {
                 if let Some(prev_rev) = state.summary_revisions.get(&prev_item.thread_id).copied()
                     && prev_rev > incoming.revision
                 {
+                    let by_id = merged.get_or_insert_with(|| {
+                        std::mem::take(incoming_list)
+                            .into_iter()
+                            .map(|item| (item.thread_id.clone(), item))
+                            .collect::<BTreeMap<_, _>>()
+                    });
                     by_id.insert(prev_item.thread_id.clone(), prev_item.clone());
                     next_summary_revs.insert(prev_item.thread_id.clone(), prev_rev);
-                    changed = true;
                 }
             }
-            if changed {
+            if let Some(by_id) = merged {
                 let mut merged: Vec<ThreadSummary> = by_id.into_values().collect();
                 sort_sessions(&mut merged);
                 *incoming_list = merged;
@@ -512,7 +515,7 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                     && let Some(last_turn) = selected.facts.last_mut()
                     && last_turn.status == TurnStatus::Running
                 {
-                    finish_turn(last_turn, TurnStatus::Failed);
+                    finish_turn(std::sync::Arc::make_mut(last_turn), TurnStatus::Failed);
                 }
                 outcome.timeline_dirty = true;
             } else {

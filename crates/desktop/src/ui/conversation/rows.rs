@@ -88,15 +88,20 @@ pub(super) fn render_timeline_row<S: 'static>(
             else {
                 return el();
             };
-            // Only running text can change without a new timeline revision. Image loading,
-            // annotation controls and inline editing have their own update lifetimes.
+            // Scope memo inputs to this message so hover/copy/mermaid toggles on other rows
+            // do not invalidate every completed message in the viewport.
+            let copied_for_row = ui.copied_key.get().filter(|ck| {
+                ck.as_str() == row_data.key.as_str()
+                    || ck.strip_prefix("copy-user-") == Some(id.as_str())
+                    || ck.strip_prefix("copy-code-").is_some_and(|suffix| code_belongs_to(suffix, id))
+            });
             let version = (
                 ctx.session_id,
                 store.timeline_revision(),
                 tokens.dark,
                 tokens.accent_id,
                 tokens.message_font_size.to_bits(),
-                ui.copied_key.get(),
+                copied_for_row,
             );
             let key = row_data.key.as_str();
             let reusable = *status == TurnStatus::Completed && images.is_empty();
@@ -127,12 +132,26 @@ pub(super) fn render_timeline_row<S: 'static>(
                     if !reusable || ctx.annotations.iter().any(|a| a.message_id == *id) {
                         return build();
                     }
+                    let msg_prefix = format!("{id}:");
+                    let hovered_code_for_msg = ui
+                        .hovered_code_key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("code-"))
+                        .filter(|suffix| code_belongs_to(suffix, id));
+                    let menu_for_msg =
+                        ui.mermaid_menu_key.as_deref().filter(|k| k.starts_with(msg_prefix.as_str()));
+                    let shown_mermaid_for_msg: Vec<&str> = ui
+                        .mermaid_source_shown
+                        .iter()
+                        .filter(|k| k.starts_with(msg_prefix.as_str()))
+                        .map(String::as_str)
+                        .collect();
                     let inputs = (
                         version,
                         ui.hovered_turn_key.as_deref() == Some(key),
-                        &ui.hovered_code_key,
-                        &ui.mermaid_source_shown,
-                        &ui.mermaid_menu_key,
+                        hovered_code_for_msg,
+                        shown_mermaid_for_msg,
+                        menu_for_msg,
                         rune_kit::math::version(key),
                     );
                     rune::memo(key, inputs, || {
@@ -146,6 +165,10 @@ pub(super) fn render_timeline_row<S: 'static>(
             }
         }
     }
+}
+
+fn code_belongs_to(suffix: &str, id: &str) -> bool {
+    suffix.rsplit_once('-').is_some_and(|(message, _)| message == id)
 }
 
 pub(super) fn render_user_message<S: 'static>(

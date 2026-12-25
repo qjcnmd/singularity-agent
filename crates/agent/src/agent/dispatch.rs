@@ -23,20 +23,6 @@ enum BatchBarrier {
     QuestionAnswered,
 }
 
-enum DispatchPlan {
-    Run(ToolConcurrency),
-    Skip(ToolExecution),
-}
-
-impl DispatchPlan {
-    fn concurrency(&self) -> &ToolConcurrency {
-        match self {
-            Self::Run(concurrency) => concurrency,
-            Self::Skip(_) => &ToolConcurrency::Parallel,
-        }
-    }
-}
-
 pub(super) fn select_next_ready_index<'a>(
     candidates: impl IntoIterator<Item = &'a ToolConcurrency>,
     in_flight: &[&ToolConcurrency],
@@ -64,33 +50,66 @@ pub(super) fn can_start_tool(
     in_flight.values().all(|(_, _, active)| active.is_compatible_with(next))
 }
 
-fn plan_next_tool(
-    tool: &std::result::Result<DispatchedTool, ToolExecution>,
-    cwd: &std::path::Path,
+fn skip_reason(
+    concurrency: &ToolConcurrency,
     cancelled: bool,
     barrier: BatchBarrier,
-) -> DispatchPlan {
+) -> Option<&'static str> {
     if cancelled {
-        return DispatchPlan::Skip(error_result(crate::tools::ABORTED_MESSAGE));
+        return Some(crate::tools::ABORTED_MESSAGE);
     }
     match barrier {
-        BatchBarrier::QuestionAnswered => DispatchPlan::Skip(error_result(QUESTION_SKIP_MESSAGE)),
-        BatchBarrier::BashYielded => match tool {
-            Ok(dispatched) => {
-                let concurrency = dispatched.concurrency(cwd);
-                if concurrency.is_read_only() {
-                    DispatchPlan::Run(concurrency)
-                } else {
-                    DispatchPlan::Skip(error_result(BASH_YIELD_SKIP_MESSAGE))
-                }
-            }
-            Err(_) => DispatchPlan::Run(ToolConcurrency::Parallel),
-        },
-        BatchBarrier::None => match tool {
-            Ok(dispatched) => DispatchPlan::Run(dispatched.concurrency(cwd)),
-            Err(_) => DispatchPlan::Run(ToolConcurrency::Parallel),
-        },
+        BatchBarrier::QuestionAnswered => Some(QUESTION_SKIP_MESSAGE),
+        BatchBarrier::BashYielded if !concurrency.is_read_only() => Some(BASH_YIELD_SKIP_MESSAGE),
+        _ => None,
     }
+}
+
+struct PendingTool {
+    item_id: String,
+    call: ModelToolCall,
+    tool: std::result::Result<DispatchedTool, ToolExecution>,
+    concurrency: ToolConcurrency,
+}
+
+async fn resolve_pending_concurrencies(
+    items: Vec<(String, ModelToolCall, std::result::Result<DispatchedTool, ToolExecution>)>,
+    cwd: std::path::PathBuf,
+) -> VecDeque<PendingTool> {
+    tokio::task::spawn_blocking(move || {
+        items
+            .into_iter()
+            .map(|(item_id, call, tool)| {
+                let concurrency = match &tool {
+                    Ok(dispatched) => dispatched.concurrency(&cwd),
+                    Err(_) => ToolConcurrency::Parallel,
+                };
+                PendingTool { item_id, call, tool, concurrency }
+            })
+            .collect()
+    })
+    .await
+    .expect("tool concurrency precomputation completes while the runtime is running")
+}
+
+async fn refresh_pending_concurrencies(
+    pending: VecDeque<PendingTool>,
+    cwd: std::path::PathBuf,
+) -> VecDeque<PendingTool> {
+    if pending.is_empty() {
+        return pending;
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut pending = pending;
+        for item in &mut pending {
+            if let Ok(dispatched) = &item.tool {
+                item.concurrency = dispatched.concurrency(&cwd);
+            }
+        }
+        pending
+    })
+    .await
+    .expect("tool concurrency refresh completes while the runtime is running")
 }
 
 type WorkerOutput = (String, String, ToolExecution);
@@ -98,14 +117,14 @@ type WorkerOutput = (String, String, ToolExecution);
 fn resolve_completed_worker(
     completed: Option<std::result::Result<(tokio::task::Id, WorkerOutput), tokio::task::JoinError>>,
     in_flight: &mut HashMap<tokio::task::Id, (String, String, ToolConcurrency)>,
-) -> WorkerOutput {
+) -> (WorkerOutput, bool) {
     match completed.expect("workers are running") {
         Ok((id, result)) => {
-            in_flight.remove(&id);
-            result
+            let needs_refresh = in_flight.remove(&id).is_some_and(|(_, _, conc)| !conc.is_read_only());
+            (result, needs_refresh)
         }
         Err(join_error) => {
-            let (item_id, call_id, _) =
+            let (item_id, call_id, conc) =
                 in_flight.remove(&join_error.id()).expect("in-flight tool worker tracked");
             tracing::error!(%item_id, %call_id, error = %join_error, "tool worker task failed");
             let message = if join_error.is_panic() {
@@ -113,7 +132,7 @@ fn resolve_completed_worker(
             } else {
                 "tool execution failed: worker task cancelled"
             };
-            (item_id, call_id, error_result(message))
+            ((item_id, call_id, error_result(message)), !conc.is_read_only())
         }
     }
 }
@@ -134,7 +153,7 @@ impl Agent {
             .session
             .read_async(|data| (data.cwd().to_path_buf(), data.output_directory()))
             .await;
-        let mut pending: VecDeque<_> = tool_calls
+        let raw_pending: Vec<_> = tool_calls
             .into_iter()
             .enumerate()
             .map(|(index, call)| {
@@ -148,6 +167,7 @@ impl Agent {
                 (crate::session::tool_item_id(assistant_result_entry_id, index), call, tool)
             })
             .collect();
+        let mut pending = resolve_pending_concurrencies(raw_pending, cwd.clone()).await;
         let mut workers = JoinSet::new();
         let mut in_flight: HashMap<tokio::task::Id, (String, String, ToolConcurrency)> = HashMap::new();
         let (progress, mut updates) = mpsc::channel::<(String, String)>(32);
@@ -156,18 +176,20 @@ impl Agent {
         let mut barrier = BatchBarrier::None;
         loop {
             while save_error.is_none() && workers.len() < MAX_PARALLEL_TOOLS {
-                let plans: Vec<DispatchPlan> = pending
-                    .iter()
-                    .map(|(_, _, candidate)| plan_next_tool(candidate, &cwd, signal.is_cancelled(), barrier))
-                    .collect();
-                let active: Vec<&ToolConcurrency> = in_flight.values().map(|(_, _, conc)| conc).collect();
-                let Some(index) =
-                    select_next_ready_index(plans.iter().map(DispatchPlan::concurrency), &active)
-                else {
+                let cancelled = signal.is_cancelled();
+                let candidates = pending.iter().map(|candidate| {
+                    if skip_reason(&candidate.concurrency, cancelled, barrier).is_some() {
+                        &ToolConcurrency::Parallel
+                    } else {
+                        &candidate.concurrency
+                    }
+                });
+                let active: Vec<_> = in_flight.values().map(|(_, _, conc)| conc).collect();
+                let Some(index) = select_next_ready_index(candidates, &active) else {
                     break;
                 };
-                let plan = plans.into_iter().nth(index).expect("chosen dispatch plan exists");
-                let (item_id, call, tool) = pending.remove(index).expect("chosen pending tool exists");
+                let PendingTool { item_id, call, tool, concurrency } =
+                    pending.remove(index).expect("chosen pending tool exists");
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: protocol::HistoryItem::Tool {
                         id: item_id.clone(),
@@ -177,14 +199,15 @@ impl Agent {
                         status: protocol::ToolStatus::Running,
                     },
                 }));
-                let (next_concurrency, tool) = match plan {
-                    DispatchPlan::Run(concurrency) => (concurrency, tool),
-                    DispatchPlan::Skip(execution) => (ToolConcurrency::Parallel, Err(execution)),
+                let (next_concurrency, tool) = match skip_reason(&concurrency, cancelled, barrier) {
+                    None => (concurrency, tool),
+                    Some(reason) => (ToolConcurrency::Parallel, Err(error_result(reason))),
                 };
                 let worker = match tool {
                     Err(execution) if workers.is_empty() => {
-                        if let Err(error) =
-                            self.finish_tool(item_id, call.tool_call_id, execution, on_event).await
+                        if let Err(error) = self
+                            .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)
+                            .await
                         {
                             save_error = Some(error);
                             signal.cancel();
@@ -205,8 +228,9 @@ impl Agent {
                             )
                             .await;
                         execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
-                        if let Err(error) =
-                            self.finish_tool(item_id, call.tool_call_id, execution, on_event).await
+                        if let Err(error) = self
+                            .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)
+                            .await
                         {
                             save_error = Some(error);
                             signal.cancel();
@@ -263,43 +287,81 @@ impl Agent {
                     completed = workers.join_next_with_id() => break completed,
                 }
             };
-            let (item_id, call_id, execution) = resolve_completed_worker(completed, &mut in_flight);
+            let mut finished_batch = Vec::with_capacity(1 + workers.len());
+            let (first_done, mut needs_refresh) = resolve_completed_worker(completed, &mut in_flight);
+            finished_batch.push(first_done);
+            while let Some(next_done) = workers.try_join_next_with_id() {
+                let (done, refresh) = resolve_completed_worker(Some(next_done), &mut in_flight);
+                needs_refresh |= refresh;
+                finished_batch.push(done);
+            }
             while let Ok((item_id, partial_result)) = updates.try_recv() {
                 on_event(AgentEvent::Turn(TurnEvent::ToolOutput { item_id, output: partial_result }));
             }
-            if execution.yielded_to_background() {
+            if finished_batch.iter().any(|(_, _, exec)| exec.yielded_to_background()) {
                 barrier = BatchBarrier::BashYielded;
             }
             if save_error.is_none()
-                && let Err(error) = self.finish_tool(item_id, call_id, execution, on_event).await
+                && let Err(error) = self.finish_tools_batch(finished_batch, on_event).await
             {
                 save_error = Some(error);
                 signal.cancel();
+            }
+            if needs_refresh && !pending.is_empty() {
+                pending = refresh_pending_concurrencies(pending, cwd.clone()).await;
             }
         }
         save_error.map_or(Ok(()), Err)
     }
 
-    async fn finish_tool(
+    async fn finish_tools_batch(
         &self,
-        item_id: String,
-        call_id: String,
-        execution: ToolExecution,
+        batch: Vec<WorkerOutput>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
-        if execution.should_invalidate_prefix() {
-            self.requests.handles.prefix_cache.invalidate();
+        if batch.is_empty() {
+            return Ok(());
         }
-        let (message, display) = tool_result_message(&call_id, &execution);
-        let result = crate::message::public_tool_result(&message, display.as_ref())
-            .expect("tool execution produces a tool result");
-        let (_, version, summary, entry) =
-            self.append_message(&item_id, message, display, execution.images(), false).await?;
-        on_event(AgentEvent::TurnCommitted {
-            entry: Box::new(entry),
-            summary: Some((version, summary)),
-            event: TurnEvent::ToolFinished { item_id, result },
-        });
+        let mut prepared = Vec::with_capacity(batch.len());
+        let mut all_images = Vec::new();
+        for (item_id, call_id, execution) in batch {
+            if execution.should_invalidate_prefix() {
+                self.requests.handles.prefix_cache.invalidate();
+            }
+            let (message, display, images) = tool_result_message(call_id, execution);
+            let result = crate::message::public_tool_result(&message, display.as_ref())
+                .expect("tool execution produces a tool result");
+            all_images.extend(images);
+            let entry = crate::session::SessionEntry::Message {
+                id: item_id.clone(),
+                timestamp: app_core::now_iso(),
+                message,
+                observation: None,
+                display,
+            };
+            prepared.push((item_id, result, entry));
+        }
+        let entries_to_save: Vec<_> = prepared.iter().map(|(_, _, e)| e.clone()).collect();
+        let (version, summary) = self
+            .requests
+            .handles
+            .session
+            .write_async(move |manager| {
+                let staged =
+                    crate::image::StagedImages::stage(&manager.data().image_directory(), &all_images)?;
+                manager.append_entries(entries_to_save)?;
+                staged.commit();
+                Ok(manager.data().summary_snapshot())
+            })
+            .await?;
+        let last_idx = prepared.len() - 1;
+        for (idx, (item_id, result, entry)) in prepared.into_iter().enumerate() {
+            on_event(AgentEvent::TurnCommitted {
+                entry: Box::new(entry),
+                summary: (idx == last_idx).then(|| (version, summary.clone())),
+                event: TurnEvent::ToolFinished { item_id, result },
+            });
+        }
         Ok(())
     }
 }

@@ -88,33 +88,34 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 return;
             }
             let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));
+            let dk = crate::bridge::ImageDecodeKey::DraftThumb(image_content_hash(&data_url));
+            app.images.queue_decode(app.bridge.as_ref(), dk, &data_url, 256, true);
             let upload = ImageUpload {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
-                data_url: data_url.clone(),
+                data_url,
             };
             app.store.edit_draft(now, |draft| {
                 draft.images.push(upload);
                 true
             });
-            let hash = image_content_hash(&data_url);
-            let dk = crate::bridge::ImageDecodeKey::DraftThumb(hash);
-            app.images.queue_decode(app.bridge.as_ref(), dk, data_url, 256, true);
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
-        ComposerAction::OpenImage { name, data_url } => {
-            let hash = image_content_hash(&data_url);
+        ComposerAction::OpenImage(index) => {
+            let Some(ImageUpload { name, data_url }) = app.store.input_draft().images.get(index) else {
+                return;
+            };
+            let hash = image_content_hash(data_url);
             let full_key = crate::bridge::ImageDecodeKey::DraftLightbox(hash);
             app.images.clear_failure(&full_key);
             let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
             if full_pixels.is_none() {
-                app.images
-                    .queue_decode(app.bridge.as_ref(), full_key.clone(), data_url.clone(), 1600, true);
+                app.images.queue_decode(app.bridge.as_ref(), full_key.clone(), data_url, 1600, true);
             }
-            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(&data_url).cloned());
+            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(data_url).cloned());
             app.dialog_enter.restart();
             app.image_lightbox = Some(super::ImageLightboxState {
                 key: full_key,
-                name,
+                name: name.clone(),
                 dimensions: None,
                 pixels,
             });
@@ -346,7 +347,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             app.images.clear_failure(&inline_key);
             let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
             if full_pixels.is_none() {
-                if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
+                if let Some(data_url) = app.store.session_images.get(&img_key) {
                     app.images.queue_decode(app.bridge.as_ref(), full_key.clone(), data_url, 1600, true);
                 } else if let Some(bridge) = app.bridge.as_ref()
                     && app.store.pending_session_image_reads.insert(img_key.clone())

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use app_core::now_iso;
 use model::{ContentBlock, Message};
@@ -10,7 +11,7 @@ use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
     entry_id_from_text_item, user_visible_text,
 };
-use super::store::{SessionStore, branch_info, insert_entry, load_entries_and_branches, turn_status_str};
+use super::store::{SessionStore, branch_info, insert_entry, load_suffix_and_branches, turn_status_str};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub struct SessionData {
     pub(super) model: ModelSelection,
     pub(super) disabled_modules: Vec<String>,
     pub(super) branches: HashMap<String, BranchInfo>,
+    /// Per-entry exact token estimates `(with_thinking, without_thinking)` keyed by immutable entry ID.
+    pub(super) token_cache: Arc<RwLock<HashMap<String, (u64, u64)>>>,
 }
 
 impl SessionData {
@@ -275,33 +278,50 @@ impl SessionManager {
     }
 
     pub fn switch_branch(&mut self, entry_id: &str) -> Result<bool> {
-        let mut db = self.store.lock();
-        let txn = db.transaction()?;
-        let leaf: String = txn
-            .prepare_cached(
-                "WITH RECURSIVE descendants(id, seq) AS (
-                 SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
-                 UNION ALL
-                 SELECT e.id, e.seq FROM descendants d
-                 JOIN entries e ON e.session_id = ?1 AND e.parent_id = d.id
-             )
-             SELECT id FROM descendants ORDER BY seq DESC LIMIT 1",
-            )?
-            .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))
-            .optional()?
-            .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
-        if Some(leaf.as_str()) == self.data.leaf() {
-            return Ok(false);
+        let existing_ids: HashMap<&str, usize> =
+            self.data.entries.iter().enumerate().map(|(idx, e)| (e.id(), idx)).collect();
+        let (leaf, shared_prefix, suffix_raw, branches) = {
+            let mut db = self.store.lock();
+            let txn = db.transaction()?;
+            let leaf: String = txn
+                .prepare_cached(
+                    "WITH RECURSIVE descendants(id, seq) AS (
+                     SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
+                     UNION ALL
+                     SELECT e.id, e.seq FROM descendants d
+                     JOIN entries e ON e.session_id = ?1 AND e.parent_id = d.id
+                 )
+                 SELECT id FROM descendants ORDER BY seq DESC LIMIT 1",
+                )?
+                .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))
+                .optional()?
+                .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
+            if Some(leaf.as_str()) == self.data.leaf() {
+                return Ok(false);
+            }
+            let (shared_prefix, suffix_raw, branches) =
+                load_suffix_and_branches(&txn, self.data.session_id(), &leaf, &existing_ids)?;
+            txn.commit()?;
+            (leaf, shared_prefix, suffix_raw, branches)
+        };
+        let mut suffix_entries = Vec::with_capacity(suffix_raw.len());
+        for raw in suffix_raw {
+            suffix_entries.push(serde_json::from_str::<SessionEntry>(&raw)?);
         }
-        let (entries, branches) = load_entries_and_branches(&txn, self.data.session_id(), Some(&leaf))?;
-        let (mut summary, selection) = self.project_branch(&entries);
+        let (mut summary, selection) =
+            self.project_branch(self.data.entries[..shared_prefix].iter().chain(&suffix_entries));
         summary.updated_at = now_iso();
-        update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
-        txn.commit()?;
+        {
+            let mut db = self.store.lock();
+            let txn = db.transaction()?;
+            update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
+            txn.commit()?;
+        }
         self.data.summary = summary;
         self.data.summary_version += 1;
         self.data.model = selection;
-        self.data.entries = entries;
+        self.data.entries.truncate(shared_prefix);
+        self.data.entries.extend(suffix_entries);
         self.data.branches = branches;
         Ok(true)
     }

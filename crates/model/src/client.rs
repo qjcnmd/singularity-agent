@@ -4,9 +4,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::config::{ModelConfigManager, ModelConfigurationSnapshot};
 use crate::error::{ProviderError, provider_error_kind_for_http_status};
-use crate::messages::{messages_stream_request_payload, read_messages_sse_stream};
+use crate::messages::{encode_messages_stream_request, read_messages_sse_stream};
 use crate::provider::{ProviderStreamEvent, endpoint};
-use crate::responses::{openai_responses_stream_request_payload, read_responses_sse_stream};
+use crate::responses::{encode_openai_responses_stream_request, read_responses_sse_stream};
 use crate::transport::http::{
     apply_provider_auth, provider_client, provider_future, provider_transport_error, read_http_error,
     retry_after_delay,
@@ -68,12 +68,12 @@ impl ModelClient {
         let encoded = match selection.protocol {
             ProviderApiProtocol::Messages => {
                 let endpoint = endpoint(&self.config.base_url, "/messages");
-                messages_stream_request_payload(request, selection, provider_name, &endpoint)
+                encode_messages_stream_request(request, selection, provider_name, &endpoint)
                     .map(|payload| (endpoint, payload))
             }
             ProviderApiProtocol::Responses => {
                 let endpoint = endpoint(&self.config.base_url, "/responses");
-                openai_responses_stream_request_payload(request, selection, provider_name, &endpoint)
+                encode_openai_responses_stream_request(request, selection, provider_name, &endpoint)
                     .map(|payload| (endpoint, payload))
             }
         };
@@ -117,16 +117,17 @@ impl ModelClient {
     async fn send_request(
         &self,
         endpoint: &str,
-        payload: serde_json::Value,
+        body: Vec<u8>,
         cancellation: &CancellationToken,
     ) -> Result<reqwest::Response, ProviderError> {
         let request = apply_provider_auth(
-            self.client.post(endpoint).json(&payload),
+            self.client
+                .post(endpoint)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
             self.selected_model.protocol,
             &self.config.api_key,
         )?;
-        // reqwest 已生成独立的请求体，在等待网络前释放包含图片的 JSON。
-        drop(payload);
         let response = provider_future(cancellation, request.send()).await?;
         if response.status().is_success() {
             Ok(response)

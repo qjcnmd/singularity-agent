@@ -186,7 +186,7 @@ pub enum ComposerAction {
     DropFiles(Vec<PathBuf>),
     PasteImagePng { png: Vec<u8>, width: u32, height: u32 },
     SetDropHover(bool),
-    OpenImage { name: String, data_url: String },
+    OpenImage(usize),
     RemoveImage(usize),
     RemoveFile(usize),
     RetrySkills,
@@ -267,7 +267,6 @@ pub fn composer_view<S: 'static>(
     let can_send = !shows_stop
         && (submission.can_submit || (submission.blocked_reason.is_none() && has_content && !input_disabled));
 
-    let skill_fb = resolve_skill_fallback(store, ui);
     let trig = (!pending_q).then(|| active_composer_trigger(ui)).flatten();
     let approx_anchor_top = if session_id.is_none() {
         win_size.1 * 0.44
@@ -275,22 +274,23 @@ pub fn composer_view<S: 'static>(
         win_size.1 - 150.0
     };
     let cand_max_h = (approx_anchor_top - 52.0).clamp(60.0, CANDIDATE_MAX_HEIGHT);
-    let ws_skills_error = store
-        .active_workspace()
-        .and_then(|ws| store.skills_errors.get(&workspace_key(ws)))
-        .map(String::as_str);
-    let skills_loading = store.active_workspace().is_some()
-        && skill_fb.is_none()
-        && ui.skill_candidates.is_empty()
-        && ws_skills_error.is_none();
     let popup = ui
         .suggestions_open
         .then(|| {
             trig.and_then(|t| {
+                let skill_fb = resolve_skill_fallback(store, ui);
+                let ws_skills_error = store
+                    .active_workspace()
+                    .and_then(|ws| store.skills_errors.get(&workspace_key(ws)))
+                    .map(String::as_str);
+                let skills_loading = store.active_workspace().is_some()
+                    && skill_fb.is_none()
+                    && ui.skill_candidates.is_empty()
+                    && ws_skills_error.is_none();
                 build_candidate_popup(
                     &t,
                     &ui.skill_candidates,
-                    skill_fb.as_ref(),
+                    skill_fb,
                     skills_loading,
                     ws_skills_error,
                     &ui.file_candidates,

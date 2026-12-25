@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use app_core::{display_path, now_iso, workspace_key};
 use protocol::{BranchInfo, ModelSelection, ThreadSummary, TurnStatus, Workspace};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, params};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -14,21 +14,21 @@ use super::manager::{SessionData, SessionManager};
 use super::{new_entry_id, session_images_directory};
 
 const DATABASE_VERSION: u32 = 1;
-const ACTIVE_CHAIN_ENTRIES_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id, payload_json) AS (
-     SELECT id, parent_id, seq, edit_origin_id, payload_json FROM entries WHERE session_id = ?1 AND id = ?2
-     UNION ALL
-     SELECT e.id, e.parent_id, e.seq, e.edit_origin_id, e.payload_json FROM chain JOIN entries e ON e.id = chain.parent_id WHERE e.session_id = ?1
- ) SELECT id, seq, edit_origin_id, payload_json FROM chain";
-const ACTIVE_CHAIN_BRANCH_SQL: &str = "WITH RECURSIVE chain(id, parent_id, seq, edit_origin_id) AS (
-     SELECT id, parent_id, seq, edit_origin_id FROM entries WHERE session_id = ?1 AND id = ?2
-     UNION ALL
-     SELECT e.id, e.parent_id, e.seq, e.edit_origin_id FROM chain JOIN entries e ON e.id = chain.parent_id WHERE e.session_id = ?1
- ) SELECT id, seq, edit_origin_id FROM chain";
 
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     db: Arc<Mutex<Connection>>,
+    read_db: Arc<Mutex<Connection>>,
     attachments: PathBuf,
+}
+
+fn configure_connection(db: &Connection) -> rusqlite::Result<()> {
+    db.busy_timeout(Duration::from_millis(5000))?;
+    db.pragma_update(None, "cache_size", -65536i64)?;
+    db.pragma_update(None, "temp_store", "MEMORY")?;
+    db.pragma_update(None, "mmap_size", 268_435_456i64)?;
+    db.set_prepared_statement_cache_capacity(64);
+    Ok(())
 }
 
 impl SessionStore {
@@ -36,11 +36,10 @@ impl SessionStore {
         std::fs::create_dir_all(home)?;
         let path = home.join("singularity.db");
         let mut db = Connection::open(&path)?;
-        db.busy_timeout(Duration::from_millis(5000))?;
+        configure_connection(&db)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
-        db.set_prepared_statement_cache_capacity(32);
         let txn = db.transaction()?;
         let version: u32 = txn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
@@ -55,9 +54,19 @@ impl SessionStore {
                 )));
             }
         }
+        txn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS sessions_root_updated ON sessions(root_key, updated_at DESC, id);",
+        )?;
         txn.commit()?;
+        let read_db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure_connection(&read_db)?;
+        read_db.pragma_update(None, "query_only", true)?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
+            read_db: Arc::new(Mutex::new(read_db)),
             attachments: home.join("sessions"),
         })
     }
@@ -109,26 +118,35 @@ impl SessionStore {
 
     pub fn open_session(&self, id: &str) -> Result<SessionManager> {
         validate_id(id)?;
-        let mut db = self.lock();
-        let txn = db.transaction()?;
-        let (summary, model, disabled, leaf) = txn
-            .prepare_cached(
-                "SELECT id, cwd, created_at, updated_at, title, status, model_json, disabled_modules_json, active_leaf_id
-                 FROM sessions WHERE id = ?1",
-            )?
-            .query_row([id], |row| {
-                Ok((
-                    read_summary(row)?,
-                    serde_json::from_str::<ModelSelection>(row.get_ref(6)?.as_str()?),
-                    serde_json::from_str::<Vec<String>>(row.get_ref(7)?.as_str()?),
-                    row.get::<_, Option<String>>(8)?,
-                ))
-            })
-            .optional()?
-            .ok_or_else(|| SessionError::NotFound(id.into()))?;
-        let (entries, branches) = load_entries_and_branches(&txn, id, leaf.as_deref())?;
-        txn.commit()?;
-        let data = self.data(summary, entries, model?, disabled?, branches);
+        let (summary, model_json, disabled_json, raw_entries, branches) = {
+            let mut db = self.lock_read();
+            let txn = db.transaction()?;
+            let (summary, model_json, disabled_json, leaf) = txn
+                .prepare_cached(
+                    "SELECT id, cwd, created_at, updated_at, title, status, model_json, disabled_modules_json, active_leaf_id
+                     FROM sessions WHERE id = ?1",
+                )?
+                .query_row([id], |row| {
+                    Ok((
+                        read_summary(row)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                    ))
+                })
+                .optional()?
+                .ok_or_else(|| SessionError::NotFound(id.into()))?;
+            let (raw_entries, branches) = load_raw_entries_and_branches(&txn, id, leaf.as_deref())?;
+            txn.commit()?;
+            (summary, model_json, disabled_json, raw_entries, branches)
+        };
+        let model: ModelSelection = serde_json::from_str(&model_json)?;
+        let disabled: Vec<String> = serde_json::from_str(&disabled_json)?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            entries.push(serde_json::from_str(&raw)?);
+        }
+        let data = self.data(summary, entries, model, disabled, branches);
         Ok(SessionManager::new(self.clone(), data))
     }
 
@@ -149,11 +167,12 @@ impl SessionStore {
             model,
             disabled_modules,
             branches,
+            token_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
-        let db = self.lock();
+        let db = self.lock_read();
         let mut query = db.prepare_cached(
             "SELECT id, cwd, created_at, updated_at, title, status FROM sessions ORDER BY updated_at DESC, id",
         )?;
@@ -444,6 +463,10 @@ impl SessionStore {
     pub(super) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().expect("session database lock poisoned")
     }
+
+    pub(super) fn lock_read(&self) -> MutexGuard<'_, Connection> {
+        self.read_db.lock().expect("session read database lock poisoned")
+    }
 }
 
 fn staged_delete_name(session_id: &str, op_id: Uuid) -> String {
@@ -581,107 +604,142 @@ pub(super) fn insert_entry(
     super::search::index_entry(txn, seq, session_id, entry)
 }
 
-fn query_edits_by_origin(txn: &Transaction<'_>, id: &str) -> Result<HashMap<String, Vec<(i64, String)>>> {
-    let mut edits_by_origin = HashMap::<String, Vec<(i64, String)>>::new();
-    let mut edit_stmt = txn.prepare_cached(
-        "SELECT id, edit_origin_id, seq
-         FROM entries WHERE session_id = ?1 AND edit_origin_id IS NOT NULL",
-    )?;
-    let rows = edit_stmt.query_map([id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
-    })?;
-    for row in rows {
-        let (entry_id, origin_id, seq) = row?;
-        edits_by_origin.entry(origin_id).or_default().push((seq, entry_id));
-    }
-    Ok(edits_by_origin)
-}
-
-fn record_branch_row(
-    txn: &Transaction<'_>,
-    session_id: &str,
-    row: &Row<'_>,
-    edits_by_origin: &mut HashMap<String, Vec<(i64, String)>>,
-    branches: &mut HashMap<String, BranchInfo>,
-) -> Result<()> {
-    let active_id = row_str(row, 0)?;
-    let origin_id = row_opt_str(row, 2)?.unwrap_or(active_id);
-    let Some(mut family) = edits_by_origin.remove(origin_id) else {
-        return Ok(());
-    };
-    let origin_seq = if origin_id == active_id {
-        Some(row.get::<_, i64>(1)?)
-    } else {
-        txn.prepare_cached("SELECT seq FROM entries WHERE session_id = ?1 AND id = ?2")?
-            .query_row(params![session_id, origin_id], |r| r.get::<_, i64>(0))
-            .optional()?
-    };
-    if let Some(origin_seq) = origin_seq {
-        family.push((origin_seq, origin_id.to_owned()));
-    }
-    family.sort_unstable_by_key(|(seq, _)| *seq);
-    let sibling_entry_ids: Vec<String> = family.into_iter().map(|(_, entry_id)| entry_id).collect();
-    let total = u32::try_from(sibling_entry_ids.len()).expect("branch count fits in u32");
-    let index = (1..=total)
-        .zip(&sibling_entry_ids)
-        .find_map(|(index, sibling)| (sibling == active_id).then_some(index))
-        .expect("the active entry belongs to its edit family");
-    branches.insert(active_id.to_owned(), BranchInfo { index, total, sibling_entry_ids });
-    Ok(())
-}
-
 fn row_str<'a>(row: &'a Row<'_>, index: usize) -> rusqlite::Result<&'a str> {
     row.get_ref(index)?.as_str().map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
     })
 }
 
-fn row_opt_str<'a>(row: &'a Row<'_>, index: usize) -> rusqlite::Result<Option<&'a str>> {
-    row.get_ref(index)?.as_str_or_null().map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
-    })
+type ActiveChainMeta = (Vec<(i64, String)>, HashMap<String, BranchInfo>);
+
+fn resolve_active_chain(txn: &Transaction<'_>, id: &str, leaf: &str) -> Result<ActiveChainMeta> {
+    let mut meta_stmt = txn.prepare_cached(
+        "SELECT seq, id, parent_id, edit_origin_id FROM entries WHERE session_id = ?1 ORDER BY seq",
+    )?;
+    let meta_rows: Vec<(i64, String, Option<String>, Option<String>)> = meta_stmt
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    // A linear session already has the active chain in sequence order.
+    if meta_rows.last().is_some_and(|row| row.1 == leaf)
+        && meta_rows.iter().enumerate().all(|(i, (_, _, parent, origin))| {
+            origin.is_none() && parent.as_deref() == i.checked_sub(1).map(|prev| meta_rows[prev].1.as_str())
+        })
+    {
+        let chain = meta_rows.into_iter().map(|(seq, id, _, _)| (seq, id)).collect();
+        return Ok((chain, HashMap::new()));
+    }
+
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(meta_rows.len());
+    let mut edits_by_origin: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
+    for (idx, (seq, entry_id, _, edit_origin)) in meta_rows.iter().enumerate() {
+        by_id.insert(entry_id.as_str(), idx);
+        if let Some(origin) = edit_origin.as_deref() {
+            edits_by_origin.entry(origin).or_default().push((*seq, entry_id.as_str()));
+        }
+    }
+
+    let mut active_indices = Vec::new();
+    let mut cur = Some(leaf);
+    while let Some(cur_id) = cur {
+        let Some(&idx) = by_id.get(cur_id) else {
+            break;
+        };
+        active_indices.push(idx);
+        cur = meta_rows[idx].2.as_deref();
+    }
+    active_indices.reverse();
+
+    let mut branches = HashMap::new();
+    if !edits_by_origin.is_empty() {
+        for &idx in &active_indices {
+            let (active_seq, ref active_id, _, ref edit_origin) = meta_rows[idx];
+            let origin_id = edit_origin.as_deref().unwrap_or(active_id.as_str());
+            let Some(mut family) = edits_by_origin.remove(origin_id) else {
+                continue;
+            };
+            let origin_seq = if origin_id == active_id {
+                Some(active_seq)
+            } else {
+                by_id.get(origin_id).map(|&oi| meta_rows[oi].0)
+            };
+            if let Some(origin_seq) = origin_seq {
+                family.push((origin_seq, origin_id));
+            }
+            family.sort_unstable_by_key(|(seq, _)| *seq);
+            let sibling_entry_ids: Vec<String> =
+                family.into_iter().map(|(_, entry_id)| entry_id.to_owned()).collect();
+            let total = u32::try_from(sibling_entry_ids.len()).expect("branch count fits in u32");
+            let index = (1..=total)
+                .zip(&sibling_entry_ids)
+                .find_map(|(index, sibling)| (sibling == active_id).then_some(index))
+                .expect("the active entry belongs to its edit family");
+            branches.insert(active_id.clone(), BranchInfo { index, total, sibling_entry_ids });
+        }
+    }
+    let active_chain = active_indices
+        .into_iter()
+        .map(|idx| (meta_rows[idx].0, meta_rows[idx].1.clone()))
+        .collect();
+    Ok((active_chain, branches))
 }
 
-pub(super) fn load_entries_and_branches(
+fn load_payloads_for_seqs(txn: &Transaction<'_>, id: &str, seqs: &[i64]) -> Result<Vec<String>> {
+    if seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(seqs.len());
+    if seqs.len() <= 32 {
+        let mut by_seq = txn.prepare_cached("SELECT payload_json FROM entries WHERE seq = ?1")?;
+        for &seq in seqs {
+            out.push(by_seq.query_row([seq], |r| r.get::<_, String>(0))?);
+        }
+        return Ok(out);
+    }
+    let seq_set: std::collections::HashSet<i64> = seqs.iter().copied().collect();
+    let mut pay_stmt =
+        txn.prepare_cached("SELECT seq, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq")?;
+    let mut rows = pay_stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        if seq_set.contains(&row.get::<_, i64>(0)?) {
+            out.push(row.get::<_, String>(1)?);
+        }
+    }
+    Ok(out)
+}
+
+fn load_raw_entries_and_branches(
     txn: &Transaction<'_>,
     id: &str,
     leaf: Option<&str>,
-) -> Result<(Vec<SessionEntry>, HashMap<String, BranchInfo>)> {
+) -> Result<(Vec<String>, HashMap<String, BranchInfo>)> {
     let Some(leaf) = leaf else {
         return Ok((Vec::new(), HashMap::new()));
     };
-    let mut edits_by_origin = query_edits_by_origin(txn, id)?;
-    let has_edits = !edits_by_origin.is_empty();
-    let mut branches = HashMap::new();
-    let mut entries = Vec::new();
-    if !has_edits {
-        let mut linear = txn.prepare_cached(
-            "SELECT parent_id, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq",
-        )?;
-        let mut rows = linear.query([id])?;
-        let mut is_linear = true;
-        while let Some(row) = rows.next()? {
-            if row_opt_str(row, 0)? != entries.last().map(SessionEntry::id) {
-                is_linear = false;
-                break;
-            }
-            entries.push(serde_json::from_str(row_str(row, 1)?)?);
-        }
-        if is_linear && entries.last().map(SessionEntry::id) == Some(leaf) {
-            return Ok((entries, branches));
-        }
-        entries.clear();
-    }
-    let mut statement = txn.prepare_cached(ACTIVE_CHAIN_ENTRIES_SQL)?;
-    let mut rows = statement.query(params![id, leaf])?;
-    while let Some(row) = rows.next()? {
-        entries.push(serde_json::from_str(row_str(row, 3)?)?);
-        if has_edits {
-            record_branch_row(txn, id, row, &mut edits_by_origin, &mut branches)?;
+    let (active_chain, branches) = resolve_active_chain(txn, id, leaf)?;
+    let seqs: Vec<i64> = active_chain.iter().map(|(seq, _)| *seq).collect();
+    let raw_entries = load_payloads_for_seqs(txn, id, &seqs)?;
+    Ok((raw_entries, branches))
+}
+
+pub(super) fn load_suffix_and_branches(
+    txn: &Transaction<'_>,
+    id: &str,
+    leaf: &str,
+    existing_ids: &HashMap<&str, usize>,
+) -> Result<(usize, Vec<String>, HashMap<String, BranchInfo>)> {
+    let (active_chain, branches) = resolve_active_chain(txn, id, leaf)?;
+    let mut shared_prefix = 0usize;
+    for (pos, (_, entry_id)) in active_chain.iter().enumerate() {
+        if existing_ids.get(entry_id.as_str()).copied() == Some(pos) {
+            shared_prefix = pos + 1;
+        } else {
+            break;
         }
     }
-    entries.reverse();
-    Ok((entries, branches))
+    let suffix_seqs: Vec<i64> = active_chain[shared_prefix..].iter().map(|(seq, _)| *seq).collect();
+    let suffix_raw = load_payloads_for_seqs(txn, id, &suffix_seqs)?;
+    Ok((shared_prefix, suffix_raw, branches))
 }
 
 pub(super) fn branch_info(
@@ -692,15 +750,6 @@ pub(super) fn branch_info(
     let Some(leaf) = leaf else {
         return Ok(HashMap::new());
     };
-    let mut edits_by_origin = query_edits_by_origin(txn, id)?;
-    if edits_by_origin.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut active_stmt = txn.prepare_cached(ACTIVE_CHAIN_BRANCH_SQL)?;
-    let mut branches = HashMap::new();
-    let mut rows = active_stmt.query(params![id, leaf])?;
-    while let Some(row) = rows.next()? {
-        record_branch_row(txn, id, row, &mut edits_by_origin, &mut branches)?;
-    }
+    let (_, branches) = resolve_active_chain(txn, id, leaf)?;
     Ok(branches)
 }

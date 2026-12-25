@@ -233,7 +233,7 @@ fn scan_target(
         include_hidden: args.include_hidden,
     };
     walk_files(search_path, file_glob, walk_options, opts.signal, stop_ref, || {
-        let mut searcher = build_searcher(opts.context_lines);
+        let mut searcher = build_searcher(opts.context_lines, opts.mode == GrepOutputMode::Content);
         let mut local = LocalCollected {
             shared: shared_ref,
             buf: ScanOutcome::default(),
@@ -289,7 +289,7 @@ fn scan_single_target(
     opts: &FileSearchOpts<'_>,
     cwd: &Path,
 ) -> Result<ScanOutcome, ToolExecution> {
-    let mut searcher = build_searcher(opts.context_lines);
+    let mut searcher = build_searcher(opts.context_lines, opts.mode == GrepOutputMode::Content);
     let mut outcome = ScanOutcome::default();
     let shown = args
         .path
@@ -341,11 +341,11 @@ fn build_matcher(args: &GrepArgs) -> Result<grep_regex::RegexMatcher, grep_regex
     }
 }
 
-fn build_searcher(context_lines: usize) -> Searcher {
+fn build_searcher(context_lines: usize, line_number: bool) -> Searcher {
     SearcherBuilder::new()
         .binary_detection(BinaryDetection::quit(b'\x00'))
         .heap_limit(Some(SEARCHER_HEAP_LIMIT_BYTES))
-        .line_number(true)
+        .line_number(line_number)
         .line_terminator(LineTerminator::crlf())
         .multi_line(true)
         .before_context(context_lines)
@@ -482,7 +482,10 @@ impl Sink for FileSink<'_> {
             return Ok(false);
         }
         let start_line = mat.line_number().unwrap_or(0);
-        for (offset, segment) in raw.split(|byte| *byte == b'\n').enumerate() {
+        let mut start = 0;
+        for (offset, end) in memchr::memchr_iter(b'\n', raw).chain([raw.len()]).enumerate() {
+            let segment = &raw[start..end];
+            start = end + 1;
             if self.opts.max_line_chars == usize::MAX && segment.len() > self.opts.max_bytes {
                 self.hit.hit_byte_limit = true;
                 return Ok(false);
@@ -585,22 +588,30 @@ fn write_line_bytes(
                 text.floor_char_boundary(m.end().min(text.len())),
             )
         });
-    let (mut char_count, mut ms_c, mut me_c) = (0usize, 0usize, 0usize);
-    for (bi, _) in text.char_indices() {
-        if let Some((ms, me)) = match_bounds {
-            ms_c += usize::from(bi < ms);
-            me_c += usize::from(bi < me);
-        }
-        char_count += 1;
+    if text.is_ascii() {
+        let char_count = text.len();
+        let start_b = match_bounds
+            .map_or(0, |(ms, me)| ms.saturating_add(me) / 2)
+            .saturating_sub(max_line_chars / 2)
+            .min(char_count.saturating_sub(max_line_chars));
+        let end_b = (start_b + max_line_chars).min(char_count);
+        let (lead, trail) =
+            (if start_b > 0 { "..." } else { "" }, if end_b < char_count { "..." } else { "" });
+        let _ = write!(out, "{lead}{}{trail} [clipped, {char_count} chars total]", &text[start_b..end_b]);
+        return;
     }
+    let (char_count, center) = if let Some((ms, me)) = match_bounds {
+        let before = text[..ms].chars().count();
+        let matched = text[ms..me].chars().count();
+        (before + matched + text[me..].chars().count(), before + matched / 2)
+    } else {
+        (text.chars().count(), 0)
+    };
     if char_count <= max_line_chars {
         out.push_str(&text);
         return;
     }
-    let start_c = match_bounds
-        .map_or(0, |_| ms_c.saturating_add(me_c) / 2)
-        .saturating_sub(max_line_chars / 2)
-        .min(char_count.saturating_sub(max_line_chars));
+    let start_c = center.saturating_sub(max_line_chars / 2).min(char_count.saturating_sub(max_line_chars));
     let end_c = (start_c + max_line_chars).min(char_count);
     let start_b = text.char_indices().nth(start_c).map_or(0, |(bi, _)| bi);
     let end_b = text[start_b..]

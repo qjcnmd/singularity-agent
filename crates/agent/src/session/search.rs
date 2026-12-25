@@ -11,19 +11,39 @@ use super::format::{Result, SessionEntry, user_visible_text};
 use super::store::SessionStore;
 
 macro_rules! search_sql {
-    ($from:expr, $cond:expr) => {
+    ($table:literal, global) => {
+        // Collapse multiple hits per session before looking up its metadata.
+        search_sql!(concat!(
+            "SELECT s.id, w.root, s.title, s.updated_at, matches.seq
+             FROM (SELECT d.session_id, max(d.rowid) AS seq
+                   FROM ",
+            $table,
+            " f JOIN search_docs d ON d.rowid = f.rowid
+                   WHERE ",
+            $table,
+            " MATCH ?1 GROUP BY d.session_id) matches
+             JOIN sessions s ON s.id = matches.session_id
+             JOIN workspaces w ON w.root_key = s.root_key"
+        ))
+    };
+    ($table:literal, workspace) => {
+        search_sql!(concat!(
+            "SELECT s.id, w.root, s.title, s.updated_at, max(d.rowid) AS seq
+             FROM ",
+            $table,
+            " f JOIN search_docs d ON d.rowid = f.rowid
+             JOIN sessions s ON s.id = d.session_id
+             JOIN workspaces w ON w.root_key = s.root_key
+             WHERE ",
+            $table,
+            " MATCH ?1 AND s.root_key = ?2 GROUP BY s.id"
+        ))
+    };
+    ($query:expr) => {
         concat!(
-            "WITH hits AS MATERIALIZED (
-                SELECT s.id, w.root, s.title, s.updated_at, max(d.rowid) AS seq
-                FROM ",
-            $from,
-            " JOIN sessions s ON s.id = d.session_id
-                JOIN workspaces w ON w.root_key = s.root_key
-                WHERE ",
-            $cond,
-            " AND (?2 IS NULL OR w.root_key = ?2)
-                GROUP BY s.id ORDER BY s.updated_at DESC, s.id LIMIT 50
-             )
+            "WITH hits AS MATERIALIZED (",
+            $query,
+            " ORDER BY s.updated_at DESC, s.id LIMIT 50)
              SELECT hits.id, hits.root, hits.title, d.entry_id, d.content,
                     instr(d.content_folded, ?3), hits.updated_at
              FROM hits JOIN search_docs d ON d.rowid = hits.seq
@@ -32,13 +52,11 @@ macro_rules! search_sql {
     };
 }
 
-const SEARCH_TRIGRAM_SQL: &str =
-    search_sql!("entries_fts f JOIN search_docs d ON d.rowid = f.rowid", "entries_fts MATCH ?1");
-const SEARCH_CJK_SQL: &str =
-    search_sql!("entries_cjk_fts f JOIN search_docs d ON d.rowid = f.rowid", "entries_cjk_fts MATCH ?1");
-// Walk sessions in display order. The (session_id, rowid) index lets each
-// short query stop at the newest match and the whole search stop at 50.
-const SEARCH_INSTR_SQL: &str = "
+const SEARCH_TRIGRAM_ALL_SQL: &str = search_sql!("entries_fts", global);
+const SEARCH_TRIGRAM_WS_SQL: &str = search_sql!("entries_fts", workspace);
+const SEARCH_CJK_ALL_SQL: &str = search_sql!("entries_cjk_fts", global);
+const SEARCH_CJK_WS_SQL: &str = search_sql!("entries_cjk_fts", workspace);
+const SEARCH_INSTR_ALL_SQL: &str = "
     SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
     FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
     JOIN search_docs d ON d.rowid = (
@@ -46,7 +64,16 @@ const SEARCH_INSTR_SQL: &str = "
         WHERE session_id = s.id AND instr(content_folded, ?1) > 0
         ORDER BY rowid DESC LIMIT 1
     )
-    WHERE ?2 IS NULL OR w.root_key = ?2
+    ORDER BY s.updated_at DESC, s.id LIMIT 50";
+const SEARCH_INSTR_WS_SQL: &str = "
+    SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
+    FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
+    JOIN search_docs d ON d.rowid = (
+        SELECT rowid FROM search_docs
+        WHERE session_id = s.id AND instr(content_folded, ?1) > 0
+        ORDER BY rowid DESC LIMIT 1
+    )
+    WHERE s.root_key = ?2
     ORDER BY s.updated_at DESC, s.id LIMIT 50";
 
 impl SessionStore {
@@ -59,32 +86,76 @@ impl SessionStore {
         let query = fold(query);
         let mut chars = query.chars();
         let (first, second, third) = (chars.next(), chars.next(), chars.next());
-        let db = self.lock();
+        let has_ws = root_key.is_some();
         let (sql, pattern) = if third.is_some() && !query.contains('\0') {
-            (SEARCH_TRIGRAM_SQL, Cow::Owned(format!("\"{}\"", query.replace('"', "\"\""))))
+            (
+                if has_ws {
+                    SEARCH_TRIGRAM_WS_SQL
+                } else {
+                    SEARCH_TRIGRAM_ALL_SQL
+                },
+                Cow::Owned(format!("\"{}\"", query.replace('"', "\"\""))),
+            )
         } else if let (Some(a), Some(b)) = (first, second)
             && third.is_none()
             && !a.is_ascii()
             && !b.is_ascii()
         {
-            (SEARCH_CJK_SQL, Cow::Owned(format!("\"{query}\"")))
+            (
+                if has_ws {
+                    SEARCH_CJK_WS_SQL
+                } else {
+                    SEARCH_CJK_ALL_SQL
+                },
+                Cow::Owned(format!("\"{query}\"")),
+            )
         } else {
-            (SEARCH_INSTR_SQL, Cow::Borrowed(query.as_ref()))
+            (
+                if has_ws {
+                    SEARCH_INSTR_WS_SQL
+                } else {
+                    SEARCH_INSTR_ALL_SQL
+                },
+                Cow::Borrowed(query.as_ref()),
+            )
         };
-        let mut statement = db.prepare_cached(sql)?;
-        Ok(statement
-            .query_map(params![pattern, root_key.as_deref(), query], |row| {
-                let content = row.get_ref(4)?.as_str()?;
-                Ok(SessionSearchHit {
-                    session_id: row.get(0)?,
-                    workspace_root: row.get(1)?,
-                    title: row.get(2)?,
-                    entry_id: row.get(3)?,
-                    snippet: snippet(content, row.get::<_, u32>(5)? as usize),
-                    updated_at: row.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        struct RawSearchRow {
+            session_id: String,
+            workspace_root: String,
+            title: Option<String>,
+            entry_id: String,
+            content: String,
+            folded_pos: usize,
+            updated_at: String,
+        }
+        let raw_rows: Vec<RawSearchRow> = {
+            let db = self.lock_read();
+            let mut statement = db.prepare_cached(sql)?;
+            statement
+                .query_map(params![pattern, root_key.as_deref(), query], |row| {
+                    Ok(RawSearchRow {
+                        session_id: row.get(0)?,
+                        workspace_root: row.get(1)?,
+                        title: row.get(2)?,
+                        entry_id: row.get(3)?,
+                        content: row.get(4)?,
+                        folded_pos: row.get::<_, u32>(5)? as usize,
+                        updated_at: row.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        Ok(raw_rows
+            .into_iter()
+            .map(|row| SessionSearchHit {
+                session_id: row.session_id,
+                workspace_root: row.workspace_root,
+                title: row.title,
+                entry_id: row.entry_id,
+                snippet: snippet(&row.content, row.folded_pos),
+                updated_at: row.updated_at,
+            })
+            .collect())
     }
 }
 
@@ -96,13 +167,17 @@ fn fold(text: &str) -> Cow<'_, str> {
             Cow::Borrowed(text)
         };
     }
-    if text.chars().all(|ch| {
+    for (byte_idx, ch) in text.char_indices() {
         let mut lower = ch.to_lowercase();
-        lower.next() == Some(ch) && lower.next().is_none()
-    }) {
-        return Cow::Borrowed(text);
+        if lower.next() != Some(ch) || lower.next().is_some() {
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..byte_idx]);
+            out.extend(ch.to_lowercase());
+            out.extend(text[byte_idx + ch.len_utf8()..].chars().flat_map(char::to_lowercase));
+            return Cow::Owned(out);
+        }
     }
-    Cow::Owned(text.chars().flat_map(char::to_lowercase).collect())
+    Cow::Borrowed(text)
 }
 
 fn extract_non_ascii_bigrams(folded: &str) -> String {
@@ -132,6 +207,12 @@ fn extract_non_ascii_bigrams(folded: &str) -> String {
 }
 
 fn snippet(content: &str, folded_start: usize) -> String {
+    if content.is_ascii() {
+        let start = folded_start.saturating_sub(1).min(content.len());
+        let from = start.saturating_sub(32);
+        let to = from.saturating_add(66).min(content.len());
+        return content[from..to].to_owned();
+    }
     let mut remaining = folded_start.saturating_sub(1);
     let start = content
         .chars()

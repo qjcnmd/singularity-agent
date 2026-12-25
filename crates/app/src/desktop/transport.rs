@@ -34,13 +34,16 @@ pub(crate) async fn run(
     let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(STDOUT_WRITER_CAPACITY);
     let writer = tokio::spawn(async move {
         let mut output = tokio::io::stdout();
-        while let Some(mut bytes) = writer_rx.recv().await {
-            while bytes.len() < STDOUT_WRITE_BATCH_BYTES
+        let mut batch = Vec::with_capacity(STDOUT_WRITE_BATCH_BYTES);
+        while let Some(bytes) = writer_rx.recv().await {
+            batch.clear();
+            batch.extend_from_slice(&bytes);
+            while batch.len() < STDOUT_WRITE_BATCH_BYTES
                 && let Ok(more) = writer_rx.try_recv()
             {
-                bytes.extend_from_slice(&more);
+                batch.extend_from_slice(&more);
             }
-            output.write_all(&bytes).await.map_err(|e| format!("write stdio rpc: {e}"))?;
+            output.write_all(&batch).await.map_err(|e| format!("write stdio rpc: {e}"))?;
             output.flush().await.map_err(|e| format!("flush stdio rpc: {e}"))?;
         }
         Ok::<(), String>(())

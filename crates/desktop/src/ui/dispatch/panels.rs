@@ -187,8 +187,9 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
                 app.store.workspace_changes.clear(Some(&cwd));
                 app.inflight_diffs.retain(|(k_ws, _)| k_ws != &ws_key);
                 app.diff_errors.retain(|(k_ws, _), _| k_ws != &ws_key);
-                let seq = app.store.workspace_changes.begin_request();
-                if let Some(bridge) = app.bridge.as_ref() {
+                if let Some(bridge) = app.bridge.as_ref()
+                    && let Some(seq) = app.store.workspace_changes.request_files(&cwd, true)
+                {
                     bridge.changed_files(cwd.clone(), seq);
                 }
                 let expanded: Vec<String> = app

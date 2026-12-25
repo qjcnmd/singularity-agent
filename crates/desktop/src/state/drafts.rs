@@ -37,10 +37,12 @@ impl Draft {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    pub fn from_json(value: &Value) -> Option<Self> {
-        let draft: Self = serde_json::from_value(value.clone()).ok()?;
+    pub fn from_json(value: Value) -> Option<Self> {
+        let draft: Self = serde_json::from_value(value).ok()?;
         for img in &draft.images {
-            decode_data_url(&img.data_url).ok()?;
+            if !is_valid_base64_data_url(&img.data_url) {
+                return None;
+            }
         }
         Some(draft)
     }
@@ -65,14 +67,14 @@ impl DraftStore {
         self.hydrated
     }
 
-    pub fn hydrate(&mut self, saved: &BTreeMap<String, Value>) {
+    pub fn hydrate(&mut self, saved: BTreeMap<String, Value>) {
         self.entries.clear();
         self.pending_saves.clear();
         for (key, value) in saved {
             if let Some(draft) = Draft::from_json(value)
                 && draft.is_non_empty()
             {
-                self.entries.insert(key.clone(), draft);
+                self.entries.insert(key, draft);
             }
         }
         self.hydrated = true;
@@ -114,9 +116,8 @@ impl DraftStore {
         submitted: &Draft,
         now: Instant,
     ) -> Option<DraftWrite> {
-        let current = self.entries.get(session_key).cloned();
-        if let Some(cur) = current
-            && cur != *submitted
+        if let Some(cur) = self.entries.get_mut(session_key)
+            && cur != submitted
         {
             if submitted.annotations.is_empty() {
                 return None;
@@ -124,17 +125,13 @@ impl DraftStore {
             let submitted_comments: BTreeMap<&str, &str> =
                 submitted.annotations.iter().map(|a| (a.id.as_str(), a.comment.as_str())).collect();
             let prev_len = cur.annotations.len();
-            let remaining: Vec<DraftAnnotation> = cur
-                .annotations
-                .into_iter()
-                .filter(|a| submitted_comments.get(a.id.as_str()).copied() != Some(a.comment.as_str()))
-                .collect();
-            if remaining.len() == prev_len {
+            cur.annotations
+                .retain(|a| submitted_comments.get(a.id.as_str()).copied() != Some(a.comment.as_str()));
+            if cur.annotations.len() == prev_len {
                 return None;
             }
-            let next = Draft { annotations: remaining, ..cur };
-            if next.is_non_empty() {
-                self.set(session_key, next, now);
+            if cur.is_non_empty() {
+                self.pending_saves.insert(session_key.to_owned(), now);
                 return self.flush(session_key);
             }
         }
@@ -144,6 +141,10 @@ impl DraftStore {
     pub fn flush(&mut self, session_key: &str) -> Option<DraftWrite> {
         self.pending_saves.remove(session_key)?;
         Some(self.build_write(session_key))
+    }
+
+    pub(super) fn next_save(&self) -> Option<Instant> {
+        self.pending_saves.values().copied().min()
     }
 
     pub fn take_due(&mut self, now: Instant) -> Vec<DraftWrite> {
@@ -254,11 +255,11 @@ fn push_text_segment(out: &mut Vec<SkillTextSegment>, full: &str, start: usize, 
     if end <= start {
         return;
     }
-    if let Some(SkillTextSegment::Text { text, start: prev_start, end: prev_end }) = out.last_mut()
+    if let Some(SkillTextSegment::Text { text, end: prev_end, .. }) = out.last_mut()
         && *prev_end == start
     {
         *prev_end = end;
-        *text = full.get(*prev_start..end).unwrap_or("").to_owned();
+        text.push_str(full.get(start..end).unwrap_or(""));
         return;
     }
     out.push(SkillTextSegment::Text {
@@ -266,6 +267,37 @@ fn push_text_segment(out: &mut Vec<SkillTextSegment>, full: &str, start: usize, 
         start,
         end,
     });
+}
+
+fn is_valid_base64_data_url(url: &str) -> bool {
+    let Some((header, b64)) = url.split_once(',') else {
+        return false;
+    };
+    let Some(mime) = header.strip_prefix("data:").and_then(|rest| rest.strip_suffix(";base64")) else {
+        return false;
+    };
+    if mime.trim().is_empty() {
+        return false;
+    }
+    let mut non_ws = 0usize;
+    let mut pad = 0usize;
+    for b in b64.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 {
+                return false;
+            }
+            non_ws += 1;
+        } else if pad == 0 && (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')) {
+            non_ws += 1;
+        } else {
+            return false;
+        }
+    }
+    non_ws > 0 && non_ws.is_multiple_of(4)
 }
 
 fn count_leading_char(text: &str, ch: char) -> usize {

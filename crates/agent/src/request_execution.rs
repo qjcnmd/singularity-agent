@@ -212,22 +212,29 @@ where
     F: std::future::Future<Output = T>,
 {
     tokio::pin!(stream_fut);
+    let flush_sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(flush_sleep);
+    let mut armed_deadline: Option<tokio::time::Instant> = None;
     let mut first_token = None;
     let mut coalescer = TextDeltaCoalescer::new(entry_id, tokio::time::Instant::now());
     let response = loop {
-        let sleep = async {
-            match coalescer.deadline() {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
+        let next_deadline = coalescer.deadline();
+        if next_deadline != armed_deadline {
+            if let Some(deadline) = next_deadline {
+                flush_sleep.as_mut().reset(deadline);
             }
-        };
+            armed_deadline = next_deadline;
+        }
         tokio::select! {
             biased;
             Some((at, event)) = rx.recv() => {
                 first_token.get_or_insert(at);
                 handle_stream_event(purpose, event, &mut coalescer, on_event);
             }
-            () = sleep => coalescer.flush(on_event),
+            () = &mut flush_sleep, if armed_deadline.is_some() => {
+                armed_deadline = None;
+                coalescer.flush(on_event);
+            }
             response = &mut stream_fut => break response,
         }
     };

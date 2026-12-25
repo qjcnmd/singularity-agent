@@ -31,7 +31,7 @@ impl ModelConfigurationSnapshot {
 #[derive(Debug)]
 pub struct ModelConfigManager {
     directory: PathBuf,
-    access: Mutex<()>,
+    write_lock: Mutex<()>,
 }
 
 impl ModelConfigManager {
@@ -39,7 +39,6 @@ impl ModelConfigManager {
         &self,
         selection: &ModelSelection,
     ) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
-        let _access = self.lock();
         let config = read_user_config_file(&self.directory)?.ok_or_else(|| {
             configuration_error(format!("缺少提供方配置：{}", crate::USER_CONFIG_FILE_NAME))
         })?;
@@ -51,13 +50,12 @@ impl ModelConfigManager {
     }
 
     pub fn context_window(&self, selection: &ModelSelection) -> Option<u64> {
-        let _access = self.lock();
         let config = read_user_config_file(&self.directory).ok()??;
         let model = config.providers.get(&selection.provider)?.models.get(&selection.model)?;
         (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
     }
     pub fn remove_provider(&self, provider_id: &str) -> Result<RedactedModelCatalog, ProviderError> {
-        let _access = self.lock();
+        let _write = self.lock_write();
         let mut data = read_user_config_file(&self.directory)?
             .ok_or_else(|| configuration_error("尚未配置模型提供方"))?;
         if data.providers.remove(provider_id).is_none() {
@@ -87,7 +85,6 @@ impl ModelConfigManager {
                 let manager = Arc::clone(self);
                 let provider_id = provider_id.to_owned();
                 tokio::task::spawn_blocking(move || {
-                    let _access = manager.lock();
                     let existing = read_user_config_file(&manager.directory)?
                         .and_then(|mut config| config.providers.remove(&provider_id));
                     resolve_api_key(
@@ -105,11 +102,10 @@ impl ModelConfigManager {
     }
 
     pub fn open(directory: PathBuf) -> Self {
-        Self { directory, access: Mutex::new(()) }
+        Self { directory, write_lock: Mutex::new(()) }
     }
 
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {
-        let _access = self.lock();
         match read_user_config_file(&self.directory) {
             Ok(Some(data)) => {
                 warn_if_malformed_web_search(data.web_search.as_ref());
@@ -125,7 +121,7 @@ impl ModelConfigManager {
         input: ProviderConfigurationInput,
         api_key: Option<&str>,
     ) -> Result<RedactedModelCatalog, ProviderError> {
-        let _access = self.lock();
+        let _write = self.lock_write();
         validate_identifier(&input.provider_id, "提供方标识")?;
         let base_url = crate::provider::canonical_base_url(&input.base_url).to_string();
         let target_url = validate_base_url(&base_url)?;
@@ -160,7 +156,7 @@ impl ModelConfigManager {
         base_url: &str,
         api_key: Option<&str>,
     ) -> Result<RedactedModelCatalog, ProviderError> {
-        let _access = self.lock();
+        let _write = self.lock_write();
         let normalized_url = crate::provider::canonical_base_url(web_search_base_url(base_url)).to_string();
         let target_url = validate_base_url(&normalized_url)?;
         let mut config = read_user_config_file(&self.directory)?.unwrap_or_default();
@@ -176,14 +172,13 @@ impl ModelConfigManager {
     }
 
     pub fn web_search_access(&self) -> Option<WebSearchAccess> {
-        let _access = self.lock();
         let web = read_user_config_file(&self.directory).ok()??.web_search?;
         let base_url = validate_web_search(&web)?.to_string();
         Some(WebSearchAccess::new(base_url, web.api_key))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.access.lock().expect("model configuration lock poisoned")
+    fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().expect("model configuration lock poisoned")
     }
 }
 

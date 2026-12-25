@@ -42,7 +42,6 @@ use sync::{
     prune_stale_selection, reduce_stream, reduce_unread_phases, reduce_unread_single, reset_baseline,
     selected_session_phase,
 };
-use todos::{TodoItem, latest_todos};
 use workspace::{FileTabState, WorkspaceChangesCache, workspace_key};
 
 pub use annotations::AnnotationJumpTarget;
@@ -158,6 +157,7 @@ pub struct AppStore {
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
     cached_timeline: Vec<TimelineRow>,
+    timeline_summary: OnceLock<timeline::TimelineSummary>,
     timeline_revision: u64,
     timeline_changed_from: usize,
     queued_frames: Vec<StreamEnvelope>,
@@ -171,7 +171,7 @@ pub struct AppStore {
     latest_read_id: Option<u64>,
     in_flight_submits: BTreeMap<String, (String, Draft)>,
     rpc_seq: u64,
-    context_preview_req_seq: BTreeMap<String, u64>,
+    pub(crate) context_preview_req_seq: BTreeMap<String, u64>,
     discover_models_req_seq: u64,
     instructions_save_req_seq: BTreeMap<Option<String>, u64>,
     recently_removed_ws_sessions: BTreeMap<String, Vec<String>>,
@@ -258,6 +258,7 @@ impl AppStore {
             toasts: Vec::new(),
             next_toast_id: 1,
             cached_timeline: Vec::new(),
+            timeline_summary: OnceLock::new(),
             timeline_revision: 0,
             timeline_changed_from: 0,
             queued_frames: Vec::new(),
@@ -299,10 +300,6 @@ impl AppStore {
         self.prefs.selected_session_id.as_deref()
     }
 
-    pub fn active_todos(&self) -> Vec<TodoItem> {
-        self.sync.session.as_ref().map_or_else(Vec::new, |s| latest_todos(&s.facts))
-    }
-
     pub fn active_background_tasks(&self) -> &[VisibleBackgroundTask] {
         sync::session_background_tasks(&self.sync.live_sessions, self.prefs.selected_session_id.as_deref())
     }
@@ -338,6 +335,11 @@ impl AppStore {
     }
 
     fn mark_timeline_changed(&mut self, start: usize) {
+        self.timeline_summary.take();
+        self.mark_rows_changed(start);
+    }
+
+    fn mark_rows_changed(&mut self, start: usize) {
         self.timeline_changed_from = start;
         self.timeline_revision = self.timeline_revision.wrapping_add(1);
     }
@@ -464,21 +466,18 @@ impl AppStore {
             changed |= self.apply_bridge_event(event, Some(bridge), now);
         }
         changed |= self.flush_pending_delta();
-        changed |= self.flush_due_timers(bridge, now);
-        changed
-    }
-
-    pub fn flush_due_timers(&mut self, bridge: &Bridge, now: Instant) -> bool {
-        let mut flushed = false;
+        // Persistence alone does not change the view or require another data sync.
         for write in self.drafts.take_due(now) {
             dispatch_draft_write(bridge, write);
-            flushed = true;
         }
         if self.prefs_debouncer.poll_due(now) {
             self.save_prefs_now(bridge);
-            flushed = true;
         }
-        flushed
+        changed
+    }
+
+    pub fn next_persistence_deadline(&self) -> Option<Instant> {
+        self.drafts.next_save().into_iter().chain(self.prefs_debouncer.deadline()).min()
     }
 
     pub fn flush_all_persistence(&mut self, bridge: &Bridge) {
@@ -605,7 +604,7 @@ impl AppStore {
             }
             // Different background tasks may be running even when their count is unchanged.
             if !self.active_background_tasks().is_empty() {
-                self.mark_timeline_changed(self.cached_timeline.len());
+                self.mark_rows_changed(self.cached_timeline.len());
             }
         } else if preparing
             && outcome.timeline_dirty
@@ -665,12 +664,12 @@ impl AppStore {
         outcome.accepted
     }
 
-    pub fn apply_bootstrap_result(&mut self, bootstrap: protocol::AppBootstrap) {
+    pub fn apply_bootstrap_result(&mut self, mut bootstrap: protocol::AppBootstrap) {
+        let drafts = bootstrap.drafts.take();
         if !self.drafts.is_hydrated() {
             self.prefs =
                 PersistedView::load(bootstrap.ui_prefs.as_ref(), self.system_dark, self.viewport_width);
-            let empty_drafts = BTreeMap::new();
-            self.drafts.hydrate(bootstrap.drafts.as_ref().unwrap_or(&empty_drafts));
+            self.drafts.hydrate(drafts.unwrap_or_default());
         }
         let prev_phases: BTreeMap<String, SessionPhase> =
             self.sync.live_sessions.iter().map(|(id, live)| (id.clone(), live.phase)).collect();

@@ -141,23 +141,15 @@ fn execute_reader(
         total_lines: None,
     };
     let mut line_buf = Vec::new();
-    let mut line_number = 0usize;
+    let mut line_number = match skip_lines(reader, start_line, signal) {
+        Ok(lines) => lines,
+        Err(_) if signal.is_cancelled() => return error_result(ABORTED_MESSAGE),
+        Err(error) => return error_result(format!("Could not read file: {path}. {error}")),
+    };
     let mut unfinished_line = false;
     loop {
         if signal.is_cancelled() {
             return error_result(ABORTED_MESSAGE);
-        }
-        if line_number < start_line {
-            match reader.skip_until(b'\n') {
-                Ok(0) => break,
-                Ok(_) => {
-                    line_number += 1;
-                    continue;
-                }
-                Err(error) => {
-                    return error_result(format!("Could not read file: {path}. {error}"));
-                }
-            }
         }
         let mut line_reader = std::io::Read::take(&mut *reader, (byte_limit.saturating_add(4)) as u64);
         let hit_newline = match read_line_bytes(&mut line_reader, &mut line_buf) {
@@ -236,7 +228,10 @@ fn execute_reader(
     }
 
     if state.selected_truncated {
-        if unfinished_line && let Err(error) = reader.skip_until(b'\n') {
+        if unfinished_line && let Err(error) = skip_lines(reader, 1, signal) {
+            if signal.is_cancelled() {
+                return error_result(ABORTED_MESSAGE);
+            }
             return error_result(format!("Could not read file: {path}. {error}"));
         }
         match count_remaining_lines(reader, signal) {
@@ -258,6 +253,35 @@ fn execute_reader(
         output: display_output,
         background_task_id: None,
     })
+}
+
+fn skip_lines(
+    reader: &mut impl BufRead,
+    target: usize,
+    signal: &CancellationToken,
+) -> std::io::Result<usize> {
+    let mut skipped = 0;
+    let mut partial = false;
+    while skipped < target {
+        if signal.is_cancelled() {
+            return Err(std::io::Error::other(ABORTED_MESSAGE));
+        }
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(skipped + usize::from(partial));
+        }
+        for pos in memchr::memchr_iter(b'\n', buf) {
+            skipped += 1;
+            if skipped == target {
+                reader.consume(pos + 1);
+                return Ok(skipped);
+            }
+        }
+        partial = !buf.ends_with(b"\n");
+        let len = buf.len();
+        reader.consume(len);
+    }
+    Ok(skipped)
 }
 
 fn read_line_bytes(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<Option<bool>> {

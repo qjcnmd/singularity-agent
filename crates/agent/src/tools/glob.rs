@@ -67,6 +67,7 @@ pub(crate) fn spec() -> model::ToolDefinition {
 
 pub(super) struct CompiledGlob {
     matcher: GlobMatcher,
+    max_depth: Option<usize>,
     static_prefix: Vec<String>,
     include_hidden: bool,
 }
@@ -105,7 +106,13 @@ pub(super) fn compile_glob(raw_pattern: &str) -> Result<CompiledGlob, ToolExecut
     } else {
         Vec::new()
     };
-    Ok(CompiledGlob { matcher, static_prefix, include_hidden })
+    let max_depth = (!effective.contains("**")).then(|| effective.split('/').count());
+    Ok(CompiledGlob {
+        matcher,
+        static_prefix,
+        include_hidden,
+        max_depth,
+    })
 }
 
 fn extract_static_prefix(pattern: &str) -> Vec<String> {
@@ -195,6 +202,7 @@ pub(super) fn walk_files<'s, V>(
         .require_git(false)
         .ignore(respect_ignore)
         .follow_links(false)
+        .max_depth(glob.and_then(|g| g.max_depth))
         .filter_entry(move |entry| {
             if is_git_dir_name(entry.file_name()) {
                 return false;

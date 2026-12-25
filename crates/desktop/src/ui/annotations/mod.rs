@@ -293,21 +293,23 @@ pub fn plain_markdown_map(source: &str) -> (String, Vec<usize>) {
             i += 2;
             continue;
         }
-        if ch == '['
-            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
-        {
-            let close = i + 1 + close_rel;
-            if chars.get(close + 1) == Some(&'(')
-                && let Some(end_rel) = chars[close + 2..].iter().position(|&c| c == ')')
-            {
-                for (k, &lc) in chars[i + 1..close].iter().enumerate() {
-                    if lc != '`' && lc != '*' {
-                        plain.push(lc);
-                        map.push(i + 1 + k);
+        if ch == '[' {
+            let line_end =
+                chars[i + 1..].iter().position(|&c| c == '\n').map_or(chars.len(), |rel| i + 1 + rel);
+            if let Some(close_rel) = chars[i + 1..line_end].iter().position(|&c| c == ']') {
+                let close = i + 1 + close_rel;
+                if chars.get(close + 1) == Some(&'(')
+                    && let Some(end_rel) = chars[close + 2..line_end].iter().position(|&c| c == ')')
+                {
+                    for (k, &lc) in chars[i + 1..close].iter().enumerate() {
+                        if lc != '`' && lc != '*' {
+                            plain.push(lc);
+                            map.push(i + 1 + k);
+                        }
                     }
+                    i = close + 2 + end_rel + 1;
+                    continue;
                 }
-                i = close + 2 + end_rel + 1;
-                continue;
             }
         }
         plain.push(ch);

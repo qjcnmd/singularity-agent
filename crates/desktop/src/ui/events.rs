@@ -168,12 +168,6 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         dispatch::sync_after_state_change(app);
         dispatch::ensure_data_loaded(app);
         changed = true;
-    } else if let Some(bridge) = app.bridge.take() {
-        let flushed = app.store.flush_due_timers(&bridge, now);
-        app.bridge = Some(bridge);
-        if flushed {
-            changed = true;
-        }
     }
 
     update_conversation_scroll(app, tx, now);
@@ -338,6 +332,9 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
                 min_delay = Some(min_delay.map_or(d, |cur| cur.min(d)));
             }
         };
+        if app.bridge.is_some() {
+            push(app.store.next_persistence_deadline().map(|due| due.saturating_duration_since(now)));
+        }
         push(app.conversation.next_timer_delay(clock_sec));
         push(app.file_panel.next_timer_delay(clock_sec));
         push(app.right_rail.next_timer_delay(clock_sec));

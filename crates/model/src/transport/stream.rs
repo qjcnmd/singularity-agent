@@ -167,8 +167,36 @@ pub(crate) async fn read_sse_stream<D: SseStreamDecoder>(
             return frames.finish(decoder);
         };
         if frames.feed_chunk(&chunk, decoder)? {
+            spawn_keepalive_eof_drain(response);
             return Ok(());
         }
+    }
+}
+
+/// Drains the trailing HTTP/1.1 chunked EOF (`0\r\n\r\n`) off the critical path so `hyper`
+/// returns the warm TCP+TLS socket to `reqwest`'s idle pool instead of closing it on drop.
+fn spawn_keepalive_eof_drain(mut response: Response) {
+    const EOF_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+    const MAX_DRAIN_CHUNKS: usize = 4;
+    const MAX_DRAIN_BYTES: usize = 1024;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(EOF_DRAIN_TIMEOUT, async {
+                let mut seen = 0usize;
+                for _ in 0..MAX_DRAIN_CHUNKS {
+                    match response.chunk().await {
+                        Ok(None) | Err(_) => break,
+                        Ok(Some(extra)) => {
+                            seen = seen.saturating_add(extra.len());
+                            if seen > MAX_DRAIN_BYTES {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        });
     }
 }
 

@@ -155,7 +155,7 @@ impl ImageCacheUi {
         &mut self,
         bridge: Option<&Bridge>,
         key: ImageDecodeKey,
-        data_url: String,
+        data_url: &str,
         max_side: u32,
         force_retry: bool,
     ) -> bool {
@@ -167,7 +167,7 @@ impl ImageCacheUi {
         if let Some(bridge) = bridge
             && self.pending_decode_keys.insert(key.clone())
         {
-            bridge.decode_data_url_image_async(key, data_url, max_side);
+            bridge.decode_data_url_image_async(key, data_url.to_owned(), max_side);
             return true;
         }
         false
@@ -189,6 +189,10 @@ pub(super) fn sync_active_draft_thumbnails(app: &mut DesktopApp) {
 }
 
 pub(super) fn sync_decoded_images(app: &mut DesktopApp) {
+    if app.store.decoded_image_queue.is_empty() {
+        sync_active_draft_thumbnails(app);
+        return;
+    }
     let valid_sessions: Option<BTreeSet<&str>> = app
         .store
         .sync
@@ -243,6 +247,9 @@ fn collect_demanded_session_images(app: &DesktopApp, sid: &str) -> Vec<String> {
     let Some(session) = app.store.sync.session.as_ref() else {
         return Vec::new();
     };
+    if !app.images.intersection_seen && !app.store.timeline_summary().has_message_images {
+        return Vec::new();
+    }
     let visible_ids: Option<BTreeSet<&str>> = app.images.intersection_seen.then(|| {
         app.images
             .visible_image_slots
@@ -251,6 +258,9 @@ fn collect_demanded_session_images(app: &DesktopApp, sid: &str) -> Vec<String> {
             .map(|(_, _, img_id)| img_id.as_str())
             .collect()
     });
+    if visible_ids.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Vec::new();
+    }
     let cap = if visible_ids.is_some() {
         MAX_SESSION_IMAGE_PIXELS
     } else {
@@ -294,8 +304,7 @@ pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
             continue;
         }
         let decode_key = ImageDecodeKey::DraftThumb(hash);
-        app.images
-            .queue_decode(app.bridge.as_ref(), decode_key, image.data_url.clone(), 256, false);
+        app.images.queue_decode(app.bridge.as_ref(), decode_key, &image.data_url, 256, false);
     }
 
     let active_sid = app.store.sync.session.as_ref().map(|s| s.summary.thread_id.clone());
@@ -331,7 +340,7 @@ pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
                 session_id: sid.clone(),
                 image_id: img_id.clone(),
             };
-            if let Some(data_url) = app.store.session_images.get(&img_key).cloned() {
+            if let Some(data_url) = app.store.session_images.get(&img_key) {
                 if app.images.queue_decode(app.bridge.as_ref(), decode_key, data_url, 1024, false) {
                     inflight += 1;
                 }
@@ -349,7 +358,7 @@ pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
     if let Some(lb) = app.image_lightbox.as_ref()
         && let ImageDecodeKey::SessionLightbox { ref session_id, ref image_id } = lb.key
         && !app.images.lightbox_pixels.contains_key(&lb.key)
-        && let Some(data_url) = app.store.session_images.get(&(session_id.clone(), image_id.clone())).cloned()
+        && let Some(data_url) = app.store.session_images.get(&(session_id.clone(), image_id.clone()))
     {
         app.images.queue_decode(app.bridge.as_ref(), lb.key.clone(), data_url, 1600, false);
     }

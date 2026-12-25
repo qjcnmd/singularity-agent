@@ -215,13 +215,15 @@ fn draft_serialization_debounce_and_clear_if_unchanged() {
         files: vec!["src/main.rs".into()],
         annotations: vec![DraftAnnotation::new("m1", "正文", "批注", 0, 2, "", "")],
     };
-    let parsed = Draft::from_json(&draft.to_json()).expect("parse draft");
+    let parsed = Draft::from_json(draft.to_json()).expect("parse draft");
     assert_eq!(parsed, draft);
 
     store.set("s1", draft.clone(), now);
     assert!(store.has_pending_save("s1"));
+    assert_eq!(store.next_save(), Some(now + Duration::from_millis(250)));
     assert!(store.take_due(now + Duration::from_millis(249)).is_empty());
     let due = store.take_due(now + Duration::from_millis(250));
+    assert!(store.next_save().is_none());
     assert_eq!(due.len(), 1);
     assert!(matches!(due[0], DraftWrite::Save { .. }));
 
@@ -309,7 +311,18 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
             },
         ],
     };
+    let turn = std::sync::Arc::new(turn);
     let todos = latest_todos(std::slice::from_ref(&turn));
+    let mut store = AppStore::new(false, 1280.0);
+    seed_test_store(&mut store);
+    assert!(store.timeline_summary().todos.is_empty());
+    store.sync.session.as_mut().unwrap().facts = vec![std::sync::Arc::clone(&turn)];
+    store.refresh_timeline_cache();
+    assert_eq!(store.timeline_summary().todos, todos);
+    assert!(!store.timeline_summary().has_message_images);
+    store.sync.session = None;
+    store.clear_timeline_cache();
+    assert!(store.timeline_summary().todos.is_empty());
     assert_eq!(todo_progress(&todos), TodoProgress { done: 1, total: 3 });
     assert_eq!(todo_summary(&todos), "1/3 · B");
     assert_eq!(plain_command_output("\x1b[31merr\x1b[0m ok"), "err ok");
@@ -390,6 +403,17 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
         .map(|m| m.tokens)
         .sum();
     assert_eq!(mcp_tokens, 0);
+
+    let first = store.begin_context_preview(TEST_WORKSPACE_ROOT);
+    let latest = store.begin_context_preview(TEST_WORKSPACE_ROOT);
+    let loaded = |seq| BridgeEvent::ContextPreviewLoaded {
+        workspace_root: TEST_WORKSPACE_ROOT.into(),
+        seq,
+        result: Ok(Vec::new()),
+    };
+    assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
+    assert!(store.apply_bridge_event(loaded(latest), None, Instant::now()));
+    assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
 
     let rev = store.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
@@ -779,9 +803,16 @@ fn stream_queue_reserves_control_slots_and_wakes_outside_lock() {
         event: StreamEvent::Ready,
     }));
     assert_eq!(queue.dropped_counts(), (1, 0));
-    assert!(wakes.load(Ordering::Relaxed) > telemetry_limit as u64);
+    // Consecutive pushes before a drain coalesce into a single UI event-loop wakeup.
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
     assert_eq!(queue.drain().len(), telemetry_limit + 1);
     assert!(queue.drain().is_empty());
+    assert!(queue.push_stream(StreamEnvelope {
+        revision: telemetry_limit as u64 + 3,
+        event: StreamEvent::Ready,
+    }));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(queue.drain().len(), 1);
 }
 
 #[test]

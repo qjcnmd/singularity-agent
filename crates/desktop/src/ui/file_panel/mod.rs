@@ -216,9 +216,11 @@ pub fn file_panel_view<S: 'static>(
                         ui.copied_key.get().map(String::as_str),
                     ))
                 }
-                Some(doc) => {
-                    el().w_full().pt(4.0).pb(24.0).child(code_view(&doc.content, path, tokens, syn_theme))
-                }
+                Some(doc) => rune::memo(
+                    "file-source",
+                    (id, path, doc.content.as_str(), tokens.dark, tokens.accent_id),
+                    || el().w_full().pt(4.0).pb(24.0).child(code_view(&doc.content, path, tokens, syn_theme)),
+                ),
                 None => el().px(16.0).py(16.0).child(lbl(
                     "尚未加载文件内容。",
                     12.0,
@@ -557,8 +559,8 @@ pub(super) fn changed_files_body<S: 'static>(
                     .child(path_row)
                     .child(stats),
             );
-        let cached = store.workspace_changes.cached_diff(cwd, &file.path);
         if is_open {
+            let cached = store.workspace_changes.cached_diff(cwd, &file.path);
             if let Some(d) = cached {
                 card = card.child(
                     col()

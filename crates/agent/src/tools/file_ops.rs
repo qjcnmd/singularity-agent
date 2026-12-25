@@ -341,14 +341,126 @@ impl fmt::Write for DiffLineWriter {
     }
 }
 
+fn compute_new_file_diff(after: &str, capture_fuzzy: bool) -> DiffReport {
+    if after.is_empty() {
+        return DiffReport {
+            added: 0,
+            deleted: 0,
+            truncated: false,
+            changed_range: None,
+            fuzzy_preview: None,
+            display_output: "+0 -0\n".to_string(),
+        };
+    }
+    let bytes = after.as_bytes();
+    let ends_nl = bytes.ends_with(b"\n");
+    let added = memchr::memchr_iter(b'\n', bytes).count() + usize::from(!ends_nl);
+    let mut writer = DiffLineWriter::new(added, 0, capture_fuzzy);
+    let _ = writeln!(writer, "@@ -1,0 +1,{added} @@");
+    for line in after.split_inclusive('\n') {
+        let stripped = line.strip_suffix('\n').unwrap_or(line);
+        if writeln!(writer, "+{stripped}").is_err() {
+            break;
+        }
+    }
+    if !ends_nl {
+        let _ = writeln!(writer, "\\ No newline at end of file");
+    }
+    let (display_output, truncated, fuzzy_preview) = writer.finish();
+    DiffReport {
+        added,
+        deleted: 0,
+        truncated,
+        changed_range: Some((1, added)),
+        fuzzy_preview,
+        display_output,
+    }
+}
+
+/// Trims identical leading and trailing lines (preserving 2 context lines on both sides) so
+/// `TextDiff::from_lines` only runs Myers diff on the changed region of large files.
+fn trim_common_lines<'a>(before: &'a str, after: &'a str) -> (usize, &'a str, &'a str) {
+    let b = before.as_bytes();
+    let a = after.as_bytes();
+    let min_len = b.len().min(a.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && b[prefix] == a[prefix] {
+        prefix += 1;
+    }
+    let mut cut_prefix = memchr::memrchr(b'\n', &b[..prefix]).map_or(0, |p| p + 1);
+    for _ in 0..2 {
+        if cut_prefix == 0 {
+            break;
+        }
+        cut_prefix = memchr::memrchr(b'\n', &b[..cut_prefix - 1]).map_or(0, |p| p + 1);
+    }
+    let skipped_lines = memchr::memchr_iter(b'\n', &b[..cut_prefix]).count();
+
+    let b_rem = &b[cut_prefix..];
+    let a_rem = &a[cut_prefix..];
+    let min_rem = b_rem.len().min(a_rem.len());
+    let mut suffix = 0usize;
+    while suffix < min_rem && b_rem[b_rem.len() - 1 - suffix] == a_rem[a_rem.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let b_diff_end = b_rem.len() - suffix;
+    let mut keep_after = 0usize;
+    let mut pos = b_diff_end;
+    for _ in 0..3 {
+        if let Some(nl) = memchr::memchr(b'\n', &b_rem[pos..]) {
+            pos += nl + 1;
+            keep_after = pos - b_diff_end;
+        } else {
+            keep_after = b_rem.len() - b_diff_end;
+            break;
+        }
+    }
+    let trim_suffix = suffix.saturating_sub(keep_after);
+    (
+        skipped_lines,
+        &before[cut_prefix..before.len() - trim_suffix],
+        &after[cut_prefix..after.len() - trim_suffix],
+    )
+}
+
+fn shift_hunk_header(line: &str, offset: usize) -> Option<String> {
+    if offset == 0 || !line.starts_with("@@ -") {
+        return None;
+    }
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, after_space) = rest.split_once(" +")?;
+    let (new_part, tail) = after_space.split_once(" @@")?;
+    let shift = |part: &str| -> Option<String> {
+        match part.split_once(',') {
+            Some((start, len)) => {
+                let s: usize = start.parse().ok()?;
+                Some(format!("{},{len}", s + offset))
+            }
+            None => {
+                let s: usize = part.parse().ok()?;
+                Some(format!("{}", s + offset))
+            }
+        }
+    };
+    Some(format!("@@ -{} +{} @@{tail}", shift(old_part)?, shift(new_part)?))
+}
+
 fn compute_diff(before: &str, after: &str, capture_fuzzy: bool) -> DiffReport {
     let before = normalize_line_endings(before);
     let after = normalize_line_endings(after);
-    let diff = TextDiff::from_lines(&*before, &*after);
+    if before.is_empty() {
+        return compute_new_file_diff(&after, capture_fuzzy);
+    }
+    let (skipped_lines, before_slice, after_slice) = if before.len().max(after.len()) >= 16 * 1024 {
+        trim_common_lines(&before, &after)
+    } else {
+        (0, &*before, &*after)
+    };
+    let diff = TextDiff::from_lines(before_slice, after_slice);
     let (mut added, mut deleted) = (0usize, 0usize);
     let mut first_line: Option<usize> = None;
     let mut last_line: Option<usize> = None;
-    let mut new_line = 0usize;
+    let mut new_line = skipped_lines;
     for change in diff.iter_all_changes() {
         match change.tag() {
             ChangeTag::Insert => {
@@ -368,14 +480,31 @@ fn compute_diff(before: &str, after: &str, capture_fuzzy: bool) -> DiffReport {
             }
         }
     }
-    let max_line = new_line.max(1);
+    let total_after_lines = if skipped_lines > 0 {
+        let after_bytes = after.as_bytes();
+        memchr::memchr_iter(b'\n', after_bytes).count() + usize::from(!after_bytes.ends_with(b"\n"))
+    } else {
+        new_line
+    };
+    let max_line = total_after_lines.max(1);
     let changed_range = first_line.zip(last_line).map(|(start, end)| {
         let s = start.clamp(1, max_line);
         let e = end.clamp(s, max_line);
         (s, e)
     });
     let mut writer = DiffLineWriter::new(added, deleted, capture_fuzzy);
-    let _ = write!(writer, "{}", diff.unified_diff().context_radius(2));
+    if skipped_lines == 0 {
+        let _ = write!(writer, "{}", diff.unified_diff().context_radius(2));
+    } else {
+        let unified = diff.unified_diff().context_radius(2).to_string();
+        for line in unified.lines() {
+            let shifted = shift_hunk_header(line, skipped_lines);
+            let out_line = shifted.as_deref().unwrap_or(line);
+            if writeln!(writer, "{out_line}").is_err() {
+                break;
+            }
+        }
+    }
     let (display_output, truncated, fuzzy_preview) = writer.finish();
     DiffReport {
         added,

@@ -85,18 +85,64 @@ fn read_skill_file_prefix(file: fs::File) -> Result<(String, bool), String> {
     if read_capped {
         raw_bytes.truncate(MAX_SKILL_FILE_READ_BYTES);
     }
-    let raw = decode_utf8_prefix(&raw_bytes, read_capped).map_err(|error| error.to_string())?;
+    let raw = decode_utf8_prefix(raw_bytes, read_capped).map_err(|error| error.to_string())?;
     Ok((raw, read_capped))
 }
 
-fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Result<String, std::str::Utf8Error> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(text.to_owned()),
-        Err(error) if truncated && error.error_len().is_none() => {
-            let valid = std::str::from_utf8(&bytes[..error.valid_up_to()])?;
-            Ok(valid.to_owned())
+/// Reads only enough chunks (starting at 4 KiB) to parse YAML frontmatter during discovery,
+/// avoiding loading up to 128 KiB of skill body prose for every discovered skill.
+fn read_skill_frontmatter_prefix(mut file: fs::File) -> Result<String, String> {
+    const CHUNK_BYTES: usize = 4096;
+    let mut raw_bytes = Vec::with_capacity(CHUNK_BYTES);
+    let mut chunk = [0u8; CHUNK_BYTES];
+    let mut read_capped = false;
+    loop {
+        let remaining = (MAX_SKILL_FILE_READ_BYTES + 1).saturating_sub(raw_bytes.len());
+        if remaining == 0 {
+            read_capped = true;
+            break;
         }
-        Err(error) => Err(error),
+        let to_read = remaining.min(CHUNK_BYTES);
+        let n = file.read(&mut chunk[..to_read]).map_err(|error| error.to_string())?;
+        if n == 0 {
+            break;
+        }
+        raw_bytes.extend_from_slice(&chunk[..n]);
+        if raw_bytes.len() > MAX_SKILL_FILE_READ_BYTES {
+            raw_bytes.truncate(MAX_SKILL_FILE_READ_BYTES);
+            read_capped = true;
+            break;
+        }
+        // Check if we already have either a complete frontmatter block or a non-frontmatter start.
+        let valid_end = match std::str::from_utf8(&raw_bytes) {
+            Ok(_) => raw_bytes.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Ok(prefix) = std::str::from_utf8(&raw_bytes[..valid_end]) {
+            match parse_frontmatter(prefix) {
+                Frontmatter::Parsed { .. } => return Ok(prefix.to_owned()),
+                Frontmatter::Missing if prefix.contains('\n') => return Ok(prefix.to_owned()),
+                Frontmatter::Missing | Frontmatter::Unclosed => {}
+            }
+        }
+    }
+    decode_utf8_prefix(raw_bytes, read_capped).map_err(|error| error.to_string())
+}
+
+fn decode_utf8_prefix(mut bytes: Vec<u8>, truncated: bool) -> Result<String, std::str::Utf8Error> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let utf8_err = error.utf8_error();
+            if truncated && utf8_err.error_len().is_none() {
+                bytes = error.into_bytes();
+                bytes.truncate(utf8_err.valid_up_to());
+                String::from_utf8(bytes).map_err(|e| e.utf8_error())
+            } else {
+                Err(utf8_err)
+            }
+        }
     }
 }
 
@@ -180,8 +226,8 @@ fn enabled() -> bool {
 }
 
 fn discover_skill(path: &Path, file: fs::File) -> Result<Skill, String> {
-    let (raw, _) =
-        read_skill_file_prefix(file).map_err(|error| format!("{}: {error}", crate::display_path(path)))?;
+    let raw = read_skill_frontmatter_prefix(file)
+        .map_err(|error| format!("{}: {error}", crate::display_path(path)))?;
     let yaml = match parse_frontmatter(&raw) {
         Frontmatter::Parsed { yaml, .. } => yaml,
         Frontmatter::Missing => {
@@ -272,11 +318,15 @@ impl SkillCatalog {
                 match entry {
                     Ok(entry) => {
                         let path = entry.path();
-                        match path.metadata() {
-                            Ok(metadata) if metadata.is_dir() => {
-                                paths.push(path.join("SKILL.md"));
-                            }
-                            Ok(_) => {}
+                        let is_dir = match entry.file_type() {
+                            Ok(ft) if ft.is_dir() => Ok(true),
+                            Ok(ft) if ft.is_symlink() => path.metadata().map(|m| m.is_dir()),
+                            Ok(_) => Ok(false),
+                            Err(_) => path.metadata().map(|m| m.is_dir()),
+                        };
+                        match is_dir {
+                            Ok(true) => paths.push(path.join("SKILL.md")),
+                            Ok(false) => {}
                             Err(e) => diagnostics.push(format!("{}: {e}", crate::display_path(&path))),
                         }
                     }

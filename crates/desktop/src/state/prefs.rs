@@ -318,8 +318,8 @@ impl PrefsDebouncer {
         self.due_at.take().is_some()
     }
 
-    pub fn is_pending(&self) -> bool {
-        self.due_at.is_some()
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.due_at
     }
 
     pub fn poll_due(&mut self, now: Instant) -> bool {

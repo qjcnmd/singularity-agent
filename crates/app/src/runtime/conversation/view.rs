@@ -141,7 +141,7 @@ impl SessionActor {
             && let Some(turn) = history.turns.last_mut()
             && !turn.items.iter().any(|item| item.id() == item_id)
         {
-            turn.items.push(protocol::HistoryItem::CompactionResult {
+            std::sync::Arc::make_mut(turn).items.push(protocol::HistoryItem::CompactionResult {
                 id: item_id.clone(),
                 status: TurnStatus::Failed,
                 message: Some(failure.error.message.clone()),

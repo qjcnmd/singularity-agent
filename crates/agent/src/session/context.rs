@@ -232,7 +232,7 @@ pub(super) fn context_token_estimate_for(
     cleared: &HashSet<&str>,
 ) -> u64 {
     let image_directory = session.image_directory();
-    context_token_estimate_with_dir(entries, &image_directory, target, cleared)
+    context_token_estimate_cached(entries, &image_directory, target, cleared, Some(&session.token_cache))
 }
 
 pub(super) fn context_token_estimate_with_dir(
@@ -241,49 +241,147 @@ pub(super) fn context_token_estimate_with_dir(
     target: Option<(&str, &str)>,
     cleared: &HashSet<&str>,
 ) -> u64 {
+    context_token_estimate_cached(entries, image_directory, target, cleared, None)
+}
+
+fn keep_thinking_for_entry(entry: &SessionEntry, target: Option<(&str, &str)>) -> bool {
+    match (target, context_entry(entry)) {
+        (Some((p, m)), Some(ContextEntry::Message(Message::Assistant { provider_metadata, .. }, _))) => {
+            provider_metadata
+                .as_ref()
+                .is_some_and(|meta| meta.provider_name == p && meta.model_name == m)
+        }
+        _ => true,
+    }
+}
+
+fn compute_unclear_pair(entry: &SessionEntry, image_directory: &std::path::Path) -> (u64, u64) {
+    match context_entry(entry) {
+        Some(ContextEntry::Message(message, _)) => {
+            let with_thinking = message_with_captions_tokens(message, image_directory, None);
+            let without_thinking = if matches!(message, Message::Assistant { .. })
+                && message.content().iter().any(|b| matches!(b, ContentBlock::Thinking { .. }))
+            {
+                let captions = image_captions(message, image_directory);
+                let base = message_token_estimate_with_thinking(message, false);
+                if captions.is_empty() {
+                    base
+                } else {
+                    base.saturating_add(text_block_token_estimate(&captions))
+                }
+            } else {
+                with_thinking
+            };
+            (with_thinking, without_thinking)
+        }
+        Some(ContextEntry::Summary(summary)) => {
+            let t = message_token_estimate(&frame_compacted_summary(summary));
+            (t, t)
+        }
+        Some(ContextEntry::Stopped) => {
+            let t = message_token_estimate(&interrupted_request());
+            (t, t)
+        }
+        None => (0, 0),
+    }
+}
+
+fn cached_entry_tokens(
+    entry: &SessionEntry,
+    call: Option<&ModelToolCall>,
+    image_directory: &std::path::Path,
+    target: Option<(&str, &str)>,
+    cleared: &HashSet<&str>,
+    cache_read: Option<&HashMap<String, (u64, u64)>>,
+    misses: &mut Vec<(String, (u64, u64))>,
+) -> u64 {
+    if cleared.contains(entry.id()) {
+        return entry_token_estimate_for(entry, call, image_directory, target, cleared);
+    }
+    let keep_thinking = keep_thinking_for_entry(entry, target);
+    if let Some(map) = cache_read
+        && let Some(&(with_th, without_th)) = map.get(entry.id())
+    {
+        return if keep_thinking { with_th } else { without_th };
+    }
+    let pair = compute_unclear_pair(entry, image_directory);
+    if cache_read.is_some() {
+        misses.push((entry.id().to_owned(), pair));
+    }
+    if keep_thinking { pair.0 } else { pair.1 }
+}
+
+fn context_token_estimate_cached(
+    entries: &[&SessionEntry],
+    image_directory: &std::path::Path,
+    target: Option<(&str, &str)>,
+    cleared: &HashSet<&str>,
+    token_cache: Option<&std::sync::RwLock<HashMap<String, (u64, u64)>>>,
+) -> u64 {
     let mut tokens = 0u64;
     let mut missing_results = 0u64;
-    for item in iter_paired_entries(entries.iter().copied()) {
-        match item {
-            PairedEntry::Single(entry) => {
-                tokens = tokens.saturating_add(entry_token_estimate_for(
-                    entry,
-                    None,
-                    image_directory,
-                    target,
-                    cleared,
-                ));
-            }
-            PairedEntry::ToolBatch { assistant, assistant_message, results } => {
-                tokens = tokens.saturating_add(entry_token_estimate_for(
-                    assistant,
-                    None,
-                    image_directory,
-                    target,
-                    cleared,
-                ));
-                let mut matched_ids = (results.len() > INLINE_CALL_LIMIT).then(HashSet::new);
-                let mut matched_count = 0usize;
-                for (idx, res) in results.iter().enumerate() {
-                    tokens = tokens.saturating_add(entry_token_estimate_for(
-                        res.entry,
-                        res.call,
+    let mut misses: Vec<(String, (u64, u64))> = Vec::new();
+    {
+        let read_guard = token_cache.and_then(|c| c.read().ok());
+        let cache_read = read_guard.as_deref();
+        for item in iter_paired_entries(entries.iter().copied()) {
+            match item {
+                PairedEntry::Single(entry) => {
+                    tokens = tokens.saturating_add(cached_entry_tokens(
+                        entry,
+                        None,
                         image_directory,
                         target,
                         cleared,
+                        cache_read,
+                        &mut misses,
                     ));
-                    if res.call.is_some() {
-                        let is_new = match &mut matched_ids {
-                            Some(set) => set.insert(res.tool_call_id),
-                            None => !results[..idx].iter().any(|prev| prev.tool_call_id == res.tool_call_id),
-                        };
-                        matched_count += usize::from(is_new);
-                    }
                 }
-                let calls = assistant_message.tool_calls().count();
-                let missing = u64::try_from(calls.saturating_sub(matched_count)).unwrap_or(u64::MAX);
-                missing_results = missing_results.saturating_add(missing);
+                PairedEntry::ToolBatch { assistant, assistant_message, results } => {
+                    tokens = tokens.saturating_add(cached_entry_tokens(
+                        assistant,
+                        None,
+                        image_directory,
+                        target,
+                        cleared,
+                        cache_read,
+                        &mut misses,
+                    ));
+                    let mut matched_ids = (results.len() > INLINE_CALL_LIMIT).then(HashSet::new);
+                    let mut matched_count = 0usize;
+                    for (idx, res) in results.iter().enumerate() {
+                        tokens = tokens.saturating_add(cached_entry_tokens(
+                            res.entry,
+                            res.call,
+                            image_directory,
+                            target,
+                            cleared,
+                            cache_read,
+                            &mut misses,
+                        ));
+                        if res.call.is_some() {
+                            let is_new = match &mut matched_ids {
+                                Some(set) => set.insert(res.tool_call_id),
+                                None => {
+                                    !results[..idx].iter().any(|prev| prev.tool_call_id == res.tool_call_id)
+                                }
+                            };
+                            matched_count += usize::from(is_new);
+                        }
+                    }
+                    let calls = assistant_message.tool_calls().count();
+                    let missing = u64::try_from(calls.saturating_sub(matched_count)).unwrap_or(u64::MAX);
+                    missing_results = missing_results.saturating_add(missing);
+                }
             }
+        }
+    }
+    if !misses.is_empty()
+        && let Some(cache) = token_cache
+        && let Ok(mut write_guard) = cache.write()
+    {
+        for (id, pair) in misses {
+            write_guard.insert(id, pair);
         }
     }
     let unknown_result_tokens = MESSAGE_OVERHEAD_TOKENS
@@ -368,6 +466,10 @@ pub(crate) fn message_token_estimate_for(message: &Message, target: Option<(&str
             .is_some_and(|meta| meta.provider_name == p && meta.model_name == m),
         _ => true,
     };
+    message_token_estimate_with_thinking(message, keep_thinking)
+}
+
+fn message_token_estimate_with_thinking(message: &Message, keep_thinking: bool) -> u64 {
     let mut block_tokens = 0u64;
     let mut kept_blocks = 0usize;
     for block in message.content() {

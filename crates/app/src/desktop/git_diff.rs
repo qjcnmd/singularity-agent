@@ -230,6 +230,11 @@ pub(crate) async fn file_diff(
         })
         .await
         .map_err(io::Error::other)?;
+        // When the file already exists on disk with exact matching case and had no diff,
+        // skip the full-repository `git diff --name-only` case-mismatch scan.
+        if disk_rel.as_deref() == Some(rel_path) {
+            return Ok(NO_CHANGES_MESSAGE.to_owned());
+        }
         let tried_disk = disk_rel.filter(|disk| disk != rel_path);
         if let Some(disk_rel) = &tried_disk
             && let SingleDiff::Output(text) = single_file_diff(git, cwd, disk_rel, shutdown).await?

@@ -15,11 +15,11 @@ use crate::ui::primitives::{file_chip, inline_error_retry_row, lbl, skills_cache
 
 use super::{CANDIDATE_ROW_HEIGHT, ComposerAction, ComposerUi, chevron, circle_x};
 
-pub(super) fn resolve_skill_fallback(store: &AppStore, ui: &ComposerUi) -> Option<SkillCatalog> {
+pub(super) fn resolve_skill_fallback<'a>(store: &'a AppStore, ui: &ComposerUi) -> Option<&'a SkillCatalog> {
     if !ui.skill_candidates.is_empty() {
         return None;
     }
-    store.skills.get(store.active_workspace()?, skills_cache_read_instant()).cloned()
+    store.skills.get(store.active_workspace()?, skills_cache_read_instant())
 }
 
 #[expect(
@@ -352,19 +352,13 @@ pub(super) fn draft_images_row<S: 'static>(
                 lbl(path_base_name(&img.name), 10.0, 400.0, 13.0, tokens.ink_faint).truncate().max_w(54.0),
             ),
         };
-        let (open_act, name_c, url_c) = (on_action.clone(), img.name.clone(), img.data_url.clone());
+        let open_act = on_action.clone();
         let preview = preview
             .role("button")
             .label(format!("预览图片：{}", img.name))
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| {
-                open_act(
-                    s,
-                    ComposerAction::OpenImage {
-                        name: name_c.clone(),
-                        data_url: url_c.clone(),
-                    },
-                );
+                open_act(s, ComposerAction::OpenImage(idx));
             });
         let rm = on_action.clone();
         let x_btn = circle_x(

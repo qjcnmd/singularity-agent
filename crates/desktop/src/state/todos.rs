@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use protocol::{BuiltinToolName, HistoryItem, ThreadTurn, ToolStatus};
 use serde_json::Value;
 
@@ -53,7 +55,7 @@ pub fn parse_todos(args: &Value) -> Option<Vec<TodoItem>> {
     Some(items)
 }
 
-pub fn latest_todo_snapshot(facts: &[ThreadTurn]) -> Option<(String, Vec<TodoItem>)> {
+pub fn latest_todo_snapshot(facts: &[Arc<ThreadTurn>]) -> Option<(String, Vec<TodoItem>)> {
     let todo_name = BuiltinToolName::Todo.as_str();
     for turn in facts.iter().rev() {
         for item in turn.items.iter().rev() {
@@ -75,7 +77,7 @@ pub fn latest_todo_snapshot(facts: &[ThreadTurn]) -> Option<(String, Vec<TodoIte
     None
 }
 
-pub fn latest_todos(facts: &[ThreadTurn]) -> Vec<TodoItem> {
+pub fn latest_todos(facts: &[Arc<ThreadTurn>]) -> Vec<TodoItem> {
     latest_todo_snapshot(facts).map(|(_, todos)| todos).unwrap_or_default()
 }
 
