@@ -515,7 +515,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 .on_press(|s: &mut DesktopApp, tx: &mut Tx| {
                     let hit = tx.press_point().and_then(|pt| {
                         s.composer.capsule_rects.iter().find_map(|(k, r)| {
-                            let inside = pt.window_x >= r[0]
+                            let inside = composer::capsule_visible(&s.store, *k)
+                                && pt.window_x >= r[0]
                                 && pt.window_x <= r[0] + r[2]
                                 && pt.window_y >= r[1]
                                 && pt.window_y <= r[1] + r[3];

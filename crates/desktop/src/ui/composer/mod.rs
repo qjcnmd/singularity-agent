@@ -19,8 +19,8 @@ use crate::theme::{CONVERSATION_MAX_WIDTH, FONT_SIZE_MESSAGE, RADIUS_COMPOSER, T
 use super::motion::{PopoverAnim, PopoverSpec, clamp_dt};
 use super::primitives::{icon_button, up_down_chevron};
 
-pub use capsules::capsule_popover_view;
 use capsules::context_capsules_bar;
+pub use capsules::{capsule_popover_view, capsule_visible};
 use popups::{
     SendMode, build_candidate_popup, clamp_char_boundary, composer_toolbar, draft_annotations_tray,
     draft_images_row, file_chips_row, resolve_skill_fallback,
@@ -129,11 +129,19 @@ impl ComposerUi {
     }
 
     pub fn close_empty_group_popover(&mut self, store: &AppStore, rm: bool) {
-        if let Some(CapsulePopover::Group(g)) = self.open_capsule
-            && !store.active_context_modules().iter().any(|m| m.group == g)
+        if let Some(kind) = self.open_capsule
+            && !capsule_visible(store, kind)
         {
             self.set_capsule_open(None, rm);
         }
+        if let Some(hovered) = self.hovered_capsule
+            && !capsule_visible(store, hovered)
+        {
+            self.hovered_capsule = None;
+        }
+        let keep_animating = self.is_capsule_visible().then_some(self.capsule_visible_kind).flatten();
+        self.capsule_rects
+            .retain(|(kind, _)| capsule_visible(store, *kind) || keep_animating == Some(*kind));
     }
 
     pub fn capsule_rect(&self, kind: CapsulePopover) -> Option<[f32; 4]> {

@@ -152,6 +152,9 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         (PROJECT_INSTRUCTIONS, "项目指令", false),
     ] {
         let files: Vec<_> = instructions.iter().filter(|file| file.global == global).collect();
+        if files.is_empty() {
+            continue;
+        }
         let text = files
             .iter()
             .map(|file| {
@@ -159,14 +162,9 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        let detail = if files.is_empty() {
-            "没有找到这类指令文件".to_string()
-        } else {
-            files.iter().map(|file| app_core::display_path(&file.path)).collect::<Vec<_>>().join("\n")
-        };
-        if collector.push(id, ContextGroup::Instructions, label, detail, estimate_tokens_of(&text), false)
-            && !files.is_empty()
-        {
+        let detail =
+            files.iter().map(|file| app_core::display_path(&file.path)).collect::<Vec<_>>().join("\n");
+        if collector.push(id, ContextGroup::Instructions, label, detail, estimate_tokens_of(&text), false) {
             file_messages.push(text);
         }
     }
@@ -209,24 +207,16 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
 
     let skill_budget = app_core::skills::skill_catalog_budget_tokens(context_window);
     let skill_prompt = skills.prompt_with_budget(skill_budget);
-    let skill_tokens = estimate_tokens_of(&skill_prompt)
-        + estimate_tool_tokens([&tools::tool_schema(BuiltinToolName::Skill)]);
-    let skill_detail = if skill_prompt.is_empty() {
-        "没有可公布给模型的技能".to_string()
-    } else {
-        skills.model_skills().map(|skill| skill.name.as_str()).collect::<Vec<_>>().join("、")
-    };
-    if collector.push(
-        SKILLS_MODULE_ID,
-        ContextGroup::Skills,
-        "Skills",
-        skill_detail,
-        if skill_prompt.is_empty() { 0 } else { skill_tokens },
-        false,
-    ) && !skill_prompt.is_empty()
-    {
-        collector.developer.push(skill_prompt);
-        registry.set_skills(Arc::new(skills));
+    if !skill_prompt.is_empty() {
+        let skill_tokens = estimate_tokens_of(&skill_prompt)
+            + estimate_tool_tokens([&tools::tool_schema(BuiltinToolName::Skill)]);
+        let skill_detail =
+            skills.model_skills().map(|skill| skill.name.as_str()).collect::<Vec<_>>().join("、");
+        if collector.push(SKILLS_MODULE_ID, ContextGroup::Skills, "Skills", skill_detail, skill_tokens, false)
+        {
+            collector.developer.push(skill_prompt);
+            registry.set_skills(Arc::new(skills));
+        }
     }
 
     if let Some(error) = mcp.error {

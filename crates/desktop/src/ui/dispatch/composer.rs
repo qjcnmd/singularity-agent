@@ -253,6 +253,9 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 handle_composer(app, ComposerAction::ToggleContextModule { module_id, enabled });
             }
         }
+        ComposerAction::ToggleCapsulePopover(p) if !crate::ui::composer::capsule_visible(&app.store, p) => {
+            app.composer.set_capsule_open(None, app.reduced_motion.get());
+        }
         ComposerAction::ToggleCapsulePopover(p) => {
             let rm = app.reduced_motion.get();
             let next = if app.composer.open_capsule == Some(p) {

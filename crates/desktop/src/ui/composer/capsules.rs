@@ -13,6 +13,23 @@ use crate::ui::primitives::lbl;
 
 use super::{CapsulePopover, ComposerAction, ComposerUi, chevron};
 
+pub fn capsule_visible(store: &AppStore, kind: CapsulePopover) -> bool {
+    match kind {
+        CapsulePopover::Project => true,
+        CapsulePopover::Group(group) => group_capsule_visible(store, group),
+    }
+}
+
+fn group_capsule_visible(store: &AppStore, group: ContextGroup) -> bool {
+    let Some(ws) = store.active_workspace() else {
+        return false;
+    };
+    if !store.workspaces().iter().any(|w| workspace_key(&w.root) == workspace_key(ws)) {
+        return false;
+    }
+    group == ContextGroup::Mcp || store.active_context_modules().iter().any(|m| m.group == group)
+}
+
 fn capsule_pill(key: &str, label: &str) -> El {
     row()
         .key(key)
@@ -89,15 +106,11 @@ pub(super) fn context_capsules_bar<S: 'static>(
         .active_workspace()
         .and_then(|ws| store.context_preview_errors.get(&workspace_key(ws)))
         .map(String::as_str);
-    let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = if sel_ws.is_some() {
-        CONTEXT_GROUP_ORDER
-            .into_iter()
-            .map(|g| (g, mods.iter().filter(|m| m.group == g).collect::<Vec<_>>()))
-            .filter(|(g, m)| *g == ContextGroup::Mcp || !m.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
+        .into_iter()
+        .filter(|&g| group_capsule_visible(store, g))
+        .map(|g| (g, mods.iter().filter(|m| m.group == g).collect::<Vec<_>>()))
+        .collect();
 
     let mut bar = row()
         .key("composer-context-capsules")

@@ -139,6 +139,29 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
     assert_eq!(full_names, expected_non_mcp);
     assert!(!full.registry.is_enabled(BuiltinToolName::McpSchema));
     assert!(!full.registry.is_enabled(BuiltinToolName::McpCall));
+    assert!(
+        !full
+            .modules
+            .iter()
+            .any(|m| matches!(m.id.as_str(), "global-instructions" | "project-instructions")),
+        "missing instruction files must not emit placeholder modules"
+    );
+    assert!(full.modules.iter().any(|m| m.id == "skills"));
+
+    let empty_skills = assemble(ModuleInputs {
+        cwd: ".",
+        instructions: Vec::new(),
+        skills: SkillCatalog::default(),
+        mcp: McpDiscovery::default(),
+        web: None,
+        context_window: None,
+        interactive_ui: true,
+        disabled: &[],
+    });
+    assert!(
+        !empty_skills.modules.iter().any(|m| m.id == "skills"),
+        "empty skills catalog must not emit placeholder skills module"
+    );
 
     let headless = assemble(make_inputs(false));
     let headless_names: Vec<String> =

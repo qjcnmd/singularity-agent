@@ -788,3 +788,47 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     sync_after_state_change(&mut h.app);
     assert!(!h.app.images.session_pixels_map().contains_key(&(sid, "late-img".into())));
 }
+
+#[test]
+fn hidden_group_capsule_prunes_stale_rect_and_blocks_reopen() {
+    let mut app = DesktopApp::new();
+    seed_test_store(&mut app.store);
+    app.store.new_task(Some(crate::state::tests::TEST_WORKSPACE_ROOT.into()), None);
+    let ws = crate::state::workspace::workspace_key(crate::state::tests::TEST_WORKSPACE_ROOT);
+    let system_only = vec![protocol::ContextModule {
+        id: "system".into(),
+        group: protocol::ContextGroup::Instructions,
+        label: "系统提示词".into(),
+        detail: String::new(),
+        tokens: 100,
+        locked: true,
+        enabled: true,
+    }];
+    app.store.context_preview.insert(ws, system_only);
+    assert!(crate::ui::composer::capsule_visible(
+        &app.store,
+        crate::ui::composer::CapsulePopover::Group(protocol::ContextGroup::Instructions),
+    ));
+    let empty_skills = crate::ui::composer::CapsulePopover::Group(protocol::ContextGroup::Skills);
+    app.composer.open_capsule = Some(empty_skills);
+    app.composer.hovered_capsule = Some(empty_skills);
+    app.composer.capsule_rects.push((empty_skills, [10.0, 10.0, 60.0, 24.0]));
+    app.composer
+        .capsule_rects
+        .push((crate::ui::composer::CapsulePopover::Project, [0.0, 0.0, 60.0, 24.0]));
+
+    app.composer.close_empty_group_popover(&app.store, true);
+    assert_eq!(app.composer.open_capsule, None);
+    assert_eq!(app.composer.hovered_capsule, None);
+    assert_eq!(app.composer.capsule_rects.len(), 1);
+    assert_eq!(app.composer.capsule_rects[0].0, crate::ui::composer::CapsulePopover::Project);
+
+    handle_composer(&mut app, crate::ui::composer::ComposerAction::ToggleCapsulePopover(empty_skills));
+    handle_composer(
+        &mut app,
+        crate::ui::composer::ComposerAction::ToggleCapsulePopover(
+            crate::ui::composer::CapsulePopover::Group(protocol::ContextGroup::Tools),
+        ),
+    );
+    assert_eq!(app.composer.open_capsule, None);
+}
