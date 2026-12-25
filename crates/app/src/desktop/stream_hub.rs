@@ -42,6 +42,10 @@ impl StreamHub {
         state.last_focus_seq = 0;
     }
 
+    pub(crate) fn focused_session(&self) -> Option<String> {
+        self.state.lock().expect("stream state lock poisoned").focused_session.clone()
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.state.lock().expect("stream state lock poisoned").revision
     }

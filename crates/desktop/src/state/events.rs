@@ -16,7 +16,7 @@ use crate::state::{
 
 pub(super) fn dispatch_draft_write(bridge: &Bridge, write: DraftWrite) {
     match write {
-        DraftWrite::Save { session_key, draft_json } => bridge.save_draft(session_key, draft_json),
+        DraftWrite::Save { session_key, seq, draft_json } => bridge.save_draft(session_key, seq, draft_json),
         DraftWrite::Remove { session_keys } => bridge.remove_drafts(session_keys),
     }
 }
@@ -39,11 +39,11 @@ impl AppStore {
                 }
                 self.apply_stream_frame(frame)
             }
-            BridgeEvent::Bootstrap { result } => {
+            BridgeEvent::Bootstrap { result, draft_keys } => {
                 self.resyncing = false;
                 match result {
                     Ok(bootstrap) => {
-                        self.apply_bootstrap_result(bootstrap);
+                        self.apply_bootstrap_result_with_draft_keys(bootstrap, draft_keys);
                         if let Some(session_id) = self.prefs.selected_session_id.clone() {
                             if let Some(b) = bridge {
                                 self.request_session_read(session_id, b, true);
@@ -63,6 +63,23 @@ impl AppStore {
                     Err(err) => self.bootstrap_load = LoadStatus::Error(err.message),
                 }
                 true
+            }
+            BridgeEvent::DraftRead { session_key, result } => match result {
+                Ok(value) => {
+                    let loaded = self.drafts.apply_loaded(&session_key, value);
+                    if loaded && self.draft_key() == Some(session_key.as_str()) {
+                        self.restore_draft_seq += 1;
+                    }
+                    loaded
+                }
+                Err(_) => {
+                    self.drafts.mark_load_failed(&session_key);
+                    false
+                }
+            },
+            BridgeEvent::DraftSaved { session_key, seq, ok } => {
+                self.drafts.mark_saved(&session_key, seq, ok);
+                false
             }
             BridgeEvent::SessionStarted { selection_request, result } => {
                 let pending = PendingAction::SubmitSession(None);
@@ -151,7 +168,6 @@ impl AppStore {
                     Ok(()) => {
                         self.prefs.viewport_anchors.remove(&session_id);
                         self.question_drafts.remove(&session_id);
-                        self.prune_session_caches(&session_id);
                         let write = self.drafts.remove(vec![session_id]);
                         if let Some(b) = bridge {
                             dispatch_draft_write(b, write);
@@ -239,7 +255,6 @@ impl AppStore {
                         for id in &removed_ids {
                             self.prefs.viewport_anchors.remove(id);
                             self.question_drafts.remove(id);
-                            self.prune_session_caches(id);
                         }
                         self.prefs.sidebar_view.collapsed.retain(|id| id != &key && workspace_key(id) != key);
                         let write = self.drafts.remove(removed_ids);
@@ -509,26 +524,12 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::SessionImageRead { session_id, image_id, result } => {
-                let key = (session_id.clone(), image_id.clone());
-                self.pending_session_image_reads.remove(&key);
-                if !self.session_exists_in_bootstrap(&session_id) {
-                    return false;
-                }
-                match result {
-                    Ok(data_url) => {
-                        self.failed_session_images.remove(&key);
-                        self.insert_session_image(session_id, image_id, data_url);
-                        true
-                    }
-                    Err(_) => {
-                        self.failed_session_images.insert(key);
-                        true
-                    }
-                }
-            }
             BridgeEvent::ImageDecoded { key, result } => {
                 self.decoded_image_queue.push((key, result));
+                true
+            }
+            BridgeEvent::ImageReloadRequested(key) => {
+                self.reload_image_queue.push(key);
                 true
             }
             BridgeEvent::DirectoryPicked(Some(path)) => {

@@ -128,7 +128,8 @@ pub(super) fn render_timeline_row<S: 'static>(
                     }
                 }
                 HistoryMessageRole::Assistant => {
-                    let build = || render_assistant_message(key, item, ctx);
+                    let hide_end_time = item.hides_end_time();
+                    let build = || render_assistant_message(key, item, hide_end_time, ctx);
                     if !reusable || ctx.annotations.iter().any(|a| a.message_id == *id) {
                         return build();
                     }

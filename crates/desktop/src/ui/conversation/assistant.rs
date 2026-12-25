@@ -20,6 +20,7 @@ use super::{
 pub(super) fn render_assistant_message<S: 'static>(
     item_key: &str,
     item: &HistoryItem,
+    hide_end_time: bool,
     ctx: &ConvCtx<'_, S>,
 ) -> El {
     let HistoryItem::Message {
@@ -34,7 +35,7 @@ pub(super) fn render_assistant_message<S: 'static>(
     else {
         return el();
     };
-    let (status, at) = (*status, at.as_deref());
+    let (status, at) = (*status, (!hide_end_time).then_some(at.as_deref()).flatten());
     let (annotations, session_id, tokens, md_style, reduced_motion, ui, annotations_ui, session_images, cb) = (
         ctx.annotations,
         ctx.session_id,

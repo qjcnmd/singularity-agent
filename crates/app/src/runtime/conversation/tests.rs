@@ -103,6 +103,7 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
         resources,
         mailbox.clone(),
         Arc::new(AtomicBool::new(true)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         ConversationState::new(selection, Some(32_000)),
         view,
     );

@@ -12,7 +12,7 @@ use self::actor::{ConversationResources, SessionActor};
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agent::agent::{SessionHandles, SteeringInboxHandle, UserInput};
 use agent::session::{SessionError, SessionWriter};
@@ -114,6 +114,7 @@ pub(crate) struct Conversation {
     pub(crate) cwd: String,
     mailbox: Mailbox,
     evictable: Arc<AtomicBool>,
+    retained_bytes: Arc<AtomicUsize>,
     resources: Arc<ConversationResources>,
 }
 
@@ -194,12 +195,14 @@ impl Conversation {
             interactive_ui: context.interactive_ui,
         });
         let evictable = Arc::new(AtomicBool::new(true));
+        let retained_bytes = Arc::new(AtomicUsize::new(initial_view.estimated_bytes()));
         let actor = SessionActor::new(
             thread_id.clone(),
             context.hub,
             Arc::clone(&resources),
             mailbox.clone(),
             Arc::clone(&evictable),
+            Arc::clone(&retained_bytes),
             state::ConversationState::new(model, context_window),
             initial_view,
         );
@@ -209,12 +212,17 @@ impl Conversation {
             cwd,
             mailbox,
             evictable,
+            retained_bytes,
             resources,
         })
     }
 
     pub(crate) fn can_evict(&self) -> bool {
         self.evictable.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) async fn status(&self) -> Result<protocol::SessionStatus, ConversationError> {
@@ -243,6 +251,11 @@ impl Conversation {
                 .await
                 .expect("pending image encoding completes while the runtime is running"),
         )
+    }
+
+    pub(crate) fn pending_image_bytes(&self, image_id: &str) -> Option<Arc<[u8]>> {
+        let image = self.resources.steering_inbox.pending_image(image_id)?;
+        Some(Arc::clone(image.bytes()))
     }
 
     pub(crate) async fn answer_question(

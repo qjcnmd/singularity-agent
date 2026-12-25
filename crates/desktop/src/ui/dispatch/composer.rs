@@ -89,7 +89,13 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
             let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));
             let dk = crate::bridge::ImageDecodeKey::DraftThumb(image_content_hash(&data_url));
-            app.images.queue_decode(app.bridge.as_ref(), dk, &data_url, 256, true);
+            app.images.queue_decode(
+                app.bridge.as_ref(),
+                dk,
+                &data_url,
+                super::images::DRAFT_THUMB_MAX_SIDE,
+                true,
+            );
             let upload = ImageUpload {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url,
@@ -109,9 +115,15 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             app.images.clear_failure(&full_key);
             let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
             if full_pixels.is_none() {
-                app.images.queue_decode(app.bridge.as_ref(), full_key.clone(), data_url, 1600, true);
+                app.images.queue_decode(
+                    app.bridge.as_ref(),
+                    full_key.clone(),
+                    data_url,
+                    super::images::LIGHTBOX_IMAGE_MAX_SIDE,
+                    true,
+                );
             }
-            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(data_url).cloned());
+            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(&hash).cloned());
             app.dialog_enter.restart();
             app.image_lightbox = Some(super::ImageLightboxState {
                 key: full_key,
@@ -342,18 +354,18 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                 session_id: session_id.clone(),
                 image_id: image.id.clone(),
             };
-            app.store.failed_session_images.remove(&img_key);
             app.images.clear_failure(&full_key);
             app.images.clear_failure(&inline_key);
             let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
             if full_pixels.is_none() {
-                if let Some(data_url) = app.store.session_images.get(&img_key) {
-                    app.images.queue_decode(app.bridge.as_ref(), full_key.clone(), data_url, 1600, true);
-                } else if let Some(bridge) = app.bridge.as_ref()
-                    && app.store.pending_session_image_reads.insert(img_key.clone())
-                {
-                    bridge.session_image_read(session_id, image.id.clone());
-                }
+                app.images.queue_session_decode(
+                    app.bridge.as_ref(),
+                    full_key.clone(),
+                    session_id,
+                    image.id,
+                    super::images::LIGHTBOX_IMAGE_MAX_SIDE,
+                    true,
+                );
             }
             let pixels = full_pixels.or_else(|| app.images.session_pixels(&img_key).cloned());
             app.dialog_enter.restart();

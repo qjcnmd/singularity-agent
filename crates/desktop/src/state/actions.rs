@@ -30,7 +30,6 @@ impl AppStore {
             return false;
         };
         self.flush_pending_delta();
-        self.clear_failed_session_images(&session_id);
         self.request_session_read(session_id, bridge, true);
         true
     }
@@ -58,8 +57,8 @@ impl AppStore {
         self.prefs.selected_session_id = Some(session_id.to_owned());
         self.sync.session = None;
         self.clear_timeline_cache();
-        self.clear_failed_session_images(session_id);
         self.unread_sessions.remove(session_id);
+        self.drafts.evict_clean_inactive(Some(session_id));
         if ws_changed {
             self.file_panel_hidden = true;
         }
@@ -81,6 +80,7 @@ impl AppStore {
         self.sync.session = None;
         self.clear_timeline_cache();
         self.session_load = LoadStatus::Idle;
+        self.drafts.evict_clean_inactive(Some("new-task"));
         if ws_changed {
             self.file_panel_hidden = true;
         }
@@ -455,26 +455,5 @@ impl AppStore {
             self.recently_removed_ws_sessions.remove(&oldest);
         }
         self.recently_removed_ws_sessions.insert(key, ids);
-    }
-
-    pub(super) fn insert_session_image(&mut self, session_id: String, image_id: String, data_url: String) {
-        let key = (session_id, image_id);
-        if let Some(pos) = self.session_images_order.iter().position(|k| k == &key) {
-            self.session_images_order.remove(pos);
-        } else if self.session_images.len() >= crate::state::MAX_SESSION_IMAGE_ENTRIES
-            && !self.session_images_order.is_empty()
-        {
-            let oldest = self.session_images_order.remove(0);
-            self.session_images.remove(&oldest);
-        }
-        self.session_images_order.push(key.clone());
-        self.session_images.insert(key, data_url);
-    }
-
-    pub fn prune_session_caches(&mut self, session_id: &str) {
-        self.session_images.retain(|(sid, _), _| sid != session_id);
-        self.session_images_order.retain(|(sid, _)| sid != session_id);
-        self.failed_session_images.retain(|(sid, _)| sid != session_id);
-        self.pending_session_image_reads.retain(|(sid, _)| sid != session_id);
     }
 }

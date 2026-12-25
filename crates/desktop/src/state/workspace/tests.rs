@@ -139,3 +139,54 @@ fn resolve_session_title_handles_named_single_and_multiple_untitled() {
     assert_eq!(resolve_session_title(&multi, &multi[2]), format!("{NEW_TASK_TITLE} 2"));
     assert_eq!(resolve_session_title(&multi, &multi[0]), format!("{NEW_TASK_TITLE} 3"));
 }
+
+#[test]
+fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
+    let mut cache = WorkspaceChangesCache::default();
+    let big_payload = "x".repeat(1_500_000);
+    for (idx, ws) in [
+        ("a.rs", "C:/ws1"),
+        ("b.rs", "C:/ws1"),
+        ("c.rs", "C:/ws1"),
+        ("d.rs", "C:/ws2"),
+    ] {
+        let seq = cache.begin_request();
+        assert!(cache.store_diff(
+            ws,
+            idx,
+            seq,
+            SessionFileDiffResult {
+                path: idx.into(),
+                output: big_payload.clone(),
+            },
+        ));
+    }
+    // 4 MiB byte budget evicts oldest entries while keeping the newest.
+    assert!(cache.cached_diff("C:/ws1", "a.rs").is_none());
+    assert!(cache.cached_diff("C:/ws2", "d.rs").is_some());
+
+    // Rest trim drops non-active workspace diffs while protecting expanded paths.
+    let seq_e = cache.begin_request();
+    assert!(cache.store_diff(
+        "C:/ws1",
+        "e.rs",
+        seq_e,
+        SessionFileDiffResult {
+            path: "e.rs".into(),
+            output: "y".repeat(1_000_000)
+        },
+    ));
+    let expanded = BTreeSet::from(["c.rs".to_owned()]);
+    let evicted_rest = cache.trim_cold(Some("C:/ws1"), &expanded, false);
+    assert!(cache.cached_diff("C:/ws2", "d.rs").is_none());
+    assert!(cache.cached_diff("C:/ws1", "c.rs").is_some(), "expanded diff must survive normal rest");
+    assert!(
+        cache.cached_diff("C:/ws1", "e.rs").is_none(),
+        "unprotected diff evicted over 2 MiB budget"
+    );
+    assert!(!evicted_rest.iter().any(|p| p == "c.rs"));
+    // Aggressive trim shrinks below 512 KiB and reports evicted active paths.
+    let evicted_warn = cache.trim_cold(Some("C:/ws1"), &expanded, true);
+    assert!(cache.cached_diff("C:/ws1", "c.rs").is_none());
+    assert!(evicted_warn.iter().any(|p| p == "c.rs"));
+}

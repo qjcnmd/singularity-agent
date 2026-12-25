@@ -70,7 +70,7 @@ pub struct ComposerUi {
     pub model_trigger_hovered: bool,
     pub skill_candidates: Vec<SkillMetadata>,
     pub file_candidates: Vec<String>,
-    pub decoded_images: BTreeMap<String, Pixels>,
+    pub decoded_images: BTreeMap<u64, Pixels>,
     pub busy_spin_sec: f32,
     pub drop_hovered: bool,
     pub popup_enter: super::motion::EnterAnim,

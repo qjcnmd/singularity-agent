@@ -197,6 +197,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     sync_search_landing(app);
 
     sync_decoded_images(app);
+    app.sync_math_awake();
 
     if let Some(bootstrap) = app.store.sync.bootstrap.as_ref() {
         let valid_ws_keys: BTreeSet<String> =
@@ -336,8 +337,6 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.context_preview_req_seq.clear();
     app.store.context_preview_errors.clear();
     app.store.failed_file_tabs.clear();
-    app.store.failed_session_images.clear();
-    app.store.pending_session_image_reads.clear();
     app.images.clear_all_failures();
     app.inflight_diffs.clear();
     app.diff_errors.clear();
@@ -363,11 +362,24 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
     if app.bridge.is_none() {
         return;
     }
+    ensure_active_draft_loaded(app);
     ensure_images_loaded(app);
     ensure_session_context_loaded(app);
     ensure_active_file_tab_loaded(app);
     ensure_active_workspace_data_loaded(app);
     sync_active_workspace_diff_ui(app);
+}
+
+fn ensure_active_draft_loaded(app: &mut DesktopApp) {
+    let Some(key) = app.store.draft_key().map(str::to_owned) else {
+        return;
+    };
+    if app.store.drafts.needs_load(&key)
+        && let Some(bridge) = app.bridge.as_ref()
+    {
+        app.store.drafts.mark_loading(key.clone());
+        bridge.read_draft(key);
+    }
 }
 
 fn ensure_session_context_loaded(app: &mut DesktopApp) {

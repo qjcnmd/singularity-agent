@@ -27,6 +27,7 @@ pub(super) enum WorkspaceCheck {
 }
 
 const MAX_CACHED_SESSIONS: usize = 16;
+const MAX_CACHED_SESSION_BYTES: usize = 32 * 1024 * 1024;
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
 type OpenReply = Reply<(Arc<Conversation>, WorkspaceCheck)>;
 type OpenWaiter = (AppServer, WorkspaceAccess, OpenReply);
@@ -242,6 +243,63 @@ impl RegistryActor {
         self.slots.values().filter(|slot| slot.session().is_some()).count()
     }
 
+    fn oldest_evictable(&self, exclude_session: Option<&str>) -> Option<String> {
+        self.slots
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                SessionSlot::Cached(entry)
+                    if exclude_session != Some(id.as_str())
+                        && Arc::strong_count(&entry.session) == 1
+                        && !self.removing_workspaces.contains(&entry.workspace_key)
+                        && entry.session.can_evict() =>
+                {
+                    Some((id, entry.last_access))
+                }
+                _ => None,
+            })
+            .min_by_key(|(_, last_access)| *last_access)
+            .map(|(id, _)| id.clone())
+    }
+
+    fn evict_cached_slot(&mut self, id: String) -> usize {
+        let Some(SessionSlot::Cached(entry)) = self.slots.remove(&id) else {
+            return 0;
+        };
+        let evicted_bytes = entry.session.retained_bytes();
+        self.slots.insert(
+            id.clone(),
+            SessionSlot::Evicting(Evicting {
+                workspace_key: entry.workspace_key,
+                waiters: Vec::new(),
+            }),
+        );
+        let evict_id = id.clone();
+        self.run_job(JobKind::Evict { session_id: evict_id }, stop(entry.session), move |actor, ()| {
+            if let Some(SessionSlot::Evicting(evicted)) = actor.slots.remove(&id) {
+                if actor.shutting_down {
+                    reject_waiters(evicted.waiters, stopping);
+                } else {
+                    for (app, access, reply) in evicted.waiters {
+                        actor.open(app, id.clone(), access, reply);
+                    }
+                }
+            }
+        });
+        evicted_bytes
+    }
+
+    pub(super) fn trim_idle(&mut self, focused_session: Option<&str>, aggressive: bool) {
+        let mut total_bytes: usize =
+            self.slots.values().filter_map(SessionSlot::session).map(|s| s.retained_bytes()).sum();
+        while aggressive || total_bytes > MAX_CACHED_SESSION_BYTES {
+            let Some(id) = self.oldest_evictable(focused_session) else {
+                break;
+            };
+            let evicted = self.evict_cached_slot(id);
+            total_bytes = total_bytes.saturating_sub(evicted);
+        }
+    }
+
     fn next_sequence(&mut self) -> u64 {
         self.sequence += 1;
         self.sequence
@@ -258,46 +316,21 @@ impl RegistryActor {
         workspace_key: WorkspaceKey,
     ) -> Arc<Conversation> {
         let mut cached = self.cached_count();
-        while cached >= MAX_CACHED_SESSIONS {
-            let oldest = self
-                .slots
-                .iter()
-                .filter_map(|(id, slot)| match slot {
-                    SessionSlot::Cached(entry)
-                        if Arc::strong_count(&entry.session) == 1
-                            && !self.removing_workspaces.contains(&entry.workspace_key)
-                            && entry.session.can_evict() =>
-                    {
-                        Some((id, entry.last_access))
-                    }
-                    _ => None,
-                })
-                .min_by_key(|(_, last_access)| *last_access)
-                .map(|(id, _)| id.clone());
-            let Some(id) = oldest else { break };
-            let Some(SessionSlot::Cached(entry)) = self.slots.remove(&id) else {
-                unreachable!("selected session is cached");
+        let incoming_bytes = session.retained_bytes();
+        let mut total_bytes: usize = self
+            .slots
+            .values()
+            .filter_map(SessionSlot::session)
+            .map(|s| s.retained_bytes())
+            .sum::<usize>()
+            .saturating_add(incoming_bytes);
+        while cached >= MAX_CACHED_SESSIONS || (cached > 0 && total_bytes > MAX_CACHED_SESSION_BYTES) {
+            let Some(id) = self.oldest_evictable(None) else {
+                break;
             };
-            cached -= 1;
-            self.slots.insert(
-                id.clone(),
-                SessionSlot::Evicting(Evicting {
-                    workspace_key: entry.workspace_key,
-                    waiters: Vec::new(),
-                }),
-            );
-            let evict_id = id.clone();
-            self.run_job(JobKind::Evict { session_id: evict_id }, stop(entry.session), move |actor, ()| {
-                if let Some(SessionSlot::Evicting(evicted)) = actor.slots.remove(&id) {
-                    if actor.shutting_down {
-                        reject_waiters(evicted.waiters, stopping);
-                    } else {
-                        for (app, access, reply) in evicted.waiters {
-                            actor.open(app, id.clone(), access, reply);
-                        }
-                    }
-                }
-            });
+            let evicted_bytes = self.evict_cached_slot(id);
+            cached = cached.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(evicted_bytes);
         }
         let id = session.thread_id.clone();
         let handle = Arc::clone(&session);

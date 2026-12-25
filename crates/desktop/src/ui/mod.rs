@@ -17,6 +17,7 @@ pub mod settings;
 pub mod sidebar;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use protocol::{ModelSelection, RedactedModelCatalog};
@@ -97,6 +98,12 @@ pub struct CachedTheme {
     pub markdown_style: rune_kit::markdown::MarkdownStyle,
 }
 
+static WINDOW_MINIMIZED_PROBE: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+pub fn set_window_minimized_probe(probe: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = WINDOW_MINIMIZED_PROBE.set(Arc::new(probe));
+}
+
 pub fn image_content_hash(data_url: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (data_url.len() as u64);
     for &b in data_url.as_bytes() {
@@ -114,6 +121,9 @@ pub struct DesktopApp {
     pub store: AppStore,
     pub bridge: Option<Bridge>,
     pub math: math::Client,
+    pub math_resting: bool,
+    pub window_minimized: bool,
+    pub images_deferred_while_minimized: bool,
     pub sidebar: SidebarUi,
     pub header: HeaderUi,
     pub composer: ComposerUi,
@@ -176,6 +186,9 @@ impl DesktopApp {
             store: AppStore::new(system_dark, DEFAULT_WIN_WIDTH),
             bridge: None,
             math: math::Client::default(),
+            math_resting: false,
+            window_minimized: false,
+            images_deferred_while_minimized: false,
             sidebar: SidebarUi::default(),
             header: HeaderUi::default(),
             composer: ComposerUi::default(),
@@ -273,6 +286,30 @@ impl DesktopApp {
         self.store.model_selection()
     }
 
+    pub fn close_lightbox(&mut self) {
+        self.image_lightbox = None;
+        self.images.clear_lightbox();
+    }
+
+    pub fn is_window_minimized(&self) -> bool {
+        self.window_minimized || WINDOW_MINIMIZED_PROBE.get().is_some_and(|probe| probe())
+    }
+
+    pub fn may_have_math(&self) -> bool {
+        self.store.timeline_summary().has_math
+            || self.store.open_documents.iter().any(|((_, path), doc)| {
+                matches!(crate::state::workspace::path_extension(path).as_str(), "md" | "markdown")
+                    && rune_kit::math::may_have_math(&doc.content)
+            })
+    }
+
+    pub fn sync_math_awake(&mut self) {
+        if self.math_resting && self.may_have_math() {
+            self.math.hold();
+            self.math_resting = false;
+        }
+    }
+
     pub fn shutdown(&mut self) {
         if self.shutdown_done {
             return;
@@ -285,7 +322,7 @@ impl DesktopApp {
     }
 }
 
-pub use events::{on_key, poll, setup};
+pub use events::{on_active_trim, on_key, on_memory_warning, on_rest, on_window_event, poll, setup};
 use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toasts};
 
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {

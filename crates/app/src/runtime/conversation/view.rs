@@ -42,6 +42,10 @@ impl ConversationView {
         self.context = None;
     }
 
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.projector.estimated_bytes().saturating_mul(2)
+    }
+
     pub(super) fn set_projector_error(&mut self, error: String) {
         self.projector_error = Some(error);
     }
