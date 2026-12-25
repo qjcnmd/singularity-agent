@@ -61,6 +61,24 @@ impl HistoryProjector {
         self.latest_context = None;
     }
 
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .map(|item| match item {
+                protocol::HistoryItem::Message { text, .. }
+                | protocol::HistoryItem::Thinking { text, .. } => text.len() + 64,
+                protocol::HistoryItem::Tool { name, result, .. } => {
+                    name.len() + result.as_ref().map_or(0, |r| r.output.len()) + 128
+                }
+                protocol::HistoryItem::Compaction { summary, .. } => summary.len() + 64,
+                protocol::HistoryItem::CompactionResult { message, .. } => {
+                    message.as_deref().map_or(0, str::len) + 64
+                }
+            })
+            .sum()
+    }
+
     pub(crate) fn usage(&self) -> &SessionModelUsage {
         &self.usage
     }

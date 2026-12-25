@@ -334,7 +334,7 @@ pub(super) fn draft_annotations_tray<S: 'static>(
 
 pub(super) fn draft_images_row<S: 'static>(
     images: &[ImageUpload],
-    decoded: &BTreeMap<String, Pixels>,
+    decoded: &BTreeMap<u64, Pixels>,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
 ) -> El {
@@ -346,7 +346,8 @@ pub(super) fn draft_images_row<S: 'static>(
             .clip_rounded(14.0)
             .fill(tokens.canvas)
             .border(1.0, tokens.line);
-        let preview = match decoded.get(&img.data_url) {
+        let hash = crate::ui::image_content_hash(&img.data_url);
+        let preview = match decoded.get(&hash) {
             Some(px) => base.pixels_fit(px, SurfaceFit::Fill),
             None => base.center().child(
                 lbl(path_base_name(&img.name), 10.0, 400.0, 13.0, tokens.ink_faint).truncate().max_w(54.0),

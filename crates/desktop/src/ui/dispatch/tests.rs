@@ -635,22 +635,7 @@ fn session_image_loading_caps_working_set_at_32_and_stays_idle() {
             },
         );
     }
-    let dummy_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
     for _ in 0..20 {
-        sync_after_state_change(&mut h.app);
-        ensure_data_loaded(&mut h.app);
-        let reads: Vec<(String, String)> = h.app.store.pending_session_image_reads.iter().cloned().collect();
-        for (s, iid) in reads {
-            h.app.store.apply_bridge_event(
-                BridgeEvent::SessionImageRead {
-                    session_id: s,
-                    image_id: iid,
-                    result: Ok(dummy_url.clone()),
-                },
-                h.app.bridge.as_ref(),
-                Instant::now(),
-            );
-        }
         sync_after_state_change(&mut h.app);
         ensure_data_loaded(&mut h.app);
         let decodes: Vec<ImageDecodeKey> = h.app.images.pending_decode_keys.iter().cloned().collect();
@@ -666,7 +651,6 @@ fn session_image_loading_caps_working_set_at_32_and_stays_idle() {
     for round in 0..5 {
         sync_after_state_change(&mut h.app);
         ensure_data_loaded(&mut h.app);
-        assert!(h.app.store.pending_session_image_reads.is_empty(), "idle round {round} triggered reads");
         assert!(h.app.images.pending_decode_keys.is_empty(), "idle round {round} triggered decodes");
     }
 }
@@ -677,7 +661,6 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     let sid = TEST_SESSION_ID.to_owned();
     h.app.last_session_id = Some(sid.clone());
     seed_session_images(&mut h.app, 2, true);
-    let dummy_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
 
     for (slot, vis) in [("m-img-01:0", true), ("m-img-dup:0", true), ("m-img-01:0", false)] {
         handle_conversation(
@@ -714,15 +697,6 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
             image_id: "img-00".into(),
             visible: true,
         },
-    );
-    h.app.store.apply_bridge_event(
-        BridgeEvent::SessionImageRead {
-            session_id: sid.clone(),
-            image_id: "img-00".into(),
-            result: Ok(dummy_url.clone()),
-        },
-        h.app.bridge.as_ref(),
-        Instant::now(),
     );
     sync_after_state_change(&mut h.app);
     ensure_data_loaded(&mut h.app);
@@ -764,16 +738,6 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     assert!(h.app.image_lightbox.is_some());
 
     h.app.store.sync.bootstrap.as_mut().unwrap().sessions_by_workspace.clear();
-    assert!(!h.app.store.apply_bridge_event(
-        BridgeEvent::SessionImageRead {
-            session_id: sid.clone(),
-            image_id: "late-img".into(),
-            result: Ok(dummy_url),
-        },
-        h.app.bridge.as_ref(),
-        Instant::now(),
-    ));
-    assert!(!h.app.store.session_images.contains_key(&(sid.clone(), "late-img".into())));
     h.app.store.apply_bridge_event(
         BridgeEvent::ImageDecoded {
             key: ImageDecodeKey::SessionInline {
@@ -831,4 +795,71 @@ fn hidden_group_capsule_prunes_stale_rect_and_blocks_reopen() {
         ),
     );
     assert_eq!(app.composer.open_capsule, None);
+}
+
+#[test]
+fn image_cache_budget_protects_visible_and_close_lightbox_clears_pixels() {
+    let mut app = DesktopApp::new();
+    seed_test_store(&mut app.store);
+    let sid = TEST_SESSION_ID.to_owned();
+    let visible_key = (sid.clone(), "img-vis".into());
+    app.images.set_slot_visible(sid.clone(), "m0:0".into(), "img-vis".into(), true);
+    app.images.session_pixels.insert_with_budget(
+        &visible_key,
+        rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
+        4 * 1024 * 1024,
+        32,
+        24 * 1024 * 1024,
+        |_| false,
+    );
+    for idx in 0..8 {
+        let k = (sid.clone(), format!("img-{idx}"));
+        app.images.session_pixels.insert_with_budget(
+            &k,
+            rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
+            4 * 1024 * 1024,
+            32,
+            24 * 1024 * 1024,
+            |cand| cand == &visible_key,
+        );
+    }
+    assert!(
+        app.images.session_pixels.contains_key(&visible_key),
+        "visible image must survive eviction"
+    );
+    assert!(app.images.session_pixel_bytes() <= 24 * 1024 * 1024);
+
+    let lb_key = ImageDecodeKey::SessionLightbox {
+        session_id: sid,
+        image_id: "img-vis".into(),
+    };
+    app.images.lightbox_pixels.insert_with_budget(
+        &lb_key,
+        rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
+        1024,
+        1,
+        16 * 1024 * 1024,
+        |_| false,
+    );
+    app.image_lightbox = Some(crate::ui::ImageLightboxState {
+        key: lb_key.clone(),
+        name: "v.png".into(),
+        dimensions: Some((1, 1)),
+        pixels: None,
+    });
+    app.close_lightbox();
+    assert!(app.image_lightbox.is_none());
+    assert!(app.images.lightbox_pixels(&lb_key).is_none());
+
+    // Reload requests while minimized or for inactive sessions evict stale handles instead of decoding.
+    let stale_key = (TEST_SESSION_ID.to_owned(), "img-vis".to_owned());
+    app.window_minimized = true;
+    app.store.reload_image_queue.push(ImageDecodeKey::SessionInline {
+        session_id: stale_key.0.clone(),
+        image_id: stale_key.1.clone(),
+    });
+    sync_after_state_change(&mut app);
+    assert!(!app.images.session_pixels.contains_key(&stale_key));
+    assert!(app.images.pending_decode_keys.is_empty());
+    assert!(app.images_deferred_while_minimized);
 }

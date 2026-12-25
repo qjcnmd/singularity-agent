@@ -51,7 +51,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "17939aaf11856116cf272
     "uber-shaders",
     "virtual-list",
     "webp",
-    "wgsl-compiler",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "17939aaf11856116cf272a9a8f00ad8990a4747c", default-features = false, features = [
     "markdown",

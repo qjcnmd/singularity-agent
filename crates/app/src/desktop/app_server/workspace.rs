@@ -5,6 +5,12 @@ use protocol::{AppBootstrap, RpcError, ThreadSummary, Workspace};
 use super::{AppServer, blocking, storage_error};
 use crate::runtime::Conversation;
 
+enum DraftLoadMode {
+    None,
+    All,
+    ActiveOnly,
+}
+
 impl AppServer {
     pub async fn bootstrap(&self) -> Result<AppBootstrap, RpcError> {
         self.reset_focus();
@@ -18,13 +24,39 @@ impl AppServer {
         .await
     }
 
+    pub async fn bootstrap_desktop(&self) -> Result<(AppBootstrap, Vec<String>), RpcError> {
+        self.reset_focus();
+        let app = self.clone_handle();
+        self.request(move |actor, reply| {
+            let sessions = actor.sessions();
+            actor.publish(async move {
+                let _ = reply.send(app.bootstrap_snapshot_inner(sessions, DraftLoadMode::ActiveOnly).await);
+            });
+        })
+        .await
+    }
+
     pub(super) async fn bootstrap_snapshot(
         &self,
         sessions: Vec<Arc<Conversation>>,
         include_preferences: bool,
     ) -> Result<AppBootstrap, RpcError> {
+        let mode = if include_preferences {
+            DraftLoadMode::All
+        } else {
+            DraftLoadMode::None
+        };
+        let (snapshot, _) = self.bootstrap_snapshot_inner(sessions, mode).await?;
+        Ok(snapshot)
+    }
+
+    async fn bootstrap_snapshot_inner(
+        &self,
+        sessions: Vec<Arc<Conversation>>,
+        mode: DraftLoadMode,
+    ) -> Result<(AppBootstrap, Vec<String>), RpcError> {
         let app = self.clone_handle();
-        let mut snapshot = blocking(move || {
+        let (mut snapshot, draft_keys) = blocking(move || {
             let revision = app.revision();
             let model_catalog = app.inner.models.redacted_catalog();
             let workspaces = app.inner.store.list_workspaces().map_err(storage_error)?;
@@ -45,17 +77,51 @@ impl AppServer {
                 sessions_by_workspace,
                 model_catalog,
             };
-            if include_preferences {
-                snapshot.drafts = Some(app.inner.store.list_drafts().unwrap_or_else(|error| {
-                    tracing::warn!(%error, "failed to read drafts");
-                    BTreeMap::new()
-                }));
-                snapshot.ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
-                    tracing::warn!(%error, "failed to read preferences");
-                    None
-                });
+            let mut draft_keys = Vec::new();
+            match mode {
+                DraftLoadMode::None => {}
+                DraftLoadMode::All => {
+                    snapshot.drafts = Some(app.inner.store.list_drafts().unwrap_or_else(|error| {
+                        tracing::warn!(%error, "failed to read drafts");
+                        BTreeMap::new()
+                    }));
+                    snapshot.ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
+                        tracing::warn!(%error, "failed to read preferences");
+                        None
+                    });
+                }
+                DraftLoadMode::ActiveOnly => {
+                    let ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
+                        tracing::warn!(%error, "failed to read preferences");
+                        None
+                    });
+                    draft_keys = app.inner.store.list_draft_keys().unwrap_or_else(|error| {
+                        tracing::warn!(%error, "failed to read draft keys");
+                        Vec::new()
+                    });
+                    let active_draft_key = ui_prefs
+                        .as_ref()
+                        .and_then(|v| v.get("selectedSessionId"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("new-task");
+                    let mut drafts = BTreeMap::new();
+                    if draft_keys.iter().any(|k| k == active_draft_key) {
+                        match app.inner.store.read_draft(active_draft_key) {
+                            Ok(Some(value)) => {
+                                drafts.insert(active_draft_key.to_owned(), value);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, key = active_draft_key, "failed to read active draft");
+                            }
+                        }
+                    }
+                    snapshot.drafts = Some(drafts);
+                    snapshot.ui_prefs = ui_prefs;
+                }
             }
-            Ok::<_, RpcError>(snapshot)
+            Ok::<_, RpcError>((snapshot, draft_keys))
         })
         .await?;
         for session in sessions {
@@ -63,7 +129,7 @@ impl AppServer {
                 snapshot.session_states.insert(session.thread_id.clone(), status);
             }
         }
-        Ok(snapshot)
+        Ok((snapshot, draft_keys))
     }
 
     pub async fn add_workspace(&self, root: String) -> Result<Workspace, RpcError> {

@@ -205,22 +205,24 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
                     imgs: Vec<ImageAttachment>| {
         ActivityRow {
             key: key.into(),
-            item: ActivityRowItem::History(Box::new(HistoryItem::Tool {
-                id: key.into(),
-                status,
-                name: name.into(),
-                args: json!({}),
-                result: Some(ToolResult {
-                    output: output.into(),
-                    background_task_id: None,
-                    images: imgs,
-                    read_source: None,
-                    file_created: None,
-                    diff_stats: None,
-                    is_error,
-                    duration_ms: None,
-                }),
-            })),
+            item: ActivityRowItem::History(crate::state::timeline::SharedHistoryItem::owned(
+                HistoryItem::Tool {
+                    id: key.into(),
+                    status,
+                    name: name.into(),
+                    args: json!({}),
+                    result: Some(ToolResult {
+                        output: output.into(),
+                        background_task_id: None,
+                        images: imgs,
+                        read_source: None,
+                        file_created: None,
+                        diff_stats: None,
+                        is_error,
+                        duration_ms: None,
+                    }),
+                },
+            )),
         }
     };
 
@@ -260,7 +262,7 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
         tool_row("r8", "read", ToolStatus::Running, "Read image: slow.png", false, vec![sample_img("i8")]);
     let read_no_result = ActivityRow {
         key: "r8b".into(),
-        item: ActivityRowItem::History(Box::new(HistoryItem::Tool {
+        item: ActivityRowItem::History(crate::state::timeline::SharedHistoryItem::owned(HistoryItem::Tool {
             id: "r8b".into(),
             status: ToolStatus::Completed,
             name: "read".into(),

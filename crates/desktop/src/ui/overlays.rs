@@ -49,7 +49,7 @@ pub(super) fn image_lightbox_view(
                 .center()
                 .cursor(Cursor::Pointer)
                 .hover_fill(Color::WHITE.alpha(0.14))
-                .on_press(|s: &mut DesktopApp| s.image_lightbox = None)
+                .on_press(DesktopApp::close_lightbox)
                 .child(icons::x(16.0, Color::WHITE, 1.8)),
         );
     let card = motion::apply_modal_enter(col().gap(10.0).center().child(content), enter_progress);
@@ -57,7 +57,7 @@ pub(super) fn image_lightbox_view(
     el().key("image-lightbox-backdrop")
         .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(0.82 * motion::backdrop_alpha(enter_progress)))
-        .on_press(|s: &mut DesktopApp| s.image_lightbox = None)
+        .on_press(DesktopApp::close_lightbox)
         .child(col().w_full().h_full().child(header).child(el().grow(1.0).w_full().center().child(card)))
 }
 

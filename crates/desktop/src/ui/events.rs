@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use protocol::McpConnectionState;
-use rune::{Key, KeyEvent, Tx, Waker};
+use rune::{Key, KeyEvent, Tx, Waker, WindowEvent};
 
 use crate::bridge::Bridge;
 use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
@@ -169,6 +169,12 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         dispatch::ensure_data_loaded(app);
         changed = true;
     }
+    if app.images_deferred_while_minimized && !app.is_window_minimized() {
+        app.images_deferred_while_minimized = false;
+        dispatch::ensure_data_loaded(app);
+        changed = true;
+    }
+    app.sync_math_awake();
 
     update_conversation_scroll(app, tx, now);
     // A newly opened changes tab may still be waiting for its file list.
@@ -357,7 +363,8 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
 pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        if app.image_lightbox.take().is_some() {
+        if app.image_lightbox.is_some() {
+            app.close_lightbox();
             return true;
         }
         if app.settings.protocol_picker_open {
@@ -417,5 +424,114 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         dispatch::resync_all(app);
         return true;
     }
+    false
+}
+
+pub fn on_window_event(app: &mut DesktopApp, ev: &WindowEvent, _tx: &mut Tx) -> bool {
+    match ev {
+        WindowEvent::Resized { width: 0, height: 0 } | WindowEvent::Occluded(true) => {
+            app.window_minimized = true;
+        }
+        WindowEvent::Resized { width, height } if *width > 0 && *height > 0 => {
+            app.window_minimized = false;
+            if app.images_deferred_while_minimized && !app.is_window_minimized() {
+                app.images_deferred_while_minimized = false;
+                dispatch::ensure_data_loaded(app);
+            }
+        }
+        WindowEvent::Occluded(false) | WindowEvent::Focused(true) => {
+            app.window_minimized = false;
+            if app.images_deferred_while_minimized && !app.is_window_minimized() {
+                app.images_deferred_while_minimized = false;
+                dispatch::ensure_data_loaded(app);
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
+    let active_changes_cwd = (!app.store.file_panel_hidden)
+        .then(|| app.store.file_tabs.active_tab())
+        .flatten()
+        .and_then(|tab| match tab {
+            crate::state::workspace::FileTab::Changes { cwd, .. } => Some(cwd.clone()),
+            crate::state::workspace::FileTab::File { .. } => None,
+        });
+    let protected_diff_paths: std::collections::BTreeSet<String> = if active_changes_cwd.is_some() {
+        app.file_panel
+            .expanded_diff_files
+            .iter()
+            .map(|p| crate::state::workspace::normalize_path(p))
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let evicted_diffs =
+        app.store
+            .trim_cold_caches(active_changes_cwd.as_deref(), &protected_diff_paths, aggressive);
+    let kept_ws_key = active_changes_cwd
+        .as_deref()
+        .or_else(|| app.store.active_workspace())
+        .map(crate::state::workspace::workspace_key);
+    app.expanded_diff_files_by_ws.retain(|ws, _| Some(ws.as_str()) == kept_ws_key.as_deref());
+    if !evicted_diffs.is_empty() {
+        let evicted_set: std::collections::BTreeSet<&str> =
+            evicted_diffs.iter().map(String::as_str).collect();
+        app.file_panel
+            .expanded_diff_files
+            .retain(|p| !evicted_set.contains(crate::state::workspace::normalize_path(p).as_str()));
+        if let Some(ws_key) = kept_ws_key
+            && let Some(set) = app.expanded_diff_files_by_ws.get_mut(&ws_key)
+        {
+            set.retain(|p| !evicted_set.contains(crate::state::workspace::normalize_path(p).as_str()));
+        }
+    }
+    let active_draft_hashes: std::collections::BTreeSet<u64> = app
+        .store
+        .input_draft()
+        .images
+        .iter()
+        .map(|img| super::image_content_hash(&img.data_url))
+        .collect();
+    let active_session = app.store.active_session_id().map(str::to_owned);
+    let active_lightbox = app.image_lightbox.as_ref().map(|lb| lb.key.clone());
+    app.images.trim_cold(
+        active_session.as_deref(),
+        &active_draft_hashes,
+        active_lightbox.as_ref(),
+        aggressive,
+    );
+    if app.is_window_minimized() {
+        if app.images.evict_needs_reload(&mut app.composer, &mut app.image_lightbox)
+            || !app.store.reload_image_queue.is_empty()
+        {
+            app.images_deferred_while_minimized = true;
+        }
+        app.store.reload_image_queue.clear();
+    }
+    if !app.may_have_math() && !app.math_resting {
+        app.math.rest();
+        app.math_resting = true;
+    }
+    if let Some(bridge) = app.bridge.as_ref() {
+        bridge.trim_memory(aggressive);
+    }
+}
+
+pub fn on_active_trim(app: &mut DesktopApp, _tx: &mut Tx) -> bool {
+    let active_draft = app.store.draft_key().map(str::to_owned);
+    app.store.drafts.evict_clean_inactive(active_draft.as_deref());
+    false
+}
+
+pub fn on_rest(app: &mut DesktopApp, _tx: &mut Tx) -> bool {
+    trim_app_caches(app, false);
+    false
+}
+
+pub fn on_memory_warning(app: &mut DesktopApp, _tx: &mut Tx) -> bool {
+    trim_app_caches(app, true);
     false
 }

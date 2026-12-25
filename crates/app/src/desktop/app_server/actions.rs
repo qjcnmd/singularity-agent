@@ -25,6 +25,24 @@ impl AppServer {
         blocking(move || store.image_data(&id, &image_id)).await.map_err(storage_error)
     }
 
+    pub async fn image_bytes(&self, session_id: &str, image_id: &str) -> Result<Vec<u8>, RpcError> {
+        let id = session_id.to_owned();
+        let conversation = self
+            .request(move |actor, reply| {
+                let _ = reply.send(actor.cached(&id));
+            })
+            .await?;
+        if let Some(conversation) = &conversation
+            && let Some(bytes) = conversation.pending_image_bytes(image_id)
+        {
+            return Ok(bytes.to_vec());
+        }
+        let store = self.inner.store.clone();
+        let id = session_id.to_owned();
+        let image_id = image_id.to_owned();
+        blocking(move || store.image_bytes(&id, &image_id)).await.map_err(storage_error)
+    }
+
     pub async fn submit(&self, params: protocol::SessionTextParams) -> Result<(), RpcError> {
         let conversation =
             self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
@@ -178,6 +196,11 @@ impl AppServer {
     ) -> Result<Vec<protocol::SessionSearchHit>, RpcError> {
         let store = self.inner.store.clone();
         blocking(move || store.search(&query, workspace_root.as_deref()).map_err(storage_error)).await
+    }
+
+    pub async fn read_draft(&self, session_key: String) -> Result<Option<serde_json::Value>, RpcError> {
+        let store = self.inner.store.clone();
+        blocking(move || store.read_draft(&session_key).map_err(storage_error)).await
     }
 
     pub async fn save_draft(

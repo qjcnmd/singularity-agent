@@ -345,6 +345,20 @@ impl AppServer {
         };
     }
 
+    pub async fn trim_memory(&self, aggressive: bool) {
+        let focused = self.inner.hub.focused_session();
+        let _ = self
+            .request(move |actor, reply| {
+                actor.trim_idle(focused.as_deref(), aggressive);
+                let _ = reply.send(Ok(()));
+            })
+            .await;
+        if aggressive {
+            let store = self.inner.store.clone();
+            blocking(move || store.shrink_memory()).await;
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.cancel_requests();
         let _ = self.inner.registry.send(Command::Shutdown);

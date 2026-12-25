@@ -540,7 +540,14 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     empty_boot.revision += 5;
     empty_boot.workspaces.clear();
     empty_boot.sessions_by_workspace.clear();
-    store.apply_bridge_event(BridgeEvent::Bootstrap { result: Ok(empty_boot) }, None, now);
+    store.apply_bridge_event(
+        BridgeEvent::Bootstrap {
+            result: Ok(empty_boot),
+            draft_keys: Vec::new(),
+        },
+        None,
+        now,
+    );
     assert_eq!(store.latest_read_id, None);
     assert_eq!(store.active_session_id(), None);
 
@@ -829,4 +836,153 @@ fn model_selection_prefers_pending_selection_while_running() {
     read.runtime.pending_selection = Some(queued.clone());
     store.apply_session_read_ok(read);
     assert_eq!(store.model_selection().as_ref(), Some(&queued));
+}
+
+#[test]
+fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
+    let now = Instant::now();
+    let mut store = DraftStore::default();
+    let active_draft = Draft {
+        text: "active".into(),
+        ..Draft::default()
+    };
+    let cold_draft = Draft { text: "cold".into(), ..Draft::default() };
+    store.hydrate_lazy(
+        BTreeMap::from([("s1".into(), active_draft.to_json())]),
+        vec!["s1".into(), "s2".into()],
+    );
+    assert!(!store.needs_load("s1"));
+    assert!(store.needs_load("s2"));
+
+    store.mark_loading("s2".into());
+    assert!(!store.needs_load("s2"));
+    assert!(store.apply_loaded("s2", Some(cold_draft.to_json())));
+    assert_eq!(store.get("s2").text, "cold");
+    // Clean inactive s2 is evicted back to persisted_keys; active s1 stays in RAM.
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
+    assert!(!store.get("s2").is_non_empty());
+    assert!(store.needs_load("s2"));
+
+    // User edit beats a late disk load and protects the draft from eviction until confirmed saved.
+    store.mark_loading("s2".into());
+    store.set(
+        "s2",
+        Draft {
+            text: "user-edit".into(),
+            ..Draft::default()
+        },
+        now,
+    );
+    assert!(!store.apply_loaded("s2", Some(cold_draft.to_json())));
+    assert_eq!(store.get("s2").text, "user-edit");
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+
+    let writes = store.take_due(now + Duration::from_millis(250));
+    let DraftWrite::Save { seq, .. } = &writes[0] else {
+        panic!("expected DraftWrite::Save");
+    };
+    // Unconfirmed save still protects s2 from eviction.
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.mark_saved("s2", *seq, true);
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
+    assert!(store.needs_load("s2"));
+
+    // Failed disk read must not leave key stuck in an infinite retry loop.
+    store.mark_loading("s2".into());
+    store.mark_load_failed("s2");
+    assert!(!store.needs_load("s2"));
+}
+
+#[test]
+fn timeline_borrows_completed_items_and_tracks_math_presence() {
+    let make_turn = |text: &str| {
+        Arc::new(ThreadTurn {
+            started_at: "2026-12-20T08:00:00Z".into(),
+            finished_at: Some("2026-12-20T08:00:01Z".into()),
+            turn_id: "t-math".into(),
+            status: TurnStatus::Completed,
+            error: None,
+            stats: None,
+            items: vec![HistoryItem::Message {
+                id: "m1".into(),
+                status: TurnStatus::Completed,
+                role: HistoryMessageRole::Assistant,
+                text: text.into(),
+                branch: None,
+                at: None,
+                stats: None,
+                images: Vec::new(),
+                files: Vec::new(),
+                annotations: Vec::new(),
+                skills: Vec::new(),
+            }],
+        })
+    };
+    let mut store = AppStore::new(false, 1280.0);
+    seed_test_store(&mut store);
+    store.sync.session.as_mut().unwrap().facts = vec![make_turn("plain reply")];
+    store.refresh_timeline_cache();
+    assert!(!store.timeline_summary().has_math);
+    match &store.active_timeline()[0].item {
+        TimelineItem::History(item) => {
+            assert!(matches!(item, timeline::SharedHistoryItem::Borrowed { .. }));
+        }
+        other => panic!("expected borrowed History item, got {other:?}"),
+    }
+
+    store.sync.session.as_mut().unwrap().facts = vec![make_turn("formula $x^2 + y^2 = z^2$")];
+    store.refresh_timeline_cache();
+    assert!(store.timeline_summary().has_math);
+
+    // Streaming delta that introduces math must invalidate cached has_math = false.
+    let mut stream_store = AppStore::new(false, 1280.0);
+    seed_test_store(&mut stream_store);
+    let r = stream_store.sync.revision;
+    stream_store.apply_stream_frame(StreamEnvelope {
+        revision: r + 1,
+        event: StreamEvent::TurnEvent {
+            session_id: TEST_SESSION_ID.into(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t-stream".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TurnStarted {
+                    started_at: "2026-12-20T09:00:00Z".into(),
+                },
+            }),
+        },
+    });
+    stream_store.apply_stream_frame(StreamEnvelope {
+        revision: r + 2,
+        event: StreamEvent::TurnEvent {
+            session_id: TEST_SESSION_ID.into(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t-stream".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TextDelta {
+                    item_id: "m-stream".into(),
+                    thinking: false,
+                    delta: "hello ".into(),
+                },
+            }),
+        },
+    });
+    assert!(stream_store.flush_pending_delta());
+    assert!(!stream_store.timeline_summary().has_math);
+    stream_store.apply_stream_frame(StreamEnvelope {
+        revision: r + 3,
+        event: StreamEvent::TurnEvent {
+            session_id: TEST_SESSION_ID.into(),
+            payload: Box::new(TurnEventEnvelope {
+                turn_id: Some("t-stream".into()),
+                phase: SessionPhase::Running,
+                event: TurnEvent::TextDelta {
+                    item_id: "m-stream".into(),
+                    thinking: false,
+                    delta: "$a + b$".into(),
+                },
+            }),
+        },
+    });
+    assert!(stream_store.flush_pending_delta());
+    assert!(stream_store.timeline_summary().has_math);
 }

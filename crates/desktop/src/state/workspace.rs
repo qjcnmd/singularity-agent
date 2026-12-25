@@ -6,6 +6,13 @@ use protocol::{ChangedFile, SessionFileDiffResult, ThreadSummary};
 use crate::state::copy::{CHANGED_FILES_TAB_TITLE, NEW_TASK_TITLE};
 
 const MAX_DIFF_CACHE_ENTRIES: usize = 80;
+const MAX_DIFF_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const TRIM_DIFF_CACHE_BYTES_REST: usize = 2 * 1024 * 1024;
+const TRIM_DIFF_CACHE_BYTES_WARNING: usize = 512 * 1024;
+
+fn diff_entry_bytes(key: &str, diff: &SessionFileDiffResult) -> usize {
+    key.len() + diff.path.len() + diff.output.len()
+}
 
 pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
@@ -417,6 +424,7 @@ pub struct WorkspaceChangesCache {
     latest_diff_seq: BTreeMap<String, u64>,
     diffs: BTreeMap<String, SessionFileDiffResult>,
     diffs_order: RefCell<Vec<String>>,
+    diffs_bytes: usize,
 }
 
 impl WorkspaceChangesCache {
@@ -436,6 +444,7 @@ impl WorkspaceChangesCache {
                 self.latest_diff_seq.clear();
                 self.diffs.clear();
                 self.diffs_order.borrow_mut().clear();
+                self.diffs_bytes = 0;
             }
             Some(root) => {
                 let ws_key = workspace_key(root);
@@ -445,6 +454,7 @@ impl WorkspaceChangesCache {
                 self.pending_files.remove(&ws_key);
                 self.latest_diff_seq.retain(|k, _| !k.starts_with(&prefix));
                 remove_prefixed(&mut self.diffs, &mut self.diffs_order.borrow_mut(), &prefix);
+                self.recompute_diff_bytes();
             }
         }
     }
@@ -488,14 +498,88 @@ impl WorkspaceChangesCache {
             return false;
         }
         self.latest_diff_seq.insert(key.clone(), seq);
-        insert_bounded(
-            &mut self.diffs,
-            &mut self.diffs_order.borrow_mut(),
-            key,
-            diff,
-            MAX_DIFF_CACHE_ENTRIES,
-        );
+        let added = diff_entry_bytes(&key, &diff);
+        if let Some(prev) = self.diffs.get(&key) {
+            self.diffs_bytes = self.diffs_bytes.saturating_sub(diff_entry_bytes(&key, prev));
+        }
+        self.diffs_bytes = self.diffs_bytes.saturating_add(added);
+        {
+            let mut order = self.diffs_order.borrow_mut();
+            if let Some(pos) = order.iter().position(|k| k == &key) {
+                order.remove(pos);
+            }
+            order.push(key.clone());
+            self.diffs.insert(key.clone(), diff);
+            while self.diffs.len() > MAX_DIFF_CACHE_ENTRIES {
+                let oldest = order.remove(0);
+                if let Some(removed) = self.diffs.remove(&oldest) {
+                    self.diffs_bytes = self.diffs_bytes.saturating_sub(diff_entry_bytes(&oldest, &removed));
+                }
+            }
+        }
+        self.evict_diffs_to_budget(MAX_DIFF_CACHE_BYTES, Some(&key));
         true
+    }
+
+    pub fn trim_cold(
+        &mut self,
+        active_ws: Option<&str>,
+        protected_paths: &BTreeSet<String>,
+        aggressive: bool,
+    ) -> Vec<String> {
+        let active_prefix = active_ws.map(|ws| format!("{}\0", workspace_key(ws)));
+        {
+            let mut order = self.diffs_order.borrow_mut();
+            self.diffs.retain(|k, _| active_prefix.as_deref().is_some_and(|p| k.starts_with(p)));
+            order.retain(|k| self.diffs.contains_key(k));
+        }
+        self.recompute_diff_bytes();
+        let budget = if aggressive {
+            TRIM_DIFF_CACHE_BYTES_WARNING
+        } else {
+            TRIM_DIFF_CACHE_BYTES_REST
+        };
+        let is_protected = |k: &str| {
+            active_prefix
+                .as_deref()
+                .and_then(|p| k.strip_prefix(p))
+                .is_some_and(|path| protected_paths.contains(path))
+        };
+        let mut evicted = Vec::new();
+        let mut order = self.diffs_order.borrow_mut();
+        while self.diffs_bytes > budget && !self.diffs.is_empty() {
+            let pos = order.iter().position(|k| !is_protected(k)).or_else(|| aggressive.then_some(0));
+            let Some(pos) = pos else {
+                break;
+            };
+            let oldest = order.remove(pos);
+            if let Some(removed) = self.diffs.remove(&oldest) {
+                self.diffs_bytes = self.diffs_bytes.saturating_sub(diff_entry_bytes(&oldest, &removed));
+                if let Some(prefix) = active_prefix.as_deref()
+                    && let Some(path) = oldest.strip_prefix(prefix)
+                {
+                    evicted.push(path.to_owned());
+                }
+            }
+        }
+        evicted
+    }
+
+    fn recompute_diff_bytes(&mut self) {
+        self.diffs_bytes = self.diffs.iter().map(|(k, v)| diff_entry_bytes(k, v)).sum();
+    }
+
+    fn evict_diffs_to_budget(&mut self, max_bytes: usize, keep_key: Option<&str>) {
+        let mut order = self.diffs_order.borrow_mut();
+        while self.diffs_bytes > max_bytes && self.diffs.len() > usize::from(keep_key.is_some()) {
+            let Some(pos) = order.iter().position(|k| keep_key != Some(k.as_str())) else {
+                break;
+            };
+            let oldest = order.remove(pos);
+            if let Some(removed) = self.diffs.remove(&oldest) {
+                self.diffs_bytes = self.diffs_bytes.saturating_sub(diff_entry_bytes(&oldest, &removed));
+            }
+        }
     }
 
     pub fn latest_changed_files(&self, workspace_root: &str) -> Option<&[ChangedFile]> {
@@ -523,23 +607,6 @@ fn touch_lru(order: &mut Vec<String>, key: &str) {
         let item = order.remove(pos);
         order.push(item);
     }
-}
-
-fn insert_bounded<V>(
-    map: &mut BTreeMap<String, V>,
-    order: &mut Vec<String>,
-    key: String,
-    value: V,
-    limit: usize,
-) {
-    if let Some(pos) = order.iter().position(|k| k == &key) {
-        order.remove(pos);
-    } else if map.len() >= limit && !order.is_empty() {
-        let oldest = order.remove(0);
-        map.remove(&oldest);
-    }
-    order.push(key.clone());
-    map.insert(key, value);
 }
 
 fn remove_prefixed<V>(map: &mut BTreeMap<String, V>, order: &mut Vec<String>, prefix: &str) {

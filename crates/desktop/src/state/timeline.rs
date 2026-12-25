@@ -18,6 +18,7 @@ pub struct TimelineSummary {
     pub todos: Vec<super::todos::TodoItem>,
     pub completed_mutations: usize,
     pub has_message_images: bool,
+    pub has_math: bool,
 }
 
 impl super::AppStore {
@@ -44,7 +45,15 @@ impl TimelineSummary {
                 {
                     summary.completed_mutations += 1;
                 }
-                HistoryItem::Message { images, .. } => summary.has_message_images |= !images.is_empty(),
+                HistoryItem::Message { images, text, .. } => {
+                    summary.has_message_images |= !images.is_empty();
+                    if !summary.has_math {
+                        summary.has_math = rune_kit::math::may_have_math(text);
+                    }
+                }
+                HistoryItem::Compaction { summary: text, .. } if !summary.has_math => {
+                    summary.has_math = rune_kit::math::may_have_math(text);
+                }
                 _ => {}
             }
         }
@@ -71,9 +80,91 @@ pub enum TerminalStatus {
     Interrupted,
 }
 
+#[derive(Debug, Clone)]
+pub enum SharedHistoryItem {
+    Borrowed {
+        turn: Arc<ThreadTurn>,
+        index: usize,
+        hide_end_time: bool,
+    },
+    Owned {
+        item: Box<HistoryItem>,
+        hide_end_time: bool,
+    },
+}
+
+impl SharedHistoryItem {
+    pub fn borrowed(turn: &Arc<ThreadTurn>, index: usize) -> Self {
+        Self::Borrowed {
+            turn: Arc::clone(turn),
+            index,
+            hide_end_time: false,
+        }
+    }
+
+    pub fn owned(item: HistoryItem) -> Self {
+        Self::Owned {
+            item: Box::new(item),
+            hide_end_time: false,
+        }
+    }
+
+    pub fn hides_end_time(&self) -> bool {
+        match self {
+            Self::Borrowed { hide_end_time, .. } | Self::Owned { hide_end_time, .. } => *hide_end_time,
+        }
+    }
+
+    pub fn set_hide_end_time(&mut self, hide: bool) {
+        match self {
+            Self::Borrowed { hide_end_time, .. } | Self::Owned { hide_end_time, .. } => {
+                *hide_end_time = hide;
+            }
+        }
+    }
+
+    pub fn make_mut(&mut self) -> &mut HistoryItem {
+        if let Self::Borrowed { turn, index, hide_end_time } = self {
+            let owned = turn.items[*index].clone();
+            let hide = *hide_end_time;
+            *self = Self::Owned {
+                item: Box::new(owned),
+                hide_end_time: hide,
+            };
+        }
+        match self {
+            Self::Owned { item, .. } => item,
+            Self::Borrowed { .. } => unreachable!("converted to Owned above"),
+        }
+    }
+}
+
+impl std::ops::Deref for SharedHistoryItem {
+    type Target = HistoryItem;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed { turn, index, .. } => &turn.items[*index],
+            Self::Owned { item, .. } => item,
+        }
+    }
+}
+
+impl AsRef<HistoryItem> for SharedHistoryItem {
+    fn as_ref(&self) -> &HistoryItem {
+        self
+    }
+}
+
+impl PartialEq for SharedHistoryItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.hides_end_time() == other.hides_end_time() && self.as_ref() == other.as_ref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityRowItem {
-    History(Box<HistoryItem>),
+    History(SharedHistoryItem),
     Terminal {
         status: TerminalStatus,
         text: String,
@@ -90,7 +181,7 @@ pub struct ActivityRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineItem {
-    History(Box<HistoryItem>),
+    History(SharedHistoryItem),
     ActivityGroup { rows: Vec<ActivityRow> },
     TurnChanges { edits: Vec<TurnFileEdit> },
     Stats { at: String },
@@ -104,7 +195,7 @@ pub struct TimelineRow {
 }
 
 enum RawContent {
-    History(Box<HistoryItem>),
+    History(SharedHistoryItem),
     Terminal {
         status: TerminalStatus,
         text: String,
@@ -275,12 +366,12 @@ pub(super) fn continuing_item<'a>(
                 ..
             },
             HistoryItem::Thinking { text, .. },
-        ) if text.len() == original.len() => Some(cached),
+        ) if text.len() == original.len() => Some(cached.make_mut()),
         (
             TurnEvent::ToolOutput { .. },
             HistoryItem::Tool { status: ToolStatus::Running, .. },
             HistoryItem::Tool { .. },
-        ) => Some(cached),
+        ) => Some(cached.make_mut()),
         _ => None,
     }
 }
@@ -336,7 +427,7 @@ pub fn build_timeline(
             raw.push(RawTimelineRow {
                 key: format!("user:{}", message.item_id),
                 stable: false,
-                item: RawContent::History(Box::new(HistoryItem::Message {
+                item: RawContent::History(SharedHistoryItem::owned(HistoryItem::Message {
                     id: message.item_id.clone(),
                     status: TurnStatus::Completed,
                     role: HistoryMessageRole::User,
@@ -357,15 +448,15 @@ pub fn build_timeline(
 }
 
 fn turn_rows(
-    turn: &ThreadTurn,
+    turn: &Arc<ThreadTurn>,
     failure_from_runtime: bool,
     preparing: Option<&protocol::ToolPreparation>,
 ) -> Vec<RawTimelineRow> {
-    let mut items: Vec<HistoryItem> = Vec::new();
+    let mut items: Vec<SharedHistoryItem> = Vec::with_capacity(turn.items.len());
     let mut turn_edits: Vec<TurnFileEdit> = Vec::new();
     let mut prev_was_thinking = false;
 
-    for item in &turn.items {
+    for (idx, item) in turn.items.iter().enumerate() {
         if turn.status != TurnStatus::Running
             && let Some(edit) = extract_tool_edit(item)
         {
@@ -374,8 +465,9 @@ fn turn_rows(
         let is_thinking = matches!(item, HistoryItem::Thinking { .. });
         if is_thinking
             && prev_was_thinking
-            && let Some(HistoryItem::Thinking { status: prev_status, text: prev_text, .. }) = items.last_mut()
+            && let Some(prev_shared) = items.last_mut()
             && let HistoryItem::Thinking { status, text, .. } = item
+            && let HistoryItem::Thinking { status: prev_status, text: prev_text, .. } = prev_shared.make_mut()
         {
             *prev_status = *status;
             if !prev_text.is_empty() && !text.is_empty() {
@@ -402,22 +494,23 @@ fn turn_rows(
         {
             continue;
         }
-        items.push(item.clone());
+        items.push(SharedHistoryItem::borrowed(turn, idx));
     }
 
     let has_turn_changes = !turn_edits.is_empty();
     let last_step_index = items.iter().rposition(|item| {
-        !matches!(item, HistoryItem::Compaction { .. } | HistoryItem::CompactionResult { .. })
+        !matches!(item.as_ref(), HistoryItem::Compaction { .. } | HistoryItem::CompactionResult { .. })
     });
-    let last_assistant = last_step_index.and_then(|idx| items.get(idx)).and_then(|item| match item {
-        HistoryItem::Message {
-            role: HistoryMessageRole::Assistant,
-            at,
-            stats,
-            ..
-        } => Some((at.as_deref(), stats.as_ref())),
-        _ => None,
-    });
+    let last_assistant =
+        last_step_index.and_then(|idx| items.get(idx)).and_then(|item| match item.as_ref() {
+            HistoryItem::Message {
+                role: HistoryMessageRole::Assistant,
+                at,
+                stats,
+                ..
+            } => Some((at.as_deref(), stats.as_ref())),
+            _ => None,
+        });
     let has_turn_stats =
         last_assistant.and_then(|(_, stats)| stats).is_some_and(SessionModelUsage::has_metrics)
             || turn.stats.as_ref().is_some_and(SessionModelUsage::has_metrics);
@@ -436,7 +529,7 @@ fn turn_rows(
 
     let working = items.iter().any(|item| {
         matches!(
-            item,
+            item.as_ref(),
             HistoryItem::Message { status: TurnStatus::Running, .. }
                 | HistoryItem::Thinking { status: TurnStatus::Running, .. }
                 | HistoryItem::CompactionResult { status: TurnStatus::Running, .. }
@@ -451,40 +544,34 @@ fn turn_rows(
     let mut result = Vec::with_capacity(total_items + 2);
     for (i, mut item) in items.into_iter().enumerate() {
         if (i + 1 < total_items || preparing.is_some())
-            && let HistoryItem::Thinking { status: s @ TurnStatus::Running, .. } = &mut item
+            && matches!(item.as_ref(), HistoryItem::Thinking { status: TurnStatus::Running, .. })
+            && let HistoryItem::Thinking { status: s @ TurnStatus::Running, .. } = item.make_mut()
         {
             *s = TurnStatus::Completed;
         }
         let strip_end_time = last_step_index.is_some_and(|last| i < last) || has_turn_changes;
-        let stable = match &item {
+        let stable = match item.as_ref() {
             HistoryItem::Message { status, .. }
             | HistoryItem::Thinking { status, .. }
             | HistoryItem::CompactionResult { status, .. } => *status != TurnStatus::Running,
             HistoryItem::Tool { .. } | HistoryItem::Compaction { .. } => true,
         };
-        let key = match &item {
+        let key = match item.as_ref() {
             HistoryItem::Compaction { id, .. } | HistoryItem::CompactionResult { id, .. } => {
                 format!("compaction:{id}")
             }
             HistoryItem::Message { id, role: HistoryMessageRole::User, .. } => format!("user:{id}"),
             other => format!("content:{}:{}", turn.turn_id, other.id()),
         };
-        if let HistoryItem::Message {
-            role: HistoryMessageRole::Assistant,
-            stats,
-            at,
-            ..
-        } = &mut item
+        if matches!(item.as_ref(), HistoryItem::Message { role: HistoryMessageRole::Assistant, .. })
+            && strip_end_time
         {
-            *stats = None;
-            if strip_end_time {
-                *at = None;
-            }
+            item.set_hide_end_time(true);
         }
         result.push(RawTimelineRow {
             key,
             stable,
-            item: RawContent::History(Box::new(item)),
+            item: RawContent::History(item),
         });
     }
 

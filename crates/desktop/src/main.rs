@@ -6,8 +6,8 @@
 use app_core::identity::APP_NAME;
 use desktop::state::prefs::ThemeMode;
 use desktop::ui::{
-    DEFAULT_WIN_HEIGHT, DEFAULT_WIN_WIDTH, DesktopApp, MIN_WIN_HEIGHT, MIN_WIN_WIDTH, on_key, poll,
-    root_view, setup,
+    DEFAULT_WIN_HEIGHT, DEFAULT_WIN_WIDTH, DesktopApp, MIN_WIN_HEIGHT, MIN_WIN_WIDTH, on_active_trim, on_key,
+    on_memory_warning, on_rest, on_window_event, poll, root_view, setup,
 };
 use rune::{App, AppSpec, PrewarmEffects, Tx};
 
@@ -47,7 +47,7 @@ fn main() {
     #[cfg(not(windows))]
     let _ = rune::set_app_icon(include_bytes!("../resources/icon.png"));
 
-    App::new(AppSpec {
+    let app = App::new(AppSpec {
         min_size: Some((MIN_WIN_WIDTH, MIN_WIN_HEIGHT)),
         families: (SANS_STACK, MONO_STACK),
         scenes: &[
@@ -82,7 +82,14 @@ fn main() {
     })
     .titlebar(rune::Titlebar::new(desktop::theme::TITLEBAR_HEIGHT))
     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION)
+    .release_gpu_when_minimized(std::time::Duration::from_secs(60))
+    .on_window_event(on_window_event)
+    .on_active_trim(on_active_trim)
+    .on_rest(on_rest)
+    .on_memory_warning(on_memory_warning)
     .on_close(on_close)
-    .on_quit(on_quit)
-    .run();
+    .on_quit(on_quit);
+    let handle = app.handle();
+    desktop::ui::set_window_minimized_probe(move || handle.is_minimized() == Some(true));
+    app.run();
 }

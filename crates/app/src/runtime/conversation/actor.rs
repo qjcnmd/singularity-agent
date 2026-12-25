@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agent::agent::{SessionHandles, SteeringInboxHandle};
 use agent::session::SessionMetadata;
@@ -80,16 +80,22 @@ pub(super) struct SessionActor {
     writing: bool,
     deferred: VecDeque<SessionCommand>,
     evictable: Arc<AtomicBool>,
+    retained_bytes: Arc<AtomicUsize>,
     pub(super) lifecycle: LifecyclePhase,
 }
 
 impl SessionActor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal actor constructor wiring explicit handles"
+    )]
     pub(super) fn new(
         thread_id: String,
         hub: Arc<StreamHub>,
         resources: Arc<ConversationResources>,
         mailbox: Mailbox,
         evictable: Arc<AtomicBool>,
+        retained_bytes: Arc<AtomicUsize>,
         state: ConversationState,
         view: ConversationView,
     ) -> Self {
@@ -103,6 +109,7 @@ impl SessionActor {
             workers: JoinSet::new(),
             worker_kinds: HashMap::new(),
             evictable,
+            retained_bytes,
             writing: false,
             deferred: VecDeque::new(),
             lifecycle: LifecyclePhase::Active,
@@ -153,8 +160,12 @@ impl SessionActor {
     }
 
     fn refresh_evictable(&self) {
+        let can_evict = self.lifecycle.is_active() && !self.has_work();
+        if can_evict {
+            self.retained_bytes.store(self.view.estimated_bytes(), Ordering::Release);
+        }
         // Failure is transient status, not work: it must not pin a session past the LRU cap.
-        self.evictable.store(self.lifecycle.is_active() && !self.has_work(), Ordering::Release);
+        self.evictable.store(can_evict, Ordering::Release);
     }
 
     fn advance_idle_work(&mut self) {

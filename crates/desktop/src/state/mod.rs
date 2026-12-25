@@ -53,7 +53,6 @@ pub use pending::{
 };
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
-const MAX_SESSION_IMAGE_ENTRIES: usize = 32;
 const MAX_REMOVED_WS_SNAPSHOTS: usize = 16;
 
 static LOCAL_UTC_OFFSET: OnceLock<time::UtcOffset> = OnceLock::new();
@@ -148,11 +147,8 @@ pub struct AppStore {
     pub search_results: Vec<SessionSearchHit>,
     pub search_query: String,
     pub open_documents: BTreeMap<(String, String), TextDocument>,
-    pub session_images: BTreeMap<(String, String), String>,
-    session_images_order: Vec<(String, String)>,
-    pub failed_session_images: BTreeSet<(String, String)>,
-    pub pending_session_image_reads: BTreeSet<(String, String)>,
     pub decoded_image_queue: Vec<DecodedImageEvent>,
+    pub reload_image_queue: Vec<crate::bridge::ImageDecodeKey>,
     pub changes_version_by_ws: BTreeMap<String, String>,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -180,32 +176,6 @@ pub struct AppStore {
 impl AppStore {
     pub fn selection_request(&self) -> u64 {
         self.selection_request
-    }
-
-    pub(crate) fn clear_failed_session_images(&mut self, session_id: &str) {
-        self.failed_session_images.retain(|(sid, _)| sid != session_id);
-    }
-
-    pub(crate) fn touch_session_image(&mut self, session_id: &str, image_id: &str) {
-        if let Some(pos) = self
-            .session_images_order
-            .iter()
-            .position(|(sid, iid)| sid == session_id && iid == image_id)
-        {
-            let entry = self.session_images_order.remove(pos);
-            self.session_images_order.push(entry);
-        }
-    }
-
-    pub(super) fn session_exists_in_bootstrap(&self, session_id: &str) -> bool {
-        let Some(bootstrap) = self.sync.bootstrap.as_ref() else {
-            return true;
-        };
-        bootstrap
-            .sessions_by_workspace
-            .values()
-            .flatten()
-            .any(|summary| summary.thread_id == session_id)
     }
 
     pub fn viewport_width(&self) -> f32 {
@@ -249,11 +219,8 @@ impl AppStore {
             search_results: Vec::new(),
             search_query: String::new(),
             open_documents: BTreeMap::new(),
-            session_images: BTreeMap::new(),
-            session_images_order: Vec::new(),
-            failed_session_images: BTreeSet::new(),
-            pending_session_image_reads: BTreeSet::new(),
             decoded_image_queue: Vec::new(),
+            reload_image_queue: Vec::new(),
             changes_version_by_ws: BTreeMap::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -593,8 +560,15 @@ impl AppStore {
             && let Some(current) = session.facts.last().and_then(|turn| turn.items.last())
         {
             match (cached, current) {
-                (HistoryItem::Message { text, .. }, HistoryItem::Message { text: source, .. })
-                | (HistoryItem::Thinking { text, .. }, HistoryItem::Thinking { text: source, .. }) => {
+                (HistoryItem::Message { text, .. }, HistoryItem::Message { text: source, .. }) => {
+                    text.push_str(&source[text.len()..]);
+                    if self.timeline_summary.get().is_some_and(|s| !s.has_math)
+                        && rune_kit::math::may_have_math(source)
+                    {
+                        self.timeline_summary.take();
+                    }
+                }
+                (HistoryItem::Thinking { text, .. }, HistoryItem::Thinking { text: source, .. }) => {
                     text.push_str(&source[text.len()..]);
                 }
                 (HistoryItem::Tool { result, .. }, HistoryItem::Tool { result: source, .. }) => {
@@ -664,12 +638,20 @@ impl AppStore {
         outcome.accepted
     }
 
-    pub fn apply_bootstrap_result(&mut self, mut bootstrap: protocol::AppBootstrap) {
+    pub fn apply_bootstrap_result(&mut self, bootstrap: protocol::AppBootstrap) {
+        self.apply_bootstrap_result_with_draft_keys(bootstrap, Vec::new());
+    }
+
+    pub fn apply_bootstrap_result_with_draft_keys(
+        &mut self,
+        mut bootstrap: protocol::AppBootstrap,
+        draft_keys: Vec<String>,
+    ) {
         let drafts = bootstrap.drafts.take();
         if !self.drafts.is_hydrated() {
             self.prefs =
                 PersistedView::load(bootstrap.ui_prefs.as_ref(), self.system_dark, self.viewport_width);
-            self.drafts.hydrate(drafts.unwrap_or_default());
+            self.drafts.hydrate_lazy(drafts.unwrap_or_default(), draft_keys);
         }
         let prev_phases: BTreeMap<String, SessionPhase> =
             self.sync.live_sessions.iter().map(|(id, live)| (id.clone(), live.phase)).collect();
@@ -788,5 +770,31 @@ impl AppStore {
     pub(super) fn next_focus_seq(&mut self) -> u64 {
         self.focus_seq += 1;
         self.focus_seq
+    }
+
+    pub fn trim_cold_caches(
+        &mut self,
+        keep_diff_ws: Option<&str>,
+        protected_diff_paths: &BTreeSet<String>,
+        aggressive: bool,
+    ) -> Vec<String> {
+        let active_draft = self.draft_key().map(str::to_owned);
+        self.drafts.evict_clean_inactive(active_draft.as_deref());
+        let active_ws = self.active_workspace().map(str::to_owned);
+        let diff_ws = keep_diff_ws.or(active_ws.as_deref());
+        let evicted = self.workspace_changes.trim_cold(diff_ws, protected_diff_paths, aggressive);
+        if aggressive {
+            let active_ws_key = active_ws.as_deref().map(workspace_key);
+            self.context_preview.retain(|k, _| active_ws_key.as_deref() == Some(k.as_str()));
+            self.instructions.retain(|k, _| k.is_none() || k.as_deref() == active_ws_key.as_deref());
+            self.skills.invalidate(None);
+            if self.queued_frames.is_empty() {
+                self.queued_frames.shrink_to_fit();
+            }
+            if self.decoded_image_queue.is_empty() {
+                self.decoded_image_queue.shrink_to_fit();
+            }
+        }
+        evicted
     }
 }

@@ -17,7 +17,7 @@ use protocol::{
 use rune::Waker;
 use serde_json::Value;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 pub use decode::{
@@ -29,6 +29,7 @@ use decode::{pick_directory_blocking, pick_files_blocking};
 pub const STREAM_QUEUE_CAPACITY: usize = 4096;
 pub const STREAM_CONTROL_RESERVE: usize = 1024;
 const STREAM_TELEMETRY_LIMIT: usize = STREAM_QUEUE_CAPACITY - STREAM_CONTROL_RESERVE;
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ImageDecodeKey {
@@ -43,6 +44,16 @@ pub enum BridgeEvent {
     Stream(StreamEnvelope),
     Bootstrap {
         result: Result<AppBootstrap, RpcError>,
+        draft_keys: Vec<String>,
+    },
+    DraftRead {
+        session_key: String,
+        result: Result<Option<Value>, RpcError>,
+    },
+    DraftSaved {
+        session_key: String,
+        seq: u64,
+        ok: bool,
     },
     WorkspaceAdded {
         root: String,
@@ -64,11 +75,6 @@ pub enum BridgeEvent {
     SessionContextInspected {
         request_id: u64,
         result: Result<(), RpcError>,
-    },
-    SessionImageRead {
-        session_id: String,
-        image_id: String,
-        result: Result<String, RpcError>,
     },
     SessionRenamed {
         session_id: String,
@@ -213,6 +219,7 @@ pub enum BridgeEvent {
         key: ImageDecodeKey,
         result: Result<(u32, u32, Vec<u8>), String>,
     },
+    ImageReloadRequested(ImageDecodeKey),
 }
 
 #[derive(Default)]
@@ -342,6 +349,7 @@ pub struct Bridge {
     server: Arc<app::EmbeddedServer>,
     pump: Mutex<Option<JoinHandle<()>>>,
     queue: BridgeQueue,
+    decode_permits: Arc<Semaphore>,
     shutting_down: AtomicBool,
     next_request_id: AtomicU64,
 }
@@ -383,6 +391,7 @@ impl Bridge {
             server,
             pump: Mutex::new(pump),
             queue,
+            decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES)),
             shutting_down: AtomicBool::new(false),
             next_request_id: AtomicU64::new(1),
         })
@@ -452,9 +461,26 @@ impl Bridge {
         request_id
     }
 
-    pub fn save_draft(&self, session_key: String, draft_json: Value) {
-        self.spawn_fire_and_forget(move |s| async move {
-            let _ = s.save_draft(session_key, draft_json).await;
+    pub fn bootstrap(&self) {
+        self.spawn_rpc(|s| async move {
+            match s.bootstrap_desktop().await {
+                Ok((bootstrap, draft_keys)) => BridgeEvent::Bootstrap { result: Ok(bootstrap), draft_keys },
+                Err(err) => BridgeEvent::Bootstrap { result: Err(err), draft_keys: Vec::new() },
+            }
+        });
+    }
+
+    pub fn read_draft(&self, session_key: String) {
+        self.spawn_rpc(move |s| async move {
+            let result = s.read_draft(session_key.clone()).await;
+            BridgeEvent::DraftRead { session_key, result }
+        });
+    }
+
+    pub fn save_draft(&self, session_key: String, seq: u64, draft_json: Value) {
+        self.spawn_rpc(move |s| async move {
+            let ok = s.save_draft(session_key.clone(), draft_json).await.is_ok();
+            BridgeEvent::DraftSaved { session_key, seq, ok }
         });
     }
 
@@ -470,8 +496,13 @@ impl Bridge {
         });
     }
 
+    pub fn trim_memory(&self, aggressive: bool) {
+        self.spawn_fire_and_forget(move |s| async move {
+            s.trim_memory(aggressive).await;
+        });
+    }
+
     rpc_methods! {
-        bootstrap() -> Bootstrap {} => |s| s.bootstrap();
         add_workspace(root: String) -> WorkspaceAdded { root } => |s| s.add_workspace(root.clone());
         remove_workspace(root: String) -> WorkspaceRemoved { root } => |s| s.remove_workspace(&root);
         start_session(params: SessionStartParams, selection_request: u64) -> SessionStarted { selection_request } => |s| s.start_session(params);
@@ -479,7 +510,6 @@ impl Bridge {
         rewind_session(params: SessionRewindParams, edit_seq: u64) where { session_id = params.session_id.clone(), message_id = params.message_id.clone() } -> SessionRewound { session_id, message_id, edit_seq } => |s| s.rewind_session(params);
         save_provider(provider: ProviderConfigurationInput, api_key: Option<String>) where { provider_id = provider.provider_id.clone() } -> ProviderSaved { provider_id } => |s| s.save_provider(provider, api_key);
         inspect_session_context(session_id: String, request_id: u64) -> SessionContextInspected { request_id } => |s| s.inspect_session_context(&session_id);
-        session_image_read(session_id: String, image_id: String) -> SessionImageRead { session_id, image_id } => |s| s.image_data(&session_id, &image_id);
         rename_session(session_id: String, name: String) -> SessionRenamed { session_id } => |s| s.rename_session(&session_id, &name);
         delete_session(session_id: String) -> SessionDeleted { session_id } => |s| s.delete_session(&session_id);
         answer_question(session_id: String, item_id: String, answers: Vec<UserQuestionAnswer>) -> QuestionAnswered { session_id, item_id } => |s| s.answer_question(&session_id, &item_id, answers);
@@ -554,12 +584,49 @@ impl Bridge {
             return;
         };
         let queue = self.queue.clone();
+        let permits = Arc::clone(&self.decode_permits);
         runtime.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
             let result = match decode_data_url_bytes(&data_url) {
+                Ok(bytes) => {
+                    drop(data_url);
+                    rune::decode_rgba_scaled(bytes, max_side, rune::ImageLimits::new())
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            };
+            queue.push_event(BridgeEvent::ImageDecoded { key, result });
+        });
+    }
+
+    pub fn decode_session_image_async(
+        &self,
+        key: ImageDecodeKey,
+        session_id: String,
+        image_id: String,
+        max_side: u32,
+    ) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let server = Arc::clone(&self.server);
+        let queue = self.queue.clone();
+        let permits = Arc::clone(&self.decode_permits);
+        runtime.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            let result = match server.image_bytes(&session_id, &image_id).await {
                 Ok(bytes) => rune::decode_rgba_scaled(bytes, max_side, rune::ImageLimits::new())
                     .await
                     .map_err(|e| e.to_string()),
-                Err(e) => Err(e),
+                Err(e) => Err(e.message),
             };
             queue.push_event(BridgeEvent::ImageDecoded { key, result });
         });

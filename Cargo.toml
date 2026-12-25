@@ -131,68 +131,46 @@ panic = "abort"
 
 [profile.dist]
 inherits = "release"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 
-[profile.dist.package.rmcp]
-opt-level = "s"
+# Keep hot frame-rendering, layout, text rasterization, and image decoding paths at opt-level = 2.
+[profile.dist.package.rune-render-core]
+opt-level = 2
 
-[profile.dist.package.rusqlite]
-opt-level = "s"
+[profile.dist.package.rune-render-fx]
+opt-level = 2
 
-[profile.dist.package.libsqlite3-sys]
-opt-level = "s"
+[profile.dist.package.rune-text-raster]
+opt-level = 2
 
-[profile.dist.package.reqwest]
-opt-level = "s"
+[profile.dist.package.rune-layout]
+opt-level = 2
 
-[profile.dist.package.rustls]
-opt-level = "s"
+[profile.dist.package.rune-gpu]
+opt-level = 2
 
-[profile.dist.package.hyper]
-opt-level = "s"
+[profile.dist.package.rune-paint]
+opt-level = 2
 
-[profile.dist.package.hyper-util]
-opt-level = "s"
+[profile.dist.package.rune-runtime-paint]
+opt-level = 2
 
-[profile.dist.package.rquickjs-core]
-opt-level = "s"
+[profile.dist.package.rune-shape]
+opt-level = 2
 
-[profile.dist.package.rquickjs-sys]
-opt-level = "s"
+[profile.dist.package.rune-vector]
+opt-level = 2
 
-[profile.dist.package.wasmi]
-opt-level = "s"
+[profile.dist.package.rune-codecs]
+opt-level = 2
 
-[profile.dist.package.wasmparser]
-opt-level = "s"
+[profile.dist.package.rune-jpeg]
+opt-level = 2
 
-[profile.dist.package.rune-highlights]
-opt-level = "s"
+[profile.dist.package.rune-webp]
+opt-level = 2
 
-[profile.dist.package.rune-headless]
-opt-level = "s"
-
-[profile.dist.package.rune-devtools]
-opt-level = "s"
-
-[profile.dist.package.rune-a11y]
-opt-level = "s"
-
-[profile.dist.package.rune-cpu-boot]
-opt-level = "s"
-
-[profile.dist.package.rune-wgsl]
-opt-level = "s"
-
-[profile.dist.package.rune-shell]
-opt-level = "s"
-
-[profile.dist.package.serde_json]
-opt-level = "s"
-
-[profile.dist.package.regex-automata]
-opt-level = "s"
-
-[profile.dist.package.regex-syntax]
-opt-level = "s"
+[profile.dist.package.rune-deflate]
+opt-level = 2

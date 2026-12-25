@@ -24,9 +24,9 @@ pub struct SessionStore {
 
 fn configure_connection(db: &Connection) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_millis(5000))?;
-    db.pragma_update(None, "cache_size", -65536i64)?;
+    db.pragma_update(None, "cache_size", -8192i64)?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
-    db.pragma_update(None, "mmap_size", 268_435_456i64)?;
+    db.pragma_update(None, "mmap_size", 16_777_216i64)?;
     db.set_prepared_statement_cache_capacity(64);
     Ok(())
 }
@@ -69,6 +69,11 @@ impl SessionStore {
             read_db: Arc::new(Mutex::new(read_db)),
             attachments: home.join("sessions"),
         })
+    }
+
+    pub fn shrink_memory(&self) {
+        let _ = self.lock().execute_batch("PRAGMA shrink_memory;");
+        let _ = self.lock_read().execute_batch("PRAGMA shrink_memory;");
     }
 
     pub fn create(
@@ -337,7 +342,7 @@ impl SessionStore {
         }
     }
 
-    pub fn image_data(&self, id: &str, image_id: &str) -> Result<String> {
+    fn saved_image(&self, id: &str, image_id: &str) -> Result<crate::image::SavedImage> {
         validate_id(id)?;
         let db = self.lock();
         let attachment = db
@@ -356,7 +361,15 @@ impl SessionStore {
         };
         drop(db);
         let directory = session_images_directory(&self.attachments, id);
-        Ok(crate::image::SavedImage { directory, attachment }.data_url()?)
+        Ok(crate::image::SavedImage { directory, attachment })
+    }
+
+    pub fn image_data(&self, id: &str, image_id: &str) -> Result<String> {
+        Ok(self.saved_image(id, image_id)?.data_url()?)
+    }
+
+    pub fn image_bytes(&self, id: &str, image_id: &str) -> Result<Vec<u8>> {
+        Ok(self.saved_image(id, image_id)?.read_bytes()?)
     }
 
     pub fn list_drafts(&self) -> Result<BTreeMap<String, Value>> {
@@ -371,6 +384,33 @@ impl SessionStore {
                 Ok((key, value?))
             })
             .collect()
+    }
+
+    pub fn list_draft_keys(&self) -> Result<Vec<String>> {
+        let db = self.lock();
+        let mut statement = db.prepare_cached("SELECT session_key FROM drafts")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn read_draft(&self, key: &str) -> Result<Option<Value>> {
+        let db = self.lock();
+        let raw = db
+            .prepare_cached("SELECT payload_json FROM drafts WHERE session_key = ?1")?
+            .query_row([key], |row| row.get::<_, String>(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                tracing::warn!(%error, key, "ignoring malformed persisted draft");
+                Ok(None)
+            }
+        }
     }
 
     pub fn save_draft(&self, key: &str, draft: &Value) -> Result<()> {

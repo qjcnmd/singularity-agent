@@ -49,6 +49,10 @@ impl SavedImage {
         load_image(&self.directory, &self.attachment)
     }
 
+    pub fn read_bytes(&self) -> std::io::Result<Vec<u8>> {
+        read_saved_bytes(&self.directory, &self.attachment)
+    }
+
     pub fn to_input_image(&self) -> Result<InputImage, String> {
         let bytes = read_saved_bytes(&self.directory, &self.attachment).map_err(|error| error.to_string())?;
         if bytes.len() > MAX_IMAGE_BYTES {
@@ -68,6 +72,10 @@ impl SavedImage {
 }
 
 impl InputImage {
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
     pub fn data_url(&self) -> String {
         data_url(&self.attachment.mime_type, &self.bytes)
     }
