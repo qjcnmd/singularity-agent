@@ -21,6 +21,7 @@ fn dummy_runtime(phase: SessionPhase) -> SessionRuntime {
             model: "demo".into(),
             reasoning: None,
         },
+        pending_selection: None,
         context_usage: None,
         model_usage: None,
         pending_question: None,

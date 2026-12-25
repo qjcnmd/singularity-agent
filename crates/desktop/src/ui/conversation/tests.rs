@@ -29,6 +29,7 @@ fn seed_session(store: &mut AppStore, pending_question: Option<PendingQuestion>)
                 model: "m1".into(),
                 reasoning: None,
             },
+            pending_selection: None,
             context_usage: None,
             model_usage: None,
             pending_question,

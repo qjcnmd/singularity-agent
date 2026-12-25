@@ -105,6 +105,8 @@ pub struct ModelSelection {
 pub struct SessionRuntime {
     pub phase: SessionPhase,
     pub selection: ModelSelection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_selection: Option<ModelSelection>,
     pub context_usage: Option<ContextUsage>,
     pub model_usage: Option<crate::SessionModelUsage>,
     pub pending_question: Option<crate::PendingQuestion>,

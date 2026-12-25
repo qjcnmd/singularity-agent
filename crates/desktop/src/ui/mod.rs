@@ -547,18 +547,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
         let catalog = app.model_catalog();
         let sel = app.current_selection();
-        let disabled = app.store.active_session_id().is_some_and(|_| {
-            app.store
-                .sync
-                .session
-                .as_ref()
-                .is_some_and(|s| s.runtime.phase != protocol::SessionPhase::Idle)
-        });
         let (opacity, dy, scale) = app.model_picker.popover_motion();
         let popover = model_picker_popover(
             catalog,
             sel.as_ref(),
-            disabled,
             sky,
             tokens,
             &app.model_picker,

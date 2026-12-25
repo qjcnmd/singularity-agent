@@ -467,14 +467,31 @@ pub(super) fn composer_toolbar<S: 'static>(
     let choice = selected_model(catalog, sel.as_ref());
     let model_lbl = choice.as_ref().map_or("选择模型", |c| c.model.model_id.as_str());
     let trig_off = store.active_workspace().is_none();
-    let model_icon_el =
-        choice.as_ref().and_then(|c| {
-            c.model.icon.as_deref().and_then(find_model_icon).map(|spec| {
-                render_model_icon(spec, 14.5, tokens.ink).opacity(if trig_off { 0.45 } else { 1.0 })
-            })
-        });
+    let trig_active = !trig_off && (model_picker_open || ui.model_trigger_hovered);
+    let label_color = if trig_off {
+        tokens.ink_faint.alpha(0.45)
+    } else if trig_active {
+        tokens.ink
+    } else {
+        tokens.ink_soft
+    };
+    let effort_color = if trig_off {
+        tokens.ink_faint.alpha(0.45)
+    } else if trig_active {
+        tokens.ink_soft
+    } else {
+        tokens.ink_faint
+    };
+    let model_icon_el = choice.as_ref().and_then(|c| {
+        c.model
+            .icon
+            .as_deref()
+            .and_then(find_model_icon)
+            .map(|spec| render_model_icon(spec, 14.5, label_color))
+    });
     let picker_act = on_action.clone();
     let picker_lay = on_action.clone();
+    let picker_hover = on_action.clone();
     let mut picker = row()
         .key("model-picker-trigger")
         .h(26.0)
@@ -484,12 +501,7 @@ pub(super) fn composer_toolbar<S: 'static>(
         .px(8.0)
         .gap(6.0)
         .radius(6.0)
-        .fill(if model_picker_open {
-            tokens.fill
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(if trig_off { Color::TRANSPARENT } else { tokens.fill })
+        .fill(Color::TRANSPARENT)
         .cursor(if trig_off {
             Cursor::Default
         } else {
@@ -500,6 +512,9 @@ pub(super) fn composer_toolbar<S: 'static>(
         .role("button")
         .label("切换模型与推理强度")
         .center_y()
+        .on_hover_change(move |s: &mut S, over, _tx| {
+            picker_hover(s, ComposerAction::HoverModelTrigger(over));
+        })
         .on_layout(move |s: &mut S, rect| {
             picker_lay(s, ComposerAction::ModelTriggerLayout(rect));
         })
@@ -509,23 +524,9 @@ pub(super) fn composer_toolbar<S: 'static>(
             }
         })
         .children(model_icon_el)
-        .child(
-            lbl(
-                model_lbl,
-                12.5,
-                400.0,
-                16.0,
-                if trig_off {
-                    tokens.ink_faint.alpha(0.45)
-                } else {
-                    tokens.ink
-                },
-            )
-            .truncate()
-            .min_w(0.0),
-        );
+        .child(lbl(model_lbl, 12.5, 400.0, 16.0, label_color).truncate().min_w(0.0));
     if let Some(eff) = choice.as_ref().and_then(|c| c.effort) {
-        picker = picker.child(lbl(eff, 12.5, 400.0, 16.0, tokens.ink_faint).shrink_by(0.0));
+        picker = picker.child(lbl(eff, 12.5, 400.0, 16.0, effort_color).shrink_by(0.0));
     }
 
     let (core_bg, core_icon) = match mode {

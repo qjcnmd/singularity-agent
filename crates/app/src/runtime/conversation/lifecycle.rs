@@ -69,6 +69,9 @@ impl SessionActor {
         if failure.is_some() {
             self.view.failure = failure;
         }
+        if !self.lifecycle.is_active() {
+            self.state.pending_model = None;
+        }
         self.state.turn = TurnLifecycle::Idle;
         self.view.sync_summary(summary_snapshot);
         let summary = self.view.summary.clone();
@@ -78,6 +81,7 @@ impl SessionActor {
             payload,
             summary,
         });
+        self.apply_pending_model();
         self.begin_pending_operation();
     }
 

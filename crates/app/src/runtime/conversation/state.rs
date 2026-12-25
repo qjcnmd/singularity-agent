@@ -7,8 +7,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::activity::Activity;
 
+pub(super) struct PendingModelSelection {
+    pub(super) selection: ModelSelection,
+    pub(super) context_window: u64,
+}
+
 pub(super) struct ConversationState {
     pub(super) model: ModelSelection,
+    pub(super) pending_model: Option<PendingModelSelection>,
     pub(super) turn: TurnLifecycle,
     pub(super) last_context_window: Option<u64>,
     pub(super) auto_resume: bool,
@@ -19,6 +25,7 @@ impl ConversationState {
     pub(super) fn new(model: ModelSelection, last_context_window: Option<u64>) -> Self {
         Self {
             model,
+            pending_model: None,
             turn: TurnLifecycle::Idle,
             last_context_window,
             auto_resume: true,

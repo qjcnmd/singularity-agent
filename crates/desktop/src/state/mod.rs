@@ -377,7 +377,13 @@ impl AppStore {
         if self.prefs.selected_session_id.is_some()
             && let Some(session) = self.sync.session.as_ref()
         {
-            return Some(session.runtime.selection.clone());
+            return Some(
+                session
+                    .runtime
+                    .pending_selection
+                    .clone()
+                    .unwrap_or_else(|| session.runtime.selection.clone()),
+            );
         }
         let catalog = self.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
         if let Some(last) = self.prefs.last_model_selection.as_ref()

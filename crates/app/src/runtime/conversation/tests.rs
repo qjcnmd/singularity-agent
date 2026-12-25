@@ -6,12 +6,20 @@ use agent::agent::{AgentEvent, PrefixCache, SessionHandles, SteeringInboxHandle}
 use agent::session::{SessionStore, SessionWriter};
 use mcp::McpManager;
 use model::ModelConfigManager;
-use protocol::{ContextGroup, ContextModule, ModelSelection, StreamEnvelope, StreamEvent, TurnEvent};
-use tokio::sync::mpsc;
+use protocol::{
+    ContextGroup, ContextModule, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog,
+    RedactedProvider, RedactedWebSearchConfig, SessionOperation, StreamEnvelope, StreamEvent, TurnEvent,
+    TurnStatus,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
+use super::activity::Activity;
 use super::actor::{ConversationResources, SessionActor};
-use super::state::ConversationState;
+use super::state::{ConversationState, TurnLifecycle};
+use super::turn::OperationSettlement;
 use super::view::ConversationView;
+use super::{Command, SessionCommand};
 use crate::desktop::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
 struct TempDir(PathBuf);
@@ -40,19 +48,25 @@ fn sample_module(id: &str) -> ContextModule {
     }
 }
 
-#[tokio::test]
-async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
-    let tmp = TempDir::new("stale-context");
+struct TestActor {
+    _tmp: TempDir,
+    home: PathBuf,
+    thread_id: String,
+    writer: SessionWriter,
+    prefix_cache: Arc<PrefixCache>,
+    mailbox: mpsc::UnboundedSender<Command>,
+    mailbox_rx: mpsc::UnboundedReceiver<Command>,
+    stream_rx: mpsc::Receiver<StreamEnvelope>,
+    actor: SessionActor,
+}
+
+fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
+    let tmp = TempDir::new(tag);
     let home = tmp.0.join("home");
     let cwd = tmp.0.join("workspace");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::create_dir_all(&cwd).expect("create workspace");
 
-    let selection = ModelSelection {
-        provider: "local".into(),
-        model: "demo".into(),
-        reasoning: None,
-    };
     let store = SessionStore::open(&home).expect("open session store");
     let session = store
         .create(&cwd, uuid::Uuid::now_v7(), selection.clone(), Vec::new())
@@ -66,7 +80,7 @@ async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
     let steering_inbox = SteeringInboxHandle::default();
     let handles = SessionHandles {
         bash_tasks: agent::tools::BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
-        session: writer,
+        session: writer.clone(),
         models: Arc::new(ModelConfigManager::open(home.clone())),
         mcp: Arc::new(McpManager::open(home.clone())),
         prefix_cache: Arc::clone(&prefix_cache),
@@ -76,29 +90,55 @@ async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
     let resources = Arc::new(ConversationResources {
         cwd: cwd_string,
         disabled_modules: Vec::new(),
-        home,
+        home: home.clone(),
         handles,
         steering_inbox,
         interactive_ui: true,
     });
-    let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 16);
-    let hub = StreamHub::new(tx);
-    let (mailbox, _mailbox_rx) = mpsc::unbounded_channel();
-    let mut actor = SessionActor::new(
-        thread_id,
-        hub,
+    let (tx, stream_rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 32);
+    let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
+    let actor = SessionActor::new(
+        thread_id.clone(),
+        StreamHub::new(tx),
         resources,
-        mailbox,
+        mailbox.clone(),
         Arc::new(AtomicBool::new(true)),
         ConversationState::new(selection, Some(32_000)),
         view,
     );
+    TestActor {
+        _tmp: tmp,
+        home,
+        thread_id,
+        writer,
+        prefix_cache,
+        mailbox,
+        mailbox_rx,
+        stream_rx,
+        actor,
+    }
+}
+
+#[tokio::test]
+async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
+    let selection = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let TestActor {
+        _tmp,
+        prefix_cache,
+        mut stream_rx,
+        mut actor,
+        ..
+    } = build_actor("stale-context", selection);
 
     let gen0 = prefix_cache.generation();
     let v1 = vec![sample_module("v1")];
     actor.on_event(AgentEvent::ContextLoaded { generation: gen0, context: v1.clone() });
     assert_eq!(actor.view.context.as_deref(), Some(v1.as_slice()));
-    let frame = rx.try_recv().expect("initial ContextLoaded emitted");
+    let frame = stream_rx.try_recv().expect("initial ContextLoaded emitted");
     assert!(matches!(
         frame.event,
         StreamEvent::TurnEvent { payload, .. } if matches!(payload.event, TurnEvent::ContextLoaded { .. })
@@ -107,7 +147,7 @@ async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
     prefix_cache.invalidate();
     actor.invalidate_context_view();
     assert!(actor.view.context.is_none());
-    let frame = rx.try_recv().expect("ContextInvalidated emitted");
+    let frame = stream_rx.try_recv().expect("ContextInvalidated emitted");
     assert!(matches!(
         frame.event,
         StreamEvent::TurnEvent { payload, .. } if matches!(payload.event, TurnEvent::ContextInvalidated)
@@ -115,17 +155,170 @@ async fn stale_context_loaded_event_is_dropped_after_prefix_invalidation() {
 
     actor.on_event(AgentEvent::ContextLoaded { generation: gen0, context: v1 });
     assert!(actor.view.context.is_none(), "stale ContextLoaded must not repopulate invalidated view");
-    assert!(rx.try_recv().is_err(), "stale ContextLoaded must not emit a stream event");
+    assert!(stream_rx.try_recv().is_err(), "stale ContextLoaded must not emit a stream event");
 
     let gen1 = prefix_cache.generation();
     assert_ne!(gen0, gen1);
     let v2 = vec![sample_module("v2")];
     actor.on_event(AgentEvent::ContextLoaded { generation: gen1, context: v2.clone() });
     assert_eq!(actor.view.context.as_deref(), Some(v2.as_slice()));
-    let frame = rx.try_recv().expect("fresh ContextLoaded emitted");
+    let frame = stream_rx.try_recv().expect("fresh ContextLoaded emitted");
     assert!(matches!(
         frame.event,
         StreamEvent::TurnEvent { payload, .. }
             if matches!(payload.event, TurnEvent::ContextLoaded { ref context } if context == &v2)
     ));
+}
+
+#[tokio::test]
+async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_reverted() {
+    let initial = ModelSelection {
+        provider: "local".into(),
+        model: "m1".into(),
+        reasoning: Some("medium".into()),
+    };
+    let next_a = ModelSelection {
+        provider: "local".into(),
+        model: "m2".into(),
+        reasoning: Some("high".into()),
+    };
+    let next_b = ModelSelection {
+        provider: "local".into(),
+        model: "m3".into(),
+        reasoning: None,
+    };
+
+    let TestActor {
+        _tmp,
+        home,
+        thread_id,
+        writer,
+        prefix_cache,
+        mailbox,
+        mailbox_rx,
+        actor,
+        ..
+    } = build_actor("queued-model", initial.clone());
+    let actor_task = tokio::spawn(actor.run(mailbox_rx));
+
+    let read_runtime = || {
+        let mailbox = mailbox.clone();
+        async move {
+            let (tx, rx) = oneshot::channel();
+            mailbox.send(Command::Domain(SessionCommand::Read { reply: tx })).expect("read");
+            rx.await.expect("recv").expect("read ok").runtime
+        }
+    };
+    let update = |selection: ModelSelection, context_window: u64| {
+        let mailbox = mailbox.clone();
+        async move {
+            let (tx, rx) = oneshot::channel();
+            mailbox
+                .send(Command::Domain(SessionCommand::UpdateSettings {
+                    selection,
+                    context_window,
+                    reply: tx,
+                }))
+                .expect("update");
+            rx.await.expect("recv").expect("update ok");
+        }
+    };
+
+    let (busy_tx, busy_rx) = oneshot::channel();
+    mailbox
+        .send(Command::Internal(Box::new(move |actor| {
+            actor.state.turn = TurnLifecycle::Turn {
+                turn_id: "turn-1".into(),
+                compacting: false,
+                token: CancellationToken::new(),
+                user_stopped: Arc::new(AtomicBool::new(false)),
+                questions: Arc::default(),
+                activity: Activity::default(),
+            };
+            let _ = busy_tx.send(());
+        })))
+        .expect("mark busy");
+    busy_rx.await.expect("busy applied");
+
+    update(next_a.clone(), 64_000).await;
+    let rt = read_runtime().await;
+    assert_eq!(rt.selection, initial);
+    assert_eq!(rt.pending_selection.as_ref(), Some(&next_a));
+
+    update(initial.clone(), 32_000).await;
+    assert_eq!(read_runtime().await.pending_selection, None);
+
+    update(next_a.clone(), 64_000).await;
+    mailbox
+        .send(Command::Domain(SessionCommand::InvalidatePrefix {
+            catalog: Some(Arc::new(RedactedModelCatalog {
+                error: None,
+                default_selection: Some(initial.clone()),
+                providers: vec![RedactedProvider {
+                    api_protocol: ProviderApiProtocol::Messages,
+                    provider_id: "local".into(),
+                    display_name: None,
+                    base_url: "http://127.0.0.1".into(),
+                    credential_configured: true,
+                    models: vec![
+                        RedactedModel {
+                            model_id: "m1".into(),
+                            max_context_tokens: 32_000,
+                            max_output_tokens: 4_096,
+                            reasoning_variants: None,
+                            icon: None,
+                        },
+                        RedactedModel {
+                            model_id: "m2".into(),
+                            max_context_tokens: 64_000,
+                            max_output_tokens: 4_096,
+                            reasoning_variants: Some(vec!["low".into()]),
+                            icon: None,
+                        },
+                    ],
+                }],
+                web_search: RedactedWebSearchConfig {
+                    base_url: String::new(),
+                    credential_configured: false,
+                },
+            })),
+        }))
+        .expect("invalidate catalog with dropped reasoning variant");
+    assert_eq!(read_runtime().await.pending_selection, None);
+
+    update(next_b.clone(), 128_000).await;
+    let summary_snapshot = writer.read_async(agent::session::SessionData::summary_snapshot).await;
+    let gen_before = prefix_cache.generation();
+    let (rename_tx, rename_rx) = oneshot::channel();
+    mailbox
+        .send(Command::Internal(Box::new(move |actor| {
+            actor.handle_command(SessionCommand::Rename {
+                name: "Renamed while busy".into(),
+                reply: rename_tx,
+            });
+            assert!(actor.is_writing());
+            actor.settle(
+                SessionOperation::Turn,
+                OperationSettlement::without_terminal(Ok(TurnStatus::Stopped)),
+                summary_snapshot,
+            );
+        })))
+        .expect("overlap rename and settle");
+    rename_rx.await.expect("rename recv").expect("rename ok");
+
+    let rt = read_runtime().await;
+    assert_eq!(rt.selection, next_b);
+    assert_eq!(rt.pending_selection, None);
+    assert_ne!(prefix_cache.generation(), gen_before);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    mailbox
+        .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
+        .expect("shutdown");
+    shutdown_rx.await.expect("shutdown recv").expect("shutdown ok");
+    actor_task.await.expect("actor exits cleanly");
+
+    let reopened = SessionStore::open(&home).expect("reopen").open_session(&thread_id).expect("open session");
+    assert_eq!(reopened.data().latest_selection(), &next_b);
+    assert_eq!(reopened.data().summary().title.as_deref(), Some("Renamed while busy"));
 }

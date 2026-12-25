@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::state::ConversationState;
+use super::state::{ConversationState, PendingModelSelection};
 use super::turn::OperationSettlement;
 use super::view::ConversationView;
 use super::{Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
@@ -139,8 +139,7 @@ impl SessionActor {
                 Command::Domain(command) => self.handle_command(command),
                 Command::Internal(action) => action(&mut self),
             }
-            self.drain_deferred();
-            self.begin_pending_operation();
+            self.advance_idle_work();
             if self.advance_shutdown() {
                 break;
             }
@@ -158,6 +157,12 @@ impl SessionActor {
         self.evictable.store(self.lifecycle.is_active() && !self.has_work(), Ordering::Release);
     }
 
+    fn advance_idle_work(&mut self) {
+        self.apply_pending_model();
+        self.drain_deferred();
+        self.begin_pending_operation();
+    }
+
     fn drain_deferred(&mut self) {
         while !self.writing
             && let Some(command) = self.deferred.pop_front()
@@ -166,7 +171,7 @@ impl SessionActor {
         }
     }
 
-    fn handle_command(&mut self, command: SessionCommand) {
+    pub(super) fn handle_command(&mut self, command: SessionCommand) {
         let defer = self.writing
             && match &command {
                 SessionCommand::Read { .. }
@@ -214,15 +219,25 @@ impl SessionActor {
                 self.state.cancel_inspect();
                 self.invalidate_context_view();
                 if let Some(catalog) = catalog {
+                    let mut changed = false;
                     let next_window = catalog_context_window(&catalog, &self.state.model);
                     if self.state.last_context_window != next_window {
                         let old_usage =
                             self.view.context_usage(&self.state.model, self.state.last_context_window);
                         self.state.last_context_window = next_window;
                         let next_usage = self.view.context_usage(&self.state.model, next_window);
-                        if old_usage != next_usage {
-                            self.publish_changed();
+                        changed |= old_usage != next_usage;
+                    }
+                    if let Some(pending) = self.state.pending_model.as_mut() {
+                        if let Some(window) = catalog_pending_context_window(&catalog, &pending.selection) {
+                            pending.context_window = window;
+                        } else {
+                            self.state.pending_model = None;
+                            changed = true;
                         }
+                    }
+                    if changed {
+                        self.publish_changed();
                     }
                 }
             }
@@ -325,8 +340,7 @@ impl SessionActor {
         match kind {
             Some(WorkerKind::Write) => {
                 self.writing = false;
-                self.drain_deferred();
-                self.begin_pending_operation();
+                self.advance_idle_work();
             }
             Some(WorkerKind::Operation(source)) => {
                 self.state.turn.cancel();
@@ -356,6 +370,7 @@ impl SessionActor {
         work: impl FnOnce(&ConversationResources) -> T + Send + 'static,
         complete: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
+        debug_assert!(!self.writing, "concurrent session write");
         self.writing = true;
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
@@ -397,13 +412,48 @@ impl SessionActor {
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
         if self.state.turn.is_busy() {
-            let _ = reply.send(Err(ConversationError::Busy));
+            if self.state.model == selection {
+                if self.state.pending_model.take().is_some() {
+                    self.publish_changed();
+                }
+                let _ = reply.send(Ok(()));
+                return;
+            }
+            let changed = self.state.pending_model.as_ref().is_none_or(|p| p.selection != selection);
+            self.state.pending_model = Some(PendingModelSelection { selection, context_window });
+            if changed {
+                self.publish_changed();
+            }
+            let _ = reply.send(Ok(()));
             return;
         }
+        self.state.pending_model = None;
         if self.state.model == selection {
             let _ = reply.send(Ok(()));
             return;
         }
+        self.commit_model_selection(selection, context_window, Some(reply));
+    }
+
+    pub(super) fn apply_pending_model(&mut self) {
+        if self.writing || self.state.turn.is_busy() {
+            return;
+        }
+        let Some(pending) = self.state.pending_model.take() else {
+            return;
+        };
+        if !self.lifecycle.is_active() || self.state.model == pending.selection {
+            return;
+        }
+        self.commit_model_selection(pending.selection, pending.context_window, None);
+    }
+
+    fn commit_model_selection(
+        &mut self,
+        selection: protocol::ModelSelection,
+        context_window: u64,
+        reply: Option<oneshot::Sender<Result<(), ConversationError>>>,
+    ) {
         let saved = selection.clone();
         self.write(
             move |resources| {
@@ -424,9 +474,21 @@ impl SessionActor {
                         actor.publish_changed();
                         Ok(())
                     }
-                    Err(error) => Err(error.into()),
+                    Err(error) => {
+                        if reply.is_none() {
+                            tracing::error!(
+                                thread_id = %actor.thread_id,
+                                %error,
+                                "failed to apply queued model selection"
+                            );
+                            actor.publish_changed();
+                        }
+                        Err(error.into())
+                    }
                 };
-                let _ = reply.send(outcome);
+                if let Some(reply) = reply {
+                    let _ = reply.send(outcome);
+                }
             },
         );
     }
@@ -449,6 +511,7 @@ impl SessionActor {
 
     fn has_work(&self) -> bool {
         self.writing
+            || self.state.pending_model.is_some()
             || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
     }
 
@@ -544,4 +607,24 @@ fn catalog_context_window(
         .iter()
         .find(|model| model.model_id == selection.model)
         .and_then(|model| (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens)))
+}
+
+fn catalog_pending_context_window(
+    catalog: &protocol::RedactedModelCatalog,
+    selection: &protocol::ModelSelection,
+) -> Option<u64> {
+    let provider = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.provider_id == selection.provider && provider.credential_configured)?;
+    let model = provider.models.iter().find(|model| model.model_id == selection.model)?;
+    if model.max_context_tokens == 0 {
+        return None;
+    }
+    if let Some(requested) = selection.reasoning.as_deref()
+        && !model.reasoning_variants.as_deref().unwrap_or_default().iter().any(|v| v == requested)
+    {
+        return None;
+    }
+    Some(u64::from(model.max_context_tokens))
 }

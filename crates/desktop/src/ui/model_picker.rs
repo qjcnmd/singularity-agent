@@ -309,7 +309,6 @@ fn chosen_pill_el(sky: ModelPickerSky, dark: bool, width: f32, y: f32) -> El {
 pub fn model_picker_popover<S: 'static>(
     catalog: Option<&RedactedModelCatalog>,
     selection: Option<&ModelSelection>,
-    switching_disabled: bool,
     sky: ModelPickerSky,
     tokens: &ThemeTokens,
     ui: &ModelPickerUi,
@@ -436,23 +435,13 @@ pub fn model_picker_popover<S: 'static>(
                     .gap(8.0)
                     .radius(8.0)
                     .center_y()
-                    .cursor(if switching_disabled {
-                        Cursor::Default
-                    } else {
-                        Cursor::Pointer
-                    })
-                    .opacity(if switching_disabled { 0.55 } else { 1.0 })
-                    .focusable(!switching_disabled)
+                    .cursor(Cursor::Pointer)
+                    .focusable(true)
                     .focus_ring(1.5, -1.5, color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.55))
                     .press_on_return()
-                    .disabled(switching_disabled)
                     .role("option")
                     .label(model.model_id.clone())
-                    .help(if switching_disabled {
-                        "任务运行中无法切换模型".to_owned()
-                    } else {
-                        model.model_id.clone()
-                    })
+                    .help(model.model_id.clone())
                     .press_scale(0.985)
                     .checked(is_selected)
                     .on_hover_change(move |s: &mut S, over, _tx| {
@@ -464,15 +453,13 @@ pub fn model_picker_popover<S: 'static>(
                         }
                     })
                     .on_press(move |s: &mut S| {
-                        if !switching_disabled {
-                            act_select(
-                                s,
-                                ModelPickerAction::SelectModel {
-                                    provider_id: pid.clone(),
-                                    model_id: mid.clone(),
-                                },
-                            );
-                        }
+                        act_select(
+                            s,
+                            ModelPickerAction::SelectModel {
+                                provider_id: pid.clone(),
+                                model_id: mid.clone(),
+                            },
+                        );
                     })
                     .children(icon_slot)
                     .child(
@@ -526,7 +513,7 @@ pub fn model_picker_popover<S: 'static>(
         let slider_el = effort_slider(
             &variants,
             resolved_index,
-            switching_disabled || variants.len() <= 1,
+            variants.len() <= 1,
             sky,
             tokens,
             &ui.effort,
@@ -543,7 +530,7 @@ pub fn model_picker_popover<S: 'static>(
             .w_full()
             .border_sides([1.0, 0.0, 0.0, 0.0], color_mix_srgb(tokens.ink, Color::TRANSPARENT, 0.075))
             .child(slider_el);
-        if is_toggle && !switching_disabled {
+        if is_toggle {
             effort_wrap = effort_wrap.child(
                 el().key("sg-effort-toggle-hit")
                     .absolute(11.0, 9.0)

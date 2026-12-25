@@ -85,6 +85,7 @@ pub(crate) fn test_session_read() -> SessionReadResult {
                 model: "m1".into(),
                 reasoning: None,
             },
+            pending_selection: None,
             context_usage: None,
             model_usage: None,
             pending_question: None,
@@ -781,4 +782,20 @@ fn stream_queue_reserves_control_slots_and_wakes_outside_lock() {
     assert!(wakes.load(Ordering::Relaxed) > telemetry_limit as u64);
     assert_eq!(queue.drain().len(), telemetry_limit + 1);
     assert!(queue.drain().is_empty());
+}
+
+#[test]
+fn model_selection_prefers_pending_selection_while_running() {
+    let mut store = AppStore::new(false, 1280.0);
+    seed_test_store(&mut store);
+    let queued = ModelSelection {
+        provider: "demo".into(),
+        model: "m2".into(),
+        reasoning: Some("high".into()),
+    };
+    let mut read = test_session_read();
+    read.runtime.phase = SessionPhase::Running;
+    read.runtime.pending_selection = Some(queued.clone());
+    store.apply_session_read_ok(read);
+    assert_eq!(store.model_selection().as_ref(), Some(&queued));
 }

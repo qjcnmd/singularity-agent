@@ -296,6 +296,9 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 app.composer.model_trigger_rect = Some(rect);
             }
         }
+        ComposerAction::HoverModelTrigger(over) => {
+            app.composer.model_trigger_hovered = over;
+        }
         ComposerAction::HoverModule(id, over) => {
             if over || app.composer.hovered_module.as_ref() == Some(&id) {
                 app.composer.hovered_module = over.then_some(id);

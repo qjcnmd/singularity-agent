@@ -111,6 +111,7 @@ impl SessionActor {
         SessionRuntime {
             phase: self.state.phase(),
             selection: self.state.model.clone(),
+            pending_selection: self.state.pending_model.as_ref().map(|pending| pending.selection.clone()),
             context_usage: self.view.context_usage(&self.state.model, self.state.last_context_window),
             model_usage: usage.has_metrics().then(|| usage.clone()),
             pending_question: self.state.turn.pending_question(),
