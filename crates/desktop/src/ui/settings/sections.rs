@@ -76,7 +76,7 @@ pub fn settings_modal_view<S: 'static>(
             item_el.hover_fill(tokens.soft_fill)
         });
     }
-    let nav_stack = el()
+    let nav_stack = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -94,8 +94,11 @@ pub fn settings_modal_view<S: 'static>(
         .child(nav_stack);
 
     let pane_body = apply_slide_y_enter(
-        el().key(format!("settings-pane-{}", ui.active_section.label())).w_full().child(
-            match ui.active_section {
+        col()
+            .key(format!("settings-pane-{}", ui.active_section.label()))
+            .w_full()
+            .min_w(0.0)
+            .child(match ui.active_section {
                 SettingsSection::Appearance => {
                     appearance_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
                 }
@@ -112,8 +115,7 @@ pub fn settings_modal_view<S: 'static>(
                     skills_section_view(store, theme, ui, on_action.clone(), on_ui.clone())
                 }
                 SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
-            },
-        ),
+            }),
         ui.pane_enter.progress(),
         6.0,
     );
@@ -135,10 +137,12 @@ pub fn settings_modal_view<S: 'static>(
         .h_full()
         .fill(tokens.canvas)
         .child(
-            el().w_full()
+            col()
+                .w_full()
                 .h_full()
+                .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(el().w_full().pt(22.0).px(28.0).pb(28.0).child(pane_body)),
+                .child(col().w_full().min_w(0.0).pt(22.0).px(28.0).pb(28.0).child(pane_body)),
         )
         .child(close_btn);
     let card = apply_shadows(

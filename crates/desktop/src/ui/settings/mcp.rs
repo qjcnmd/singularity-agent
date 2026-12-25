@@ -69,21 +69,27 @@ pub(crate) fn mcp_section_view<S: 'static>(
                                 .truncate(),
                         ),
                 )
-                .child(lbl(sl, 12.0, 400.0, 16.0, sc))
+                .child(lbl(sl, 12.0, 400.0, 16.0, sc).shrink_by(0.0))
                 .child(chevron(open, 15.0, tokens.ink_faint)),
         );
         if open {
             let (e_srv, r_srv, e_act, r_act) =
                 (srv.clone(), srv.clone(), on_action.clone(), on_action.clone());
             head = head
-                .child(text_btn("编辑", tokens.ink_soft, tokens.soft_fill, false, move |s| {
-                    e_act(s, SettingsAction::EditMcp(e_srv.clone()));
-                }))
-                .child(text_btn("删除", tokens.danger_ink, tokens.danger_soft, false, move |s| {
-                    r_act(s, SettingsAction::RequestRemoveMcp(r_srv.clone()));
-                }));
+                .child(
+                    text_btn("编辑", tokens.ink_soft, tokens.soft_fill, false, move |s| {
+                        e_act(s, SettingsAction::EditMcp(e_srv.clone()));
+                    })
+                    .shrink_by(0.0),
+                )
+                .child(
+                    text_btn("删除", tokens.danger_ink, tokens.danger_soft, false, move |s| {
+                        r_act(s, SettingsAction::RequestRemoveMcp(r_srv.clone()));
+                    })
+                    .shrink_by(0.0),
+                );
         }
-        let mut item = col().w_full().child(head);
+        let mut item = col().w_full().min_w(0.0).child(head);
         let detail_opt = match &state.connection {
             McpConnectionState::Failed { error } => {
                 let (rid, ract) = (srv.server_id.clone(), on_action.clone());
@@ -126,8 +132,11 @@ pub(crate) fn mcp_section_view<S: 'static>(
         };
         if let Some(detail) = detail_opt {
             item = item.child(
-                el().key(format!("mcp-body-{}", srv.server_id))
+                col()
+                    .key(format!("mcp-body-{}", srv.server_id))
                     .w_full()
+                    .min_w(0.0)
+                    .clip_soft(0.0)
                     .animated_height_auto(open, crate::ui::motion::smooth_anim())
                     .child(detail),
             );
