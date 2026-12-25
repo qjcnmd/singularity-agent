@@ -112,28 +112,45 @@ fn archive_path(base: &Path, index: usize) -> PathBuf {
     base.with_file_name(format!("{stem}.{index}.{ext}"))
 }
 
-impl Write for &RollingLogWriter {
+struct LineLogWriter<'a> {
+    target: &'a RollingLogWriter,
+    buf: Vec<u8>,
+}
+
+impl Write for LineLogWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Ok(mut state) = self.0.lock() {
-            state.write_bytes(buf);
-        }
+        self.buf.extend_from_slice(buf);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Ok(mut state) = self.0.lock()
-            && let Some(file) = &mut state.file
-        {
-            let _ = file.flush();
+        if !self.buf.is_empty() {
+            if let Ok(mut state) = self.target.0.lock() {
+                state.write_bytes(&self.buf);
+            }
+            self.buf.clear();
         }
         Ok(())
     }
 }
 
+impl Drop for LineLogWriter<'_> {
+    fn drop(&mut self) {
+        if !self.buf.is_empty()
+            && let Ok(mut state) = self.target.0.lock()
+        {
+            state.write_bytes(&self.buf);
+        }
+    }
+}
+
 impl<'a> MakeWriter<'a> for RollingLogWriter {
-    type Writer = &'a Self;
+    type Writer = LineLogWriter<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        self
+        LineLogWriter {
+            target: self,
+            buf: Vec::with_capacity(256),
+        }
     }
 }

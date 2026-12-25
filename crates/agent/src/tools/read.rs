@@ -75,11 +75,27 @@ pub(crate) fn execute(
         Ok(_) => {}
         Err(error) => return error_result(format!("Could not read file: {}. {error}", args.path)),
     }
-    let execution = execute_reader(&args.path, args.offset, args.limit, output_budget, &mut reader, signal);
+    // A capped scan reports a page-dependent lower bound. Only reuse totals
+    // when every page can reach EOF within the scan budget.
+    let cache_metadata = metadata.as_ref().filter(|meta| {
+        meta.is_file() && meta.len() < MAX_LINE_COUNT_SCAN_BYTES as u64 && meta.modified().is_ok()
+    });
+    let cached_total = canonical_key
+        .as_deref()
+        .zip(cache_metadata)
+        .and_then(|(key, meta)| file_reads.cached_line_count(key, meta));
+    let (execution, discovered_total) =
+        execute_reader(&args.path, args.offset, args.limit, output_budget, &mut reader, cached_total, signal);
     if !execution.is_error()
         && let (Some(key), Some(metadata)) = (canonical_key, metadata.as_ref())
     {
-        file_reads.record_metadata(key, metadata);
+        if cache_metadata.is_some()
+            && let Some((total, true)) = discovered_total
+        {
+            file_reads.record_line_count(key, metadata, total);
+        } else {
+            file_reads.record_metadata(key, metadata);
+        }
     }
     execution
 }
@@ -107,13 +123,14 @@ fn execute_reader(
     limit: Option<u64>,
     output_budget: OutputBudget,
     reader: &mut impl BufRead,
+    cached_total_lines: Option<usize>,
     signal: &CancellationToken,
-) -> ToolExecution {
+) -> (ToolExecution, Option<(usize, bool)>) {
     if offset == Some(0) {
-        return error_result("offset must be at least 1");
+        return (error_result("offset must be at least 1"), None);
     }
     if limit == Some(0) {
-        return error_result("limit must be at least 1");
+        return (error_result("limit must be at least 1"), None);
     }
     let start_line =
         offset.map_or(0, |offset| usize::try_from(offset).unwrap_or(usize::MAX).saturating_sub(1));
@@ -143,32 +160,31 @@ fn execute_reader(
     let mut line_buf = Vec::new();
     let mut line_number = 0usize;
     let mut unfinished_line = false;
+    if start_line > 0 {
+        match skip_lines_bulk(reader, start_line, signal) {
+            Ok(skipped) => line_number = skipped,
+            Err(error) => {
+                if signal.is_cancelled() {
+                    return (error_result(ABORTED_MESSAGE), None);
+                }
+                return (error_result(format!("Could not read file: {path}. {error}")), None);
+            }
+        }
+    }
     loop {
         if signal.is_cancelled() {
-            return error_result(ABORTED_MESSAGE);
-        }
-        if line_number < start_line {
-            match reader.skip_until(b'\n') {
-                Ok(0) => break,
-                Ok(_) => {
-                    line_number += 1;
-                    continue;
-                }
-                Err(error) => {
-                    return error_result(format!("Could not read file: {path}. {error}"));
-                }
-            }
+            return (error_result(ABORTED_MESSAGE), None);
         }
         let mut line_reader = std::io::Read::take(&mut *reader, (byte_limit.saturating_add(4)) as u64);
         let hit_newline = match read_line_bytes(&mut line_reader, &mut line_buf) {
             Ok(Some(hit_newline)) => hit_newline,
             Ok(None) => break,
             Err(error) => {
-                return error_result(format!("Could not read file: {path}. {error}"));
+                return (error_result(format!("Could not read file: {path}. {error}")), None);
             }
         };
         if signal.is_cancelled() {
-            return error_result(ABORTED_MESSAGE);
+            return (error_result(ABORTED_MESSAGE), None);
         }
         let line_slice = if line_number == 0 {
             app_core::strip_utf8_bom_bytes(&line_buf)
@@ -186,10 +202,13 @@ fn execute_reader(
         let next_bytes = state.selected_bytes + prefix_len + text.len() + sep;
         if next_bytes > byte_limit {
             if sandbox_mode {
-                return error_result(format!(
-                    "Could not read file: {path}. Exceeds sandbox read limit ({}); use offset/limit, grep, or bash.",
-                    super::output::SizeDisplay(byte_limit as u64, "")
-                ));
+                return (
+                    error_result(format!(
+                        "Could not read file: {path}. Exceeds sandbox read limit ({}); use offset/limit, grep, or bash.",
+                        super::output::SizeDisplay(byte_limit as u64, "")
+                    )),
+                    None,
+                );
             }
             if state.line_count == 0 {
                 let text_budget = byte_limit.saturating_sub(prefix_len);
@@ -213,7 +232,7 @@ fn execute_reader(
             state.selected_truncated = match reader.fill_buf() {
                 Ok(remaining) => !remaining.is_empty(),
                 Err(error) => {
-                    return error_result(format!("Could not read file: {path}. {error}"));
+                    return (error_result(format!("Could not read file: {path}. {error}")), None);
                 }
             };
             break;
@@ -221,43 +240,103 @@ fn execute_reader(
     }
 
     if line_number == 0 && start_line_display == 1 {
-        return ToolExecution::text(String::new()).with_read_source(read_source(start_line_display, &state));
+        return (
+            ToolExecution::text(String::new()).with_read_source(read_source(start_line_display, &state)),
+            Some((0, true)),
+        );
     }
 
     if start_line >= line_number {
-        return error_result(format!(
-            "Offset {start_line_display} is beyond end of file ({line_number} lines total)"
-        ));
+        return (
+            error_result(format!(
+                "Offset {start_line_display} is beyond end of file ({line_number} lines total)"
+            )),
+            Some((line_number, true)),
+        );
     }
 
     if sandbox_mode {
         let source = read_source(start_line_display, &state);
-        return ToolExecution::text(state.display_body).with_read_source(source);
+        return (ToolExecution::text(state.display_body).with_read_source(source), None);
     }
 
+    let mut discovered_total = None;
     if state.selected_truncated {
-        if unfinished_line && let Err(error) = reader.skip_until(b'\n') {
-            return error_result(format!("Could not read file: {path}. {error}"));
-        }
-        match count_remaining_lines(reader, signal) {
-            Ok((remaining_after, exact)) => {
-                state.total_lines = Some((line_number.saturating_add(remaining_after), exact));
+        if let Some(cached) = cached_total_lines
+            && cached >= line_number
+        {
+            state.total_lines = Some((cached, true));
+        } else {
+            if unfinished_line && let Err(error) = reader.skip_until(b'\n') {
+                return (error_result(format!("Could not read file: {path}. {error}")), None);
             }
-            Err(error) => {
-                if signal.is_cancelled() {
-                    return error_result(ABORTED_MESSAGE);
+            match count_remaining_lines(reader, signal) {
+                Ok((remaining_after, exact)) => {
+                    let total = (line_number.saturating_add(remaining_after), exact);
+                    state.total_lines = Some(total);
+                    discovered_total = Some(total);
                 }
-                return error_result(format!("Could not read file: {path}. {error}"));
+                Err(error) => {
+                    if signal.is_cancelled() {
+                        return (error_result(ABORTED_MESSAGE), None);
+                    }
+                    return (error_result(format!("Could not read file: {path}. {error}")), None);
+                }
             }
         }
+    } else {
+        discovered_total = Some((line_number, true));
     }
 
     let source = read_source(start_line_display, &state);
     let (llm_output, display_output) = render_read_output(start_line_display, state);
-    ToolExecution::text(llm_output).with_read_source(source).with_display(ToolDisplay {
-        output: display_output,
-        background_task_id: None,
-    })
+    (
+        ToolExecution::text(llm_output).with_read_source(source).with_display(ToolDisplay {
+            output: display_output,
+            background_task_id: None,
+        }),
+        discovered_total,
+    )
+}
+
+fn skip_lines_bulk(
+    reader: &mut impl BufRead,
+    target_lines: usize,
+    signal: &CancellationToken,
+) -> std::io::Result<usize> {
+    let mut skipped = 0usize;
+    let mut saw_trailing_bytes = false;
+    while skipped < target_lines {
+        if signal.is_cancelled() {
+            return Err(std::io::Error::other(ABORTED_MESSAGE));
+        }
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if saw_trailing_bytes {
+                skipped += 1;
+            }
+            break;
+        }
+        let remaining = target_lines - skipped;
+        saw_trailing_bytes = !buf.ends_with(b"\n");
+        let newlines = memchr::memchr_iter(b'\n', buf);
+        // Count whole distant blocks in bulk. Nearby offsets can stop at the first few matches.
+        let block_lines = (remaining > DEFAULT_MAX_LINES).then(|| newlines.clone().count());
+        if let Some(count) = block_lines.filter(|&count| count < remaining) {
+            skipped += count;
+        } else {
+            for pos in newlines {
+                skipped += 1;
+                if skipped == target_lines {
+                    reader.consume(pos + 1);
+                    return Ok(skipped);
+                }
+            }
+        }
+        let consumed = buf.len();
+        reader.consume(consumed);
+    }
+    Ok(skipped)
 }
 
 fn read_line_bytes(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<Option<bool>> {

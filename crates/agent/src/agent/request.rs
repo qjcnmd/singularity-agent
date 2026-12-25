@@ -301,9 +301,32 @@ async fn build_turn_request(
     let tools = loaded.definitions.tools.clone();
     let mut messages = Vec::with_capacity(loaded.definitions.messages.len() + prepared.messages.len());
     messages.extend(loaded.definitions.messages.iter().cloned());
+    let input_tokens = prepared.input_tokens;
+    let has_uncached_images = prepared
+        .messages
+        .iter()
+        .flat_map(model::Message::images)
+        .any(|image| !image_cache.contains_key(&image.id));
+    if !has_uncached_images {
+        messages.extend(prepared.messages);
+        let images = context::load_images(&messages, &prepared.image_directory, image_cache)?;
+        if !images.is_empty() {
+            context::attach_image_captions(&mut messages, &prepared.image_directory);
+        }
+        image_cache.retain(|id, _| images.contains_key(id));
+        return Ok((
+            ModelTurnRequest {
+                messages,
+                images,
+                tools,
+                max_output_tokens: output_budget_tokens(model, input_tokens),
+                prompt_cache_key: Some(prepared.session_id),
+            },
+            input_tokens,
+        ));
+    }
     let mut owned_cache = std::mem::take(image_cache);
     let (returned_cache, result) = tokio::task::spawn_blocking(move || {
-        let input_tokens = prepared.input_tokens;
         messages.extend(prepared.messages);
         let result =
             context::load_images(&messages, &prepared.image_directory, &mut owned_cache).map(|images| {

@@ -26,21 +26,28 @@ fn path_and_tab_helpers_match_expected_behavior() {
 #[test]
 fn changes_cache_respects_clear_seq_and_bounds() {
     let mut cache = WorkspaceChangesCache::default();
-    let stale = cache.begin_request();
+    let stale = cache.request_files("C:/repo", false).unwrap();
     let ws_alt = if cfg!(windows) { "c:\\repo" } else { "C:/repo" };
     cache.clear(Some("C:/repo"));
-    assert!(!cache.store_changed_files(
+    assert!(!cache.finish_files(
         ws_alt,
         stale,
-        vec![ChangedFile {
+        Some(vec![ChangedFile {
             path: "a.rs".into(),
             added: 1,
             deleted: 0,
             status: ChangedFileStatus::Modified,
-        }],
+        }]),
     ));
-    let fresh = cache.begin_request();
-    assert!(cache.store_changed_files(ws_alt, fresh, Vec::new()));
+    let first = cache.request_files(ws_alt, false).unwrap();
+    assert_eq!(cache.request_files("C:/repo", false), None);
+    let forced = cache.request_files(ws_alt, true).unwrap();
+    assert!(!cache.finish_files(ws_alt, first, Some(Vec::new())));
+    assert_eq!(cache.request_files(ws_alt, false), None);
+    assert!(!cache.finish_files(ws_alt, forced, None));
+    let fresh = cache.request_files(ws_alt, false).unwrap();
+    assert!(cache.finish_files(ws_alt, fresh, Some(Vec::new())));
+    assert_eq!(cache.request_files(ws_alt, false), None);
     assert!(cache.latest_changed_files("C:/repo").is_some());
 }
 
@@ -48,8 +55,8 @@ fn changes_cache_respects_clear_seq_and_bounds() {
 fn store_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_seq() {
     let mut cache = WorkspaceChangesCache::default();
     let diff_seq = cache.begin_request();
-    let files_seq = cache.begin_request();
-    assert!(cache.store_changed_files("C:/repo", files_seq, Vec::new()));
+    let files_seq = cache.request_files("C:/repo", false).unwrap();
+    assert!(cache.finish_files("C:/repo", files_seq, Some(Vec::new())));
     let sample = SessionFileDiffResult {
         path: "readme.md".into(),
         output: "+1 -0\n@@ -1,0 +1,1 @@\n+# hi\n".into(),

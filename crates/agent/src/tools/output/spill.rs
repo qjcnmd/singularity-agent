@@ -51,7 +51,7 @@ impl SpillWriter {
     pub(super) fn create(root: &Path, initial: &str) -> io::Result<Self> {
         std::fs::create_dir_all(root)?;
         let path = root.join(format!("{}.log", Uuid::new_v4()));
-        let file = io::BufWriter::with_capacity(16 * 1024, std::fs::File::create_new(&path)?);
+        let file = io::BufWriter::with_capacity(256 * 1024, std::fs::File::create_new(&path)?);
         let mut writer = Self { path, file, written: 0, truncated: false };
         writer.write_bounded(initial)?;
         writer.flush()?;

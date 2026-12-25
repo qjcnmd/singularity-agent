@@ -50,6 +50,10 @@ pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
 
 pub fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
     let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
+    if text.is_ascii() {
+        let cut = usize::try_from(limit / ASCII_TOKEN_SIXTHS).unwrap_or(usize::MAX).min(text.len());
+        return &text[..cut];
+    }
     let (mut sixths, mut end) = (0u64, 0usize);
     for (idx, ch) in text.char_indices() {
         let cost = if ch.is_ascii() {
@@ -68,6 +72,10 @@ pub fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
 
 pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
     let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
+    if text.is_ascii() {
+        let take = usize::try_from(limit / ASCII_TOKEN_SIXTHS).unwrap_or(usize::MAX).min(text.len());
+        return &text[text.len() - take..];
+    }
     let (mut sixths, mut start) = (0u64, text.len());
     for (idx, ch) in text.char_indices().rev() {
         let cost = if ch.is_ascii() {

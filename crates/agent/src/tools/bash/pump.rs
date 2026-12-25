@@ -78,38 +78,86 @@ impl TerminalStripper {
     }
 
     fn strip_terminal_str(&mut self, text: &str) -> String {
-        if self.ground {
-            let mut previous = 0u8;
-            let printable = text.bytes().all(|byte| {
-                let control = (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r'))
-                    || byte == 0x7F
-                    || (previous == 0xC2 && byte <= 0x9F);
-                previous = byte;
-                !control
-            });
-            if printable {
-                let bytes = text.as_bytes();
-                let Some(first_cr) = memchr::memchr(b'\r', bytes) else {
-                    return text.to_owned();
-                };
-                let mut out = String::with_capacity(text.len());
-                out.push_str(&text[..first_cr]);
-                let base = first_cr + 1;
-                let mut start = base;
-                for pos in memchr::memchr_iter(b'\r', &bytes[base..]) {
-                    let abs = base + pos;
-                    out.push_str(&text[start..abs]);
-                    start = abs + 1;
+        if text.is_empty() {
+            return String::new();
+        }
+        let printable = is_plain_printable(text);
+        if !self.ground && printable {
+            // In VT500/vte, feeding a printable ASCII byte (0x20..=0x7E) calls `Perform::print`
+            // if and only if the parser is currently in Ground state; any active escape/CSI/OSC/DCS
+            // state consumes it without calling `print`.
+            let first = text.as_bytes()[0];
+            if (0x20..=0x7E).contains(&first) {
+                let mut probe = GroundProbe { printed: false };
+                self.terminal.advance(&mut probe, &[first]);
+                if probe.printed {
+                    self.ground = true;
+                    return strip_cr_with_prefix(first as char, &text[1..]);
                 }
-                out.push_str(&text[start..]);
-                return out;
+                let mut plain = PlainText(String::with_capacity(text.len()));
+                self.terminal.advance(&mut plain, &text.as_bytes()[1..]);
+                return plain.0;
+            }
+        }
+        if self.ground {
+            if printable {
+                return strip_cr(text);
             }
             self.ground = memchr::memchr(0x1B, text.as_bytes()).is_none();
         }
-        let mut plain = PlainText::default();
+        let mut plain = PlainText(String::with_capacity(text.len()));
         self.terminal.advance(&mut plain, text.as_bytes());
         plain.0
     }
+}
+
+struct GroundProbe {
+    printed: bool,
+}
+
+impl vte::Perform for GroundProbe {
+    fn print(&mut self, _character: char) {
+        self.printed = true;
+    }
+}
+
+fn is_plain_printable(text: &str) -> bool {
+    let mut previous = 0u8;
+    text.bytes().all(|byte| {
+        let control = (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r'))
+            || byte == 0x7F
+            || (previous == 0xC2 && byte <= 0x9F);
+        previous = byte;
+        !control
+    })
+}
+
+fn strip_cr(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let Some(first_cr) = memchr::memchr(b'\r', bytes) else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first_cr]);
+    append_without_cr(&mut out, &text[first_cr + 1..]);
+    out
+}
+
+fn strip_cr_with_prefix(first: char, rest: &str) -> String {
+    let mut out = String::with_capacity(1 + rest.len());
+    out.push(first);
+    append_without_cr(&mut out, rest);
+    out
+}
+
+fn append_without_cr(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for pos in memchr::memchr_iter(b'\r', bytes) {
+        out.push_str(&text[start..pos]);
+        start = pos + 1;
+    }
+    out.push_str(&text[start..]);
 }
 
 struct OutputReader<R> {

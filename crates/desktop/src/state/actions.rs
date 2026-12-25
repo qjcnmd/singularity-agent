@@ -403,14 +403,15 @@ impl AppStore {
     pub fn refresh_context_preview(&mut self, bridge: Option<&Bridge>) {
         let Some(ws) = self.active_workspace().map(str::to_owned) else {
             self.context_preview.clear();
+            self.context_preview_req_seq.clear();
             self.context_preview_errors.clear();
             return;
         };
         let ws_key = workspace_key(&ws);
         self.context_preview.retain(|k, _| k == &ws_key);
         self.context_preview_errors.remove(&ws_key);
-        let seq = self.begin_context_preview(&ws);
         if let Some(b) = bridge {
+            let seq = self.begin_context_preview(&ws);
             b.context_preview(ws, seq);
         }
     }

@@ -4,7 +4,7 @@ mod truncate;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use rquickjs::function::Async;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Coerced, Ctx, FromJs, Function, Promise, Value,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -103,30 +103,33 @@ pub(crate) fn spec() -> model::ToolDefinition {
     }
 }
 
-#[derive(Default)]
-struct CpuClockState {
-    accumulated_ns: u64,
-    active_since: Option<Instant>,
-}
+const INACTIVE_NS: u64 = u64::MAX;
 
 struct JsCpuBudget {
+    origin: Instant,
     limit_ns: u64,
-    state: Mutex<CpuClockState>,
+    accumulated_ns: AtomicU64,
+    active_since_ns: AtomicU64,
     exceeded: AtomicBool,
 }
 
 impl JsCpuBudget {
     fn new(limit_ms: u64) -> Self {
         Self {
+            origin: Instant::now(),
             limit_ns: limit_ms.saturating_mul(1_000_000),
-            state: Mutex::new(CpuClockState::default()),
+            accumulated_ns: AtomicU64::new(0),
+            active_since_ns: AtomicU64::new(INACTIVE_NS),
             exceeded: AtomicBool::new(false),
         }
     }
 
+    fn elapsed_since_origin_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX - 1)
+    }
+
     fn enter(&self) -> CpuSliceGuard<'_> {
-        let mut state = self.state.lock().expect("js cpu budget lock poisoned");
-        state.active_since = Some(Instant::now());
+        self.active_since_ns.store(self.elapsed_since_origin_ns(), Ordering::Relaxed);
         CpuSliceGuard { budget: self }
     }
 
@@ -134,13 +137,13 @@ impl JsCpuBudget {
         if self.exceeded.load(Ordering::Relaxed) {
             return true;
         }
-        let used_ns = {
-            let state = self.state.lock().expect("js cpu budget lock poisoned");
-            let active_ns = state
-                .active_since
-                .map_or(0u64, |started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            state.accumulated_ns.saturating_add(active_ns)
+        let started = self.active_since_ns.load(Ordering::Relaxed);
+        let active_ns = if started == INACTIVE_NS {
+            0
+        } else {
+            self.elapsed_since_origin_ns().saturating_sub(started)
         };
+        let used_ns = self.accumulated_ns.load(Ordering::Relaxed).saturating_add(active_ns);
         if used_ns >= self.limit_ns {
             self.exceeded.store(true, Ordering::Relaxed);
             return true;
@@ -159,11 +162,15 @@ struct CpuSliceGuard<'a> {
 
 impl Drop for CpuSliceGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.budget.state.lock().expect("js cpu budget lock poisoned");
-        if let Some(started) = state.active_since.take() {
-            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            state.accumulated_ns = state.accumulated_ns.saturating_add(elapsed_ns);
-            if state.accumulated_ns >= self.budget.limit_ns {
+        let started = self.budget.active_since_ns.swap(INACTIVE_NS, Ordering::Relaxed);
+        if started != INACTIVE_NS {
+            let elapsed_ns = self.budget.elapsed_since_origin_ns().saturating_sub(started);
+            let total = self
+                .budget
+                .accumulated_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed)
+                .saturating_add(elapsed_ns);
+            if total >= self.budget.limit_ns {
                 self.budget.exceeded.store(true, Ordering::Relaxed);
             }
         }
@@ -295,14 +302,13 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
-#[derive(Serialize)]
-struct ToolReply<'a> {
-    ok: bool,
-    content: &'a str,
-}
-
+/// Encodes a host tool reply with a 1-byte status prefix (`'1'` = ok, `'0'` = error) instead of
+/// JSON-escaping and `JSON.parse`-ing multi-megabyte tool payloads across the QuickJS bridge.
 fn encode_tool_reply(ok: bool, content: &str) -> String {
-    serde_json::to_string(&ToolReply { ok, content }).expect("serializing code_exec bridge reply succeeds")
+    let mut out = String::with_capacity(1 + content.len());
+    out.push(if ok { '1' } else { '0' });
+    out.push_str(content);
+    out
 }
 
 async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: String) -> String {
@@ -405,9 +411,10 @@ async function __call(name, args = {}) {
   const call = { name };
   pending.add(call);
   try {
-    const res = JSON.parse(await __invoke_tool(name, payload));
-    if (!res.ok) throw new Error(res.content);
-    return res.content;
+    const raw = await __invoke_tool(name, payload);
+    const content = raw.slice(1);
+    if (raw.charCodeAt(0) !== 49) throw new Error(content);
+    return content;
   } finally {
     pending.delete(call);
   }

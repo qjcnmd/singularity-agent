@@ -140,7 +140,7 @@ impl Drop for IsolatedAppHarness {
 
 fn seed_session_images(app: &mut DesktopApp, count: usize, add_duplicate_last: bool) {
     let session = app.store.sync.session.as_mut().expect("seeded session");
-    session.facts.push(ThreadTurn {
+    session.facts.push(std::sync::Arc::new(ThreadTurn {
         started_at: "2026-12-20T09:00:00Z".into(),
         finished_at: None,
         turn_id: "turn-img".into(),
@@ -148,8 +148,8 @@ fn seed_session_images(app: &mut DesktopApp, count: usize, add_duplicate_last: b
         error: None,
         items: Vec::new(),
         stats: None,
-    });
-    let turn = &mut session.facts[0];
+    }));
+    let turn = std::sync::Arc::make_mut(&mut session.facts[0]);
     let make_msg = |msg_id: String, idx: usize| HistoryItem::Message {
         id: msg_id,
         role: HistoryMessageRole::User,

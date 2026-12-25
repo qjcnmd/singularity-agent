@@ -97,6 +97,7 @@ pub struct ConversationUi {
     thinking_flow: thinking::ThinkingFlow,
     pub step_decode_clock: f32,
     pub step_first_seen: BTreeMap<String, f32>,
+    latest_step_seen: Option<f32>,
 }
 
 impl Default for ConversationUi {
@@ -139,6 +140,7 @@ impl Default for ConversationUi {
             thinking_flow: thinking::ThinkingFlow::default(),
             step_decode_clock: 0.0,
             step_first_seen: BTreeMap::new(),
+            latest_step_seen: None,
         }
     }
 }
@@ -174,6 +176,7 @@ impl ConversationUi {
             self.seen_session_id = active_sid.map(str::to_owned);
             self.seen_timeline_keys.clear();
             self.step_first_seen.clear();
+            self.latest_step_seen = None;
             self.step_decode_clock = 0.0;
             for r in store.active_timeline() {
                 self.seen_timeline_keys.insert(r.key.clone());
@@ -195,7 +198,10 @@ impl ConversationUi {
             for r in store.changed_timeline_rows(self.seen_timeline_revision) {
                 if let TimelineItem::ActivityGroup { rows } = &r.item {
                     for ar in rows {
-                        self.step_first_seen.entry(ar.key.clone()).or_insert(self.step_decode_clock);
+                        self.step_first_seen.entry(ar.key.clone()).or_insert_with(|| {
+                            self.latest_step_seen = Some(self.step_decode_clock);
+                            self.step_decode_clock
+                        });
                     }
                 }
                 if self.seen_timeline_keys.insert(r.key.clone())
@@ -284,9 +290,8 @@ impl ConversationUi {
         }
         let has_active_decode = !rm
             && self
-                .step_first_seen
-                .values()
-                .any(|&seen| seen >= 0.0 && (self.step_decode_clock - seen) < cards::STEP_DECODE_MAX_DUR_SEC);
+                .latest_step_seen
+                .is_some_and(|seen| (self.step_decode_clock - seen) < cards::STEP_DECODE_MAX_DUR_SEC);
         if has_active_decode || (!rm && self.cached_has_running_activity) {
             self.step_decode_clock += dt_f32;
             animating = true;

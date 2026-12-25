@@ -256,10 +256,7 @@ impl AppStore {
                 true
             }
             BridgeEvent::ChangedFilesLoaded { workspace_root, seq, result } => {
-                if let Ok(files) = result {
-                    self.workspace_changes.store_changed_files(&workspace_root, seq, files);
-                }
-                true
+                self.workspace_changes.finish_files(&workspace_root, seq, result.ok())
             }
             BridgeEvent::FileDiffLoaded { workspace_root, path, seq, result } => {
                 match result {
@@ -327,9 +324,10 @@ impl AppStore {
             }
             BridgeEvent::ContextPreviewLoaded { workspace_root, seq, result } => {
                 let key = workspace_key(&workspace_root);
-                if self.context_preview_req_seq.get(&key).is_some_and(|&expected| seq < expected) {
+                if self.context_preview_req_seq.get(&key) != Some(&seq) {
                     return false;
                 }
+                self.context_preview_req_seq.remove(&key);
                 match result {
                     Ok(modules) => {
                         self.context_preview_errors.remove(&key);

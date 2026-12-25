@@ -362,7 +362,13 @@ pub(super) fn render_tool_output<S: 'static>(
                     .py(10.0)
                     .child(mono_txt(raw_output, 12.5, 19.0, tokens.ink_soft).selectable(true))
             },
-            |rs| el().pt(8.0).child(render_numbered_lines(raw_output, rs, tokens)),
+            |rs| {
+                rune::memo(
+                    format!("read-lines-{key_prefix}"),
+                    (raw_output, rs.start_line, rs.line_count, tokens.dark, tokens.accent_id),
+                    || el().pt(8.0).child(render_numbered_lines(raw_output, rs, tokens)),
+                )
+            },
         );
     }
     let params = serde_json::to_string_pretty(args).unwrap_or_default();

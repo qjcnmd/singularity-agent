@@ -174,7 +174,7 @@ impl RightRailUi {
         }
         active |= self.todo_pill.tick_with_reduced(f64::from(dt), rm);
         active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), rm);
-        let todos = store.active_todos();
+        let todos = &store.timeline_summary().todos;
         let previous_len = self.todo_checks.len();
         self.todo_checks.resize(todos.len(), None);
         for (index, (item, check)) in todos.iter().zip(&mut self.todo_checks).enumerate() {
@@ -355,7 +355,7 @@ pub fn right_rail_view<S: 'static>(
             store.file_tabs.tabs.iter().filter(|t| workspace_key(t.cwd()) == k).collect()
         })
         .unwrap_or_default();
-    let todos = store.active_todos();
+    let todos = &store.timeline_summary().todos;
     let phase = selected_session_phase(&store.sync, session_id);
     let running_tasks: Vec<&VisibleBackgroundTask> =
         store.active_background_tasks().iter().filter(|t| t.state.is_running()).collect();
@@ -374,7 +374,7 @@ pub fn right_rail_view<S: 'static>(
         sections.push(changes_section(changed_files, &ws_tabs, tokens, ui.changes_open, on_action.clone()));
     }
     if session_id.is_some() && !todos.is_empty() {
-        sections.push(todo_section(&todos, phase == SessionPhase::Running, tokens, ui, on_action.clone()));
+        sections.push(todo_section(todos, phase == SessionPhase::Running, tokens, ui, on_action.clone()));
     }
     if session_id.is_some() && !running_tasks.is_empty() {
         sections.push(background_tasks_section(

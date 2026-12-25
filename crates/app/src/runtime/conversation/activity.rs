@@ -82,12 +82,13 @@ impl Activity {
     }
 
     pub(super) fn merge_turn(&self, page: &mut ThreadHistory, turn_id: &str) {
-        let Some(turn) = page.turns.last_mut() else {
+        let Some(turn_arc) = page.turns.last_mut() else {
             return;
         };
-        if turn.turn_id != turn_id || turn.finished_at.is_some() {
+        if turn_arc.turn_id != turn_id || turn_arc.finished_at.is_some() {
             return;
         }
+        let turn = std::sync::Arc::make_mut(turn_arc);
         turn.status = TurnStatus::Running;
         turn.stats = None;
         let active_by_id: HashMap<&str, usize> = if self.items.is_empty() {
@@ -117,14 +118,14 @@ impl Activity {
     }
 
     pub(super) fn merge_manual_compaction(&self, page: &mut ThreadHistory) {
-        let Some(turn) = page.turns.last_mut() else {
+        let Some(turn_arc) = page.turns.last_mut() else {
             return;
         };
         for item in &self.items {
             if matches!(item, HistoryItem::CompactionResult { .. })
-                && !turn.items.iter().any(|saved| saved.id() == item.id())
+                && !turn_arc.items.iter().any(|saved| saved.id() == item.id())
             {
-                turn.items.push(item.clone());
+                std::sync::Arc::make_mut(turn_arc).items.push(item.clone());
             }
         }
     }

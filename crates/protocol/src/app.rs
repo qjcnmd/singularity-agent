@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,7 +39,7 @@ pub struct SessionSearchHit {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHistory {
     pub summary: ThreadSummary,
-    pub turns: Vec<ThreadTurn>,
+    pub turns: Vec<Arc<ThreadTurn>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

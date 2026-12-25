@@ -4,7 +4,11 @@ pub(crate) use self::stream::read_responses_sse_stream;
 #[cfg(test)]
 pub(crate) use stream::decode_responses_stream_chunks;
 
-use serde_json::{Value, json};
+use std::borrow::Cow;
+
+use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde_json::{Map, Value};
 
 use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::error::{
@@ -21,59 +25,227 @@ use crate::types::{
     ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata, push_non_empty_text,
 };
 
+#[derive(Serialize)]
+struct WireResponsesPayload<'a> {
+    model: &'a str,
+    stream: bool,
+    store: bool,
+    include: [&'static str; 1],
+    input: Vec<WireResponsesItem<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
+    max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireResponsesTool<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<WireResponsesReasoning<'a>>,
+}
+
+#[derive(Serialize)]
+struct WireResponsesTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+    // 保留工具允许省略的参数，避免 Responses 自动改写为 strict schema。
+    strict: bool,
+}
+
+#[derive(Serialize)]
+struct WireResponsesReasoning<'a> {
+    effort: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct WireOutputText<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum WireInputPart<'a> {
+    #[serde(rename = "input_text")]
+    Text { text: Cow<'a, str> },
+    #[serde(rename = "input_image")]
+    Image { image_url: &'a str },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireResponsesContent<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<WireInputPart<'a>>),
+}
+
+enum WireResponsesItem<'a> {
+    FunctionCallOutput {
+        call_id: &'a str,
+        output: WireResponsesContent<'a>,
+    },
+    InputMessage {
+        role: &'static str,
+        content: WireResponsesContent<'a>,
+    },
+    AssistantMessage {
+        text: &'a str,
+        metadata: Option<&'a Map<String, Value>>,
+        drop_id: bool,
+    },
+    Reasoning {
+        thinking: &'a str,
+        metadata: Option<&'a Map<String, Value>>,
+    },
+    FunctionCall {
+        call_id: &'a str,
+        name: &'a str,
+        arguments: String,
+        metadata: Option<&'a Map<String, Value>>,
+        drop_id: bool,
+    },
+}
+
+fn serialize_metadata_entries<S: serde::ser::SerializeMap>(
+    map: &mut S,
+    metadata: Option<&Map<String, Value>>,
+    drop_id: bool,
+    overridden: &[&str],
+) -> Result<(), S::Error> {
+    if let Some(meta) = metadata {
+        for (key, value) in meta {
+            if (drop_id && key == "id") || overridden.contains(&key.as_str()) {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+    }
+    Ok(())
+}
+
+impl Serialize for WireResponsesItem<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::FunctionCallOutput { call_id, output } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("type", "function_call_output")?;
+                map.serialize_entry("call_id", call_id)?;
+                map.serialize_entry("output", output)?;
+                map.end()
+            }
+            Self::InputMessage { role, content } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("type", "message")?;
+                map.serialize_entry("role", role)?;
+                map.serialize_entry("content", content)?;
+                map.end()
+            }
+            Self::AssistantMessage { text, metadata, drop_id } => {
+                let mut map = serializer.serialize_map(None)?;
+                serialize_metadata_entries(&mut map, *metadata, *drop_id, &["type", "role", "content"])?;
+                map.serialize_entry("type", "message")?;
+                map.serialize_entry("role", "assistant")?;
+                map.serialize_entry("content", &[WireOutputText { kind: "output_text", text }])?;
+                map.end()
+            }
+            Self::Reasoning { thinking, metadata } => {
+                let mut map = serializer.serialize_map(None)?;
+                serialize_metadata_entries(&mut map, *metadata, false, &["type", "summary"])?;
+                map.serialize_entry("type", "reasoning")?;
+                if thinking.is_empty() {
+                    map.serialize_entry("summary", &[] as &[WireOutputText<'_>])?;
+                } else {
+                    map.serialize_entry(
+                        "summary",
+                        &[WireOutputText { kind: "summary_text", text: thinking }],
+                    )?;
+                }
+                map.end()
+            }
+            Self::FunctionCall {
+                call_id,
+                name,
+                arguments,
+                metadata,
+                drop_id,
+            } => {
+                let mut map = serializer.serialize_map(None)?;
+                serialize_metadata_entries(
+                    &mut map,
+                    *metadata,
+                    *drop_id,
+                    &["type", "call_id", "name", "arguments"],
+                )?;
+                map.serialize_entry("type", "function_call")?;
+                map.serialize_entry("call_id", call_id)?;
+                map.serialize_entry("name", name)?;
+                map.serialize_entry("arguments", arguments)?;
+                map.end()
+            }
+        }
+    }
+}
+
+pub(crate) fn encode_openai_responses_stream_request(
+    request: &ModelTurnRequest,
+    selection: &SelectedModel,
+    provider_name: &str,
+    endpoint: &str,
+) -> Result<Vec<u8>, ProviderError> {
+    let (instructions, input) =
+        openai_responses_input(&request.messages, &request.images, selection, provider_name, endpoint)?;
+    let reasoning_decision = reasoning_wire_decision(selection);
+    let reasoning = match reasoning_decision.enabled {
+        Some(true) => reasoning_decision
+            .effort
+            .map(|effort| WireResponsesReasoning { effort, summary: Some("auto") }),
+        Some(false) => Some(WireResponsesReasoning { effort: "none", summary: None }),
+        None => None,
+    };
+    let tools = request
+        .tools
+        .iter()
+        .map(|tool| WireResponsesTool {
+            kind: "function",
+            name: &tool.name,
+            description: &tool.description,
+            parameters: &tool.parameters_schema,
+            strict: false,
+        })
+        .collect();
+    let payload = WireResponsesPayload {
+        model: &selection.model_name,
+        stream: true,
+        store: false,
+        include: ["reasoning.encrypted_content"],
+        input,
+        instructions,
+        prompt_cache_key: request.prompt_cache_key.as_deref().filter(|key| !key.trim().is_empty()),
+        max_output_tokens: request.max_output_tokens,
+        tools,
+        reasoning,
+    };
+    serde_json::to_vec(&payload).map_err(|error| {
+        ProviderError::new(ModelErrorKind::Other, format!("failed to encode request: {error}"))
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn openai_responses_stream_request_payload(
     request: &ModelTurnRequest,
     selection: &SelectedModel,
     provider_name: &str,
     endpoint: &str,
 ) -> Result<Value, ProviderError> {
-    let (instructions, input) =
-        openai_responses_input(&request.messages, &request.images, selection, provider_name, endpoint)?;
-    let mut payload = json!({
-        "model": selection.model_name,
-        "stream": true,
-        "store": false,
-        "include": ["reasoning.encrypted_content"],
-    });
-    payload["input"] = Value::Array(input);
-    let reasoning = reasoning_wire_decision(selection);
-    if let Some(instructions) = instructions {
-        payload["instructions"] = Value::String(instructions);
-    }
-    if let Some(prompt_cache_key) = request.prompt_cache_key.as_deref().filter(|key| !key.trim().is_empty()) {
-        payload["prompt_cache_key"] = json!(prompt_cache_key);
-    }
-    payload["max_output_tokens"] = json!(request.max_output_tokens);
-    if !request.tools.is_empty() {
-        payload["tools"] = Value::Array(
-            request
-                .tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters_schema,
-                        // 保留工具允许省略的参数，避免 Responses 自动改写为 strict schema。
-                        "strict": false,
-                    })
-                })
-                .collect(),
-        );
-    }
-    match reasoning.enabled {
-        Some(true) => {
-            if let Some(effort) = reasoning.effort {
-                payload["reasoning"] = json!({"effort": effort, "summary": "auto"});
-            }
-        }
-        Some(false) => {
-            payload["reasoning"] = json!({"effort": "none"});
-        }
-        None => {}
-    }
-    Ok(payload)
+    let bytes = encode_openai_responses_stream_request(request, selection, provider_name, endpoint)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        ProviderError::new(ModelErrorKind::Other, format!("failed to decode test payload: {error}"))
+    })
 }
 
 pub(crate) fn parse_openai_responses_response(
@@ -253,24 +425,22 @@ fn parse_responses_message_content(content: Option<Value>) -> Result<(String, bo
     }
 }
 
-pub(crate) fn openai_responses_input(
-    messages: &[Message],
-    images: &std::collections::HashMap<String, std::sync::Arc<str>>,
+fn openai_responses_input<'a>(
+    messages: &'a [Message],
+    images: &'a std::collections::HashMap<String, std::sync::Arc<str>>,
     selection: &SelectedModel,
     provider_name: &str,
     endpoint: &str,
-) -> Result<(Option<String>, Vec<Value>), ProviderError> {
+) -> Result<(Option<String>, Vec<WireResponsesItem<'a>>), ProviderError> {
     let (instructions, rest) = split_leading_instructions(messages);
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(rest.len());
     for message in rest {
         match message {
             Message::ToolResult { tool_call_id, is_error, .. } => {
-                let mut item = json!({
-                    "type": "function_call_output",
-                    "call_id": tool_call_id,
+                items.push(WireResponsesItem::FunctionCallOutput {
+                    call_id: tool_call_id,
+                    output: responses_content(message, images, *is_error)?,
                 });
-                item["output"] = responses_content(message, images, *is_error)?;
-                items.push(item);
             }
             Message::Assistant { content, .. } => {
                 let same_provider =
@@ -284,52 +454,35 @@ pub(crate) fn openai_responses_input(
                         )
                     });
                 for block in content {
-                    let (fields, metadata): (Vec<(&str, Value)>, Option<&ProviderBlockMetadata>) = match block
-                    {
-                        ContentBlock::Text { text, metadata, .. } => (
-                            vec![
-                                ("type", json!("message")),
-                                ("role", json!("assistant")),
-                                ("content", json!([{"type": "output_text", "text": text}])),
-                            ],
-                            metadata.as_ref(),
-                        ),
+                    match block {
+                        ContentBlock::Text { text, metadata, .. } => {
+                            items.push(WireResponsesItem::AssistantMessage {
+                                text,
+                                metadata: same_provider.then(|| metadata.as_ref().map(|m| &m.0)).flatten(),
+                                drop_id: dropped_reasoning,
+                            });
+                        }
                         ContentBlock::Thinking { thinking, metadata }
                             if same_provider && has_replayable_reasoning(metadata.as_ref()) =>
                         {
-                            let summary = if thinking.is_empty() {
-                                vec![]
-                            } else {
-                                vec![json!({"type": "summary_text", "text": thinking})]
-                            };
-                            (
-                                vec![("type", json!("reasoning")), ("summary", Value::Array(summary))],
-                                metadata.as_ref(),
-                            )
+                            items.push(WireResponsesItem::Reasoning {
+                                thinking,
+                                metadata: metadata.as_ref().map(|m| &m.0),
+                            });
                         }
-                        ContentBlock::ToolCall(call) => (
-                            vec![
-                                ("type", json!("function_call")),
-                                ("call_id", json!(call.tool_call_id)),
-                                ("name", json!(call.tool_name)),
-                                ("arguments", Value::String(serialize_tool_call_arguments(&call.arguments))),
-                            ],
-                            call.metadata.as_ref(),
-                        ),
-                        ContentBlock::Thinking { .. } | ContentBlock::Image(_) => continue,
-                    };
-                    let mut map = if same_provider {
-                        metadata.map(|meta| meta.0.clone()).unwrap_or_default()
-                    } else {
-                        serde_json::Map::new()
-                    };
-                    if dropped_reasoning && !matches!(block, ContentBlock::Thinking { .. }) {
-                        map.remove("id");
+                        ContentBlock::ToolCall(call) => {
+                            items.push(WireResponsesItem::FunctionCall {
+                                call_id: &call.tool_call_id,
+                                name: &call.tool_name,
+                                arguments: serialize_tool_call_arguments(&call.arguments),
+                                metadata: same_provider
+                                    .then(|| call.metadata.as_ref().map(|m| &m.0))
+                                    .flatten(),
+                                drop_id: dropped_reasoning,
+                            });
+                        }
+                        ContentBlock::Thinking { .. } | ContentBlock::Image(_) => {}
                     }
-                    for (key, value) in fields {
-                        map.insert(key.to_string(), value);
-                    }
-                    items.push(Value::Object(map));
                 }
             }
             Message::Developer { .. } | Message::User { .. } | Message::Notification { .. } => {
@@ -338,9 +491,10 @@ pub(crate) fn openai_responses_input(
                 } else {
                     "user"
                 };
-                let mut item = json!({"type": "message", "role": role});
-                item["content"] = responses_content(message, images, false)?;
-                items.push(item);
+                items.push(WireResponsesItem::InputMessage {
+                    role,
+                    content: responses_content(message, images, false)?,
+                });
             }
         }
     }
@@ -361,36 +515,49 @@ fn has_replayable_reasoning(metadata: Option<&ProviderBlockMetadata>) -> bool {
     has_encrypted || has_content
 }
 
-fn responses_content(
-    message: &Message,
-    images: &std::collections::HashMap<String, std::sync::Arc<str>>,
+fn responses_content<'a>(
+    message: &'a Message,
+    images: &'a std::collections::HashMap<String, std::sync::Arc<str>>,
     is_tool_error: bool,
-) -> Result<Value, ProviderError> {
-    let mut text = if is_tool_error {
-        "[Tool error]".to_string()
-    } else {
-        String::new()
-    };
+) -> Result<WireResponsesContent<'a>, ProviderError> {
+    let mut single: Option<&'a str> = None;
+    let mut joined: Option<String> = is_tool_error.then(|| "[Tool error]".to_string());
     let mut image_parts = Vec::new();
     for block in message.content() {
         match block {
-            ContentBlock::Text { text: part, .. } => push_non_empty_text(&mut text, part),
+            ContentBlock::Text { text: part, .. } if !part.is_empty() => {
+                if let Some(buf) = &mut joined {
+                    push_non_empty_text(buf, part);
+                } else if let Some(first) = single {
+                    let mut buf = String::with_capacity(first.len() + part.len() + 2);
+                    buf.push_str(first);
+                    push_non_empty_text(&mut buf, part);
+                    joined = Some(buf);
+                } else {
+                    single = Some(part.as_str());
+                }
+            }
             ContentBlock::Image(image) => {
                 let url = image_data_url(images, &image.id)?;
-                image_parts.push(json!({"type": "input_image", "image_url": url}));
+                image_parts.push(WireInputPart::Image { image_url: url });
             }
-            ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
+            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
         }
     }
+    let text = if let Some(buf) = joined {
+        Cow::Owned(buf)
+    } else if let Some(first) = single {
+        Cow::Borrowed(first)
+    } else {
+        Cow::Borrowed("")
+    };
     if image_parts.is_empty() {
-        return Ok(Value::String(text));
+        return Ok(WireResponsesContent::Text(text));
     }
     let mut parts = Vec::with_capacity(1 + image_parts.len());
-    let mut input = json!({"type": "input_text"});
-    input["text"] = Value::String(text);
-    parts.push(input);
+    parts.push(WireInputPart::Text { text });
     parts.extend(image_parts);
-    Ok(Value::Array(parts))
+    Ok(WireResponsesContent::Parts(parts))
 }
 
 fn summary_part_separator(existing: &str, next: &str) -> &'static str {

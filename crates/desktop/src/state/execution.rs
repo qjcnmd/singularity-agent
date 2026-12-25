@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use protocol::{
     ContextModule, HistoryItem, HistoryMessageRole, SessionReadResult, SessionRuntime, ThreadSummary,
     ThreadTurn, ToolResult, ToolStatus, TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus,
@@ -16,7 +18,7 @@ pub enum SessionContext {
 pub struct SessionView {
     pub summary: ThreadSummary,
     pub runtime: SessionRuntime,
-    pub facts: Vec<ThreadTurn>,
+    pub facts: Vec<Arc<ThreadTurn>>,
     pub preparing: Option<protocol::ToolPreparation>,
     pub context: SessionContext,
     pub compaction_committed: bool,
@@ -107,7 +109,7 @@ pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnve
     };
     let Some(idx) = facts.iter().rposition(|turn| turn.turn_id == turn_id) else {
         if let TurnEvent::TurnStarted { started_at } = envelope.event {
-            facts.push(ThreadTurn {
+            facts.push(Arc::new(ThreadTurn {
                 turn_id,
                 status: TurnStatus::Running,
                 started_at,
@@ -115,7 +117,7 @@ pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnve
                 error: None,
                 items: Vec::new(),
                 stats: None,
-            });
+            }));
         }
         return;
     };
@@ -129,9 +131,10 @@ pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnve
             _ => None,
         };
     }
-    let Some(turn) = facts.get_mut(idx) else {
+    let Some(turn_arc) = facts.get_mut(idx) else {
         return;
     };
+    let turn = Arc::make_mut(turn_arc);
     match envelope.event {
         TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated | TurnEvent::ToolPreparing(_) => {}
         TurnEvent::TurnStarted { started_at } => {

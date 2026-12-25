@@ -386,12 +386,6 @@ fn idle_context_tokens(
     transcript: &ActiveTranscript<'_>,
     already_cleared: &HashSet<&str>,
 ) -> u64 {
-    let estimated = context_token_estimate_with_dir(
-        transcript.entries(),
-        &session.image_directory(),
-        None,
-        already_cleared,
-    );
     let last_reported = session
         .entries()
         .iter()
@@ -404,6 +398,11 @@ fn idle_context_tokens(
         })
         .and_then(|obs| obs.usage.as_ref().map(|usage| usage.input_tokens))
         .unwrap_or(0);
+    if last_reported >= IDLE_CLEAR_MIN_CONTEXT_TOKENS {
+        return last_reported;
+    }
+    let estimated =
+        super::context::context_token_estimate_for(transcript.entries(), session, None, already_cleared);
     estimated.max(last_reported)
 }
 

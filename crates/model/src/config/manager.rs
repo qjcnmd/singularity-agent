@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 use protocol::{
     ModelConfigurationInput, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput, RedactedModel,
@@ -28,10 +29,37 @@ impl ModelConfigurationSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Default)]
+struct ConfigCache {
+    populated: bool,
+    stamp: Option<FileStamp>,
+    config: Option<Arc<UserConfigFile>>,
+    catalog: Option<Arc<RedactedModelCatalog>>,
+}
+
+impl std::fmt::Debug for ConfigCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConfigCache")
+            .field("populated", &self.populated)
+            .field("stamp", &self.stamp)
+            .field("has_config", &self.config.is_some())
+            .field("has_catalog", &self.catalog.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub struct ModelConfigManager {
     directory: PathBuf,
-    access: Mutex<()>,
+    write_lock: Mutex<()>,
+    cache: RwLock<ConfigCache>,
 }
 
 impl ModelConfigManager {
@@ -39,8 +67,7 @@ impl ModelConfigManager {
         &self,
         selection: &ModelSelection,
     ) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
-        let _access = self.lock();
-        let config = read_user_config_file(&self.directory)?.ok_or_else(|| {
+        let config = self.load_cached()?.ok_or_else(|| {
             configuration_error(format!("缺少提供方配置：{}", crate::USER_CONFIG_FILE_NAME))
         })?;
         resolve_model_selection(&config, selection)
@@ -51,13 +78,13 @@ impl ModelConfigManager {
     }
 
     pub fn context_window(&self, selection: &ModelSelection) -> Option<u64> {
-        let _access = self.lock();
-        let config = read_user_config_file(&self.directory).ok()??;
+        let config = self.load_cached().ok()??;
         let model = config.providers.get(&selection.provider)?.models.get(&selection.model)?;
         (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
     }
+
     pub fn remove_provider(&self, provider_id: &str) -> Result<RedactedModelCatalog, ProviderError> {
-        let _access = self.lock();
+        let _write = self.lock_write();
         let mut data = read_user_config_file(&self.directory)?
             .ok_or_else(|| configuration_error("尚未配置模型提供方"))?;
         if data.providers.remove(provider_id).is_none() {
@@ -65,7 +92,9 @@ impl ModelConfigManager {
         }
         clear_invalid_default_selection(&mut data);
         write_user_config_file(&self.directory, &data)?;
-        Ok(catalog_from_data(&data))
+        let catalog = catalog_from_data(&data);
+        self.store_cache(Some(data), Some(catalog.clone()));
+        Ok(catalog)
     }
 
     pub async fn discover_models(
@@ -87,12 +116,11 @@ impl ModelConfigManager {
                 let manager = Arc::clone(self);
                 let provider_id = provider_id.to_owned();
                 tokio::task::spawn_blocking(move || {
-                    let _access = manager.lock();
-                    let existing = read_user_config_file(&manager.directory)?
-                        .and_then(|mut config| config.providers.remove(&provider_id));
+                    let config = manager.load_cached()?;
+                    let existing = config.as_deref().and_then(|c| c.providers.get(&provider_id));
                     resolve_api_key(
                         None,
-                        existing.as_ref().map(|p| (p.base_url.as_str(), p.api_key.as_str())),
+                        existing.map(|p| (p.base_url.as_str(), p.api_key.as_str())),
                         &target_url,
                         PROVIDER_ORIGIN_CHANGE_ERROR,
                     )
@@ -105,17 +133,34 @@ impl ModelConfigManager {
     }
 
     pub fn open(directory: PathBuf) -> Self {
-        Self { directory, access: Mutex::new(()) }
+        Self {
+            directory,
+            write_lock: Mutex::new(()),
+            cache: RwLock::new(ConfigCache::default()),
+        }
     }
 
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {
-        let _access = self.lock();
+        let stamp = self.current_stamp();
+        if let Ok(guard) = self.cache.read()
+            && guard.populated
+            && guard.stamp == stamp
+            && let Some(catalog) = &guard.catalog
+        {
+            return (**catalog).clone();
+        }
         match read_user_config_file(&self.directory) {
             Ok(Some(data)) => {
                 warn_if_malformed_web_search(data.web_search.as_ref());
-                catalog_from_data(&data)
+                let catalog = catalog_from_data(&data);
+                self.store_cache_with_stamp(stamp, Some(data), Some(catalog.clone()));
+                catalog
             }
-            Ok(None) => empty_catalog(None, redacted_web_search(None)),
+            Ok(None) => {
+                let catalog = empty_catalog(None, redacted_web_search(None));
+                self.store_cache_with_stamp(stamp, None, Some(catalog.clone()));
+                catalog
+            }
             Err(error) => empty_catalog(Some(error.to_string()), redacted_web_search(None)),
         }
     }
@@ -125,7 +170,7 @@ impl ModelConfigManager {
         input: ProviderConfigurationInput,
         api_key: Option<&str>,
     ) -> Result<RedactedModelCatalog, ProviderError> {
-        let _access = self.lock();
+        let _write = self.lock_write();
         validate_identifier(&input.provider_id, "提供方标识")?;
         let base_url = crate::provider::canonical_base_url(&input.base_url).to_string();
         let target_url = validate_base_url(&base_url)?;
@@ -152,7 +197,9 @@ impl ModelConfigManager {
         );
         clear_invalid_default_selection(&mut config);
         write_user_config_file(&self.directory, &config)?;
-        Ok(catalog_from_data(&config))
+        let catalog = catalog_from_data(&config);
+        self.store_cache(Some(config), Some(catalog.clone()));
+        Ok(catalog)
     }
 
     pub fn save_web_search(
@@ -160,7 +207,7 @@ impl ModelConfigManager {
         base_url: &str,
         api_key: Option<&str>,
     ) -> Result<RedactedModelCatalog, ProviderError> {
-        let _access = self.lock();
+        let _write = self.lock_write();
         let normalized_url = crate::provider::canonical_base_url(web_search_base_url(base_url)).to_string();
         let target_url = validate_base_url(&normalized_url)?;
         let mut config = read_user_config_file(&self.directory)?.unwrap_or_default();
@@ -172,18 +219,65 @@ impl ModelConfigManager {
         )?;
         config.web_search = Some(UserConfigWebSearch { base_url: normalized_url, api_key: key });
         write_user_config_file(&self.directory, &config)?;
-        Ok(catalog_from_data(&config))
+        let catalog = catalog_from_data(&config);
+        self.store_cache(Some(config), Some(catalog.clone()));
+        Ok(catalog)
     }
 
     pub fn web_search_access(&self) -> Option<WebSearchAccess> {
-        let _access = self.lock();
-        let web = read_user_config_file(&self.directory).ok()??.web_search?;
-        let base_url = validate_web_search(&web)?.to_string();
-        Some(WebSearchAccess::new(base_url, web.api_key))
+        let config = self.load_cached().ok()??;
+        let web = config.web_search.as_ref()?;
+        let base_url = validate_web_search(web)?.to_string();
+        Some(WebSearchAccess::new(base_url, web.api_key.clone()))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.access.lock().expect("model configuration lock poisoned")
+    fn current_stamp(&self) -> Option<FileStamp> {
+        let meta = std::fs::metadata(self.directory.join(crate::USER_CONFIG_FILE_NAME)).ok()?;
+        Some(FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+
+    fn load_cached(&self) -> Result<Option<Arc<UserConfigFile>>, ProviderError> {
+        let stamp = self.current_stamp();
+        if let Ok(guard) = self.cache.read()
+            && guard.populated
+            && guard.stamp == stamp
+        {
+            return Ok(guard.config.as_ref().map(Arc::clone));
+        }
+        let loaded = read_user_config_file(&self.directory)?.map(Arc::new);
+        if let Ok(mut guard) = self.cache.write() {
+            guard.populated = true;
+            guard.stamp = stamp;
+            guard.config = loaded.as_ref().map(Arc::clone);
+            guard.catalog = None;
+        }
+        Ok(loaded)
+    }
+
+    fn store_cache(&self, config: Option<UserConfigFile>, catalog: Option<RedactedModelCatalog>) {
+        let stamp = self.current_stamp();
+        self.store_cache_with_stamp(stamp, config, catalog);
+    }
+
+    fn store_cache_with_stamp(
+        &self,
+        stamp: Option<FileStamp>,
+        config: Option<UserConfigFile>,
+        catalog: Option<RedactedModelCatalog>,
+    ) {
+        if let Ok(mut guard) = self.cache.write() {
+            guard.populated = true;
+            guard.stamp = stamp;
+            guard.config = config.map(Arc::new);
+            guard.catalog = catalog.map(Arc::new);
+        }
+    }
+
+    fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().expect("model configuration lock poisoned")
     }
 }
 

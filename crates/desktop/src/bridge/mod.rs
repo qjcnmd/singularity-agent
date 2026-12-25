@@ -226,6 +226,7 @@ struct QueueInner {
 #[derive(Clone)]
 pub struct BridgeQueue {
     inner: Arc<Mutex<QueueInner>>,
+    wake_pending: Arc<AtomicBool>,
     waker: Option<Waker>,
 }
 
@@ -233,6 +234,7 @@ impl BridgeQueue {
     pub fn new(waker: Option<Waker>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(QueueInner::default())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
             waker,
         }
     }
@@ -279,6 +281,7 @@ impl BridgeQueue {
 
     pub fn drain(&self) -> Vec<BridgeEvent> {
         let mut inner = self.inner.lock().expect("bridge queue lock poisoned");
+        self.wake_pending.store(false, Ordering::Release);
         let total = inner.rpc_events.len() + inner.stream_events.len();
         if total == 0 {
             return Vec::new();
@@ -295,7 +298,9 @@ impl BridgeQueue {
     }
 
     fn wake(&self) {
-        if let Some(waker) = &self.waker {
+        if let Some(waker) = &self.waker
+            && !self.wake_pending.swap(true, Ordering::AcqRel)
+        {
             waker();
         }
     }

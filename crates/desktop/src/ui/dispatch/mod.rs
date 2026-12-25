@@ -319,16 +319,7 @@ pub(super) fn workspace_changes_version(app: &DesktopApp, ws: &str) -> String {
             protocol::SessionPhase::Compacting => "compacting",
             protocol::SessionPhase::Stopping => "stopping",
         };
-        for turn in &session.facts {
-            for item in &turn.items {
-                if let HistoryItem::Tool { name, status, .. } = item
-                    && *status == protocol::ToolStatus::Completed
-                    && crate::state::tool_catalog::is_mutating_tool(name)
-                {
-                    mutating += 1;
-                }
-            }
-        }
+        mutating = app.store.timeline_summary().completed_mutations;
     }
     let bg_sig = app.store.active_background_tasks().len();
     format!("{phase}:{fact_count}:{mutating}:{bg_sig}")
@@ -342,6 +333,7 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.workspace_changes.clear(None);
     app.store.changes_version_by_ws.clear();
     app.store.context_preview.clear();
+    app.store.context_preview_req_seq.clear();
     app.store.context_preview_errors.clear();
     app.store.failed_file_tabs.clear();
     app.store.failed_session_images.clear();
@@ -400,11 +392,12 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
     match tab {
         FileTab::Changes { cwd, focus_path, .. } => {
             let ws_key = workspace_key(&cwd);
-            if app.store.workspace_changes.latest_changed_files(&cwd).is_none() {
-                let seq = app.store.workspace_changes.begin_request();
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.changed_files(cwd.clone(), seq);
-                }
+            // The active workspace is checked below with its current version.
+            if app.store.active_workspace().is_none_or(|ws| workspace_key(ws) != ws_key)
+                && let Some(bridge) = app.bridge.as_ref()
+                && let Some(seq) = app.store.workspace_changes.request_files(&cwd, false)
+            {
+                bridge.changed_files(cwd.clone(), seq);
             }
             if let Some(path) = focus_path {
                 let norm_path = normalize_path(&path);
@@ -446,6 +439,7 @@ fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
     };
     let ws_key = workspace_key(&ws);
     if (app.store.prefs.background_open || app.store.active_session_id().is_none())
+        && !app.store.context_preview_req_seq.contains_key(&ws_key)
         && !app.store.context_preview.contains_key(&ws_key)
         && !app.store.context_preview_errors.contains_key(&ws_key)
     {
@@ -456,13 +450,12 @@ fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
     }
     let ver = workspace_changes_version(app, &ws);
     let stale = app.store.changes_version_by_ws.get(&ws_key).map(String::as_str) != Some(ver.as_str());
-    if stale || app.store.workspace_changes.latest_changed_files(&ws).is_none() {
+    if let Some(seq) = app.store.workspace_changes.request_files(&ws, stale) {
         app.store.changes_version_by_ws.insert(ws_key.clone(), ver);
         if stale {
             app.inflight_diffs.retain(|(k_ws, _)| k_ws != &ws_key);
             app.diff_errors.retain(|(k_ws, _), _| k_ws != &ws_key);
         }
-        let seq = app.store.workspace_changes.begin_request();
         if let Some(bridge) = app.bridge.as_ref() {
             bridge.changed_files(ws.clone(), seq);
         }

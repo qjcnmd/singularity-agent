@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use protocol::{
     HistoryItem, HistoryMessageRole, SessionModelUsage, SessionOperation, SessionRuntime, ThreadTurn,
@@ -11,6 +12,45 @@ use crate::state::copy::{
 };
 use crate::state::execution::has_error_item;
 use crate::state::tool_catalog::get_tool_spec;
+
+#[derive(Debug, Default)]
+pub struct TimelineSummary {
+    pub todos: Vec<super::todos::TodoItem>,
+    pub completed_mutations: usize,
+    pub has_message_images: bool,
+}
+
+impl super::AppStore {
+    pub fn timeline_summary(&self) -> &TimelineSummary {
+        self.timeline_summary.get_or_init(|| {
+            self.sync
+                .session
+                .as_ref()
+                .map_or_else(Default::default, |s| TimelineSummary::from_facts(&s.facts))
+        })
+    }
+}
+
+impl TimelineSummary {
+    fn from_facts(facts: &[Arc<ThreadTurn>]) -> Self {
+        let mut summary = Self {
+            todos: super::todos::latest_todos(facts),
+            ..Self::default()
+        };
+        for item in facts.iter().flat_map(|turn| &turn.items) {
+            match item {
+                HistoryItem::Tool { name, status: ToolStatus::Completed, .. }
+                    if super::tool_catalog::is_mutating_tool(name) =>
+                {
+                    summary.completed_mutations += 1;
+                }
+                HistoryItem::Message { images, .. } => summary.has_message_images |= !images.is_empty(),
+                _ => {}
+            }
+        }
+        summary
+    }
+}
 
 pub use crate::state::activity::{
     ActivityIconKind, ActivitySummary, ToolDisplayView, plain_command_output, summarize_activity,
@@ -246,7 +286,7 @@ pub(super) fn continuing_item<'a>(
 }
 
 pub fn build_timeline(
-    turns: &[ThreadTurn],
+    turns: &[Arc<ThreadTurn>],
     runtime: Option<&SessionRuntime>,
     preparing: Option<&protocol::ToolPreparation>,
 ) -> Vec<TimelineRow> {

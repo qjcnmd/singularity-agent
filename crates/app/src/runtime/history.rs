@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use agent::session::{
     LedgerRecord, ProviderAttemptStatus, RequestObservation, RequestPurpose, SessionData, SessionEntry,
@@ -15,7 +16,7 @@ pub(crate) struct HistoryProjector {
     usage: SessionModelUsage,
     latest_context: Option<LatestContextUsage>,
     last_observed_entry_id: Option<String>,
-    turns: Vec<ThreadTurn>,
+    turns: Vec<Arc<ThreadTurn>>,
     last_turn_tools: HashMap<String, usize>,
 }
 
@@ -40,7 +41,7 @@ impl HistoryProjector {
         id.clear();
         id.push_str(entry_id);
         accumulate_request_usage(&mut self.usage, observation);
-        if let Some(turn) = self.turns.last_mut() {
+        if let Some(turn) = self.turns.last_mut().map(Arc::make_mut) {
             turn.stats = Some(self.usage.clone());
         }
         if observation.purpose != RequestPurpose::Compaction
@@ -102,7 +103,7 @@ impl HistoryProjector {
         } = entry
         {
             self.last_turn_tools.clear();
-            self.turns.push(ThreadTurn {
+            self.turns.push(Arc::new(ThreadTurn {
                 started_at: timestamp.clone(),
                 finished_at: None,
                 turn_id: turn_id.clone(),
@@ -110,10 +111,10 @@ impl HistoryProjector {
                 error: None,
                 items: Vec::new(),
                 stats: Some(self.usage.clone()),
-            });
+            }));
             return Ok(());
         }
-        let Some(turn) = self.turns.last_mut() else {
+        let Some(turn) = self.turns.last_mut().map(Arc::make_mut) else {
             return Ok(());
         };
         match entry {

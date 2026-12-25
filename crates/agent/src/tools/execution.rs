@@ -153,6 +153,7 @@ impl ToolExecution {
         &self.content
     }
 
+    #[cfg(test)]
     pub(crate) fn display(&self) -> Option<&ToolDisplay> {
         self.display.as_deref()
     }
@@ -161,8 +162,12 @@ impl ToolExecution {
         self.display.map_or(self.content, |display| display.output)
     }
 
-    pub(crate) fn images(&self) -> &[crate::image::InputImage] {
-        &self.images
+    pub(crate) fn take_content(&mut self) -> String {
+        std::mem::take(&mut self.content)
+    }
+
+    pub(crate) fn take_display(&mut self) -> Option<ToolDisplay> {
+        self.display.take().map(|display| *display)
     }
 
     pub(crate) fn take_images(&mut self) -> Vec<crate::image::InputImage> {

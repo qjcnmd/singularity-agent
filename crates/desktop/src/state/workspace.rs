@@ -412,7 +412,7 @@ pub struct WorkspaceChangesCache {
     next_seq: u64,
     cleared_all_seq: u64,
     cleared_seq: BTreeMap<String, u64>,
-    latest_seq: BTreeMap<String, u64>,
+    pending_files: BTreeMap<String, u64>,
     latest_files: BTreeMap<String, Vec<ChangedFile>>,
     latest_diff_seq: BTreeMap<String, u64>,
     diffs: BTreeMap<String, SessionFileDiffResult>,
@@ -431,7 +431,7 @@ impl WorkspaceChangesCache {
             None => {
                 self.cleared_all_seq = clear_seq;
                 self.cleared_seq.clear();
-                self.latest_seq.clear();
+                self.pending_files.clear();
                 self.latest_files.clear();
                 self.latest_diff_seq.clear();
                 self.diffs.clear();
@@ -442,21 +442,32 @@ impl WorkspaceChangesCache {
                 let prefix = format!("{ws_key}\0");
                 self.latest_files.remove(&ws_key);
                 self.cleared_seq.insert(ws_key.clone(), clear_seq);
-                self.latest_seq.insert(ws_key, clear_seq);
+                self.pending_files.remove(&ws_key);
                 self.latest_diff_seq.retain(|k, _| !k.starts_with(&prefix));
                 remove_prefixed(&mut self.diffs, &mut self.diffs_order.borrow_mut(), &prefix);
             }
         }
     }
 
-    pub fn store_changed_files(&mut self, workspace_root: &str, seq: u64, files: Vec<ChangedFile>) -> bool {
-        let ws_key = workspace_key(workspace_root);
-        let floor = self.cleared_all_seq.max(self.latest_seq.get(&ws_key).copied().unwrap_or(0));
-        if seq <= floor {
+    pub fn request_files(&mut self, root: &str, refresh: bool) -> Option<u64> {
+        let key = workspace_key(root);
+        if !refresh && (self.pending_files.contains_key(&key) || self.latest_files.contains_key(&key)) {
+            return None;
+        }
+        let seq = self.begin_request();
+        self.pending_files.insert(key, seq);
+        Some(seq)
+    }
+
+    pub fn finish_files(&mut self, root: &str, seq: u64, files: Option<Vec<ChangedFile>>) -> bool {
+        let key = workspace_key(root);
+        if self.pending_files.get(&key) != Some(&seq) {
             return false;
         }
-        self.latest_seq.insert(ws_key.clone(), seq);
-        self.latest_files.insert(ws_key, files);
+        self.pending_files.remove(&key);
+        // A failure must not trigger another scan from the same bridge event.
+        let Some(files) = files else { return false };
+        self.latest_files.insert(key, files);
         true
     }
 

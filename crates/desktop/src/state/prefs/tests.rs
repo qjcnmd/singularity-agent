@@ -59,13 +59,13 @@ fn persisted_view_round_trips_and_clamps_invalid_values() {
 fn prefs_debouncer_transitions_at_100ms() {
     let start = Instant::now();
     let mut debouncer = PrefsDebouncer::default();
-    assert!(!debouncer.is_pending());
+    assert!(debouncer.deadline().is_none());
     debouncer.schedule(start);
-    assert!(debouncer.is_pending());
+    assert_eq!(debouncer.deadline(), Some(start + Duration::from_millis(100)));
     assert!(!debouncer.poll_due(start + Duration::from_millis(99)));
     assert!(debouncer.poll_due(start + Duration::from_millis(100)));
-    assert!(!debouncer.is_pending());
+    assert!(debouncer.deadline().is_none());
     debouncer.schedule(start);
     assert!(debouncer.cancel());
-    assert!(!debouncer.is_pending());
+    assert!(debouncer.deadline().is_none());
 }

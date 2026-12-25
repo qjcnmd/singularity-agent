@@ -46,7 +46,7 @@ impl HeaderUi {
     pub fn tick(&mut self, dt_sec: f64, is_running: bool, reduced_motion: bool) -> bool {
         let mut active = self.menu_enter.tick(dt_sec);
         active |= self.status_motion.tick_with_reduced(dt_sec, reduced_motion);
-        if is_running {
+        if is_running && !reduced_motion {
             self.stream_time_sec = (self.stream_time_sec + clamp_dt(dt_sec) as f32) % 2.8;
             active = true;
         }
