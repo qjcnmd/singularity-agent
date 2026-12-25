@@ -16,7 +16,7 @@ use crate::error::{ModelErrorKind, ProviderError};
 use crate::provider::{
     image_data_url, message_metadata_for, reasoning_wire_decision, split_leading_instructions,
 };
-use crate::types::{ContentBlock, Message, ModelTurnRequest, push_non_empty_text};
+use crate::types::{ContentBlock, Message, ModelTurnRequest};
 
 #[derive(Clone, Copy, Serialize)]
 struct EphemeralCacheControl {
@@ -76,21 +76,6 @@ struct WireMessage<'a> {
     content: Vec<WireBlock<'a>>,
 }
 
-struct EmptyObject;
-
-impl Serialize for EmptyObject {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_map(Some(0))?.end()
-    }
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum WireToolInput<'a> {
-    Object(&'a Value),
-    Empty(EmptyObject),
-}
-
 #[derive(Serialize)]
 struct WireImageSource<'a> {
     #[serde(rename = "type")]
@@ -127,28 +112,37 @@ impl Serialize for WireThinkingBlock<'_> {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum WireBlock<'a> {
     Text {
         text: Cow<'a, str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<EphemeralCacheControl>,
     },
     Image {
         source: WireImageSource<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<EphemeralCacheControl>,
     },
     ToolUse {
         id: &'a str,
         name: &'a str,
-        input: WireToolInput<'a>,
+        input: Cow<'a, Map<String, Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<EphemeralCacheControl>,
     },
     ToolResult {
         tool_use_id: &'a str,
         content: WireToolResultContent<'a>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<EphemeralCacheControl>,
     },
+    #[serde(untagged)]
     Thinking(WireThinkingBlock<'a>),
+    #[serde(untagged)]
     RawObject(&'a Map<String, Value>),
 }
 
@@ -166,66 +160,6 @@ impl WireBlock<'_> {
                 true
             }
             Self::Text { .. } | Self::Thinking(_) | Self::RawObject(_) => false,
-        }
-    }
-}
-
-impl Serialize for WireBlock<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text { text, cache_control } => {
-                let len = 2 + usize::from(cache_control.is_some());
-                let mut map = serializer.serialize_map(Some(len))?;
-                map.serialize_entry("type", "text")?;
-                map.serialize_entry("text", text)?;
-                if let Some(cc) = cache_control {
-                    map.serialize_entry("cache_control", cc)?;
-                }
-                map.end()
-            }
-            Self::Image { source, cache_control } => {
-                let len = 2 + usize::from(cache_control.is_some());
-                let mut map = serializer.serialize_map(Some(len))?;
-                map.serialize_entry("type", "image")?;
-                map.serialize_entry("source", source)?;
-                if let Some(cc) = cache_control {
-                    map.serialize_entry("cache_control", cc)?;
-                }
-                map.end()
-            }
-            Self::ToolUse { id, name, input, cache_control } => {
-                let len = 4 + usize::from(cache_control.is_some());
-                let mut map = serializer.serialize_map(Some(len))?;
-                map.serialize_entry("type", "tool_use")?;
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("name", name)?;
-                map.serialize_entry("input", input)?;
-                if let Some(cc) = cache_control {
-                    map.serialize_entry("cache_control", cc)?;
-                }
-                map.end()
-            }
-            Self::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-                cache_control,
-            } => {
-                let len = 3 + usize::from(*is_error) + usize::from(cache_control.is_some());
-                let mut map = serializer.serialize_map(Some(len))?;
-                map.serialize_entry("type", "tool_result")?;
-                map.serialize_entry("tool_use_id", tool_use_id)?;
-                map.serialize_entry("content", content)?;
-                if *is_error {
-                    map.serialize_entry("is_error", &true)?;
-                }
-                if let Some(cc) = cache_control {
-                    map.serialize_entry("cache_control", cc)?;
-                }
-                map.end()
-            }
-            Self::Thinking(block) => block.serialize(serializer),
-            Self::RawObject(raw) => raw.serialize(serializer),
         }
     }
 }
@@ -377,40 +311,12 @@ fn apply_rolling_message_cache_control(messages: &mut [WireMessage<'_>]) {
     }
 }
 
-fn borrowed_or_joined_text(content: &[ContentBlock]) -> Cow<'_, str> {
-    let mut single: Option<&str> = None;
-    let mut joined: Option<String> = None;
-    for block in content {
-        if let ContentBlock::Text { text, .. } = block
-            && !text.is_empty()
-        {
-            if let Some(buf) = &mut joined {
-                push_non_empty_text(buf, text);
-            } else if let Some(first) = single {
-                let mut buf = String::with_capacity(first.len() + text.len() + 2);
-                buf.push_str(first);
-                push_non_empty_text(&mut buf, text);
-                joined = Some(buf);
-            } else {
-                single = Some(text.as_str());
-            }
-        }
-    }
-    if let Some(buf) = joined {
-        Cow::Owned(buf)
-    } else if let Some(first) = single {
-        Cow::Borrowed(first)
-    } else {
-        Cow::Borrowed("")
-    }
-}
-
 fn encode_user_blocks<'a>(
     message: &'a Message,
     images: &'a HashMap<String, std::sync::Arc<str>>,
     cache_breakpoint: bool,
 ) -> Result<Vec<WireBlock<'a>>, ProviderError> {
-    let text = borrowed_or_joined_text(message.content());
+    let text = message.text_with_prefix("");
     let mut image_blocks = Vec::new();
     for block in message.content() {
         if let ContentBlock::Image(image) = block {
@@ -434,7 +340,7 @@ fn encode_tool_result_content<'a>(
     images: &'a HashMap<String, std::sync::Arc<str>>,
 ) -> Result<WireToolResultContent<'a>, ProviderError> {
     if message.images().next().is_none() {
-        return Ok(WireToolResultContent::Text(borrowed_or_joined_text(message.content())));
+        return Ok(WireToolResultContent::Text(message.text_with_prefix("")));
     }
     Ok(WireToolResultContent::Blocks(encode_user_blocks(message, images, false)?))
 }
@@ -480,14 +386,10 @@ fn encode_assistant_blocks<'a>(
                 });
             }
             ContentBlock::ToolCall(call) => {
-                let input = match &call.arguments {
-                    Value::Object(_) => WireToolInput::Object(&call.arguments),
-                    _ => WireToolInput::Empty(EmptyObject),
-                };
                 blocks.push(WireBlock::ToolUse {
                     id: &call.tool_call_id,
                     name: &call.tool_name,
-                    input,
+                    input: call.arguments.as_object().map_or_else(|| Cow::Owned(Map::new()), Cow::Borrowed),
                     cache_control: None,
                 });
             }

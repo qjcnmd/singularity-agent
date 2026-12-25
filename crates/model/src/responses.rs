@@ -22,7 +22,7 @@ use crate::provider::{
 };
 use crate::types::{
     CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest,
-    ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata, push_non_empty_text,
+    ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata,
 };
 
 #[derive(Serialize)]
@@ -520,37 +520,12 @@ fn responses_content<'a>(
     images: &'a std::collections::HashMap<String, std::sync::Arc<str>>,
     is_tool_error: bool,
 ) -> Result<WireResponsesContent<'a>, ProviderError> {
-    let mut single: Option<&'a str> = None;
-    let mut joined: Option<String> = is_tool_error.then(|| "[Tool error]".to_string());
+    let text = message.text_with_prefix(if is_tool_error { "[Tool error]" } else { "" });
     let mut image_parts = Vec::new();
-    for block in message.content() {
-        match block {
-            ContentBlock::Text { text: part, .. } if !part.is_empty() => {
-                if let Some(buf) = &mut joined {
-                    push_non_empty_text(buf, part);
-                } else if let Some(first) = single {
-                    let mut buf = String::with_capacity(first.len() + part.len() + 2);
-                    buf.push_str(first);
-                    push_non_empty_text(&mut buf, part);
-                    joined = Some(buf);
-                } else {
-                    single = Some(part.as_str());
-                }
-            }
-            ContentBlock::Image(image) => {
-                let url = image_data_url(images, &image.id)?;
-                image_parts.push(WireInputPart::Image { image_url: url });
-            }
-            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } | ContentBlock::ToolCall(_) => {}
-        }
+    for image in message.images() {
+        let url = image_data_url(images, &image.id)?;
+        image_parts.push(WireInputPart::Image { image_url: url });
     }
-    let text = if let Some(buf) = joined {
-        Cow::Owned(buf)
-    } else if let Some(first) = single {
-        Cow::Borrowed(first)
-    } else {
-        Cow::Borrowed("")
-    };
     if image_parts.is_empty() {
         return Ok(WireResponsesContent::Text(text));
     }

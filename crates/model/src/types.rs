@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use protocol::ProviderApiProtocol;
@@ -162,7 +163,25 @@ impl Message {
     }
 
     pub fn content_text(&self) -> String {
-        content_text(self.content())
+        self.text_with_prefix("").into_owned()
+    }
+
+    pub(crate) fn text_with_prefix(&self, prefix: &'static str) -> Cow<'_, str> {
+        let mut text = Cow::Borrowed(prefix);
+        for block in self.content() {
+            if let ContentBlock::Text { text: part, .. } = block
+                && !part.is_empty()
+            {
+                if text.is_empty() {
+                    text = Cow::Borrowed(part.as_str());
+                } else {
+                    let buf = text.to_mut();
+                    buf.push('\n');
+                    buf.push_str(part);
+                }
+            }
+        }
+        text
     }
 
     pub fn images(&self) -> impl Iterator<Item = &protocol::ImageAttachment> {
@@ -210,25 +229,6 @@ impl Message {
         content.extend(calls.into_iter().map(ContentBlock::ToolCall));
         Self::Assistant { content, provider_metadata: replay }
     }
-}
-
-pub(crate) fn push_non_empty_text(buf: &mut String, part: &str) {
-    if !part.is_empty() {
-        if !buf.is_empty() {
-            buf.push('\n');
-        }
-        buf.push_str(part);
-    }
-}
-
-fn content_text(content: &[ContentBlock]) -> String {
-    let mut text = String::new();
-    for block in content {
-        if let ContentBlock::Text { text: part, .. } = block {
-            push_non_empty_text(&mut text, part);
-        }
-    }
-    text
 }
 
 #[derive(Debug, Clone, PartialEq)]

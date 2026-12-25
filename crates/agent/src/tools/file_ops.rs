@@ -40,48 +40,24 @@ pub(crate) enum FileTrackStatus {
     ChangedOnDisk,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TrackedFile {
-    stamp: FileStamp,
-    line_count: Option<usize>,
-}
-
 #[derive(Debug, Default)]
 pub struct FileReadTracker {
-    files: Mutex<BTreeMap<String, TrackedFile>>,
+    files: Mutex<BTreeMap<String, FileStamp>>,
 }
 
 impl FileReadTracker {
     pub(crate) fn record_metadata(&self, key: String, metadata: &std::fs::Metadata) {
-        let stamp = FileStamp::from_metadata(metadata);
-        let mut guard = self.files.lock().expect("file read tracker lock poisoned");
-        let existing_lines = guard.get(&key).filter(|entry| entry.stamp == stamp).and_then(|e| e.line_count);
-        guard.insert(key, TrackedFile { stamp, line_count: existing_lines });
-    }
-
-    pub(crate) fn cached_line_count(&self, key: &str, metadata: &std::fs::Metadata) -> Option<usize> {
-        let stamp = FileStamp::from_metadata(metadata);
         self.files
             .lock()
             .expect("file read tracker lock poisoned")
-            .get(key)
-            .filter(|entry| entry.stamp == stamp)
-            .and_then(|entry| entry.line_count)
-    }
-
-    pub(crate) fn record_line_count(&self, key: String, metadata: &std::fs::Metadata, total_lines: usize) {
-        let stamp = FileStamp::from_metadata(metadata);
-        self.files
-            .lock()
-            .expect("file read tracker lock poisoned")
-            .insert(key, TrackedFile { stamp, line_count: Some(total_lines) });
+            .insert(key, FileStamp::from_metadata(metadata));
     }
 
     pub(crate) fn check_status(&self, key: &str, metadata: &std::fs::Metadata) -> FileTrackStatus {
         let recorded = self.files.lock().expect("file read tracker lock poisoned").get(key).copied();
         match recorded {
             None => FileTrackStatus::Untracked,
-            Some(previous) if previous.stamp != FileStamp::from_metadata(metadata) => {
+            Some(previous) if previous != FileStamp::from_metadata(metadata) => {
                 FileTrackStatus::ChangedOnDisk
             }
             Some(_) => FileTrackStatus::Unchanged,
@@ -145,13 +121,7 @@ impl FileReadTracker {
             let Ok(canonical) = path.canonicalize() else {
                 continue;
             };
-            hydrated_files.insert(
-                app_core::workspace_key(&canonical),
-                TrackedFile {
-                    stamp: FileStamp::from_metadata(&meta),
-                    line_count: None,
-                },
-            );
+            hydrated_files.insert(app_core::workspace_key(&canonical), FileStamp::from_metadata(&meta));
         }
         *self.files.lock().expect("file read tracker lock poisoned") = hydrated_files;
     }

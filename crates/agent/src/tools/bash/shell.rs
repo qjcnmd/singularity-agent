@@ -103,37 +103,6 @@ fn find_bash_on_windows() -> Option<PathBuf> {
 /// directly so Unix utilities (`find`, `sort`, `ls`, ...) take precedence over `C:\Windows\System32`.
 #[cfg(windows)]
 pub(super) fn augmented_git_bash_path(bash_exe: &Path) -> Option<OsString> {
-    use std::sync::{Mutex, OnceLock};
-
-    struct CachedPath {
-        bash_exe: PathBuf,
-        raw_path: OsString,
-        augmented: Option<OsString>,
-    }
-
-    static CACHE: OnceLock<Mutex<Option<CachedPath>>> = OnceLock::new();
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.as_ref()
-        && entry.bash_exe == bash_exe
-        && entry.raw_path == current
-    {
-        return entry.augmented.clone();
-    }
-    let computed = compute_augmented_git_bash_path(bash_exe, &current);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedPath {
-            bash_exe: bash_exe.to_path_buf(),
-            raw_path: current,
-            augmented: computed.clone(),
-        });
-    }
-    computed
-}
-
-#[cfg(windows)]
-fn compute_augmented_git_bash_path(bash_exe: &Path, current: &OsString) -> Option<OsString> {
     let usr_bin = bash_exe.parent()?;
     if !usr_bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
         return None;
@@ -154,7 +123,8 @@ fn compute_augmented_git_bash_path(bash_exe: &Path, current: &OsString) -> Optio
         return None;
     }
     let prefix_keys: Vec<String> = dirs.iter().map(|d| app_core::workspace_key(d)).collect();
-    for dir in std::env::split_paths(current) {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&current) {
         if !dir.as_os_str().is_empty() {
             let key = app_core::workspace_key(&dir);
             if !prefix_keys.iter().any(|p| p == &key) {

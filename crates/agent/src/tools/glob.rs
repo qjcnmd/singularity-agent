@@ -67,10 +67,9 @@ pub(crate) fn spec() -> model::ToolDefinition {
 
 pub(super) struct CompiledGlob {
     matcher: GlobMatcher,
+    max_depth: Option<usize>,
     static_prefix: Vec<String>,
     include_hidden: bool,
-    max_depth: Option<usize>,
-    basename_matcher: Option<GlobMatcher>,
 }
 
 #[cfg(test)]
@@ -108,22 +107,11 @@ pub(super) fn compile_glob(raw_pattern: &str) -> Result<CompiledGlob, ToolExecut
         Vec::new()
     };
     let max_depth = (!effective.contains("**")).then(|| effective.split('/').count());
-    let basename_matcher = (!has_sep)
-        .then(|| {
-            GlobBuilder::new(trimmed)
-                .literal_separator(true)
-                .case_insensitive(cfg!(windows))
-                .build()
-                .ok()
-                .map(|g| g.compile_matcher())
-        })
-        .flatten();
     Ok(CompiledGlob {
         matcher,
         static_prefix,
         include_hidden,
         max_depth,
-        basename_matcher,
     })
 }
 
@@ -206,9 +194,7 @@ pub(super) fn walk_files<'s, V>(
     let prefix = glob.map_or_else(Vec::new, |glob| glob.static_prefix.clone());
     let show_hidden = options.include_hidden || glob.is_some_and(|glob| glob.include_hidden);
     let respect_ignore = !options.include_ignored;
-    let max_depth = glob.and_then(|g| g.max_depth);
-    let mut builder = WalkBuilder::new(root);
-    builder
+    WalkBuilder::new(root)
         .hidden(!show_hidden)
         .git_ignore(respect_ignore)
         .git_global(respect_ignore)
@@ -216,7 +202,7 @@ pub(super) fn walk_files<'s, V>(
         .require_git(false)
         .ignore(respect_ignore)
         .follow_links(false)
-        .max_depth(max_depth)
+        .max_depth(glob.and_then(|g| g.max_depth))
         .filter_entry(move |entry| {
             if is_git_dir_name(entry.file_name()) {
                 return false;
@@ -235,39 +221,7 @@ pub(super) fn walk_files<'s, V>(
                 });
             }
             true
-        });
-
-    let matches_glob = |entry: &ignore::DirEntry| -> bool {
-        let Some(glob) = glob else {
-            return true;
-        };
-        if let Some(bm) = &glob.basename_matcher {
-            return bm.is_match(entry.file_name());
-        }
-        entry.path().strip_prefix(root).is_ok_and(|rel| glob.matcher.is_match(rel))
-    };
-
-    // Single-directory walks (max_depth == Some(1)) avoid spawning 8 OS threads.
-    if max_depth == Some(1) {
-        let mut visit = visitor();
-        for entry in builder.build() {
-            if signal.is_cancelled() || stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) || !matches_glob(&entry) {
-                continue;
-            }
-            if matches!(visit(&entry), WalkState::Quit) {
-                break;
-            }
-        }
-        return;
-    }
-
-    builder
+        })
         .threads(std::thread::available_parallelism().map_or(4, |count| count.get().clamp(2, 8)))
         .build_parallel()
         .run(|| {
@@ -282,8 +236,13 @@ pub(super) fn walk_files<'s, V>(
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     return WalkState::Continue;
                 }
-                if !matches_glob(&entry) {
-                    return WalkState::Continue;
+                if let Some(glob) = glob {
+                    let Ok(rel) = entry.path().strip_prefix(root) else {
+                        return WalkState::Continue;
+                    };
+                    if !glob.matcher.is_match(rel) {
+                        return WalkState::Continue;
+                    }
                 }
                 visit(&entry)
             })
