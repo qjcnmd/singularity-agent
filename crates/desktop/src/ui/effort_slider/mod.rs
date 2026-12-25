@@ -15,7 +15,8 @@ use sky::{build_sky_scene, clamp01, knob_center_x, knob_el, tier_ratio};
 
 pub const EFFORT_TRACK_HEIGHT: f32 = 21.0;
 pub const EFFORT_SLIDER_HEIGHT: f32 = 30.0;
-pub const EFFORT_TRACK_WIDTH: f32 = 222.0;
+pub(crate) const EFFORT_PAD_X: f32 = 11.0;
+pub const EFFORT_TRACK_WIDTH: f32 = crate::theme::MODEL_PICKER_WIDTH - EFFORT_PAD_X * 2.0;
 pub(super) const INSET: f32 = 12.0;
 pub(super) const KNOB_SIZE: f32 = 23.0;
 pub(super) const SKY_TILE: f32 = 220.0;
@@ -438,5 +439,12 @@ pub fn effort_slider<S: 'static>(
         }
     }
 
-    col().w_full().pt(9.0).px(11.0).pb(10.0).gap(5.0).child(head).child(track.child(knob))
+    col()
+        .w_full()
+        .pt(9.0)
+        .px(EFFORT_PAD_X)
+        .pb(10.0)
+        .gap(5.0)
+        .child(head)
+        .child(track.child(knob))
 }

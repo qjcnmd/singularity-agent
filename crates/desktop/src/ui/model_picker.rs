@@ -4,9 +4,7 @@ use rune::{Color, Cursor, El, Key, ScrollSpec, TextStyle, col, el, row, text};
 use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::models::{selected_model, sort_reasoning_variants};
 use crate::state::prefs::ModelPickerSky;
-use crate::theme::{
-    MODEL_PICKER_WIDTH, RADIUS_MODAL, ThemeTokens, apply_shadows, color_mix_srgb, glass_card, shadow,
-};
+use crate::theme::{RADIUS_MODAL, ThemeTokens, apply_shadows, color_mix_srgb, glass_card, shadow};
 
 use super::effort_slider::{EffortSliderState, ScalarTween, effort_slider};
 pub use super::motion::PopoverPhase;
@@ -238,7 +236,7 @@ fn flatten_model_rows(catalog: Option<&RedactedModelCatalog>) -> (Vec<FlatModelR
     (rows, y)
 }
 
-fn chosen_pill_el(sky: ModelPickerSky, dark: bool, width: f32, y: f32) -> El {
+fn chosen_pill_el(sky: ModelPickerSky, dark: bool, y: f32) -> El {
     let (angle_deg, stops, inset_alpha, drop_blur, drop_color) = match (dark, sky) {
         (false, ModelPickerSky::Day) => (
             102.0_f32,
@@ -287,8 +285,8 @@ fn chosen_pill_el(sky: ModelPickerSky, dark: bool, width: f32, y: f32) -> El {
     };
     apply_shadows(
         el().key("sg-chosen-pill")
-            .absolute(PILL_INSET_X, y)
-            .size(width, ROW_HEIGHT)
+            .pin(Some(PILL_INSET_X), Some(y), Some(PILL_INSET_X), None)
+            .h(ROW_HEIGHT)
             .radius(PILL_RADIUS)
             .linear_gradient(angle_deg.to_radians(), stops),
         &[
@@ -334,7 +332,6 @@ pub fn model_picker_popover<S: 'static>(
             .find(|r| r.provider_id == c.provider.provider_id && r.model_id == c.model.model_id)
             .map(|r| r.y)
     });
-    let pill_w = (MODEL_PICKER_WIDTH - LIST_PAD_X * 2.0 - PILL_INSET_X * 2.0).max(0.0);
     let check_progress = if ui.check_anim_active {
         let p = ((ui.time_sec - ui.check_anim_start) / DUR_CHECK_DRAW).clamp(0.0, 1.0) as f32;
         1.0 - (1.0 - p).powi(3)
@@ -369,8 +366,8 @@ pub fn model_picker_popover<S: 'static>(
         if ui.hover_alpha.value > 0.005 {
             stack = stack.child(
                 el().key("sg-hover-pill")
-                    .absolute(PILL_INSET_X, ui.hover_y.value)
-                    .size(pill_w, ROW_HEIGHT)
+                    .pin(Some(PILL_INSET_X), Some(ui.hover_y.value), Some(PILL_INSET_X), None)
+                    .h(ROW_HEIGHT)
                     .radius(PILL_RADIUS)
                     .fill(tokens.glass_hover)
                     .opacity(ui.hover_alpha.value),
@@ -382,7 +379,7 @@ pub fn model_picker_popover<S: 'static>(
             } else {
                 fallback_y
             };
-            stack = stack.child(chosen_pill_el(sky, tokens.dark, pill_w, draw_y));
+            stack = stack.child(chosen_pill_el(sky, tokens.dark, draw_y));
         }
 
         let any_icon = providers
@@ -533,8 +530,13 @@ pub fn model_picker_popover<S: 'static>(
         if is_toggle {
             effort_wrap = effort_wrap.child(
                 el().key("sg-effort-toggle-hit")
-                    .absolute(11.0, 9.0)
-                    .size(MODEL_PICKER_WIDTH - 22.0, 16.0)
+                    .pin(
+                        Some(super::effort_slider::EFFORT_PAD_X),
+                        Some(9.0),
+                        Some(super::effort_slider::EFFORT_PAD_X),
+                        None,
+                    )
+                    .h(16.0)
                     .cursor(Cursor::Pointer)
                     .role("button")
                     .label("切换推理强度")

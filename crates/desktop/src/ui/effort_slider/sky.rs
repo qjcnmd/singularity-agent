@@ -350,7 +350,7 @@ pub(super) fn build_sky_scene(sky: ModelPickerSky, ratio: f32, state: &EffortSli
         ModelPickerSky::Night => {
             let sf = -10.0 * r - drift_offset(state.drift_time_sec, DUR_STARS_FAR);
             let sn = -24.0 * r - drift_offset(state.drift_time_sec, DUR_STARS_NEAR);
-            let glow_cx = (12.0 + 198.0 * r) / EFFORT_TRACK_WIDTH;
+            let glow_cx = knob_center_x(r) / EFFORT_TRACK_WIDTH;
             let night_stops = [
                 (0.0, rgba_f(10, 14, 52, 0.28 + 0.72 * r)),
                 (1.0, rgba_f(44, 34, 108, 0.25 + 0.72 * r)),
@@ -373,7 +373,7 @@ pub(super) fn build_sky_scene(sky: ModelPickerSky, ratio: f32, state: &EffortSli
                 .child(sky_strip_el("effort-near-strip", near_x, 0.0, &NEAR_MOUNTAIN_PATH, hex("#0e1836d6")))
         }
         ModelPickerSky::Day => {
-            let wash_cx = (16.0 + 190.0 * r) / EFFORT_TRACK_WIDTH;
+            let wash_cx = (16.0 + (EFFORT_TRACK_WIDTH - 32.0) * r) / EFFORT_TRACK_WIDTH;
             wrap.child(radial_wash(wash_cx, 0.52, [122.0, 18.0], rgba_f(255, 232, 162, 0.32 + 0.52 * r)))
                 .child(sky_strip_el(
                     "effort-far-strip",
