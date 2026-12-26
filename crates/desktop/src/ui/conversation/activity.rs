@@ -1,5 +1,5 @@
 use protocol::{BuiltinToolName, HistoryItem, ImageAttachment, TurnStatus};
-use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, El, Shadow, TextStyle, Tx, col, el, row, text};
 use rune_kit::Markdown;
 
 use crate::icons;
@@ -17,7 +17,7 @@ use super::cards::{
 };
 use super::tool_cards::{attached_images_view, read_line_range_suffix, tool_card_view};
 
-use super::thinking::thinking_tail_preview;
+use super::thinking::{render_thinking_row, thinking_tail_preview};
 use super::{ConvCb, ConvCtx, ConversationAction};
 
 struct LiveHeaderMirror {
@@ -533,24 +533,25 @@ pub(super) fn render_activity_row<S: 'static>(
     reason = "flat independent UI/persisted flags; nesting adds indirection"
 )]
 pub(super) struct DisclosureArgs<'a> {
-    item_key: &'a str,
-    toggle_key: String,
-    icon_el: El,
-    title: String,
-    preview: Option<String>,
-    decode_age: Option<f32>,
-    reduced_motion: bool,
-    tone: Color,
-    gleam: Color,
-    arg_color: Color,
-    can_expand: bool,
-    expanded: bool,
-    in_group: bool,
-    hovered: bool,
-    running: bool,
-    ticker: Option<f32>,
-    time_sec: f32,
-    body: Option<El>,
+    pub item_key: &'a str,
+    pub toggle_key: String,
+    pub icon_el: El,
+    pub title: String,
+    pub preview: Option<String>,
+    pub decode_age: Option<f32>,
+    pub reduced_motion: bool,
+    pub tone: Color,
+    pub gleam: Color,
+    pub arg_color: Color,
+    pub can_expand: bool,
+    pub expanded: bool,
+    pub in_group: bool,
+    pub hovered: bool,
+    pub running: bool,
+    pub sticky_when_expanded: bool,
+    pub ticker: Option<f32>,
+    pub time_sec: f32,
+    pub body: Option<El>,
 }
 
 pub(super) fn disclosure_block<S: 'static>(
@@ -574,12 +575,19 @@ pub(super) fn disclosure_block<S: 'static>(
         in_group,
         hovered,
         running,
+        sticky_when_expanded,
         ticker,
         time_sec,
         body,
     } = args;
-    let (k, kh, cb_t, cb_h) =
-        (item_key.to_owned(), item_key.to_owned(), std::rc::Rc::clone(cb), std::rc::Rc::clone(cb));
+    let sticky = sticky_when_expanded && body.is_some();
+    let (k, kh, tk_keep, cb_t, cb_h) = (
+        item_key.to_owned(),
+        item_key.to_owned(),
+        toggle_key.clone(),
+        std::rc::Rc::clone(cb),
+        std::rc::Rc::clone(cb),
+    );
     let label_for_a11y = title.clone();
     let rendered = render_step_texts(
         &title,
@@ -594,17 +602,14 @@ pub(super) fn disclosure_block<S: 'static>(
         time_sec,
         reduced_motion,
     );
-    let toggle = row()
+    let mut toggle = row()
         .key(toggle_key)
-        .w_fit()
         .max_w_full()
         .min_w(0.0)
         .min_h(if in_group { 26.0 } else { 28.0 })
         .px(6.0)
         .py(2.0)
         .gap(8.0)
-        .radius(RADIUS_SM)
-        .hover_fill(Color::TRANSPARENT)
         .cursor(if can_expand {
             Cursor::Pointer
         } else {
@@ -614,9 +619,12 @@ pub(super) fn disclosure_block<S: 'static>(
         .role("button")
         .label(label_for_a11y)
         .center_y()
-        .on_press(move |s: &mut S| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             if can_expand {
                 cb_t(s, ConversationAction::ToggleExpanded { key: k.clone() });
+                if sticky && expanded {
+                    tx.keep_on_screen(&tk_keep);
+                }
             }
         })
         .on_hover_change(move |s: &mut S, over, _| {
@@ -636,6 +644,20 @@ pub(super) fn disclosure_block<S: 'static>(
                 })
                 .child(expand_chevron(expanded, 12.5, if hovered { tokens.ink } else { tokens.step_faint }))
         }));
+    if sticky {
+        toggle = toggle
+            .w_full()
+            .fill(tokens.canvas)
+            .hover_fill(tokens.canvas)
+            .sticky_top(0.0)
+            .stuck_shadow(Shadow {
+                y: 1.0,
+                color: tokens.line,
+                ..Default::default()
+            });
+    } else {
+        toggle = toggle.w_fit().radius(RADIUS_SM).hover_fill(Color::TRANSPARENT);
+    }
     let mut block = col().key(item_key.to_owned()).w_full().min_w(0.0).child(toggle);
     if let Some(b) = body {
         block = block.child(
@@ -650,71 +672,6 @@ pub(super) fn disclosure_block<S: 'static>(
         );
     }
     block
-}
-
-pub(super) fn render_thinking_row<S: 'static>(
-    item_key: &str,
-    status: TurnStatus,
-    raw_text: &str,
-    in_group: bool,
-    hovered: bool,
-    ctx: &ConvCtx<'_, S>,
-) -> El {
-    let (tokens, ui, cb) = (&ctx.theme.tokens, ctx.ui, ctx.cb);
-    let (expanded, running, trimmed) =
-        (ui.expanded_keys.contains(item_key), status == TurnStatus::Running, raw_text.trim());
-    let preview = (running && !expanded)
-        .then(|| thinking_tail_preview(trimmed, 400))
-        .filter(|s| !s.is_empty());
-    let body = (!trimmed.is_empty()).then(|| {
-        if expanded {
-            col().w_full().min_w(0.0).pl(28.5).pr(10.0).py(4.0).child(
-                text(trimmed.to_owned())
-                    .font(TextStyle::new(tokens.block_font_size, 400.0).lh(20.5))
-                    .color(tokens.step_faint)
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap_anywhere()
-                    .selectable(true),
-            )
-        } else {
-            el()
-        }
-    });
-    let (icon_c, verb_c, gleam_c, arg_c) =
-        step_visual_colors(running, status == TurnStatus::Failed, hovered, tokens);
-    let age = ui.step_decode_age(item_key);
-    let raw_title = if running { "思考中" } else { "思考" };
-    disclosure_block(
-        DisclosureArgs {
-            item_key,
-            toggle_key: format!("thinking-toggle-{item_key}"),
-            icon_el: render_activity_icon(
-                ActivityIcon::Thinking,
-                14.5,
-                icon_c,
-                running && !ctx.reduced_motion,
-                ui.anim_time_sec,
-            ),
-            title: raw_title.to_owned(),
-            preview,
-            decode_age: age,
-            reduced_motion: ctx.reduced_motion,
-            tone: verb_c,
-            gleam: gleam_c,
-            arg_color: arg_c,
-            can_expand: true,
-            expanded,
-            in_group,
-            hovered,
-            running,
-            ticker: (running && !expanded).then(|| ui.thinking_flow.offset(item_key)),
-            time_sec: ui.anim_time_sec,
-            body,
-        },
-        tokens,
-        cb,
-    )
 }
 
 pub(super) fn render_compaction_row<S: 'static>(
@@ -768,6 +725,7 @@ pub(super) fn render_compaction_row<S: 'static>(
             in_group,
             hovered,
             running,
+            sticky_when_expanded: false,
             ticker: None,
             time_sec: ui.anim_time_sec,
             body,

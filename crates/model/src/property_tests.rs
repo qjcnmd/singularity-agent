@@ -660,7 +660,6 @@ proptest! {
             }
         }
         if !embedded_error {
-            // 同一段流补齐结束事件后，两种协议应给出相同的用量和截断状态。
             msg_raw.push_str(concat!(
                 "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
                 "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":12}}\n\n",

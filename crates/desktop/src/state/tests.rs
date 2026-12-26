@@ -513,6 +513,7 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     );
     assert_eq!(store.drafts.get("s-b").text, "msg B");
     assert_eq!(store.restore_draft_seq, seq_before + 1);
+    assert_eq!(store.toasts.last().map(|t| t.message.as_str()), Some("network error"));
 
     let mut app = crate::ui::DesktopApp::new();
     seed_test_store(&mut app.store);
@@ -595,7 +596,6 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
     assert_eq!(live.revision, read.revision + 10);
     assert_eq!(live.phase, SessionPhase::Running);
 
-    // Buffered stream events can predate a newer session snapshot.
     store.apply_stream_frame(StreamEnvelope {
         revision: live.revision,
         event: StreamEvent::SessionChanged {
@@ -873,7 +873,6 @@ fn stream_queue_reserves_control_slots_and_wakes_outside_lock() {
         event: StreamEvent::Ready,
     }));
     assert_eq!(queue.dropped_counts(), (1, 0));
-    // Consecutive pushes before a drain coalesce into a single UI event-loop wakeup.
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
     assert_eq!(queue.drain().len(), telemetry_limit + 1);
     assert!(queue.drain().is_empty());
@@ -926,12 +925,10 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
     assert_eq!(store.get("s2").text, "cold");
     drop(target);
-    // Clean inactive s2 is evicted back to persisted_keys; active s1 stays in RAM.
     assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
     assert!(!store.get("s2").is_non_empty());
     assert!(store.needs_load("s2"));
 
-    // User edit beats a late disk load and protects the draft from eviction until confirmed saved.
     store.mark_loading("s2".into());
     store.set(
         "s2",
@@ -949,7 +946,6 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
     let DraftWrite::Save { seq, .. } = &writes[0] else {
         panic!("expected DraftWrite::Save");
     };
-    // Unconfirmed save still protects s2 from eviction.
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
     store.mark_saved("s2", *seq, false);
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
@@ -964,7 +960,6 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
     assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
     assert!(store.needs_load("s2"));
 
-    // Failed disk read must not leave key stuck in an infinite retry loop.
     store.mark_loading("s2".into());
     assert!(!store.apply_loaded("s2", None));
     assert!(!store.needs_load("s2"));
@@ -1016,7 +1011,6 @@ fn timeline_borrows_completed_items_and_tracks_math_presence() {
     store.refresh_timeline_cache();
     assert!(store.timeline_summary().has_math);
 
-    // Streaming delta that introduces math must invalidate cached has_math = false.
     let mut stream_store = AppStore::new(false, 1280.0);
     seed_test_store(&mut stream_store);
     let r = stream_store.sync.revision;

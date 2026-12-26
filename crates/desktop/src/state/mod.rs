@@ -46,10 +46,8 @@ use workspace::{FileTabState, WorkspaceChangesCache, workspace_key};
 
 pub use annotations::AnnotationJumpTarget;
 pub use pending::{
-    DecodedImageEvent, ORIGIN_ATTACHMENTS, ORIGIN_DIRECTORY_PICKER, ORIGIN_WEB_SEARCH, PendingAction,
-    RewindCompletion, SettingsCompletion, origin_control, origin_delete_session, origin_remove_provider,
-    origin_remove_workspace, origin_rename_session, origin_rewind, origin_save_mcp, origin_save_provider,
-    origin_session,
+    DecodedImageEvent, ORIGIN_WEB_SEARCH, PendingAction, RewindCompletion, SettingsCompletion,
+    origin_control, origin_remove_provider, origin_save_provider, origin_session,
 };
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
@@ -93,17 +91,9 @@ pub struct QuestionDraft {
     pub answers: Vec<UserQuestionAnswer>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToastKind {
-    Info,
-    Success,
-    Error,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
     pub id: u64,
-    pub kind: ToastKind,
     pub message: String,
 }
 
@@ -554,7 +544,6 @@ impl AppStore {
             None
         };
         let outcome = reduce_stream(&mut self.sync, frame);
-        // Only mirror accepted updates that preserve row grouping and status.
         if outcome.timeline_dirty
             && let Some(cached) = tail
             && let Some(session) = &self.sync.session

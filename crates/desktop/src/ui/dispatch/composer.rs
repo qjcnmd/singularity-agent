@@ -3,7 +3,6 @@ use std::time::Instant;
 use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
 use rune::TextEdit;
 
-use crate::state::ORIGIN_ATTACHMENTS;
 use crate::state::annotations::AnnotationJumpTarget;
 use crate::state::drafts::{InputTriggerKind, input_trigger};
 use crate::state::models::selected_model;
@@ -85,7 +84,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 return;
             }
             if png.len() > MAX_IMAGE_BYTES {
-                app.store.report_error("图片大小不能超过 20 MB。", ORIGIN_ATTACHMENTS.to_owned());
+                app.store.push_toast("图片大小不能超过 20 MB。");
                 return;
             }
             let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));

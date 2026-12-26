@@ -4,16 +4,16 @@ pub fn origin_session(id: Option<&str>) -> String {
 pub fn origin_control(session_id: Option<&str>, control_id: &str) -> String {
     format!("control:{}:{control_id}", session_id.unwrap_or("none"))
 }
-pub fn origin_rename_session(session_id: &str) -> String {
+fn origin_rename_session(session_id: &str) -> String {
     format!("inline:session.rename:{session_id}")
 }
-pub fn origin_delete_session(session_id: &str) -> String {
+fn origin_delete_session(session_id: &str) -> String {
     format!("inline:session.delete:{session_id}")
 }
-pub fn origin_rewind(session_id: &str) -> String {
+fn origin_rewind(session_id: &str) -> String {
     format!("inline:session.rewind:{session_id}")
 }
-pub fn origin_remove_workspace(root: &str) -> String {
+fn origin_remove_workspace(root: &str) -> String {
     format!("inline:workspace.remove:{root}")
 }
 pub fn origin_save_provider(provider_id: &str) -> String {
@@ -22,13 +22,12 @@ pub fn origin_save_provider(provider_id: &str) -> String {
 pub fn origin_remove_provider(provider_id: &str) -> String {
     format!("inline:model.removeProvider:{provider_id}")
 }
-pub fn origin_save_mcp(server_id: &str) -> String {
+fn origin_save_mcp(server_id: &str) -> String {
     format!("inline:mcp.save:{server_id}")
 }
 
 pub const ORIGIN_WEB_SEARCH: &str = "inline:model.saveWebSearch:web";
-pub const ORIGIN_DIRECTORY_PICKER: &str = "directory:picker";
-pub const ORIGIN_ATTACHMENTS: &str = "attachments";
+const ORIGIN_DIRECTORY_PICKER: &str = "directory:picker";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PendingAction {

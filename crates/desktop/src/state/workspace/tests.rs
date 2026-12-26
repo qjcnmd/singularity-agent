@@ -169,12 +169,10 @@ fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
             }),
         ));
     }
-    // 4 MiB byte budget evicts oldest entries while keeping the newest.
     assert!(cache.cached_diff("C:/ws1", "a.rs").is_none());
     assert_eq!(cache.expanded_paths("C:/ws1").unwrap(), &BTreeSet::from(["c.rs".to_owned()]));
     assert!(cache.cached_diff("C:/ws2", "d.rs").is_some());
 
-    // Rest trim drops non-active workspace diffs while protecting expanded paths.
     let seq_e = cache.request_diff("C:/ws1", "e.rs", false).unwrap();
     assert!(cache.finish_diff(
         "C:/ws1",
@@ -193,7 +191,6 @@ fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
         "unprotected diff evicted over 2 MiB budget"
     );
     assert!(cache.expanded_paths("C:/ws1").unwrap().contains("c.rs"));
-    // Aggressive trim shrinks below 512 KiB and collapses evicted active paths.
     cache.trim_cold(Some("C:/ws1"), None, true);
     assert!(cache.cached_diff("C:/ws1", "c.rs").is_none());
     assert!(cache.expanded_paths("C:/ws1").unwrap().is_empty());

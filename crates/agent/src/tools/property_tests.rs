@@ -110,7 +110,6 @@ async fn write_and_tool_validation_contracts() {
     assert!(!read::execute(&reread, &tmp.0, &reads, super::OutputBudget::Model, &sig).is_error());
     assert!(!run_write("after reread\n").await.is_error());
 
-    // Rehydrated sessions allow writes to unchanged files and keep conflicts for external edits.
     let home = TempDir::new("tool-rehydrate-home");
     let store = crate::session::SessionStore::open(&home.0).expect("session store");
     let ws_info = store.add_workspace(&tmp.0).expect("workspace registration");

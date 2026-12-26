@@ -86,7 +86,6 @@ impl SseFrameDecoder {
                 start = end + 1;
             }
         }
-        // Dispatch CR immediately and swallow the optional LF, even across chunks.
         let mut start = 0;
         for pos in memchr2_iter(b'\r', b'\n', chunk) {
             let body = &chunk[start..pos];

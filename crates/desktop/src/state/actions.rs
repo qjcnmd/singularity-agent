@@ -15,7 +15,7 @@ use crate::state::prefs::{
     clamp_sidebar_width, normalize_message_font_size,
 };
 use crate::state::workspace::workspace_key;
-use crate::state::{AppStore, LoadStatus, PendingAction, ToastKind, ToastMessage};
+use crate::state::{AppStore, LoadStatus, PendingAction, ToastMessage};
 
 impl AppStore {
     pub(super) fn request_session_read(&mut self, session_id: String, bridge: &Bridge, set_loading: bool) {
@@ -121,7 +121,7 @@ impl AppStore {
                 let Some(selection) = selection else {
                     self.finish_pending(&pending);
                     self.restore_failed_submit(&origin, now);
-                    self.report_error(SELECT_MODEL_FIRST, origin);
+                    self.push_toast(SELECT_MODEL_FIRST);
                     return false;
                 };
                 bridge.start_session(
@@ -367,10 +367,16 @@ impl AppStore {
         self.settings_modal_open = false;
     }
 
-    pub fn push_toast(&mut self, kind: ToastKind, message: impl Into<String>) {
+    pub fn push_toast(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        let display = if msg.is_empty() {
+            UNKNOWN_ERROR_MESSAGE.to_owned()
+        } else {
+            msg
+        };
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        self.toasts.push(ToastMessage { id, kind, message: message.into() });
+        self.toasts.push(ToastMessage { id, message: display });
     }
 
     pub fn dismiss_toast(&mut self, id: u64) {

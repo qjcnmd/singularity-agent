@@ -10,9 +10,7 @@ use crate::state::execution::SessionContext;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{accept_model_catalog, accept_session_start};
 use crate::state::workspace::{self, workspace_key};
-use crate::state::{
-    AppStore, LoadStatus, ORIGIN_ATTACHMENTS, PendingAction, RewindCompletion, SettingsCompletion, ToastKind,
-};
+use crate::state::{AppStore, LoadStatus, PendingAction, RewindCompletion, SettingsCompletion};
 
 pub(super) fn dispatch_draft_write(bridge: &Bridge, write: DraftWrite) {
     match write {
@@ -94,7 +92,7 @@ impl AppStore {
                     }
                     Err(err) => {
                         self.restore_failed_submit(&origin, now);
-                        self.report_error(err.message, origin);
+                        self.push_toast(err.message);
                     }
                 }
                 true
@@ -148,7 +146,7 @@ impl AppStore {
                     }
                     Err(err) => {
                         self.restore_failed_submit(&origin, now);
-                        self.report_error(err.message, origin);
+                        self.push_toast(err.message);
                     }
                 }
                 true
@@ -189,21 +187,21 @@ impl AppStore {
                 true
             }
             BridgeEvent::SessionAborted { session_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::AbortSession(session_id));
+                self.finish_pending(&PendingAction::AbortSession(session_id));
                 if let Err(err) = result {
-                    self.report_error(err.message, origin);
+                    self.push_toast(err.message);
                 }
                 true
             }
             BridgeEvent::SessionCompacted { session_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::CompactSession(session_id));
+                self.finish_pending(&PendingAction::CompactSession(session_id));
                 if let Err(err) = result {
-                    self.report_error(err.message, origin);
+                    self.push_toast(err.message);
                 }
                 true
             }
             BridgeEvent::SessionSettingsUpdated { session_id, selection, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::UpdateSessionSettings(session_id));
+                self.finish_pending(&PendingAction::UpdateSessionSettings(session_id));
                 match result {
                     Ok(()) => {
                         self.prefs.last_model_selection = Some(selection);
@@ -211,15 +209,15 @@ impl AppStore {
                             self.save_prefs_now(b);
                         }
                     }
-                    Err(err) => self.report_error(err.message, origin),
+                    Err(err) => self.push_toast(err.message),
                 }
                 true
             }
             BridgeEvent::WorkspaceAdded { result, .. } => {
-                let origin = self.finish_pending_origin(&PendingAction::AddWorkspace);
+                self.finish_pending(&PendingAction::AddWorkspace);
                 match result {
                     Ok(ws) => self.new_task(Some(workspace_key(&ws.root)), bridge),
-                    Err(err) => self.report_error(err.message, origin),
+                    Err(err) => self.push_toast(err.message),
                 }
                 true
             }
@@ -273,40 +271,30 @@ impl AppStore {
             BridgeEvent::ChangedFilesLoaded { workspace_root, seq, result } => {
                 self.workspace_changes.finish_files(&workspace_root, seq, result.ok())
             }
-            BridgeEvent::FileDiffLoaded { workspace_root, path, seq, result } => {
-                let error = result.as_ref().err().map(|err| err.message.clone());
-                let accepted = self.workspace_changes.finish_diff(
-                    &workspace_root,
-                    &path,
-                    seq,
-                    result.map_err(|err| err.message),
-                );
-                if accepted && let Some(message) = error {
-                    self.push_toast(ToastKind::Error, message);
-                }
-                accepted
-            }
+            BridgeEvent::FileDiffLoaded { workspace_root, path, seq, result } => self
+                .workspace_changes
+                .finish_diff(&workspace_root, &path, seq, result.map_err(|err| err.message)),
             BridgeEvent::SessionsSearched { query, result } => {
                 if query != self.search_query {
                     return false;
                 }
                 match result {
                     Ok(hits) => self.search_results = Some(hits),
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => self.push_toast(err.message),
                 }
                 true
             }
             BridgeEvent::BranchSwitched { session_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::SwitchBranch(session_id));
+                self.finish_pending(&PendingAction::SwitchBranch(session_id));
                 match result {
                     Ok(read) => self.apply_rewound_session(read, now, bridge),
-                    Err(err) => self.report_error(err.message, origin),
+                    Err(err) => self.push_toast(err.message),
                 }
                 self.flush_queued_frames();
                 true
             }
             BridgeEvent::SessionRewound { session_id, message_id, edit_seq, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::RewindSession(session_id.clone()));
+                self.finish_pending(&PendingAction::RewindSession(session_id.clone()));
                 match result {
                     Ok(read) => {
                         self.apply_rewound_session(read, now, bridge);
@@ -318,7 +306,6 @@ impl AppStore {
                         });
                     }
                     Err(err) => {
-                        self.report_error(err.message.clone(), origin);
                         self.rewind_completions.push(RewindCompletion {
                             session_id,
                             message_id,
@@ -360,14 +347,11 @@ impl AppStore {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.sync, catalog);
                     }
-                    Err(err) => self.push_toast(
-                        ToastKind::Error,
-                        if err.message.is_empty() {
-                            READ_MODELS_ERROR_MESSAGE.to_owned()
-                        } else {
-                            err.message
-                        },
-                    ),
+                    Err(err) => self.push_toast(if err.message.is_empty() {
+                        READ_MODELS_ERROR_MESSAGE.to_owned()
+                    } else {
+                        err.message
+                    }),
                 }
                 true
             }
@@ -409,7 +393,7 @@ impl AppStore {
                     Ok(servers) => {
                         self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => self.push_toast(err.message),
                 }
                 true
             }
@@ -419,7 +403,7 @@ impl AppStore {
                         self.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
                         self.refresh_context_preview(bridge);
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => self.push_toast(err.message),
                 }
                 true
             }
@@ -432,7 +416,6 @@ impl AppStore {
                             .push(SettingsCompletion::McpSaved { server_id, error: None });
                     }
                     Err(err) => {
-                        self.push_toast(ToastKind::Error, err.message.clone());
                         self.settings_completions
                             .push(SettingsCompletion::McpSaved { server_id, error: Some(err.message) });
                     }
@@ -451,7 +434,7 @@ impl AppStore {
                         }
                         self.refresh_context_preview(bridge);
                     }
-                    Err(err) => self.push_toast(ToastKind::Error, err.message),
+                    Err(err) => self.push_toast(err.message),
                 }
                 true
             }
@@ -464,8 +447,7 @@ impl AppStore {
                         self.refresh_context_preview(bridge);
                     }
                     Err(err) => {
-                        self.skills_errors.insert(key, err.message.clone());
-                        self.push_toast(ToastKind::Error, err.message);
+                        self.skills_errors.insert(key, err.message);
                     }
                 }
                 true
@@ -478,8 +460,7 @@ impl AppStore {
                         self.instructions.insert(key, doc);
                     }
                     Err(err) => {
-                        self.instructions_errors.insert(key, err.message.clone());
-                        self.push_toast(ToastKind::Error, err.message);
+                        self.instructions_errors.insert(key, err.message);
                     }
                 }
                 true
@@ -501,7 +482,6 @@ impl AppStore {
                     }
                     Err(err) => {
                         self.instructions_errors.insert(key.clone(), err.message.clone());
-                        self.push_toast(ToastKind::Error, err.message.clone());
                         self.settings_completions.push(SettingsCompletion::InstructionsSaved {
                             seq,
                             target_key: key,
@@ -519,8 +499,7 @@ impl AppStore {
                         self.open_documents.insert(key, doc);
                     }
                     Err(err) => {
-                        self.failed_file_tabs.insert(key, err.message.clone());
-                        self.push_toast(ToastKind::Error, err.message);
+                        self.failed_file_tabs.insert(key, err.message);
                     }
                 }
                 true
@@ -579,13 +558,13 @@ impl AppStore {
                     }
                 }
                 Err(msg) => {
-                    self.report_error(msg, ORIGIN_ATTACHMENTS.to_owned());
+                    self.push_toast(msg);
                     true
                 }
             },
             BridgeEvent::LocalPathOpened { result, .. } | BridgeEvent::LocalPathRevealed { result, .. } => {
                 if let Err(err) = result {
-                    self.push_toast(ToastKind::Error, err);
+                    self.push_toast(err);
                     true
                 } else {
                     false

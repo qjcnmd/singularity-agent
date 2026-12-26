@@ -660,7 +660,6 @@ fn resolve_active_chain(txn: &Transaction<'_>, id: &str, leaf: &str) -> Result<A
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
 
-    // A linear session already has the active chain in sequence order.
     if meta_rows.last().is_some_and(|row| row.1 == leaf)
         && meta_rows.iter().enumerate().all(|(i, (_, _, parent, origin))| {
             origin.is_none() && parent.as_deref() == i.checked_sub(1).map(|prev| meta_rows[prev].1.as_str())

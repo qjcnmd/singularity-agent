@@ -1,7 +1,7 @@
 use protocol::VisibleBackgroundTask;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, TextStyle, col, el, row, text};
 
-use crate::icons::{stop_square_icon, todo_check_icon};
+use crate::icons::stop_square_icon;
 use crate::state::timeline::plain_command_output;
 use crate::state::todos::{TodoItem, TodoStatus, todo_progress};
 use crate::state::{AppStore, PendingAction, origin_control};
@@ -44,17 +44,6 @@ pub(super) fn todo_section<S: 'static>(
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| on_action(s, RightRailAction::ToggleTodoFold))
             .child(lbl("任务清单", 12.5, 560.0, 16.0, tokens.ink))
-            .child(crate::ui::motion::apply_slide_x_enter(
-                row().gap(3.0).center_y().child(todo_check_icon(9.5, tokens.panel_sage)).child(lbl(
-                    "已完成",
-                    11.0,
-                    500.0,
-                    12.0,
-                    tokens.panel_sage,
-                )),
-                ui.done_tag_enter.progress(),
-                -6.0,
-            ))
             .child(el().grow(1.0))
             .child(lbl(ratio_txt, 11.0, 400.0, 12.0, tokens.ink_faint))
             .child(chevron_glyph(ui.todo_open, 11.5, tokens.ink_faint))
@@ -159,21 +148,13 @@ pub(super) fn todo_section<S: 'static>(
             ))
         }));
         list_inner = list_inner.child(
-            row()
-                .w_full()
-                .h(26.0)
-                .px(7.0)
-                .gap(6.0)
-                .radius(8.0)
-                .center_y()
-                .help(&item.content)
-                .child(slot)
-                .child(
-                    lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
+            row().w_full().h(26.0).px(7.0).gap(6.0).radius(8.0).center_y().child(slot).child(
+                lbl(&item.content, 12.0, if active { 500.0 } else { 400.0 }, 16.0, fg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .help_when_truncated(&item.content),
+            ),
         );
     }
     let list = col()

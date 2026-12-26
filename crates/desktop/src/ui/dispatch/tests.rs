@@ -467,7 +467,6 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     sync_after_state_change(&mut h.app);
     assert!(!h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a.clone())));
 
-    // A hit on the current branch, including a shared ancestor, only moves the viewport.
     seed_session_images(&mut h.app, 1, false);
     let session = h.app.store.sync.session.as_mut().unwrap();
     let turn = std::sync::Arc::make_mut(&mut session.facts[0]);
@@ -477,7 +476,6 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     *id = "shared:text:0".into();
     *text = "1\n2\n3\n4\n5\n6\n7\n8\nneedle".into();
     h.app.store.refresh_timeline_cache();
-    // A cold draft may still refer to a branch left while this task was inactive.
     let annotation =
         |id: &str| crate::state::annotations::DraftAnnotation::new(id, "needle", "note", 16, 22, "", "");
     let shared = annotation("shared:text:0");
@@ -903,7 +901,6 @@ fn image_cache_budget_protects_visible_and_close_lightbox_clears_pixels() {
     assert!(app.image_lightbox.is_none());
     assert!(app.images.lightbox_pixels(&lb_key).is_none());
 
-    // Reload requests while minimized or for inactive sessions evict stale handles instead of decoding.
     let stale_key = (TEST_SESSION_ID.to_owned(), "img-vis".to_owned());
     app.window_minimized = true;
     app.store.reload_image_queue.push(ImageDecodeKey::SessionInline {

@@ -2,7 +2,7 @@ use protocol::SkillMetadata;
 use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Kit, TextArea, TextInput};
 
-use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, CIRCLE_CHECK, REFRESH_CW, SEARCH, lucide};
+use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, REFRESH_CW, SEARCH, lucide};
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::workspace::workspace_key;
@@ -125,7 +125,6 @@ pub(crate) fn skills_section_view<S: 'static>(
         })
         .collect();
     if ui.skill_loading && catalog.is_none() {
-        content = content.child(lbl("读取中…", 12.5, 400.0, 17.0, tokens.ink_faint));
     } else if skills.is_empty() {
         content = content.child(lbl("没有可用的 Skills", 12.5, 400.0, 17.0, tokens.ink_faint));
     } else if filtered.is_empty() {
@@ -239,6 +238,9 @@ pub(super) fn skill_detail_view<S: 'static>(
                     .wrap_anywhere(),
             ),
     );
+    let doc_err = root
+        .and_then(|r| store.failed_file_tabs.get(&crate::state::workspace::workspace_doc_key(r, &skill.path)))
+        .or(ui.skill_error.as_ref());
     if let Some(d) = doc {
         let body = if ui.skill_show_source {
             code_view(&d.content, "markdown", tokens, syn_theme)
@@ -246,12 +248,10 @@ pub(super) fn skill_detail_view<S: 'static>(
             markdown_document_view(&d.content, true, md_style)
         };
         page = page.child(el().w_full().min_w(0.0).scroll_x().child(body));
-    } else if let Some(ref err) = ui.skill_error {
+    } else if let Some(err) = doc_err {
         page = page.child(settings_error_retry(err, "重试", tokens, move |s| {
             on_action(s, SettingsAction::RetrySkillDetail);
         }));
-    } else {
-        page = page.child(lbl("读取中…", 12.5, 400.0, 17.0, tokens.ink_faint));
     }
     crate::ui::motion::apply_slide_x_enter(page, ui.skill_detail_enter.progress(), 14.0)
 }
@@ -306,27 +306,15 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .w_full();
 
     let mut status = row().gap(6.0).center_y();
-    if ui.instructions_saved {
-        status = status.child(lucide(&CIRCLE_CHECK, 14.0, tokens.positive)).child(lbl(
-            "保存成功",
-            12.0,
-            400.0,
-            16.0,
-            tokens.positive,
-        ));
-    } else if ui.instructions_loading {
-        status = status.child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint));
-    } else if dirty {
+    if dirty {
         status = status.child(lbl("有未保存修改", 12.0, 400.0, 16.0, tokens.ink_faint));
     }
-    let inst_path = saved.map_or(
-        if ui.instructions_loading {
-            "读取中…"
-        } else {
-            "—"
-        },
-        |d| d.path.as_str(),
-    );
+    let inst_path = saved.map_or(if ui.instructions_loading { "" } else { "—" }, |d| d.path.as_str());
+    let mut path_el =
+        text(inst_path).font(TextStyle::new(11.5, 400.0).mono()).color(tokens.ink_soft).truncate();
+    if let Some(doc) = saved {
+        path_el = path_el.help_when_truncated(doc.path.as_str());
+    }
     let mut card = col()
         .w_full()
         .min_w(0.0)
@@ -339,13 +327,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
                 .py(8.0)
                 .fill(tokens.fill_subtle)
                 .center_y()
-                .child(
-                    text(inst_path)
-                        .font(TextStyle::new(11.5, 400.0).mono())
-                        .color(tokens.ink_soft)
-                        .help(saved.map_or("", |d| d.path.as_str()))
-                        .truncate(),
-                ),
+                .child(path_el),
         )
         .child(hline(tokens.line));
     if let Some(ref err) = ui.instructions_error {

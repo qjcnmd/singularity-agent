@@ -438,7 +438,6 @@ pub fn model_picker_popover<S: 'static>(
                     .press_on_return()
                     .role("option")
                     .label(model.model_id.clone())
-                    .help(model.model_id.clone())
                     .press_scale(0.985)
                     .checked(is_selected)
                     .on_hover_change(move |s: &mut S, over, _tx| {
@@ -463,7 +462,8 @@ pub fn model_picker_popover<S: 'static>(
                         text(model.model_id.clone())
                             .font(TextStyle::new(12.5, if is_selected { 560.0 } else { 400.0 }).lh(16.0))
                             .color(tokens.ink)
-                            .truncate(),
+                            .truncate()
+                            .help_when_truncated(model.model_id.clone()),
                     )
                     .child(el().grow(1.0));
 

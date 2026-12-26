@@ -339,8 +339,7 @@ fn status_panel_button<S: 'static>(
         label_color
     };
     let panel = status_icon(stroke, ui.status_motion.progress());
-    let tooltip =
-        usage.map_or_else(|| "状态面板".to_owned(), |_| format!("状态面板 · 上下文 {}%", stats.percent));
+    let tooltip = "状态面板";
     let aria_label = if inspector_open {
         "收起状态面板"
     } else {
