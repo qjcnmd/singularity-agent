@@ -180,12 +180,11 @@ impl Delegation {
     }
 
     fn default_effort(&self, model: &str) -> &str {
-        if let Some(v) = &self.options.settings.reasoning_effort {
-            return v;
-        }
-        self.parent
-            .reasoning
+        self.options
+            .settings
+            .reasoning_effort
             .as_ref()
+            .or(self.parent.reasoning.as_ref())
             .filter(|r| self.options.models.get(model).is_some_and(|tiers| tiers.contains(r)))
             .map_or("default", String::as_str)
     }
@@ -225,12 +224,7 @@ impl Delegation {
         let candidates = options
             .models
             .iter()
-            .filter(|(name, tiers)| {
-                (!s.locked.contains(&Field::Model) || **name == model)
-                    && (!s.locked.contains(&Field::ReasoningEffort)
-                        || effort == "default"
-                        || tiers.iter().any(|v| v == effort))
-            })
+            .filter(|(name, _)| !s.locked.contains(&Field::Model) || **name == model)
             .collect::<Vec<_>>();
         let models = candidates.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
         let efforts = candidates
@@ -288,7 +282,7 @@ impl Delegation {
         ToolDefinition {
             name: "subagent".into(),
             description: format!(
-                "Delegate asynchronously. Send a self-contained task. Results arrive automatically; do not poll. Use send_message for a running child. Normally pass only prompt and description. A request to use agents does not request any settings changes. Bash is always enabled. Children cannot delegate or ask the user directly. Defaults: {defaults}. Locked: {locked}."
+                "Delegate asynchronously. Send a self-contained task. Results arrive automatically; do not poll. Use send_message for a running child. Normally pass only prompt and description. A request to use agents does not request any settings changes. Unsupported default effort falls back to the chosen model default. Bash is always enabled. Children cannot delegate or ask the user directly. Defaults: {defaults}. Locked: {locked}."
             ),
             parameters_schema: json!({"type":"object","properties":properties,"required":["prompt"],"additionalProperties":false}),
         }

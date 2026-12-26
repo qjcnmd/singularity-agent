@@ -174,7 +174,13 @@ impl Agent {
                     existing.send(request.prompt)?;
                     return Ok(format!("{id} received instructions"));
                 }
-                existing.record.clone()
+                if existing.record.leaf.is_none() {
+                    return Err("No saved child history. Start a new subagent without agent_id.".into());
+                }
+                let mut resumed = existing.record.clone();
+                resumed.visible.description =
+                    request.description.unwrap_or_else(|| request.prompt.chars().take(52).collect());
+                resumed
             } else {
                 let description =
                     request.description.unwrap_or_else(|| request.prompt.chars().take(52).collect());
@@ -273,8 +279,8 @@ impl Agent {
         }
         match name {
             Name::WaitAgent => {
-                if self.inbox.is_empty()
-                    && !g.lock().values().any(|s| s.record.visible.state == State::Running)
+                if !g.lock().values().any(|s| s.record.visible.state == State::Running)
+                    && self.inbox.is_empty()
                 {
                     return Err(
                         "No child can advance. Check pending messages or reply to waiting agents.".into()
@@ -301,8 +307,13 @@ impl Agent {
                         {
                             return Err("Stopped".into());
                         }
+                        let message_id = new_entry_id();
                         if let Some(active) = s.active.as_mut() {
-                            active.last_sent = Some(message.trim().to_owned());
+                            active.last_sent = Some(super::Delivery {
+                                id: message_id.clone(),
+                                text: message.trim().to_owned(),
+                                repeats: None,
+                            });
                         }
                         previous_replies = self.inbox.pending_replies();
                         let kind = if wait {
@@ -311,7 +322,7 @@ impl Agent {
                         } else {
                             "Message"
                         };
-                        g.parent.agent_message(new_entry_id(), format!("[{id}] {kind}: {message}"));
+                        g.parent.agent_message(message_id, format!("[{id}] {kind}: {message}"));
                     }
                     (g.changed)();
                     if wait {

@@ -263,7 +263,10 @@ pub fn composer_view<S: 'static>(
     let busy = matches!(phase, SessionPhase::Running | SessionPhase::Compacting | SessionPhase::Stopping);
     let submission = store.submission_state();
     let has_content = !ui.input.text.trim().is_empty() || draft.has_attachments();
-    let shows_stop = busy && (pending_q || !has_content);
+    let children_running = store.sync.session.as_ref().is_some_and(|s| {
+        Some(s.summary.thread_id.as_str()) == session_id && s.subagents.iter().any(|a| a.state.is_active())
+    });
+    let shows_stop = (busy || children_running) && (pending_q || !has_content);
     let can_send = !shows_stop
         && (submission.can_submit || (submission.blocked_reason.is_none() && has_content && !input_disabled));
 

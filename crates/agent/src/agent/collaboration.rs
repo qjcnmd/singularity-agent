@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+mod checkpoint;
 mod tools;
 
 use super::{
@@ -42,6 +43,8 @@ struct Record {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Delivery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeats: Option<String>,
     id: String,
     text: String,
 }
@@ -56,13 +59,19 @@ struct Active {
     cancel: CancellationToken,
     suppressed: bool,
     finishing: bool,
-    last_sent: Option<String>,
+    last_sent: Option<Delivery>,
 }
 
 impl Slot {
     fn save(&self) -> Result<(), String> {
         app_core::write_json_atomic(&self.dir.join(format!("{}.json", self.record.anchor)), &self.record)
             .map_err(|e| e.to_string())
+    }
+
+    fn capture_leaf(&mut self) {
+        if let Ok(history) = child_session::history(&self.dir) {
+            self.record.leaf = history.data().entries().last().map(|e| e.id().to_owned());
+        }
     }
 
     fn load(
@@ -101,18 +110,26 @@ impl Slot {
         if view.state.is_active() {
             view.state = State::Interrupted;
             slot.record.result = Some(Delivery {
+                repeats: None,
                 id: new_entry_id(),
                 text: format!(
                     "[{}] Interrupted. Check the current state before repeating actions.",
                     view.agent_id
                 ),
             });
+            slot.capture_leaf();
             slot.save()?;
         }
         if let Some(mail) = &slot.record.result
             && !session.contains_entry_on_any_branch(&mail.id).map_err(|error| error.to_string())?
         {
-            parent.defer_agent_message(mail.id.clone(), mail.text.clone());
+            let text = match &mail.repeats {
+                Some(id) if session.data().entries().iter().any(|entry| entry.id() == id) => {
+                    format!("[{}] Completed", slot.record.visible.agent_id)
+                }
+                _ => mail.text.clone(),
+            };
+            parent.defer_agent_message(mail.id.clone(), text);
         }
         Ok(Some(slot))
     }
@@ -260,9 +277,6 @@ impl Group {
                         Ok(Ok(_)) if active.inbox.has_user_input() => {
                             return true;
                         }
-                        Ok(Ok(answer)) if active.last_sent.as_deref() == Some(answer.trim()) => {
-                            (State::Completed, "Completed".into())
-                        }
                         Ok(Ok(answer)) => (State::Completed, format!("Completed: {answer}")),
                         Ok(Err(e)) => {
                             info.error = Some(e.clone());
@@ -275,7 +289,18 @@ impl Group {
                     }
                 };
                 active.finishing = true;
+                let repeats = active
+                    .last_sent
+                    .as_ref()
+                    .filter(|last| {
+                        state == State::Completed
+                            && text
+                                .strip_prefix("Completed: ")
+                                .is_some_and(|answer| answer.trim() == last.text)
+                    })
+                    .map(|last| last.id.clone());
                 let mut mail = Delivery {
+                    repeats,
                     id: new_entry_id(),
                     text: format!("[{id}] {text}"),
                 };
@@ -289,8 +314,9 @@ impl Group {
                 drop(slots);
                 mail.text = crate::tools::bound_agent_result(&mail.text, &finished.dir);
                 finished.record.result = (!suppressed).then(|| mail.clone());
-                if let Ok(history) = child_session::history(&finished.dir) {
-                    finished.record.leaf = history.data().entries().last().map(|e| e.id().to_owned());
+                finished.capture_leaf();
+                if mail.repeats.is_some() {
+                    mail.text = format!("[{id}] Completed");
                 }
                 if let Err(e) = finished.save() {
                     tracing::error!(%id,%e,"saving child result");

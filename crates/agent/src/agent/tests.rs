@@ -234,6 +234,11 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
     let default = policy.resolve(&json!({"prompt":"task"})).expect("use defaults");
     assert!(!default.fork_context);
     assert_eq!(default.selection, parent);
+    assert!(
+        policy
+            .resolve(&json!({"prompt":"task","overrides":{"reasoning_effort":"unsupported"}}))
+            .is_err()
+    );
     let run = policy
         .resolve(&json!({"prompt":"task","overrides":{"fork_context":true}}))
         .expect("allowed override");

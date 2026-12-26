@@ -570,6 +570,7 @@ pub(crate) struct PreparedContext {
     pub(crate) session_id: String,
     pub(crate) messages: Vec<Message>,
     pub(crate) input_tokens: u64,
+    pub(crate) definition_tokens: u64,
     pub(crate) image_directory: std::path::PathBuf,
 }
 
@@ -578,12 +579,14 @@ impl PreparedContext {
         session: &SessionData,
         transcript: &ActiveTranscript<'_>,
         input_tokens: u64,
+        definition_tokens: u64,
         cleared: &HashSet<&str>,
     ) -> Self {
         Self {
             session_id: session.session_id().to_owned(),
             messages: project_messages(transcript.entries(), cleared),
             input_tokens,
+            definition_tokens,
             image_directory: session.image_directory(),
         }
     }
