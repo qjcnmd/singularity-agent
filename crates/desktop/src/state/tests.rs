@@ -898,7 +898,7 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
     store.mark_saved("s2", *seq, false);
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
-    store.set("s2", cold_draft.clone(), now);
+    store.set("s2", cold_draft, now);
     let writes = store.flush_all();
     let DraftWrite::Save { seq: latest, .. } = &writes[0] else {
         panic!("expected save")

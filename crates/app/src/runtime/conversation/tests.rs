@@ -275,6 +275,13 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
                         reasoning_variants: Some(vec![effort.into()]),
                         icon: None,
                     },
+                    RedactedModel {
+                        model_id: "m3".into(),
+                        max_context_tokens: 128_000,
+                        max_output_tokens: 4_096,
+                        reasoning_variants: None,
+                        icon: None,
+                    },
                 ],
             }],
             web_search: RedactedWebSearchConfig {
