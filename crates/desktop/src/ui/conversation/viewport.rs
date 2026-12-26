@@ -7,6 +7,7 @@ use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
 use crate::theme::{CONVERSATION_MAX_WIDTH, RADIUS_PILL, apply_shadows};
 use crate::ui::{DesktopApp, dispatch};
 use rune::{Cursor, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use std::time::Instant;
 
 const ROW_ESTIMATE: f32 = 112.0;
@@ -229,19 +230,30 @@ fn surface<S: 'static>(
 ) -> El {
     let (ui, tokens, cb) = (ctx.ui, &ctx.theme.tokens, ctx.cb);
     let cb_far = std::rc::Rc::clone(cb);
+    let scroll_bar = ScrollBarStyle::from_kit(&ctx.theme.kit)
+        .thumb(tokens.scrollbar_thumb)
+        .thumb_hover(tokens.scrollbar_thumb_hover)
+        .thumb_press(tokens.ink_faint)
+        .width(5.0)
+        .hover_width(8.0)
+        .track_inset(4.0)
+        .min_thumb(32.0)
+        .always_visible();
     // Pin before the asynchronous submit acknowledgement. Rune detaches on user scroll.
     let scroll = col()
         .key("conversation-scroll")
         .w_full()
         .grow(1.0)
         .min_w(0.0)
+        .min_h(0.0)
         .center_y()
         .scroll(ScrollSpec { stick_bottom: true })
         .on_far_from_bottom(48.0, move |s: &mut S, away: bool| {
             cb_far(s, ConversationAction::SetAwayFromLatest(away));
         })
         .on_scroll_offset_state(on_scroll)
-        .child(doc);
+        .child(doc)
+        .scroll_bar_styled(scroll_bar);
     let mut surface = col().key("conversation-surface").w_full().grow(1.0).min_w(0.0).child(scroll);
     if ui.away_from_latest {
         let cb_j = Rc::clone(cb);

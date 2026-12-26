@@ -306,7 +306,152 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
     assert!(matches!(single.as_slice(), [img] if img.id == "i9"));
     assert_ne!(first, second);
 
-    // Appending a read must preserve the group's expand/collapse key.
     let initial = segment_activity_group(&mixed[..2]);
     assert!(matches!(initial.as_slice(), [Row(_), Images { run_key, .. }] if run_key == first));
+}
+
+#[test]
+fn expanded_running_thinking_skips_ticker_and_sticks_header_with_scrollbar() {
+    use super::{ConversationAction, apply_conversation_action, conversation_view};
+    use crate::state::timeline::{
+        ActivityRow, ActivityRowItem, SharedHistoryItem, TimelineItem, TimelineRow,
+    };
+    use crate::ui::CachedTheme;
+    use crate::ui::annotations::AnnotationsUi;
+    use protocol::{HistoryItem, ThreadTurn, TurnStatus};
+    use rune::{Env, Runtime};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let mut flow = super::thinking::ThinkingFlow::default();
+    let step_key = "content:t1:th1".to_owned();
+    let make_row = |text: &str| {
+        vec![TimelineRow {
+            key: format!("activity:{step_key}"),
+            stable: false,
+            item: TimelineItem::ActivityGroup {
+                rows: vec![ActivityRow {
+                    key: step_key.clone(),
+                    item: ActivityRowItem::History(SharedHistoryItem::owned(HistoryItem::Thinking {
+                        id: "th1".into(),
+                        status: TurnStatus::Running,
+                        text: text.into(),
+                    })),
+                }],
+            },
+        }]
+    };
+    let mut expanded = BTreeSet::from([step_key.clone()]);
+    flow.tick(&make_row("initial"), &expanded, 0.016, 13.0);
+    flow.tick(&make_row("initial plus delta"), &expanded, 0.016, 13.0);
+    assert_eq!(flow.offset(&step_key), 0.0);
+    expanded.clear();
+    flow.tick(&make_row("initial"), &expanded, 0.016, 13.0);
+    flow.tick(&make_row("initial plus delta"), &expanded, 0.016, 13.0);
+    assert!(flow.offset(&step_key) > 0.0);
+
+    let mut store = AppStore::new(false, 1280.0);
+    let long_thinking = (0..120)
+        .map(|i| format!("Line {i}: deep reasoning step details"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    store.prefs.selected_session_id = Some("s-q".into());
+    store.apply_session_read_ok(SessionReadResult {
+        revision: 1,
+        history: ThreadHistory {
+            summary: ThreadSummary {
+                thread_id: "s-q".into(),
+                cwd: "C:/demo".into(),
+                created_at: "2026-12-20T08:00:00Z".into(),
+                updated_at: "2026-12-20T08:00:00Z".into(),
+                title: Some("Think".into()),
+                status: None,
+            },
+            turns: vec![Arc::new(ThreadTurn {
+                turn_id: "t1".into(),
+                status: TurnStatus::Running,
+                started_at: "2026-12-20T08:00:00Z".into(),
+                finished_at: None,
+                stats: None,
+                error: None,
+                items: vec![HistoryItem::Thinking {
+                    id: "th1".into(),
+                    status: TurnStatus::Running,
+                    text: long_thinking,
+                }],
+            })],
+        },
+        runtime: SessionRuntime {
+            phase: SessionPhase::Running,
+            failure: None,
+            selection: ModelSelection {
+                provider: "demo".into(),
+                model: "m1".into(),
+                reasoning: None,
+            },
+            pending_selection: None,
+            context_usage: None,
+            model_usage: None,
+            pending_question: None,
+            pending_messages: Vec::new(),
+        },
+        context: None,
+        background_tasks: Vec::new(),
+    });
+
+    struct Harness {
+        store: AppStore,
+        theme: CachedTheme,
+        ui: ConversationUi,
+        annotations: AnnotationsUi,
+        images: BTreeMap<(String, String), rune::Pixels>,
+    }
+    let tokens = crate::theme::ThemeTokens::with_font_size(false, crate::theme::AccentId::default(), 14.0);
+    let kit = crate::theme::build_kit(false, &tokens);
+    let syntax_theme = crate::theme::build_syntax_theme(&kit, false);
+    let markdown_style = crate::theme::build_markdown_style(&kit, &tokens);
+    let mut ui = ConversationUi::default();
+    ui.expanded_keys.insert(step_key.clone());
+    let state = Harness {
+        store,
+        theme: CachedTheme {
+            tokens,
+            kit,
+            syntax_theme,
+            markdown_style,
+        },
+        ui,
+        annotations: AnnotationsUi::default(),
+        images: BTreeMap::new(),
+    };
+    let mut rt = Runtime::new(
+        state,
+        |s: &Harness, _| {
+            conversation_view(
+                &s.store,
+                &s.theme,
+                true,
+                &s.ui,
+                &s.annotations,
+                &s.images,
+                |s: &mut Harness, a: ConversationAction| {
+                    apply_conversation_action(&mut s.store, &mut s.ui, &mut s.annotations, a, Instant::now());
+                },
+                |s: &mut Harness| &mut s.ui.inline_edit,
+            )
+        },
+        (800.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let elems = rt.elements();
+    let find = |k: &str| elems.iter().find(|e| e.key.as_deref() == Some(k));
+    let toggle_key = format!("thinking-toggle-{step_key}");
+    assert!(find("scroll-bar").is_some(), "conversation scrollbar must mount");
+    let vp = find("conversation-scroll").expect("conversation scroll viewport");
+    let hdr = find(&toggle_key).expect("sticky thinking header");
+    assert!(hdr.stuck > 0.0, "scrolling into long expanded thinking must stick its header");
+    assert!((hdr.rect[1] - vp.rect[1]).abs() < 2.0, "stuck header must align to viewport top");
 }

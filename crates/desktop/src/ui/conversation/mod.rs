@@ -284,6 +284,7 @@ impl ConversationUi {
         } else {
             self.thinking_flow.tick(
                 store.active_timeline(),
+                &self.expanded_keys,
                 dt_f32,
                 crate::theme::block_font_size(store.prefs.message_font_size),
             );
