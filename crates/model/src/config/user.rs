@@ -9,13 +9,13 @@ use crate::error::ProviderError;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct UserConfigFile {
+pub(super) struct UserConfigFile<Web = UserConfigWebSearch> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) default_model: Option<protocol::ModelSelection>,
     #[serde(default)]
     pub(super) providers: BTreeMap<String, UserConfigProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) web_search: Option<UserConfigWebSearch>,
+    pub(super) web_search: Option<Web>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -52,6 +52,14 @@ pub(super) struct UserConfigModel {
 }
 
 pub(super) fn read_user_config_file(directory: &Path) -> Result<Option<UserConfigFile>, ProviderError> {
+    read_config(directory, false)
+}
+
+pub(super) fn read_model_config(directory: &Path) -> Result<Option<UserConfigFile>, ProviderError> {
+    read_config(directory, true)
+}
+
+fn read_config(directory: &Path, models_only: bool) -> Result<Option<UserConfigFile>, ProviderError> {
     let path = directory.join(USER_CONFIG_FILE_NAME);
     let config_text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -61,7 +69,20 @@ pub(super) fn read_user_config_file(directory: &Path) -> Result<Option<UserConfi
         }
     };
     let config_text = app_core::strip_utf8_bom(&config_text);
-    let config: UserConfigFile = serde_json::from_str(config_text).map_err(|error| {
+    let parsed = serde_json::from_str(config_text);
+    // Never use the partial view for read-modify-write operations.
+    if models_only
+        && parsed.is_err()
+        && let Ok(models) = serde_json::from_str::<UserConfigFile<serde::de::IgnoredAny>>(config_text)
+    {
+        tracing::warn!("ignoring malformed web_search section while reading models");
+        return Ok(Some(UserConfigFile {
+            default_model: models.default_model,
+            providers: models.providers,
+            web_search: None,
+        }));
+    }
+    let config: UserConfigFile = parsed.map_err(|error| {
         let reason = match error.classify() {
             serde_json::error::Category::Io => "读取失败",
             serde_json::error::Category::Syntax => "JSON 语法错误",

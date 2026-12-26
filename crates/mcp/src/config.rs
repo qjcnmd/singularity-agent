@@ -289,7 +289,16 @@ pub(crate) fn resolve_reuse(old: Option<&Entry>, incoming: ServerConfig) -> Resu
             McpTransportConfig::Http { url, headers },
             McpTransportConfig::Http { url: old_url, headers: old_headers },
         ) => {
-            if protocol::url_has_redacted_credentials(url) {
+            let reuse_url = protocol::url_has_redacted_credentials(url);
+            if (reuse_url || headers.values().any(|value| value == MCP_REDACTED_SECRET))
+                && !matches!(
+                    (reqwest::Url::parse(&old_url), reqwest::Url::parse(url)),
+                    (Ok(old), Ok(new)) if old.origin() == new.origin()
+                )
+            {
+                return Err(McpError::new("更改 MCP 服务地址时，请重新填写凭据。"));
+            }
+            if reuse_url {
                 *url = protocol::restore_redacted_url_credentials(&old_url, url).ok_or_else(|| {
                     McpError::new("MCP 地址中的凭据占位符没有可复用的原值，请重新填写地址。")
                 })?;

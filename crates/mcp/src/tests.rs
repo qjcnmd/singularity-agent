@@ -603,7 +603,8 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
                 "toolTimeoutSec": 20
             },
             "broken": { "type": "stdio", "command": 123 },
-            "badurl": { "type": "http", "url": "ftp://mcp.example.com/rpc" }
+            "badurl": { "type": "http", "url": "ftp://mcp.example.com/rpc" },
+            "unparsed": { "type": "http", "url": "bad", "headers": { "Authorization": "Bearer bearer-secret" } }
         }
     });
     std::fs::write(home.join("mcp.json"), raw.to_string()).expect("write mcp.json");
@@ -633,8 +634,32 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         );
     }
 
+    for (id, target, reuse_headers) in [
+        ("remote", "https://other.example.com/rpc", true),
+        ("remote", "http://[configured]@mcp.example.com/rpc", false),
+        ("remote", "https://mcp.example.com:8443/rpc?api_key=%5Bconfigured%5D", false),
+        ("unparsed", "https://mcp.example.com/rpc", true),
+    ] {
+        let mut changed = remote.server.clone();
+        changed.server_id = id.into();
+        changed.transport = McpTransportConfig::Http {
+            url: target.into(),
+            headers: if reuse_headers {
+                headers.clone()
+            } else {
+                BTreeMap::new()
+            },
+        };
+        let error = manager.save(changed, &ws).await.expect_err("cannot reuse credentials across origins");
+        assert!(error.to_string().contains("重新填写凭据"));
+    }
+
+    let mut same_origin = remote.server.clone();
+    if let McpTransportConfig::Http { url, .. } = &mut same_origin.transport {
+        *url = url.replace("/rpc", ":443/v2");
+    }
     manager
-        .save(remote.server.clone(), &ws)
+        .save(same_origin, &ws)
         .await
         .expect("saving the redacted form must reuse stored secrets");
     let disk: serde_json::Value =
@@ -642,7 +667,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
             .expect("parse disk");
     assert_eq!(
         disk.pointer("/mcpServers/remote/url").and_then(serde_json::Value::as_str),
-        Some("https://alice:topsecret@mcp.example.com/rpc?api_key=querysecret")
+        Some("https://alice:topsecret@mcp.example.com:443/v2?api_key=querysecret")
     );
     assert_eq!(
         disk.pointer("/mcpServers/remote/headers/Authorization")
@@ -671,6 +696,13 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         disk.pointer("/mcpServers/remote/headers/X-Trace").and_then(serde_json::Value::as_str),
         Some("trace-value")
     );
+
+    let mut replaced = remote.server.clone();
+    replaced.transport = McpTransportConfig::Http {
+        url: "https://other.example.com/rpc".into(),
+        headers: BTreeMap::from([("Authorization".into(), "Bearer replacement".into())]),
+    };
+    manager.save(replaced, &ws).await.expect("new credentials allow a different origin");
 
     manager
         .save(

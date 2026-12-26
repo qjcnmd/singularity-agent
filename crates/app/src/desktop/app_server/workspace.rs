@@ -176,18 +176,18 @@ impl AppServer {
         workspace_root: String,
     ) -> Result<Vec<protocol::ContextModule>, RpcError> {
         let app = self.clone_handle();
-        let (root, instructions, skills, web) = blocking(move || {
+        let (root, instructions, skills, web, catalog) = blocking(move || {
             let root = app.workspace(&workspace_root)?.root;
             let cwd = Path::new(&root);
             let instructions =
                 app_core::load_agent_instructions(cwd, &app.inner.home).map_err(RpcError::new)?;
             let skills = app_core::skills::SkillCatalog::discover(cwd, &app.inner.home);
             let web = app.inner.models.web_search_access().map(Arc::new);
-            Ok::<_, RpcError>((root, instructions, skills, web))
+            let catalog = app.inner.models.redacted_catalog();
+            Ok::<_, RpcError>((root, instructions, skills, web, catalog))
         })
         .await?;
         let servers = self.inner.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
-        let catalog = self.inner.models.redacted_catalog();
         let parent = catalog.default_selection.clone().or_else(|| {
             catalog.providers.first().and_then(|provider| {
                 provider.models.first().map(|model| protocol::ModelSelection {
