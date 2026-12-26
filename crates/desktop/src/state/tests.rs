@@ -332,7 +332,11 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
             let summary = summarize_activity(act, &[]);
             assert_eq!(summary.step_count, 3);
             assert_eq!(summary.label, "已运行命令");
+            // Only thinking precedes the rejected write. The successful todo is a separate action.
             let mut failed = (*turn).clone();
+            failed
+                .items
+                .retain(|item| !matches!(item, HistoryItem::Tool { name, .. } if name == "todo"));
             let Some(HistoryItem::Tool { status, name, .. }) = failed.items.last_mut() else {
                 unreachable!()
             };
