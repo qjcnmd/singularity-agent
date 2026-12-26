@@ -7,7 +7,7 @@ mod tests;
 
 pub use result::{McpDiscovery, McpError, McpServerDiscovery, McpTool, McpToolResult};
 
-use actor::{Command, DiscoveryReply, McpActor};
+use actor::{Command, DiscoveryReply, McpActor, ServerFilter};
 use app_core::WorkspaceKey;
 use protocol::{McpServerInput, McpServerState};
 use std::path::{Path, PathBuf};
@@ -69,12 +69,33 @@ impl McpManager {
     }
 
     pub async fn discover(&self, cwd: &Path, signal: &CancellationToken, skip: &[String]) -> McpDiscovery {
+        self.discover_filtered(cwd, signal, ServerFilter::Except(skip.to_vec())).await
+    }
+
+    pub async fn discover_only(
+        &self,
+        cwd: &Path,
+        signal: &CancellationToken,
+        ids: &[String],
+    ) -> McpDiscovery {
+        if ids.is_empty() {
+            return McpDiscovery::default();
+        }
+        self.discover_filtered(cwd, signal, ServerFilter::Only(ids.to_vec())).await
+    }
+
+    async fn discover_filtered(
+        &self,
+        cwd: &Path,
+        signal: &CancellationToken,
+        filter: ServerFilter,
+    ) -> McpDiscovery {
         let result = signal
             .run_until_cancelled(async {
                 let replies: Vec<DiscoveryReply> = self
                     .request(|reply| Command::Discover {
                         cwd: cwd.to_owned(),
-                        skip: skip.to_vec(),
+                        filter,
                         signal: signal.clone(),
                         reply,
                     })

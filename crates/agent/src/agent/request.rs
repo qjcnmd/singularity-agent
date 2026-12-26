@@ -254,23 +254,12 @@ impl RequestContext {
         cancellation: &CancellationToken,
     ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
         let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
-        let mut config = self.config.clone();
-        if let Some(allowed) = &self.handles.collaboration.allowed_mcp {
-            let servers = self.handles.mcp.list(&cwd).await.map_err(std::io::Error::other)?;
-            config.disabled_modules.extend(
-                servers
-                    .into_iter()
-                    .map(|s| s.server.server_id)
-                    .filter(|id| !allowed.contains(id))
-                    .map(|id| format!("{}{id}", modules::MCP_PREFIX)),
-            );
-        }
         let mut assembly = modules::load(
             &cwd,
-            &config,
+            &self.config,
             preloaded_instructions,
             std::sync::Arc::clone(&self.handles.models),
-            &self.handles.mcp,
+            (&self.handles.mcp, self.handles.collaboration.allowed_mcp.as_deref()),
             Some(self.context_window()),
             cancellation,
         )

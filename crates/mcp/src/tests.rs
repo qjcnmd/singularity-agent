@@ -411,7 +411,11 @@ impl StatefulMcpHarness {
 #[tokio::test]
 async fn reconnect_transparently_reuses_connection_when_contract_unchanged() {
     let h = StatefulMcpHarness::start("mcp-same-contract", "gen1").await;
+    let excluded = h.manager.discover_only(&h.ws, &h.cancel, &["other".into()]).await;
+    assert!(excluded.error.is_none() && excluded.servers.is_empty());
     let tools = h.discover().await;
+    let selected = h.manager.discover_only(&h.ws, &h.cancel, &["stateful".into()]).await;
+    assert!(selected.servers.iter().any(|s| s.id == "stateful" && s.error.is_none()));
     assert!(find_tool(&tools, "alpha").read_only && find_tool(&tools, "beta").read_only);
     assert!(!find_tool(&tools, "alpha").has_no_args());
     assert!(find_tool(&tools, "exit_after").has_no_args());

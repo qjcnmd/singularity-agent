@@ -24,6 +24,11 @@ use crate::{
 type Reply<T> = oneshot::Sender<Result<T, McpError>>;
 pub(super) type DiscoveryReply = oneshot::Receiver<DiscoveryResult>;
 
+pub(super) enum ServerFilter {
+    Only(Vec<String>),
+    Except(Vec<String>),
+}
+
 pub(super) enum Command {
     List(WorkspaceKey, Reply<Vec<McpServerState>>),
     State(WorkspaceKey, String, Reply<McpServerState>),
@@ -35,7 +40,7 @@ pub(super) enum Command {
     },
     Discover {
         cwd: PathBuf,
-        skip: Vec<String>,
+        filter: ServerFilter,
         signal: CancellationToken,
         reply: Reply<Vec<DiscoveryReply>>,
     },
@@ -161,7 +166,7 @@ impl McpActor {
                 });
                 let _ = reply.send(result);
             }
-            Command::Discover { cwd, skip, signal, reply } => {
+            Command::Discover { cwd, filter, signal, reply } => {
                 let result = read(home).await.map(|config| {
                     if signal.is_cancelled() {
                         return Vec::new();
@@ -171,7 +176,10 @@ impl McpActor {
                     config
                         .servers
                         .into_iter()
-                        .filter(|(id, _)| !skip.contains(id))
+                        .filter(|(id, _)| match &filter {
+                            ServerFilter::Only(ids) => ids.contains(id),
+                            ServerFilter::Except(ids) => !ids.contains(id),
+                        })
                         .map(|(server_id, server)| {
                             let key = SlotKey { workspace: workspace.clone(), server_id };
                             self.slot(key, cwd.clone(), server, Status::Idle).discover(signal.clone())

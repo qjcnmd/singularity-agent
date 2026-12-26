@@ -220,7 +220,7 @@ impl Agent {
                 }
             };
             drop(slots);
-            record.leaf = None;
+            let previous_leaf = record.leaf.take();
             record.anchor = anchor.clone();
             record.result = None;
             record.visible.error = None;
@@ -263,6 +263,7 @@ impl Agent {
                 drop(slots);
                 child.cancel.cancel();
                 let mut stopped = slot;
+                stopped.record.leaf = previous_leaf;
                 stopped.record.visible.state = State::Stopped;
                 stopped.save()?;
                 return Err("Cancelled".into());

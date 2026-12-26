@@ -24,7 +24,7 @@ Singularity 是本地单用户 AI 编程工作台：原生桌面 GUI（`singular
 
 ### 子代理
 
-`SessionActor` 持有会话级 `Collaboration`，由 `agent/collaboration/tools.rs` 按当前任务和子代理设置生成委派工具定义。每个子代理在 `child_session.rs` 中运行独立的 Agent 循环，使用自己的会话库、工具状态、收件箱和取消信号。子代理只可向父级发消息，不能继续分派。父会话有活动子代理时不可驱逐或切换分支。
+`SessionActor` 持有会话级 `Collaboration`，由 `agent/collaboration/tools.rs` 按当前任务和子代理设置生成委派工具定义。每个子代理在 `child_session.rs` 中运行独立的 Agent 循环，使用自己的会话库、工具状态、收件箱和取消信号。子代理只可向父级发消息，不能继续分派。父会话有活动子代理时不可驱逐或切换分支。委派配置读取失败时仍可管理活动子代理。指定的 MCP 服务器范围由 MCP Actor 在发现连接前按同一份配置筛选。
 
 子会话保存在父任务输出目录的 `subagents/<id>/`。父会话用委派消息定位子会话的历史分支。消息和结果经收件箱投递，`wait_agent` 只负责唤醒。重开会话时按消息 ID 补投未写入父会话的结果。
 

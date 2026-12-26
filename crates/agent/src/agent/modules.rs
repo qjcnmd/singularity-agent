@@ -289,7 +289,7 @@ pub(crate) async fn load(
     config: &AgentConfig,
     preloaded_instructions: Option<Vec<InstructionFile>>,
     models: Arc<model::ModelConfigManager>,
-    mcp: &mcp::McpManager,
+    (mcp, allowed): (&mcp::McpManager, Option<&[String]>),
     context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> super::Result<Assembly> {
@@ -315,13 +315,17 @@ pub(crate) async fn load(
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
-    let skipped_servers: Vec<String> = config
-        .disabled_modules
-        .iter()
-        .filter_map(|id| id.strip_prefix(MCP_PREFIX))
-        .map(str::to_owned)
-        .collect();
-    let discovered = mcp.discover(cwd, cancellation, &skipped_servers).await;
+    let discovered = if let Some(ids) = allowed {
+        mcp.discover_only(cwd, cancellation, ids).await
+    } else {
+        let skipped_servers: Vec<String> = config
+            .disabled_modules
+            .iter()
+            .filter_map(|id| id.strip_prefix(MCP_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        mcp.discover(cwd, cancellation, &skipped_servers).await
+    };
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
@@ -345,7 +349,7 @@ pub async fn inspect(
     context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<Vec<ContextModule>, AgentError> {
-    Ok(load(cwd, config, None, models, mcp, context_window, cancellation).await?.modules)
+    Ok(load(cwd, config, None, models, (mcp, None), context_window, cancellation).await?.modules)
 }
 
 pub fn preview(
