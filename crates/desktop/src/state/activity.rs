@@ -51,6 +51,14 @@ pub struct ToolDisplayView {
     pub result: Option<ToolResult>,
 }
 
+pub(crate) fn has_task_action(args: &Value) -> bool {
+    args.get("task_action").is_some_and(|value| match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(action) => !action.is_empty(),
+        _ => true,
+    })
+}
+
 pub(crate) fn tool_state<'a>(
     name: &str,
     status: ToolStatus,
@@ -59,13 +67,7 @@ pub(crate) fn tool_state<'a>(
     tasks: &'a [VisibleBackgroundTask],
 ) -> (ToolStatus, Option<&'a VisibleBackgroundTask>) {
     let tracks_live = tool_tracks_live_tasks(name);
-    let has_task_action = tracks_live
-        && args.as_object().and_then(|obj| obj.get("task_action")).is_some_and(|v| match v {
-            Value::Null | Value::Bool(false) => false,
-            Value::String(s) => !s.is_empty(),
-            _ => true,
-        });
-    let bg_id = if tracks_live && !has_task_action {
+    let bg_id = if tracks_live && !has_task_action(args) {
         result.and_then(|r| r.background_task_id.as_deref())
     } else {
         None

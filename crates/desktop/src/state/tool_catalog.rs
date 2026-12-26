@@ -86,6 +86,36 @@ pub struct ToolSpec {
     pub special_output: Option<SpecialToolOutput>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Open,
+    Diff,
+}
+
+impl ToolSpec {
+    fn new(title: Option<&'static str>, icon: ToolIconKind, activity_category: ToolActivityCategory) -> Self {
+        Self {
+            title,
+            icon,
+            activity_category,
+            file_arg: false,
+            openable_file: false,
+            diff_output: false,
+            background: false,
+            special_output: None,
+            mutates_workspace: false,
+            tracks_live_tasks: false,
+        }
+    }
+
+    fn with_file(mut self, action: FileAction) -> Self {
+        self.file_arg = true;
+        self.openable_file = action == FileAction::Open;
+        self.diff_output = action == FileAction::Diff;
+        self
+    }
+}
+
 pub fn first_line(text: &str) -> String {
     text.lines().next().map_or_else(String::new, |l| l.trim().to_owned())
 }
@@ -122,174 +152,50 @@ pub fn get_tool_spec(name: &str) -> Option<ToolSpec> {
 }
 
 pub fn builtin_tool_spec(name: BuiltinToolName) -> ToolSpec {
+    use ToolActivityCategory as Activity;
+    use ToolIconKind as Icon;
+
     match name {
         BuiltinToolName::Bash => ToolSpec {
-            title: Some("运行命令"),
-            icon: ToolIconKind::Terminal,
-            activity_category: ToolActivityCategory::Bash,
             mutates_workspace: true,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
             background: true,
             tracks_live_tasks: true,
             special_output: Some(SpecialToolOutput::Command),
+            ..ToolSpec::new(Some("运行命令"), Icon::Terminal, Activity::Bash)
         },
         BuiltinToolName::CodeExec => ToolSpec {
-            title: Some("编排脚本"),
-            icon: ToolIconKind::Terminal,
-            activity_category: ToolActivityCategory::Bash,
             mutates_workspace: true,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
             special_output: Some(SpecialToolOutput::Command),
+            ..ToolSpec::new(Some("编排脚本"), Icon::Terminal, Activity::Bash)
         },
-        BuiltinToolName::Read => ToolSpec {
-            title: Some("读取文件"),
-            icon: ToolIconKind::File,
-            activity_category: ToolActivityCategory::Read,
-            mutates_workspace: false,
-            file_arg: true,
-            openable_file: true,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
-        BuiltinToolName::Grep => ToolSpec {
-            title: Some("搜索内容"),
-            icon: ToolIconKind::Search,
-            activity_category: ToolActivityCategory::Read,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
-        BuiltinToolName::Glob => ToolSpec {
-            title: Some("查找文件"),
-            icon: ToolIconKind::Search,
-            activity_category: ToolActivityCategory::Read,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
+        BuiltinToolName::Read => {
+            ToolSpec::new(Some("读取文件"), Icon::File, Activity::Read).with_file(FileAction::Open)
+        }
+        BuiltinToolName::Grep => ToolSpec::new(Some("搜索内容"), Icon::Search, Activity::Read),
+        BuiltinToolName::Glob => ToolSpec::new(Some("查找文件"), Icon::Search, Activity::Read),
         BuiltinToolName::Edit => ToolSpec {
-            title: Some("编辑文件"),
-            icon: ToolIconKind::Edit,
-            activity_category: ToolActivityCategory::Edit,
             mutates_workspace: true,
-            file_arg: true,
-            openable_file: false,
-            diff_output: true,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
+            ..ToolSpec::new(Some("编辑文件"), Icon::Edit, Activity::Edit).with_file(FileAction::Diff)
         },
         BuiltinToolName::Write => ToolSpec {
-            title: Some("写入文件"),
-            icon: ToolIconKind::Edit,
-            activity_category: ToolActivityCategory::Edit,
             mutates_workspace: true,
-            file_arg: true,
-            openable_file: false,
-            diff_output: true,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
+            ..ToolSpec::new(Some("写入文件"), Icon::Edit, Activity::Edit).with_file(FileAction::Diff)
         },
-        BuiltinToolName::WebSearch => ToolSpec {
-            title: Some("联网搜索"),
-            icon: ToolIconKind::Web,
-            activity_category: ToolActivityCategory::Web,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
-        BuiltinToolName::WebFetch => ToolSpec {
-            title: Some("读取网页"),
-            icon: ToolIconKind::Web,
-            activity_category: ToolActivityCategory::Web,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
-        BuiltinToolName::Skill => ToolSpec {
-            title: Some("读取技能"),
-            icon: ToolIconKind::Skill,
-            activity_category: ToolActivityCategory::Other,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
+        BuiltinToolName::WebSearch => ToolSpec::new(Some("联网搜索"), Icon::Web, Activity::Web),
+        BuiltinToolName::WebFetch => ToolSpec::new(Some("读取网页"), Icon::Web, Activity::Web),
+        BuiltinToolName::Skill => ToolSpec::new(Some("读取技能"), Icon::Skill, Activity::Other),
         BuiltinToolName::Todo => ToolSpec {
-            title: Some("待办"),
-            icon: ToolIconKind::Todo,
-            activity_category: ToolActivityCategory::Other,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
             special_output: Some(SpecialToolOutput::Todo),
+            ..ToolSpec::new(Some("待办"), Icon::Todo, Activity::Other)
         },
         BuiltinToolName::AskUserQuestion => ToolSpec {
-            title: Some("询问用户"),
-            icon: ToolIconKind::Question,
-            activity_category: ToolActivityCategory::Ask,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
             special_output: Some(SpecialToolOutput::Question),
+            ..ToolSpec::new(Some("询问用户"), Icon::Question, Activity::Ask)
         },
-        BuiltinToolName::McpSchema => ToolSpec {
-            title: None,
-            icon: ToolIconKind::Mcp,
-            activity_category: ToolActivityCategory::Other,
-            mutates_workspace: false,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
-        },
+        BuiltinToolName::McpSchema => ToolSpec::new(None, Icon::Mcp, Activity::Other),
         BuiltinToolName::McpCall => ToolSpec {
-            title: None,
-            icon: ToolIconKind::Mcp,
-            activity_category: ToolActivityCategory::Other,
             mutates_workspace: true,
-            file_arg: false,
-            openable_file: false,
-            diff_output: false,
-            background: false,
-            tracks_live_tasks: false,
-            special_output: None,
+            ..ToolSpec::new(None, Icon::Mcp, Activity::Other)
         },
     }
 }
