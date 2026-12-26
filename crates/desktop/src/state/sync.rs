@@ -191,78 +191,41 @@ pub fn accept_summary(state: &mut SyncState, summary: ThreadSummary, revision: u
     true
 }
 
-struct LiveSessionUpdate {
-    phase: SessionPhase,
-    failure: Option<SessionFailure>,
-    full_runtime: Option<SessionRuntime>,
-    background_tasks: Option<Vec<VisibleBackgroundTask>>,
-    event: Option<TurnEventEnvelope>,
-}
-
-fn accept_live_session(
-    state: &mut SyncState,
-    session_id: &str,
+// The revision gate covers both the sidebar and the selected conversation.
+fn advance_session<'a>(
+    state: &'a mut SyncState,
+    id: &str,
     revision: u64,
-    update: LiveSessionUpdate,
-) -> bool {
-    if let Some(prev) = state.live_sessions.get(session_id)
-        && revision <= prev.revision
-    {
-        return false;
-    }
-    let tasks = update.background_tasks.unwrap_or_else(|| {
-        state
-            .live_sessions
-            .get_mut(session_id)
-            .map(|p| std::mem::take(&mut p.background_tasks))
-            .unwrap_or_default()
-    });
-    state.live_sessions.insert(
-        session_id.to_owned(),
-        LiveSessionState {
-            phase: update.phase,
-            failure: update.failure.clone(),
-            background_tasks: tasks,
-            revision,
-        },
-    );
-    if let Some(selected) = state.session.as_mut()
-        && selected.summary.thread_id == session_id
-    {
-        if !matches!(selected.context, SessionContext::Loaded(_))
-            && (update.phase != SessionPhase::Idle
-                || update.full_runtime.as_ref().is_some_and(|r| r.selection != selected.runtime.selection))
-        {
-            selected.context = SessionContext::Missing;
-        }
-        if update.phase != SessionPhase::Running {
-            selected.preparing = None;
-        }
-        if let Some(runtime) = update.full_runtime {
-            selected.runtime = runtime;
-        } else {
-            selected.runtime.phase = update.phase;
-            selected.runtime.failure = update.failure;
-        }
-        if let Some(envelope) = update.event {
-            match &envelope.event {
-                TurnEvent::ContextLoaded { context } => {
-                    selected.context = SessionContext::Loaded(context.clone());
-                }
-                TurnEvent::ContextInvalidated => selected.context = SessionContext::Missing,
-                _ => {
-                    selected.compaction_committed |= matches!(
-                        envelope.event,
-                        TurnEvent::ItemUpdated {
-                            item: protocol::HistoryItem::Compaction { .. }
-                        }
-                    );
-                    accept_execution_event(selected, envelope);
-                }
+    phase: SessionPhase,
+) -> Option<(&'a mut LiveSessionState, Option<&'a mut SessionView>)> {
+    let live = match state.live_sessions.entry(id.to_owned()) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let live = entry.into_mut();
+            if revision <= live.revision {
+                return None;
             }
+            live.revision = revision;
+            live.phase = phase;
+            live
         }
+        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(LiveSessionState {
+            phase,
+            failure: None,
+            background_tasks: Vec::new(),
+            revision,
+        }),
+    };
+    let mut selected = state.session.as_mut().filter(|view| view.summary.thread_id == id);
+    if let Some(view) = &mut selected {
+        if phase != SessionPhase::Idle && !matches!(view.context, SessionContext::Loaded(_)) {
+            view.context = SessionContext::Missing;
+        }
+        if phase != SessionPhase::Running {
+            view.preparing = None;
+        }
+        view.runtime.phase = phase;
     }
-    true
+    Some((live, selected))
 }
 
 pub fn accept_bootstrap(state: &mut SyncState, mut incoming: AppBootstrap) -> bool {
@@ -324,19 +287,14 @@ pub fn accept_session_start(state: &mut SyncState, started: SessionStartResult) 
     if state.bootstrap.as_ref().is_some_and(|b| b.revision >= started.revision) {
         return false;
     }
-    let session_id = started.summary.thread_id.clone();
-    accept_live_session(
-        state,
-        &session_id,
-        started.revision,
-        LiveSessionUpdate {
-            phase: started.status.phase,
-            failure: started.status.failure,
-            full_runtime: None,
-            background_tasks: None,
-            event: None,
-        },
-    );
+    if let Some((live, selected)) =
+        advance_session(state, &started.summary.thread_id, started.revision, started.status.phase)
+    {
+        live.failure = started.status.failure;
+        if let Some(view) = selected {
+            view.runtime.failure.clone_from(&live.failure);
+        }
+    }
     accept_summary(state, started.summary, started.revision);
     true
 }
@@ -400,131 +358,92 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
             accept_summary(state, summary, frame.revision);
         }
         StreamEvent::SessionChanged { session_id, payload } => {
-            let phase = payload.phase;
-            let failure = payload.failure.clone();
-            let pending_q = payload.pending_question.as_ref().map(|q| q.item_id.clone());
-            let prev_phase = state.live_sessions.get(&session_id).map(|l| l.phase);
-            let applied = accept_live_session(
-                state,
-                &session_id,
-                frame.revision,
-                LiveSessionUpdate {
-                    phase,
-                    failure,
-                    full_runtime: Some(payload),
-                    background_tasks: None,
-                    event: None,
-                },
-            );
-            if applied {
-                outcome.live_phase_change = Some((session_id.clone(), prev_phase, phase));
-                if state.session.as_ref().is_some_and(|s| s.summary.thread_id == session_id) {
-                    outcome.timeline_dirty = true;
-                } else {
-                    outcome.retained_question_for = Some((session_id, pending_q));
-                }
-            }
+            accept_runtime(state, session_id, frame.revision, payload, None, &mut outcome);
+        }
+        StreamEvent::SessionSettled { session_id, payload, summary } => {
+            accept_runtime(state, session_id, frame.revision, payload, Some(summary), &mut outcome);
         }
         StreamEvent::TurnEvent { session_id, payload } => {
-            let envelope = *payload;
-            let is_context_only =
-                matches!(envelope.event, TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated);
-            let prev_phase = state.live_sessions.get(&session_id).map(|l| l.phase);
-            let failure = state.live_sessions.get(&session_id).and_then(|l| l.failure.clone());
-            let phase = envelope.phase;
-            let applied = accept_live_session(
-                state,
-                &session_id,
-                frame.revision,
-                LiveSessionUpdate {
-                    phase,
-                    failure,
-                    full_runtime: None,
-                    background_tasks: None,
-                    event: Some(envelope),
-                },
-            );
-            if applied {
-                outcome.live_phase_change = Some((session_id.clone(), prev_phase, phase));
-                if !is_context_only
-                    && state.session.as_ref().is_some_and(|s| s.summary.thread_id == session_id)
-                {
-                    outcome.timeline_dirty = true;
+            let phase = payload.phase;
+            let prev = state.live_sessions.get(&session_id).map(|l| l.phase);
+            let Some((live, selected)) = advance_session(state, &session_id, frame.revision, phase) else {
+                return outcome;
+            };
+            outcome.live_phase_change = Some((session_id, prev, phase));
+            if let Some(view) = selected {
+                view.runtime.failure.clone_from(&live.failure);
+                match payload.event {
+                    TurnEvent::ContextLoaded { context } => view.context = SessionContext::Loaded(context),
+                    TurnEvent::ContextInvalidated => view.context = SessionContext::Missing,
+                    _ => {
+                        view.compaction_committed |= matches!(
+                            payload.event,
+                            TurnEvent::ItemUpdated {
+                                item: protocol::HistoryItem::Compaction { .. }
+                            }
+                        );
+                        accept_execution_event(view, *payload);
+                        outcome.timeline_dirty = true;
+                    }
                 }
             }
         }
         StreamEvent::BackgroundTaskUpdated { session_id, payload } => {
-            let update = *payload;
-            let prev = state.live_sessions.get(&session_id);
-            let prev_phase = prev.map(|l| l.phase);
-            let failure = prev.and_then(|l| l.failure.clone());
-            let mut tasks = prev.map(|l| l.background_tasks.clone()).unwrap_or_default();
-            if let Some(existing) = tasks.iter_mut().find(|t| t.task_id == update.task.task_id) {
-                *existing = update.task;
-            } else {
-                tasks.push(update.task);
-            }
-            let next_phase = update.phase;
-            let applied = accept_live_session(
-                state,
-                &session_id,
-                frame.revision,
-                LiveSessionUpdate {
-                    phase: next_phase,
-                    failure,
-                    full_runtime: None,
-                    background_tasks: Some(tasks),
-                    event: None,
-                },
-            );
-            if applied {
-                outcome.live_phase_change = Some((session_id.clone(), prev_phase, next_phase));
-                if prev_phase != Some(next_phase)
-                    && state.session.as_ref().is_some_and(|s| s.summary.thread_id == session_id)
-                {
-                    outcome.timeline_dirty = true;
-                }
-            }
-        }
-        StreamEvent::SessionSettled { session_id, payload, summary } => {
+            let prev = state.live_sessions.get(&session_id).map(|l| l.phase);
             let phase = payload.phase;
-            let failure = payload.failure.clone();
-            let is_turn_failure = failure.as_ref().is_some_and(|f| f.source == SessionOperation::Turn);
-            let pending_q = payload.pending_question.as_ref().map(|q| q.item_id.clone());
-            let prev_phase = state.live_sessions.get(&session_id).map(|l| l.phase);
-            let applied = accept_live_session(
-                state,
-                &session_id,
-                frame.revision,
-                LiveSessionUpdate {
-                    phase,
-                    failure,
-                    full_runtime: Some(payload),
-                    background_tasks: None,
-                    event: None,
-                },
-            );
-            if !applied {
+            let Some((live, selected)) = advance_session(state, &session_id, frame.revision, phase) else {
                 return outcome;
+            };
+            outcome.live_phase_change = Some((session_id, prev, phase));
+            if let Some(view) = selected {
+                view.runtime.failure.clone_from(&live.failure);
+                outcome.timeline_dirty = prev != Some(phase);
             }
-            outcome.live_phase_change = Some((session_id.clone(), prev_phase, phase));
-            if let Some(selected) = state.session.as_mut()
-                && selected.summary.thread_id == session_id
-            {
-                if is_turn_failure
-                    && let Some(last_turn) = selected.facts.last_mut()
-                    && last_turn.status == TurnStatus::Running
-                {
-                    finish_turn(std::sync::Arc::make_mut(last_turn), TurnStatus::Failed);
-                }
-                outcome.timeline_dirty = true;
+            let tasks = &mut live.background_tasks;
+            if let Some(existing) = tasks.iter_mut().find(|t| t.task_id == payload.task.task_id) {
+                *existing = payload.task;
             } else {
-                outcome.retained_question_for = Some((session_id, pending_q));
+                tasks.push(payload.task);
             }
-            accept_summary(state, summary, frame.revision);
         }
     }
     outcome
+}
+
+fn accept_runtime(
+    state: &mut SyncState,
+    session_id: String,
+    revision: u64,
+    runtime: SessionRuntime,
+    summary: Option<ThreadSummary>,
+    outcome: &mut StreamReduceOutcome,
+) {
+    let phase = runtime.phase;
+    let prev = state.live_sessions.get(&session_id).map(|l| l.phase);
+    let Some((live, selected)) = advance_session(state, &session_id, revision, phase) else {
+        return;
+    };
+    live.failure.clone_from(&runtime.failure);
+    outcome.live_phase_change = Some((session_id.clone(), prev, phase));
+    if let Some(view) = selected {
+        if view.runtime.selection != runtime.selection && !matches!(view.context, SessionContext::Loaded(_)) {
+            view.context = SessionContext::Missing;
+        }
+        if summary.is_some()
+            && runtime.failure.as_ref().is_some_and(|f| f.source == SessionOperation::Turn)
+            && let Some(last) = view.facts.last_mut()
+            && last.status == TurnStatus::Running
+        {
+            finish_turn(std::sync::Arc::make_mut(last), TurnStatus::Failed);
+        }
+        view.runtime = runtime;
+        outcome.timeline_dirty = true;
+    } else {
+        outcome.retained_question_for = Some((session_id, runtime.pending_question.map(|q| q.item_id)));
+    }
+    if let Some(summary) = summary {
+        accept_summary(state, summary, revision);
+    }
 }
 
 pub fn prune_stale_selection(
