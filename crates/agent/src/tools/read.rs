@@ -64,18 +64,16 @@ pub(crate) fn execute(
     let metadata = file.metadata().ok();
     let canonical_key = full_path.canonicalize().ok().map(|path| app_core::workspace_key(&path));
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    match reader.fill_buf() {
+    let execution = match reader.fill_buf() {
         Ok(bytes) if looks_like_image(bytes) => {
-            drop(reader);
-            return super::view_image::load_image(&full_path, &args.path, signal);
+            super::view_image::load_image(&full_path, &args.path, reader, signal)
         }
         Ok(bytes) if memchr::memchr(0, bytes).is_some() => {
             return error_result(format!("{} is a binary file, not text.", args.path));
         }
-        Ok(_) => {}
+        Ok(_) => execute_reader(&args.path, args.offset, args.limit, output_budget, &mut reader, signal),
         Err(error) => return error_result(format!("Could not read file: {}. {error}", args.path)),
-    }
-    let execution = execute_reader(&args.path, args.offset, args.limit, output_budget, &mut reader, signal);
+    };
     if !execution.is_error()
         && let (Some(key), Some(metadata)) = (canonical_key, metadata.as_ref())
     {

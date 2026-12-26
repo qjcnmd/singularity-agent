@@ -95,20 +95,43 @@ async fn write_and_tool_validation_contracts() {
     assert!(!bin_res.is_error(), "untracked overwrite should succeed: {}", bin_res.content());
     assert_eq!(std::fs::read_to_string(tmp.0.join("bin.dat")).expect("read replaced"), "replacement\n");
 
-    std::fs::write(tmp.0.join("note.txt"), "external modification with different length\n").expect("ext mod");
-    let conflict = run_write("stale overwrite\n").await;
-    assert!(conflict.is_error() && conflict.content().contains("changed on disk"));
+    let note = tmp.0.join("note.txt");
+    for external in ["external modification with different length\n", ""] {
+        std::fs::write(&note, external).expect("ext mod");
+        let conflict = run_write("stale overwrite\n").await;
+        assert!(conflict.is_error() && conflict.content().contains("changed on disk"));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), external);
+    }
+    let reread = read::ReadArgs {
+        path: "note.txt".into(),
+        offset: None,
+        limit: None,
+    };
+    assert!(!read::execute(&reread, &tmp.0, &reads, super::OutputBudget::Model, &sig).is_error());
+    assert!(!run_write("after reread\n").await.is_error());
 
     std::fs::write(tmp.0.join("direct.txt"), "x = 1\ny = 2\n").expect("write direct");
     let Ok(DispatchedTool::Worker(WorkerTool::Edit(direct_edit))) = reg.preflight(
         "edit",
-        &json!({ "path": "direct.txt", "edits": [{ "old_text": "x = 1", "new_text": "x = 9" }] }),
+        &json!({ "path": "direct.txt", "edits": [
+            { "old_text": "x = ", "new_text": "x = " },
+            { "old_text": "1", "new_text": "9" }
+        ] }),
     ) else {
         panic!("direct edit preflight");
     };
     let edit_res = edit_execute(direct_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
     assert!(!edit_res.is_error(), "untracked unique edit should succeed: {}", edit_res.content());
     assert_eq!(std::fs::read_to_string(tmp.0.join("direct.txt")).expect("read edited"), "x = 9\ny = 2\n");
+
+    let Ok(DispatchedTool::Worker(WorkerTool::Edit(no_change))) = reg.preflight(
+        "edit",
+        &json!({ "path": "direct.txt", "edits": [{ "old_text": "x = 9", "new_text": "x = 9" }] }),
+    ) else {
+        panic!("no-op edit preflight");
+    };
+    let result = edit_execute(no_change, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
+    assert!(result.is_error() && result.content().contains("No changes"));
 
     std::fs::write(tmp.0.join("direct.txt"), "x = 9\ny = 2\nexternal_extra_line\n").expect("ext edit");
     let Ok(DispatchedTool::Worker(WorkerTool::Edit(stale_edit))) = reg.preflight(

@@ -19,14 +19,14 @@ const COMPACT_FUZZY_DIFF_LINES: usize = 12;
 const COMPACT_FUZZY_DIFF_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
+enum FileStamp {
+    Observed { modified: Option<SystemTime>, len: u64 },
+    Stale,
 }
 
 impl FileStamp {
     fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        Self {
+        Self::Observed {
             modified: metadata.modified().ok(),
             len: metadata.len(),
         }
@@ -115,13 +115,16 @@ impl FileReadTracker {
             let Some(mtime) = meta.is_file().then(|| meta.modified().ok()).flatten() else {
                 continue;
             };
-            if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
-                continue;
-            }
             let Ok(canonical) = path.canonicalize() else {
                 continue;
             };
-            hydrated_files.insert(app_core::workspace_key(&canonical), FileStamp::from_metadata(&meta));
+            let key = app_core::workspace_key(&canonical);
+            if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
+                // An untracked file permits overwrites. Keep the conflict unless a newer alias was read.
+                hydrated_files.entry(key).or_insert(FileStamp::Stale);
+            } else {
+                hydrated_files.insert(key, FileStamp::from_metadata(&meta));
+            }
         }
         *self.files.lock().expect("file read tracker lock poisoned") = hydrated_files;
     }
