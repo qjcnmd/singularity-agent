@@ -39,6 +39,15 @@ fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
         },
     };
     for config in [full_stdio, full_http] {
+        config.validate("test").expect("valid configuration");
+        for (startup_timeout_sec, tool_timeout_sec) in [(0, 1), (1, 0)] {
+            let invalid = ServerConfig {
+                startup_timeout_sec,
+                tool_timeout_sec,
+                ..config.clone()
+            };
+            assert!(invalid.validate("test").is_err());
+        }
         let mut encoded = serde_json::to_value(&config).expect("serialize ServerConfig");
         let parsed: ServerConfig = serde_json::from_value(encoded.clone()).expect("roundtrip ServerConfig");
         assert_eq!(parsed, config);
@@ -48,6 +57,13 @@ fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
             .insert("unexpectedFlag".into(), json!(true));
         assert!(serde_json::from_value::<ServerConfig>(encoded).is_err());
     }
+
+    let duplicate: ServerConfig = serde_json::from_value(json!({
+        "type": "http", "url": "https://mcp.example.com/rpc",
+        "headers": { "X-Api-Key": "first", "x-api-key": "second" }
+    }))
+    .expect("HTTP configuration");
+    assert!(duplicate.validate("test").is_err());
 
     for invalid in [
         json!({ "type": "stdio", "command": "node", "startupTimeoutSec": null }),
@@ -397,6 +413,12 @@ async fn reconnect_transparently_reuses_connection_when_contract_unchanged() {
     let h = StatefulMcpHarness::start("mcp-same-contract", "gen1").await;
     let tools = h.discover().await;
     assert!(find_tool(&tools, "alpha").read_only && find_tool(&tools, "beta").read_only);
+    assert!(!find_tool(&tools, "alpha").has_no_args());
+    assert!(find_tool(&tools, "exit_after").has_no_args());
+    let cancelled = h.cancel.child_token();
+    cancelled.cancel();
+    assert!(find_tool(&tools, "alpha").call(serde_json::Map::new(), &cancelled).await.is_err());
+    assert!(!h.calls().contains("gen1:alpha"));
 
     h.exit_server_and_switch(&tools, "same_reordered_desc").await;
 
@@ -405,6 +427,7 @@ async fn reconnect_transparently_reuses_connection_when_contract_unchanged() {
         .await
         .expect("reordered + description-only change must reconnect transparently");
     assert_eq!(alpha.content, "OK:same_reordered_desc:alpha");
+    assert!(!alpha.is_error);
     let beta = find_tool(&tools, "beta")
         .call(serde_json::Map::new(), &h.cancel)
         .await
@@ -433,6 +456,7 @@ async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_remov
         .await
         .expect_err("latched slot must reject stale sibling beta immediately");
     assert!(beta_err.is_contract_changed());
+    assert_eq!(h.calls().lines().filter(|line| *line == "list:beta_mutating").count(), 1);
     assert!(
         !h.calls().contains("beta_mutating:"),
         "stale snapshot must never send tools/call: {}",

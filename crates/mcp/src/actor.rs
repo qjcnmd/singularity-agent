@@ -16,11 +16,13 @@ use crate::{
     McpError, McpServerDiscovery, McpTool,
     client::Connection,
     config::{self, Configuration, ServerConfig},
-    result::{ServerContract, SharedServerSlot, ToolContract},
+    result::{
+        DiscoveryRequest, DiscoveryResult, ReconnectSender, ServerContract, SharedServerSlot, ToolContract,
+    },
 };
 
 type Reply<T> = oneshot::Sender<Result<T, McpError>>;
-pub(super) type DiscoveryReply = oneshot::Receiver<McpServerDiscovery>;
+pub(super) type DiscoveryReply = oneshot::Receiver<DiscoveryResult>;
 
 pub(super) enum Command {
     List(WorkspaceKey, Reply<Vec<McpServerState>>),
@@ -59,7 +61,7 @@ enum Status {
 struct Slot {
     config: ServerConfig,
     status: watch::Receiver<Status>,
-    requests: mpsc::UnboundedSender<(CancellationToken, oneshot::Sender<McpServerDiscovery>)>,
+    requests: ReconnectSender,
     shutdown: SlotShutdown,
 }
 
@@ -302,8 +304,8 @@ async fn connection_worker(
     id: String,
     cwd: PathBuf,
     config: ServerConfig,
-    mut inbox: mpsc::UnboundedReceiver<(CancellationToken, oneshot::Sender<McpServerDiscovery>)>,
-    reconnect: crate::result::ReconnectSender,
+    mut inbox: mpsc::UnboundedReceiver<DiscoveryRequest>,
+    reconnect: ReconnectSender,
     status: watch::Sender<Status>,
     cancel: CancellationToken,
 ) {
@@ -326,15 +328,7 @@ async fn connection_worker(
         if cancel.is_cancelled() {
             break;
         }
-        if signal.is_cancelled() {
-            if !reused && connection.is_some() {
-                close(connection.take()).await;
-                settled = Status::Idle;
-            }
-            status.send_replace(settled.clone());
-            continue;
-        }
-        match found {
+        match found.filter(|_| !signal.is_cancelled()) {
             None => {
                 if !reused && connection.is_some() {
                     close(connection.take()).await;
@@ -344,7 +338,7 @@ async fn connection_worker(
             }
             Some(result) => {
                 let keep_live = reused
-                    && result.is_err()
+                    && result.as_ref().is_err_and(|error| !error.is_contract_changed())
                     && connection.as_ref().is_some_and(|current| !current.is_closed());
                 if result.is_err() && !keep_live {
                     close(connection.take()).await;
@@ -379,18 +373,36 @@ async fn discover(
     }
     let current = connection.as_ref().expect("MCP handshake installed the connection");
     let listed = Box::pin(cancel.run_until_cancelled(signal.run_until_cancelled(current.tools()))).await??;
-    Some(listed.map(|mut tools| {
+    Some(listed.and_then(|mut tools| {
         tools.sort_by(|a, b| a.name.cmp(&b.name));
-        tools
+        // Lookup by name and the reconnect snapshot must agree on the same contract.
+        if tools
+            .array_windows()
+            .any(|[a, b]| a.name == b.name && tool_contract(a) != tool_contract(b))
+        {
+            return Err(McpError::contract_changed("MCP 服务器返回了定义冲突的同名工具。"));
+        }
+        Ok(tools)
     }))
+}
+
+fn read_only_of(tool: &rmcp::model::Tool) -> bool {
+    tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false)
+}
+
+fn tool_contract(tool: &rmcp::model::Tool) -> ToolContract {
+    ToolContract {
+        parameters_schema: Arc::clone(&tool.input_schema),
+        read_only: read_only_of(tool),
+    }
 }
 
 fn discovery_result(
     id: String,
     connection: &Option<Arc<Connection>>,
-    reconnect: &crate::result::ReconnectSender,
+    reconnect: &ReconnectSender,
     result: Result<Vec<rmcp::model::Tool>, McpError>,
-) -> (McpServerDiscovery, Status) {
+) -> (DiscoveryResult, Status) {
     match result {
         Ok(listed) => {
             let connection = connection.as_ref().expect("successful discovery owns a connection");
@@ -401,21 +413,8 @@ fn discovery_result(
                     description: tool.description.as_deref().unwrap_or_default().into(),
                 })
                 .collect();
-            let read_only_of = |tool: &rmcp::model::Tool| {
-                tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false)
-            };
-            let contract: ServerContract = listed
-                .iter()
-                .map(|tool| {
-                    (
-                        tool.name.to_string(),
-                        ToolContract {
-                            parameters_schema: Arc::clone(&tool.input_schema),
-                            read_only: read_only_of(tool),
-                        },
-                    )
-                })
-                .collect();
+            let contract: ServerContract =
+                listed.iter().map(|tool| (tool.name.to_string(), tool_contract(tool))).collect();
             let shared_slot = Arc::new(SharedServerSlot::new(id.clone(), contract, Arc::clone(connection)));
             let tools = listed
                 .into_iter()
@@ -433,23 +432,14 @@ fn discovery_result(
                 .collect();
             let prompt = connection.instructions().map(|text| format!("MCP server {id}:\n{text}"));
             (
-                McpServerDiscovery { id, tools, prompt, error: None },
+                Ok(McpServerDiscovery { id, tools, prompt, error: None }),
                 Status::Connected(Arc::downgrade(connection), catalog),
             )
         }
         Err(error) => {
-            let error = error.to_string();
             tracing::warn!(server_id = %id, %error, "MCP server discovery failed");
-            let prompt = format!("Unavailable MCP server {id}:\n{error}");
-            (
-                McpServerDiscovery {
-                    id,
-                    tools: Vec::new(),
-                    prompt: Some(prompt),
-                    error: Some(error.clone()),
-                },
-                Status::Failed(error),
-            )
+            let status = Status::Failed(error.to_string());
+            (Err((id, error)), status)
         }
     }
 }

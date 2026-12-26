@@ -8,8 +8,9 @@ use std::{
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type ReconnectSender =
-    mpsc::UnboundedSender<(CancellationToken, oneshot::Sender<McpServerDiscovery>)>;
+pub(crate) type DiscoveryResult = Result<McpServerDiscovery, (String, McpError)>;
+pub(crate) type DiscoveryRequest = (CancellationToken, oneshot::Sender<DiscoveryResult>);
+pub(crate) type ReconnectSender = mpsc::UnboundedSender<DiscoveryRequest>;
 
 #[must_use]
 #[derive(Debug, Clone)]
@@ -177,10 +178,10 @@ impl McpTool {
         self.reconnect
             .send((signal, reply))
             .map_err(|_| McpError::new("MCP server connection closed."))?;
-        let discovery = response.await.map_err(|_| McpError::new("MCP server reconnect cancelled."))?;
-        if let Some(error) = discovery.error {
-            return Err(McpError::new(error));
-        }
+        let discovery = response
+            .await
+            .map_err(|_| McpError::new("MCP server reconnect cancelled."))?
+            .map_err(|(_, error)| error)?;
         let empty_contract = ServerContract::new();
         let refreshed_contract = discovery.tools.first().map_or(&empty_contract, |tool| &tool.slot.contract);
         if *refreshed_contract != self.slot.contract {
