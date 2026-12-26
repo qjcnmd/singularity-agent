@@ -226,6 +226,8 @@ impl Collaboration {
         if let Some(g) = &self.group {
             loop {
                 let done = g.settled.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
                 if !self.busy() {
                     break;
                 }

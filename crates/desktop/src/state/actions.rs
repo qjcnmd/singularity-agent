@@ -11,8 +11,8 @@ use crate::state::copy::{SELECT_MODEL_FIRST, UNKNOWN_ERROR_MESSAGE};
 use crate::state::drafts::Draft;
 use crate::state::events::dispatch_draft_write;
 use crate::state::prefs::{
-    AccentId, ModelPickerStyle, RightRailTab, ThemeMode, ViewportAnchor, clamp_file_panel_width,
-    clamp_sidebar_width, normalize_message_font_size,
+    AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
+    normalize_message_font_size,
 };
 use crate::state::workspace::workspace_key;
 use crate::state::{AppStore, LoadStatus, PendingAction, ToastMessage};
@@ -393,8 +393,6 @@ impl AppStore {
         let user_home = self.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
         if self.file_tabs.open_file(path, cwd, user_home, title) {
             self.file_panel_hidden = false;
-            self.prefs.right_rail_open = true;
-            self.prefs.right_rail_tab = RightRailTab::Files;
             self.settings_modal_open = false;
         }
     }
@@ -402,8 +400,6 @@ impl AppStore {
     pub fn open_changed_files_tab(&mut self, cwd: &str, focus_path: Option<String>) {
         self.file_tabs.open_changed_files(cwd, focus_path);
         self.file_panel_hidden = false;
-        self.prefs.right_rail_open = true;
-        self.prefs.right_rail_tab = RightRailTab::Files;
         self.settings_modal_open = false;
     }
 

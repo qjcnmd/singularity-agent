@@ -429,7 +429,6 @@ pub(super) fn select_idle_clearable_entry_ids(session: &SessionData, now_iso: &s
 pub(crate) fn select_overflow_tail_clearable_entry_ids(
     session: &SessionData,
     identity: (&str, &str),
-    message_window: u64,
     target_message_tokens: u64,
 ) -> Vec<String> {
     let transcript = ActiveTranscript::from_session(session);
@@ -443,10 +442,6 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
     let (prefix, tail) = active.split_at(last_unit.start);
     let tail_tokens =
         context_token_estimate_with_dir(tail, &image_directory, Some(identity), &already_cleared);
-    // Only the final unit itself exceeding the window lifts recent-result and skill protection.
-    if tail_tokens <= message_window {
-        return Vec::new();
-    }
     let mut current_tokens = tail_tokens.saturating_add(context_token_estimate_with_dir(
         prefix,
         &image_directory,
@@ -492,6 +487,9 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
             break;
         }
     }
+    // Local token estimates can understate the provider's count; the target, not the tail
+    // estimate alone, decides whether the final unit should be cleared. With an earlier
+    // unit still present, keep protection unless clearing the tail actually reaches the target.
     if units.len() > 1 && !reached_target {
         return Vec::new();
     }

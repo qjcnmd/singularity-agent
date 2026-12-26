@@ -128,6 +128,11 @@ impl SessionActor {
                     match worker {
                         Ok((id, ())) => {
                             self.worker_kinds.remove(&id);
+                            if self.advance_shutdown() {
+                                break;
+                            }
+                            self.advance_idle_work();
+                            self.refresh_evictable();
                         }
                         Err(error) => {
                             let kind = self.worker_kinds.remove(&error.id());
@@ -536,9 +541,14 @@ impl SessionActor {
 
     fn has_work(&self) -> bool {
         self.writing
+            || self.has_auxiliary_workers()
             || self.resources.handles.collaboration.busy()
             || self.state.pending_model.is_some()
             || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
+    }
+
+    fn has_auxiliary_workers(&self) -> bool {
+        self.worker_kinds.values().any(|kind| matches!(kind, WorkerKind::Auxiliary))
     }
 
     pub(super) fn is_writing(&self) -> bool {
@@ -572,7 +582,7 @@ impl SessionActor {
     }
 
     fn advance_shutdown(&mut self) -> bool {
-        if self.state.turn.is_busy() || self.writing {
+        if self.state.turn.is_busy() || self.writing || self.has_auxiliary_workers() {
             return false;
         }
         let Some(state) = self.lifecycle.shutdown_state_mut() else {

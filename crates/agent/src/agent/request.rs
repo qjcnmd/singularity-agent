@@ -188,7 +188,6 @@ impl RequestContext {
                 let entry_ids = context::select_overflow_tail_clearable_entry_ids(
                     writer.data(),
                     (&identity.0, &identity.1),
-                    message_window,
                     target_limit,
                 );
                 if entry_ids.is_empty() {
@@ -310,8 +309,13 @@ impl RequestContext {
         if self.refresh_limits().await? {
             return Ok(false);
         }
-        let tail_cleared =
-            self.clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event).await?;
+        // Compaction already reduced the prefix when it succeeded; clearing the tail is the
+        // fallback only when the prefix could not be compacted or no earlier unit remains.
+        let tail_cleared = if compacted {
+            false
+        } else {
+            self.clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event).await?
+        };
         if !compacted && !tail_cleared {
             return Err(AgentError::Provider(overflow));
         }

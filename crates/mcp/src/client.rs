@@ -186,7 +186,12 @@ impl Connection {
         } else {
             message
         };
-        McpError::new(self.config.redact(message))
+        let message = self.config.redact(message);
+        if self.is_closed() {
+            McpError::retired(message)
+        } else {
+            McpError::new(message)
+        }
     }
 
     pub(crate) async fn tools(&self) -> Result<Vec<Tool>, McpError> {

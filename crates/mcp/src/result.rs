@@ -17,6 +17,7 @@ pub(crate) type ReconnectSender = mpsc::UnboundedSender<DiscoveryRequest>;
 pub struct McpError {
     message: String,
     contract_changed: bool,
+    needs_rediscovery: bool,
 }
 
 impl McpError {
@@ -24,6 +25,7 @@ impl McpError {
         Self {
             message: message.into(),
             contract_changed: false,
+            needs_rediscovery: false,
         }
     }
 
@@ -31,11 +33,24 @@ impl McpError {
         Self {
             message: message.into(),
             contract_changed: true,
+            needs_rediscovery: false,
+        }
+    }
+
+    pub(crate) fn retired(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            contract_changed: false,
+            needs_rediscovery: true,
         }
     }
 
     pub fn is_contract_changed(&self) -> bool {
         self.contract_changed
+    }
+
+    pub fn should_invalidate_prefix(&self) -> bool {
+        self.contract_changed || self.needs_rediscovery
     }
 
     pub(crate) fn not_found() -> Self {
@@ -177,10 +192,10 @@ impl McpTool {
         let _cancel_on_drop = signal.clone().drop_guard();
         self.reconnect
             .send((signal, reply))
-            .map_err(|_| McpError::new("MCP server connection closed."))?;
+            .map_err(|_| McpError::retired("MCP server connection closed."))?;
         let discovery = response
             .await
-            .map_err(|_| McpError::new("MCP server reconnect cancelled."))?
+            .map_err(|_| McpError::retired("MCP server reconnect cancelled."))?
             .map_err(|(_, error)| error)?;
         let empty_contract = ServerContract::new();
         let refreshed_contract = discovery.tools.first().map_or(&empty_contract, |tool| &tool.slot.contract);

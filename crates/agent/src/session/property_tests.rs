@@ -482,21 +482,6 @@ proptest! {
             &active.entries()[prior_large * 2..], mgr.data(), Some(("p", "m")), &empty,
         );
         let target_limit = (current_tokens * target_ratio_pct / 100).max(1);
-        let fitting_ids = clearing::select_overflow_tail_clearable_entry_ids(
-            mgr.data(), ("p", "m"), tail_tokens, target_limit.min(tail_tokens),
-        );
-        prop_assert!(fitting_ids.is_empty(), "the shrink target must not lift tail protection");
-        let overflow_ids = clearing::select_overflow_tail_clearable_entry_ids(
-            mgr.data(), ("p", "m"), target_limit, target_limit,
-        );
-        let mut cleared_overflow = empty.clone();
-        cleared_overflow.extend(overflow_ids.iter().map(String::as_str));
-        let tokens_after_overflow = context::context_token_estimate_for(
-            active.entries(),
-            mgr.data(),
-            Some(("p", "m")),
-            &cleared_overflow,
-        );
         let mut cleared_all_tail = empty.clone();
         cleared_all_tail.extend(tail_id_to_size.keys().map(String::as_str));
         let tokens_after_all_tail = context::context_token_estimate_for(
@@ -505,48 +490,62 @@ proptest! {
             Some(("p", "m")),
             &cleared_all_tail,
         );
-        let overflow_reachable = tokens_after_all_tail <= target_limit;
-        if tail_tokens <= target_limit {
-            prop_assert!(overflow_ids.is_empty(), "a fitting final unit must remain protected");
-        } else if prior_large == 0 {
-            prop_assert!(
-                !overflow_ids.is_empty(),
-                "single-unit overflow must clear at least one tail result"
+        // Even when the local tail estimate fits the window, a provider-reported overflow uses
+        // the target to decide how much of the final unit must be cleared.
+        for target in [target_limit.min(tail_tokens), target_limit] {
+            let overflow_ids =
+                clearing::select_overflow_tail_clearable_entry_ids(mgr.data(), ("p", "m"), target);
+            let mut cleared_overflow = empty.clone();
+            cleared_overflow.extend(overflow_ids.iter().map(String::as_str));
+            let tokens_after_overflow = context::context_token_estimate_for(
+                active.entries(),
+                mgr.data(),
+                Some(("p", "m")),
+                &cleared_overflow,
             );
-            if overflow_reachable {
+            let overflow_reachable = tokens_after_all_tail <= target;
+            if current_tokens <= target {
+                prop_assert!(overflow_ids.is_empty(), "clearing is skipped when already within target");
+            } else if prior_large == 0 {
                 prop_assert!(
-                    tokens_after_overflow <= target_limit,
-                    "reachable single-unit overflow must satisfy the target ({tokens_after_overflow} > {target_limit})"
+                    !overflow_ids.is_empty(),
+                    "single-unit overflow must clear at least one tail result"
+                );
+                if overflow_reachable {
+                    prop_assert!(
+                        tokens_after_overflow <= target,
+                        "reachable single-unit overflow must satisfy the target ({tokens_after_overflow} > {target})"
+                    );
+                } else {
+                    prop_assert_eq!(
+                        overflow_ids.len(),
+                        tail_sizes.len(),
+                        "unreachable single-unit overflow must clear every tail result"
+                    );
+                }
+            } else if overflow_reachable {
+                prop_assert!(
+                    !overflow_ids.is_empty(),
+                    "reachable multi-unit overflow must clear tail results"
+                );
+                prop_assert!(
+                    tokens_after_overflow <= target,
+                    "multi-unit overflow clearing must reach the target budget ({tokens_after_overflow} > {target})"
                 );
             } else {
-                prop_assert_eq!(
-                    overflow_ids.len(),
-                    tail_sizes.len(),
-                    "unreachable single-unit overflow must clear every tail result"
+                prop_assert!(
+                    overflow_ids.is_empty(),
+                    "unreachable multi-unit overflow must preserve the tail"
                 );
             }
-        } else if overflow_reachable {
-            prop_assert!(
-                !overflow_ids.is_empty(),
-                "reachable multi-unit overflow must clear tail results"
-            );
-            prop_assert!(
-                tokens_after_overflow <= target_limit,
-                "multi-unit overflow clearing must reach the target budget ({tokens_after_overflow} > {target_limit})"
-            );
-        } else {
-            prop_assert!(
-                overflow_ids.is_empty(),
-                "unreachable multi-unit overflow must preserve the tail"
-            );
-        }
-        let mut prev_size = usize::MAX;
-        for id in &overflow_ids {
-            let size = tail_id_to_size.get(id).copied();
-            prop_assert!(size.is_some(), "overflow tail cleared non-tail entry {id}");
-            let size = size.expect("tail size");
-            prop_assert!(size <= prev_size, "overflow tail cleared out of descending size order");
-            prev_size = size;
+            let mut prev_size = usize::MAX;
+            for id in &overflow_ids {
+                let size = tail_id_to_size.get(id).copied();
+                prop_assert!(size.is_some(), "overflow tail cleared non-tail entry {id}");
+                let size = size.expect("tail size");
+                prop_assert!(size <= prev_size, "overflow tail cleared out of descending size order");
+                prev_size = size;
+            }
         }
     }
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use agent::agent::{AgentEvent, PrefixCache, SessionHandles, SteeringInboxHandle};
+use agent::agent::{AgentEvent, PrefixCache, QueuedInput, SessionHandles, SteeringInboxHandle, UserInput};
 use agent::session::{SessionStore, SessionWriter};
 use mcp::McpManager;
 use model::ModelConfigManager;
@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::activity::Activity;
-use super::actor::{ConversationResources, SessionActor};
+use super::actor::{ConversationResources, LifecyclePhase, SessionActor, WorkerKind};
 use super::state::{ConversationState, TurnLifecycle};
 use super::turn::OperationSettlement;
 use super::view::ConversationView;
@@ -119,6 +119,118 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
         stream_rx,
         actor,
     }
+}
+
+fn queue_user_input(actor: &SessionActor, text: &str) {
+    let input = UserInput::from_uploads(
+        text.into(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        std::path::Path::new(&actor.resources.cwd),
+        &actor.resources.home,
+    )
+    .expect("build queued input");
+    actor.resources.steering_inbox.enqueue(QueuedInput::new(input));
+}
+
+#[tokio::test]
+async fn failed_manual_compaction_keeps_queued_user_input() {
+    let selection = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let TestActor { mut actor, writer, .. } = build_actor("manual-compaction-failure", selection);
+    queue_user_input(&actor, "queued during manual compaction");
+    actor.state.auto_resume = true;
+    actor.state.turn = TurnLifecycle::ManualCompaction {
+        token: CancellationToken::new(),
+        user_stopped: Arc::new(AtomicBool::new(false)),
+        activity: Activity::default(),
+    };
+    // Keep the actor from immediately starting the next turn; this test observes the queue only.
+    actor.lifecycle = LifecyclePhase::Quiesced;
+    let summary_snapshot = writer.read_async(agent::session::SessionData::summary_snapshot).await;
+    actor.settle(
+        SessionOperation::Compaction,
+        OperationSettlement::without_terminal(Err(protocol::TurnErrorDetail {
+            message: "manual compaction failed".into(),
+            item_id: None,
+        })),
+        summary_snapshot,
+    );
+    assert!(
+        actor.resources.steering_inbox.has_user_input(),
+        "failed manual compaction must keep input queued during the operation"
+    );
+    assert!(actor.state.auto_resume, "queued input stays eligible to resume");
+}
+
+#[tokio::test]
+async fn aborting_manual_compaction_leaves_queued_input_and_children_untouched() {
+    let selection = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let TestActor { mut actor, .. } = build_actor("manual-compaction-abort", selection);
+    queue_user_input(&actor, "queued while compacting");
+    actor.state.auto_resume = true;
+    let token = CancellationToken::new();
+    actor.state.turn = TurnLifecycle::ManualCompaction {
+        token: token.clone(),
+        user_stopped: Arc::new(AtomicBool::new(false)),
+        activity: Activity::default(),
+    };
+    actor.abort().expect("abort manual compaction");
+    assert!(token.is_cancelled());
+    assert!(
+        actor.resources.steering_inbox.has_user_input(),
+        "aborting manual compaction must not discard queued user input"
+    );
+    assert!(actor.state.auto_resume);
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_auxiliary_workers_to_finish() {
+    let selection = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let TestActor { _tmp, mailbox, mailbox_rx, actor, .. } = build_actor("quiesce-auxiliary", selection);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    mailbox
+        .send(Command::Internal(Box::new(move |actor| {
+            actor.spawn_worker(WorkerKind::Auxiliary, async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            });
+        })))
+        .expect("spawn auxiliary worker");
+    let actor_task = tokio::spawn(actor.run(mailbox_rx));
+    started_rx.await.expect("auxiliary worker started");
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    mailbox
+        .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
+        .expect("request shutdown");
+    let early = tokio::time::timeout(std::time::Duration::from_millis(120), &mut shutdown_rx).await;
+    assert!(early.is_err(), "quiesce must not finish while an auxiliary worker still holds files");
+
+    release_tx.send(()).expect("release auxiliary worker");
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_rx)
+        .await
+        .expect("shutdown completes once auxiliary worker drains")
+        .expect("shutdown reply");
+    assert!(reply.is_ok(), "shutdown failed: {reply:?}");
+    tokio::time::timeout(std::time::Duration::from_secs(2), actor_task)
+        .await
+        .expect("actor exits")
+        .expect("actor task");
+    let _ = _tmp;
 }
 
 #[tokio::test]

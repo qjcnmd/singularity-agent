@@ -302,7 +302,7 @@ pub fn accept_session_start(state: &mut SyncState, started: SessionStartResult) 
 pub fn accept_session_read(state: &mut SyncState, source: SessionReadResult) -> bool {
     let id = source.history.summary.thread_id.clone();
     let prev_rev = state.live_sessions.get(&id).map_or(0, |l| l.revision);
-    if state.session.is_some() && source.revision < prev_rev {
+    if source.revision < prev_rev {
         return false;
     }
     accept_summary(state, source.history.summary.clone(), source.revision);

@@ -6,6 +6,7 @@ use crate::theme::{
     RADIUS_LG, RADIUS_MD, RADIUS_XL, TITLEBAR_HEIGHT, ThemeTokens, apply_shadows, color_mix_srgb,
 };
 
+use super::dispatch;
 use super::settings::dialog_shell;
 use super::{APP_TITLE, DesktopApp, ImageLightboxState, RenameDialogState, motion};
 
@@ -197,11 +198,7 @@ pub(super) fn status_banner_and_toasts(app: &DesktopApp, tokens: &ThemeTokens) -
                     .border(1.0, tokens.line)
                     .center()
                     .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut DesktopApp| {
-                        if let Some(bridge) = s.bridge.as_ref() {
-                            s.store.resync(bridge);
-                        }
-                    })
+                    .on_press(|s: &mut DesktopApp| dispatch::resync_all(s))
                     .child(text("重试").font(TextStyle::new(12.0, 500.0)).color(tokens.ink)),
             );
         overlays.push(

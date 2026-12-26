@@ -599,8 +599,8 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
             revision: read.revision + 10,
         },
     );
-    assert!(accept_session_read(&mut store.sync, read.clone()));
-    assert!(store.sync.session.is_some());
+    assert!(!accept_session_read(&mut store.sync, read.clone()));
+    assert!(store.sync.session.is_none());
     let live = store.sync.live_sessions.get(&sid).expect("live session");
     assert_eq!(live.revision, read.revision + 10);
     assert_eq!(live.phase, SessionPhase::Running);

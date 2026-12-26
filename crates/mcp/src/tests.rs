@@ -310,6 +310,7 @@ fn find_tool<'a>(tools: &'a [crate::McpTool], name: &str) -> &'a crate::McpTool 
 struct StatefulMcpHarness {
     _tmp: TempDirGuard,
     ws: std::path::PathBuf,
+    script: std::path::PathBuf,
     mode_file: std::path::PathBuf,
     calls_file: std::path::PathBuf,
     exited_file: std::path::PathBuf,
@@ -357,12 +358,21 @@ impl StatefulMcpHarness {
         Self {
             _tmp: tmp,
             ws,
+            script,
             mode_file,
             calls_file,
             exited_file,
             manager,
             cancel: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    fn env(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("MCP_MODE_FILE".into(), self.mode_file.to_string_lossy().into_owned()),
+            ("MCP_CALLS_FILE".into(), self.calls_file.to_string_lossy().into_owned()),
+            ("MCP_EXITED_FILE".into(), self.exited_file.to_string_lossy().into_owned()),
+        ])
     }
 
     async fn discover(&self) -> Vec<crate::McpTool> {
@@ -519,6 +529,56 @@ async fn mid_call_crash_never_replays_and_concurrent_schema_drift_rejects_all() 
         !h.calls().contains("beta_schema_changed:"),
         "concurrent reconnect on schema drift must never execute tools/call: {}",
         h.calls()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn retired_slot_requires_prefix_invalidation_and_rediscovers() {
+    let h = StatefulMcpHarness::start("mcp-retired", "gen1").await;
+    let tools = h.discover().await;
+    assert_eq!(
+        find_tool(&tools, "alpha")
+            .call(serde_json::Map::new(), &h.cancel)
+            .await
+            .expect("initial call")
+            .content,
+        "OK:gen1:alpha"
+    );
+    h.manager
+        .save(
+            protocol::McpServerInput {
+                server_id: "stateful".into(),
+                startup_timeout_sec: 15,
+                tool_timeout_sec: 16,
+                transport: McpTransportConfig::Stdio {
+                    command: "node".into(),
+                    args: vec![h.script.to_string_lossy().into_owned()],
+                    cwd: None,
+                    env: h.env(),
+                },
+            },
+            &h.ws,
+        )
+        .await
+        .expect("save changed server config");
+    let retired = find_tool(&tools, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("retired slot must reject the stale tool");
+    assert!(
+        retired.should_invalidate_prefix(),
+        "a retired slot must invalidate the prefix cache: {retired}"
+    );
+    assert!(!retired.is_contract_changed(), "retirement is not a tool contract change: {retired}");
+    let fresh = h.discover().await;
+    assert_eq!(
+        find_tool(&fresh, "alpha")
+            .call(serde_json::Map::new(), &h.cancel)
+            .await
+            .expect("rediscovers after retirement")
+            .content,
+        "OK:gen1:alpha"
     );
     h.shutdown().await;
 }

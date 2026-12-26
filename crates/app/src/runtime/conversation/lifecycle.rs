@@ -63,7 +63,9 @@ impl SessionActor {
         }
         let failed = matches!(&settlement.result, Err(_) | Ok(TurnStatus::Failed));
         let failure = settlement.result.err().map(|error| SessionFailure { source, error });
-        if failed {
+        // Input queued while a manual compaction runs belongs to the next turn. Only a failed
+        // turn discards it; a failed compaction leaves the queue intact.
+        if failed && source != SessionOperation::Compaction {
             self.state.pause_background_resume(&self.resources.steering_inbox);
         }
         if failure.is_some() {
@@ -115,12 +117,15 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
+        let manual_compaction = matches!(self.state.turn, TurnLifecycle::ManualCompaction { .. });
         if !self.state.turn.abort() && !self.resources.handles.collaboration.busy() {
             return Err(ConversationError::Busy);
         }
-        self.resources.handles.collaboration.stop_all();
-        self.resources.steering_inbox.cancel();
-        self.state.auto_resume = false;
+        if !manual_compaction {
+            self.resources.handles.collaboration.stop_all();
+            self.resources.steering_inbox.cancel();
+            self.state.auto_resume = false;
+        }
         self.publish_changed();
         Ok(())
     }

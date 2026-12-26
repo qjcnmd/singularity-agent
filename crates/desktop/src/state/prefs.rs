@@ -71,14 +71,6 @@ impl ModelPickerStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RightRailTab {
-    #[default]
-    Status,
-    Files,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SidebarView {
@@ -107,10 +99,6 @@ impl<'de> Deserialize<'de> for ViewportAnchor {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat independent UI/persisted flags; nesting adds indirection"
-)]
 pub struct PersistedView {
     pub theme: ThemeMode,
     pub model_picker_style: ModelPickerStyle,
@@ -124,8 +112,6 @@ pub struct PersistedView {
     pub file_panel_width: f32,
     pub sidebar_collapsed: bool,
     pub sidebar_view: SidebarView,
-    pub right_rail_open: bool,
-    pub right_rail_tab: RightRailTab,
     pub background_open: bool,
     pub steps_default_expanded: bool,
     pub viewport_anchors: BTreeMap<String, ViewportAnchor>,
@@ -146,8 +132,6 @@ impl Default for PersistedView {
             file_panel_width: FILE_PANEL_WIDTH_DEFAULT,
             sidebar_collapsed: false,
             sidebar_view: SidebarView::default(),
-            right_rail_open: false,
-            right_rail_tab: RightRailTab::Status,
             background_open: false,
             steps_default_expanded: false,
             viewport_anchors: BTreeMap::new(),
@@ -232,8 +216,6 @@ impl PersistedView {
             file_panel_width,
             sidebar_collapsed: field_or(obj, "sidebarCollapsed", fallback.sidebar_collapsed),
             sidebar_view,
-            right_rail_open: field_or(obj, "rightRailOpen", fallback.right_rail_open),
-            right_rail_tab: field_or(obj, "rightRailTab", fallback.right_rail_tab),
             background_open: field_or(obj, "backgroundOpen", fallback.background_open),
             steps_default_expanded: field_or(obj, "stepsDefaultExpanded", fallback.steps_default_expanded),
             viewport_anchors,
