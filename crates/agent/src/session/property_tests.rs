@@ -227,13 +227,18 @@ proptest! {
                 mgr.append_message_with_id(&format!("s{s_idx}_m{m_idx}"), msg, None, None).expect("append");
             }
             if rewind_first && s_idx == 0 {
+                let text = format!("{}改写后的量子压缩测试", "文".repeat(80));
                 let replacement = RewindMessage {
-                    message: Message::user("改写后的量子压缩测试"),
+                    message: Message::user(text.clone()),
                     display: None,
                     images: Vec::new(),
                 };
                 mgr.rewind_before_message("s0_m0:text:0", "rw_0".into(), replacement).expect("rewind");
-                all_texts.push("改写后的量子压缩测试".into());
+                let hits = store.search("量子压缩测试", Some(&ws_info.root)).expect("search rewound");
+                prop_assert!(hits.iter().any(|hit| hit.session_id == sid.to_string()
+                    && hit.snippet.contains("量子压缩测试")));
+                prop_assert!(store.search("量子压缩测试", Some("unrelated")).expect("other workspace").is_empty());
+                all_texts.push(text);
             }
             session_ids.push(sid.to_string());
         }

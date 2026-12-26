@@ -579,6 +579,16 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
     let live = store.sync.live_sessions.get(&sid).expect("live session");
     assert_eq!(live.revision, read.revision + 10);
     assert_eq!(live.phase, SessionPhase::Running);
+
+    // Buffered stream events can predate a newer session snapshot.
+    store.apply_stream_frame(StreamEnvelope {
+        revision: live.revision,
+        event: StreamEvent::SessionChanged {
+            session_id: sid.clone(),
+            payload: read.runtime,
+        },
+    });
+    assert_eq!(store.sync.live_sessions[&sid].phase, SessionPhase::Running);
 }
 
 #[test]
@@ -659,6 +669,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     });
     assert!(store.timeline_revision() > rev_loaded);
     let session = store.sync.session.as_ref().unwrap();
+    assert_eq!(session.runtime.phase, SessionPhase::Running);
     assert_eq!(
         store.active_timeline(),
         build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref()).as_slice()
@@ -741,6 +752,35 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     };
     apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
     assert_eq!(preparing(&store), Some(progress.clone()));
+
+    let update = |store: &mut AppStore, id: &str, phase, state| {
+        store.apply_stream_frame(StreamEnvelope {
+            revision: store.sync.revision + 1,
+            event: StreamEvent::BackgroundTaskUpdated {
+                session_id: id.into(),
+                payload: Box::new(protocol::BackgroundTaskUpdate {
+                    phase,
+                    task: protocol::VisibleBackgroundTask {
+                        task_id: "job".into(),
+                        command: "echo test".into(),
+                        description: String::new(),
+                        output: String::new(),
+                        state,
+                    },
+                }),
+            },
+        });
+    };
+    update(&mut store, "other", SessionPhase::Idle, protocol::BackgroundTaskState::Running);
+    assert_eq!(store.sync.session.as_ref().unwrap().runtime.phase, SessionPhase::Running);
+    assert!(store.active_background_tasks().is_empty());
+    update(&mut store, TEST_SESSION_ID, SessionPhase::Running, protocol::BackgroundTaskState::Running);
+    assert_eq!(store.active_background_tasks().len(), 1);
+    let stopped = protocol::BackgroundTaskState::Stopped { duration_ms: 10 };
+    update(&mut store, TEST_SESSION_ID, SessionPhase::Stopping, stopped.clone());
+    assert_eq!(store.active_background_tasks().len(), 1);
+    assert_eq!(store.active_background_tasks()[0].state, stopped);
+    assert!(store.sync.session.as_ref().unwrap().preparing.is_none());
     apply(
         &mut store,
         TurnEvent::ToolPreparing(protocol::ToolPreparation { argument_bytes: 4096, ..progress }),

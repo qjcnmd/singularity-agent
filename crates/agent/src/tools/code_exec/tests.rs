@@ -221,7 +221,7 @@ async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
     ] {
         no_glob.enable_static(tool);
     }
-    check_rejected(&no_glob, &["glob"]);
+    check_rejected(&no_glob, &["glob", "web_search", "web_fetch"]);
     let disabled_probe = r#"return {hasGlob: typeof tools.glob !== "undefined"};"#;
     let (exec2, _) = run_script(&no_glob, &ctx, disabled_probe, None).await;
     assert!(!exec2.is_error(), "disabled probe failed: {}", exec2.content());

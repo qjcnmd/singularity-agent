@@ -76,7 +76,12 @@ fn finish_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_
     assert!(!cache.finish_diff("C:/repo", "readme.md", older_seq, Ok(sample.clone())));
     assert!(cache.cached_diff("C:/repo", "readme.md").unwrap().output.contains("# newer"));
 
-    let stale_seq = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    let failed = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    assert!(cache.finish_diff("C:/repo", "readme.md", failed, Err("unavailable".into())));
+    assert!(cache.cached_diff("C:/repo", "readme.md").is_none());
+    assert_eq!(cache.diff_error("C:/repo", "readme.md"), Some("unavailable"));
+    let stale_seq = cache.request_diff("C:/repo", "readme.md", false).unwrap();
+    assert!(cache.diff_error("C:/repo", "readme.md").is_none());
     cache.clear(Some("C:/repo"));
     assert!(!cache.finish_diff("C:/repo", "readme.md", stale_seq, Ok(sample)));
 }
