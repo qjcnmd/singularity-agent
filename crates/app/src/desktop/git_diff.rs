@@ -32,7 +32,6 @@ const OPEN_NO_FOLLOW_FLAGS: u32 = 0x0020_0000 | 0x0200_0000; // FILE_FLAG_OPEN_R
 const MAX_PATCH_STDOUT_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const DIFF_COMMON_ARGS: &[&str] = &[
     "--literal-pathspecs",
@@ -46,8 +45,12 @@ const DIFF_COMMON_ARGS: &[&str] = &[
     "diff.relative=false",
     "diff",
     "--relative",
+    // The UI requests one path per patch, so summary and detail must use the same path granularity.
+    "--no-renames",
+    "--no-textconv",
+    "--no-ext-diff",
 ];
-const DIFF_PATCH_ARGS: &[&str] = &["--no-color", "-U3", "--no-textconv", "--no-ext-diff"];
+const DIFF_PATCH_ARGS: &[&str] = &["--no-color", "-U3"];
 const DIFF_SUMMARY_ARGS: &[&str] = &["--raw", "--numstat", "-z"];
 const LS_UNTRACKED_ARGS: &[&str] = &[
     "--literal-pathspecs",
@@ -541,12 +544,13 @@ async fn run_git_diff(
     stdout_limit: Option<usize>,
     shutdown: &CancellationToken,
 ) -> io::Result<Option<(Vec<u8>, bool)>> {
-    for base in ["HEAD", EMPTY_TREE_SHA1] {
+    let mut base = String::from("HEAD");
+    loop {
         let args: Vec<&str> = DIFF_COMMON_ARGS
             .iter()
             .copied()
             .chain(mode_args.iter().copied())
-            .chain([base])
+            .chain([base.as_str()])
             .chain(tail_args.iter().copied())
             .collect();
         let out = run_git(git, cwd, &args, stdout_limit, shutdown).await?;
@@ -556,11 +560,18 @@ async fn run_git_diff(
         let (kind, error) = git_error("git diff", &out.stderr);
         match kind {
             Some(DiffStderr::NotGitRepo) => return Ok(None),
-            Some(DiffStderr::UnbornHead) => {}
-            None => return Err(error),
+            Some(DiffStderr::UnbornHead) if base == "HEAD" => {
+                // Null stdin gives the empty tree in this repository's object format.
+                let hash =
+                    run_git(git, cwd, &["hash-object", "-t", "tree", "--stdin"], None, shutdown).await?;
+                if !hash.success {
+                    return Err(git_error("git hash-object", &hash.stderr).1);
+                }
+                base = String::from_utf8(hash.stdout).map_err(io::Error::other)?.trim().to_owned();
+            }
+            _ => return Err(error),
         }
     }
-    Ok(Some((Vec::new(), false)))
 }
 
 fn open_regular_file(path: &Path) -> io::Result<Option<(std::fs::File, u64)>> {
