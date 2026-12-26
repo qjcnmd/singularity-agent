@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS subagents (
     status TEXT NOT NULL CHECK (status IN ('running', 'finalizing', 'undelivered', 'delivered', 'suppressed')),
     result_json TEXT,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, agent_id)
+    PRIMARY KEY (session_id, agent_id, anchor)
 );
 
 CREATE INDEX IF NOT EXISTS subagents_session_anchor ON subagents(session_id, anchor);

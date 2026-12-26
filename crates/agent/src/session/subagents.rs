@@ -43,6 +43,16 @@ pub(crate) struct SubagentDelivery {
     pub(crate) repeats: Option<String>,
     pub(crate) id: String,
     pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) delivered_ids: Vec<String>,
+}
+
+impl SubagentDelivery {
+    pub(crate) fn remember_delivery(&mut self) {
+        if !self.delivered_ids.contains(&self.id) {
+            self.delivered_ids.push(self.id.clone());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +111,14 @@ impl SessionStore {
         Ok(metas)
     }
 
+    pub(crate) fn delete_subagent(&self, session_id: &str, agent_id: &str, anchor: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM subagents WHERE session_id = ?1 AND agent_id = ?2 AND anchor = ?3",
+            rusqlite::params![session_id, agent_id, anchor],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn save_subagent(&self, session_id: &str, meta: &SubagentMeta) -> Result<()> {
         let visible_json = serde_json::to_string(&meta.visible)?;
         let disabled_json = serde_json::to_string(&meta.disabled_modules)?;
@@ -111,8 +129,7 @@ impl SessionStore {
                 session_id, agent_id, anchor, leaf, visible_json, disabled_modules_json,
                 allowed_mcp_json, status, result_json, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(session_id, agent_id) DO UPDATE SET
-                anchor = excluded.anchor,
+             ON CONFLICT(session_id, agent_id, anchor) DO UPDATE SET
                 leaf = excluded.leaf,
                 visible_json = excluded.visible_json,
                 disabled_modules_json = excluded.disabled_modules_json,

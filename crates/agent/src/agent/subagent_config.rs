@@ -591,6 +591,12 @@ impl Delegation {
             (overrides.tools, &s.tools, &options.tools, ""),
             (overrides.mcp, &s.mcp, &options.mcp, MCP_PREFIX),
         ] {
+            if prefix == MCP_PREFIX && !pin_mcp {
+                // A missing server can reappear when the child reloads its own catalog.
+                disabled_modules
+                    .extend(self.disabled.iter().filter(|id| id.starts_with(MCP_PREFIX)).cloned());
+                continue;
+            }
             let selected = override_set.unwrap_or_else(|| self.enabled(default, choices, prefix));
             if let Some(unknown) = selected.iter().find(|id| !choices.contains(id)) {
                 return Err(format!("Unavailable subagent option: {unknown}"));
@@ -598,7 +604,7 @@ impl Delegation {
             disabled_modules.extend(
                 choices.iter().filter(|id| !selected.contains(*id)).map(|id| format!("{prefix}{id}")),
             );
-            if prefix == MCP_PREFIX && pin_mcp {
+            if prefix == MCP_PREFIX {
                 allowed_mcp = Some(selected.into_iter().collect());
             }
         }

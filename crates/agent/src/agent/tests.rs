@@ -85,9 +85,9 @@ fn out_of_order_scheduler_avoids_hol_blocking_while_preserving_causality() {
     assert_eq!(select_next_ready_index([&barrier, &parallel], &[&read_a]), None);
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("singularity-agent-{tag}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -214,6 +214,12 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         model: "demo".into(),
         reasoning: None,
     };
+    let inherited = Delegation::load(home, &parent, &["mcp:offline".into()], models, vec![], true)
+        .unwrap()
+        .resolve(&json!({"prompt":"task"}))
+        .unwrap();
+    assert!(inherited.disabled_modules.iter().any(|id| id == "mcp:offline"));
+    assert!(inherited.allowed_mcp.is_none());
     let servers = vec!["selected".into(), "other".into()];
     let defaults = SubagentSettings {
         skills: Some(false),
@@ -255,17 +261,9 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         assert!(run.disabled_modules.iter().any(|item| item == id));
     }
     assert!(!run.disabled_modules.iter().any(|item| item == "mcp:selected"));
-
-    let mut registry = crate::tools::ToolRegistrySnapshot::default();
-    registry.collaboration = super::collaboration::Capabilities::Root(None);
-    let tools = registry.provider_schemas();
-    assert!(!tools.iter().any(|tool| tool.name == "subagent"));
-    for name in ["send_message", "wait_agent", "stop_agent"] {
-        assert!(tools.iter().any(|tool| tool.name == name));
-    }
 }
 
-fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, PathBuf) {
+pub(super) fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, PathBuf) {
     let home = tmp.0.join("home");
     let cwd = tmp.0.join("workspace");
     std::fs::create_dir_all(&home).expect("create home");
@@ -410,7 +408,11 @@ async fn global_config_epoch_invalidates_locked_prefix_and_emits_context_invalid
     std::fs::write(&agents_md, "EPOCH_V1").expect("write v1");
     let cancel = CancellationToken::new();
     let mut events = Vec::new();
+    prefix_cache.config_epoch().bump();
+    prefix_cache.invalidate();
+    assert_eq!(prefix_cache.generation(), 1);
     ctx.preload_instructions().expect("preload v1");
+    std::fs::write(&agents_md, [0xff]).expect("detect redundant instruction reads");
     ctx.ensure_prefix(&mut |event| events.push(event), &cancel).await.expect("load v1");
     assert!(events.iter().any(|event| matches!(event, AgentEvent::ContextLoaded { .. })));
 
@@ -433,6 +435,12 @@ async fn global_config_epoch_invalidates_locked_prefix_and_emits_context_invalid
         "configuration invalidation must clear the stale context view"
     );
     assert!(events.iter().any(|event| matches!(event, AgentEvent::ContextLoaded { .. })));
+
+    prefix_cache.invalidate();
+    prefix_cache.config_epoch().bump();
+    ctx.preload_instructions().expect("defer until pending epoch is applied");
+    assert!(ctx.preloaded_instructions.is_none());
+    ctx.ensure_prefix(&mut |_| {}, &cancel).await.expect("load pending epoch");
 }
 
 #[tokio::test]
@@ -524,7 +532,7 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
         &ctx.config,
         Arc::clone(&ctx.handles.models),
         &ctx.handles.mcp,
-        hint,
+        hint.clone(),
         Some(ctx.context_window()),
         &cancel,
     )
@@ -548,191 +556,28 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
     assert!(error.contains("已锁定") && error.contains("gone/old"), "clear reason expected: {error}");
     let options = settings(&home, &models, Vec::new(), None).expect("settings still load for repair");
     assert!(options.unavailable.as_deref().is_some_and(|reason| reason.contains("已锁定")));
-    let inspected = super::modules::inspect(
-        &cwd,
-        &ctx.config,
-        Arc::clone(&ctx.handles.models),
-        &ctx.handles.mcp,
-        CollaborationHint {
-            child: false,
-            has_group: true,
-            busy: false,
-            parent: parent.clone(),
-        },
-        Some(ctx.context_window()),
-        &cancel,
-    )
-    .await
-    .expect("inspect survives an unavailable subagent module");
-    let module = inspected.iter().find(|module| module.id == "subagent").expect("subagent module");
-    assert!(!module.enabled && module.detail.contains("已锁定"), "module must be marked unavailable");
-}
-
-fn test_subagent_meta(
-    agent_id: &str,
-    anchor: &str,
-    status: crate::session::SubagentStatus,
-    result: Option<crate::session::SubagentDelivery>,
-) -> crate::session::SubagentMeta {
-    use crate::session::SubagentMeta;
-    use protocol::{SubagentState as State, VisibleSubagent};
-
-    SubagentMeta {
-        agent_id: agent_id.into(),
-        anchor: anchor.into(),
-        leaf: None,
-        visible: VisibleSubagent {
-            agent_id: agent_id.into(),
-            description: "task".into(),
-            selection: ModelSelection {
-                provider: "local".into(),
-                model: "demo".into(),
-                reasoning: None,
-            },
-            state: State::Running,
-            error: None,
-            usage: None,
-        },
-        disabled_modules: Vec::new(),
-        allowed_mcp: None,
-        status,
-        result,
+    for (disabled, busy) in [(false, true), (false, false), (true, false)] {
+        ctx.config.disabled_modules = if disabled { vec!["subagent".into()] } else { vec![] };
+        let assembly = super::modules::load(
+            &cwd,
+            &ctx.config,
+            None,
+            Arc::clone(&models),
+            (&ctx.handles.mcp, None),
+            CollaborationHint { busy, ..hint.clone() },
+            Some(ctx.context_window()),
+            &cancel,
+        )
+        .await
+        .expect("load survives an unavailable subagent module");
+        let module = assembly.modules.iter().find(|m| m.id == "subagent").expect("subagent module");
+        assert_eq!(module.detail.contains("已锁定"), !disabled);
+        assert_eq!(module.enabled, busy);
+        assert_eq!(module.tokens > 0, busy);
+        let tools = assembly.registry.provider_schemas();
+        assert!(!tools.iter().any(|tool| tool.name == "subagent"));
+        for name in ["send_message", "wait_agent", "stop_agent"] {
+            assert_eq!(tools.iter().any(|tool| tool.name == name), busy, "{name}");
+        }
     }
-}
-
-#[tokio::test]
-async fn subagent_restore_reconciles_interrupted_suppressed_and_discarded_branches() {
-    use super::Collaboration;
-    use crate::session::{SubagentDelivery, SubagentStatus};
-    use model::Message;
-    use protocol::SubagentState as State;
-
-    let tmp = TempDir::new("subagent-restore");
-    let (ctx, _cache, _cwd) = make_request_context(&tmp);
-    let writer = ctx.handles.session;
-    writer.with_sync(|session| {
-        session
-            .append_message_with_id("anchor", Message::user("anchor"), None, None)
-            .expect("append anchor");
-        let running = test_subagent_meta("a_running", "anchor", SubagentStatus::Finalizing, None);
-        session.save_subagent(&running).expect("save running");
-        let suppressed = test_subagent_meta(
-            "a_suppressed",
-            "anchor",
-            SubagentStatus::Suppressed,
-            Some(SubagentDelivery {
-                repeats: None,
-                id: "suppressed_res".into(),
-                text: "[a_suppressed] Completed: hidden".into(),
-            }),
-        );
-        session.save_subagent(&suppressed).expect("save suppressed");
-        session
-            .append_message_with_id("old_only", Message::user("old branch"), None, None)
-            .expect("append discarded branch");
-        session.select_branch("anchor", false).expect("switch to anchor");
-        let discarded = test_subagent_meta(
-            "a_discarded",
-            "old_only",
-            SubagentStatus::Undelivered,
-            Some(SubagentDelivery {
-                repeats: None,
-                id: "discarded_res".into(),
-                text: "[a_discarded] Completed: stale".into(),
-            }),
-        );
-        session.save_subagent(&discarded).expect("save discarded");
-    });
-
-    let inbox = SteeringInboxHandle::default();
-    let collaboration = Collaboration::root(inbox.clone(), writer.clone(), || {});
-    writer.with_sync(|session| collaboration.restore(session));
-    let listed = collaboration.list();
-    assert_eq!(listed.len(), 2, "discarded branch subagents must not be restored: {listed:?}");
-    let interrupted = listed
-        .iter()
-        .find(|subagent| subagent.agent_id == "a_running")
-        .expect("interrupted subagent");
-    assert_eq!(interrupted.state, State::Interrupted);
-    let stored = writer.with_sync(|session| session.list_subagents().expect("list subagents"));
-    let running = stored.iter().find(|meta| meta.agent_id == "a_running").expect("running meta");
-    assert_eq!(running.status, SubagentStatus::Undelivered);
-    let delivery = running.result.as_ref().expect("interrupted delivery");
-    assert!(delivery.text.contains("Interrupted") && inbox.has_message(&delivery.id));
-    let suppressed = stored.iter().find(|meta| meta.agent_id == "a_suppressed").expect("suppressed meta");
-    assert_eq!(suppressed.status, SubagentStatus::Suppressed);
-    assert!(suppressed.result.is_none(), "suppressed results must never be resurrected");
-    assert!(!inbox.has_message("suppressed_res") && !inbox.has_message("discarded_res"));
-}
-
-#[tokio::test]
-async fn subagent_restore_marks_delivered_and_reassigns_results_from_other_branches() {
-    use super::Collaboration;
-    use crate::session::{SubagentDelivery, SubagentStatus};
-    use model::Message;
-
-    let tmp = TempDir::new("subagent-delivered");
-    let (ctx, _cache, _cwd) = make_request_context(&tmp);
-    let writer = ctx.handles.session;
-    writer.with_sync(|session| {
-        session
-            .append_message_with_id("base", Message::user("base"), None, None)
-            .expect("append base");
-        session
-            .append_message_with_id(
-                "delivered_res",
-                Message::Notification {
-                    content: vec![model::ContentBlock::text("done")],
-                },
-                None,
-                None,
-            )
-            .expect("append delivered result");
-        let delivered = test_subagent_meta(
-            "a_delivered",
-            "base",
-            SubagentStatus::Undelivered,
-            Some(SubagentDelivery {
-                repeats: None,
-                id: "delivered_res".into(),
-                text: "[a_delivered] Completed: ok".into(),
-            }),
-        );
-        session.save_subagent(&delivered).expect("save delivered");
-        session
-            .append_message_with_id(
-                "old_res",
-                Message::Notification {
-                    content: vec![model::ContentBlock::text("old branch")],
-                },
-                None,
-                None,
-            )
-            .expect("append old branch result");
-        session.select_branch("delivered_res", false).expect("discard old branch");
-        let collision = test_subagent_meta(
-            "a_collision",
-            "base",
-            SubagentStatus::Undelivered,
-            Some(SubagentDelivery {
-                repeats: None,
-                id: "old_res".into(),
-                text: "[a_collision] Completed: fresh".into(),
-            }),
-        );
-        session.save_subagent(&collision).expect("save collision");
-    });
-
-    let inbox = SteeringInboxHandle::default();
-    let collaboration = Collaboration::root(inbox.clone(), writer.clone(), || {});
-    writer.with_sync(|session| collaboration.restore(session));
-    let stored = writer.with_sync(|session| session.list_subagents().expect("list subagents"));
-    let delivered = stored.iter().find(|meta| meta.agent_id == "a_delivered").expect("delivered meta");
-    assert_eq!(delivered.status, SubagentStatus::Delivered);
-    assert!(!inbox.has_message("delivered_res"));
-    let collision = stored.iter().find(|meta| meta.agent_id == "a_collision").expect("collision meta");
-    let reassigned = collision.result.as_ref().expect("reassigned delivery");
-    assert_ne!(reassigned.id, "old_res", "a result ID from another branch must not be reused");
-    assert!(inbox.has_message(&reassigned.id));
-    assert_eq!(collision.status, SubagentStatus::Undelivered);
 }

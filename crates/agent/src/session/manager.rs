@@ -133,6 +133,10 @@ impl SessionManager {
         self.store.list_subagents(self.data.session_id())
     }
 
+    pub(crate) fn delete_subagent(&self, agent_id: &str, anchor: &str) -> Result<()> {
+        self.store.delete_subagent(self.data.session_id(), agent_id, anchor)
+    }
+
     pub(crate) fn save_subagent(&self, meta: &SubagentMeta) -> Result<()> {
         self.store.save_subagent(self.data.session_id(), meta)
     }

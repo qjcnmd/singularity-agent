@@ -119,12 +119,8 @@ impl Agent {
             let mut record = if resume {
                 let existing = slots.get_mut(&id).ok_or("Unknown agent_id")?;
                 if existing.active.is_some() {
-                    existing.send(request.prompt)?;
-                    let meta = existing.record.clone();
+                    existing.send(request.prompt, Some(anchor))?;
                     drop(slots);
-                    if let Err(error) = group.persist(&meta) {
-                        tracing::warn!(%error, agent_id = %id, "saving queued subagent message");
-                    }
                     (group.changed)();
                     return Ok(format!("Queued for {id}"));
                 }
@@ -158,7 +154,7 @@ impl Agent {
                 }
             };
             drop(slots);
-            let previous_leaf = record.leaf.take();
+            record.leaf = None;
             record.anchor = anchor.clone();
             record.result = None;
             record.status = SubagentStatus::Running;
@@ -167,7 +163,7 @@ impl Agent {
             config.disabled_modules = record.disabled_modules.clone();
 
             let inbox = SteeringInboxHandle::default();
-            inbox.delegate(request.prompt);
+            inbox.delegate(request.prompt, None);
             let cancel = CancellationToken::new();
             let child = ChildRun {
                 dir: dir.clone(),
@@ -195,25 +191,7 @@ impl Agent {
                     last_sent: None,
                 }),
             };
-            std::fs::create_dir_all(&slot.dir).map_err(|e| e.to_string())?;
-            group.persist(&slot.record)?;
-            let mut slots = group.lock();
-            if signal.is_cancelled() {
-                drop(slots);
-                child.cancel.cancel();
-                let mut stopped = slot;
-                stopped.record.leaf = previous_leaf;
-                stopped.record.visible.state = State::Stopped;
-                stopped.record.status = SubagentStatus::Suppressed;
-                stopped.record.result = None;
-                if let Err(error) = group.persist(&stopped.record) {
-                    tracing::warn!(%error, agent_id = %id, "saving cancelled subagent");
-                }
-                return Err("Cancelled".into());
-            }
-            slots.insert(id.clone(), slot);
-            drop(slots);
-            (group.changed)();
+            group.register(slot, resume, &signal)?;
             group.launch(id.clone(), child);
             Ok(format!("agent_id={id}"))
         });
@@ -270,6 +248,7 @@ impl Agent {
                         let message_id = new_entry_id();
                         if let Some(active) = s.active.as_mut() {
                             active.last_sent = Some(SubagentDelivery {
+                                delivered_ids: Vec::new(),
                                 id: message_id.clone(),
                                 text: message.trim().to_owned(),
                                 repeats: None,
@@ -297,7 +276,7 @@ impl Agent {
                     g.lock()
                         .get_mut(string("agent_id")?)
                         .ok_or("Unknown agent_id")?
-                        .send(message.to_owned())?;
+                        .send(message.to_owned(), None)?;
                 }
                 Ok("Queued".into())
             }
@@ -314,5 +293,50 @@ impl Agent {
             ()=signal.cancelled()=>Err("Cancelled".into()),
             ()=self.inbox.wait(previous_replies)=>Ok("Input available".into()),
         }
+    }
+}
+
+impl super::Group {
+    pub(super) fn register(
+        &self,
+        slot: Slot,
+        resume: bool,
+        signal: &CancellationToken,
+    ) -> Result<(), String> {
+        let id = &slot.record.agent_id;
+        if !resume {
+            std::fs::create_dir_all(&slot.dir).map_err(|e| e.to_string())?;
+        }
+        if let Err(error) = self.persist(&slot.record) {
+            if !resume {
+                let _ = std::fs::remove_dir(&slot.dir);
+            }
+            return Err(error);
+        }
+        let mut slots = self.lock();
+        if signal.is_cancelled() {
+            let previous = slots
+                .get(id)
+                .filter(|old| old.record.anchor == slot.record.anchor)
+                .map(|old| old.record.clone());
+            drop(slots);
+            self.session
+                .with_sync(|session| {
+                    if let Some(previous) = previous {
+                        session.save_subagent(&previous)
+                    } else {
+                        session.delete_subagent(id, &slot.record.anchor)
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            if !resume {
+                std::fs::remove_dir(&slot.dir).map_err(|error| error.to_string())?;
+            }
+            return Err("Cancelled".into());
+        }
+        slots.insert(id.clone(), slot);
+        drop(slots);
+        (self.changed)();
+        Ok(())
     }
 }

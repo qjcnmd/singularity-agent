@@ -105,6 +105,7 @@ impl PrefixCache {
 
     pub fn invalidate(&self) {
         let mut state = self.state.lock().expect("prefix cache lock poisoned");
+        state.epoch = self.config_epoch.current();
         state.generation = state.generation.wrapping_add(1);
         state.locked = None;
     }
@@ -144,13 +145,14 @@ impl PrefixCache {
 
 impl RequestContext {
     pub fn preload_instructions(&mut self) -> std::result::Result<(), String> {
-        let (generation, locked) = {
-            let state = self.handles.prefix_cache.state.lock().expect("prefix cache lock poisoned");
-            (state.generation, state.locked.is_some())
+        let cache = &self.handles.prefix_cache;
+        let generation = {
+            let state = cache.state.lock().expect("prefix cache lock poisoned");
+            if state.locked.is_some() || state.epoch != cache.config_epoch.current() {
+                return Ok(());
+            }
+            state.generation
         };
-        if locked {
-            return Ok(());
-        }
         let cwd = self.handles.session.with_sync(|writer| writer.data().cwd().to_path_buf());
         let include_global =
             !self.config.disabled_modules.iter().any(|id| id == modules::GLOBAL_INSTRUCTIONS);
@@ -282,6 +284,12 @@ impl RequestContext {
                 on_event(AgentEvent::ContextInvalidated);
             }
             if let Some(CachedPrefix { prefix, context }) = cached {
+                if matches!(prefix.registry.collaboration, super::collaboration::Capabilities::Root(None))
+                    && !self.handles.collaboration.busy()
+                {
+                    self.invalidate_context(on_event);
+                    continue;
+                }
                 if let Some(context) = context {
                     on_event(AgentEvent::ContextLoaded { generation, context });
                     self.last_reported_generation = Some(generation);

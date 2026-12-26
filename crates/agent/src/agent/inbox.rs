@@ -346,14 +346,19 @@ pub struct QueuedInput {
 #[derive(Debug, Clone)]
 pub(super) enum QueuedInputKind {
     Agent(String),
-    User(UserInput),
-    Background { task_id: String },
+    User {
+        input: UserInput,
+        anchor: Option<String>,
+    },
+    Background {
+        task_id: String,
+    },
 }
 
 impl QueuedInput {
     pub fn new(input: UserInput) -> Self {
         Self {
-            input: QueuedInputKind::User(input),
+            input: QueuedInputKind::User { input, anchor: None },
             message_id: crate::session::new_entry_id(),
         }
     }
@@ -367,7 +372,7 @@ impl QueuedInput {
 
     fn user_input(&self) -> Option<&UserInput> {
         match &self.input {
-            QueuedInputKind::User(input) => Some(input),
+            QueuedInputKind::User { input, .. } => Some(input),
             QueuedInputKind::Agent(_) | QueuedInputKind::Background { .. } => None,
         }
     }
@@ -387,14 +392,18 @@ struct SteeringInbox {
 pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>, Arc<tokio::sync::Notify>);
 
 impl SteeringInboxHandle {
-    pub(super) fn delegate(&self, text: String) {
-        self.enqueue(QueuedInput::new(UserInput {
+    pub(super) fn delegate(&self, text: String, anchor: Option<String>) {
+        let input = UserInput {
             text,
             images: Vec::new(),
             files: Vec::new(),
             annotations: Vec::new(),
             skills: Vec::new(),
-        }));
+        };
+        self.enqueue(QueuedInput {
+            input: QueuedInputKind::User { input, anchor },
+            message_id: crate::session::new_entry_id(),
+        });
     }
 
     pub fn enqueue(&self, request: QueuedInput) {
@@ -454,6 +463,13 @@ impl SteeringInboxHandle {
 
     pub fn is_empty(&self) -> bool {
         self.lock().entries.is_empty()
+    }
+
+    pub(super) fn first_user(&self) -> Option<(String, Option<String>)> {
+        self.lock().entries.iter().find_map(|entry| match &entry.input {
+            QueuedInputKind::User { anchor, .. } => Some((entry.message_id.clone(), anchor.clone())),
+            _ => None,
+        })
     }
 
     pub fn has_user_input(&self) -> bool {

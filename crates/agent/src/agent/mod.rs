@@ -258,7 +258,7 @@ impl Agent {
                             "Output token limit reached before finishing the previous response. Continue directly from where you stopped.",
                         )],
                     };
-                    self.append_message(&uuid::Uuid::now_v7().to_string(), message, None, &[], false).await?;
+                    self.append_message(&uuid::Uuid::now_v7().to_string(), message, None, &[], None).await?;
                 }
                 continue;
             }
@@ -294,13 +294,12 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
         let input = match &request.input {
-            QueuedInputKind::User(input) => input,
+            QueuedInputKind::User { input, .. } => input,
             QueuedInputKind::Agent(text) => {
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text.clone())],
                 };
-                self.append_message(&request.message_id, message, None, &[], true).await?;
-                self.requests.handles.collaboration.mark_delivered(&request.message_id);
+                self.append_message(&request.message_id, message, None, &[], Some(&request.input)).await?;
                 return Ok(());
             }
             QueuedInputKind::Background { task_id } => {
@@ -313,7 +312,8 @@ impl Agent {
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text)],
                 };
-                self.append_message(&request.message_id, message, Some(display), &[], true).await?;
+                self.append_message(&request.message_id, message, Some(display), &[], Some(&request.input))
+                    .await?;
                 return Ok(());
             }
         };
@@ -329,8 +329,9 @@ impl Agent {
         .into_iter()
         .next()
         .expect("user input produces a history item");
-        let (saved_at, version, summary, entry) =
-            self.append_message(&request.message_id, message, display, &input.images, true).await?;
+        let (saved_at, version, summary, entry) = self
+            .append_message(&request.message_id, message, display, &input.images, Some(&request.input))
+            .await?;
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
@@ -349,15 +350,27 @@ impl Agent {
         message: Message,
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
-        confirm_inbox: bool,
+        source: Option<&QueuedInputKind>,
     ) -> Result<(String, u64, protocol::ThreadSummary, crate::session::SessionEntry)> {
         let session = self.requests.handles.session.clone();
-        let inbox = confirm_inbox.then(|| self.inbox.clone());
+        let collaboration = self.requests.handles.collaboration.clone();
+        let inbox = source.map(|_| self.inbox.clone());
+        let delivery = matches!(source, Some(QueuedInputKind::Agent(_)));
+        let anchor = match source {
+            Some(QueuedInputKind::User { anchor, .. }) => anchor.clone(),
+            _ => None,
+        };
         let id = id.to_string();
         let images = images.to_vec();
         Ok(tokio::task::spawn_blocking(move || {
             session.with_sync(|writer| {
+                if let Some(anchor) = anchor {
+                    collaboration.begin_assignment(writer, anchor)?;
+                }
                 let entry = writer.append_message_with_images(&id, message, None, display, &images)?.clone();
+                if delivery {
+                    collaboration.mark_delivered(writer, &id);
+                }
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
                 }

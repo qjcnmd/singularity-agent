@@ -9,6 +9,7 @@ use model::{ContentBlock, Message, estimate_tool_tokens};
 use protocol::{BuiltinToolName, ContextGroup, ContextModule};
 use tokio_util::sync::CancellationToken;
 
+use super::collaboration::Capabilities;
 use super::{AgentConfig, AgentError};
 use crate::tools::{self, ToolRegistrySnapshot};
 
@@ -25,6 +26,7 @@ pub struct CollaborationHint {
 pub enum SubagentInput {
     None,
     Child,
+    RootDisabled,
     Root {
         policy: Result<Arc<super::subagent_config::Delegation>, String>,
         busy: bool,
@@ -36,6 +38,7 @@ impl std::fmt::Debug for SubagentInput {
         match self {
             Self::None => f.write_str("None"),
             Self::Child => f.write_str("Child"),
+            Self::RootDisabled => f.write_str("RootDisabled"),
             Self::Root { policy, busy } => f
                 .debug_struct("Root")
                 .field("policy", &policy.as_ref().map(|_| "loaded").map_err(String::as_str))
@@ -288,54 +291,37 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
 
-    let mut child_message = None;
-    let mut child_tokens = 0u64;
-    match subagent {
-        SubagentInput::None => {}
-        SubagentInput::Child => {
-            let caps = super::collaboration::Capabilities::Child;
-            let defs = BuiltinToolName::ALL.iter().filter_map(|name| caps.schema(*name)).collect::<Vec<_>>();
-            child_tokens = model::estimate_tool_tokens(&defs);
-            registry.collaboration = caps;
-            child_message = Some(Message::developer(
-                "You are a subagent. Treat inherited history as background. Finish background commands before returning. Your final answer goes to the parent automatically.",
-            ));
+    const SUBAGENT_DETAIL: &str = "委派任务、收发消息与停止子代理";
+    let (caps, detail) = match subagent {
+        SubagentInput::None => (Capabilities::None, None),
+        SubagentInput::Child => (Capabilities::Child, None),
+        SubagentInput::RootDisabled => (Capabilities::None, Some(SUBAGENT_DETAIL.to_owned())),
+        SubagentInput::Root { policy: Ok(policy), .. } => {
+            (Capabilities::Root(Some(policy)), Some(SUBAGENT_DETAIL.to_owned()))
         }
-        SubagentInput::Root { policy, busy } => {
-            let disabled_subagent = disabled.iter().any(|id| id == "subagent");
-            let (caps, detail, enabled) = if disabled_subagent {
-                let detail = match &policy {
-                    Ok(_) => "委派任务、收发消息与停止子代理".to_owned(),
-                    Err(error) => error.clone(),
-                };
-                (super::collaboration::Capabilities::None, detail, false)
+        SubagentInput::Root { policy: Err(error), busy } => {
+            let caps = if busy {
+                Capabilities::Root(None)
             } else {
-                match policy {
-                    Ok(policy) => (
-                        super::collaboration::Capabilities::Root(Some(policy)),
-                        "委派任务、收发消息与停止子代理".to_owned(),
-                        true,
-                    ),
-                    Err(error) => {
-                        let caps = super::collaboration::Capabilities::Root(None);
-                        (caps, error, busy)
-                    }
-                }
+                Capabilities::None
             };
-            let defs = BuiltinToolName::ALL.iter().filter_map(|name| caps.schema(*name)).collect::<Vec<_>>();
-            let tokens = model::estimate_tool_tokens(&defs);
-            registry.collaboration = caps;
-            collector.modules.push(ContextModule {
-                id: "subagent".into(),
-                group: ContextGroup::Tools,
-                label: "subagent".into(),
-                detail,
-                tokens,
-                locked: false,
-                enabled,
-            });
+            (caps, Some(error))
         }
+    };
+    let defs = BuiltinToolName::ALL.iter().filter_map(|name| caps.schema(*name)).collect::<Vec<_>>();
+    let collaboration_tokens = estimate_tool_tokens(&defs);
+    if let Some(detail) = detail {
+        collector.modules.push(ContextModule {
+            id: "subagent".into(),
+            group: ContextGroup::Tools,
+            label: "subagent".into(),
+            detail,
+            tokens: collaboration_tokens,
+            locked: false,
+            enabled: !matches!(caps, Capabilities::None),
+        });
     }
+    registry.collaboration = caps;
     let today_utc = app_core::today_utc();
     let core_system = assemble_developer_instructions(&registry);
     let environment = assemble_environment_section(cwd, &today_utc);
@@ -352,9 +338,11 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     if !file_messages.is_empty() {
         messages.push(file_instruction_message(&file_messages.join("\n\n")));
     }
-    if let Some(message) = child_message {
-        messages.insert(0, message);
-        collector.modules[system_index].tokens += child_tokens;
+    if matches!(registry.collaboration, Capabilities::Child) {
+        messages.insert(0, Message::developer(
+            "You are a subagent. Treat inherited history as background. Finish background commands before returning. Your final answer goes to the parent automatically.",
+        ));
+        collector.modules[system_index].tokens += collaboration_tokens;
     }
     Assembly {
         messages,
@@ -424,7 +412,11 @@ pub(crate) async fn load(
     }
     let subagent = if collaboration.child {
         SubagentInput::Child
-    } else if collaboration.has_group && !config.disabled_modules.iter().any(|id| id == "subagent") {
+    } else if !collaboration.has_group {
+        SubagentInput::None
+    } else if config.disabled_modules.iter().any(|id| id == "subagent") {
+        SubagentInput::RootDisabled
+    } else {
         let parent = collaboration.parent;
         let servers = discovered.configured.clone();
         let disabled = config.disabled_modules.clone();
@@ -444,8 +436,6 @@ pub(crate) async fn load(
         .expect("subagent configuration worker completes")
         .map(Arc::new);
         SubagentInput::Root { policy, busy: collaboration.busy }
-    } else {
-        SubagentInput::None
     };
     Ok(assemble(ModuleInputs {
         cwd: &app_core::display_path(cwd),

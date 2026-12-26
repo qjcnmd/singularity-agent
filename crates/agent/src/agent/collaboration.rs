@@ -1,17 +1,19 @@
 use std::fmt::Write as _;
 mod checkpoint;
+#[cfg(test)]
+mod tests;
 mod tools;
 
 use super::{
     AgentEvent, SteeringInboxHandle,
-    child_session::{self, ChildRun},
+    child_session::{self, ChildRun, RunResult},
 };
 use crate::session::{
     SessionManager, SessionWriter, SubagentDelivery, SubagentMeta, SubagentStatus, new_entry_id,
 };
 use protocol::{SubagentState as State, VisibleSubagent};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -47,12 +49,6 @@ struct Active {
     last_sent: Option<SubagentDelivery>,
 }
 
-enum RunResult {
-    Completed(String),
-    Failed(String),
-    Interrupted,
-}
-
 fn subagent_dir(session: &SessionManager, agent_id: &str) -> PathBuf {
     session.data().output_directory().join("subagents").join(agent_id)
 }
@@ -67,14 +63,24 @@ fn capture_leaf(dir: &Path, record: &mut SubagentMeta) {
     record.leaf = (entries.len() > 1).then(|| entries.last().map(|entry| entry.id().to_owned())).flatten();
 }
 
+impl SubagentDelivery {
+    fn message(&self, id: &str, session: &SessionManager) -> String {
+        if self.repeats.as_ref().is_some_and(|entry| session.contains_entry_on_active_branch(entry)) {
+            format!("[{id}] Completed")
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
 impl Slot {
-    fn send(&mut self, text: String) -> Result<(), String> {
+    fn send(&mut self, text: String, anchor: Option<String>) -> Result<(), String> {
         let active = self
             .active
             .as_ref()
             .filter(|active| !active.cancel.is_cancelled())
             .ok_or("Subagent inactive. Resume with subagent and agent_id.")?;
-        active.inbox.delegate(text);
+        active.inbox.delegate(text, anchor);
         self.record.visible.state = State::Running;
         self.record.visible.error = None;
         Ok(())
@@ -117,13 +123,24 @@ impl Collaboration {
                 return;
             }
         };
-        let active_anchors: HashSet<&str> =
-            session.data().entries().iter().map(crate::session::SessionEntry::id).collect();
-        let mut slots = BTreeMap::new();
-        for mut meta in metas {
-            if !active_anchors.contains(meta.anchor.as_str()) {
+        let branch: HashMap<_, _> = session
+            .data()
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.id(), index))
+            .collect();
+        let mut latest: BTreeMap<String, SubagentMeta> = BTreeMap::new();
+        for meta in metas {
+            let Some(&index) = branch.get(meta.anchor.as_str()) else {
                 continue;
+            };
+            if latest.get(&meta.agent_id).is_none_or(|old| branch[old.anchor.as_str()] < index) {
+                latest.insert(meta.agent_id.clone(), meta);
             }
+        }
+        let mut slots = BTreeMap::new();
+        for mut meta in latest.into_values() {
             let dir = subagent_dir(session, &meta.agent_id);
             if let Some(leaf) = &meta.leaf
                 && let Err(error) = child_session::history(&dir)
@@ -136,6 +153,7 @@ impl Collaboration {
                 meta.visible.state = State::Interrupted;
                 meta.status = SubagentStatus::Undelivered;
                 meta.result = Some(SubagentDelivery {
+                    delivered_ids: Vec::new(),
                     repeats: None,
                     id: new_entry_id(),
                     text: format!("[{}] Interrupted. Check for side effects before retrying.", meta.agent_id),
@@ -152,8 +170,12 @@ impl Collaboration {
                         tracing::warn!(%error, agent_id = %meta.agent_id, "clearing suppressed subagent result");
                     }
                 }
-            } else if let Some(mut delivery) = meta.result.clone() {
-                if session.contains_entry_on_active_branch(&delivery.id) {
+            } else if let Some(delivery) = &mut meta.result {
+                let current = branch.contains_key(delivery.id.as_str());
+                if current || delivery.delivered_ids.iter().any(|id| branch.contains_key(id.as_str())) {
+                    if current {
+                        delivery.remember_delivery();
+                    }
                     if meta.status != SubagentStatus::Delivered {
                         meta.status = SubagentStatus::Delivered;
                         if let Err(error) = session.save_subagent(&meta) {
@@ -162,20 +184,15 @@ impl Collaboration {
                     }
                 } else if !group.parent.has_message(&delivery.id) {
                     if session.contains_entry_on_any_branch(&delivery.id).unwrap_or(false) {
+                        delivery.remember_delivery();
                         delivery.id = new_entry_id();
                     }
-                    let text = match &delivery.repeats {
-                        Some(repeats) if session.contains_entry_on_active_branch(repeats) => {
-                            format!("[{}] Completed", meta.agent_id)
-                        }
-                        _ => delivery.text.clone(),
-                    };
-                    meta.result = Some(delivery.clone());
+                    let text = delivery.message(&meta.agent_id, session);
+                    group.parent.defer_agent_message(delivery.id.clone(), text);
                     meta.status = SubagentStatus::Undelivered;
                     if let Err(error) = session.save_subagent(&meta) {
                         tracing::warn!(%error, agent_id = %meta.agent_id, "saving redelivered subagent");
                     }
-                    group.parent.defer_agent_message(delivery.id.clone(), text);
                 }
             }
             slots.insert(meta.agent_id.clone(), Slot { dir, record: meta, active: None });
@@ -246,7 +263,37 @@ impl Collaboration {
         (self.child.is_some(), self.group.is_some(), self.busy())
     }
 
-    pub(crate) fn mark_delivered(&self, delivery_id: &str) {
+    // A running child consumes guidance within the same turn. Freeze its previous
+    // branch immediately before the first message belonging to the new assignment.
+    pub(super) fn begin_assignment(
+        &self,
+        child: &SessionManager,
+        anchor: String,
+    ) -> Result<(), crate::session::SessionError> {
+        let (Some(group), Some(id)) = (&self.group, &self.child) else {
+            return Ok(());
+        };
+        let mut slots = group.lock();
+        let Some(slot) = slots.get_mut(id) else {
+            return Ok(());
+        };
+        if anchor == slot.record.anchor {
+            return Ok(());
+        }
+        let mut previous = slot.record.clone();
+        previous.leaf = child.data().entries().last().map(|entry| entry.id().to_owned());
+        previous.status = SubagentStatus::Suppressed;
+        previous.visible.state = State::Interrupted;
+        slot.record.anchor = anchor;
+        let current = slot.record.clone();
+        drop(slots);
+        group.session.with_sync(|parent| {
+            parent.save_subagent(&previous)?;
+            parent.save_subagent(&current)
+        })
+    }
+
+    pub(super) fn mark_delivered(&self, session: &SessionManager, delivery_id: &str) {
         let Some(group) = &self.group else { return };
         let record = {
             let mut slots = group.lock();
@@ -259,10 +306,13 @@ impl Collaboration {
             if slot.record.status == SubagentStatus::Delivered {
                 return;
             }
+            if let Some(result) = &mut slot.record.result {
+                result.remember_delivery();
+            }
             slot.record.status = SubagentStatus::Delivered;
             slot.record.clone()
         };
-        if let Err(error) = group.persist(&record) {
+        if let Err(error) = session.save_subagent(&record) {
             tracing::warn!(%error, agent_id = %record.agent_id, "marking subagent result delivered");
         }
     }
@@ -320,6 +370,7 @@ impl Group {
                 };
                 active.turn_id.clone()
             };
+            let initial_input = input.inbox.first_user().map(|(id, _)| id);
             let again = input.clone();
             let group = Arc::clone(&self);
             let key = id.clone();
@@ -327,168 +378,150 @@ impl Group {
                 child_session::run(input, turn_id, move |event| group.observe(&key, event)).await
             })
             .await;
-            let run = match outcome {
-                Ok(Ok(answer)) => RunResult::Completed(answer),
-                Ok(Err(error)) => RunResult::Failed(error),
+            let (run, leaf) = match outcome {
+                Ok(Ok((result, leaf))) => (result, Some(leaf)),
+                Ok(Err(_)) if again.cancel.is_cancelled() => (RunResult::Stopped, None),
+                Ok(Err(error)) => (RunResult::Failed(error), None),
                 Err(error) => {
                     tracing::error!(%id, %error, "child execution interrupted");
-                    RunResult::Interrupted
+                    (RunResult::Interrupted, None)
                 }
             };
-            let finalizing = {
-                let mut slots = self.lock();
-                let Some(slot) = slots.get_mut(&id) else { return };
-                if slot.active.is_none() {
-                    return;
-                }
-                slot.record.status = SubagentStatus::Finalizing;
-                slot.record.clone()
-            };
-            if let Err(error) = self.persist(&finalizing) {
-                tracing::warn!(%error, agent_id = %id, "marking subagent finalizing");
-            }
-
-            let plan = {
-                let mut slots = self.lock();
-                let Some(slot) = slots.get_mut(&id) else { return };
-                let Some(active) = slot.active.as_mut() else {
-                    return;
-                };
-                if !active.cancel.is_cancelled() && !active.suppressed && active.inbox.has_user_input() {
-                    active.turn_id = new_entry_id();
-                    slot.record.status = SubagentStatus::Running;
-                    slot.record.visible.state = State::Running;
-                    slot.record.visible.error = None;
-                    let meta = slot.record.clone();
-                    drop(slots);
-                    if let Err(error) = self.persist(&meta) {
-                        tracing::warn!(%error, agent_id = %id, "saving resumed subagent");
-                    }
-                    input = again;
-                    input.resume = true;
-                    input.fork_context = None;
-                    continue;
-                }
-                let cancelled = active.cancel.is_cancelled();
-                let suppressed = active.suppressed;
-                let last_sent = active.last_sent.clone();
-                let (state, error, text) = if cancelled {
-                    (State::Stopped, None, "Stopped".to_owned())
-                } else {
-                    match run {
-                        RunResult::Completed(answer) => {
-                            (State::Completed, None, format!("Completed: {answer}"))
-                        }
-                        RunResult::Failed(error) => {
-                            slot.record.visible.error = Some(error.clone());
-                            (State::Failed, Some(error.clone()), format!("Failed: {error}"))
-                        }
-                        RunResult::Interrupted => (
-                            State::Interrupted,
-                            None,
-                            "Interrupted. Check for side effects before retrying.".to_owned(),
-                        ),
-                    }
-                };
-                slot.record.visible.state = state;
-                if error.is_none() && state != State::Failed {
-                    slot.record.visible.error = None;
-                }
-                slot.active = None;
-                slot.record.status = if suppressed {
-                    SubagentStatus::Suppressed
-                } else {
-                    SubagentStatus::Undelivered
-                };
-                slot.record.result = None;
-                let meta = slot.record.clone();
-                drop(slots);
-                FinalizePlan { meta, state, text, suppressed, last_sent }
-            };
-            let mut meta = plan.meta;
-            capture_leaf(&slot_dir(&self, &id), &mut meta);
-            if plan.suppressed || meta.status == SubagentStatus::Suppressed {
-                meta.result = None;
-                meta.status = SubagentStatus::Suppressed;
-                if let Err(error) = self.persist(&meta) {
-                    tracing::warn!(%error, agent_id = %id, "saving suppressed subagent");
-                }
-                let mut slots = self.lock();
-                if let Some(slot) = slots.get_mut(&id) {
-                    slot.record = meta;
-                }
-                drop(slots);
-                self.finish_notify();
+            let group = Arc::clone(&self);
+            let key = id.clone();
+            let resume = tokio::task::spawn_blocking(move || {
+                group.finish_run(&key, run, leaf, initial_input.as_deref())
+            })
+            .await
+            .expect("child finalization completes while the runtime is running");
+            if !resume {
                 return;
             }
-            let repeats = (plan.state == State::Completed)
-                .then(|| {
-                    plan.last_sent.clone().filter(|last| {
-                        plan.text.strip_prefix("Completed: ").is_some_and(|answer| answer.trim() == last.text)
-                    })
-                })
-                .flatten()
-                .map(|last| last.id);
-            let mut delivery = SubagentDelivery {
-                repeats,
-                id: new_entry_id(),
-                text: format!("[{id}] {}", plan.text),
-            };
-            delivery.text = crate::tools::bound_agent_result(&delivery.text, &slot_dir(&self, &id));
-            meta.result = Some(delivery.clone());
-            if let Err(error) = self.persist(&meta) {
-                tracing::error!(%error, agent_id = %id, "saving child result");
-                let _ = write!(delivery.text, "\nCould not persist status: {error}");
-                meta.result = Some(delivery.clone());
-                meta.visible.error = Some(error);
-            }
-            {
-                let mut slots = self.lock();
-                if let Some(slot) = slots.get_mut(&id) {
-                    slot.record = meta.clone();
-                }
-            }
-            let text = match &delivery.repeats {
-                Some(repeats)
-                    if self.session.with_sync(|session| session.contains_entry_on_active_branch(repeats)) =>
-                {
-                    format!("[{id}] Completed")
-                }
-                _ => delivery.text.clone(),
-            };
-            self.parent.agent_message(delivery.id.clone(), text);
-            self.mark_delivered(&delivery.id);
-            self.finish_notify();
-            return;
+            input = again;
+            input.resume = true;
+            input.fork_context = None;
         }
     }
 
-    fn mark_delivered(&self, delivery_id: &str) {
-        let record = {
+    // Keep the active slot reachable by stop_all and delegate until the last write completes.
+    fn finish_run(
+        &self,
+        id: &str,
+        run: RunResult,
+        leaf: Option<String>,
+        initial_input: Option<&str>,
+    ) -> bool {
+        let (mut meta, dir, last_sent) = {
             let mut slots = self.lock();
-            let Some(slot) = slots
-                .values_mut()
-                .find(|slot| slot.record.result.as_ref().is_some_and(|result| result.id == delivery_id))
-            else {
-                return;
+            let Some(slot) = slots.get_mut(id) else {
+                return false;
             };
-            slot.record.status = SubagentStatus::Delivered;
-            slot.record.clone()
+            let Some(active) = &slot.active else { return false };
+            slot.record.status = SubagentStatus::Finalizing;
+            (slot.record.clone(), slot.dir.clone(), active.last_sent.clone())
         };
-        if let Err(error) = self.persist(&record) {
-            tracing::warn!(%error, agent_id = %record.agent_id, "marking subagent result delivered");
+        if let Err(error) = self.persist(&meta) {
+            tracing::warn!(%error, agent_id = %id, "marking subagent finalizing");
+        }
+        if let Some(leaf) = leaf {
+            meta.leaf = Some(leaf);
+        } else {
+            capture_leaf(&dir, &mut meta);
+        }
+        let (state, error, text, repeats) = match run {
+            RunResult::Completed(answer) => {
+                let repeats = last_sent.filter(|last| answer.trim() == last.text).map(|last| last.id);
+                (State::Completed, None, format!("Completed: {answer}"), repeats)
+            }
+            RunResult::Failed(error) => {
+                (State::Failed, Some(error.clone()), format!("Failed: {error}"), None)
+            }
+            RunResult::Stopped => (State::Stopped, None, "Stopped".into(), None),
+            RunResult::Interrupted => (
+                State::Interrupted,
+                None,
+                "Interrupted. Check for side effects before retrying.".to_owned(),
+                None,
+            ),
+        };
+        meta.visible.state = state;
+        meta.visible.error = error;
+        meta.status = SubagentStatus::Undelivered;
+        meta.result = Some(SubagentDelivery {
+            repeats,
+            id: new_entry_id(),
+            text: crate::tools::bound_agent_result(&format!("[{id}] {text}"), &dir),
+            delivered_ids: Vec::new(),
+        });
+        self.settle(id, meta, initial_input)
+    }
+
+    fn settle(&self, id: &str, mut meta: SubagentMeta, initial_input: Option<&str>) -> bool {
+        let mut saved = false;
+        let mut message = None;
+        loop {
+            let mut slots = self.lock();
+            let Some(slot) = slots.get_mut(id) else {
+                return false;
+            };
+            let Some(active) = slot.active.as_mut() else {
+                return false;
+            };
+            if active.suppressed && meta.status != SubagentStatus::Suppressed {
+                meta.status = SubagentStatus::Suppressed;
+                meta.result = None;
+                saved = false;
+            }
+            // Preparation can fail before consuming the original assignment. Retrying it
+            // as a follow-up would loop forever on an unavailable model or broken store.
+            if !active.cancel.is_cancelled()
+                && let Some((next, anchor)) = active.inbox.first_user()
+                && initial_input != Some(next.as_str())
+            {
+                if let Some(anchor) = anchor {
+                    slot.record.anchor = anchor;
+                }
+                active.turn_id = new_entry_id();
+                slot.record.status = SubagentStatus::Running;
+                slot.record.visible.state = State::Running;
+                slot.record.visible.error = None;
+                let resumed = slot.record.clone();
+                drop(slots);
+                if meta.anchor != resumed.anchor
+                    && !saved
+                    && let Err(error) = self.persist(&meta)
+                {
+                    tracing::warn!(%error, agent_id = %id, "saving previous subagent branch");
+                }
+                if let Err(error) = self.persist(&resumed) {
+                    tracing::warn!(%error, agent_id = %id, "saving resumed subagent");
+                }
+                return true;
+            }
+            if !saved {
+                drop(slots);
+                message = self.session.with_sync(|session| {
+                    if let Err(error) = session.save_subagent(&meta) {
+                        tracing::error!(%error, agent_id = %id, "saving child result");
+                        if let Some(result) = &mut meta.result {
+                            let _ = write!(result.text, "\nCould not persist status: {error}");
+                            result.repeats = None;
+                        }
+                        meta.visible.error = Some(error.to_string());
+                    }
+                    meta.result.as_ref().map(|result| result.message(id, session))
+                });
+                saved = true;
+                continue;
+            }
+            slot.record = meta;
+            if let (Some(delivery), Some(text)) = (&slot.record.result, message) {
+                self.parent.agent_message(delivery.id.clone(), text);
+            }
+            slot.active = None;
+            drop(slots);
+            self.finish_notify();
+            return false;
         }
     }
-}
-
-struct FinalizePlan {
-    meta: SubagentMeta,
-    state: State,
-    text: String,
-    suppressed: bool,
-    last_sent: Option<SubagentDelivery>,
-}
-
-fn slot_dir(group: &Group, id: &str) -> PathBuf {
-    group.lock().get(id).map(|slot| slot.dir.clone()).unwrap_or_default()
 }

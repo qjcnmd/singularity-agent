@@ -15,6 +15,13 @@ use crate::session::{
 };
 use crate::tools::{BashTasks, FileReadTracker};
 
+pub(super) enum RunResult {
+    Completed(String),
+    Failed(String),
+    Stopped,
+    Interrupted,
+}
+
 #[derive(Clone)]
 pub(super) struct ChildRun {
     pub(super) dir: PathBuf,
@@ -150,7 +157,7 @@ pub(super) async fn run(
     input: ChildRun,
     turn_id: String,
     mut on_event: impl FnMut(AgentEvent) + Send + 'static,
-) -> Result<String, String> {
+) -> Result<(RunResult, String), String> {
     let cancel = input.cancel.clone();
     let start = turn_id.clone();
     let mut agent = tokio::task::spawn_blocking(move || prepare(input, start))
@@ -175,20 +182,25 @@ pub(super) async fn run(
             Err(previous) => format!("{previous}; {error}"),
         });
     }
-    let (outcome, error) = if cancel.is_cancelled() {
-        (TurnStatus::Stopped, None)
-    } else if let Err(message) = &result {
-        (TurnStatus::Failed, Some(TurnErrorDetail { message: message.clone(), item_id: None }))
+    let (outcome, error, result) = if cancel.is_cancelled() {
+        (TurnStatus::Stopped, None, RunResult::Stopped)
     } else {
-        (TurnStatus::Completed, None)
+        match result {
+            Err(message) => (
+                TurnStatus::Failed,
+                Some(TurnErrorDetail { message: message.clone(), item_id: None }),
+                RunResult::Failed(message),
+            ),
+            Ok(answer) => (TurnStatus::Completed, None, RunResult::Completed(answer)),
+        }
     };
-    handles
+    let leaf = handles
         .session
         .write_async(move |writer| {
-            writer.append_record(LedgerRecord::OperationFinished { turn_id, outcome, error })?;
-            Ok(())
+            let entry = writer.append_record(LedgerRecord::OperationFinished { turn_id, outcome, error })?;
+            Ok(entry.id().to_owned())
         })
         .await
         .map_err(|error| error.to_string())?;
-    result
+    Ok((result, leaf))
 }
