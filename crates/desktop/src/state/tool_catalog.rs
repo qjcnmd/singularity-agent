@@ -1,8 +1,6 @@
 use protocol::{BuiltinToolName, UserQuestionAnswer};
 use serde_json::{Map, Value};
 
-use crate::state::todos::{parse_todos, todo_summary};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionPromptItem {
     pub id: String,
@@ -269,7 +267,7 @@ pub fn tool_summary(name: &str, args: &Value) -> Option<String> {
             Some(first_line(chosen))
         }
         BuiltinToolName::CodeExec => input.get("code").and_then(Value::as_str).map(first_line),
-        BuiltinToolName::Todo => parse_todos(args).map(|todos| todo_summary(&todos)),
+        BuiltinToolName::Todo => None,
         BuiltinToolName::AskUserQuestion => input
             .get("questions")
             .and_then(Value::as_array)

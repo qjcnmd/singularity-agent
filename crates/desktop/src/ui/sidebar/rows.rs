@@ -52,8 +52,8 @@ pub(super) fn workspace_section<S: 'static>(
     for (ws_idx, workspace) in store.workspaces().iter().enumerate() {
         let root = workspace_key(&workspace.root);
         let sessions = store.sessions_for_workspace(&root);
-        let expanded = !store.prefs.sidebar_view.collapsed.iter().any(|k| k == &root);
-        let ws_selected = store.prefs.selected_workspace_root.as_deref() == Some(root.as_str())
+        let expanded = !store.backend.prefs.sidebar_view.collapsed.iter().any(|k| k == &root);
+        let ws_selected = store.backend.prefs.selected_workspace_root.as_deref() == Some(root.as_str())
             && store.active_session_id().is_none();
         let mut group = col().w_full().gap(2.0).child(workspace_row(
             workspace,
@@ -102,8 +102,8 @@ pub(super) fn workspace_section<S: 'static>(
                 };
                 let sel = store.active_session_id() == Some(session.thread_id.as_str());
                 let (live, unread) = (
-                    store.sync.live_sessions.get(&session.thread_id),
-                    store.unread_sessions.contains(&session.thread_id),
+                    store.backend.sync.live_sessions.get(&session.thread_id),
+                    store.ui.unread_sessions.contains(&session.thread_id),
                 );
                 sc = sc.child(session_row(
                     session,

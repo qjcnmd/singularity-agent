@@ -121,6 +121,7 @@ impl SessionActor {
             pending_question: self.state.turn.pending_question(),
             pending_messages: self.resources.steering_inbox.pending_messages(),
             failure: self.view.failure.clone(),
+            todos: self.view.projector.todos().to_vec(),
         }
     }
 

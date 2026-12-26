@@ -373,7 +373,7 @@ pub(super) fn resolve_capture(
     quote: &str,
 ) -> (String, Option<DraftAnnotation>) {
     let fallback = preferred.unwrap_or("msg-unknown").to_owned();
-    let Some(session) = store.sync.session.as_ref() else {
+    let Some(session) = store.backend.sync.session.as_ref() else {
         return (fallback, None);
     };
     let search = |filter: Option<&str>| {

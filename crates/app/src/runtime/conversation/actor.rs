@@ -243,7 +243,7 @@ impl SessionActor {
                 self.invalidate_context_view();
                 if let Some(catalog) = catalog {
                     let mut changed = false;
-                    let next_window = catalog_model(&catalog, &self.state.model).and_then(context_window);
+                    let next_window = catalog.context_window(&self.state.model);
                     if self.state.last_context_window != next_window {
                         let old_usage =
                             self.view.context_usage(&self.state.model, self.state.last_context_window);
@@ -252,7 +252,7 @@ impl SessionActor {
                         changed |= old_usage != next_usage;
                     }
                     if let Some(pending) = self.state.pending_model.as_mut() {
-                        if let Some(window) = catalog_pending_context_window(&catalog, &pending.selection) {
+                        if let Some(window) = catalog.context_window(&pending.selection) {
                             pending.context_window = window;
                         } else {
                             self.state.pending_model = None;
@@ -631,34 +631,4 @@ impl SessionActor {
             }
         }
     }
-}
-
-fn catalog_model<'a>(
-    catalog: &'a protocol::RedactedModelCatalog,
-    selection: &protocol::ModelSelection,
-) -> Option<&'a protocol::RedactedModel> {
-    catalog
-        .providers
-        .iter()
-        .find(|p| p.provider_id == selection.provider)?
-        .models
-        .iter()
-        .find(|m| m.model_id == selection.model)
-}
-
-fn context_window(model: &protocol::RedactedModel) -> Option<u64> {
-    (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
-}
-
-fn catalog_pending_context_window(
-    catalog: &protocol::RedactedModelCatalog,
-    selection: &protocol::ModelSelection,
-) -> Option<u64> {
-    let model = catalog_model(catalog, selection)?;
-    if let Some(requested) = &selection.reasoning
-        && !model.reasoning_variants.as_ref().is_some_and(|variants| variants.contains(requested))
-    {
-        return None;
-    }
-    context_window(model)
 }

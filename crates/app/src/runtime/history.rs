@@ -8,7 +8,7 @@ use agent::session::{
 use model::Message;
 use protocol::{
     BranchInfo, ContextUsage, HistoryItem, ModelSelection, SessionModelUsage, ThreadHistory, ThreadSummary,
-    ThreadTurn, ToolStatus, TurnStatus,
+    ThreadTurn, TodoItem, ToolStatus, TurnStatus,
 };
 
 #[derive(Default)]
@@ -18,6 +18,7 @@ pub(crate) struct HistoryProjector {
     last_observed_entry_id: Option<String>,
     turns: Vec<Arc<ThreadTurn>>,
     last_turn_tools: HashMap<String, usize>,
+    todos: Vec<TodoItem>,
 }
 
 impl HistoryProjector {
@@ -81,6 +82,10 @@ impl HistoryProjector {
 
     pub(crate) fn usage(&self) -> &SessionModelUsage {
         &self.usage
+    }
+
+    pub(crate) fn todos(&self) -> &[TodoItem] {
+        &self.todos
     }
 
     pub(crate) fn context_usage(
@@ -179,16 +184,26 @@ impl HistoryProjector {
                             "tool result {id} refers to missing tool call {tool_call_id}"
                         ))
                     })?;
-                    let HistoryItem::Tool { result, status, .. } = &mut turn.items[position] else {
+                    let HistoryItem::Tool { result, status, name, args, todos, .. } =
+                        &mut turn.items[position]
+                    else {
                         unreachable!("tool positions contain calls");
                     };
                     let displayed = agent::message::public_tool_result(message, display.as_ref())
                         .expect("matched a tool result message");
+                    let succeeded = !displayed.is_error;
                     *status = if displayed.is_error {
                         ToolStatus::Failed
                     } else {
                         ToolStatus::Completed
                     };
+                    if succeeded
+                        && protocol::BuiltinToolName::from_name(name) == Some(protocol::BuiltinToolName::Todo)
+                        && let Some(parsed) = TodoItem::parse_list(args)
+                    {
+                        *todos = Some(parsed.clone());
+                        self.todos = parsed;
+                    }
                     *result = Some(displayed);
                 }
             },

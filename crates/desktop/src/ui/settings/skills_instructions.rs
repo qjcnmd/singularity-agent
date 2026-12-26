@@ -32,7 +32,7 @@ pub(crate) fn skills_section_view<S: 'static>(
     if let Some(ref skill) = ui.selected_skill {
         return skill_detail_view(skill, root.as_deref(), store, theme, ui, on_action);
     }
-    let catalog = root.as_deref().and_then(|r| store.skills.get(r, skills_cache_read_instant()));
+    let catalog = root.as_deref().and_then(|r| store.backend.skills.get(r, skills_cache_read_instant()));
     let skill_loading = ui.skill_loading;
     let r_act = on_action.clone();
     let refresh_btn = el()
@@ -192,8 +192,12 @@ pub(super) fn skill_detail_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
-    let doc = root
-        .and_then(|r| store.open_documents.get(&crate::state::workspace::workspace_doc_key(r, &skill.path)));
+    let doc = root.and_then(|r| {
+        store
+            .backend
+            .open_documents
+            .get(&crate::state::workspace::workspace_doc_key(r, &skill.path))
+    });
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()
@@ -239,7 +243,12 @@ pub(super) fn skill_detail_view<S: 'static>(
             ),
     );
     let doc_err = root
-        .and_then(|r| store.failed_file_tabs.get(&crate::state::workspace::workspace_doc_key(r, &skill.path)))
+        .and_then(|r| {
+            store
+                .pending
+                .failed_file_tabs
+                .get(&crate::state::workspace::workspace_doc_key(r, &skill.path))
+        })
         .or(ui.skill_error.as_ref());
     if let Some(d) = doc {
         let body = if ui.skill_show_source {
@@ -288,11 +297,12 @@ pub(crate) fn instructions_section_view<S: 'static>(
     }
     let lookup = ui.instructions_target.as_deref().map(workspace_key);
     let dkey = lookup.clone().unwrap_or_else(|| "global".into());
-    let saved = store.instructions.get(&lookup);
+    let saved = store.backend.instructions.get(&lookup);
     let fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
     let draft = ui.instructions_drafts.get(&dkey).unwrap_or(&fallback);
     let dirty = saved.is_some_and(|d| draft.text != d.content);
     let dkey_e = dkey;
+    let saving = store.pending.instructions_save_seq.is_some();
     let editor = TextArea::new(draft)
         .label("自定义指令内容")
         .plain()
@@ -348,12 +358,8 @@ pub(crate) fn instructions_section_view<S: 'static>(
             .child(status)
             .child(el().grow(1.0))
             .child(primary_button(
-                if ui.is_instructions_saving() {
-                    "保存中…"
-                } else {
-                    "保存"
-                },
-                !dirty || ui.is_instructions_saving() || ui.instructions_loading,
+                if saving { "保存中…" } else { "保存" },
+                !dirty || saving || ui.instructions_loading,
                 tokens,
                 move |s| on_action(s, SettingsAction::SaveInstructions),
             )),

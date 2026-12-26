@@ -16,7 +16,7 @@ pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_
     let store = &app.store;
     let cb: ConvCb<DesktopApp> = Rc::new(dispatch::handle_conversation);
     let lens: EditLens<DesktopApp> = Rc::new(|app| &mut app.conversation.inline_edit);
-    if store.sync.session.is_none() {
+    if store.backend.sync.session.is_none() {
         return render_no_session(store, &theme.tokens, &cb);
     }
     let ctx = desktop_context(app, theme, &cb, &lens);
@@ -137,7 +137,7 @@ pub fn conversation_view<S: 'static>(
     let tokens = &theme.tokens;
     let cb: ConvCb<S> = Rc::new(on_action);
     let inline_lens: EditLens<S> = Rc::new(on_inline_edit);
-    if store.sync.session.is_none() {
+    if store.backend.sync.session.is_none() {
         return render_no_session(store, tokens, &cb);
     }
     let ctx = context(store, theme, reduced_motion, ui, annotations_ui, session_images, &cb, &inline_lens);
@@ -160,9 +160,9 @@ fn context<'a, S: 'static>(
     cb: &'a ConvCb<S>,
     inline_lens: &'a EditLens<S>,
 ) -> ConvCtx<'a, S> {
-    let session = store.sync.session.as_ref().expect("loaded conversation");
+    let session = store.backend.sync.session.as_ref().expect("loaded conversation");
     let (session_id, cwd) = (session.summary.thread_id.as_str(), session.summary.cwd.as_str());
-    let user_home = store.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+    let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
     let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
     let can_edit = session.runtime.phase == SessionPhase::Idle
         && !tasks.iter().any(|t| matches!(t.state, BackgroundTaskState::Running));

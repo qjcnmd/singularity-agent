@@ -459,3 +459,127 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     assert_eq!(reopened.data().latest_selection(), &next_b);
     assert_eq!(reopened.data().summary().title.as_deref(), Some("Renamed while busy"));
 }
+
+#[test]
+fn history_projector_tracks_successful_todo_results_only() {
+    use agent::session::{LedgerRecord, SessionEntry};
+    use model::{ContentBlock, Message, ModelToolCall};
+    use protocol::{HistoryItem, ThreadSummary, TodoItem, TodoStatus};
+    use serde_json::json;
+
+    use crate::runtime::history::HistoryProjector;
+
+    let record = |id: &str, record| SessionEntry::Record {
+        id: id.into(),
+        timestamp: "2026-12-27T00:00:00Z".into(),
+        record,
+    };
+    let message = |id: &str, message| SessionEntry::Message {
+        id: id.into(),
+        timestamp: "2026-12-27T00:00:00Z".into(),
+        message,
+        observation: None,
+        display: None,
+    };
+    let todo_call = |id: &str, args| {
+        message(
+            &format!("assistant-{id}"),
+            Message::assistant(
+                String::new(),
+                String::new(),
+                vec![ModelToolCall {
+                    tool_call_id: id.into(),
+                    tool_name: "todo".into(),
+                    arguments: args,
+                    metadata: None,
+                }],
+                None,
+            ),
+        )
+    };
+    let todo_result = |id: &str, is_error: bool| {
+        message(
+            &format!("result-{id}"),
+            Message::ToolResult {
+                content: vec![ContentBlock::text(if is_error { "failed" } else { "ok" })],
+                tool_call_id: id.into(),
+                is_error,
+            },
+        )
+    };
+    let snapshot = |projector: &HistoryProjector| {
+        let summary = ThreadSummary {
+            thread_id: "todo-test".into(),
+            cwd: "/repo".into(),
+            created_at: "2026-12-27T00:00:00Z".into(),
+            updated_at: "2026-12-27T00:00:00Z".into(),
+            title: None,
+            status: None,
+        };
+        let history = projector.snapshot(&summary);
+        history
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .rev()
+            .find_map(|item| match item {
+                HistoryItem::Tool { todos, status, .. } => Some((todos.clone(), *status)),
+                _ => None,
+            })
+            .expect("expected projected tool item")
+    };
+
+    let mut projector = HistoryProjector::default();
+    projector
+        .apply_committed_entry(&record("turn-todo", LedgerRecord::OperationStarted))
+        .expect("turn start");
+
+    let first = json!({
+        "todos": [
+            { "content": "verify tools", "status": "in_progress" },
+            { "content": "wrap up", "status": "pending" }
+        ]
+    });
+    projector.apply_committed_entry(&todo_call("call-1", first)).expect("call");
+    assert!(projector.todos().is_empty(), "todo list updates only after its result commits");
+    projector.apply_committed_entry(&todo_result("call-1", false)).expect("success result");
+    assert_eq!(
+        projector.todos(),
+        &[
+            TodoItem {
+                content: "verify tools".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                content: "wrap up".into(),
+                status: TodoStatus::Pending,
+            },
+        ]
+    );
+    let (first_todos, first_status) = snapshot(&projector);
+    assert_eq!(first_todos.as_deref(), Some(projector.todos()));
+    assert_eq!(first_status, protocol::ToolStatus::Completed);
+    let expected = projector.todos().to_vec();
+
+    let next = json!({
+        "todos": [{ "content": "must not replace", "status": "completed" }]
+    });
+    projector.apply_committed_entry(&todo_call("call-2", next)).expect("failed call");
+    projector.apply_committed_entry(&todo_result("call-2", true)).expect("failed result");
+    assert_eq!(projector.todos(), expected.as_slice());
+
+    let malformed = json!({
+        "todos": [{ "content": "missing status" }]
+    });
+    projector.apply_committed_entry(&todo_call("call-3", malformed)).expect("malformed call");
+    projector.apply_committed_entry(&todo_result("call-3", false)).expect("malformed result");
+    assert_eq!(projector.todos(), expected.as_slice());
+
+    projector
+        .apply_committed_entry(&todo_call("call-4", json!({ "todos": [] })))
+        .expect("clear call");
+    projector.apply_committed_entry(&todo_result("call-4", false)).expect("clear result");
+    assert!(projector.todos().is_empty(), "successful empty todo list clears the projection");
+    let (cleared_todos, _) = snapshot(&projector);
+    assert_eq!(cleared_todos, Some(Vec::new()));
+}

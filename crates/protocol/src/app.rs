@@ -114,6 +114,8 @@ pub struct SessionRuntime {
     pub pending_question: Option<crate::PendingQuestion>,
     pub pending_messages: Vec<PendingUserMessage>,
     pub failure: Option<SessionFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<crate::TodoItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -170,6 +172,30 @@ pub struct RedactedModelCatalog {
     pub default_selection: Option<ModelSelection>,
     pub providers: Vec<RedactedProvider>,
     pub web_search: RedactedWebSearchConfig,
+}
+
+impl RedactedModelCatalog {
+    /// Resolves a selection against the current catalog, including reasoning effort validity.
+    #[must_use]
+    pub fn resolve_selection(
+        &self,
+        selection: &ModelSelection,
+    ) -> Option<(&RedactedProvider, &RedactedModel)> {
+        let provider = self.providers.iter().find(|provider| provider.provider_id == selection.provider)?;
+        let model = provider.models.iter().find(|model| model.model_id == selection.model)?;
+        if let Some(requested) = &selection.reasoning
+            && !model.reasoning_variants.as_ref().is_some_and(|variants| variants.contains(requested))
+        {
+            return None;
+        }
+        Some((provider, model))
+    }
+
+    #[must_use]
+    pub fn context_window(&self, selection: &ModelSelection) -> Option<u64> {
+        let (_, model) = self.resolve_selection(selection)?;
+        (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

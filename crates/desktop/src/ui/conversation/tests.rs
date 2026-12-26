@@ -7,7 +7,7 @@ use protocol::{
 use rune::TextEdit;
 
 fn seed_session(store: &mut AppStore, pending_question: Option<PendingQuestion>) {
-    store.prefs.selected_session_id = Some("s-q".into());
+    store.backend.prefs.selected_session_id = Some("s-q".into());
     store.apply_session_read_ok(SessionReadResult {
         revision: 1,
         history: ThreadHistory {
@@ -34,6 +34,7 @@ fn seed_session(store: &mut AppStore, pending_question: Option<PendingQuestion>)
             model_usage: None,
             pending_question,
             pending_messages: Vec::new(),
+            todos: Vec::new(),
         },
         context: None,
         background_tasks: Vec::new(),
@@ -222,6 +223,7 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
                         is_error,
                         duration_ms: None,
                     }),
+                    todos: None,
                 },
             )),
         }
@@ -269,6 +271,7 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
             name: "read".into(),
             args: json!({}),
             result: None,
+            todos: None,
         })),
     };
     assert!(viewed_images_for_row(&read_no_img).is_none());
@@ -357,7 +360,7 @@ fn expanded_running_thinking_skips_ticker_and_sticks_header_with_scrollbar() {
         .map(|i| format!("Line {i}: deep reasoning step details"))
         .collect::<Vec<_>>()
         .join("\n");
-    store.prefs.selected_session_id = Some("s-q".into());
+    store.backend.prefs.selected_session_id = Some("s-q".into());
     store.apply_session_read_ok(SessionReadResult {
         revision: 1,
         history: ThreadHistory {
@@ -396,6 +399,7 @@ fn expanded_running_thinking_skips_ticker_and_sticks_header_with_scrollbar() {
             model_usage: None,
             pending_question: None,
             pending_messages: Vec::new(),
+            todos: Vec::new(),
         },
         context: None,
         background_tasks: Vec::new(),

@@ -2,6 +2,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TodoItem {
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+impl TodoItem {
+    /// Projects a `todo` tool argument payload; invalid payloads yield `None`.
+    #[must_use]
+    pub fn parse_list(args: &Value) -> Option<Vec<Self>> {
+        let raw = args.as_object()?.get("todos")?.as_array()?;
+        let mut items = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let obj = entry.as_object()?;
+            let content = obj.get("content")?.as_str()?.trim();
+            let status = obj.get("status")?.as_str()?;
+            let status = match status {
+                "pending" => TodoStatus::Pending,
+                "in_progress" => TodoStatus::InProgress,
+                "completed" => TodoStatus::Completed,
+                _ => return None,
+            };
+            if !content.is_empty() {
+                items.push(Self { content: content.to_owned(), status });
+            }
+        }
+        Some(items)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadSource {
     pub start_line: u64,
@@ -92,6 +131,8 @@ pub enum HistoryItem {
         name: String,
         args: Value,
         result: Option<ToolResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        todos: Option<Vec<TodoItem>>,
     },
     Compaction {
         id: String,

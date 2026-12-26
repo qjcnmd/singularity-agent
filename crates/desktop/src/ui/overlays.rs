@@ -62,28 +62,6 @@ pub(super) fn image_lightbox_view(
         .child(col().w_full().h_full().child(header).child(el().grow(1.0).w_full().center().child(card)))
 }
 
-pub(super) fn submit_rename_dialog(s: &mut DesktopApp) {
-    let Some(d) = s.rename_dialog.as_mut() else {
-        return;
-    };
-    if d.pending {
-        return;
-    }
-    let name = d.input.text.trim().to_owned();
-    if name.is_empty() {
-        d.error = Some("标题不能为空。".to_owned());
-        return;
-    }
-    let sid = d.session_id.clone();
-    if let Some(bridge) = s.bridge.as_ref()
-        && s.store.begin_pending(crate::state::PendingAction::RenameSession(sid.clone()))
-    {
-        d.pending = true;
-        d.error = None;
-        bridge.rename_session(sid, name);
-    }
-}
-
 pub(super) fn rename_session_dialog(
     dlg: &RenameDialogState,
     enter_progress: f32,
@@ -108,7 +86,7 @@ pub(super) fn rename_session_dialog(
                 && !ev.mods.shift
                 && s.rename_dialog.as_ref().is_some_and(|d| d.input.preedit().is_none())
             {
-                submit_rename_dialog(s);
+                super::dispatch::submit_rename_dialog(s);
                 return true;
             }
             false
@@ -146,7 +124,7 @@ pub(super) fn rename_session_dialog(
                     .opacity(if pending { 0.65 } else { 1.0 })
                     .center()
                     .cursor(if pending { Cursor::Default } else { Cursor::Pointer })
-                    .on_press(|s: &mut DesktopApp| submit_rename_dialog(s))
+                    .on_press(super::dispatch::submit_rename_dialog)
                     .child(
                         text(if pending { "保存中…" } else { "保存" })
                             .font(TextStyle::new(12.5, 500.0))
@@ -170,7 +148,7 @@ pub(super) fn rename_session_dialog(
 pub(super) fn status_banner_and_toasts(app: &DesktopApp, tokens: &ThemeTokens) -> Vec<El> {
     let mut overlays = Vec::new();
     let danger_bg = color_mix_srgb(tokens.danger, tokens.canvas, 0.12);
-    if let LoadStatus::Error(err) = &app.store.bootstrap_load {
+    if let LoadStatus::Error(err) = &app.store.pending.bootstrap_load {
         let banner = row()
             .key("bootstrap-error-banner")
             .px(14.0)
@@ -210,7 +188,7 @@ pub(super) fn status_banner_and_toasts(app: &DesktopApp, tokens: &ThemeTokens) -
     let mut toast_items = Vec::new();
     let (bg, fg, border) =
         (Color::srgba_u8(196, 41, 31, 240), Color::WHITE, Color::srgba_u8(196, 41, 31, 240));
-    for toast in app.store.toasts.iter().rev().take(3) {
+    for toast in app.store.ui.toasts.iter().rev().take(3) {
         let tid = toast.id;
         let card = row()
             .key(format!("toast-{tid}"))

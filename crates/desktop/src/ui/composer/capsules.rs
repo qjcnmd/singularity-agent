@@ -100,11 +100,11 @@ pub(super) fn context_capsules_bar<S: 'static>(
         )
         .child(chevron(proj_open, 11.0, tokens.ink_soft));
 
-    let disabled: BTreeSet<&str> = store.prefs.disabled_modules.iter().map(String::as_str).collect();
+    let disabled: BTreeSet<&str> = store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
     let mods = store.active_context_modules();
     let ctx_error = store
         .active_workspace()
-        .and_then(|ws| store.context_preview_errors.get(&workspace_key(ws)))
+        .and_then(|ws| store.pending.context_preview_errors.get(&workspace_key(ws)))
         .map(String::as_str);
     let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
         .into_iter()
@@ -275,7 +275,8 @@ pub fn capsule_popover_view<S: 'static>(
             );
         }
         CapsulePopover::Group(g) => {
-            let disabled: BTreeSet<&str> = store.prefs.disabled_modules.iter().map(String::as_str).collect();
+            let disabled: BTreeSet<&str> =
+                store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
             for m in store.active_context_modules().iter().filter(|m| m.group == g) {
                 let (on, locked, id, tg) = (
                     m.locked || !disabled.contains(m.id.as_str()),

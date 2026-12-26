@@ -384,7 +384,6 @@ pub struct SettingsUi {
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
     pub expanded_subagent: Option<protocol::SubagentField>,
-    pub web_search_saving: Option<(u64, u64)>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -394,7 +393,6 @@ pub struct SettingsUi {
     pub instructions_target: Option<String>,
     pub instructions_drafts: BTreeMap<String, TextEdit>,
     pub instructions_loading: bool,
-    pub instructions_save_seq: Option<u64>,
     pub instructions_error: Option<String>,
     pub nav_slider: SlidingPill,
     pub modal_enter: EnterAnim,
@@ -427,7 +425,6 @@ impl Default for SettingsUi {
             mcp_error: None,
             mcp_poll_next_at: None,
             expanded_subagent: None,
-            web_search_saving: None,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -437,7 +434,6 @@ impl Default for SettingsUi {
             instructions_target: None,
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
-            instructions_save_seq: None,
             instructions_error: None,
             nav_slider: SlidingPill::new(DUR_SMOOTH),
             modal_enter: EnterAnim::settled(DUR_SPRING),
@@ -450,10 +446,6 @@ impl Default for SettingsUi {
 }
 
 impl SettingsUi {
-    pub fn is_instructions_saving(&self) -> bool {
-        self.instructions_save_seq.is_some()
-    }
-
     #[expect(
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -482,14 +474,17 @@ impl SettingsUi {
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
-        self.mcp_busy =
-            store.pending_actions.iter().any(|action| matches!(action, PendingAction::SaveMcp(_)));
-        let cur_fs = store.prefs.message_font_size;
+        self.mcp_busy = store
+            .pending
+            .pending_actions
+            .iter()
+            .any(|action| matches!(action, PendingAction::SaveMcp(_)));
+        let cur_fs = store.backend.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
             self.last_synced_font_size = cur_fs;
             self.font_size_edit = TextEdit::new(format_font_size(cur_fs));
         }
-        if let Some(catalog) = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+        if let Some(catalog) = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
             && self.web_search_url.text.is_empty()
             && !catalog.web_search.base_url.is_empty()
         {
@@ -692,7 +687,7 @@ pub(crate) fn provider_is_busy(store: &AppStore, provider_id: &str) -> bool {
     store.is_pending(&PendingAction::SaveProvider(provider_id.trim().to_owned()))
 }
 pub(super) fn has_pending_model_mutation(store: &AppStore) -> bool {
-    store.pending_actions.iter().any(|action| {
+    store.pending.pending_actions.iter().any(|action| {
         matches!(
             action,
             PendingAction::SaveProvider(_) | PendingAction::RemoveProvider(_) | PendingAction::SaveWebSearch

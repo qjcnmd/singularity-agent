@@ -240,9 +240,9 @@ pub fn sidebar_view<S: 'static>(
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
     on_search_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
 ) -> El {
-    let full_width = clamp_sidebar_width(store.prefs.sidebar_width);
+    let full_width = clamp_sidebar_width(store.backend.prefs.sidebar_width);
     let animating = ui.drawer.is_active();
-    let fallback_w = if store.prefs.sidebar_collapsed {
+    let fallback_w = if store.backend.prefs.sidebar_collapsed {
         0.0
     } else {
         full_width
@@ -252,7 +252,7 @@ pub fn sidebar_view<S: 'static>(
     } else {
         fallback_w
     };
-    if store.prefs.sidebar_collapsed && !animating {
+    if store.backend.prefs.sidebar_collapsed && !animating {
         return el().key("sidebar-shell-collapsed").w(0.0).h_full();
     }
     let width = full_width;
@@ -269,7 +269,7 @@ pub fn sidebar_view<S: 'static>(
         .child(lbl("新建任务", 13.0, 400.0, 18.0, tokens.ink));
 
     let search = search_input_row(tokens, ui, on_action.clone(), on_search_edit);
-    let middle = if !store.search_query.is_empty() {
+    let middle = if !store.backend.search_query.is_empty() {
         search_results_section(store, tokens, on_action.clone())
     } else {
         workspace_section(store, tokens, ui, now_secs, on_action.clone())
@@ -312,13 +312,13 @@ pub fn sidebar_resize_handle<S: 'static>(
     ui: &SidebarUi,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    if store.prefs.sidebar_collapsed || ui.drawer.is_active() {
+    if store.backend.prefs.sidebar_collapsed || ui.drawer.is_active() {
         return el().key("sidebar-resize-collapsed").w(0.0).h_full();
     }
     let start_w = if ui.resizing {
         ui.resize_start_width
     } else {
-        clamp_sidebar_width(store.prefs.sidebar_width)
+        clamp_sidebar_width(store.backend.prefs.sidebar_width)
     };
     let key_act = on_action.clone();
     let handle = resize_handle(
@@ -501,7 +501,7 @@ pub(super) fn search_results_section<S: 'static>(
         .gap(4.0)
         .pb(14.0)
         .scroll(ScrollSpec { stick_bottom: false });
-    let Some(hits) = store.search_results.as_ref() else {
+    let Some(hits) = store.backend.search_results.as_ref() else {
         return list;
     };
     if hits.is_empty() {

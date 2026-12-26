@@ -39,7 +39,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 && trig.kind == InputTriggerKind::Skill
                 && let (Some(ws), Some(bridge)) =
                     (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
-                && app.store.skills.get(&ws, now).is_none()
+                && app.store.backend.skills.get(&ws, now).is_none()
             {
                 bridge.list_skills(ws, false);
             }
@@ -70,7 +70,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             else {
                 return;
             };
-            let target = app.store.drafts.attachment_target(&key);
+            let target = app.store.backend.drafts.attachment_target(&key);
             if let ComposerAction::DropFiles(paths) = action {
                 for path in paths {
                     bridge.read_attachment_image_async(&target, path);
@@ -136,13 +136,13 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             if let (Some(ws), Some(bridge)) =
                 (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
             {
-                app.store.skills_errors.remove(&workspace_key(&ws));
+                app.store.pending.skills_errors.remove(&workspace_key(&ws));
                 bridge.list_skills(ws, true);
             }
         }
         ComposerAction::RetryContextPreview => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-                app.store.context_preview_errors.remove(&workspace_key(&ws));
+                app.store.pending.context_preview_errors.remove(&workspace_key(&ws));
                 let seq = app.store.begin_context_preview(&ws);
                 if let Some(bridge) = app.bridge.as_ref() {
                     bridge.context_preview(ws, seq);
@@ -262,7 +262,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 .find(|m| m.group == ContextGroup::Skills && !m.locked)
             {
                 let module_id = module.id.clone();
-                let enabled = app.store.prefs.disabled_modules.contains(&module_id);
+                let enabled = app.store.backend.prefs.disabled_modules.contains(&module_id);
                 handle_composer(app, ComposerAction::ToggleContextModule { module_id, enabled });
             }
         }
@@ -299,7 +299,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             handle_sidebar(app, SidebarAction::AddWorkspace);
         }
         ComposerAction::ToggleContextModule { module_id, enabled } => {
-            let disabled = &mut app.store.prefs.disabled_modules;
+            let disabled = &mut app.store.backend.prefs.disabled_modules;
             if enabled {
                 disabled.retain(|id| id != &module_id);
             } else if !disabled.contains(&module_id) {
@@ -400,6 +400,7 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             {
                 let (orig_files, orig_anns, keep_ids) = app
                     .store
+                    .backend
                     .sync
                     .session
                     .as_ref()
@@ -572,7 +573,7 @@ fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
             app.store.update_session_settings(sid, selection, bridge);
         }
     } else {
-        app.store.prefs.last_model_selection = Some(selection);
+        app.store.backend.prefs.last_model_selection = Some(selection);
         if let Some(bridge) = app.bridge.as_ref() {
             app.store.save_prefs_now(bridge);
         }

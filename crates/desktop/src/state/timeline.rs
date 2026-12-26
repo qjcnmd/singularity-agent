@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use protocol::{
     HistoryItem, HistoryMessageRole, SessionModelUsage, SessionOperation, SessionRuntime, ThreadTurn,
-    ToolStatus, TurnEvent, TurnStatus,
+    TodoItem, ToolStatus, TurnEvent, TurnStatus,
 };
 
 use crate::state::copy::{
@@ -15,7 +15,7 @@ use crate::state::tool_catalog::get_tool_spec;
 
 #[derive(Debug, Default)]
 pub struct TimelineSummary {
-    pub todos: Vec<super::todos::TodoItem>,
+    pub todos: Vec<TodoItem>,
     pub completed_mutations: usize,
     pub has_message_images: bool,
     pub has_math: bool,
@@ -23,21 +23,19 @@ pub struct TimelineSummary {
 
 impl super::AppStore {
     pub fn timeline_summary(&self) -> &TimelineSummary {
-        self.timeline_summary.get_or_init(|| {
-            self.sync
+        self.ui.timeline_summary.get_or_init(|| {
+            self.backend
+                .sync
                 .session
                 .as_ref()
-                .map_or_else(Default::default, |s| TimelineSummary::from_facts(&s.facts))
+                .map_or_else(Default::default, |s| TimelineSummary::from_facts(&s.facts, &s.runtime.todos))
         })
     }
 }
 
 impl TimelineSummary {
-    fn from_facts(facts: &[Arc<ThreadTurn>]) -> Self {
-        let mut summary = Self {
-            todos: super::todos::latest_todos(facts),
-            ..Self::default()
-        };
+    fn from_facts(facts: &[Arc<ThreadTurn>], todos: &[TodoItem]) -> Self {
+        let mut summary = Self { todos: todos.to_vec(), ..Self::default() };
         for item in facts.iter().flat_map(|turn| &turn.items) {
             match item {
                 HistoryItem::Tool { name, status: ToolStatus::Completed, .. }
@@ -62,8 +60,7 @@ impl TimelineSummary {
 }
 
 pub use crate::state::activity::{
-    ActivityIconKind, ActivitySummary, ToolDisplayView, plain_command_output, summarize_activity,
-    tool_display,
+    ActivityIconKind, ActivitySummary, ToolDisplayView, summarize_activity, tool_display,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

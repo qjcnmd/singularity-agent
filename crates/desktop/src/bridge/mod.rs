@@ -11,8 +11,8 @@ use protocol::{
     AppBootstrap, ChangedFile, ContextModule, ImageUpload, McpServerInput, McpServerState,
     ModelCatalogResult, ModelSelection, ProviderApiProtocol, ProviderConfigurationInput, RpcError,
     SessionFileDiffResult, SessionReadResult, SessionRewindParams, SessionSearchHit, SessionStartParams,
-    SessionStartResult, SessionTextParams, SkillCatalog, StreamEnvelope, StreamEvent, TextDocument,
-    TurnEvent, UserQuestionAnswer, Workspace,
+    SessionStartResult, SessionTextParams, SkillCatalog, StreamEnvelope, TextDocument, UserQuestionAnswer,
+    Workspace,
 };
 use rune::Waker;
 use serde_json::Value;
@@ -26,9 +26,6 @@ pub use decode::{
 };
 use decode::{pick_directory_blocking, pick_files_blocking};
 
-pub const STREAM_QUEUE_CAPACITY: usize = 4096;
-pub const STREAM_CONTROL_RESERVE: usize = 1024;
-const STREAM_TELEMETRY_LIMIT: usize = STREAM_QUEUE_CAPACITY - STREAM_CONTROL_RESERVE;
 const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -238,8 +235,6 @@ pub enum BridgeEvent {
 struct QueueInner {
     rpc_events: VecDeque<BridgeEvent>,
     stream_events: VecDeque<StreamEnvelope>,
-    dropped_telemetry: u64,
-    dropped_control: u64,
 }
 
 #[derive(Clone)]
@@ -266,36 +261,12 @@ impl BridgeQueue {
         self.wake();
     }
 
-    pub fn push_stream(&self, envelope: StreamEnvelope) -> bool {
-        let accepted = {
+    pub fn push_stream(&self, envelope: StreamEnvelope) {
+        {
             let mut inner = self.inner.lock().expect("bridge queue lock poisoned");
-            let telemetry = is_high_frequency_frame(&envelope);
-            if telemetry && inner.stream_events.len() >= STREAM_TELEMETRY_LIMIT {
-                inner.dropped_telemetry += 1;
-                if inner.dropped_telemetry == 1 || inner.dropped_telemetry.is_multiple_of(256) {
-                    tracing::warn!(
-                        dropped = inner.dropped_telemetry,
-                        "desktop: dropped high-frequency stream frames (reserve active)"
-                    );
-                }
-                false
-            } else if inner.stream_events.len() >= STREAM_QUEUE_CAPACITY {
-                inner.dropped_control += 1;
-                tracing::warn!(
-                    capacity = STREAM_QUEUE_CAPACITY,
-                    dropped_control = inner.dropped_control,
-                    "desktop: dropped stream frame at capacity"
-                );
-                false
-            } else {
-                inner.stream_events.push_back(envelope);
-                true
-            }
-        };
-        if accepted {
-            self.wake();
+            inner.stream_events.push_back(envelope);
         }
-        accepted
+        self.wake();
     }
 
     pub fn drain(&self) -> Vec<BridgeEvent> {
@@ -311,30 +282,12 @@ impl BridgeQueue {
         out
     }
 
-    pub fn dropped_counts(&self) -> (u64, u64) {
-        let inner = self.inner.lock().expect("bridge queue lock poisoned");
-        (inner.dropped_telemetry, inner.dropped_control)
-    }
-
     fn wake(&self) {
         if let Some(waker) = &self.waker
             && !self.wake_pending.swap(true, Ordering::AcqRel)
         {
             waker();
         }
-    }
-}
-
-fn is_high_frequency_frame(envelope: &StreamEnvelope) -> bool {
-    match &envelope.event {
-        StreamEvent::TurnEvent { payload, .. } => {
-            matches!(
-                payload.event,
-                TurnEvent::TextDelta { .. } | TurnEvent::ToolOutput { .. } | TurnEvent::ToolPreparing(_)
-            )
-        }
-        StreamEvent::BackgroundTaskUpdated { payload, .. } => payload.task.state.is_running(),
-        _ => false,
     }
 }
 

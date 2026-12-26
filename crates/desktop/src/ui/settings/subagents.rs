@@ -182,8 +182,8 @@ pub(super) fn view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let mut content = col().w_full().gap(12.0);
-    if let Some(error) = &store.subagent_settings_error {
-        if store.subagent_draft.is_none() {
+    if let Some(error) = &store.pending.subagent_settings_error {
+        if store.ui.subagent_draft.is_none() {
             let retry = on_action.clone();
             content = content.child(settings_error_retry(error, "重试", tokens, move |s| {
                 retry(s, SettingsAction::SelectSection(SettingsSection::Subagents));
@@ -193,7 +193,7 @@ pub(super) fn view<S: 'static>(
         }
     }
     let title = "子代理";
-    let Some(options) = &store.subagent_options else {
+    let Some(options) = &store.backend.subagent_options else {
         return page_frame(title, None, content, tokens);
     };
     if let Some(unavailable) = &options.unavailable {
@@ -201,8 +201,8 @@ pub(super) fn view<S: 'static>(
     } else if let Some(notice) = &options.notice {
         content = content.child(lbl(notice, 12.5, 400.0, 17.0, tokens.warning).wrap_anywhere());
     }
-    let draft = store.subagent_draft.as_ref().unwrap_or(&options.settings);
-    let busy = store.subagent_settings_busy;
+    let draft = store.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
+    let busy = store.pending.subagent_settings_busy;
     let save = on_action.clone();
     let button = primary_button("保存", busy || draft == &options.settings, tokens, move |s| {
         save(s, SettingsAction::SaveSubagents);

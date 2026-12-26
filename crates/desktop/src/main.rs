@@ -99,7 +99,7 @@ fn main() {
             ("idle", |_| {}),
             ("dark", |s: &mut DesktopApp| {
                 s.pending_scene_dark = Some(true);
-                s.store.prefs.theme = ThemeMode::Dark;
+                s.store.set_theme(ThemeMode::Dark, None);
             }),
             ("picker", |s: &mut DesktopApp| {
                 s.pending_scene_picker_open = true;
@@ -107,17 +107,17 @@ fn main() {
             }),
             ("picker-dark", |s: &mut DesktopApp| {
                 s.pending_scene_dark = Some(true);
-                s.store.prefs.theme = ThemeMode::Dark;
+                s.store.set_theme(ThemeMode::Dark, None);
                 s.pending_scene_picker_open = true;
                 s.model_picker.set_open(true, false);
             }),
             ("rail", |s: &mut DesktopApp| {
                 s.pending_scene_rail_open = Some(true);
-                s.store.prefs.background_open = true;
+                s.store.set_background_open(true);
             }),
             ("settings", |s: &mut DesktopApp| {
                 s.pending_scene_settings_open = true;
-                s.store.settings_modal_open = true;
+                s.store.open_settings();
             }),
         ],
         setup: Some(setup),

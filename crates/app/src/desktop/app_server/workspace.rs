@@ -8,7 +8,7 @@ use crate::runtime::Conversation;
 enum DraftLoadMode {
     None,
     All,
-    ActiveOnly,
+    Lazy,
 }
 
 impl AppServer {
@@ -30,7 +30,7 @@ impl AppServer {
         self.request(move |actor, reply| {
             let sessions = actor.sessions();
             actor.publish(async move {
-                let _ = reply.send(app.bootstrap_snapshot_inner(sessions, DraftLoadMode::ActiveOnly).await);
+                let _ = reply.send(app.bootstrap_snapshot_inner(sessions, DraftLoadMode::Lazy).await);
             });
         })
         .await
@@ -90,7 +90,7 @@ impl AppServer {
                         None
                     });
                 }
-                DraftLoadMode::ActiveOnly => {
+                DraftLoadMode::Lazy => {
                     let ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
                         tracing::warn!(%error, "failed to read preferences");
                         None
@@ -99,25 +99,8 @@ impl AppServer {
                         tracing::warn!(%error, "failed to read draft keys");
                         Vec::new()
                     });
-                    let active_draft_key = ui_prefs
-                        .as_ref()
-                        .and_then(|v| v.get("selectedSessionId"))
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("new-task");
-                    let mut drafts = BTreeMap::new();
-                    if draft_keys.iter().any(|k| k == active_draft_key) {
-                        match app.inner.store.read_draft(active_draft_key) {
-                            Ok(Some(value)) => {
-                                drafts.insert(active_draft_key.to_owned(), value);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, key = active_draft_key, "failed to read active draft");
-                            }
-                        }
-                    }
-                    snapshot.drafts = Some(drafts);
+                    // Drafts hydrate lazily through `read_draft` for whichever task the UI selects.
+                    snapshot.drafts = Some(BTreeMap::new());
                     snapshot.ui_prefs = ui_prefs;
                 }
             }

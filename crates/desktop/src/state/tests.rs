@@ -7,13 +7,13 @@ use protocol::{
     AppBootstrap, ContextGroup, ContextModule, HistoryItem, HistoryMessageRole, ImageUpload, ModelSelection,
     RedactedModelCatalog, RedactedWebSearchConfig, RpcError, SessionFailure, SessionOperation, SessionPhase,
     SessionReadResult, SessionRuntime, SessionStatus, SkillCatalog, SkillMetadata, SkillReference,
-    StreamEnvelope, StreamEvent, ThreadHistory, ThreadSummary, ThreadTurn, ToolResult, ToolStatus,
-    TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus, Workspace,
+    StreamEnvelope, StreamEvent, ThreadHistory, ThreadSummary, ThreadTurn, TodoItem, TodoStatus, ToolResult,
+    ToolStatus, TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus, Workspace,
 };
 use rune::Waker;
 use serde_json::json;
 
-use crate::bridge::{BridgeEvent, BridgeQueue, STREAM_CONTROL_RESERVE, STREAM_QUEUE_CAPACITY};
+use crate::bridge::{BridgeEvent, BridgeQueue};
 use crate::state::annotations::{DraftAnnotation, capture_text_annotation};
 use crate::state::drafts::{
     Draft, DraftStore, DraftWrite, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
@@ -21,11 +21,10 @@ use crate::state::drafts::{
 };
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{LiveSessionState, accept_session_read};
-use crate::state::todos::{TodoProgress, latest_todos, todo_progress, todo_summary};
+use crate::state::todo_view::{TodoProgress, todo_progress, todo_summary};
 use crate::state::workspace::workspace_key;
 use crate::state::{
-    AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity,
-    timeline::{self, plain_command_output},
+    AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity, timeline,
 };
 
 pub(crate) const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
@@ -90,6 +89,7 @@ pub(crate) fn test_session_read() -> SessionReadResult {
             model_usage: None,
             pending_question: None,
             pending_messages: Vec::new(),
+            todos: Vec::new(),
         },
         context: Some(vec![ContextModule {
             id: "mcp:demo".into(),
@@ -108,15 +108,15 @@ pub(crate) fn test_session_read() -> SessionReadResult {
 pub(crate) fn seed_test_store(store: &mut AppStore) {
     store.apply_bootstrap_result(test_bootstrap());
     store.apply_session_read_ok(test_session_read());
-    store.bootstrap_load = LoadStatus::Idle;
-    store.session_load = LoadStatus::Idle;
+    store.pending.bootstrap_load = LoadStatus::Idle;
+    store.pending.session_load = LoadStatus::Idle;
 }
 
 #[test]
 fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
-    let start_rev = store.sync.revision;
+    let start_rev = store.backend.sync.revision;
 
     assert!(store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 1,
@@ -163,6 +163,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
     });
     assert!(store.flush_pending_delta());
     let text = store
+        .backend
         .sync
         .session
         .as_ref()
@@ -178,8 +179,8 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
         revision: start_rev + 4,
         event: StreamEvent::AppReadFailed { error: RpcError::new("disk read failed") },
     });
-    assert!(store.bootstrap_load.is_error());
-    let rev_before_freeze = store.sync.revision;
+    assert!(store.pending.bootstrap_load.is_error());
+    let rev_before_freeze = store.backend.sync.revision;
     assert!(!store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 10,
         event: StreamEvent::TurnEvent {
@@ -195,7 +196,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
             }),
         },
     }));
-    assert_eq!(store.sync.revision, rev_before_freeze);
+    assert_eq!(store.backend.sync.revision, rev_before_freeze);
 }
 
 #[test]
@@ -239,6 +240,20 @@ fn draft_serialization_debounce_and_removal() {
 
 #[test]
 fn timeline_grouping_ansi_strip_and_todo_progress() {
+    let todos = vec![
+        TodoItem {
+            content: "A".into(),
+            status: TodoStatus::Completed,
+        },
+        TodoItem {
+            content: "B".into(),
+            status: TodoStatus::InProgress,
+        },
+        TodoItem {
+            content: "C".into(),
+            status: TodoStatus::Pending,
+        },
+    ];
     let turn = ThreadTurn {
         started_at: "2026-12-20T08:00:00Z".into(),
         finished_at: Some("2026-12-20T08:00:10Z".into()),
@@ -291,6 +306,7 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
                     is_error: false,
                     duration_ms: Some(1),
                 }),
+                todos: Some(todos.clone()),
             },
             HistoryItem::Tool {
                 id: "b1".into(),
@@ -307,25 +323,24 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
                     is_error: false,
                     duration_ms: Some(5),
                 }),
+                todos: None,
             },
         ],
     };
     let turn = std::sync::Arc::new(turn);
-    let todos = latest_todos(std::slice::from_ref(&turn));
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
     assert!(store.timeline_summary().todos.is_empty());
-    store.sync.session.as_mut().unwrap().facts = vec![std::sync::Arc::clone(&turn)];
+    store.backend.sync.session.as_mut().unwrap().facts = vec![std::sync::Arc::clone(&turn)];
+    store.backend.sync.session.as_mut().unwrap().runtime.todos = todos.clone();
     store.refresh_timeline_cache();
     assert_eq!(store.timeline_summary().todos, todos);
     assert!(!store.timeline_summary().has_message_images);
-    store.sync.session = None;
+    store.backend.sync.session = None;
     store.clear_timeline_cache();
     assert!(store.timeline_summary().todos.is_empty());
     assert_eq!(todo_progress(&todos), TodoProgress { done: 1, total: 3 });
     assert_eq!(todo_summary(&todos), "1/3 · B");
-    assert_eq!(plain_command_output("\x1b[31merr\x1b[0m ok"), "err ok");
-
     let rows = build_timeline(std::slice::from_ref(&turn), None, None);
     assert_eq!(rows.len(), 2);
     match &rows[1].item {
@@ -437,7 +452,7 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
     assert!(store.apply_bridge_event(loaded(latest), None, Instant::now()));
     assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
 
-    let rev = store.sync.revision;
+    let rev = store.backend.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
         revision: rev + 1,
         event: StreamEvent::TurnEvent {
@@ -451,7 +466,7 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
             }),
         },
     });
-    let session = store.sync.session.as_ref().unwrap();
+    let session = store.backend.sync.session.as_ref().unwrap();
     let mut settled_runtime = session.runtime.clone();
     settled_runtime.phase = SessionPhase::Idle;
     settled_runtime.failure = Some(SessionFailure {
@@ -467,7 +482,10 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
             summary,
         },
     });
-    assert_eq!(store.sync.session.as_ref().unwrap().facts.last().unwrap().status, TurnStatus::Failed);
+    assert_eq!(
+        store.backend.sync.session.as_ref().unwrap().facts.last().unwrap().status,
+        TurnStatus::Failed
+    );
 }
 
 #[test]
@@ -498,8 +516,8 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     let origin_a = origin_session(Some("s-a"));
     let origin_b = origin_session(Some("s-b"));
 
-    store.in_flight_submits.insert(origin_a, ("s-a".into(), draft_a));
-    store.in_flight_submits.insert(origin_b.clone(), ("s-b".into(), draft_b));
+    store.pending.in_flight_submits.insert(origin_a, ("s-a".into(), draft_a));
+    store.pending.in_flight_submits.insert(origin_b.clone(), ("s-b".into(), draft_b));
 
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
@@ -509,9 +527,9 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
         None,
         now,
     );
-    assert!(store.in_flight_submits.contains_key(&origin_b));
+    assert!(store.pending.in_flight_submits.contains_key(&origin_b));
 
-    let seq_before = store.restore_draft_seq;
+    let seq_before = store.ui.restore_draft_seq;
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
             session_id: Some("s-b".into()),
@@ -520,9 +538,9 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
         None,
         now,
     );
-    assert_eq!(store.drafts.get("s-b").text, "msg B");
-    assert_eq!(store.restore_draft_seq, seq_before + 1);
-    assert_eq!(store.toasts.last().map(|t| t.message.as_str()), Some("network error"));
+    assert_eq!(store.backend.drafts.get("s-b").text, "msg B");
+    assert_eq!(store.ui.restore_draft_seq, seq_before + 1);
+    assert_eq!(store.ui.toasts.last().map(|t| t.message.as_str()), Some("network error"));
 
     let mut app = crate::ui::DesktopApp::new();
     seed_test_store(&mut app.store);
@@ -530,7 +548,7 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     app.composer.input = rune::TextEdit::new("");
     let origin_cur = origin_session(app.store.active_session_id());
     let key_cur = app.store.draft_key().unwrap().to_owned();
-    app.store.in_flight_submits.insert(
+    app.store.pending.in_flight_submits.insert(
         origin_cur,
         (
             key_cur,
@@ -557,7 +575,7 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
-    store.latest_read_id = Some(42);
+    store.pending.latest_read_id = Some(42);
 
     let mut empty_boot = test_bootstrap();
     empty_boot.revision += 5;
@@ -571,15 +589,15 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
         None,
         now,
     );
-    assert_eq!(store.latest_read_id, None);
+    assert_eq!(store.pending.latest_read_id, None);
     assert_eq!(store.active_session_id(), None);
 
-    let next_rev = store.sync.revision + 1;
+    let next_rev = store.backend.sync.revision + 1;
     assert!(store.apply_stream_frame(StreamEnvelope {
         revision: next_rev,
         event: StreamEvent::AppChanged { payload: test_bootstrap() },
     }));
-    assert_eq!(store.sync.revision, next_rev);
+    assert_eq!(store.backend.sync.revision, next_rev);
 }
 
 #[test]
@@ -589,8 +607,8 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
     let read = test_session_read();
     let sid = read.history.summary.thread_id.clone();
 
-    store.sync.session = None;
-    store.sync.live_sessions.insert(
+    store.backend.sync.session = None;
+    store.backend.sync.live_sessions.insert(
         sid.clone(),
         LiveSessionState {
             phase: SessionPhase::Running,
@@ -599,9 +617,9 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
             revision: read.revision + 10,
         },
     );
-    assert!(!accept_session_read(&mut store.sync, read.clone()));
-    assert!(store.sync.session.is_none());
-    let live = store.sync.live_sessions.get(&sid).expect("live session");
+    assert!(!accept_session_read(&mut store.backend.sync, read.clone()));
+    assert!(store.backend.sync.session.is_none());
+    let live = store.backend.sync.live_sessions.get(&sid).expect("live session");
     assert_eq!(live.revision, read.revision + 10);
     assert_eq!(live.phase, SessionPhase::Running);
 
@@ -612,7 +630,7 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
             payload: read.runtime,
         },
     });
-    assert_eq!(store.sync.live_sessions[&sid].phase, SessionPhase::Running);
+    assert_eq!(store.backend.sync.live_sessions[&sid].phase, SessionPhase::Running);
 }
 
 #[test]
@@ -621,10 +639,13 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
-    store.prefs.sidebar_view.collapsed.push(ws_key.clone());
-    store.drafts.set(TEST_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
-    let draft_key = store.drafts.attachment_target(TEST_SESSION_ID);
-    store.prefs.viewport_anchors.insert(
+    store.backend.prefs.sidebar_view.collapsed.push(ws_key.clone());
+    store
+        .backend
+        .drafts
+        .set(TEST_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
+    let draft_key = store.backend.drafts.attachment_target(TEST_SESSION_ID);
+    store.backend.prefs.viewport_anchors.insert(
         TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
             anchor_item_id: crate::state::prefs::SCROLL_ANCHOR_ID.into(),
@@ -658,9 +679,9 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         None,
         now,
     );
-    assert!(!store.prefs.sidebar_view.collapsed.contains(&ws_key));
-    assert!(!store.drafts.get(TEST_SESSION_ID).is_non_empty());
-    assert!(!store.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));
+    assert!(!store.backend.prefs.sidebar_view.collapsed.contains(&ws_key));
+    assert!(!store.backend.drafts.get(TEST_SESSION_ID).is_non_empty());
+    assert!(!store.backend.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));
 }
 
 #[test]
@@ -671,13 +692,13 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     seed_test_store(&mut store);
     let rev_loaded = store.timeline_revision();
     assert!(rev_loaded > 0);
-    let session = store.sync.session.as_ref().unwrap();
+    let session = store.backend.sync.session.as_ref().unwrap();
     assert_eq!(
         store.active_timeline(),
         build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref()).as_slice()
     );
 
-    let start_rev = store.sync.revision;
+    let start_rev = store.backend.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
         revision: start_rev + 1,
         event: StreamEvent::TurnEvent {
@@ -692,7 +713,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         },
     });
     assert!(store.timeline_revision() > rev_loaded);
-    let session = store.sync.session.as_ref().unwrap();
+    let session = store.backend.sync.session.as_ref().unwrap();
     assert_eq!(session.runtime.phase, SessionPhase::Running);
     assert_eq!(
         store.active_timeline(),
@@ -702,7 +723,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     let apply = |store: &mut AppStore, event| {
         let is_delta = matches!(event, TurnEvent::TextDelta { .. });
         store.apply_stream_frame(StreamEnvelope {
-            revision: store.sync.revision + 1,
+            revision: store.backend.sync.revision + 1,
             event: StreamEvent::TurnEvent {
                 session_id: TEST_SESSION_ID.into(),
                 payload: Box::new(TurnEventEnvelope {
@@ -713,7 +734,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
             },
         });
         assert_eq!(store.flush_pending_delta(), is_delta);
-        let session = store.sync.session.as_ref().unwrap();
+        let session = store.backend.sync.session.as_ref().unwrap();
         assert_eq!(
             store.active_timeline(),
             build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref())
@@ -781,13 +802,13 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         let child = protocol::VisibleSubagent {
             agent_id: "child".into(),
             description: "审查".into(),
-            selection: store.sync.session.as_ref().unwrap().runtime.selection.clone(),
+            selection: store.backend.sync.session.as_ref().unwrap().runtime.selection.clone(),
             state,
             error: None,
             usage: None,
         };
         store.apply_stream_frame(StreamEnvelope {
-            revision: store.sync.revision + 1,
+            revision: store.backend.sync.revision + 1,
             event: StreamEvent::SubagentsUpdated {
                 session_id: id.into(),
                 phase: SessionPhase::Running,
@@ -797,9 +818,9 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     };
     let revision = store.timeline_revision();
     update_children(&mut store, "other", protocol::SubagentState::Running);
-    assert!(store.sync.session.as_ref().unwrap().subagents.is_empty());
+    assert!(store.backend.sync.session.as_ref().unwrap().subagents.is_empty());
     update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Running);
-    let session = store.sync.session.as_mut().unwrap();
+    let session = store.backend.sync.session.as_mut().unwrap();
     assert_eq!(session.subagents.len(), 1);
     session.subagent_detail = Some(super::execution::SubagentDetail {
         agent_id: "child".into(),
@@ -815,13 +836,13 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         None,
         Instant::now(),
     ));
-    let detail = store.sync.session.as_ref().unwrap().subagent_detail.as_ref().unwrap();
+    let detail = store.backend.sync.session.as_ref().unwrap().subagent_detail.as_ref().unwrap();
     assert!(detail.seq.is_none() && detail.history.is_none());
     assert_eq!(store.timeline_revision(), revision);
 
     let update = |store: &mut AppStore, id: &str, phase, state| {
         store.apply_stream_frame(StreamEnvelope {
-            revision: store.sync.revision + 1,
+            revision: store.backend.sync.revision + 1,
             event: StreamEvent::BackgroundTaskUpdated {
                 session_id: id.into(),
                 payload: Box::new(protocol::BackgroundTaskUpdate {
@@ -838,7 +859,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         });
     };
     update(&mut store, "other", SessionPhase::Idle, protocol::BackgroundTaskState::Running);
-    assert_eq!(store.sync.session.as_ref().unwrap().runtime.phase, SessionPhase::Running);
+    assert_eq!(store.backend.sync.session.as_ref().unwrap().runtime.phase, SessionPhase::Running);
     assert!(store.active_background_tasks().is_empty());
     update(&mut store, TEST_SESSION_ID, SessionPhase::Running, protocol::BackgroundTaskState::Running);
     assert_eq!(store.active_background_tasks().len(), 1);
@@ -846,7 +867,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     update(&mut store, TEST_SESSION_ID, SessionPhase::Stopping, stopped.clone());
     assert_eq!(store.active_background_tasks().len(), 1);
     assert_eq!(store.active_background_tasks()[0].state, stopped);
-    assert!(store.sync.session.as_ref().unwrap().preparing.is_none());
+    assert!(store.backend.sync.session.as_ref().unwrap().preparing.is_none());
     apply(
         &mut store,
         TurnEvent::ToolPreparing(protocol::ToolPreparation { argument_bytes: 4096, ..progress }),
@@ -862,11 +883,12 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
                 name: "bash".into(),
                 args: json!({"command": "echo test"}),
                 result: None,
+                todos: None,
             },
         },
     );
     apply(&mut store, TurnEvent::MessageDiscarded { message_id: "u-cache".into() });
-    let session = store.sync.session.as_mut().unwrap();
+    let session = store.backend.sync.session.as_mut().unwrap();
     session.runtime.pending_messages.push(protocol::PendingUserMessage {
         item_id: "queued".into(),
         text: "稍后发送".into(),
@@ -891,46 +913,22 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
 }
 
 #[test]
-fn stream_queue_reserves_control_slots_and_wakes_outside_lock() {
+fn stream_queue_wakes_once_per_drain_and_preserves_order() {
     let wakes = Arc::new(AtomicU64::new(0));
     let wakes_ref = Arc::clone(&wakes);
     let waker: Waker = Arc::new(move || {
         wakes_ref.fetch_add(1, Ordering::Relaxed);
     });
     let queue = BridgeQueue::new(Some(waker));
-    let telemetry_limit = STREAM_QUEUE_CAPACITY - STREAM_CONTROL_RESERVE;
-
-    let delta = |rev| StreamEnvelope {
-        revision: rev,
-        event: StreamEvent::TurnEvent {
-            session_id: "s1".into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("t1".into()),
-                phase: SessionPhase::Running,
-                event: TurnEvent::TextDelta {
-                    item_id: "a1".into(),
-                    thinking: false,
-                    delta: "x".into(),
-                },
-            }),
-        },
-    };
-    for rev in 1..=telemetry_limit as u64 {
-        assert!(queue.push_stream(delta(rev)));
-    }
-    assert!(!queue.push_stream(delta(telemetry_limit as u64 + 1)));
-    assert!(queue.push_stream(StreamEnvelope {
-        revision: telemetry_limit as u64 + 2,
-        event: StreamEvent::Ready,
-    }));
-    assert_eq!(queue.dropped_counts(), (1, 0));
+    queue.push_stream(StreamEnvelope { revision: 1, event: StreamEvent::Ready });
+    queue.push_stream(StreamEnvelope { revision: 2, event: StreamEvent::Ready });
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
-    assert_eq!(queue.drain().len(), telemetry_limit + 1);
+    let drained: Vec<_> = queue.drain();
+    assert_eq!(drained.len(), 2);
+    assert!(matches!(&drained[0], BridgeEvent::Stream(envelope) if envelope.revision == 1));
+    assert!(matches!(&drained[1], BridgeEvent::Stream(envelope) if envelope.revision == 2));
     assert!(queue.drain().is_empty());
-    assert!(queue.push_stream(StreamEnvelope {
-        revision: telemetry_limit as u64 + 3,
-        event: StreamEvent::Ready,
-    }));
+    queue.push_stream(StreamEnvelope { revision: 3, event: StreamEvent::Ready });
     assert_eq!(wakes.load(Ordering::Relaxed), 2);
     assert_eq!(queue.drain().len(), 1);
 }
@@ -1048,7 +1046,7 @@ fn timeline_borrows_completed_items_and_tracks_math_presence() {
     };
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
-    store.sync.session.as_mut().unwrap().facts = vec![make_turn("plain reply")];
+    store.backend.sync.session.as_mut().unwrap().facts = vec![make_turn("plain reply")];
     store.refresh_timeline_cache();
     assert!(!store.timeline_summary().has_math);
     match &store.active_timeline()[0].item {
@@ -1058,13 +1056,13 @@ fn timeline_borrows_completed_items_and_tracks_math_presence() {
         other => panic!("expected borrowed History item, got {other:?}"),
     }
 
-    store.sync.session.as_mut().unwrap().facts = vec![make_turn("formula $x^2 + y^2 = z^2$")];
+    store.backend.sync.session.as_mut().unwrap().facts = vec![make_turn("formula $x^2 + y^2 = z^2$")];
     store.refresh_timeline_cache();
     assert!(store.timeline_summary().has_math);
 
     let mut stream_store = AppStore::new(false, 1280.0);
     seed_test_store(&mut stream_store);
-    let r = stream_store.sync.revision;
+    let r = stream_store.backend.sync.revision;
     stream_store.apply_stream_frame(StreamEnvelope {
         revision: r + 1,
         event: StreamEvent::TurnEvent {

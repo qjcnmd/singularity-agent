@@ -308,7 +308,8 @@ pub(super) fn render_activity_group<S: 'static>(
     let collapsible = summary.step_count > 0;
     let is_running = summary.status == protocol::ToolStatus::Running;
     let is_failed = summary.status == protocol::ToolStatus::Failed;
-    let expanded = ctx.store.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
+    let expanded =
+        ctx.store.backend.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
 
     let hover_key = format!("group:{group_key}");
     let head_hovered = ui.hovered_step_key.as_deref() == Some(hover_key.as_str());

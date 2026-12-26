@@ -196,6 +196,9 @@ impl Agent {
                 };
                 let PendingTool { item_id, call, tool, concurrency } =
                     pending.remove(index).expect("chosen pending tool exists");
+                let todos = (BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo))
+                    .then(|| protocol::TodoItem::parse_list(&call.arguments))
+                    .flatten();
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: protocol::HistoryItem::Tool {
                         id: item_id.clone(),
@@ -203,6 +206,7 @@ impl Agent {
                         args: call.arguments,
                         result: None,
                         status: protocol::ToolStatus::Running,
+                        todos,
                     },
                 }));
                 let (next_concurrency, tool) = match skip_reason(&concurrency, cancelled, barrier) {

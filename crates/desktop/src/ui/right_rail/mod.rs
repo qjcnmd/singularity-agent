@@ -13,11 +13,11 @@ use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::sync::selected_session_phase;
 use crate::state::timeline::session_metrics_items;
-use crate::state::todos::TodoStatus;
 use crate::state::workspace::{FileTab, workspace_key};
 use crate::theme::{
     INSPECTOR_WIDTH, RADIUS_PILL, RADIUS_PORCELAIN, ThemeTokens, color_mix_srgb, porcelain_card,
 };
+use protocol::TodoStatus;
 
 use super::motion::{
     EnterAnim, PopoverAnim, PopoverSpec, TimedFlag, clamp_dt_f32, next_expiry_delay, panel_chevron_anim,
@@ -162,7 +162,7 @@ impl RightRailUi {
         }
         let open_anim = self.panel_anim.is_animating();
         let running_bg = store.active_background_tasks().iter().any(|t| t.state.is_running());
-        let phase = selected_session_phase(&store.sync, store.active_session_id());
+        let phase = selected_session_phase(&store.backend.sync, store.active_session_id());
         let compacting =
             phase == SessionPhase::Compacting || store.is_compacting_session(store.active_session_id());
         if self.compact_confirming && (phase != SessionPhase::Idle || compacting || !store.model_available())
@@ -302,7 +302,7 @@ pub(super) fn format_approx_tokens(n: u64) -> String {
     }
 }
 pub(super) fn resolve_inspector_cwd(store: &AppStore) -> Option<&str> {
-    if let Some(s) = store.sync.session.as_ref()
+    if let Some(s) = store.backend.sync.session.as_ref()
         && !s.summary.cwd.is_empty()
     {
         return Some(&s.summary.cwd);
@@ -324,9 +324,10 @@ pub fn has_right_rail_content(store: &AppStore) -> bool {
     let Some(cwd) = resolve_inspector_cwd(store) else {
         return false;
     };
-    let has_changes = store.workspace_changes.latest_changed_files(cwd).is_some_and(|f| !f.is_empty());
+    let has_changes =
+        store.backend.workspace_changes.latest_changed_files(cwd).is_some_and(|f| !f.is_empty());
     let ws_key = workspace_key(cwd);
-    let has_tabs = store.file_tabs.tabs.iter().any(|t| workspace_key(t.cwd()) == ws_key);
+    let has_tabs = store.backend.file_tabs.tabs.iter().any(|t| workspace_key(t.cwd()) == ws_key);
     has_changes || has_tabs
 }
 
@@ -341,18 +342,20 @@ pub fn right_rail_view<S: 'static>(
 ) -> El {
     let cwd = resolve_inspector_cwd(store);
     let session_id = store.active_session_id();
-    let changed_files = cwd.and_then(|r| store.workspace_changes.latest_changed_files(r)).unwrap_or(&[]);
+    let changed_files =
+        cwd.and_then(|r| store.backend.workspace_changes.latest_changed_files(r)).unwrap_or(&[]);
     let ws_tabs: Vec<&FileTab> = cwd
         .map(|root| {
             let k = workspace_key(root);
-            store.file_tabs.tabs.iter().filter(|t| workspace_key(t.cwd()) == k).collect()
+            store.backend.file_tabs.tabs.iter().filter(|t| workspace_key(t.cwd()) == k).collect()
         })
         .unwrap_or_default();
     let todos = &store.timeline_summary().todos;
-    let phase = selected_session_phase(&store.sync, session_id);
+    let phase = selected_session_phase(&store.backend.sync, session_id);
     let running_tasks: Vec<&VisibleBackgroundTask> =
         store.active_background_tasks().iter().filter(|t| t.state.is_running()).collect();
     let metrics = store
+        .backend
         .sync
         .session
         .as_ref()
@@ -361,7 +364,14 @@ pub fn right_rail_view<S: 'static>(
 
     let mut sections = Vec::new();
     if session_id.is_some() {
-        sections.push(run_section(store, store.sync.session.as_ref(), phase, tokens, ui, on_action.clone()));
+        sections.push(run_section(
+            store,
+            store.backend.sync.session.as_ref(),
+            phase,
+            tokens,
+            ui,
+            on_action.clone(),
+        ));
     }
     if !changed_files.is_empty() || !ws_tabs.is_empty() {
         sections.push(changes_section(changed_files, &ws_tabs, tokens, ui.changes_open, on_action.clone()));
@@ -369,7 +379,7 @@ pub fn right_rail_view<S: 'static>(
     if session_id.is_some() && !todos.is_empty() {
         sections.push(todo_section(todos, phase == SessionPhase::Running, tokens, ui, on_action.clone()));
     }
-    if let Some(session) = store.sync.session.as_ref()
+    if let Some(session) = store.backend.sync.session.as_ref()
         && session_id == Some(session.summary.thread_id.as_str())
         && !session.subagents.is_empty()
     {

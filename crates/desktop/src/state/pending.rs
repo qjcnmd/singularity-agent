@@ -48,6 +48,8 @@ pub enum PendingAction {
     RemoveProvider(String),
     SaveWebSearch,
     SaveMcp(String),
+    SaveInstructions(Option<String>),
+    SaveSubagents,
 }
 
 impl PendingAction {
@@ -70,6 +72,10 @@ impl PendingAction {
             Self::RemoveProvider(pid) => origin_remove_provider(pid),
             Self::SaveWebSearch => ORIGIN_WEB_SEARCH.to_owned(),
             Self::SaveMcp(sid) => origin_save_mcp(sid),
+            Self::SaveInstructions(key) => {
+                format!("inline:instructions.save:{}", key.as_deref().unwrap_or("global"))
+            }
+            Self::SaveSubagents => "inline:subagents.save".to_owned(),
         }
     }
 }

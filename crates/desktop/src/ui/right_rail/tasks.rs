@@ -1,9 +1,8 @@
-use protocol::VisibleBackgroundTask;
+use protocol::{TodoItem, TodoStatus, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, TextStyle, col, el, row, text};
 
 use crate::icons::stop_square_icon;
-use crate::state::timeline::plain_command_output;
-use crate::state::todos::{TodoItem, TodoStatus, todo_progress};
+use crate::state::todo_view::todo_progress;
 use crate::state::{AppStore, PendingAction, origin_control};
 use crate::theme::{RADIUS_PILL, ThemeTokens, color_mix_srgb};
 
@@ -238,7 +237,7 @@ pub(super) fn background_tasks_section<S: 'static>(
             session_id: session_id.to_owned(),
             task_id: task.task_id.clone(),
         });
-        let err = store.action_errors.get(&origin);
+        let err = store.pending.action_errors.get(&origin);
         let (tid_t, tid_s, tid_h, act_t, act_s, act_h) = (
             task.task_id.clone(),
             task.task_id.clone(),
@@ -346,7 +345,7 @@ pub(super) fn background_tasks_section<S: 'static>(
             );
         }
         let expanded_body = if expanded {
-            let plain = plain_command_output(&task.output);
+            let plain = &task.output;
             let (out_text, out_copy) = if plain.is_empty() {
                 (format!("$ {}", task.command), task.command.clone())
             } else {

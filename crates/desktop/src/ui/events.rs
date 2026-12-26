@@ -22,7 +22,7 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
             app.bridge = Some(bridge);
         }
         Err(err) => {
-            app.store.bootstrap_load = LoadStatus::Error(err.clone());
+            app.store.pending.bootstrap_load = LoadStatus::Error(err.clone());
             app.startup_error = Some(err);
         }
     }
@@ -43,14 +43,14 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     }
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
-        app.store.settings_modal_open = true;
+        app.store.ui.settings_modal_open = true;
         app.settings.nav_slider.snap(app.settings.active_section.index() as f32 * 34.0);
         app.settings.modal_enter.snap_settled();
         app.settings.pane_enter.snap_settled();
         app.settings.sync_from_store(&app.store);
     }
     if let Some(open) = app.pending_scene_rail_open.take() {
-        app.store.prefs.background_open = open;
+        app.store.backend.prefs.background_open = open;
         app.right_rail.snap_open(open);
     }
 }
@@ -63,6 +63,7 @@ fn update_conversation_scroll(app: &mut DesktopApp, tx: &mut Tx, now: Instant) {
     if app.conversation.pending_restore.is_some()
         && app
             .store
+            .backend
             .sync
             .session
             .as_ref()
@@ -179,9 +180,9 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     update_conversation_scroll(app, tx, now);
     // A newly opened changes tab may still be waiting for its file list.
     if let Some(crate::state::workspace::FileTab::Changes { cwd, focus_path, .. }) =
-        app.store.file_tabs.active_tab_mut()
+        app.store.backend.file_tabs.active_tab_mut()
         && focus_path.is_some()
-        && app.store.workspace_changes.latest_changed_files(cwd).is_some()
+        && app.store.backend.workspace_changes.latest_changed_files(cwd).is_some()
         && let Some(path) = focus_path.take()
     {
         tx.scroll_center(format!("diff-file-{path}"));
@@ -200,12 +201,12 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
     let mut animating = false;
     if app.model_picker.is_visible() {
-        let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
+        let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
         if app.model_picker.open {
             dispatch::sync_picker_effort(app, false);
         }
         let sel = app.store.model_selection();
-        let catalog = app.store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        let catalog = app.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
         let cur = crate::state::models::selected_model(catalog, sel.as_ref());
         let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
         if app.model_picker.open && std::mem::take(&mut app.model_picker.pending_scroll_selected) {
@@ -235,7 +236,8 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     app.annotations.copied_selection.arm_if_unset(clock_sec, 1.2);
     app.annotations.flash_annotation_id.arm_if_unset(clock_sec, 1.5);
 
-    let file_panel_open = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+    let file_panel_open =
+        !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
     app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
     animating |= app.conversation.tick(&app.store, dt as f32, rm);
@@ -245,24 +247,36 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         app.right_rail.todo_auto_fold_at = Some(clock_sec + 0.30);
     }
     let composer_busy = matches!(
-        crate::state::sync::selected_session_phase(&app.store.sync, app.store.active_session_id()),
+        crate::state::sync::selected_session_phase(&app.store.backend.sync, app.store.active_session_id()),
         protocol::SessionPhase::Compacting | protocol::SessionPhase::Stopping
     );
     animating |= app.composer.tick_capsule(dt, rm);
     animating |= app.composer.tick_busy(dt, composer_busy, rm);
-    animating |= app.sidebar.tick(dt, app.store.prefs.sidebar_collapsed, app.store.prefs.sidebar_width, rm);
-    let sidebar_visible = !app.store.prefs.sidebar_collapsed || app.sidebar.is_animating();
+    animating |= app.sidebar.tick(
+        dt,
+        app.store.backend.prefs.sidebar_collapsed,
+        app.store.backend.prefs.sidebar_width,
+        rm,
+    );
+    let sidebar_visible = !app.store.backend.prefs.sidebar_collapsed || app.sidebar.is_animating();
     let any_running_session = sidebar_visible
-        && app.store.sync.live_sessions.values().any(|l| l.phase != protocol::SessionPhase::Idle);
+        && app
+            .store
+            .backend
+            .sync
+            .live_sessions
+            .values()
+            .any(|l| l.phase != protocol::SessionPhase::Idle);
     animating |= app.sidebar.tick_effects(dt, any_running_session, rm);
-    let header_running =
-        crate::state::sync::running_task_count(&app.store.sync.live_sessions, app.store.active_session_id())
-            > 0;
+    let header_running = crate::state::sync::running_task_count(
+        &app.store.backend.sync.live_sessions,
+        app.store.active_session_id(),
+    ) > 0;
     animating |= app.header.tick(dt, header_running, rm);
     animating |= app.file_panel.tick(dt, file_panel_open, rm);
-    animating |= app.settings.tick(dt, app.store.settings_modal_open, rm);
+    animating |= app.settings.tick(dt, app.store.ui.settings_modal_open, rm);
     animating |= app.diagram_viewer.tick(dt);
-    let newest_toast = app.store.toasts.last().map_or(0, |t| t.id);
+    let newest_toast = app.store.ui.toasts.last().map_or(0, |t| t.id);
     if newest_toast != app.last_toast_id {
         app.last_toast_id = newest_toast;
         if newest_toast != 0 {
@@ -280,17 +294,19 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     if app.search_due.is_some_and(|due| clock_sec >= due) {
         app.search_due = None;
         if let Some(bridge) = app.bridge.as_ref() {
-            bridge.search_sessions(app.store.search_query.clone(), None);
+            bridge.search_sessions(app.store.backend.search_query.clone(), None);
         }
     }
 
-    let mcp_connecting =
-        app.store.settings_modal_open && app.settings.active_section == settings::SettingsSection::Mcp && {
+    let mcp_connecting = app.store.ui.settings_modal_open
+        && app.settings.active_section == settings::SettingsSection::Mcp
+        && {
             let ws_key = app.store.active_workspace().map(crate::state::workspace::workspace_key);
             app.store
+                .backend
                 .mcp_servers
                 .get(&ws_key)
-                .or_else(|| app.store.mcp_servers.get(&None))
+                .or_else(|| app.store.backend.mcp_servers.get(&None))
                 .is_some_and(|list| list.iter().any(|s| s.connection == McpConnectionState::Connecting))
         };
     if mcp_connecting {
@@ -308,6 +324,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     let has_sessions = sidebar_visible
         && app
             .store
+            .backend
             .sync
             .bootstrap
             .as_ref()
@@ -390,7 +407,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             dispatch::handle_composer(app, super::composer::ComposerAction::CloseCapsulePopover);
             return true;
         }
-        if app.store.settings_modal_open {
+        if app.store.ui.settings_modal_open {
             dispatch::handle_settings(app, settings::SettingsAction::Close);
             return true;
         }
@@ -401,9 +418,10 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.right_rail.compact_confirming = false;
             return true;
         }
-        let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+        let file_panel_visible =
+            !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
         if file_panel_visible {
-            app.store.file_panel_hidden = true;
+            app.store.backend.file_panel_hidden = true;
             return true;
         }
     }
@@ -449,8 +467,8 @@ pub fn on_window_event(app: &mut DesktopApp, ev: &WindowEvent, _tx: &mut Tx) -> 
 }
 
 fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
-    let active_changes_cwd = (!app.store.file_panel_hidden)
-        .then(|| app.store.file_tabs.active_tab())
+    let active_changes_cwd = (!app.store.backend.file_panel_hidden)
+        .then(|| app.store.backend.file_tabs.active_tab())
         .flatten()
         .and_then(|tab| match tab {
             crate::state::workspace::FileTab::Changes { cwd, .. } => Some(cwd.clone()),
@@ -474,11 +492,11 @@ fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
     );
     if app.is_window_minimized() {
         if app.images.evict_needs_reload(&mut app.composer, &mut app.image_lightbox)
-            || !app.store.reload_image_queue.is_empty()
+            || !app.store.ui.reload_image_queue.is_empty()
         {
             app.images_deferred_while_minimized = true;
         }
-        app.store.reload_image_queue.clear();
+        app.store.ui.reload_image_queue.clear();
     }
     if !app.may_have_math() && !app.math_resting {
         app.math.rest();
@@ -491,7 +509,7 @@ fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
 
 pub fn on_active_trim(app: &mut DesktopApp, _tx: &mut Tx) -> bool {
     let active_draft = app.store.draft_key().map(str::to_owned);
-    app.store.drafts.evict_clean_inactive(active_draft.as_deref());
+    app.store.backend.drafts.evict_clean_inactive(active_draft.as_deref());
     false
 }
 

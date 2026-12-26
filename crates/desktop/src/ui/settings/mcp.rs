@@ -22,8 +22,8 @@ pub(crate) fn mcp_section_view<S: 'static>(
 ) -> El {
     let servers = store
         .active_workspace()
-        .and_then(|r| store.mcp_servers.get(&Some(workspace_key(r))))
-        .or_else(|| store.mcp_servers.get(&None))
+        .and_then(|r| store.backend.mcp_servers.get(&Some(workspace_key(r))))
+        .or_else(|| store.backend.mcp_servers.get(&None))
         .map_or(&[][..], Vec::as_slice);
     let mut rows = Vec::new();
     for state in servers {

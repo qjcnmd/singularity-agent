@@ -34,10 +34,13 @@ pub(super) fn render_timeline_row<S: 'static>(
         }
         TimelineItem::TurnChanges { edits } => {
             let ws_key = workspace_key(ctx.cwd);
-            let has_git =
-                store.workspace_changes.latest_changed_files(ctx.cwd).is_some_and(|l| !l.is_empty());
-            let visible = !store.file_panel_hidden
-                && store.file_tabs.active_tab().is_some_and(
+            let has_git = store
+                .backend
+                .workspace_changes
+                .latest_changed_files(ctx.cwd)
+                .is_some_and(|l| !l.is_empty());
+            let visible = !store.backend.file_panel_hidden
+                && store.backend.file_tabs.active_tab().is_some_and(
                     |t| matches!(t, FileTab::Changes { cwd: tc, .. } if workspace_key(tc) == ws_key),
                 );
             let (cb_c, cb_f, hk, cb_h) = (

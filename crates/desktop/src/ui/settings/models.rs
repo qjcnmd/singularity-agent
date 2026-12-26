@@ -31,10 +31,10 @@ pub(crate) fn models_section_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
-    let catalog = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && providers.is_empty());
-    let busy = store.pending_actions.iter().any(|action| {
+    let busy = store.pending.pending_actions.iter().any(|action| {
         matches!(
             action,
             crate::state::PendingAction::SaveProvider(_) | crate::state::PendingAction::RemoveProvider(_)
@@ -190,7 +190,7 @@ pub(super) fn provider_editor_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let busy = provider_is_busy(store, form.active_id());
-    let save_err = store.action_errors.get(&origin_save_provider(form.active_id()));
+    let save_err = store.pending.action_errors.get(&origin_save_provider(form.active_id()));
     let (l_id, l_url, l_name, l_key) = (on_ui.clone(), on_ui.clone(), on_ui.clone(), on_ui);
     let mut box_el = col().w_full().px(18.0).pt(4.0).pb(18.0).gap(12.0);
     if form.is_new {

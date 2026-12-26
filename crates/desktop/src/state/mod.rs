@@ -8,9 +8,10 @@ pub mod execution;
 pub mod models;
 pub mod pending;
 pub mod prefs;
+mod store_parts;
 pub mod sync;
 pub mod timeline;
-pub mod todos;
+pub mod todo_view;
 pub mod tool_catalog;
 pub mod workspace;
 
@@ -22,9 +23,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use protocol::{
-    ContextModule, HistoryItem, McpServerState, ModelSelection, SessionPhase, SessionReadResult,
-    SessionSearchHit, StreamEnvelope, StreamEvent, TextDocument, ThreadSummary, TurnEvent,
-    UserQuestionAnswer, VisibleBackgroundTask, Workspace,
+    ContextModule, HistoryItem, ModelSelection, SessionPhase, SessionReadResult, StreamEnvelope, StreamEvent,
+    ThreadSummary, TurnEvent, UserQuestionAnswer, VisibleBackgroundTask, Workspace,
 };
 
 use crate::bridge::Bridge;
@@ -33,16 +33,17 @@ use copy::{
     ANSWER_QUESTION_FIRST, BOOTSTRAP_FAILED, BOOTSTRAP_LOADING, SELECT_MODEL_FIRST, SELECT_WORKSPACE_FIRST,
     SESSION_LOAD_FAILED, SESSION_LOADING, STOPPING_LABEL, SUBMITTING_LABEL,
 };
-use drafts::{Draft, DraftStore, SkillCandidateCache};
+use drafts::Draft;
 use events::dispatch_draft_write;
 use models::selected_model;
-use prefs::{PersistedView, PrefsDebouncer};
+use prefs::PersistedView;
 use sync::{
-    CoalesceAction, PendingTextDelta, SyncState, accept_session_read, coalesce_text_delta,
-    prune_stale_selection, reduce_stream, reduce_unread_phases, reduce_unread_single, reset_baseline,
-    selected_session_phase,
+    CoalesceAction, accept_session_read, coalesce_text_delta, prune_stale_selection, reduce_stream,
+    reduce_unread_phases, reduce_unread_single, reset_baseline, selected_session_phase,
 };
-use workspace::{FileTabState, WorkspaceChangesCache, workspace_key};
+use workspace::workspace_key;
+
+use store_parts::{BackendMirror, PendingRequests, UiViewState};
 
 pub use annotations::AnnotationJumpTarget;
 pub use pending::{
@@ -103,152 +104,51 @@ pub struct SubmissionState {
     pub blocked_reason: Option<&'static str>,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat independent UI/sync flags on store root"
-)]
 pub struct AppStore {
-    pub prefs: PersistedView,
-    pub sync: SyncState,
-    pub drafts: DraftStore,
-    pub question_drafts: BTreeMap<String, QuestionDraft>,
-    pub bootstrap_load: LoadStatus,
-    pub session_load: LoadStatus,
-    pub unread_sessions: BTreeSet<String>,
-    pub pending_actions: BTreeSet<PendingAction>,
-    pub action_errors: BTreeMap<String, String>,
-    pub settings_modal_open: bool,
-    pub file_tabs: FileTabState,
-    pub file_panel_hidden: bool,
-    pub workspace_changes: WorkspaceChangesCache,
-    pub failed_file_tabs: BTreeMap<(String, String), String>,
-    pub context_preview: BTreeMap<String, Vec<ContextModule>>,
-    pub context_preview_errors: BTreeMap<String, String>,
-    pub subagent_options: Option<protocol::SubagentOptions>,
-    pub subagent_draft: Option<protocol::SubagentSettings>,
-    pub subagent_settings_busy: bool,
-    pub subagent_settings_error: Option<String>,
-    pub mcp_servers: BTreeMap<Option<String>, Vec<McpServerState>>,
-    pub skills: SkillCandidateCache,
-    pub skills_errors: BTreeMap<String, String>,
-    pub instructions: BTreeMap<Option<String>, TextDocument>,
-    pub instructions_errors: BTreeMap<Option<String>, String>,
-    pub settings_completions: Vec<SettingsCompletion>,
-    pub rewind_completions: Vec<RewindCompletion>,
-    pub restore_draft_seq: u64,
-    pub discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
-    pub search_results: Option<Vec<SessionSearchHit>>,
-    pub search_query: String,
-    pub open_documents: BTreeMap<(String, String), TextDocument>,
-    pub decoded_image_queue: Vec<DecodedImageEvent>,
-    pub reload_image_queue: Vec<crate::bridge::ImageDecodeKey>,
-    pub changes_version_by_ws: BTreeMap<String, String>,
-    pub toasts: Vec<ToastMessage>,
-    next_toast_id: u64,
-    cached_timeline: Vec<TimelineRow>,
-    timeline_summary: OnceLock<timeline::TimelineSummary>,
-    timeline_revision: u64,
-    timeline_changed_from: usize,
-    queued_frames: Vec<StreamEnvelope>,
-    pending_delta: Option<PendingTextDelta>,
-    prefs_debouncer: PrefsDebouncer,
-    viewport_width: f32,
-    system_dark: bool,
-    resyncing: bool,
-    focus_seq: u64,
-    selection_request: u64,
-    latest_read_id: Option<u64>,
-    in_flight_submits: BTreeMap<String, (String, Draft)>,
-    rpc_seq: u64,
-    pub(crate) context_preview_req_seq: BTreeMap<String, u64>,
-    discover_models_req_seq: u64,
-    instructions_save_req_seq: BTreeMap<Option<String>, u64>,
-    recently_removed_ws_sessions: BTreeMap<String, Vec<String>>,
+    pub(crate) backend: BackendMirror,
+    pub(crate) ui: UiViewState,
+    pub(crate) pending: PendingRequests,
 }
 
 impl AppStore {
     pub fn selection_request(&self) -> u64 {
-        self.selection_request
+        self.pending.selection_request
     }
 
     pub fn viewport_width(&self) -> f32 {
-        self.viewport_width
+        self.ui.viewport_width
     }
 
     pub fn set_viewport_width(&mut self, width: f32) {
         if width.is_finite() && width > 0.0 {
-            self.viewport_width = width;
+            self.ui.viewport_width = width;
         }
     }
 
     pub fn new(system_dark: bool, viewport_width: f32) -> Self {
         Self {
-            prefs: PersistedView::load(None, system_dark, viewport_width),
-            sync: SyncState::default(),
-            drafts: DraftStore::default(),
-            question_drafts: BTreeMap::new(),
-            bootstrap_load: LoadStatus::Loading,
-            session_load: LoadStatus::Idle,
-            unread_sessions: BTreeSet::new(),
-            pending_actions: BTreeSet::new(),
-            action_errors: BTreeMap::new(),
-            settings_modal_open: false,
-            file_tabs: FileTabState::default(),
-            file_panel_hidden: false,
-            workspace_changes: WorkspaceChangesCache::default(),
-            failed_file_tabs: BTreeMap::new(),
-            context_preview: BTreeMap::new(),
-            context_preview_errors: BTreeMap::new(),
-            subagent_options: None,
-            subagent_draft: None,
-            subagent_settings_busy: false,
-            subagent_settings_error: None,
-            mcp_servers: BTreeMap::new(),
-            skills: SkillCandidateCache::default(),
-            skills_errors: BTreeMap::new(),
-            instructions: BTreeMap::new(),
-            instructions_errors: BTreeMap::new(),
-            settings_completions: Vec::new(),
-            rewind_completions: Vec::new(),
-            restore_draft_seq: 0,
-            discovered_models_result: None,
-            search_results: None,
-            search_query: String::new(),
-            open_documents: BTreeMap::new(),
-            decoded_image_queue: Vec::new(),
-            reload_image_queue: Vec::new(),
-            changes_version_by_ws: BTreeMap::new(),
-            toasts: Vec::new(),
-            next_toast_id: 1,
-            cached_timeline: Vec::new(),
-            timeline_summary: OnceLock::new(),
-            timeline_revision: 0,
-            timeline_changed_from: 0,
-            queued_frames: Vec::new(),
-            pending_delta: None,
-            prefs_debouncer: PrefsDebouncer::default(),
-            viewport_width,
-            system_dark,
-            resyncing: false,
-            focus_seq: 0,
-            selection_request: 0,
-            latest_read_id: None,
-            in_flight_submits: BTreeMap::new(),
-            rpc_seq: 0,
-            context_preview_req_seq: BTreeMap::new(),
-            discover_models_req_seq: 0,
-            instructions_save_req_seq: BTreeMap::new(),
-            recently_removed_ws_sessions: BTreeMap::new(),
+            backend: BackendMirror::new(system_dark, viewport_width),
+            ui: UiViewState::new(system_dark, viewport_width),
+            pending: PendingRequests::new(),
         }
     }
 
+    pub fn set_background_open(&mut self, open: bool) {
+        self.backend.prefs.background_open = open;
+    }
+
+    pub fn open_settings(&mut self) {
+        self.ui.settings_modal_open = true;
+    }
+
     pub fn workspaces(&self) -> &[Workspace] {
-        self.sync.bootstrap.as_ref().map_or(&[], |b| b.workspaces.as_slice())
+        self.backend.sync.bootstrap.as_ref().map_or(&[], |b| b.workspaces.as_slice())
     }
 
     pub fn sessions_for_workspace(&self, root: &str) -> &[ThreadSummary] {
         let key = workspace_key(root);
-        self.sync
+        self.backend
+            .sync
             .bootstrap
             .as_ref()
             .and_then(|b| b.sessions_by_workspace.get(&key))
@@ -256,25 +156,28 @@ impl AppStore {
     }
 
     pub fn active_workspace(&self) -> Option<&str> {
-        self.prefs.selected_workspace_root.as_deref()
+        self.backend.prefs.selected_workspace_root.as_deref()
     }
 
     pub fn active_session_id(&self) -> Option<&str> {
-        self.prefs.selected_session_id.as_deref()
+        self.backend.prefs.selected_session_id.as_deref()
     }
 
     pub fn active_background_tasks(&self) -> &[VisibleBackgroundTask] {
-        sync::session_background_tasks(&self.sync.live_sessions, self.prefs.selected_session_id.as_deref())
+        sync::session_background_tasks(
+            &self.backend.sync.live_sessions,
+            self.backend.prefs.selected_session_id.as_deref(),
+        )
     }
 
     pub fn active_context_modules(&self) -> &[ContextModule] {
-        if let Some(session) = self.sync.session.as_ref()
+        if let Some(session) = self.backend.sync.session.as_ref()
             && let execution::SessionContext::Loaded(ctx) = &session.context
         {
             return ctx;
         }
-        if let Some(ws) = self.prefs.selected_workspace_root.as_deref()
-            && let Some(preview) = self.context_preview.get(&workspace_key(ws))
+        if let Some(ws) = self.backend.prefs.selected_workspace_root.as_deref()
+            && let Some(preview) = self.backend.context_preview.get(&workspace_key(ws))
         {
             return preview.as_slice();
         }
@@ -282,33 +185,34 @@ impl AppStore {
     }
 
     pub fn active_timeline(&self) -> &[TimelineRow] {
-        &self.cached_timeline
+        &self.ui.cached_timeline
     }
 
     pub fn timeline_revision(&self) -> u64 {
-        self.timeline_revision
+        self.ui.timeline_revision
     }
 
     pub(crate) fn changed_timeline_rows(&self, previous: Option<u64>) -> &[TimelineRow] {
-        if previous == Some(self.timeline_revision.wrapping_sub(1)) {
-            &self.cached_timeline[self.timeline_changed_from..]
+        if previous == Some(self.ui.timeline_revision.wrapping_sub(1)) {
+            &self.ui.cached_timeline[self.ui.timeline_changed_from..]
         } else {
             self.active_timeline()
         }
     }
 
     fn mark_timeline_changed(&mut self, start: usize) {
-        self.timeline_summary.take();
+        self.ui.timeline_summary.take();
         self.mark_rows_changed(start);
     }
 
     fn mark_rows_changed(&mut self, start: usize) {
-        self.timeline_changed_from = start;
-        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.ui.timeline_changed_from = start;
+        self.ui.timeline_revision = self.ui.timeline_revision.wrapping_add(1);
     }
 
     pub(super) fn refresh_timeline_cache(&mut self) {
-        self.cached_timeline = self
+        self.ui.cached_timeline = self
+            .backend
             .sync
             .session
             .as_ref()
@@ -317,8 +221,8 @@ impl AppStore {
     }
 
     pub(super) fn clear_timeline_cache(&mut self) {
-        if !self.cached_timeline.is_empty() {
-            self.cached_timeline.clear();
+        if !self.ui.cached_timeline.is_empty() {
+            self.ui.cached_timeline.clear();
             self.mark_timeline_changed(0);
         }
     }
@@ -328,23 +232,25 @@ impl AppStore {
     }
 
     pub fn draft_key(&self) -> Option<&str> {
-        self.prefs
+        self.backend
+            .prefs
             .selected_session_id
             .as_deref()
-            .or_else(|| self.prefs.selected_workspace_root.as_ref().map(|_| "new-task"))
+            .or_else(|| self.backend.prefs.selected_workspace_root.as_ref().map(|_| "new-task"))
     }
 
     pub(crate) fn ready_draft_key(&self) -> Option<&str> {
-        self.draft_key().filter(|key| self.drafts.is_ready(key))
+        self.draft_key().filter(|key| self.backend.drafts.is_ready(key))
     }
 
     pub fn input_draft(&self) -> &Draft {
-        self.draft_key().map_or_else(|| self.drafts.get(""), |key| self.drafts.get(key))
+        self.draft_key()
+            .map_or_else(|| self.backend.drafts.get(""), |key| self.backend.drafts.get(key))
     }
 
     pub fn model_selection(&self) -> Option<ModelSelection> {
-        if self.prefs.selected_session_id.is_some()
-            && let Some(session) = self.sync.session.as_ref()
+        if self.backend.prefs.selected_session_id.is_some()
+            && let Some(session) = self.backend.sync.session.as_ref()
         {
             return Some(
                 session
@@ -354,8 +260,8 @@ impl AppStore {
                     .unwrap_or_else(|| session.runtime.selection.clone()),
             );
         }
-        let catalog = self.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
-        if let Some(last) = self.prefs.last_model_selection.as_ref()
+        let catalog = self.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        if let Some(last) = self.backend.prefs.last_model_selection.as_ref()
             && (catalog.is_none() || selected_model(catalog, Some(last)).is_some())
         {
             return Some(last.clone());
@@ -364,42 +270,43 @@ impl AppStore {
     }
 
     pub fn model_available(&self) -> bool {
-        let catalog = self.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        let catalog = self.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
         let selection = self.model_selection();
         selected_model(catalog, selection.as_ref()).is_some()
     }
 
     pub fn is_dark(&self) -> bool {
-        self.prefs.theme.is_dark(self.system_dark)
+        self.backend.prefs.theme.is_dark(self.ui.system_dark)
     }
 
     pub fn submission_state(&self) -> SubmissionState {
         let draft = self.input_draft();
-        let phase = selected_session_phase(&self.sync, self.prefs.selected_session_id.as_deref());
+        let phase =
+            selected_session_phase(&self.backend.sync, self.backend.prefs.selected_session_id.as_deref());
         let active = matches!(phase, SessionPhase::Running | SessionPhase::Compacting);
         let submit_pending =
             self.is_pending(&PendingAction::SubmitSession(self.active_session_id().map(str::to_owned)));
         let aborting = self.is_aborting_session(self.active_session_id());
 
-        let blocked_reason = if self.prefs.selected_workspace_root.is_none() {
+        let blocked_reason = if self.backend.prefs.selected_workspace_root.is_none() {
             Some(SELECT_WORKSPACE_FIRST)
-        } else if !matches!(self.bootstrap_load, LoadStatus::Idle) {
-            Some(if self.bootstrap_load.is_error() {
+        } else if !matches!(self.pending.bootstrap_load, LoadStatus::Idle) {
+            Some(if self.pending.bootstrap_load.is_error() {
                 BOOTSTRAP_FAILED
             } else {
                 BOOTSTRAP_LOADING
             })
-        } else if self.session_load.is_loading()
-            || (self.prefs.selected_session_id.is_some()
-                && self.sync.session.is_none()
-                && !self.session_load.is_error())
+        } else if self.pending.session_load.is_loading()
+            || (self.backend.prefs.selected_session_id.is_some()
+                && self.backend.sync.session.is_none()
+                && !self.pending.session_load.is_error())
         {
             Some(SESSION_LOADING)
-        } else if self.prefs.selected_session_id.is_some() && self.sync.session.is_none() {
+        } else if self.backend.prefs.selected_session_id.is_some() && self.backend.sync.session.is_none() {
             Some(SESSION_LOAD_FAILED)
         } else if phase == SessionPhase::Stopping || aborting {
             Some(STOPPING_LABEL)
-        } else if self.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some()) {
+        } else if self.backend.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some()) {
             Some(ANSWER_QUESTION_FIRST)
         } else if submit_pending {
             Some(SUBMITTING_LABEL)
@@ -416,14 +323,14 @@ impl AppStore {
     }
 
     pub fn resync(&mut self, bridge: &Bridge) {
-        if self.resyncing {
+        if self.pending.resyncing {
             return;
         }
-        self.queued_frames.clear();
-        self.pending_delta = None;
-        self.latest_read_id = None;
-        self.bootstrap_load = LoadStatus::Loading;
-        self.resyncing = true;
+        self.ui.queued_frames.clear();
+        self.ui.pending_delta = None;
+        self.pending.latest_read_id = None;
+        self.pending.bootstrap_load = LoadStatus::Loading;
+        self.pending.resyncing = true;
         bridge.bootstrap();
     }
 
@@ -435,30 +342,35 @@ impl AppStore {
         changed |= self.flush_pending_delta();
         self.sync_subagent_detail(bridge);
         // Persistence alone does not change the view or require another data sync.
-        for write in self.drafts.take_due(now) {
+        for write in self.backend.drafts.take_due(now) {
             dispatch_draft_write(bridge, write);
         }
-        if self.prefs_debouncer.poll_due(now) {
+        if self.ui.prefs_debouncer.poll_due(now) {
             self.save_prefs_now(bridge);
         }
         changed
     }
 
     pub fn next_persistence_deadline(&self) -> Option<Instant> {
-        self.drafts.next_save().into_iter().chain(self.prefs_debouncer.deadline()).min()
+        self.backend
+            .drafts
+            .next_save()
+            .into_iter()
+            .chain(self.ui.prefs_debouncer.deadline())
+            .min()
     }
 
     pub fn flush_all_persistence(&mut self, bridge: &Bridge) {
-        for write in self.drafts.flush_all() {
+        for write in self.backend.drafts.flush_all() {
             dispatch_draft_write(bridge, write);
         }
-        if self.prefs_debouncer.cancel() {
+        if self.ui.prefs_debouncer.cancel() {
             self.save_prefs_now(bridge);
         }
     }
 
     pub fn flush_pending_delta(&mut self) -> bool {
-        let Some(delta) = self.pending_delta.take() else {
+        let Some(delta) = self.ui.pending_delta.take() else {
             return false;
         };
         self.reduce_and_prune(delta.into_envelope());
@@ -466,15 +378,15 @@ impl AppStore {
     }
 
     pub fn apply_stream_frame(&mut self, frame: StreamEnvelope) -> bool {
-        if self.bootstrap_load.is_error() {
+        if self.pending.bootstrap_load.is_error() {
             return false;
         }
-        if self.resyncing
-            || self.latest_read_id.is_some()
+        if self.pending.resyncing
+            || self.pending.latest_read_id.is_some()
             || self.is_buffering_selected_session()
-            || (!matches!(frame.event, StreamEvent::Ready) && self.sync.bootstrap.is_none())
+            || (!matches!(frame.event, StreamEvent::Ready) && self.backend.sync.bootstrap.is_none())
         {
-            self.queued_frames.push(frame);
+            self.ui.queued_frames.push(frame);
             return false;
         }
         self.apply_stream_frame_now(frame)
@@ -488,8 +400,8 @@ impl AppStore {
             && let TurnEvent::TextDelta { ref item_id, thinking, ref delta } = payload.event
         {
             let (action, leftover) = coalesce_text_delta(
-                &self.sync,
-                self.pending_delta.take(),
+                &self.backend.sync,
+                self.ui.pending_delta.take(),
                 revision,
                 session_id,
                 payload.turn_id.as_deref(),
@@ -500,33 +412,33 @@ impl AppStore {
             );
             match action {
                 CoalesceAction::Drop => {
-                    self.pending_delta = leftover;
+                    self.ui.pending_delta = leftover;
                     return false;
                 }
                 CoalesceAction::Merge(merged) => {
-                    self.pending_delta = Some(merged);
+                    self.ui.pending_delta = Some(merged);
                     return false;
                 }
                 CoalesceAction::Replace(next) => {
                     if let Some(prev) = leftover {
                         self.reduce_and_prune(prev.into_envelope());
                     }
-                    self.pending_delta = Some(next);
+                    self.ui.pending_delta = Some(next);
                     return true;
                 }
-                CoalesceAction::Passthrough => self.pending_delta = leftover,
+                CoalesceAction::Passthrough => self.ui.pending_delta = leftover,
             }
         }
         self.flush_pending_delta();
         if matches!(frame.event, StreamEvent::Ready) {
-            return self.sync.bootstrap.is_none() || frame.revision > self.sync.revision;
+            return self.backend.sync.bootstrap.is_none() || frame.revision > self.backend.sync.revision;
         }
         self.reduce_and_prune(frame)
     }
 
     fn reduce_and_prune(&mut self, frame: StreamEnvelope) -> bool {
         if let StreamEvent::AppChanged { ref payload } = frame.event
-            && let Some(prev) = self.sync.bootstrap.as_ref()
+            && let Some(prev) = self.backend.sync.bootstrap.as_ref()
         {
             let next_keys: BTreeSet<String> =
                 payload.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
@@ -543,29 +455,30 @@ impl AppStore {
         let preparing = matches!(&frame.event, StreamEvent::TurnEvent { payload, .. }
             if matches!(payload.event, TurnEvent::ToolPreparing(_)));
         let tail = self
+            .backend
             .sync
             .session
             .as_ref()
-            .and_then(|session| timeline::continuing_item(&mut self.cached_timeline, session, &frame));
+            .and_then(|session| timeline::continuing_item(&mut self.ui.cached_timeline, session, &frame));
         let users = if tail.is_none() {
-            self.sync.session.as_ref().and_then(|s| timeline::tail_user_count(s, &frame))
+            self.backend.sync.session.as_ref().and_then(|s| timeline::tail_user_count(s, &frame))
         } else {
             None
         };
-        let outcome = reduce_stream(&mut self.sync, frame);
+        let outcome = reduce_stream(&mut self.backend.sync, frame);
         if outcome.timeline_dirty
             && let Some(cached) = tail
-            && let Some(session) = &self.sync.session
+            && let Some(session) = &self.backend.sync.session
             && session.runtime.failure.is_none()
             && let Some(current) = session.facts.last().and_then(|turn| turn.items.last())
         {
             match (cached, current) {
                 (HistoryItem::Message { text, .. }, HistoryItem::Message { text: source, .. }) => {
                     text.push_str(&source[text.len()..]);
-                    if self.timeline_summary.get().is_some_and(|s| !s.has_math)
+                    if self.ui.timeline_summary.get().is_some_and(|s| !s.has_math)
                         && rune_kit::math::may_have_math(source)
                     {
-                        self.timeline_summary.take();
+                        self.ui.timeline_summary.take();
                     }
                 }
                 (HistoryItem::Thinking { text, .. }, HistoryItem::Thinking { text: source, .. }) => {
@@ -578,21 +491,21 @@ impl AppStore {
             }
             // Different background tasks may be running even when their count is unchanged.
             if !self.active_background_tasks().is_empty() {
-                self.mark_rows_changed(self.cached_timeline.len());
+                self.mark_rows_changed(self.ui.cached_timeline.len());
             }
         } else if preparing
             && outcome.timeline_dirty
-            && let Some(progress) = self.sync.session.as_ref().and_then(|s| s.preparing.as_ref())
+            && let Some(progress) = self.backend.sync.session.as_ref().and_then(|s| s.preparing.as_ref())
             && let Some(TimelineItem::ActivityGroup { rows }) =
-                self.cached_timeline.last_mut().map(|r| &mut r.item)
+                self.ui.cached_timeline.last_mut().map(|r| &mut r.item)
             && let Some(timeline::ActivityRowItem::Typing(Some(cached))) =
                 rows.last_mut().map(|row| &mut row.item)
         {
             cached.clone_from(progress);
         } else if outcome.timeline_dirty {
             if let Some(count) = users
-                && let Some(session) = &self.sync.session
-                && let Some(start) = timeline::rebuild_tail(&mut self.cached_timeline, session, count)
+                && let Some(session) = &self.backend.sync.session
+                && let Some(start) = timeline::rebuild_tail(&mut self.ui.cached_timeline, session, count)
             {
                 self.mark_timeline_changed(start);
             } else {
@@ -600,7 +513,7 @@ impl AppStore {
             }
         }
         if let Some(error) = outcome.bootstrap_failed {
-            self.bootstrap_load = LoadStatus::Error(error.message);
+            self.pending.bootstrap_load = LoadStatus::Error(error.message);
         }
         if let Some((session_id, item_id)) = outcome.retained_question_for {
             self.retain_question_draft(&session_id, item_id.as_deref());
@@ -608,30 +521,30 @@ impl AppStore {
         if outcome.accepted {
             if let Some((sid, prev_phase, next_phase)) = outcome.live_phase_change {
                 reduce_unread_single(
-                    &mut self.unread_sessions,
+                    &mut self.ui.unread_sessions,
                     &sid,
                     prev_phase,
                     next_phase,
-                    self.prefs.selected_session_id.as_deref(),
+                    self.backend.prefs.selected_session_id.as_deref(),
                 );
             }
             if outcome.bootstrap_changed {
                 if prune_stale_selection(
-                    &mut self.sync,
-                    &mut self.prefs.selected_workspace_root,
-                    &mut self.prefs.selected_session_id,
+                    &mut self.backend.sync,
+                    &mut self.backend.prefs.selected_workspace_root,
+                    &mut self.backend.prefs.selected_session_id,
                 ) {
-                    self.latest_read_id = None;
-                    self.selection_request += 1;
-                    self.session_load = LoadStatus::Idle;
-                    self.file_panel_hidden = true;
+                    self.pending.latest_read_id = None;
+                    self.pending.selection_request += 1;
+                    self.pending.session_load = LoadStatus::Idle;
+                    self.backend.file_panel_hidden = true;
                     self.clear_timeline_cache();
                 }
-                self.unread_sessions.retain(|id| self.sync.live_sessions.contains_key(id));
-                if let Some(bootstrap) = self.sync.bootstrap.as_ref() {
+                self.ui.unread_sessions.retain(|id| self.backend.sync.live_sessions.contains_key(id));
+                if let Some(bootstrap) = self.backend.sync.bootstrap.as_ref() {
                     let ws_set: BTreeSet<String> =
                         bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-                    self.file_tabs.retain_existing_workspaces(&ws_set);
+                    self.backend.file_tabs.retain_existing_workspaces(&ws_set);
                 }
             }
         }
@@ -648,41 +561,46 @@ impl AppStore {
         draft_keys: Vec<String>,
     ) {
         let drafts = bootstrap.drafts.take();
-        if !self.drafts.is_hydrated() {
-            self.prefs =
-                PersistedView::load(bootstrap.ui_prefs.as_ref(), self.system_dark, self.viewport_width);
-            self.drafts.hydrate_lazy(drafts.unwrap_or_default(), draft_keys);
+        if !self.backend.drafts.is_hydrated() {
+            self.backend.prefs =
+                PersistedView::load(bootstrap.ui_prefs.as_ref(), self.ui.system_dark, self.ui.viewport_width);
+            self.backend.drafts.hydrate_lazy(drafts.unwrap_or_default(), draft_keys);
         }
-        let prev_phases: BTreeMap<String, SessionPhase> =
-            self.sync.live_sessions.iter().map(|(id, live)| (id.clone(), live.phase)).collect();
-        self.sync = reset_baseline(bootstrap);
+        let prev_phases: BTreeMap<String, SessionPhase> = self
+            .backend
+            .sync
+            .live_sessions
+            .iter()
+            .map(|(id, live)| (id.clone(), live.phase))
+            .collect();
+        self.backend.sync = reset_baseline(bootstrap);
         self.clear_timeline_cache();
-        self.workspace_changes.clear(None);
-        self.skills.invalidate(None);
+        self.backend.workspace_changes.clear(None);
+        self.backend.skills.invalidate(None);
         reduce_unread_phases(
-            &mut self.unread_sessions,
+            &mut self.ui.unread_sessions,
             &prev_phases,
-            &self.sync.live_sessions,
-            self.prefs.selected_session_id.as_deref(),
+            &self.backend.sync.live_sessions,
+            self.backend.prefs.selected_session_id.as_deref(),
         );
         if prune_stale_selection(
-            &mut self.sync,
-            &mut self.prefs.selected_workspace_root,
-            &mut self.prefs.selected_session_id,
-        ) || self.prefs.selected_session_id.is_none()
+            &mut self.backend.sync,
+            &mut self.backend.prefs.selected_workspace_root,
+            &mut self.backend.prefs.selected_session_id,
+        ) || self.backend.prefs.selected_session_id.is_none()
         {
-            self.latest_read_id = None;
+            self.pending.latest_read_id = None;
         }
     }
 
     pub(super) fn apply_session_read_ok(&mut self, read: SessionReadResult) -> bool {
         let id = read.history.summary.thread_id.clone();
-        let prev_phase = self.sync.live_sessions.get(&id).map(|l| l.phase);
-        if !accept_session_read(&mut self.sync, read) {
+        let prev_phase = self.backend.sync.live_sessions.get(&id).map(|l| l.phase);
+        if !accept_session_read(&mut self.backend.sync, read) {
             return false;
         }
         self.refresh_timeline_cache();
-        let pending = self.sync.session.as_ref().map(|session| {
+        let pending = self.backend.sync.session.as_ref().map(|session| {
             (
                 session.summary.thread_id.clone(),
                 session.runtime.pending_question.as_ref().map(|q| q.item_id.clone()),
@@ -691,47 +609,39 @@ impl AppStore {
         if let Some((thread_id, item_id)) = pending {
             self.retain_question_draft(&thread_id, item_id.as_deref());
         }
-        if let Some(next_phase) = self.sync.live_sessions.get(&id).map(|l| l.phase) {
+        if let Some(next_phase) = self.backend.sync.live_sessions.get(&id).map(|l| l.phase) {
             reduce_unread_single(
-                &mut self.unread_sessions,
+                &mut self.ui.unread_sessions,
                 &id,
                 prev_phase,
                 next_phase,
-                self.prefs.selected_session_id.as_deref(),
+                self.backend.prefs.selected_session_id.as_deref(),
             );
         }
         true
     }
 
     pub(super) fn flush_queued_frames(&mut self) {
-        for frame in std::mem::take(&mut self.queued_frames) {
+        for frame in std::mem::take(&mut self.ui.queued_frames) {
             self.apply_stream_frame(frame);
         }
     }
 
     #[must_use]
     pub(crate) fn begin_pending(&mut self, action: PendingAction) -> bool {
-        if self.pending_actions.contains(&action) {
-            return false;
-        }
-        let origin = action.origin();
-        self.pending_actions.insert(action);
-        self.action_errors.remove(&origin);
-        true
+        self.pending.begin_action(action)
     }
 
     pub(super) fn finish_pending(&mut self, action: &PendingAction) {
-        self.pending_actions.remove(action);
+        self.pending.finish_action(action);
     }
 
     pub(super) fn finish_pending_origin(&mut self, action: &PendingAction) -> String {
-        let origin = action.origin();
-        self.finish_pending(action);
-        origin
+        self.pending.finish_action_origin(action)
     }
 
     pub fn is_pending(&self, action: &PendingAction) -> bool {
-        self.pending_actions.contains(action)
+        self.pending.is_pending(action)
     }
 
     pub fn is_aborting_session(&self, session_id: Option<&str>) -> bool {
@@ -743,50 +653,52 @@ impl AppStore {
     }
 
     pub(super) fn is_buffering_selected_session(&self) -> bool {
-        self.prefs.selected_session_id.as_deref().is_some_and(|sid| {
+        self.backend.prefs.selected_session_id.as_deref().is_some_and(|sid| {
             self.is_pending(&PendingAction::RewindSession(sid.to_owned()))
                 || self.is_pending(&PendingAction::SwitchBranch(sid.to_owned()))
         })
     }
 
     pub(super) fn clear_pending_delta_for(&mut self, session_id: &str) {
-        if self.pending_delta.as_ref().is_some_and(|delta| delta.session_id == session_id) {
-            self.pending_delta = None;
+        if self.ui.pending_delta.as_ref().is_some_and(|delta| delta.session_id == session_id) {
+            self.ui.pending_delta = None;
         }
     }
 
     pub fn schedule_prefs_save(&mut self, now: Instant) {
-        self.prefs_debouncer.schedule(now);
+        self.ui.prefs_debouncer.schedule(now);
     }
 
     pub(crate) fn save_prefs_now(&mut self, bridge: &Bridge) {
-        self.prefs_debouncer.cancel();
-        if !self.drafts.is_hydrated() {
+        self.ui.prefs_debouncer.cancel();
+        if !self.backend.drafts.is_hydrated() {
             return;
         }
-        bridge.save_prefs(self.prefs.to_json());
+        bridge.save_prefs(self.backend.prefs.to_json());
     }
 
     pub(super) fn next_focus_seq(&mut self) -> u64 {
-        self.focus_seq += 1;
-        self.focus_seq
+        self.ui.focus_seq += 1;
+        self.ui.focus_seq
     }
 
     pub fn trim_cold_caches(&mut self, keep_diff_ws: Option<&str>, aggressive: bool) {
         let active_draft = self.draft_key().map(str::to_owned);
-        self.drafts.evict_clean_inactive(active_draft.as_deref());
+        self.backend.drafts.evict_clean_inactive(active_draft.as_deref());
         let active_ws = self.active_workspace().map(str::to_owned);
-        self.workspace_changes.trim_cold(keep_diff_ws, active_ws.as_deref(), aggressive);
+        self.backend.workspace_changes.trim_cold(keep_diff_ws, active_ws.as_deref(), aggressive);
         if aggressive {
             let active_ws_key = active_ws.as_deref().map(workspace_key);
-            self.context_preview.retain(|k, _| active_ws_key.as_deref() == Some(k.as_str()));
-            self.instructions.retain(|k, _| k.is_none() || k.as_deref() == active_ws_key.as_deref());
-            self.skills.invalidate(None);
-            if self.queued_frames.is_empty() {
-                self.queued_frames.shrink_to_fit();
+            self.backend.context_preview.retain(|k, _| active_ws_key.as_deref() == Some(k.as_str()));
+            self.backend
+                .instructions
+                .retain(|k, _| k.is_none() || k.as_deref() == active_ws_key.as_deref());
+            self.backend.skills.invalidate(None);
+            if self.ui.queued_frames.is_empty() {
+                self.ui.queued_frames.shrink_to_fit();
             }
-            if self.decoded_image_queue.is_empty() {
-                self.decoded_image_queue.shrink_to_fit();
+            if self.ui.decoded_image_queue.is_empty() {
+                self.ui.decoded_image_queue.shrink_to_fit();
             }
         }
     }

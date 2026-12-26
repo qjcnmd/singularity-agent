@@ -151,7 +151,7 @@ pub(super) fn small_icon_btn<S: 'static>(
     small_icon_btn_color(label, ic, size, tokens.ink_soft, tokens, on_press)
 }
 pub(super) fn find_open_document<'a>(store: &'a AppStore, cwd: &str, path: &str) -> Option<&'a TextDocument> {
-    store.open_documents.get(&crate::state::workspace::workspace_doc_key(cwd, path))
+    store.backend.open_documents.get(&crate::state::workspace::workspace_doc_key(cwd, path))
 }
 
 pub fn file_panel_view<S: 'static>(
@@ -163,7 +163,7 @@ pub fn file_panel_view<S: 'static>(
     panel_width: f32,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
-    let Some(active) = store.file_tabs.active_tab() else {
+    let Some(active) = store.backend.file_tabs.active_tab() else {
         return el().key("file-panel-empty");
     };
     let mut body = col().w_full().min_w(0.0);
@@ -178,7 +178,7 @@ pub fn file_panel_view<S: 'static>(
         .py(16.0)
     } else {
         match active {
-            FileTab::Changes { cwd, .. } => match store.workspace_changes.latest_changed_files(cwd) {
+            FileTab::Changes { cwd, .. } => match store.backend.workspace_changes.latest_changed_files(cwd) {
                 None => el(),
                 Some(files) => changed_files_body(cwd, files, store, tokens, syn_theme, on_action.clone()),
             },
@@ -270,8 +270,8 @@ pub(super) fn tab_bar_view<S: 'static>(
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
     let mut tab_strip = row().w_fit().h(HEADER_HEIGHT).gap(4.0).center_y();
-    let changes_count = store.file_tabs.tabs.iter().filter(|t| t.is_changes()).count();
-    for tab in &store.file_tabs.tabs {
+    let changes_count = store.backend.file_tabs.tabs.iter().filter(|t| t.is_changes()).count();
+    for tab in &store.backend.file_tabs.tabs {
         let selected = tab.id() == active.id();
         let label = match tab {
             FileTab::Changes { cwd, title, .. } => {
@@ -281,7 +281,7 @@ pub(super) fn tab_bar_view<S: 'static>(
                 } else {
                     String::new()
                 };
-                store.workspace_changes.latest_changed_files(cwd).map_or_else(
+                store.backend.workspace_changes.latest_changed_files(cwd).map_or_else(
                     || format!("{title}{ws_suffix}"),
                     |fs| format!("{title}{ws_suffix} ({})", fs.len()),
                 )
@@ -360,7 +360,7 @@ pub(super) fn toolbar_view<S: 'static>(
     let bar = row().w_full().min_h(36.0).pl(16.0).pr(10.0).gap(8.0).center_y();
     match active {
         FileTab::Changes { cwd, .. } => {
-            let files = store.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]);
+            let files = store.backend.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]);
             let (added, deleted) =
                 (files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.deleted).sum());
             let act_r = on_action;
@@ -373,7 +373,7 @@ pub(super) fn toolbar_view<S: 'static>(
         FileTab::File { id, path, cwd, .. } => {
             let doc = find_open_document(store, cwd, path);
             let shown_path = doc.map_or(path.as_str(), |d| d.path.as_str());
-            let user_home = store.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+            let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
             let display_rel = display_path(shown_path, cwd, user_home);
             let mut actions = row().gap(2.0).center_y();
             if is_markdown(path) && doc.is_some() {
@@ -474,7 +474,7 @@ pub(super) fn changed_files_body<S: 'static>(
         .pb(24.0)
         .gap(4.0);
     for file in files {
-        let is_open = store.workspace_changes.is_expanded(cwd, &file.path);
+        let is_open = store.backend.workspace_changes.is_expanded(cwd, &file.path);
         let (name, dir) = split_path_name_dir(&file.path);
         let (pt, pp, act_t, act_p) =
             (file.path.clone(), file.path.clone(), on_action.clone(), on_action.clone());
@@ -530,7 +530,7 @@ pub(super) fn changed_files_body<S: 'static>(
                     .child(stats),
             );
         if is_open {
-            let cached = store.workspace_changes.cached_diff(cwd, &file.path);
+            let cached = store.backend.workspace_changes.cached_diff(cwd, &file.path);
             if let Some(d) = cached {
                 card = card.child(
                     col()
@@ -539,7 +539,7 @@ pub(super) fn changed_files_body<S: 'static>(
                         .min_w(0.0)
                         .child(edit_diff_view(&d.path, &d.output, None, false, tokens, syn_theme)),
                 );
-            } else if let Some(err) = store.workspace_changes.diff_error(cwd, &file.path) {
+            } else if let Some(err) = store.backend.workspace_changes.diff_error(cwd, &file.path) {
                 let (rc, rp, ra) = (cwd.to_owned(), file.path.clone(), on_action.clone());
                 card = card.child(
                     inline_error_retry_row(err, 12.0, 16.0, false, "重试", tokens, move |s: &mut S| {

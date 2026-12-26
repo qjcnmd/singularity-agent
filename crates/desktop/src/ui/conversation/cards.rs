@@ -4,15 +4,15 @@ use std::rc::Rc;
 use rune::{Color, Cursor, El, Gradient, TextEdit, TextStyle, Tx, col, el, row, text};
 
 use crate::icons;
-use crate::state::activity::{ActivityIconKind, plain_command_output};
+use crate::state::activity::ActivityIconKind;
 use crate::state::timeline::TurnFileEdit;
-use crate::state::todos::{TodoItem, TodoStatus};
 use crate::state::tool_catalog::ToolIconKind;
 use crate::state::workspace::{normalize_path, split_path_name_dir, workspace_relative_path};
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_PILL, RADIUS_SM, ThemeTokens};
 use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 pub(super) use crate::ui::primitives::txt;
 use crate::ui::primitives::{diff_counts_row, rotating_chevron};
+use protocol::{TodoItem, TodoStatus};
 
 pub(super) type StrCb<S> = Rc<dyn Fn(&mut S, String)>;
 pub(super) type OptStrCb<S> = Rc<dyn Fn(&mut S, Option<String>)>;
@@ -394,7 +394,7 @@ pub(super) fn command_output_view<S: 'static>(
     tokens: &ThemeTokens,
     on_copied: &StrCb<S>,
 ) -> El {
-    let plain = plain_command_output(output);
+    let plain = output;
     let payload = if plain.is_empty() {
         command.to_owned()
     } else {

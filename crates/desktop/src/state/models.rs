@@ -29,17 +29,8 @@ pub fn selected_model<'a>(
     selection: Option<&'a ModelSelection>,
 ) -> Option<SelectedModel<'a>> {
     let selection = selection?;
-    let provider = catalog?.providers.iter().find(|p| p.provider_id == selection.provider)?;
-    let model = provider.models.iter().find(|m| m.model_id == selection.model)?;
+    let (provider, model) = catalog?.resolve_selection(selection)?;
     let effort = selection.reasoning.as_deref();
-    if let Some(effort_id) = effort
-        && !model
-            .reasoning_variants
-            .as_deref()
-            .is_some_and(|variants| variants.iter().any(|v| v == effort_id))
-    {
-        return None;
-    }
     Some(SelectedModel { provider, model, effort })
 }
 

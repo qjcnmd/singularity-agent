@@ -5,47 +5,6 @@ use crate::state::copy::{COMPACTION_RUNNING, COMPACTION_UNFINISHED, SESSION_FAIL
 use crate::state::timeline::{ActivityRow, ActivityRowItem};
 use crate::state::tool_catalog::{ToolActivityCategory, get_tool_spec, tool_tracks_live_tasks};
 
-pub fn plain_command_output(raw: &str) -> String {
-    if !raw.contains('\x1b') {
-        return raw.to_owned();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
-        }
-    }
-    out
-}
-
 pub struct ToolDisplayView {
     pub status: ToolStatus,
     pub result: Option<ToolResult>,
@@ -115,7 +74,7 @@ pub fn tool_display(
     ToolDisplayView {
         status: live_status,
         result: Some(ToolResult {
-            output: plain_command_output(&output),
+            output,
             background_task_id: None,
             images: Vec::new(),
             read_source: None,

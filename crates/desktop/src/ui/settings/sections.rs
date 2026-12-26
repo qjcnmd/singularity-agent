@@ -210,7 +210,11 @@ pub fn settings_modal_view<S: 'static>(
     }
     if let Some(ref rm) = ui.provider_confirm_remove {
         let name = rm.display_name.as_deref().unwrap_or(&rm.provider_id);
-        let err = store.action_errors.get(&origin_remove_provider(&rm.provider_id)).map(String::as_str);
+        let err = store
+            .pending
+            .action_errors
+            .get(&origin_remove_provider(&rm.provider_id))
+            .map(String::as_str);
         let (c_act, ok_act) = (on_action.clone(), on_action.clone());
         overlay = overlay.child(confirm_dialog_view(
             "删除提供方",
@@ -276,7 +280,7 @@ fn appearance_section_view<S: 'static>(
     let theme_row = segmented_row(
         "主题",
         &[(ThemeMode::Light, "浅色"), (ThemeMode::Dark, "深色")],
-        store.prefs.theme,
+        store.backend.prefs.theme,
         tokens,
         move |s: &mut S, mode| a_th(s, SettingsAction::SetTheme(mode)),
     );
@@ -287,13 +291,13 @@ fn appearance_section_view<S: 'static>(
             (ModelPickerStyle::Day, "白天"),
             (ModelPickerStyle::Night, "星空"),
         ],
-        store.prefs.model_picker_style,
+        store.backend.prefs.model_picker_style,
         tokens,
         move |s: &mut S, style| a_sky(s, SettingsAction::SetModelPickerStyle(style)),
     );
     let mut swatches = row().gap(6.0).center_y().flex_wrap();
     for accent in AccentId::ALL {
-        let selected = store.prefs.accent_color == accent;
+        let selected = store.backend.prefs.accent_color == accent;
         let act = on_action.clone();
         let dot = el()
             .size(22.0, 22.0)
@@ -319,7 +323,7 @@ fn appearance_section_view<S: 'static>(
                 .on_press(move |s: &mut S| act(s, SettingsAction::SetAccent(accent))),
         );
     }
-    let fs = store.prefs.message_font_size;
+    let fs = store.backend.prefs.message_font_size;
     let (dec_act, inc_act, commit_act) = (on_action.clone(), on_action.clone(), on_action);
     let font_input = TextInput::new(&ui.font_size_edit)
         .label("消息字号")
@@ -349,7 +353,7 @@ fn appearance_section_view<S: 'static>(
     let steps_row = segmented_row(
         "默认执行步骤",
         &[(true, "展开"), (false, "收起")],
-        store.prefs.steps_default_expanded,
+        store.backend.prefs.steps_default_expanded,
         tokens,
         move |s: &mut S, exp| a_st(s, SettingsAction::SetStepsDefaultExpanded(exp)),
     );
@@ -378,7 +382,7 @@ fn web_search_section_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
-    let catalog = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
     let saved = catalog.map(|c| &c.web_search);
     let cred_ok = saved.is_some_and(|w| w.credential_configured);
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && c.providers.is_empty());
@@ -434,7 +438,7 @@ fn web_search_section_view<S: 'static>(
         .child(status_line)
         .child(field_col("API 地址", url_in, tokens))
         .child(field_col("API 密钥", key_row, tokens));
-    if let Some(err) = store.action_errors.get(ORIGIN_WEB_SEARCH) {
+    if let Some(err) = store.pending.action_errors.get(ORIGIN_WEB_SEARCH) {
         form = form.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let save_act = on_action.clone();

@@ -27,6 +27,7 @@ fn dummy_runtime(phase: SessionPhase) -> SessionRuntime {
         pending_question: None,
         pending_messages: Vec::new(),
         failure: None,
+        todos: Vec::new(),
     }
 }
 
@@ -363,4 +364,62 @@ fn resolve_safe_path_blocks_unsafe_windows_prefixes_and_resolves_valid_paths() {
         assert_eq!(resolve_safe_path("/repo", "src/lib.rs").expect("rel"), Path::new("/repo/src/lib.rs"));
         assert_eq!(resolve_safe_path("/repo", "/other/a.txt").expect("abs"), Path::new("/other/a.txt"));
     }
+}
+
+#[tokio::test]
+async fn desktop_bootstrap_returns_draft_keys_without_selecting_active_task() {
+    use agent::session::SessionStore;
+    use serde_json::json;
+
+    use super::app_server::AppServer;
+
+    let root = std::env::temp_dir().join(format!("singularity-bootstrap-{}", uuid::Uuid::now_v7()));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    let store = SessionStore::open(&home).expect("open session store");
+    let draft = |text: &str| json!({ "text": text, "images": [], "files": [], "annotations": [] });
+    store.save_draft("new-task", &draft("unsent new task")).expect("save new-task draft");
+    store
+        .save_draft("session-selected", &draft("unsent selected task"))
+        .expect("save session draft");
+    store
+        .save_prefs(&json!({
+            "theme": "dark",
+            "selectedSessionId": "session-selected",
+            "selectedWorkspaceRoot": "C:/demo"
+        }))
+        .expect("save prefs");
+
+    let models = std::sync::Arc::new(model::ModelConfigManager::open(home.clone()));
+    let mcp = std::sync::Arc::new(mcp::McpManager::open(home.clone()));
+    let (stream_tx, _stream_rx) = mpsc::channel(8);
+    let server = AppServer::new(store, models, mcp, home, app_core::ConfigEpoch::default(), stream_tx, true);
+    let (bootstrap, mut draft_keys) = server.bootstrap_desktop().await.expect("desktop bootstrap");
+    draft_keys.sort();
+    assert_eq!(draft_keys, vec!["new-task".to_owned(), "session-selected".to_owned()]);
+    assert_eq!(
+        bootstrap.drafts.as_ref().map(std::collections::BTreeMap::len),
+        Some(0),
+        "backend must not pick an active task or preload any draft body"
+    );
+    assert_eq!(
+        bootstrap
+            .ui_prefs
+            .as_ref()
+            .and_then(|p| p.get("selectedSessionId"))
+            .and_then(serde_json::Value::as_str),
+        Some("session-selected"),
+        "preferences are passed through as UI state, not interpreted by the backend"
+    );
+    assert_eq!(
+        server.read_draft("session-selected".into()).await.expect("lazy draft read"),
+        Some(draft("unsent selected task"))
+    );
+    assert_eq!(
+        server.read_draft("new-task".into()).await.expect("lazy new-task draft read"),
+        Some(draft("unsent new task"))
+    );
+    server.shutdown().await;
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
 }

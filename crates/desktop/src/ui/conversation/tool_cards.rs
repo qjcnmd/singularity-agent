@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::icons;
 use crate::state::activity::{has_task_action, tool_display};
 use crate::state::copy::{format_turn_duration, tool_status_text};
-use crate::state::todos::parse_todos;
+use crate::state::todo_view::todo_summary;
 use crate::state::tool_catalog::{
     QuestionPromptItem, SpecialToolOutput, ToolSpec, first_line, get_tool_spec, parse_question_answers,
     parse_question_args, tool_argument, tool_summary,
@@ -75,7 +75,7 @@ pub(super) fn tool_card_view<S: 'static>(
     hovered: bool,
     ctx: &ConvCtx<'_, S>,
 ) -> El {
-    let HistoryItem::Tool { name, status, args, result, .. } = item else {
+    let HistoryItem::Tool { name, status, args, result, todos, .. } = item else {
         return el();
     };
     let (status, result) = (*status, result.as_ref());
@@ -114,15 +114,21 @@ pub(super) fn tool_card_view<S: 'static>(
         .flatten()
         .filter(|s| !s.trim().is_empty());
     let title = spec.and_then(|s| s.title).unwrap_or(name);
-    let mut summary = file_path.map_or_else(
-        || {
-            tool_summary(name, args)
-                .or_else(|| argument.as_deref().map(first_line))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| result.map_or_else(String::new, |r| first_line(&r.output)))
-        },
-        |fp| display_path(fp, cwd, user_home),
-    );
+    let mut summary = if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Todo))
+        && let Some(list) = todos.as_ref()
+    {
+        todo_summary(list)
+    } else {
+        file_path.map_or_else(
+            || {
+                tool_summary(name, args)
+                    .or_else(|| argument.as_deref().map(first_line))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| result.map_or_else(String::new, |r| first_line(&r.output)))
+            },
+            |fp| display_path(fp, cwd, user_home),
+        )
+    };
     if spec.is_some_and(|s| s.openable_file)
         && let Some(range) = read_line_range_suffix(args, shown)
     {
@@ -260,6 +266,7 @@ pub(super) fn tool_card_view<S: 'static>(
             status,
             args,
             shown,
+            todos.as_deref(),
             file_path,
             is_bash.then_some(argument.as_deref()).flatten(),
             duration.as_deref(),
@@ -310,6 +317,7 @@ pub(super) fn render_tool_output<S: 'static>(
     status: ToolStatus,
     args: &Value,
     result: Option<&ToolResult>,
+    todos: Option<&[protocol::TodoItem]>,
     file_path: Option<&str>,
     command: Option<&str>,
     duration: Option<&str>,
@@ -326,9 +334,9 @@ pub(super) fn render_tool_output<S: 'static>(
     }
     if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Todo))
         && status != ToolStatus::Failed
-        && let Some(todos) = parse_todos(args)
+        && let Some(todos) = todos
     {
-        return todo_list_view(&todos, tokens);
+        return todo_list_view(todos, tokens);
     }
     let raw_output = result.map_or("", |r| r.output.as_str());
     if let Some(cmd) = command {

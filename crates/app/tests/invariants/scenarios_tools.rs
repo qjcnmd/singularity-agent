@@ -269,6 +269,30 @@ async fn builtin_workspace_tools_and_attachments() {
                 && item.pointer("/result/isError").and_then(Value::as_bool) == Some(false)
         });
     assert!(has_valid_todo, "persisted history must contain completed non-error todo tool call");
+    let expected_todos = json!([
+        { "content": "verify tools", "status": "in_progress" },
+        { "content": "wrap up", "status": "pending" }
+    ]);
+    assert_eq!(
+        read_before.pointer("/runtime/todos"),
+        Some(&expected_todos),
+        "session runtime must project todos from the completed todo tool result"
+    );
+    let todo_item = read_before
+        .pointer("/history/turns/0/items")
+        .and_then(Value::as_array)
+        .expect("turn 0 items")
+        .iter()
+        .find(|item| {
+            item.get("name").and_then(Value::as_str) == Some("todo")
+                && item.get("status").and_then(Value::as_str) == Some("completed")
+        })
+        .expect("completed todo tool item");
+    assert_eq!(
+        todo_item.get("todos"),
+        Some(&expected_todos),
+        "completed todo history item must carry the structured projection"
+    );
     let image_id = read_before
         .pointer("/history/turns/0/items/0/images/0/id")
         .and_then(Value::as_str)
@@ -318,6 +342,11 @@ async fn builtin_workspace_tools_and_attachments() {
     assert!(
         after_restart.to_string().contains("attached.txt"),
         "restarted backend must preserve attached file metadata"
+    );
+    assert_eq!(
+        after_restart.pointer("/runtime/todos"),
+        Some(&expected_todos),
+        "todo projection must be rebuilt from committed history after restart"
     );
     restarted.shutdown().await;
 }

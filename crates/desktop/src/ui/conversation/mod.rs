@@ -167,7 +167,7 @@ impl ConversationUi {
         animating |= self.question_enter.tick_with_reduced(dt_f64, rm);
         animating |= self.question_step_enter.tick_with_reduced(dt_f64, rm);
 
-        let active_sid = store.sync.session.as_ref().map(|s| s.summary.thread_id.as_str());
+        let active_sid = store.backend.sync.session.as_ref().map(|s| s.summary.thread_id.as_str());
         let timeline_rev = store.timeline_revision();
         let session_changed = self.seen_session_id.as_deref() != active_sid;
         let rev_changed = self.seen_timeline_revision != Some(timeline_rev);
@@ -215,10 +215,11 @@ impl ConversationUi {
                 }
             }
         }
-        if let Some(session) = store.sync.session.as_ref()
+        if let Some(session) = store.backend.sync.session.as_ref()
             && let Some(req) = session.runtime.pending_question.as_ref()
         {
             let step = store
+                .ui
                 .question_drafts
                 .get(&session.summary.thread_id)
                 .filter(|d| d.item_id == req.item_id)
@@ -228,6 +229,7 @@ impl ConversationUi {
                 let prev = self.last_question_step.take();
                 self.last_question_step = Some(cur.clone());
                 let synced_text = store
+                    .ui
                     .question_drafts
                     .get(&session.summary.thread_id)
                     .filter(|d| d.item_id == req.item_id)
@@ -286,7 +288,7 @@ impl ConversationUi {
                 store.active_timeline(),
                 &self.expanded_keys,
                 dt_f32,
-                crate::theme::block_font_size(store.prefs.message_font_size),
+                crate::theme::block_font_size(store.backend.prefs.message_font_size),
             );
         }
         let has_active_decode = !rm
@@ -408,6 +410,7 @@ pub fn apply_conversation_action(
         ConversationAction::HoverCodeKey(k) => ui.hovered_code_key = k,
         ConversationAction::OpenFile { path } => {
             if let Some(cwd) = store
+                .backend
                 .sync
                 .session
                 .as_ref()
@@ -419,6 +422,7 @@ pub fn apply_conversation_action(
         }
         ConversationAction::OpenChangedFiles { focus_path } => {
             if let Some(cwd) = store
+                .backend
                 .sync
                 .session
                 .as_ref()
@@ -500,9 +504,10 @@ pub fn apply_question_event(
     ui: &mut ConversationUi,
     event: QuestionCardEvent,
 ) -> Option<Vec<UserQuestionAnswer>> {
-    let session = store.sync.session.as_ref()?;
+    let session = store.backend.sync.session.as_ref()?;
     let req = session.runtime.pending_question.as_ref()?;
     let entry = store
+        .ui
         .question_drafts
         .entry(session.summary.thread_id.clone())
         .or_insert_with(|| empty_question_draft(req));
@@ -615,7 +620,7 @@ pub use viewport::conversation_view;
 pub(super) use viewport::desktop_view;
 
 pub(super) fn render_no_session<S: 'static>(store: &AppStore, tokens: &ThemeTokens, cb: &ConvCb<S>) -> El {
-    let LoadStatus::Error(msg) = &store.session_load else {
+    let LoadStatus::Error(msg) = &store.pending.session_load else {
         return el().key("conversation-loading").w_full().grow(1.0);
     };
     let cb_r = std::rc::Rc::clone(cb);

@@ -230,20 +230,20 @@ impl DesktopApp {
     }
 
     pub fn is_dark(&self) -> bool {
-        self.store.prefs.theme.is_dark(self.system_dark)
+        self.store.backend.prefs.theme.is_dark(self.system_dark)
     }
 
     pub fn cached_theme(&self) -> std::cell::Ref<'_, CachedTheme> {
         let key = ThemeCacheKey {
             dark: self.is_dark(),
             reduced_transparency: self.reduced_transparency.get(),
-            accent: self.store.prefs.accent_color,
-            font_size_bits: self.store.prefs.message_font_size.to_bits(),
+            accent: self.store.backend.prefs.accent_color,
+            font_size_bits: self.store.backend.prefs.message_font_size.to_bits(),
         };
         let needs_rebuild = self.cached_theme.borrow().as_ref().is_none_or(|(k, _)| *k != key);
         if needs_rebuild {
             let mut tokens =
-                ThemeTokens::with_font_size(key.dark, key.accent, self.store.prefs.message_font_size);
+                ThemeTokens::with_font_size(key.dark, key.accent, self.store.backend.prefs.message_font_size);
             if key.reduced_transparency {
                 tokens.glass_bg = tokens.glass_bg.alpha(1.0);
                 tokens.porcelain_bg = tokens.porcelain_bg.alpha(1.0);
@@ -269,7 +269,7 @@ impl DesktopApp {
     }
 
     pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
-        self.store.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+        self.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
     }
 
     pub fn current_selection(&self) -> Option<ModelSelection> {
@@ -287,7 +287,7 @@ impl DesktopApp {
 
     pub fn may_have_math(&self) -> bool {
         self.store.timeline_summary().has_math
-            || self.store.open_documents.iter().any(|((_, path), doc)| {
+            || self.store.backend.open_documents.iter().any(|((_, path), doc)| {
                 matches!(crate::state::workspace::path_extension(path).as_str(), "md" | "markdown")
                     && rune_kit::math::may_have_math(&doc.content)
             })
@@ -328,7 +328,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let win_size = cx.window_size();
     app.viewport_size.set(win_size);
     let selection_rects = cx.selection_rects();
-    let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
+    let file_panel_visible =
+        !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
     let right_rail_visible = app.right_rail.is_visible();
     if app.annotations.editor.is_none() {
         app.last_selection_rect.set(selection_rects.first().copied());
@@ -346,7 +347,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     let header_el = header_view(&app.store, tokens, kit, &app.header, dispatch::handle_header);
     let conv_el = conversation::desktop_view(app, &theme, cx.system_screen_reader());
-    let bottom_dock_el = if let Some(session) = app.store.sync.session.as_ref()
+    let bottom_dock_el = if let Some(session) = app.store.backend.sync.session.as_ref()
         && let Some(req) = session.runtime.pending_question.as_ref()
     {
         let sid = session.summary.thread_id.as_str();
@@ -363,11 +364,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         };
         let dock = conversation::question::question_dock_view(
             req,
-            app.store.question_drafts.get(sid),
+            app.store.ui.question_drafts.get(sid),
             &app.conversation.question_custom_edit,
             submitting,
             stopping,
-            app.store.action_errors.get(&origin).map(String::as_str),
+            app.store.pending.action_errors.get(&origin).map(String::as_str),
             step_p,
             app.conversation.question_step_dir,
             tokens,
@@ -396,7 +397,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         )
     };
 
-    let is_empty_task = app.store.active_session_id().is_none() && app.store.sync.session.is_none();
+    let is_empty_task = app.store.active_session_id().is_none() && app.store.backend.sync.session.is_none();
     let mut center_col = col()
         .key("center-column")
         .grow(1.0)
@@ -411,7 +412,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         center_col = center_col.child(conv_el).child(bottom_dock_el);
     }
 
-    let sidebar_open = !app.store.prefs.sidebar_collapsed || app.sidebar.is_animating();
+    let sidebar_open = !app.store.backend.prefs.sidebar_collapsed || app.sidebar.is_animating();
     let main_stage = if sidebar_open {
         el().key("main-stage")
             .grow(1.0)
@@ -444,7 +445,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .center_y()
         .window_drag()
         .child(titlebar_sidebar_toggle(
-            !app.store.prefs.sidebar_collapsed,
+            !app.store.backend.prefs.sidebar_collapsed,
             tokens,
             dispatch::handle_sidebar,
         ))
@@ -464,9 +465,9 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     let file_panel_overlay = win_size.0 < 960.0;
     let clamped_fp_w = if file_panel_overlay {
-        app.store.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
+        app.store.backend.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
     } else {
-        app.store.prefs.file_panel_width.min((win_size.0 - 420.0).max(280.0))
+        app.store.backend.prefs.file_panel_width.min((win_size.0 - 420.0).max(280.0))
     };
     let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
 
@@ -493,7 +494,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 el().key("file-panel-backdrop")
                     .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
                     .fill(tokens.sidebar_scrim)
-                    .on_press(|s: &mut DesktopApp| s.store.file_panel_hidden = true),
+                    .on_press(|s: &mut DesktopApp| s.store.backend.file_panel_hidden = true),
             );
         }
         root = root.child(
@@ -572,7 +573,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     if app.model_picker.is_visible() {
-        let sky = app.store.prefs.model_picker_style.resolve_sky(app.is_dark());
+        let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
         let catalog = app.model_catalog();
         let sel = app.current_selection();
         let (opacity, dy, scale) = app.model_picker.popover_motion();
@@ -604,10 +605,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             let b = (win_size.1 - trig[1] + 8.0).max(8.0);
             (l, b)
         } else {
-            let sidebar_w = if app.store.prefs.sidebar_collapsed {
+            let sidebar_w = if app.store.backend.prefs.sidebar_collapsed {
                 0.0
             } else {
-                crate::state::prefs::clamp_sidebar_width(app.store.prefs.sidebar_width)
+                crate::state::prefs::clamp_sidebar_width(app.store.backend.prefs.sidebar_width)
             };
             let main_w = (win_size.0 - sidebar_w).max(400.0);
             let composer_w = (main_w - 48.0).min(crate::theme::CONVERSATION_MAX_WIDTH);
@@ -653,7 +654,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(lightbox);
     }
 
-    if app.store.settings_modal_open {
+    if app.store.ui.settings_modal_open {
         let modal = settings_modal_view(
             &app.store,
             &theme,
@@ -685,19 +686,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             win_size,
             tokens,
             |s: &mut DesktopApp| s.delete_dialog = None,
-            |s: &mut DesktopApp| {
-                if let Some(d) = s.delete_dialog.as_mut()
-                    && !d.pending
-                    && let Some(bridge) = s.bridge.as_ref()
-                {
-                    let sid = d.session_id.clone();
-                    if s.store.begin_pending(crate::state::PendingAction::DeleteSession(sid.clone())) {
-                        d.pending = true;
-                        d.error = None;
-                        bridge.delete_session(sid);
-                    }
-                }
-            },
+            dispatch::submit_delete_session,
         ));
     }
     if let Some(dlg) = app.remove_workspace_dialog.as_ref() {
@@ -716,20 +705,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             win_size,
             tokens,
             |s: &mut DesktopApp| s.remove_workspace_dialog = None,
-            |s: &mut DesktopApp| {
-                if let Some(d) = s.remove_workspace_dialog.as_mut()
-                    && !d.pending
-                    && let Some(bridge) = s.bridge.as_ref()
-                {
-                    let root = d.workspace.root.clone();
-                    if s.store.begin_pending(crate::state::PendingAction::RemoveWorkspace(root.clone())) {
-                        d.pending = true;
-                        d.error = None;
-                        s.store.record_workspace_removal(&root);
-                        bridge.remove_workspace(root);
-                    }
-                }
-            },
+            dispatch::submit_remove_workspace,
         ));
     }
 

@@ -97,8 +97,8 @@ pub fn header_view<S: 'static>(
 
     let has_status_content = crate::ui::right_rail::has_right_rail_content(store);
     let actions = has_status_content.then(|| {
-        let file_panel_visible = !store.file_tabs.tabs.is_empty() && !store.file_panel_hidden;
-        let inspector_open = !file_panel_visible && store.prefs.background_open;
+        let file_panel_visible = !store.backend.file_tabs.tabs.is_empty() && !store.backend.file_panel_hidden;
+        let inspector_open = !file_panel_visible && store.backend.prefs.background_open;
         status_panel_button(store, tokens, ui, inspector_open, on_action).shrink_by(0.0)
     });
 
@@ -132,7 +132,7 @@ pub fn header_actions_menu<S: 'static>(
 
     let close_a = on_action.clone();
     let act_a = on_action.clone();
-    let status_label = if store.prefs.background_open {
+    let status_label = if store.backend.prefs.background_open {
         "收起状态面板"
     } else {
         "展开状态面板"
@@ -268,8 +268,8 @@ fn status_panel_button<S: 'static>(
     inspector_open: bool,
     on_action: impl Fn(&mut S, HeaderAction) + Clone + 'static,
 ) -> El {
-    let usage = store.sync.session.as_ref().and_then(|s| s.runtime.context_usage.as_ref());
-    let running = running_task_count(&store.sync.live_sessions, store.active_session_id());
+    let usage = store.backend.sync.session.as_ref().and_then(|s| s.runtime.context_usage.as_ref());
+    let running = running_task_count(&store.backend.sync.live_sessions, store.active_session_id());
     let stats = context_usage_stats(usage);
 
     let label_color = match stats.tone {
@@ -390,6 +390,7 @@ fn resolve_header_title(store: &AppStore) -> Option<(String, Option<String>)> {
     let title = match in_sessions {
         Some(summary) => resolve_session_title(sessions, summary),
         None => store
+            .backend
             .sync
             .session
             .as_ref()?

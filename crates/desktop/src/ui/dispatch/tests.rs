@@ -139,7 +139,7 @@ impl Drop for IsolatedAppHarness {
 }
 
 fn seed_session_images(app: &mut DesktopApp, count: usize, add_duplicate_last: bool) {
-    let session = app.store.sync.session.as_mut().expect("seeded session");
+    let session = app.store.backend.sync.session.as_mut().expect("seeded session");
     session.facts.push(std::sync::Arc::new(ThreadTurn {
         started_at: "2026-12-20T09:00:00Z".into(),
         finished_at: None,
@@ -182,19 +182,19 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
     let mut h = IsolatedAppHarness::start("d1-retry", true);
     h.bridge().bootstrap();
     h.drive_until(Duration::from_secs(5), |a| {
-        a.store.sync.bootstrap.is_some() && matches!(a.store.bootstrap_load, LoadStatus::Idle)
+        a.store.backend.sync.bootstrap.is_some() && matches!(a.store.pending.bootstrap_load, LoadStatus::Idle)
     });
 
     let missing_sid = uuid::Uuid::now_v7().to_string();
-    h.app.store.prefs.selected_session_id = Some(missing_sid.clone());
-    h.app.store.session_load = LoadStatus::Error("original".into());
+    h.app.store.backend.prefs.selected_session_id = Some(missing_sid.clone());
+    h.app.store.pending.session_load = LoadStatus::Error("original".into());
     handle_conversation(&mut h.app, ConversationAction::RetrySession);
-    assert!(h.app.store.session_load.is_loading());
+    assert!(h.app.store.pending.session_load.is_loading());
     h.drive_until(
         Duration::from_secs(5),
-        |a| matches!(&a.store.session_load, LoadStatus::Error(msg) if msg != "original"),
+        |a| matches!(&a.store.pending.session_load, LoadStatus::Error(msg) if msg != "original"),
     );
-    assert!(matches!(&h.app.store.session_load, LoadStatus::Error(msg) if msg != "original"));
+    assert!(matches!(&h.app.store.pending.session_load, LoadStatus::Error(msg) if msg != "original"));
 
     let ws_str = h.ws.to_string_lossy().into_owned();
     h.bridge().add_workspace(ws_str);
@@ -204,15 +204,15 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
     h.app.store.set_draft_text("hello retry".into(), Instant::now());
     assert!(h.app.store.submit_draft(h.app.bridge.as_ref().unwrap(), Instant::now()));
     h.drive_until(Duration::from_secs(5), |a| {
-        a.store.active_session_id().is_some() && a.store.sync.session.is_some()
+        a.store.active_session_id().is_some() && a.store.backend.sync.session.is_some()
     });
     let real_sid = h.app.store.active_session_id().unwrap().to_owned();
 
-    h.app.store.sync.session = None;
-    h.app.store.session_load = LoadStatus::Error("transient read error".into());
+    h.app.store.backend.sync.session = None;
+    h.app.store.pending.session_load = LoadStatus::Error("transient read error".into());
     handle_conversation(&mut h.app, ConversationAction::RetrySession);
-    assert!(h.app.store.session_load.is_loading());
-    let buffered_rev = h.app.store.sync.revision + 50;
+    assert!(h.app.store.pending.session_load.is_loading());
+    let buffered_rev = h.app.store.backend.sync.revision + 50;
     assert!(
         !h.app.store.apply_stream_frame(StreamEnvelope {
             revision: buffered_rev,
@@ -221,8 +221,8 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
         "stream frame must buffer while retry read is in flight"
     );
     h.drive_until(Duration::from_secs(5), |a| {
-        matches!(a.store.session_load, LoadStatus::Idle)
-            && a.store.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == real_sid)
+        matches!(a.store.pending.session_load, LoadStatus::Idle)
+            && a.store.backend.sync.session.as_ref().is_some_and(|s| s.summary.thread_id == real_sid)
     });
 
     let stale_id = h.bridge().next_request_id();
@@ -235,14 +235,14 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
         h.app.bridge.as_ref(),
         Instant::now(),
     ));
-    assert!(matches!(h.app.store.session_load, LoadStatus::Idle));
+    assert!(matches!(h.app.store.pending.session_load, LoadStatus::Idle));
 }
 
 #[test]
 fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
     let mut h = IsolatedAppHarness::start("d2-controls", false);
     let sid = uuid::Uuid::now_v7().to_string();
-    h.app.store.prefs.selected_session_id = Some(sid.clone());
+    h.app.store.backend.prefs.selected_session_id = Some(sid.clone());
 
     handle_header(&mut h.app, HeaderAction::CompactContext);
     assert!(h.app.store.is_compacting_session(Some(&sid)));
@@ -296,17 +296,17 @@ fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
 #[test]
 fn per_session_buffering_derived_from_pending_actions_does_not_block_other_session() {
     let mut app = DesktopApp::new();
-    app.store.sync.bootstrap = Some(test_bootstrap());
+    app.store.backend.sync.bootstrap = Some(test_bootstrap());
     assert!(app.store.begin_pending(PendingAction::RewindSession("sess-a".into())));
 
-    app.store.prefs.selected_session_id = Some("sess-a".into());
-    let next_rev = app.store.sync.revision + 1;
+    app.store.backend.prefs.selected_session_id = Some("sess-a".into());
+    let next_rev = app.store.backend.sync.revision + 1;
     assert!(!app.store.apply_stream_frame(StreamEnvelope {
         revision: next_rev,
         event: StreamEvent::AppChanged { payload: test_bootstrap() },
     }));
 
-    app.store.prefs.selected_session_id = Some("sess-b".into());
+    app.store.backend.prefs.selected_session_id = Some("sess-b".into());
     assert!(
         app.store.apply_stream_frame(StreamEnvelope {
             revision: next_rev + 1,
@@ -327,7 +327,7 @@ fn rewind_completions_stay_scoped_across_sessions_reentry_and_same_batch() {
     app.conversation.editing_message_id = Some("msg-b".into());
     app.conversation.inline_edit = rune::TextEdit::new("draft for B");
     app.conversation.inline_edit_request_seq = Some(20);
-    let delta_rev = app.store.sync.revision + 1;
+    let delta_rev = app.store.backend.sync.revision + 1;
     app.store.apply_stream_frame(StreamEnvelope {
         revision: delta_rev,
         event: StreamEvent::TurnEvent {
@@ -433,10 +433,11 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     let sid_a = TEST_SESSION_ID.to_owned();
     let sid_b = "sess-b-search".to_owned();
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
-    let mut sum_b = h.app.store.sync.session.as_ref().unwrap().summary.clone();
+    let mut sum_b = h.app.store.backend.sync.session.as_ref().unwrap().summary.clone();
     sum_b.thread_id = sid_b.clone();
     h.app
         .store
+        .backend
         .sync
         .bootstrap
         .as_mut()
@@ -446,8 +447,8 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
         .unwrap()
         .push(sum_b);
 
-    h.app.store.prefs.selected_session_id = Some(sid_b.clone());
-    h.app.store.sync.session = None;
+    h.app.store.backend.prefs.selected_session_id = Some(sid_b.clone());
+    h.app.store.backend.sync.session = None;
     handle_sidebar(
         &mut h.app,
         SidebarAction::OpenSearchHit {
@@ -461,14 +462,14 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     assert!(h.app.search_landing.is_none());
 
     handle_sidebar(&mut h.app, SidebarAction::SelectSession(sid_a.clone()));
-    h.drive_until(Duration::from_secs(2), |a| !a.store.session_load.is_loading());
+    h.drive_until(Duration::from_secs(2), |a| !a.store.pending.session_load.is_loading());
     h.app.store.apply_session_read_ok(test_session_read());
-    h.app.store.session_load = LoadStatus::Idle;
+    h.app.store.pending.session_load = LoadStatus::Idle;
     sync_after_state_change(&mut h.app);
     assert!(!h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a.clone())));
 
     seed_session_images(&mut h.app, 1, false);
-    let session = h.app.store.sync.session.as_mut().unwrap();
+    let session = h.app.store.backend.sync.session.as_mut().unwrap();
     let turn = std::sync::Arc::make_mut(&mut session.facts[0]);
     let HistoryItem::Message { id, text, .. } = &mut turn.items[0] else {
         unreachable!()
@@ -483,8 +484,8 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
         annotations: vec![shared.clone(), annotation("other:text:0")],
         ..Default::default()
     };
-    h.app.store.drafts.hydrate_lazy(Default::default(), vec![sid_a.clone()]);
-    h.app.store.drafts.mark_loading(sid_a.clone());
+    h.app.store.backend.drafts.hydrate_lazy(Default::default(), vec![sid_a.clone()]);
+    h.app.store.backend.drafts.mark_loading(sid_a.clone());
     h.app.store.apply_bridge_event(
         BridgeEvent::DraftRead {
             session_key: sid_a.clone(),
@@ -494,17 +495,17 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
         Instant::now(),
     );
     assert_eq!(h.app.store.active_annotations(), &[shared]);
-    h.app.store.search_query = "old".into();
-    h.app.store.search_results = Some(vec![]);
+    h.app.store.backend.search_query = "old".into();
+    h.app.store.backend.search_results = Some(vec![]);
     h.app.sidebar.search = rune::TextEdit::new("needle");
     handle_sidebar(&mut h.app, SidebarAction::SearchChanged);
-    assert!(h.app.store.search_results.is_none());
+    assert!(h.app.store.backend.search_results.is_none());
     h.app.store.apply_bridge_event(
         BridgeEvent::SessionsSearched { query: "old".into(), result: Ok(vec![]) },
         None,
         Instant::now(),
     );
-    assert!(h.app.store.search_results.is_none());
+    assert!(h.app.store.backend.search_results.is_none());
     handle_sidebar(
         &mut h.app,
         SidebarAction::OpenSearchHit {
@@ -545,7 +546,7 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
 #[test]
 fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
     let mut h = IsolatedAppHarness::seeded("d5-discover");
-    h.app.store.settings_modal_open = true;
+    h.app.store.ui.settings_modal_open = true;
 
     handle_settings(&mut h.app, SettingsAction::OpenNewProvider);
     h.app.settings.provider_editor.as_mut().unwrap().base_url = rune::TextEdit::new("http://127.0.0.1:1/v1");
@@ -603,7 +604,7 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
 fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     let mut app = DesktopApp::new();
     seed_test_store(&mut app.store);
-    app.store.settings_modal_open = true;
+    app.store.ui.settings_modal_open = true;
 
     app.settings.mcp_editor = Some(McpFormState::new_blank());
     app.settings.mcp_editor.as_mut().unwrap().server_id = rune::TextEdit::new("mcp-b");
@@ -619,17 +620,17 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     sync_after_state_change(&mut app);
     assert!(app.settings.mcp_editor.is_some(), "MCP A completion must not close MCP B editor");
 
-    app.store.instructions.insert(
+    app.store.backend.instructions.insert(
         None,
         TextDocument {
             path: "AGENTS.md".into(),
             content: "old".into(),
         },
     );
-    app.settings.instructions_save_seq = Some(99);
+    app.store.pending.instructions_save_seq = Some(99);
     sync_after_state_change(&mut app);
     assert!(
-        app.settings.is_instructions_saving(),
+        app.store.pending.instructions_save_seq.is_some(),
         "sync_instruction_draft must not prematurely clear instructions saving state"
     );
 
@@ -648,7 +649,10 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         None,
         Instant::now(),
     ));
-    assert_eq!(app.store.instructions.get(&None).map(|d| d.content.as_str()), Some("global-updated"));
+    assert_eq!(
+        app.store.backend.instructions.get(&None).map(|d| d.content.as_str()),
+        Some("global-updated")
+    );
 
     let seq_global_2 = app.store.begin_save_instructions(None);
     assert!(seq_global_2 > seq_global);
@@ -664,7 +668,72 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         None,
         Instant::now(),
     ));
-    assert_eq!(app.store.instructions.get(&None).map(|d| d.content.as_str()), Some("global-updated"));
+    assert_eq!(
+        app.store.backend.instructions.get(&None).map(|d| d.content.as_str()),
+        Some("global-updated")
+    );
+}
+
+#[test]
+fn settings_close_waits_for_every_save_item() {
+    fn assert_blocked(label: &str, configure: impl FnOnce(&mut DesktopApp)) {
+        let mut app = DesktopApp::new();
+        seed_test_store(&mut app.store);
+        app.store.open_settings();
+        configure(&mut app);
+        assert!(app.store.pending.has_pending_settings_save(), "{label} must be tracked as pending");
+        handle_settings(&mut app, SettingsAction::Close);
+        assert!(app.store.ui.settings_modal_open, "{label} must block closing Settings");
+        assert!(
+            app.store
+                .ui
+                .toasts
+                .iter()
+                .any(|toast| toast.message == "请等待当前设置保存完成后再关闭。"),
+            "{label} must tell the user why Settings stayed open"
+        );
+    }
+    assert_blocked("save provider", |app| {
+        assert!(app.store.begin_pending(PendingAction::SaveProvider("p".into())));
+    });
+    assert_blocked("remove provider", |app| {
+        assert!(app.store.begin_pending(PendingAction::RemoveProvider("p".into())));
+    });
+    assert_blocked("save web search", |app| {
+        assert!(app.store.begin_pending(PendingAction::SaveWebSearch));
+    });
+    assert_blocked("save mcp", |app| {
+        assert!(app.store.begin_pending(PendingAction::SaveMcp("mcp-a".into())));
+    });
+    assert_blocked("save instructions", |app| {
+        assert!(app.store.begin_pending(PendingAction::SaveInstructions(None)));
+    });
+    assert_blocked("save subagents", |app| {
+        assert!(app.store.begin_pending(PendingAction::SaveSubagents));
+    });
+    assert_blocked("web search reply", |app| {
+        app.store.pending.web_search_saving = Some((1, 0));
+    });
+    assert_blocked("instructions reply", |app| {
+        app.store.pending.instructions_save_seq = Some(7);
+    });
+    assert_blocked("subagents save", |app| {
+        app.store.pending.subagent_settings_busy = true;
+    });
+    assert_blocked("pending completion", |app| {
+        app.store
+            .pending
+            .settings_completions
+            .push(crate::state::SettingsCompletion::ProviderSaved("p".into()));
+    });
+
+    let mut app = DesktopApp::new();
+    seed_test_store(&mut app.store);
+    app.store.open_settings();
+    assert!(app.store.begin_pending(PendingAction::SaveProvider("p".into())));
+    app.store.finish_pending(&PendingAction::SaveProvider("p".into()));
+    handle_settings(&mut app, SettingsAction::Close);
+    assert!(!app.store.ui.settings_modal_open, "settled saves allow closing Settings");
 }
 
 #[test]
@@ -787,7 +856,7 @@ fn session_image_duplicate_slots_failures_retry_and_post_delete_isolation() {
     assert!(!h.app.images.failed_decode_keys.contains(&img00_inline));
     assert!(h.app.image_lightbox.is_some());
 
-    h.app.store.sync.bootstrap.as_mut().unwrap().sessions_by_workspace.clear();
+    h.app.store.backend.sync.bootstrap.as_mut().unwrap().sessions_by_workspace.clear();
     h.app.store.apply_bridge_event(
         BridgeEvent::ImageDecoded {
             key: ImageDecodeKey::SessionInline {
@@ -818,7 +887,7 @@ fn hidden_group_capsule_prunes_stale_rect_and_blocks_reopen() {
         locked: true,
         enabled: true,
     }];
-    app.store.context_preview.insert(ws, system_only);
+    app.store.backend.context_preview.insert(ws, system_only);
     assert!(crate::ui::composer::capsule_visible(
         &app.store,
         crate::ui::composer::CapsulePopover::Group(protocol::ContextGroup::Instructions),
@@ -903,7 +972,7 @@ fn image_cache_budget_protects_visible_and_close_lightbox_clears_pixels() {
 
     let stale_key = (TEST_SESSION_ID.to_owned(), "img-vis".to_owned());
     app.window_minimized = true;
-    app.store.reload_image_queue.push(ImageDecodeKey::SessionInline {
+    app.store.ui.reload_image_queue.push(ImageDecodeKey::SessionInline {
         session_id: stale_key.0.clone(),
         image_id: stale_key.1.clone(),
     });

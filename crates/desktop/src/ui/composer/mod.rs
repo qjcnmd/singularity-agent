@@ -257,13 +257,13 @@ pub fn composer_view<S: 'static>(
 ) -> El {
     let draft = store.input_draft();
     let session_id = store.active_session_id();
-    let pending_q = store.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some());
+    let pending_q = store.backend.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some());
     let input_disabled = store.ready_draft_key().is_none();
-    let phase = selected_session_phase(&store.sync, session_id);
+    let phase = selected_session_phase(&store.backend.sync, session_id);
     let busy = matches!(phase, SessionPhase::Running | SessionPhase::Compacting | SessionPhase::Stopping);
     let submission = store.submission_state();
     let has_content = !ui.input.text.trim().is_empty() || draft.has_attachments();
-    let children_running = store.sync.session.as_ref().is_some_and(|s| {
+    let children_running = store.backend.sync.session.as_ref().is_some_and(|s| {
         Some(s.summary.thread_id.as_str()) == session_id && s.subagents.iter().any(|a| a.state.is_active())
     });
     let shows_stop = (busy || children_running) && (pending_q || !has_content);
@@ -284,7 +284,7 @@ pub fn composer_view<S: 'static>(
                 let skill_fb = resolve_skill_fallback(store, ui);
                 let ws_skills_error = store
                     .active_workspace()
-                    .and_then(|ws| store.skills_errors.get(&workspace_key(ws)))
+                    .and_then(|ws| store.pending.skills_errors.get(&workspace_key(ws)))
                     .map(String::as_str);
                 let skills_loading = store.active_workspace().is_some()
                     && skill_fb.is_none()

@@ -91,6 +91,10 @@ pub fn public_items(
                         name: call.tool_name.clone(),
                         args: call.arguments.clone(),
                         result: None,
+                        todos: (protocol::BuiltinToolName::from_name(&call.tool_name)
+                            == Some(protocol::BuiltinToolName::Todo))
+                        .then(|| protocol::TodoItem::parse_list(&call.arguments))
+                        .flatten(),
                     }
                 }
                 ContentBlock::Image(_) => return None,
