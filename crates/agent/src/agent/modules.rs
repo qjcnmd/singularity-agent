@@ -222,7 +222,6 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     if let Some(error) = mcp.error {
         collector.developer.push(format!("Unavailable MCP configuration:\n{error}"));
     }
-    let mut proxy_accounted = false;
     for server in mcp.servers {
         let has_tools = server.error.is_none() && !server.tools.is_empty();
         let prompt = if has_tools {
@@ -244,11 +243,10 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         if collector.push(&module_id, ContextGroup::Mcp, &server.id, detail, base_tokens, false) {
             collector.developer.extend(prompt);
             if has_tools {
-                if !proxy_accounted {
-                    proxy_accounted = true;
-                    if let Some(module) = collector.modules.last_mut() {
-                        module.tokens += mcp_proxy_tokens();
-                    }
+                if !registry.is_enabled(BuiltinToolName::McpSchema)
+                    && let Some(module) = collector.modules.last_mut()
+                {
+                    module.tokens += mcp_proxy_tokens();
                 }
                 registry.add_mcp_server(server.id, server.tools);
             }
