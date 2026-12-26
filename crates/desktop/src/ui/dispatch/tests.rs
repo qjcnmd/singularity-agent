@@ -477,6 +477,25 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     *id = "shared:text:0".into();
     *text = "1\n2\n3\n4\n5\n6\n7\n8\nneedle".into();
     h.app.store.refresh_timeline_cache();
+    // A cold draft may still refer to a branch left while this task was inactive.
+    let annotation =
+        |id: &str| crate::state::annotations::DraftAnnotation::new(id, "needle", "note", 16, 22, "", "");
+    let shared = annotation("shared:text:0");
+    let draft = crate::state::drafts::Draft {
+        annotations: vec![shared.clone(), annotation("other:text:0")],
+        ..Default::default()
+    };
+    h.app.store.drafts.hydrate_lazy(Default::default(), vec![sid_a.clone()]);
+    h.app.store.drafts.mark_loading(sid_a.clone());
+    h.app.store.apply_bridge_event(
+        BridgeEvent::DraftRead {
+            session_key: sid_a.clone(),
+            result: Ok(Some(draft.to_json())),
+        },
+        None,
+        Instant::now(),
+    );
+    assert_eq!(h.app.store.active_annotations(), &[shared]);
     h.app.store.search_query = "old".into();
     h.app.store.search_results = Some(vec![]);
     h.app.sidebar.search = rune::TextEdit::new("needle");

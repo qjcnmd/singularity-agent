@@ -68,6 +68,7 @@ impl AppStore {
                 let active = self.draft_key() == Some(session_key.as_str());
                 if self.drafts.apply_loaded(&session_key, result.unwrap_or_default()) && active {
                     self.restore_draft_seq += 1;
+                    self.retain_branch_annotations(now);
                 }
                 // Even a missing or unreadable draft unlocks the composer.
                 active
@@ -113,7 +114,9 @@ impl AppStore {
                 self.pending_delta = None;
                 match result {
                     Ok(read) => {
-                        self.apply_session_read_ok(read);
+                        if self.apply_session_read_ok(read) {
+                            self.retain_branch_annotations(now);
+                        }
                         self.session_load = LoadStatus::Idle;
                     }
                     Err(err) => {
@@ -611,26 +614,36 @@ impl AppStore {
             return;
         }
         if self.apply_session_read_ok(result) {
-            if let Some(session) = self.sync.session.as_ref() {
-                let valid_ids: BTreeSet<String> = session
-                    .facts
-                    .iter()
-                    .flat_map(|t| t.items.iter())
-                    .filter_map(|item| match item {
-                        HistoryItem::Message { id, .. } => Some(id.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                self.drafts.edit(&id, now, |draft| {
-                    let before = draft.annotations.len();
-                    draft.annotations.retain(|a| valid_ids.contains(&a.message_id));
-                    draft.annotations.len() != before
-                });
-            }
+            self.retain_branch_annotations(now);
             self.set_viewport_anchor(ViewportAnchor::Following, now);
         } else if let Some(b) = bridge {
             self.request_session_read(id, b, false);
         }
+    }
+
+    // History and draft reads can finish in either order after a branch switch off screen.
+    fn retain_branch_annotations(&mut self, now: Instant) {
+        let Some(session) = self.sync.session.as_ref() else {
+            return;
+        };
+        let id = &session.summary.thread_id;
+        if self.active_session_id() != Some(id.as_str()) || self.drafts.get(id).annotations.is_empty() {
+            return;
+        }
+        let valid_ids: BTreeSet<&str> = session
+            .facts
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .filter_map(|item| match item {
+                HistoryItem::Message { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.drafts.edit(id, now, |draft| {
+            let before = draft.annotations.len();
+            draft.annotations.retain(|a| valid_ids.contains(a.message_id.as_str()));
+            draft.annotations.len() != before
+        });
     }
 
     pub(super) fn restore_failed_submit(&mut self, origin: &str, now: Instant) {
