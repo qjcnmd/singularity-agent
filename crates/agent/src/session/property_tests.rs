@@ -1053,6 +1053,9 @@ fn search_only_matches_the_active_branch_across_fts_cjk_and_instr() {
     mgr.append_message_with_id("u_new", Message::user("needle new branch 新分支内容"), None, None)
         .expect("append new branch");
 
+    for query in ["needle", "ne", "新分"] {
+        assert!(store.search(query, Some("unrelated")).expect("other workspace").is_empty());
+    }
     for root in [None, Some(cwd.as_str())] {
         let hits = store.search("needle", root).expect("search trigram");
         assert_eq!(hits.len(), 1, "only the active branch should match: {hits:?}");

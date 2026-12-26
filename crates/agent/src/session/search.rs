@@ -10,99 +10,70 @@ use rusqlite::{Transaction, params};
 use super::format::{Result, SessionEntry, user_visible_text};
 use super::store::SessionStore;
 
+// Each parent predates its child, so the first match walking back from a leaf is the newest.
 macro_rules! search_sql {
-    ($table:literal, global) => {
-        // Collapse multiple hits per session before looking up its metadata.
-        search_sql!(concat!(
-            "SELECT s.id, w.root, s.title, s.updated_at, matches.seq
-             FROM (SELECT d.session_id, max(d.rowid) AS seq
-                   FROM ",
-            $table,
-            " f JOIN search_docs d ON d.rowid = f.rowid
-                   JOIN active_branch b ON b.session_id = d.session_id AND b.entry_id = d.entry_id
-                   WHERE ",
-            $table,
-            " MATCH ?1 GROUP BY d.session_id) matches
-             JOIN sessions s ON s.id = matches.session_id
-             JOIN workspaces w ON w.root_key = s.root_key"
-        ))
-    };
-    ($table:literal, workspace) => {
-        search_sql!(concat!(
-            "SELECT s.id, w.root, s.title, s.updated_at, max(d.rowid) AS seq
-             FROM ",
-            $table,
-            " f JOIN search_docs d ON d.rowid = f.rowid
-             JOIN active_branch b ON b.session_id = d.session_id AND b.entry_id = d.entry_id
-             JOIN sessions s ON s.id = d.session_id
-             JOIN workspaces w ON w.root_key = s.root_key
-             WHERE ",
-            $table,
-            " MATCH ?1 AND s.root_key = ?2 GROUP BY s.id"
-        ))
-    };
-    ($query:expr) => {
+    ($source:literal, $predicate:literal, $scope:literal) => {
         concat!(
-            "WITH RECURSIVE active_branch(session_id, entry_id) AS (
-                 SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
-                 UNION
-                 SELECT e.session_id, e.parent_id
-                 FROM entries e
-                 JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
-                 WHERE e.parent_id IS NOT NULL
+            "WITH RECURSIVE candidates AS MATERIALIZED (
+                 SELECT d.session_id, d.entry_id, d.rowid AS seq
+                 FROM search_docs d ",
+            $source,
+            "
+                 WHERE ",
+            $predicate,
+            $scope,
+            "
              ),
-             hits AS MATERIALIZED (",
-            $query,
-            " ORDER BY s.updated_at DESC, s.id LIMIT 50)
+             active_branch(session_id, entry_id, seq) AS (
+                 SELECT s.id, s.active_leaf_id, c.seq
+                 FROM (SELECT DISTINCT session_id FROM candidates) matched
+                 JOIN sessions s ON s.id = matched.session_id
+                 LEFT JOIN candidates c ON c.entry_id = s.active_leaf_id
+                 WHERE s.active_leaf_id IS NOT NULL
+                 UNION
+                 SELECT e.session_id, e.parent_id, c.seq
+                 FROM active_branch b
+                 JOIN entries e ON e.id = b.entry_id AND e.session_id = b.session_id
+                 LEFT JOIN candidates c ON c.entry_id = e.parent_id
+                 WHERE b.seq IS NULL AND e.parent_id IS NOT NULL
+             ),
+             hits AS MATERIALIZED (
+                 SELECT s.id, w.root, s.title, s.updated_at, b.seq
+                 FROM active_branch b
+                 JOIN sessions s ON s.id = b.session_id
+                 JOIN workspaces w ON w.root_key = s.root_key
+                 WHERE b.seq IS NOT NULL
+                 ORDER BY s.updated_at DESC, s.id LIMIT 50
+             )
              SELECT hits.id, hits.root, hits.title, d.entry_id, d.content,
                     instr(d.content_folded, ?3), hits.updated_at
              FROM hits JOIN search_docs d ON d.rowid = hits.seq
              ORDER BY hits.updated_at DESC, hits.id"
         )
     };
+    ($all:ident, $ws:ident, $source:literal, $predicate:literal) => {
+        const $all: &str = search_sql!($source, $predicate, "");
+        const $ws: &str = search_sql!(
+            $source,
+            $predicate,
+            " AND d.session_id IN (SELECT id FROM sessions WHERE root_key = ?2)"
+        );
+    };
 }
 
-const SEARCH_TRIGRAM_ALL_SQL: &str = search_sql!("entries_fts", global);
-const SEARCH_TRIGRAM_WS_SQL: &str = search_sql!("entries_fts", workspace);
-const SEARCH_CJK_ALL_SQL: &str = search_sql!("entries_cjk_fts", global);
-const SEARCH_CJK_WS_SQL: &str = search_sql!("entries_cjk_fts", workspace);
-const SEARCH_INSTR_ALL_SQL: &str = "
-    WITH RECURSIVE active_branch(session_id, entry_id) AS (
-        SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
-        UNION
-        SELECT e.session_id, e.parent_id
-        FROM entries e
-        JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
-        WHERE e.parent_id IS NOT NULL
-    )
-    SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
-    FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
-    JOIN search_docs d ON d.rowid = (
-        SELECT sd.rowid FROM search_docs sd
-        JOIN active_branch b ON b.session_id = sd.session_id AND b.entry_id = sd.entry_id
-        WHERE sd.session_id = s.id AND instr(sd.content_folded, ?1) > 0
-        ORDER BY sd.rowid DESC LIMIT 1
-    )
-    ORDER BY s.updated_at DESC, s.id LIMIT 50";
-const SEARCH_INSTR_WS_SQL: &str = "
-    WITH RECURSIVE active_branch(session_id, entry_id) AS (
-        SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
-        UNION
-        SELECT e.session_id, e.parent_id
-        FROM entries e
-        JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
-        WHERE e.parent_id IS NOT NULL
-    )
-    SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
-    FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
-    JOIN search_docs d ON d.rowid = (
-        SELECT sd.rowid FROM search_docs sd
-        JOIN active_branch b ON b.session_id = sd.session_id AND b.entry_id = sd.entry_id
-        WHERE sd.session_id = s.id AND instr(sd.content_folded, ?1) > 0
-        ORDER BY sd.rowid DESC LIMIT 1
-    )
-    WHERE s.root_key = ?2
-    ORDER BY s.updated_at DESC, s.id LIMIT 50";
+search_sql!(
+    SEARCH_TRIGRAM_ALL_SQL,
+    SEARCH_TRIGRAM_WS_SQL,
+    "JOIN entries_fts ON entries_fts.rowid = d.rowid",
+    "entries_fts MATCH ?1"
+);
+search_sql!(
+    SEARCH_CJK_ALL_SQL,
+    SEARCH_CJK_WS_SQL,
+    "JOIN entries_cjk_fts ON entries_cjk_fts.rowid = d.rowid",
+    "entries_cjk_fts MATCH ?1"
+);
+search_sql!(SEARCH_INSTR_ALL_SQL, SEARCH_INSTR_WS_SQL, "", "instr(d.content_folded, ?1) > 0");
 
 impl SessionStore {
     pub fn search(&self, query: &str, workspace_root: Option<&str>) -> Result<Vec<SessionSearchHit>> {
