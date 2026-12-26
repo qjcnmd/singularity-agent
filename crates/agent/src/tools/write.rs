@@ -72,18 +72,16 @@ fn execute_locked(
             let canonical = target
                 .canonicalize()
                 .map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
-            if metadata.is_file()
-                && metadata.len() > 0
-                && file_reads.check_status(&app_core::workspace_key(&canonical), &metadata)
-                    == FileTrackStatus::ChangedOnDisk
+            if !metadata.is_file() {
+                return Err(format!("{} is not a regular file", args.path));
+            }
+            if file_reads.check_status(&app_core::workspace_key(&canonical), &metadata)
+                == FileTrackStatus::ChangedOnDisk
             {
                 return Err(format!(
                     "Cannot overwrite {}: file changed on disk since last read; read it again.",
                     args.path
                 ));
-            }
-            if !metadata.is_file() {
-                return Err(format!("{} is not a regular file", args.path));
             }
             let before = read_opened_text_file(file, &args.path).unwrap_or_default();
             (canonical, before, true)

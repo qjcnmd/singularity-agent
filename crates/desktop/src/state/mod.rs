@@ -131,7 +131,6 @@ pub struct AppStore {
     pub file_tabs: FileTabState,
     pub file_panel_hidden: bool,
     pub workspace_changes: WorkspaceChangesCache,
-    pub failed_diffs: Vec<(String, String, String)>,
     pub failed_file_tabs: BTreeMap<(String, String), String>,
     pub context_preview: BTreeMap<String, Vec<ContextModule>>,
     pub context_preview_errors: BTreeMap<String, String>,
@@ -144,7 +143,7 @@ pub struct AppStore {
     pub rewind_completions: Vec<RewindCompletion>,
     pub restore_draft_seq: u64,
     pub discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
-    pub search_results: Vec<SessionSearchHit>,
+    pub search_results: Option<Vec<SessionSearchHit>>,
     pub search_query: String,
     pub open_documents: BTreeMap<(String, String), TextDocument>,
     pub decoded_image_queue: Vec<DecodedImageEvent>,
@@ -203,7 +202,6 @@ impl AppStore {
             file_tabs: FileTabState::default(),
             file_panel_hidden: false,
             workspace_changes: WorkspaceChangesCache::default(),
-            failed_diffs: Vec::new(),
             failed_file_tabs: BTreeMap::new(),
             context_preview: BTreeMap::new(),
             context_preview_errors: BTreeMap::new(),
@@ -216,7 +214,7 @@ impl AppStore {
             rewind_completions: Vec::new(),
             restore_draft_seq: 0,
             discovered_models_result: None,
-            search_results: Vec::new(),
+            search_results: None,
             search_query: String::new(),
             open_documents: BTreeMap::new(),
             decoded_image_queue: Vec::new(),
@@ -338,6 +336,10 @@ impl AppStore {
             .or_else(|| self.prefs.selected_workspace_root.as_ref().map(|_| "new-task"))
     }
 
+    pub(crate) fn ready_draft_key(&self) -> Option<&str> {
+        self.draft_key().filter(|key| self.drafts.is_ready(key))
+    }
+
     pub fn input_draft(&self) -> &Draft {
         self.draft_key().map_or_else(|| self.drafts.get(""), |key| self.drafts.get(key))
     }
@@ -410,7 +412,7 @@ impl AppStore {
         };
 
         SubmissionState {
-            can_submit: self.drafts.is_hydrated() && blocked_reason.is_none() && draft.has_content(),
+            can_submit: self.ready_draft_key().is_some() && blocked_reason.is_none() && draft.has_content(),
             blocked_reason,
         }
     }
@@ -772,17 +774,11 @@ impl AppStore {
         self.focus_seq
     }
 
-    pub fn trim_cold_caches(
-        &mut self,
-        keep_diff_ws: Option<&str>,
-        protected_diff_paths: &BTreeSet<String>,
-        aggressive: bool,
-    ) -> Vec<String> {
+    pub fn trim_cold_caches(&mut self, keep_diff_ws: Option<&str>, aggressive: bool) {
         let active_draft = self.draft_key().map(str::to_owned);
         self.drafts.evict_clean_inactive(active_draft.as_deref());
         let active_ws = self.active_workspace().map(str::to_owned);
-        let diff_ws = keep_diff_ws.or(active_ws.as_deref());
-        let evicted = self.workspace_changes.trim_cold(diff_ws, protected_diff_paths, aggressive);
+        self.workspace_changes.trim_cold(keep_diff_ws, active_ws.as_deref(), aggressive);
         if aggressive {
             let active_ws_key = active_ws.as_deref().map(workspace_key);
             self.context_preview.retain(|k, _| active_ws_key.as_deref() == Some(k.as_str()));
@@ -795,6 +791,5 @@ impl AppStore {
                 self.decoded_image_queue.shrink_to_fit();
             }
         }
-        evicted
     }
 }

@@ -52,31 +52,38 @@ fn changes_cache_respects_clear_seq_and_bounds() {
 }
 
 #[test]
-fn store_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_seq() {
+fn finish_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_seq() {
     let mut cache = WorkspaceChangesCache::default();
-    let diff_seq = cache.begin_request();
+    let diff_seq = cache.request_diff("C:/repo", "readme.md", false).unwrap();
     let files_seq = cache.request_files("C:/repo", false).unwrap();
     assert!(cache.finish_files("C:/repo", files_seq, Some(Vec::new())));
     let sample = SessionFileDiffResult {
         path: "readme.md".into(),
         output: "+1 -0\n@@ -1,0 +1,1 @@\n+# hi\n".into(),
     };
-    assert!(cache.store_diff("C:/repo", "readme.md", diff_seq, sample.clone()));
+    assert!(cache.finish_diff("C:/repo", "readme.md", diff_seq, Ok(sample.clone())));
     assert!(cache.cached_diff("C:/repo", "readme.md").is_some());
 
-    let newer_seq = cache.begin_request();
-    let older_seq = diff_seq;
+    let older_seq = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    let newer_seq = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    assert!(!cache.finish_diff("C:/repo", "readme.md", older_seq, Err("late".into())));
+    assert!(cache.diff_error("C:/repo", "readme.md").is_none());
     let newer = SessionFileDiffResult {
         path: "readme.md".into(),
         output: "+2 -0\n@@ -1,0 +1,2 @@\n+# newer\n".into(),
     };
-    assert!(cache.store_diff("C:/repo", "readme.md", newer_seq, newer));
-    assert!(!cache.store_diff("C:/repo", "readme.md", older_seq, sample.clone()));
+    assert!(cache.finish_diff("C:/repo", "readme.md", newer_seq, Ok(newer)));
+    assert!(!cache.finish_diff("C:/repo", "readme.md", older_seq, Ok(sample.clone())));
     assert!(cache.cached_diff("C:/repo", "readme.md").unwrap().output.contains("# newer"));
 
-    let stale_seq = cache.begin_request();
+    let failed = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    assert!(cache.finish_diff("C:/repo", "readme.md", failed, Err("unavailable".into())));
+    assert!(cache.cached_diff("C:/repo", "readme.md").is_none());
+    assert_eq!(cache.diff_error("C:/repo", "readme.md"), Some("unavailable"));
+    let stale_seq = cache.request_diff("C:/repo", "readme.md", false).unwrap();
+    assert!(cache.diff_error("C:/repo", "readme.md").is_none());
     cache.clear(Some("C:/repo"));
-    assert!(!cache.store_diff("C:/repo", "readme.md", stale_seq, sample));
+    assert!(!cache.finish_diff("C:/repo", "readme.md", stale_seq, Ok(sample)));
 }
 
 #[test]
@@ -150,43 +157,48 @@ fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
         ("c.rs", "C:/ws1"),
         ("d.rs", "C:/ws2"),
     ] {
-        let seq = cache.begin_request();
-        assert!(cache.store_diff(
+        cache.set_expanded(ws, idx, true);
+        let seq = cache.request_diff(ws, idx, false).unwrap();
+        assert!(cache.finish_diff(
             ws,
             idx,
             seq,
-            SessionFileDiffResult {
+            Ok(SessionFileDiffResult {
                 path: idx.into(),
                 output: big_payload.clone(),
-            },
+            }),
         ));
     }
     // 4 MiB byte budget evicts oldest entries while keeping the newest.
     assert!(cache.cached_diff("C:/ws1", "a.rs").is_none());
+    assert_eq!(cache.expanded_paths("C:/ws1").unwrap(), &BTreeSet::from(["c.rs".to_owned()]));
     assert!(cache.cached_diff("C:/ws2", "d.rs").is_some());
 
     // Rest trim drops non-active workspace diffs while protecting expanded paths.
-    let seq_e = cache.begin_request();
-    assert!(cache.store_diff(
+    let seq_e = cache.request_diff("C:/ws1", "e.rs", false).unwrap();
+    assert!(cache.finish_diff(
         "C:/ws1",
         "e.rs",
         seq_e,
-        SessionFileDiffResult {
+        Ok(SessionFileDiffResult {
             path: "e.rs".into(),
             output: "y".repeat(1_000_000)
-        },
+        }),
     ));
-    let expanded = BTreeSet::from(["c.rs".to_owned()]);
-    let evicted_rest = cache.trim_cold(Some("C:/ws1"), &expanded, false);
+    cache.trim_cold(Some("C:/ws1"), None, false);
     assert!(cache.cached_diff("C:/ws2", "d.rs").is_none());
     assert!(cache.cached_diff("C:/ws1", "c.rs").is_some(), "expanded diff must survive normal rest");
     assert!(
         cache.cached_diff("C:/ws1", "e.rs").is_none(),
         "unprotected diff evicted over 2 MiB budget"
     );
-    assert!(!evicted_rest.iter().any(|p| p == "c.rs"));
-    // Aggressive trim shrinks below 512 KiB and reports evicted active paths.
-    let evicted_warn = cache.trim_cold(Some("C:/ws1"), &expanded, true);
+    assert!(cache.expanded_paths("C:/ws1").unwrap().contains("c.rs"));
+    // Aggressive trim shrinks below 512 KiB and collapses evicted active paths.
+    cache.trim_cold(Some("C:/ws1"), None, true);
     assert!(cache.cached_diff("C:/ws1", "c.rs").is_none());
-    assert!(evicted_warn.iter().any(|p| p == "c.rs"));
+    assert!(cache.expanded_paths("C:/ws1").unwrap().is_empty());
+
+    cache.set_expanded("C:/ws1", r"src\lib.rs", true);
+    assert!(cache.is_expanded("C:/ws1", "src/lib.rs"));
+    assert!(cache.is_expanded("C:/ws1", r"src\lib.rs"));
 }

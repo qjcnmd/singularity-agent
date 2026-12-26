@@ -112,6 +112,13 @@ async fn workspace_config_and_single_instance_lock() {
         discovered.as_array().expect("discovered").iter().filter_map(Value::as_str).collect();
     assert_eq!(ids, vec!["alpha-model", "beta-model"]);
 
+    let mut invalid =
+        provider_config_json("local", "responses", "Local", &server.base_url, "alpha-model", 4096, 4096);
+    client.rpc_err("model.saveProvider", json!({ "provider": invalid })).await;
+    invalid["models"][0]["maxContextTokens"] = json!(64000);
+    invalid["models"][0]["reasoningVariants"] = json!(["on"]);
+    client.rpc_err("model.saveProvider", json!({ "provider": invalid })).await;
+
     for cross_origin in [
         "https://other-provider.example.invalid/v1",
         "http://127.0.0.1:1/v1",

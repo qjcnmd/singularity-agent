@@ -138,6 +138,11 @@ async fn git_diff_and_rewind_invariants() {
     let old_image = turn2_user["images"][0]["id"].as_str().expect("old branch image id");
 
     run_git(&env.workspace, &["mv", "mv_old.txt", "mv_new.txt"]);
+    let moved = client.rpc_ok("session.changedFiles", json!({ "workspaceRoot": ws })).await;
+    let moved = moved.as_array().expect("changed files");
+    assert!(moved.iter().any(|f| f["path"] == "mv_old.txt" && f["deleted"] == 4), "{moved:?}");
+    assert!(moved.iter().any(|f| f["path"] == "mv_new.txt" && f["added"] == 4), "{moved:?}");
+    assert!(client.file_diff(&ws, "mv_new.txt").await.starts_with("+4 -0\n"));
     std::fs::write(&mv_new, "completely\ndifferent\nrewritten\nbody\nnow\n").expect("rewrite mv_new");
     std::fs::write(&bracket_file, "export const id = 2\n").expect("modify [id]");
     std::fs::write(&plain_i_file, "export const i = 2\n").expect("modify i");

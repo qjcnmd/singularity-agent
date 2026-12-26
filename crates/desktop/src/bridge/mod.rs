@@ -199,11 +199,11 @@ pub enum BridgeEvent {
     },
     DirectoryPicked(Option<String>),
     FilesPicked {
-        draft_key: String,
+        draft_key: Arc<str>,
         paths: Vec<PathBuf>,
     },
     AttachmentRead {
-        draft_key: String,
+        draft_key: Arc<str>,
         path: PathBuf,
         result: Result<Option<ImageUpload>, String>,
     },
@@ -544,7 +544,7 @@ impl Bridge {
         });
     }
 
-    pub fn pick_files(&self, draft_key: String) {
+    pub fn pick_files(&self, draft_key: Arc<str>) {
         let queue = self.queue.clone();
         self.spawn_blocking(move || {
             let paths = pick_files_blocking();
@@ -552,7 +552,8 @@ impl Bridge {
         });
     }
 
-    pub fn read_attachment_image_async(&self, draft_key: String, path: PathBuf) {
+    pub fn read_attachment_image_async(&self, draft_key: &Arc<str>, path: PathBuf) {
+        let draft_key = Arc::clone(draft_key);
         let queue = self.queue.clone();
         self.spawn_blocking(move || {
             let result = read_attachment_image(&path);

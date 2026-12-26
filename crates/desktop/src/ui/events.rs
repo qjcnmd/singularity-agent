@@ -279,12 +279,11 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     changed |= app.annotations.clear_expired(clock_sec);
     changed |= app.settings.clear_expired(clock_sec);
 
-    if let Some((_, due)) = app.pending_search_query.as_ref()
-        && clock_sec >= *due
-        && let Some((q, _)) = app.pending_search_query.take()
-        && let Some(bridge) = app.bridge.as_ref()
-    {
-        bridge.search_sessions(q, None);
+    if app.search_due.is_some_and(|due| clock_sec >= due) {
+        app.search_due = None;
+        if let Some(bridge) = app.bridge.as_ref() {
+            bridge.search_sessions(app.store.search_query.clone(), None);
+        }
     }
 
     let mcp_connecting =
@@ -346,7 +345,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         push(app.right_rail.next_timer_delay(clock_sec));
         push(app.annotations.next_timer_delay(clock_sec));
         push(app.settings.next_timer_delay(clock_sec));
-        if let Some((_, due)) = app.pending_search_query.as_ref() {
+        if let Some(due) = app.search_due {
             push(Some(Duration::from_secs_f64((due - clock_sec).max(0.0))));
         }
         if app.next_relative_time_at > 0.0 {
@@ -459,35 +458,7 @@ fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
             crate::state::workspace::FileTab::Changes { cwd, .. } => Some(cwd.clone()),
             crate::state::workspace::FileTab::File { .. } => None,
         });
-    let protected_diff_paths: std::collections::BTreeSet<String> = if active_changes_cwd.is_some() {
-        app.file_panel
-            .expanded_diff_files
-            .iter()
-            .map(|p| crate::state::workspace::normalize_path(p))
-            .collect()
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    let evicted_diffs =
-        app.store
-            .trim_cold_caches(active_changes_cwd.as_deref(), &protected_diff_paths, aggressive);
-    let kept_ws_key = active_changes_cwd
-        .as_deref()
-        .or_else(|| app.store.active_workspace())
-        .map(crate::state::workspace::workspace_key);
-    app.expanded_diff_files_by_ws.retain(|ws, _| Some(ws.as_str()) == kept_ws_key.as_deref());
-    if !evicted_diffs.is_empty() {
-        let evicted_set: std::collections::BTreeSet<&str> =
-            evicted_diffs.iter().map(String::as_str).collect();
-        app.file_panel
-            .expanded_diff_files
-            .retain(|p| !evicted_set.contains(crate::state::workspace::normalize_path(p).as_str()));
-        if let Some(ws_key) = kept_ws_key
-            && let Some(set) = app.expanded_diff_files_by_ws.get_mut(&ws_key)
-        {
-            set.retain(|p| !evicted_set.contains(crate::state::workspace::normalize_path(p).as_str()));
-        }
-    }
+    app.store.trim_cold_caches(active_changes_cwd.as_deref(), aggressive);
     let active_draft_hashes: std::collections::BTreeSet<u64> = app
         .store
         .input_draft()

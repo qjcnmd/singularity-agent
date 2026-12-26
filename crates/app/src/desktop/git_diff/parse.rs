@@ -37,9 +37,6 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
                 continue;
             };
             let first_char = status_token[0];
-            if matches!(first_char, b'R' | b'C') {
-                let _old = parts.next();
-            }
             let Some(path_bytes) = parts.next() else { break };
             let rel = normalize_git_path(path_bytes);
             if rel.is_empty() {
@@ -63,15 +60,7 @@ pub(super) fn parse_raw_numstat(out: &[u8], files: &mut BTreeMap<String, Changed
         };
         let added = &chunk[..first_tab];
         let deleted = &after_first[..second_tab];
-        let path_field = &after_first[second_tab + 1..];
-        let path_bytes = if path_field.is_empty() {
-            let _old = parts.next();
-            let Some(new_bytes) = parts.next() else { break };
-            new_bytes
-        } else {
-            path_field
-        };
-        let rel = normalize_git_path(path_bytes);
+        let rel = normalize_git_path(&after_first[second_tab + 1..]);
         if !rel.is_empty()
             && let Some(file) = files.get_mut(rel.as_ref())
         {

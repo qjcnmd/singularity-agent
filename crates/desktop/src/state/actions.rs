@@ -114,9 +114,7 @@ impl AppStore {
             return false;
         }
         self.set_viewport_anchor(ViewportAnchor::Following, now);
-        if let Some(write) = self.drafts.clear_if_unchanged(&key, &draft, now) {
-            dispatch_draft_write(bridge, write);
-        }
+        dispatch_draft_write(bridge, self.drafts.remove(vec![key.clone()]));
         self.in_flight_submits.insert(origin.clone(), (key, draft.clone()));
         match session_id {
             None => {
@@ -155,7 +153,7 @@ impl AppStore {
     }
 
     pub(crate) fn edit_draft(&mut self, now: Instant, f: impl FnOnce(&mut Draft) -> bool) {
-        if let Some(key) = self.draft_key().map(str::to_owned) {
+        if let Some(key) = self.ready_draft_key().map(str::to_owned) {
             self.drafts.edit(&key, now, f);
         }
     }

@@ -20,36 +20,30 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             sync_after_state_change(app);
             ensure_data_loaded(app);
         }
-        SidebarAction::SearchChanged => {
-            let q = app.sidebar.search.text.trim().to_owned();
-            app.store.search_query = q.clone();
-            if q.is_empty() {
-                app.pending_search_query = None;
-                app.store.search_results.clear();
-            } else {
-                app.pending_search_query = Some((q, app.last_clock.unwrap_or(0.0) + 0.15));
+        SidebarAction::SearchChanged | SidebarAction::ClearSearch => {
+            if matches!(action, SidebarAction::ClearSearch) {
+                app.sidebar.search = TextEdit::new("");
+            }
+            let query = app.sidebar.search.text.trim();
+            if query != app.store.search_query {
+                app.store.search_query = query.to_owned();
+                app.store.search_results = None;
+                app.search_due = (!query.is_empty()).then_some(app.last_clock.unwrap_or(0.0) + 0.15);
             }
         }
-        SidebarAction::ClearSearch => {
-            app.sidebar.search = TextEdit::new("");
-            app.pending_search_query = None;
-            app.store.search_query.clear();
-            app.store.search_results.clear();
-        }
         SidebarAction::OpenSearchHit { session_id, entry_id } => {
-            app.pending_branch_switch = None;
             app.search_landing = None;
             if let Some(bridge) = app.bridge.as_ref()
                 && app.store.select_session(&session_id, bridge)
                 && !entry_id.is_empty()
             {
-                let target = super::super::PendingBranchSwitch {
+                app.search_landing = Some(super::super::SearchLanding {
                     selection_request: app.store.selection_request(),
                     session_id,
                     entry_id,
-                };
-                app.pending_branch_switch = Some(target.clone());
-                app.search_landing = Some((target, app.store.search_query.clone()));
+                    query: app.store.search_query.clone(),
+                    branch_requested: false,
+                });
             }
             sync_after_state_change(app);
             ensure_data_loaded(app);

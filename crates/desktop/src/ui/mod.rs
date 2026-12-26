@@ -16,7 +16,6 @@ pub mod right_rail;
 pub mod settings;
 pub mod sidebar;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -76,11 +75,12 @@ pub struct ImageLightboxState {
     pub pixels: Option<Pixels>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingBranchSwitch {
-    pub selection_request: u64,
-    pub session_id: String,
-    pub entry_id: String,
+struct SearchLanding {
+    selection_request: u64,
+    session_id: String,
+    entry_id: String,
+    query: String,
+    branch_requested: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,13 +147,8 @@ pub struct DesktopApp {
     pub last_scroll_to_latest_seq: u64,
     pub pending_copy: Option<String>,
     pub pending_open_urls: Vec<String>,
-    pub pending_branch_switch: Option<PendingBranchSwitch>,
-    search_landing: Option<(PendingBranchSwitch, String)>,
-    pub pending_search_query: Option<(String, f64)>,
-    pub inflight_diffs: BTreeSet<(String, String)>,
-    pub diff_errors: BTreeMap<(String, String), String>,
-    pub expanded_diff_files_by_ws: BTreeMap<String, BTreeSet<String>>,
-    pub last_changes_ws_key: Option<String>,
+    search_landing: Option<SearchLanding>,
+    search_due: Option<f64>,
     pub images: dispatch::ImageCacheUi,
     pub next_relative_time_at: f64,
     pub reduced_motion: std::cell::Cell<bool>,
@@ -212,13 +207,8 @@ impl DesktopApp {
             last_scroll_to_latest_seq: 0,
             pending_copy: None,
             pending_open_urls: Vec::new(),
-            pending_branch_switch: None,
             search_landing: None,
-            pending_search_query: None,
-            inflight_diffs: BTreeSet::new(),
-            diff_errors: BTreeMap::new(),
-            expanded_diff_files_by_ws: BTreeMap::new(),
-            last_changes_ws_key: None,
+            search_due: None,
             images: dispatch::ImageCacheUi::default(),
             next_relative_time_at: 0.0,
             reduced_motion: std::cell::Cell::new(false),

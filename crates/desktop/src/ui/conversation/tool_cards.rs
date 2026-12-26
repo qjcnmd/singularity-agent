@@ -6,12 +6,12 @@ use rune::{Color, Cursor, El, IntersectionSpec, Pixels, ScrollSpec, SurfaceFit, 
 use serde_json::Value;
 
 use crate::icons;
-use crate::state::activity::tool_display;
+use crate::state::activity::{has_task_action, tool_display};
 use crate::state::copy::{format_turn_duration, tool_status_text};
 use crate::state::todos::parse_todos;
 use crate::state::tool_catalog::{
     QuestionPromptItem, SpecialToolOutput, ToolSpec, first_line, get_tool_spec, parse_question_answers,
-    parse_question_args, tool_argument, tool_summary, tool_tracks_live_tasks,
+    parse_question_args, tool_argument, tool_summary,
 };
 use crate::state::workspace::display_path;
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
@@ -98,12 +98,8 @@ pub(super) fn tool_card_view<S: 'static>(
     );
     let on_cp: StrCb<S> = Rc::new(move |s: &mut S, k| cb_cp(s, ConversationAction::Copied { key: k }));
     let spec = get_tool_spec(name);
-    let tracks_live = tool_tracks_live_tasks(name);
-    let is_task_action = tracks_live
-        && args
-            .as_object()
-            .and_then(|o| o.get("task_action"))
-            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false) && v.as_str() != Some(""));
+    let tracks_live = spec.is_some_and(|s| s.tracks_live_tasks);
+    let is_task_action = tracks_live && has_task_action(args);
     // Only live background tasks can override a saved result. Borrow ordinary tool
     // output, including images and file contents, even when the card is expanded.
     let has_background_id = result.is_some_and(|r| r.background_task_id.is_some());

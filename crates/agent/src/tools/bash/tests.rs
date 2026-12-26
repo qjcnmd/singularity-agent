@@ -410,5 +410,6 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
         let (int_count, notifs) = reconcile_counts(reopened2.data(), tid);
         assert_eq!((int_count, notifs.len()), (1, 1));
         assert!(notifs[0].contains("was interrupted and is no longer running"));
+        assert!(notifs[0].contains("snapshot and may be incomplete"));
     }
 }

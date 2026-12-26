@@ -217,25 +217,6 @@ impl WorkerTool {
 
 pub(crate) const ABORTED_MESSAGE: &str = "Operation aborted";
 
-pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
-    match tool {
-        BuiltinToolName::Bash => bash::spec(),
-        BuiltinToolName::CodeExec => code_exec::spec(),
-        BuiltinToolName::Read => read::spec(),
-        BuiltinToolName::Grep => grep::spec(),
-        BuiltinToolName::Glob => glob::spec(),
-        BuiltinToolName::Edit => edit::spec(),
-        BuiltinToolName::Write => write::spec(),
-        BuiltinToolName::Todo => todo::spec(),
-        BuiltinToolName::AskUserQuestion => super::question::spec(),
-        BuiltinToolName::Skill => skill::spec(),
-        BuiltinToolName::WebSearch => web::search_spec(),
-        BuiltinToolName::WebFetch => web::fetch_spec(),
-        BuiltinToolName::McpSchema => mcp::schema_spec(),
-        BuiltinToolName::McpCall => mcp::call_spec(),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StaticToolMeta {
     pub module_id: &'static str,
@@ -252,15 +233,20 @@ pub(crate) enum BuiltinToolGroup {
     Mcp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BuiltinToolPolicy {
+    schema: fn() -> ToolDefinition,
     pub group: BuiltinToolGroup,
     pub scriptable: bool,
+}
+
+pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
+    (tool_policy(tool).schema)()
 }
 
 pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
     match tool {
         BuiltinToolName::Bash => BuiltinToolPolicy {
+            schema: bash::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "bash",
                 detail: "在工作目录执行命令与管理后台任务",
@@ -270,6 +256,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::CodeExec => BuiltinToolPolicy {
+            schema: code_exec::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "code-exec",
                 detail: "在 QuickJS 沙箱中自由编排多工具串并行调用",
@@ -279,6 +266,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: false,
         },
         BuiltinToolName::Read => BuiltinToolPolicy {
+            schema: read::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "read",
                 detail: "读取文本、图片或目录",
@@ -288,6 +276,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Grep => BuiltinToolPolicy {
+            schema: grep::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "grep",
                 detail: "在工作区搜索文件内容",
@@ -297,6 +286,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Glob => BuiltinToolPolicy {
+            schema: glob::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "glob",
                 detail: "按通配符查找工作区文件",
@@ -306,6 +296,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Edit => BuiltinToolPolicy {
+            schema: edit::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "edit",
                 detail: "精确替换文本文件内容",
@@ -315,6 +306,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Write => BuiltinToolPolicy {
+            schema: write::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "write",
                 detail: "创建或覆盖写入文本文件",
@@ -324,6 +316,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Todo => BuiltinToolPolicy {
+            schema: todo::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "todo",
                 detail: "管理多步骤任务待办清单",
@@ -333,6 +326,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: false,
         },
         BuiltinToolName::AskUserQuestion => BuiltinToolPolicy {
+            schema: super::question::spec,
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "ask-user-question",
                 detail: "向用户提问",
@@ -341,15 +335,28 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             }),
             scriptable: false,
         },
-        BuiltinToolName::WebSearch | BuiltinToolName::WebFetch => BuiltinToolPolicy {
+        BuiltinToolName::WebSearch => BuiltinToolPolicy {
+            schema: web::search_spec,
+            group: BuiltinToolGroup::Web,
+            scriptable: true,
+        },
+        BuiltinToolName::WebFetch => BuiltinToolPolicy {
+            schema: web::fetch_spec,
             group: BuiltinToolGroup::Web,
             scriptable: true,
         },
         BuiltinToolName::Skill => BuiltinToolPolicy {
+            schema: skill::spec,
             group: BuiltinToolGroup::Skills,
             scriptable: false,
         },
-        BuiltinToolName::McpSchema | BuiltinToolName::McpCall => BuiltinToolPolicy {
+        BuiltinToolName::McpSchema => BuiltinToolPolicy {
+            schema: mcp::schema_spec,
+            group: BuiltinToolGroup::Mcp,
+            scriptable: true,
+        },
+        BuiltinToolName::McpCall => BuiltinToolPolicy {
+            schema: mcp::call_spec,
             group: BuiltinToolGroup::Mcp,
             scriptable: true,
         },
@@ -407,22 +414,16 @@ impl ToolRegistrySnapshot {
         }
     }
 
+    fn enabled_tools(&self) -> impl Iterator<Item = BuiltinToolName> {
+        BuiltinToolName::ALL.iter().copied().filter(|&tool| self.is_enabled(tool))
+    }
+
     pub(crate) fn provider_schemas(&self) -> Vec<ToolDefinition> {
-        BuiltinToolName::ALL
-            .iter()
-            .copied()
-            .filter(|&tool| self.is_enabled(tool))
-            .map(tool_schema)
-            .collect()
+        self.enabled_tools().map(tool_schema).collect()
     }
 
     pub(super) fn enabled_tool_names(&self) -> Vec<&'static str> {
-        BuiltinToolName::ALL
-            .iter()
-            .copied()
-            .filter(|&tool| self.is_enabled(tool))
-            .map(BuiltinToolName::as_str)
-            .collect()
+        self.enabled_tools().map(BuiltinToolName::as_str).collect()
     }
 
     fn script_snapshot(&self) -> Self {

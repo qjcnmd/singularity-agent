@@ -1,19 +1,20 @@
-use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 
-pub(super) fn load_image(full_path: &Path, display_path: &str, signal: &CancellationToken) -> ToolExecution {
+pub(super) fn load_image(
+    full_path: &Path,
+    display_path: &str,
+    reader: impl Read,
+    signal: &CancellationToken,
+) -> ToolExecution {
     if signal.is_cancelled() {
         return error_result(ABORTED_MESSAGE);
     }
-    let file = match File::open(full_path) {
-        Ok(file) => file,
-        Err(error) => return error_result(format!("Could not read file: {display_path}. {error}")),
-    };
-    let image = match crate::image::InputImage::read(full_path, file) {
+    let image = match crate::image::InputImage::read(full_path, reader) {
         Ok(image) => image,
         Err(error) => return error_result(error),
     };

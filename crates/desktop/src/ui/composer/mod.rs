@@ -258,7 +258,7 @@ pub fn composer_view<S: 'static>(
     let draft = store.input_draft();
     let session_id = store.active_session_id();
     let pending_q = store.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some());
-    let input_disabled = store.draft_key().is_none() || !store.drafts.is_hydrated();
+    let input_disabled = store.ready_draft_key().is_none();
     let phase = selected_session_phase(&store.sync, session_id);
     let busy = matches!(phase, SessionPhase::Running | SessionPhase::Compacting | SessionPhase::Stopping);
     let submission = store.submission_state();
@@ -463,13 +463,6 @@ pub fn composer_view<S: 'static>(
         };
         anchor = anchor.child(el().absolute(0.0, -(est_h + 8.0)).w_full().child(animated));
     }
-    let stopped = !busy
-        && session_id.is_some()
-        && store
-            .sync
-            .session
-            .as_ref()
-            .is_some_and(|session| session.summary.status == Some(protocol::TurnStatus::Stopped));
     let region = col()
         .key("composer-region")
         .w_full()
@@ -477,10 +470,6 @@ pub fn composer_view<S: 'static>(
         .px(24.0)
         .pb(16.0)
         .children(session_id.is_none().then(|| context_capsules_bar(store, tokens, ui, on_action)))
-        .children(
-            stopped
-                .then(|| super::primitives::lbl("已停止生成", 12.0, 400.0, 18.0, tokens.ink_faint).mb(6.0)),
-        )
         .child(anchor);
     row().w_full().center().child(region)
 }

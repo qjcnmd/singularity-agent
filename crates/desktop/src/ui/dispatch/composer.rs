@@ -65,22 +65,23 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 app.store.abort_session(sid, bridge);
             }
         }
-        ComposerAction::Attach => {
-            if let (Some(key), Some(bridge)) = (app.store.draft_key().map(str::to_owned), app.bridge.as_ref())
-            {
-                bridge.pick_files(key);
-            }
-        }
-        ComposerAction::DropFiles(paths) => {
-            if let (Some(key), Some(bridge)) = (app.store.draft_key().map(str::to_owned), app.bridge.as_ref())
-            {
-                for p in paths {
-                    bridge.read_attachment_image_async(key.clone(), p);
+        ComposerAction::Attach | ComposerAction::DropFiles(_) => {
+            let (Some(key), Some(bridge)) =
+                (app.store.ready_draft_key().map(str::to_owned), app.bridge.as_ref())
+            else {
+                return;
+            };
+            let target = app.store.drafts.attachment_target(&key);
+            if let ComposerAction::DropFiles(paths) = action {
+                for path in paths {
+                    bridge.read_attachment_image_async(&target, path);
                 }
+            } else {
+                bridge.pick_files(target);
             }
         }
         ComposerAction::PasteImagePng { png, width: _, height: _ } => {
-            if app.store.draft_key().is_none() {
+            if app.store.ready_draft_key().is_none() {
                 return;
             }
             if png.len() > MAX_IMAGE_BYTES {

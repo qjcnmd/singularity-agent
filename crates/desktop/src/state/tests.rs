@@ -198,7 +198,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
 }
 
 #[test]
-fn draft_serialization_debounce_and_clear_if_unchanged() {
+fn draft_serialization_debounce_and_removal() {
     let now = Instant::now();
     let mut store = DraftStore::default();
     let img = ImageUpload {
@@ -218,8 +218,7 @@ fn draft_serialization_debounce_and_clear_if_unchanged() {
     let parsed = Draft::from_json(draft.to_json()).expect("parse draft");
     assert_eq!(parsed, draft);
 
-    store.set("s1", draft.clone(), now);
-    assert!(store.has_pending_save("s1"));
+    store.set("s1", draft, now);
     assert_eq!(store.next_save(), Some(now + Duration::from_millis(250)));
     assert!(store.take_due(now + Duration::from_millis(249)).is_empty());
     let due = store.take_due(now + Duration::from_millis(250));
@@ -228,14 +227,13 @@ fn draft_serialization_debounce_and_clear_if_unchanged() {
     assert!(matches!(due[0], DraftWrite::Save { .. }));
 
     store.edit("s1", now, |_| false);
-    assert!(!store.has_pending_save("s1"));
-    let mut modified = draft.clone();
-    modified.text = "新草稿".into();
-    store.set("s1", modified, now);
-    let write = store.clear_if_unchanged("s1", &draft, now);
-    assert!(matches!(write, Some(DraftWrite::Save { .. })));
-    assert_eq!(store.get("s1").text, "新草稿");
-    assert!(store.get("s1").annotations.is_empty());
+    assert_eq!(store.next_save(), None);
+    let target = store.attachment_target("s1");
+    assert!(matches!(store.remove(vec!["s1".into()]), DraftWrite::Remove { .. }));
+    assert!(!store.get("s1").is_non_empty());
+    let next = store.attachment_target("s1");
+    assert!(!store.accepts_attachment(&target));
+    assert!(store.accepts_attachment(&next));
 }
 
 #[test]
@@ -327,13 +325,28 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
     assert_eq!(todo_summary(&todos), "1/3 · B");
     assert_eq!(plain_command_output("\x1b[31merr\x1b[0m ok"), "err ok");
 
-    let rows = build_timeline(&[turn], None, None);
+    let rows = build_timeline(std::slice::from_ref(&turn), None, None);
     assert_eq!(rows.len(), 2);
     match &rows[1].item {
         TimelineItem::ActivityGroup { rows: act } => {
             let summary = summarize_activity(act, &[]);
             assert_eq!(summary.step_count, 3);
             assert_eq!(summary.label, "已运行命令");
+            // Only thinking precedes the rejected write. The successful todo is a separate action.
+            let mut failed = (*turn).clone();
+            failed
+                .items
+                .retain(|item| !matches!(item, HistoryItem::Tool { name, .. } if name == "todo"));
+            let Some(HistoryItem::Tool { status, name, .. }) = failed.items.last_mut() else {
+                unreachable!()
+            };
+            *name = "write".into();
+            *status = ToolStatus::Failed;
+            let rows = build_timeline(&[Arc::new(failed)], None, None);
+            let TimelineItem::ActivityGroup { rows } = &rows[1].item else {
+                unreachable!()
+            };
+            assert_eq!(summarize_activity(rows, &[]).status, ToolStatus::Failed);
         }
         _ => panic!("expected ActivityGroup"),
     }
@@ -581,6 +594,16 @@ fn accept_session_read_never_regresses_live_sessions_when_session_is_none() {
     let live = store.sync.live_sessions.get(&sid).expect("live session");
     assert_eq!(live.revision, read.revision + 10);
     assert_eq!(live.phase, SessionPhase::Running);
+
+    // Buffered stream events can predate a newer session snapshot.
+    store.apply_stream_frame(StreamEnvelope {
+        revision: live.revision,
+        event: StreamEvent::SessionChanged {
+            session_id: sid.clone(),
+            payload: read.runtime,
+        },
+    });
+    assert_eq!(store.sync.live_sessions[&sid].phase, SessionPhase::Running);
 }
 
 #[test]
@@ -591,6 +614,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.prefs.sidebar_view.collapsed.push(ws_key.clone());
     store.drafts.set(TEST_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
+    let draft_key = store.drafts.attachment_target(TEST_SESSION_ID);
     store.prefs.viewport_anchors.insert(
         TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
@@ -612,6 +636,15 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         BridgeEvent::WorkspaceRemoved {
             root: TEST_WORKSPACE_ROOT.into(),
             result: Ok(()),
+        },
+        None,
+        now,
+    );
+    store.apply_bridge_event(
+        BridgeEvent::AttachmentRead {
+            draft_key,
+            path: "late.txt".into(),
+            result: Ok(None),
         },
         None,
         now,
@@ -651,6 +684,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     });
     assert!(store.timeline_revision() > rev_loaded);
     let session = store.sync.session.as_ref().unwrap();
+    assert_eq!(session.runtime.phase, SessionPhase::Running);
     assert_eq!(
         store.active_timeline(),
         build_timeline(&session.facts, Some(&session.runtime), session.preparing.as_ref()).as_slice()
@@ -733,6 +767,35 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     };
     apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
     assert_eq!(preparing(&store), Some(progress.clone()));
+
+    let update = |store: &mut AppStore, id: &str, phase, state| {
+        store.apply_stream_frame(StreamEnvelope {
+            revision: store.sync.revision + 1,
+            event: StreamEvent::BackgroundTaskUpdated {
+                session_id: id.into(),
+                payload: Box::new(protocol::BackgroundTaskUpdate {
+                    phase,
+                    task: protocol::VisibleBackgroundTask {
+                        task_id: "job".into(),
+                        command: "echo test".into(),
+                        description: String::new(),
+                        output: String::new(),
+                        state,
+                    },
+                }),
+            },
+        });
+    };
+    update(&mut store, "other", SessionPhase::Idle, protocol::BackgroundTaskState::Running);
+    assert_eq!(store.sync.session.as_ref().unwrap().runtime.phase, SessionPhase::Running);
+    assert!(store.active_background_tasks().is_empty());
+    update(&mut store, TEST_SESSION_ID, SessionPhase::Running, protocol::BackgroundTaskState::Running);
+    assert_eq!(store.active_background_tasks().len(), 1);
+    let stopped = protocol::BackgroundTaskState::Stopped { duration_ms: 10 };
+    update(&mut store, TEST_SESSION_ID, SessionPhase::Stopping, stopped.clone());
+    assert_eq!(store.active_background_tasks().len(), 1);
+    assert_eq!(store.active_background_tasks()[0].state, stopped);
+    assert!(store.sync.session.as_ref().unwrap().preparing.is_none());
     apply(
         &mut store,
         TurnEvent::ToolPreparing(protocol::ToolPreparation { argument_bytes: 4096, ..progress }),
@@ -856,8 +919,13 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
 
     store.mark_loading("s2".into());
     assert!(!store.needs_load("s2"));
+    assert!(!store.is_ready("s2"));
     assert!(store.apply_loaded("s2", Some(cold_draft.to_json())));
     assert_eq!(store.get("s2").text, "cold");
+    let target = store.attachment_target("s2");
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    assert_eq!(store.get("s2").text, "cold");
+    drop(target);
     // Clean inactive s2 is evicted back to persisted_keys; active s1 stays in RAM.
     assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
     assert!(!store.get("s2").is_non_empty());
@@ -883,14 +951,28 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
     };
     // Unconfirmed save still protects s2 from eviction.
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.mark_saved("s2", *seq, false);
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.set("s2", cold_draft, now);
+    let writes = store.flush_all();
+    let DraftWrite::Save { seq: latest, .. } = &writes[0] else {
+        panic!("expected save")
+    };
     store.mark_saved("s2", *seq, true);
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.mark_saved("s2", *latest, true);
     assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
     assert!(store.needs_load("s2"));
 
     // Failed disk read must not leave key stuck in an infinite retry loop.
     store.mark_loading("s2".into());
-    store.mark_load_failed("s2");
+    assert!(!store.apply_loaded("s2", None));
     assert!(!store.needs_load("s2"));
+    assert!(store.is_ready("s2"));
+    store.evict_clean_inactive(None);
+    store.mark_loading("s1".into());
+    store.remove(vec!["s1".into()]);
+    assert!(!store.apply_loaded("s1", Some(active_draft.to_json())));
 }
 
 #[test]

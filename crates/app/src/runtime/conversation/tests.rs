@@ -250,44 +250,59 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     assert_eq!(read_runtime().await.pending_selection, None);
 
     update(next_a.clone(), 64_000).await;
+    let catalog = |effort: &str| {
+        Arc::new(RedactedModelCatalog {
+            error: None,
+            default_selection: Some(initial.clone()),
+            providers: vec![RedactedProvider {
+                api_protocol: ProviderApiProtocol::Messages,
+                provider_id: "local".into(),
+                display_name: None,
+                base_url: "http://127.0.0.1".into(),
+                credential_configured: false,
+                models: vec![
+                    RedactedModel {
+                        model_id: "m1".into(),
+                        max_context_tokens: 32_000,
+                        max_output_tokens: 4_096,
+                        reasoning_variants: Some(vec!["medium".into()]),
+                        icon: None,
+                    },
+                    RedactedModel {
+                        model_id: "m2".into(),
+                        max_context_tokens: 64_000,
+                        max_output_tokens: 4_096,
+                        reasoning_variants: Some(vec![effort.into()]),
+                        icon: None,
+                    },
+                    RedactedModel {
+                        model_id: "m3".into(),
+                        max_context_tokens: 128_000,
+                        max_output_tokens: 4_096,
+                        reasoning_variants: None,
+                        icon: None,
+                    },
+                ],
+            }],
+            web_search: RedactedWebSearchConfig {
+                base_url: String::new(),
+                credential_configured: false,
+            },
+        })
+    };
     mailbox
-        .send(Command::Domain(SessionCommand::InvalidatePrefix {
-            catalog: Some(Arc::new(RedactedModelCatalog {
-                error: None,
-                default_selection: Some(initial.clone()),
-                providers: vec![RedactedProvider {
-                    api_protocol: ProviderApiProtocol::Messages,
-                    provider_id: "local".into(),
-                    display_name: None,
-                    base_url: "http://127.0.0.1".into(),
-                    credential_configured: true,
-                    models: vec![
-                        RedactedModel {
-                            model_id: "m1".into(),
-                            max_context_tokens: 32_000,
-                            max_output_tokens: 4_096,
-                            reasoning_variants: None,
-                            icon: None,
-                        },
-                        RedactedModel {
-                            model_id: "m2".into(),
-                            max_context_tokens: 64_000,
-                            max_output_tokens: 4_096,
-                            reasoning_variants: Some(vec!["low".into()]),
-                            icon: None,
-                        },
-                    ],
-                }],
-                web_search: RedactedWebSearchConfig {
-                    base_url: String::new(),
-                    credential_configured: false,
-                },
-            })),
-        }))
+        .send(Command::Domain(SessionCommand::InvalidatePrefix { catalog: Some(catalog("high")) }))
+        .expect("refresh keyless provider");
+    assert_eq!(read_runtime().await.pending_selection.as_ref(), Some(&next_a));
+    mailbox
+        .send(Command::Domain(SessionCommand::InvalidatePrefix { catalog: Some(catalog("low")) }))
         .expect("invalidate catalog with dropped reasoning variant");
     assert_eq!(read_runtime().await.pending_selection, None);
 
-    update(next_b.clone(), 128_000).await;
+    update(next_a.clone(), 64_000).await;
+    let invalidated = catalog("low");
+    let queued = next_b.clone();
+    let (update_tx, update_rx) = oneshot::channel();
     let summary_snapshot = writer.read_async(agent::session::SessionData::summary_snapshot).await;
     let gen_before = prefix_cache.generation();
     let (rename_tx, rename_rx) = oneshot::channel();
@@ -298,6 +313,13 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
                 reply: rename_tx,
             });
             assert!(actor.is_writing());
+            actor.handle_command(SessionCommand::InvalidatePrefix { catalog: Some(invalidated) });
+            assert!(actor.state.pending_model.is_none());
+            actor.handle_command(SessionCommand::UpdateSettings {
+                selection: queued,
+                context_window: 128_000,
+                reply: update_tx,
+            });
             actor.settle(
                 SessionOperation::Turn,
                 OperationSettlement::without_terminal(Ok(TurnStatus::Stopped)),
@@ -305,6 +327,7 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
             );
         })))
         .expect("overlap rename and settle");
+    update_rx.await.expect("update recv").expect("update ok");
     rename_rx.await.expect("rename recv").expect("rename ok");
 
     let rt = read_runtime().await;

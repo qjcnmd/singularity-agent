@@ -15,35 +15,15 @@ pub struct UserQuestionOption {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserQuestion {
     pub id: String,
     pub question: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub options: Vec<UserQuestionOption>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub multi_select: bool,
-}
-
-impl<'de> Deserialize<'de> for UserQuestion {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Wire {
-            id: String,
-            question: String,
-            #[serde(default, deserialize_with = "deserialize_null_default")]
-            options: Vec<UserQuestionOption>,
-            #[serde(default, deserialize_with = "deserialize_null_default")]
-            multi_select: bool,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
-            id: wire.id,
-            question: wire.question,
-            options: wire.options,
-            multi_select: wire.multi_select,
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

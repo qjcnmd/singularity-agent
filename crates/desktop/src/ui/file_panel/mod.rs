@@ -53,14 +53,11 @@ pub enum FilePanelAction {
 
 #[derive(Debug, Clone)]
 pub struct FilePanelUi {
-    pub expanded_diff_files: BTreeSet<String>,
-    pub inflight_diffs: BTreeSet<String>,
     pub markdown_source_tabs: BTreeSet<String>,
     pub resizing: bool,
     pub resize_start_width: f32,
     pub loading_tabs: BTreeSet<String>,
     pub tab_errors: BTreeMap<String, String>,
-    pub diff_errors: BTreeMap<String, String>,
     pub action_errors: BTreeMap<String, String>,
     pub copied_key: TimedFlag<String>,
     drawer: DrawerTween,
@@ -69,14 +66,11 @@ pub struct FilePanelUi {
 impl Default for FilePanelUi {
     fn default() -> Self {
         Self {
-            expanded_diff_files: BTreeSet::new(),
-            inflight_diffs: BTreeSet::new(),
             markdown_source_tabs: BTreeSet::new(),
             resizing: false,
             resize_start_width: 0.0,
             loading_tabs: BTreeSet::new(),
             tab_errors: BTreeMap::new(),
-            diff_errors: BTreeMap::new(),
             action_errors: BTreeMap::new(),
             copied_key: TimedFlag::default(),
             drawer: DrawerTween::new(DUR_DRAWER, 0.0),
@@ -97,9 +91,6 @@ impl FilePanelUi {
         open || self.drawer.is_active()
     }
 
-    pub fn toggle_diff_file(&mut self, path: &str) {
-        toggle_set(&mut self.expanded_diff_files, path);
-    }
     pub fn toggle_markdown_source(&mut self, tab_id: &str) {
         toggle_set(&mut self.markdown_source_tabs, tab_id);
     }
@@ -201,9 +192,7 @@ pub fn file_panel_view<S: 'static>(
         match active {
             FileTab::Changes { cwd, .. } => match store.workspace_changes.latest_changed_files(cwd) {
                 None => el().px(16.0).py(16.0).child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint)),
-                Some(files) => {
-                    changed_files_body(cwd, files, store, tokens, syn_theme, ui, on_action.clone())
-                }
+                Some(files) => changed_files_body(cwd, files, store, tokens, syn_theme, on_action.clone()),
             },
             FileTab::File { id, path, cwd, .. } => match find_open_document(store, cwd, path) {
                 Some(doc) if is_markdown(path) && !ui.markdown_source_tabs.contains(id) => {
@@ -484,7 +473,6 @@ pub(super) fn changed_files_body<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     syn_theme: &SyntaxTheme,
-    ui: &FilePanelUi,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
     if files.is_empty() {
@@ -504,7 +492,7 @@ pub(super) fn changed_files_body<S: 'static>(
         .pb(24.0)
         .gap(4.0);
     for file in files {
-        let is_open = ui.expanded_diff_files.contains(&file.path);
+        let is_open = store.workspace_changes.is_expanded(cwd, &file.path);
         let (name, dir) = split_path_name_dir(&file.path);
         let (pt, pp, act_t, act_p) =
             (file.path.clone(), file.path.clone(), on_action.clone(), on_action.clone());
@@ -569,7 +557,7 @@ pub(super) fn changed_files_body<S: 'static>(
                         .min_w(0.0)
                         .child(edit_diff_view(&d.path, &d.output, None, false, tokens, syn_theme)),
                 );
-            } else if let Some(err) = ui.diff_errors.get(&file.path) {
+            } else if let Some(err) = store.workspace_changes.diff_error(cwd, &file.path) {
                 let (rc, rp, ra) = (cwd.to_owned(), file.path.clone(), on_action.clone());
                 card = card.child(
                     inline_error_retry_row(err, 12.0, 16.0, false, "重试", tokens, move |s: &mut S| {

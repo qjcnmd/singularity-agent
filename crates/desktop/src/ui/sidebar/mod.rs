@@ -2,7 +2,7 @@ mod rows;
 
 use std::collections::BTreeSet;
 
-use protocol::{SessionSearchHit, Workspace};
+use protocol::Workspace;
 use rune::{
     Color, Cursor, El, InputMode, Key, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input,
 };
@@ -16,7 +16,7 @@ use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
 use crate::state::prefs::{SIDEBAR_WIDTH_MIN, clamp_sidebar_width};
-use crate::state::workspace::workspace_key;
+use crate::state::workspace::{resolve_session_title, workspace_key};
 use crate::theme::{HEADER_HEIGHT, RADIUS_LG, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 pub(super) use rows::current_epoch_secs;
@@ -269,8 +269,8 @@ pub fn sidebar_view<S: 'static>(
         .child(lbl("新建任务", 13.0, 400.0, 18.0, tokens.ink));
 
     let search = search_input_row(tokens, ui, on_action.clone(), on_search_edit);
-    let middle = if !ui.search.text.trim().is_empty() {
-        search_results_section(store, tokens, &store.search_results, on_action.clone())
+    let middle = if !store.search_query.is_empty() {
+        search_results_section(store, tokens, on_action.clone())
     } else {
         workspace_section(store, tokens, ui, now_secs, on_action.clone())
     };
@@ -491,7 +491,6 @@ pub(super) fn search_input_row<S: 'static>(
 pub(super) fn search_results_section<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    hits: &[SessionSearchHit],
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
     let mut list = col()
@@ -502,6 +501,9 @@ pub(super) fn search_results_section<S: 'static>(
         .gap(4.0)
         .pb(14.0)
         .scroll(ScrollSpec { stick_bottom: false });
+    let Some(hits) = store.search_results.as_ref() else {
+        return list;
+    };
     if hits.is_empty() {
         return list.child(el().w_full().px(10.0).py(8.0).child(lbl(
             "没有匹配的任务",
@@ -514,14 +516,18 @@ pub(super) fn search_results_section<S: 'static>(
     let selected_id = store.active_session_id();
     for hit in hits {
         let active = selected_id == Some(hit.session_id.as_str());
-        let title = hit.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(NEW_TASK_TITLE);
+        let sessions = store.sessions_for_workspace(&hit.workspace_root);
+        let Some(summary) = sessions.iter().find(|s| s.thread_id == hit.session_id) else {
+            continue;
+        };
+        let title = resolve_session_title(sessions, summary);
         let ws_label = workspace_name(&Workspace { root: hit.workspace_root.clone() });
         let (sid, eid, pick) = (hit.session_id.clone(), hit.entry_id.clone(), on_action.clone());
         let head = row()
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(lbl(title, 13.0, 550.0, 17.0, tokens.ink).truncate().grow(1.0).min_w(0.0))
+            .child(lbl(&title, 13.0, 550.0, 17.0, tokens.ink).truncate().grow(1.0).min_w(0.0))
             .child(lbl(&ws_label, 11.0, 400.0, 14.0, tokens.ink_faint).truncate().max_w(96.0));
         let card = col()
             .key(format!("sidebar-hit-{}", hit.session_id))

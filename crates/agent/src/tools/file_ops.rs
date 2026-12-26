@@ -19,14 +19,14 @@ const COMPACT_FUZZY_DIFF_LINES: usize = 12;
 const COMPACT_FUZZY_DIFF_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
+enum FileStamp {
+    Observed { modified: Option<SystemTime>, len: u64 },
+    Stale,
 }
 
 impl FileStamp {
     fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        Self {
+        Self::Observed {
             modified: metadata.modified().ok(),
             len: metadata.len(),
         }
@@ -99,14 +99,18 @@ impl FileReadTracker {
                     let Some(entry_time) = app_core::iso_to_system_time(timestamp) else {
                         continue;
                     };
-                    let slot = latest_seen.entry(resolve_tool_path(cwd, raw_path)).or_insert(entry_time);
-                    if entry_time > *slot {
-                        *slot = entry_time;
-                    }
+                    let Ok(canonical) = resolve_tool_path(cwd, raw_path).canonicalize() else {
+                        continue;
+                    };
+                    latest_seen
+                        .entry(canonical)
+                        .and_modify(|slot| *slot = (*slot).max(entry_time))
+                        .or_insert(entry_time);
                 }
                 _ => {}
             }
         }
+
         let mut hydrated_files = BTreeMap::new();
         for (path, seen_at) in latest_seen {
             let Ok(meta) = std::fs::metadata(&path) else {
@@ -115,13 +119,13 @@ impl FileReadTracker {
             let Some(mtime) = meta.is_file().then(|| meta.modified().ok()).flatten() else {
                 continue;
             };
-            if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
-                continue;
-            }
-            let Ok(canonical) = path.canonicalize() else {
-                continue;
+            let key = app_core::workspace_key(&path);
+            let stamp = if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
+                FileStamp::Stale
+            } else {
+                FileStamp::from_metadata(&meta)
             };
-            hydrated_files.insert(app_core::workspace_key(&canonical), FileStamp::from_metadata(&meta));
+            hydrated_files.insert(key, stamp);
         }
         *self.files.lock().expect("file read tracker lock poisoned") = hydrated_files;
     }

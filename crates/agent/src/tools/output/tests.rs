@@ -43,7 +43,18 @@ fn capture_state_short_header_oversized_line_preserves_head_tail_and_spill() {
 
 #[test]
 fn capture_state_drained_tail_above_96kb_preserves_both_head_and_tail_of_oversized_line() {
+    let repeated = super::fold_command_lines("warn\nwarn\nwarn\nend\n");
+    let tail = super::truncate_folded_lines(&repeated, true, 2, COMMAND_MODEL_MAX_BYTES);
+    assert_eq!((tail.content.as_str(), tail.raw_lines, tail.raw_bytes), ("end", 1, 4));
+    let byte_tail = super::truncate_folded_lines(&repeated, true, 3, "... (repeated 3 times)\nend".len());
+    assert_eq!(byte_tail.content, "end");
+    let full = super::truncate_folded_lines(&repeated, true, 3, COMMAND_MODEL_MAX_BYTES);
+    assert_eq!(full.content, "warn\n... (repeated 3 times)\nend");
+
     let dir = TestDir::new("p17-capture-120k");
+    let mut bounded = CaptureState::new(dir.0.clone());
+    bounded.ingest(&"line\n".repeat(super::COMMAND_HEAD_LINES + 1));
+    assert_eq!(bounded.head.lines().count(), super::COMMAND_HEAD_LINES);
     let huge_body = format!("HEAD_120K_{}_TAIL_120K", "x".repeat(120_000));
     let raw = format!("header1\nheader2\n{huge_body}\nfooter\n");
 

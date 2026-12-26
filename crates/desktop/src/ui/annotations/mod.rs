@@ -152,6 +152,9 @@ pub fn apply_annotations_action(
             ui.comment = TextEdit::new(comment);
         }
         AnnotationsAction::SaveEditor => {
+            if store.ready_draft_key().is_none() {
+                return;
+            }
             ui.anchor_rect = None;
             let Some(mode) = ui.editor.take() else { return };
             let comment = ui.comment.text.trim().to_owned();
