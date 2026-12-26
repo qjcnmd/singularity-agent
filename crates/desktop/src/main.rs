@@ -146,5 +146,4 @@ fn main() {
     }
     desktop::ui::set_window_minimized_probe(move || handle.is_minimized() == Some(true));
     app.run();
-    drop(tray);
 }
