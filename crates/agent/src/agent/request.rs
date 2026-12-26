@@ -275,13 +275,7 @@ impl RequestContext {
             cancellation,
         )
         .await?;
-        if let Err(e) = self.configure_collaboration(&cwd, &mut assembly).await {
-            tracing::warn!(%e,"subagent configuration unavailable");
-            if let Some(m) = assembly.modules.iter_mut().find(|m| m.id == "subagent") {
-                m.enabled = false;
-                m.detail = e.to_string();
-            }
-        }
+        self.configure_collaboration(&cwd, &mut assembly).await;
         let tools = assembly.registry.provider_schemas();
         let definitions = RequestDefinitions::new(assembly.messages, tools);
         let prefix = LoadedPrefix { definitions, registry: assembly.registry };

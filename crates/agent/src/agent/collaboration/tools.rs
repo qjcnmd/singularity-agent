@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) enum Capabilities {
     #[default]
     None,
-    Root(Arc<Delegation>),
+    Root(Option<Arc<Delegation>>),
     Child,
 }
 
@@ -24,9 +24,11 @@ impl Capabilities {
     pub(crate) fn enabled(&self, name: Name) -> bool {
         match self {
             Self::None => false,
-            Self::Root(_) => {
-                matches!(name, Name::SendMessage | Name::Subagent | Name::StopAgent | Name::WaitAgent)
-            }
+            Self::Root(policy) => match name {
+                Name::Subagent => policy.is_some(),
+                Name::SendMessage | Name::StopAgent | Name::WaitAgent => true,
+                _ => false,
+            },
             Self::Child => name == Name::SendMessage,
         }
     }
@@ -35,7 +37,7 @@ impl Capabilities {
             return None;
         }
         let (description, properties, required) = match (self, name) {
-            (Self::Root(config), Name::Subagent) => return Some(config.schema()),
+            (Self::Root(Some(config)), Name::Subagent) => return Some(config.schema()),
             (Self::Root(_), Name::SendMessage) => (
                 "Send instructions or a reply to an active subagent.",
                 json!({"agent_id":{"type":"string"},"message":{"type":"string"}}),
@@ -67,11 +69,7 @@ impl Capabilities {
 }
 
 impl RequestContext {
-    pub(in crate::agent) async fn configure_collaboration(
-        &self,
-        cwd: &Path,
-        assembly: &mut Assembly,
-    ) -> Result<(), AgentError> {
+    pub(in crate::agent) async fn configure_collaboration(&self, cwd: &Path, assembly: &mut Assembly) {
         let collab = &self.handles.collaboration;
         let caps = if collab.child.is_some() {
             assembly.modules.retain(|m| m.id != "subagent");
@@ -80,33 +78,24 @@ impl RequestContext {
             ));
             Capabilities::Child
         } else if collab.group.is_none() || self.config.disabled_modules.iter().any(|s| s == "subagent") {
-            return Ok(());
+            return;
         } else {
-            let selection = self.handles.session.read_async(|s| s.latest_selection().clone()).await;
-            let servers = self
-                .handles
-                .mcp
-                .list(cwd)
-                .await
-                .map_err(std::io::Error::other)?
-                .into_iter()
-                .map(|s| s.server.server_id)
-                .collect();
-            let config = self.config.clone();
-            let models = Arc::clone(&self.handles.models);
-            let result = tokio::task::spawn_blocking(move || {
-                Delegation::load(
-                    &config.instruction_home,
-                    &selection,
-                    &config.disabled_modules,
-                    &models,
-                    servers,
-                    config.interactive_ui,
-                )
-            })
-            .await
-            .map_err(std::io::Error::other)?;
-            Capabilities::Root(Arc::new(result.map_err(std::io::Error::other)?))
+            let policy = match self.delegation(cwd).await {
+                Ok(policy) => Some(Arc::new(policy)),
+                Err(error) => {
+                    tracing::warn!(%error, "subagent configuration unavailable");
+                    let busy = collab.busy();
+                    if let Some(module) = assembly.modules.iter_mut().find(|m| m.id == "subagent") {
+                        module.enabled = busy;
+                        module.detail = error.to_string();
+                    }
+                    if !busy {
+                        return;
+                    }
+                    None
+                }
+            };
+            Capabilities::Root(policy)
         };
         let defs = Name::ALL.iter().filter_map(|name| caps.schema(*name)).collect::<Vec<_>>();
         let tokens = model::estimate_tool_tokens(&defs);
@@ -118,7 +107,34 @@ impl RequestContext {
             m.tokens += tokens;
         }
         assembly.registry.collaboration = caps;
-        Ok(())
+    }
+
+    async fn delegation(&self, cwd: &Path) -> Result<Delegation, AgentError> {
+        let selection = self.handles.session.read_async(|s| s.latest_selection().clone()).await;
+        let servers = self
+            .handles
+            .mcp
+            .list(cwd)
+            .await
+            .map_err(std::io::Error::other)?
+            .into_iter()
+            .map(|s| s.server.server_id)
+            .collect();
+        let config = self.config.clone();
+        let models = Arc::clone(&self.handles.models);
+        let result = tokio::task::spawn_blocking(move || {
+            Delegation::load(
+                &config.instruction_home,
+                &selection,
+                &config.disabled_modules,
+                &models,
+                servers,
+                config.interactive_ui,
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        result.map_err(|error| std::io::Error::other(error).into())
     }
 }
 
@@ -133,7 +149,7 @@ impl Agent {
     ) -> ToolExecution {
         let caps = &loaded.registry.collaboration;
         let result = match (name, caps) {
-            (Name::Subagent, Capabilities::Root(policy)) => match policy.resolve(&args) {
+            (Name::Subagent, Capabilities::Root(Some(policy))) => match policy.resolve(&args) {
                 Ok(request) => self.delegate(request, anchor, cancel).await,
                 Err(error) => Err(error),
             },

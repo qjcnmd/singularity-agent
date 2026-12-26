@@ -253,6 +253,14 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         assert!(run.disabled_modules.iter().any(|item| item == id));
     }
     assert!(!run.disabled_modules.iter().any(|item| item == "mcp:selected"));
+
+    let mut registry = crate::tools::ToolRegistrySnapshot::default();
+    registry.collaboration = super::collaboration::Capabilities::Root(None);
+    let tools = registry.provider_schemas();
+    assert!(!tools.iter().any(|tool| tool.name == "subagent"));
+    for name in ["send_message", "wait_agent", "stop_agent"] {
+        assert!(tools.iter().any(|tool| tool.name == name));
+    }
 }
 
 fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, PathBuf) {
