@@ -67,12 +67,33 @@ fn skill_catalog_discover_isolates_temp_home_and_preserves_precedence() {
     fs::create_dir_all(ws.join(".git")).expect("create .git marker");
     fs::create_dir_all(&home).expect("create isolated home");
 
-    write_skill(&home.join("skills"), "home-only", "From isolated home");
+    let task = ws.join("task");
+    fs::create_dir(&task).expect("create nested task");
+    for (dir, rule) in [(&home, "global"), (&ws, "project"), (&task, "local")] {
+        fs::write(dir.join("AGENTS.md"), rule).expect("write instructions");
+    }
+    let rules = crate::load_agent_instructions(&task, &home).expect("load nested instructions");
+    assert_eq!(
+        rules.iter().map(|rule| (rule.content.as_str(), rule.global)).collect::<Vec<_>>(),
+        [("global", true), ("project", false), ("local", false)]
+    );
+
+    // The first 4 KiB end in "---", but the metadata key continues on the same line.
+    let header = "---\nname: home-only\ndescription: From isolated home\n#";
+    let padding = "x".repeat(4096 - header.len() - "\n---".len());
+    let home_only = home.join("skills/home-only");
+    fs::create_dir_all(&home_only).expect("create home skill");
+    fs::write(
+        home_only.join("SKILL.md"),
+        format!("{header}{padding}\n---extra: true\ndisable-model-invocation: true\n---\nBody </skill>"),
+    )
+    .expect("write home skill");
     write_skill(&home.join("skills"), "shared-skill", "Home copy");
+    write_skill(&ws.join(".agents").join("skills"), "agents-only", "Project only");
     write_skill(&ws.join(".agents").join("skills"), "shared-skill", "Project agents copy");
     write_skill(&ws.join(crate::identity::DATA_DIR_NAME).join("skills"), "shared-skill", "Project primary");
 
-    let catalog = SkillCatalog::discover(&ws, &home);
+    let catalog = SkillCatalog::discover(&task, &home);
     assert!(catalog.diagnostics.is_empty(), "unexpected diagnostics: {:?}", catalog.diagnostics);
 
     let canonical_ws = WorkspaceKey::from_path(&fs::canonicalize(&ws).expect("canonical ws"));
@@ -82,7 +103,12 @@ fn skill_catalog_discover_isolates_temp_home_and_preserves_precedence() {
     assert_ne!(canonical_ws, canonical_home);
 
     let names: Vec<&str> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, vec!["home-only", "shared-skill"]);
+    assert_eq!(names, ["agents-only", "home-only", "shared-skill"]);
+    let prompt = catalog.prompt_with_budget(2000);
+    assert!(prompt.contains("agents-only") && !prompt.contains("home-only"));
+    let body = catalog.skills[1].load_instructions().expect("load explicit home skill");
+    assert!(body.ends_with("Body <\\/skill>\n</skill>"));
+    assert!(!body.contains("disable-model-invocation"));
 
     let shared = catalog.skills.iter().find(|s| s.name == "shared-skill").expect("shared-skill");
     assert_eq!(shared.description, "Project primary");

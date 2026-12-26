@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    io::Read,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -89,45 +89,31 @@ fn read_skill_file_prefix(file: fs::File) -> Result<(String, bool), String> {
     Ok((raw, read_capped))
 }
 
-/// Reads only enough chunks (starting at 4 KiB) to parse YAML frontmatter during discovery,
-/// avoiding loading up to 128 KiB of skill body prose for every discovered skill.
-fn read_skill_frontmatter_prefix(mut file: fs::File) -> Result<String, String> {
-    const CHUNK_BYTES: usize = 4096;
-    let mut raw_bytes = Vec::with_capacity(CHUNK_BYTES);
-    let mut chunk = [0u8; CHUNK_BYTES];
-    let mut read_capped = false;
+// Discovery only needs metadata. Never treat the end of a buffer as a delimiter.
+fn read_skill_frontmatter_prefix(file: fs::File) -> Result<String, String> {
+    let mut reader = BufReader::new(file.take((MAX_SKILL_FILE_READ_BYTES + 1) as u64));
+    let mut prefix = String::new();
     loop {
-        let remaining = (MAX_SKILL_FILE_READ_BYTES + 1).saturating_sub(raw_bytes.len());
-        if remaining == 0 {
-            read_capped = true;
-            break;
+        let start = prefix.len();
+        let count = reader.read_line(&mut prefix).map_err(|error| error.to_string())?;
+        if prefix.len() > MAX_SKILL_FILE_READ_BYTES {
+            return Err("unclosed YAML frontmatter".to_owned());
         }
-        let to_read = remaining.min(CHUNK_BYTES);
-        let n = file.read(&mut chunk[..to_read]).map_err(|error| error.to_string())?;
-        if n == 0 {
-            break;
-        }
-        raw_bytes.extend_from_slice(&chunk[..n]);
-        if raw_bytes.len() > MAX_SKILL_FILE_READ_BYTES {
-            raw_bytes.truncate(MAX_SKILL_FILE_READ_BYTES);
-            read_capped = true;
-            break;
-        }
-        // Check if we already have either a complete frontmatter block or a non-frontmatter start.
-        let valid_end = match std::str::from_utf8(&raw_bytes) {
-            Ok(_) => raw_bytes.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(error) => return Err(error.to_string()),
-        };
-        if let Ok(prefix) = std::str::from_utf8(&raw_bytes[..valid_end]) {
-            match parse_frontmatter(prefix) {
-                Frontmatter::Parsed { .. } => return Ok(prefix.to_owned()),
-                Frontmatter::Missing if prefix.contains('\n') => return Ok(prefix.to_owned()),
-                Frontmatter::Missing | Frontmatter::Unclosed => {}
-            }
+        if count == 0
+            || (start == 0 && !starts_frontmatter(&prefix))
+            || (start > 0 && ends_frontmatter(&prefix[start..]))
+        {
+            return Ok(prefix);
         }
     }
-    decode_utf8_prefix(raw_bytes, read_capped).map_err(|error| error.to_string())
+}
+
+fn starts_frontmatter(line: &str) -> bool {
+    crate::strip_utf8_bom(line).trim() == "---"
+}
+
+fn ends_frontmatter(line: &str) -> bool {
+    line.trim_end() == "---"
 }
 
 fn decode_utf8_prefix(mut bytes: Vec<u8>, truncated: bool) -> Result<String, std::str::Utf8Error> {
@@ -153,12 +139,11 @@ enum Frontmatter<'a> {
 }
 
 fn parse_frontmatter(raw: &str) -> Frontmatter<'_> {
-    let stripped = crate::strip_utf8_bom(raw);
-    let mut lines = stripped.split_inclusive('\n');
+    let mut lines = raw.split_inclusive('\n');
     let Some(first_line) = lines.next() else {
         return Frontmatter::Missing;
     };
-    if first_line.trim_end_matches(['\r', '\n']).trim() != "---" {
+    if !starts_frontmatter(first_line) {
         return Frontmatter::Missing;
     }
     let yaml_start = first_line.len();
@@ -166,9 +151,9 @@ fn parse_frontmatter(raw: &str) -> Frontmatter<'_> {
     for line in lines {
         let line_start = offset;
         offset += line.len();
-        if line.trim_end_matches(['\r', '\n']).trim_end() == "---" {
-            let yaml = &stripped[yaml_start..line_start];
-            let body = stripped[offset..].trim_start_matches(['\r', '\n']);
+        if ends_frontmatter(line) {
+            let yaml = &raw[yaml_start..line_start];
+            let body = raw[offset..].trim_start_matches(['\r', '\n']);
             return Frontmatter::Parsed { yaml, body };
         }
     }
@@ -362,14 +347,13 @@ impl SkillCatalog {
     }
 
     pub fn prompt_with_budget(&self, budget_tokens: u64) -> String {
-        let skills: Vec<&Skill> = self.model_skills().collect();
-        if skills.is_empty() {
-            return String::new();
-        }
-        let normalized: Vec<(&str, String)> = skills
-            .iter()
+        let normalized: Vec<(&str, String)> = self
+            .model_skills()
             .map(|skill| (skill.name.as_str(), normalize_catalog_description(&skill.description)))
             .collect();
+        if normalized.is_empty() {
+            return String::new();
+        }
         for desc_cap in [MAX_CATALOG_DESCRIPTION_CHARS, 100, 60] {
             let rendered = render_skill_catalog(&normalized, desc_cap);
             if crate::estimate_tokens_of(&rendered) <= budget_tokens {
