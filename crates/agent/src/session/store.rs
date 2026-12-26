@@ -270,7 +270,7 @@ impl SessionStore {
 
         for (session_id, staged_dirs) in candidates {
             let exists = {
-                let db = self.lock();
+                let db = self.lock_read();
                 db.prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")
                     .and_then(|mut stmt| stmt.exists([session_id.as_str()]))
             };
@@ -344,7 +344,7 @@ impl SessionStore {
 
     fn saved_image(&self, id: &str, image_id: &str) -> Result<crate::image::SavedImage> {
         validate_id(id)?;
-        let db = self.lock();
+        let db = self.lock_read();
         let attachment = db
             .prepare_cached(
                 "SELECT attachment_json FROM entry_images WHERE session_id = ?1 AND image_id = ?2 LIMIT 1",
@@ -373,21 +373,25 @@ impl SessionStore {
     }
 
     pub fn list_drafts(&self) -> Result<BTreeMap<String, Value>> {
-        let db = self.lock();
+        let db = self.lock_read();
         let mut statement = db.prepare_cached("SELECT session_key, payload_json FROM drafts")?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?)))
-            })?
-            .map(|row| {
-                let (key, value) = row?;
-                Ok((key, value?))
-            })
-            .collect()
+        let mut rows = statement.query([])?;
+        let mut drafts = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(value) => {
+                    drafts.insert(key, value);
+                }
+                Err(error) => tracing::warn!(%error, key, "ignoring malformed persisted draft"),
+            }
+        }
+        Ok(drafts)
     }
 
     pub fn list_draft_keys(&self) -> Result<Vec<String>> {
-        let db = self.lock();
+        let db = self.lock_read();
         let mut statement = db.prepare_cached("SELECT session_key FROM drafts")?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))?
@@ -396,7 +400,7 @@ impl SessionStore {
     }
 
     pub fn read_draft(&self, key: &str) -> Result<Option<Value>> {
-        let db = self.lock();
+        let db = self.lock_read();
         let raw = db
             .prepare_cached("SELECT payload_json FROM drafts WHERE session_key = ?1")?
             .query_row([key], |row| row.get::<_, String>(0))
@@ -439,7 +443,7 @@ impl SessionStore {
 
     pub fn read_prefs(&self) -> Result<Option<Value>> {
         let prefs = self
-            .lock()
+            .lock_read()
             .query_row("SELECT value_json FROM ui_prefs WHERE key = 'prefs'", [], |row| {
                 Ok(serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?))
             })
@@ -457,7 +461,7 @@ impl SessionStore {
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
-        let db = self.lock();
+        let db = self.lock_read();
         let mut query = db.prepare("SELECT root FROM workspaces ORDER BY created_at, rowid")?;
         Ok(query
             .query_map([], |row| Ok(Workspace { root: row.get(0)? }))?
@@ -466,7 +470,7 @@ impl SessionStore {
 
     pub fn find_workspace(&self, root: &str) -> Result<Option<Workspace>> {
         Ok(self
-            .lock()
+            .lock_read()
             .query_row(
                 "SELECT root FROM workspaces WHERE root_key = ?1",
                 [workspace_key(Path::new(root))],

@@ -243,6 +243,9 @@ impl Conversation {
         };
 
         let config = self.resources.agent_config();
+        let parent = self.resources.handles.session.read_async(|data| data.latest_selection().clone()).await;
+        let (child, has_group, busy) = self.resources.handles.collaboration.assembly_state();
+        let collaboration = agent::agent::modules::CollaborationHint { child, has_group, busy, parent };
         let result = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Ok(()),
@@ -252,6 +255,7 @@ impl Conversation {
                 &config,
                 Arc::clone(&self.resources.handles.models),
                 &self.resources.handles.mcp,
+                collaboration,
                 context_window,
                 &cancel,
             ) => result.map_err(ConversationError::from),

@@ -34,16 +34,8 @@ fn parse_retry_after_value(value: &str) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "canonical model HTTP builder enforcing ring TLS, Policy::none(), and USER_AGENT"
-)]
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        // reqwest 跨源重定向时只移除预定义的鉴权头。
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(app_core::identity::USER_AGENT)
+    app_core::http::secure_client_builder()
 }
 
 const PROVIDER_CONNECT_TIMEOUT_SECONDS: u64 = 30;

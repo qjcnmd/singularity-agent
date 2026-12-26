@@ -1,15 +1,96 @@
 #![deny(clippy::indexing_slicing, clippy::string_slice)]
 
 use crate::McpError;
-use protocol::{McpServerInput, McpTransportConfig};
+use protocol::{MCP_REDACTED_SECRET, McpServerInput, McpTransportConfig};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub(crate) struct Configuration {
-    #[serde(rename = "mcpServers", default)]
-    pub(crate) servers: BTreeMap<String, ServerConfig>,
+    pub(crate) servers: BTreeMap<String, Entry>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Entry {
+    Valid(ServerConfig),
+    Invalid { raw: Value, error: String },
+}
+
+impl Entry {
+    fn raw(&self) -> Value {
+        match self {
+            Self::Valid(server) => serde_json::to_value(server).expect("server configuration serializes"),
+            Self::Invalid { raw, .. } => raw.clone(),
+        }
+    }
+
+    pub(crate) fn valid(&self) -> Option<&ServerConfig> {
+        match self {
+            Self::Valid(server) => Some(server),
+            Self::Invalid { .. } => None,
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        match self {
+            Self::Valid(_) => None,
+            Self::Invalid { error, .. } => Some(error),
+        }
+    }
+
+    /// Best-effort unredacted transport recovered from a valid or malformed entry.
+    ///
+    /// Only used to resolve `[configured]` placeholders when the user saves the form again.
+    fn raw_transport(&self) -> McpTransportConfig {
+        match self {
+            Self::Valid(server) => server.transport.clone(),
+            Self::Invalid { raw, .. } => transport_from_raw(raw),
+        }
+    }
+
+    pub(crate) fn input(&self, id: &str) -> McpServerInput {
+        let input = match self {
+            Self::Valid(server) => server.clone().into_input(id.to_owned()),
+            Self::Invalid { raw, .. } => McpServerInput {
+                server_id: id.to_owned(),
+                startup_timeout_sec: raw.get("startupTimeoutSec").and_then(Value::as_u64).unwrap_or(30),
+                tool_timeout_sec: raw.get("toolTimeoutSec").and_then(Value::as_u64).unwrap_or(120),
+                transport: transport_from_raw(raw),
+            },
+        };
+        input.redacted()
+    }
+}
+
+fn transport_from_raw(raw: &Value) -> McpTransportConfig {
+    match raw.get("type").and_then(Value::as_str) {
+        Some("http") => McpTransportConfig::Http {
+            url: raw.get("url").and_then(Value::as_str).unwrap_or("").to_owned(),
+            headers: string_map(raw.get("headers")),
+        },
+        _ => McpTransportConfig::Stdio {
+            command: raw.get("command").and_then(Value::as_str).unwrap_or("").to_owned(),
+            args: raw
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
+            cwd: raw.get("cwd").and_then(Value::as_str).map(str::to_owned),
+            env: string_map(raw.get("env")),
+        },
+    }
+}
+
+fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -181,6 +262,83 @@ impl ServerConfig {
     }
 }
 
+/// Replaces RPC placeholders with stored credentials; explicit new values are kept.
+pub(crate) fn resolve_reuse(old: Option<&Entry>, incoming: ServerConfig) -> Result<ServerConfig, McpError> {
+    let Some(old_transport) = old.map(Entry::raw_transport) else {
+        if placeholder_field(&incoming.transport).is_some() {
+            return Err(McpError::new("凭据占位符没有可复用的原值，请填写实际值。"));
+        }
+        return Ok(incoming);
+    };
+    let ServerConfig {
+        startup_timeout_sec,
+        tool_timeout_sec,
+        mut transport,
+    } = incoming;
+    match (&mut transport, old_transport) {
+        (McpTransportConfig::Stdio { env, .. }, McpTransportConfig::Stdio { env: old_env, .. }) => {
+            for (key, value) in env.iter_mut() {
+                if value == MCP_REDACTED_SECRET {
+                    *value = old_env.get(key).cloned().ok_or_else(|| {
+                        McpError::new(format!("环境变量 {key} 未提供新值，且原配置没有可复用的值。"))
+                    })?;
+                }
+            }
+        }
+        (
+            McpTransportConfig::Http { url, headers },
+            McpTransportConfig::Http { url: old_url, headers: old_headers },
+        ) => {
+            if protocol::url_has_redacted_credentials(url) {
+                *url = protocol::restore_redacted_url_credentials(&old_url, url).ok_or_else(|| {
+                    McpError::new("MCP 地址中的凭据占位符没有可复用的原值，请重新填写地址。")
+                })?;
+            }
+            for (key, value) in headers.iter_mut() {
+                if value == MCP_REDACTED_SECRET {
+                    let previous = old_headers.get(key).or_else(|| {
+                        old_headers
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                            .map(|(_, value)| value)
+                    });
+                    *value = previous.cloned().ok_or_else(|| {
+                        McpError::new(format!("请求头 {key} 未提供新值，且原配置没有可复用的值。"))
+                    })?;
+                }
+            }
+        }
+        (transport, _) => {
+            if let Some(field) = placeholder_field(transport) {
+                return Err(McpError::new(format!("{field} 的占位符没有可复用的原值，请填写实际值。")));
+            }
+        }
+    }
+    Ok(ServerConfig {
+        startup_timeout_sec,
+        tool_timeout_sec,
+        transport,
+    })
+}
+
+fn placeholder_field(transport: &McpTransportConfig) -> Option<String> {
+    match transport {
+        McpTransportConfig::Stdio { env, .. } => env
+            .iter()
+            .find(|(_, value)| value.as_str() == MCP_REDACTED_SECRET)
+            .map(|(key, _)| format!("环境变量 {key}")),
+        McpTransportConfig::Http { url, headers } => {
+            if protocol::url_has_redacted_credentials(url) {
+                return Some("MCP 地址凭据".into());
+            }
+            headers
+                .iter()
+                .find(|(_, value)| value.as_str() == MCP_REDACTED_SECRET)
+                .map(|(key, _)| format!("请求头 {key}"))
+        }
+    }
+}
+
 fn push_secret_value(needles: &mut Vec<String>, value: &str) {
     let trimmed = value.trim();
     if !trimmed.is_empty() {
@@ -217,16 +375,39 @@ pub(crate) fn read(home: &Path) -> Result<Configuration, McpError> {
         }
     };
     let bytes = app_core::strip_utf8_bom_bytes(&bytes);
-    let config: Configuration = serde_json::from_slice(bytes).map_err(|error| {
+    let root: Value = serde_json::from_slice(bytes).map_err(|error| {
         McpError::new(format!("mcp.json 格式无效（第 {} 行，第 {} 列）。", error.line(), error.column()))
     })?;
-    for (id, server) in &config.servers {
-        server.validate(id)?;
+    let Some(object) = root.as_object() else {
+        return Err(McpError::new("mcp.json 格式无效：顶层必须是对象。"));
+    };
+    if let Some(unknown) = object.keys().find(|key| key.as_str() != "mcpServers") {
+        return Err(McpError::new(format!("mcp.json 包含未知字段：{unknown}")));
     }
-    Ok(config)
+    let mut servers = BTreeMap::new();
+    let Some(raw_servers) = object.get("mcpServers") else {
+        return Ok(Configuration::default());
+    };
+    let Some(raw_servers) = raw_servers.as_object() else {
+        return Err(McpError::new("mcp.json 格式无效：mcpServers 必须是对象。"));
+    };
+    for (id, raw) in raw_servers {
+        let parsed = serde_json::from_value::<ServerConfig>(raw.clone())
+            .map_err(|error| format!("MCP 服务器 {id} 配置无效：{error}"))
+            .and_then(|server| server.validate(id).map(|()| server).map_err(|error| error.to_string()));
+        let entry = match parsed {
+            Ok(server) => Entry::Valid(server),
+            Err(error) => Entry::Invalid { raw: raw.clone(), error },
+        };
+        servers.insert(id.clone(), entry);
+    }
+    Ok(Configuration { servers })
 }
 
 pub(crate) fn write(home: &Path, config: &Configuration) -> Result<(), McpError> {
-    app_core::write_json_atomic(&home.join("mcp.json"), config)
+    let servers: serde_json::Map<String, Value> =
+        config.servers.iter().map(|(id, entry)| (id.clone(), entry.raw())).collect();
+    let root = Value::Object([("mcpServers".to_owned(), Value::Object(servers))].into_iter().collect());
+    app_core::write_json_atomic(&home.join("mcp.json"), &root)
         .map_err(|source| McpError::io("无法保存 mcp.json", &source))
 }

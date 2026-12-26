@@ -429,16 +429,8 @@ fn shared_http_client() -> Result<reqwest::Client, McpError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "canonical MCP HTTP builder enforcing ring TLS, Policy::none(), and USER_AGENT"
-            )]
-            reqwest::Client::builder()
-                // reqwest 跨源重定向时只移除预定义的鉴权头。
-                .redirect(reqwest::redirect::Policy::none())
+            app_core::http::secure_client_builder()
                 .no_gzip()
-                .user_agent(app_core::identity::USER_AGENT)
                 .build()
                 .map_err(|error| format!("无法建立 MCP HTTP 客户端：{error}"))
         })

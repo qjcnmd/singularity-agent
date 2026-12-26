@@ -7,7 +7,7 @@ mod tests;
 
 pub use result::{McpDiscovery, McpError, McpServerDiscovery, McpTool, McpToolResult};
 
-use actor::{Command, DiscoveryReply, McpActor, ServerFilter};
+use actor::{Command, McpActor, ServerFilter};
 use app_core::WorkspaceKey;
 use protocol::{McpServerInput, McpServerState};
 use std::path::{Path, PathBuf};
@@ -27,8 +27,12 @@ impl std::fmt::Debug for McpManager {
 
 impl McpManager {
     pub fn open(home: PathBuf) -> Self {
+        Self::open_with_epoch(home, app_core::ConfigEpoch::default())
+    }
+
+    pub fn open_with_epoch(home: PathBuf, epoch: app_core::ConfigEpoch) -> Self {
         let (commands, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(McpActor::run(home.clone(), inbox));
+        tokio::spawn(McpActor::run(home.clone(), epoch, inbox));
         Self { home, commands }
     }
 
@@ -48,7 +52,6 @@ impl McpManager {
     pub async fn save(&self, input: McpServerInput, cwd: &Path) -> Result<Vec<McpServerState>, McpError> {
         let id = input.server_id.clone();
         let server = config::ServerConfig::from_input(input);
-        server.validate(&id)?;
         self.request(|reply| Command::Update {
             workspace: WorkspaceKey::from_path(cwd),
             id,
@@ -92,7 +95,7 @@ impl McpManager {
     ) -> McpDiscovery {
         let result = signal
             .run_until_cancelled(async {
-                let replies: Vec<DiscoveryReply> = self
+                let batch = self
                     .request(|reply| Command::Discover {
                         cwd: cwd.to_owned(),
                         filter,
@@ -100,8 +103,9 @@ impl McpManager {
                         reply,
                     })
                     .await?;
-                let mut servers = Vec::with_capacity(replies.len());
-                for reply in replies {
+                let configured = batch.configured;
+                let mut servers = Vec::with_capacity(batch.replies.len());
+                for reply in batch.replies {
                     if let Ok(server) = reply.await {
                         servers.push(server.unwrap_or_else(|(id, error)| McpServerDiscovery {
                             prompt: Some(format!("Unavailable MCP server {id}:\n{error}")),
@@ -111,7 +115,7 @@ impl McpManager {
                         }));
                     }
                 }
-                Ok::<_, McpError>(McpDiscovery { servers, error: None })
+                Ok::<_, McpError>(McpDiscovery { servers, error: None, configured })
             })
             .await;
         match result {
@@ -119,6 +123,7 @@ impl McpManager {
             Some(Err(error)) => McpDiscovery {
                 servers: Vec::new(),
                 error: Some(error.to_string()),
+                configured: Vec::new(),
             },
             None => McpDiscovery::default(),
         }

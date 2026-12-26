@@ -582,3 +582,131 @@ async fn retired_slot_requires_prefix_invalidation_and_rediscovers() {
     );
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
+    let tmp = TempDirGuard::new("mcp-config-isolation");
+    let home = tmp.0.join("home");
+    let ws = tmp.0.join("ws");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let raw = json!({
+        "mcpServers": {
+            "remote": {
+                "type": "http",
+                "url": "https://alice:topsecret@mcp.example.com/rpc?api_key=querysecret",
+                "headers": {
+                    "Authorization": "Bearer bearer-secret",
+                    "X-Trace": "trace-value"
+                },
+                "startupTimeoutSec": 10,
+                "toolTimeoutSec": 20
+            },
+            "broken": { "type": "stdio", "command": 123 },
+            "badurl": { "type": "http", "url": "ftp://mcp.example.com/rpc" }
+        }
+    });
+    std::fs::write(home.join("mcp.json"), raw.to_string()).expect("write mcp.json");
+    let manager = crate::McpManager::open(home.clone());
+    let states = manager.list(&ws).await.expect("a malformed entry must not fail the list");
+    let serialized = serde_json::to_string(&states).expect("serialize states");
+    for leaked in ["topsecret", "querysecret", "bearer-secret", "trace-value"] {
+        assert!(!serialized.contains(leaked), "RPC state leaked `{leaked}`: {serialized}");
+    }
+    let remote = states.iter().find(|state| state.server.server_id == "remote").expect("remote state");
+    assert_eq!(remote.server.startup_timeout_sec, 10);
+    assert_eq!(remote.server.tool_timeout_sec, 20);
+    let McpTransportConfig::Http { url, headers } = &remote.server.transport else {
+        panic!("remote must stay HTTP");
+    };
+    assert!(protocol::url_has_redacted_credentials(url) && !url.contains("alice"));
+    for value in headers.values() {
+        assert_eq!(value, protocol::MCP_REDACTED_SECRET);
+    }
+    assert_eq!(headers.len(), 2);
+    for id in ["broken", "badurl"] {
+        let state = states.iter().find(|state| state.server.server_id == id).expect("entry state");
+        assert!(
+            matches!(&state.connection, protocol::McpConnectionState::Failed { error }
+                if error.contains("配置无效")),
+            "{id} must carry its own configuration error"
+        );
+    }
+
+    manager
+        .save(remote.server.clone(), &ws)
+        .await
+        .expect("saving the redacted form must reuse stored secrets");
+    let disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
+            .expect("parse disk");
+    assert_eq!(
+        disk.pointer("/mcpServers/remote/url").and_then(serde_json::Value::as_str),
+        Some("https://alice:topsecret@mcp.example.com/rpc?api_key=querysecret")
+    );
+    assert_eq!(
+        disk.pointer("/mcpServers/remote/headers/Authorization")
+            .and_then(serde_json::Value::as_str),
+        Some("Bearer bearer-secret")
+    );
+    assert_eq!(
+        disk.pointer("/mcpServers/remote/headers/X-Trace").and_then(serde_json::Value::as_str),
+        Some("trace-value")
+    );
+
+    let mut changed = remote.server.clone();
+    if let McpTransportConfig::Http { headers, .. } = &mut changed.transport {
+        headers.insert("Authorization".into(), "Bearer new-secret".into());
+    }
+    manager.save(changed, &ws).await.expect("explicit new secret overrides stored value");
+    let disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
+            .expect("parse disk");
+    assert_eq!(
+        disk.pointer("/mcpServers/remote/headers/Authorization")
+            .and_then(serde_json::Value::as_str),
+        Some("Bearer new-secret")
+    );
+    assert_eq!(
+        disk.pointer("/mcpServers/remote/headers/X-Trace").and_then(serde_json::Value::as_str),
+        Some("trace-value")
+    );
+
+    manager
+        .save(
+            protocol::McpServerInput {
+                server_id: "broken".into(),
+                startup_timeout_sec: 30,
+                tool_timeout_sec: 120,
+                transport: McpTransportConfig::Stdio {
+                    command: "node".into(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                },
+            },
+            &ws,
+        )
+        .await
+        .expect("a broken entry must not block saving its repair");
+    let repaired = manager.list(&ws).await.expect("list after repair");
+    let broken = repaired.iter().find(|state| state.server.server_id == "broken").expect("repaired entry");
+    assert!(
+        !matches!(&broken.connection, protocol::McpConnectionState::Failed { error } if error.contains("配置无效")),
+        "repaired entry must no longer report a configuration error"
+    );
+    let new_with_placeholder = protocol::McpServerInput {
+        server_id: "fresh".into(),
+        startup_timeout_sec: 30,
+        tool_timeout_sec: 120,
+        transport: McpTransportConfig::Http {
+            url: "https://fresh.example.com/rpc".into(),
+            headers: BTreeMap::from([("Authorization".into(), protocol::MCP_REDACTED_SECRET.into())]),
+        },
+    };
+    assert!(
+        manager.save(new_with_placeholder, &ws).await.is_err(),
+        "a placeholder without a stored credential must be rejected, not persisted"
+    );
+    manager.shutdown().await;
+}

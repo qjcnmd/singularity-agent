@@ -139,7 +139,7 @@ fn resolve_completed_worker(
 
 impl Agent {
     pub(super) async fn dispatch_tools(
-        &self,
+        &mut self,
         loaded: &LoadedPrefix,
         tool_calls: Vec<ModelToolCall>,
         assistant_result_entry_id: &str,
@@ -332,7 +332,7 @@ impl Agent {
     }
 
     async fn finish_tools_batch(
-        &self,
+        &mut self,
         batch: Vec<WorkerOutput>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
@@ -341,9 +341,10 @@ impl Agent {
         }
         let mut prepared = Vec::with_capacity(batch.len());
         let mut all_images = Vec::new();
+        let mut invalidate_prefix = false;
         for (item_id, call_id, execution) in batch {
             if execution.should_invalidate_prefix() {
-                self.requests.handles.prefix_cache.invalidate();
+                invalidate_prefix = true;
             }
             let (message, display, images) = tool_result_message(call_id, execution);
             let result = crate::message::public_tool_result(&message, display.as_ref())
@@ -357,6 +358,9 @@ impl Agent {
                 display,
             };
             prepared.push((item_id, result, entry));
+        }
+        if invalidate_prefix {
+            self.requests.invalidate_context(on_event);
         }
         let entries_to_save: Vec<_> = prepared.iter().map(|(_, _, e)| e.clone()).collect();
         let (version, summary) = self

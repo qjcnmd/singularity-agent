@@ -1,3 +1,5 @@
+mod config_epoch;
+pub mod http;
 pub mod identity;
 mod project_instructions;
 #[cfg(test)]
@@ -6,7 +8,11 @@ pub mod skills;
 mod user_home;
 mod workspace;
 
-pub use project_instructions::{InstructionFile, PROJECT_INSTRUCTIONS_FILE_NAME, load_agent_instructions};
+pub use config_epoch::ConfigEpoch;
+pub use project_instructions::{
+    InstructionFile, PROJECT_INSTRUCTIONS_FILE_NAME, load_agent_instructions,
+    load_agent_instructions_selected,
+};
 pub use user_home::resolve_home;
 pub use workspace::{WorkspaceKey, canonicalize_workspace, workspace_key};
 

@@ -30,6 +30,7 @@ pub enum AgentEvent {
         generation: u64,
         context: Vec<protocol::ContextModule>,
     },
+    ContextInvalidated,
     TurnCommitted {
         entry: Box<crate::session::SessionEntry>,
         summary: Option<(u64, protocol::ThreadSummary)>,

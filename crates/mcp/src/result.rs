@@ -252,6 +252,8 @@ pub struct McpServerDiscovery {
 pub struct McpDiscovery {
     pub servers: Vec<McpServerDiscovery>,
     pub error: Option<String>,
+    /// Every server ID present in `mcp.json`, including skipped or invalid entries.
+    pub configured: Vec<String>,
 }
 
 #[derive(Debug)]

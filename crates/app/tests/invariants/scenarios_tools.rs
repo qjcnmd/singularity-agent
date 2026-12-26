@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     BackendClient, MockModelServer, ScriptedResponse, TINY_PNG_DATA_URL, TestEnv, find_tool_result,
-    messages_text_sse, messages_tools_sse,
+    messages_text_sse, messages_tools_sse, write_test_mcp_script,
 };
 
 #[tokio::test]
@@ -533,6 +533,105 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     assert_eq!(calls_log.lines().filter(|line| *line == "gen2:alpha").count(), 0);
     assert_eq!(calls_log.lines().filter(|line| *line == "gen2:beta").count(), 1);
 
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn retired_hot_mcp_slot_invalidates_prefix_and_heals_on_next_request() {
+    let env = TestEnv::new("mcp-slot-retirement");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+    let script = write_test_mcp_script(&env.home);
+
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "HOT_TURN_1", 100, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "SECOND_SESSION", 100, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("c_stale_ping", "mcp_call", json!({ "server": "probe", "tool": "ping", "arguments": {} }))],
+        120,
+        20,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("c_fresh_ping", "mcp_call", json!({ "server": "probe", "tool": "ping", "arguments": {} }))],
+        140,
+        20,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "HEALED_TURN", 160, 0, 20, "end_turn")));
+
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .await;
+    client
+        .rpc_ok(
+            "mcp.save",
+            json!({
+                "workspaceRoot": ws,
+                "server": {
+                    "serverId": "probe",
+                    "startupTimeoutSec": 20,
+                    "toolTimeoutSec": 20,
+                    "transport": {
+                        "type": "stdio",
+                        "command": "node",
+                        "args": [app_core::display_path(&script)],
+                        "cwd": ws,
+                        "env": {}
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let hot = client.start_session(&ws, "local", "demo", None, "hot turn 1", vec![], vec![]).await;
+    assert_eq!(
+        client.wait_settled(&hot).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+
+    // Simulate an external mcp.json edit picked up by another session's Discover, which retires
+    // the hot session's old slot without going through the AppServer invalidation path.
+    let path = env.home.join("mcp.json");
+    let mut disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read mcp.json")).expect("parse");
+    disk["mcpServers"]["probe"]["toolTimeoutSec"] = json!(21);
+    std::fs::write(&path, serde_json::to_string_pretty(&disk).expect("serialize")).expect("write mcp.json");
+    let other = client
+        .start_session(&ws, "local", "demo", None, "refresh discovery", vec![], vec![])
+        .await;
+    assert_eq!(
+        client.wait_settled(&other).await.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed")
+    );
+
+    client.submit(&hot, "hot turn 2").await;
+    let settled = client.wait_settled(&hot).await;
+    assert_eq!(
+        settled.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed"),
+        "hot session must recover after its MCP slot was retired: {settled}"
+    );
+    let reqs = server.model_requests();
+    assert_eq!(reqs.len(), 5, "expected one request each for two sessions and three for the hot turn");
+    let stale_result = find_tool_result(&reqs[3].body, "c_stale_ping");
+    assert_ne!(
+        stale_result.get("is_error").and_then(Value::as_bool),
+        Some(true),
+        "global epoch invalidation must refresh the retired MCP slot before the next request: {stale_result}"
+    );
+    assert!(
+        stale_result.to_string().contains("PONG"),
+        "refreshed MCP slot must serve the first tool call: {stale_result}"
+    );
+    let refreshed = reqs[4].body.to_string();
+    assert!(
+        refreshed.contains("c_fresh_ping") && refreshed.contains("PONG"),
+        "prefix reload must reconnect MCP and heal on the retry request: {refreshed}"
+    );
     server.assert_no_protocol_violations();
     client.shutdown().await;
 }

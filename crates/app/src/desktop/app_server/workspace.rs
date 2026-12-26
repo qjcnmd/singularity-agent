@@ -204,13 +204,44 @@ impl AppServer {
         })
         .await?;
         let servers = self.inner.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
+        let catalog = self.inner.models.redacted_catalog();
+        let parent = catalog.default_selection.clone().or_else(|| {
+            catalog.providers.first().and_then(|provider| {
+                provider.models.first().map(|model| protocol::ModelSelection {
+                    provider: provider.provider_id.clone(),
+                    model: model.model_id.clone(),
+                    reasoning: None,
+                })
+            })
+        });
+        let parent = parent.unwrap_or(protocol::ModelSelection {
+            provider: String::new(),
+            model: String::new(),
+            reasoning: None,
+        });
+        let server_ids = servers.iter().map(|state| state.server.server_id.clone()).collect();
+        let home = self.inner.home.clone();
+        let models = Arc::clone(&self.inner.models);
+        let interactive_ui = self.inner.interactive_ui;
+        let policy = blocking(move || {
+            agent::agent::subagent_config::SubagentConfig::open(&home).load_delegation(
+                &parent,
+                &[],
+                &models,
+                server_ids,
+                interactive_ui,
+            )
+        })
+        .await
+        .map(Arc::new);
         Ok(agent::agent::modules::preview(
             &root,
             instructions,
             skills,
             servers,
             web,
-            self.inner.interactive_ui,
+            interactive_ui,
+            agent::agent::modules::SubagentInput::Root { policy, busy: false },
         ))
     }
 

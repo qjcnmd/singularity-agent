@@ -233,6 +233,7 @@ impl SessionActor {
                     self.publish_event(TurnEvent::ContextLoaded { context });
                 }
             }
+            AgentEvent::ContextInvalidated => self.invalidate_context_view(),
             AgentEvent::TurnCommitted { entry, summary, event } => {
                 self.apply_committed_entry(&entry, summary);
                 self.publish_event(event);

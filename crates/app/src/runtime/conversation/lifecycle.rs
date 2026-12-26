@@ -215,8 +215,14 @@ impl SessionActor {
                     &resources.home,
                 )
                 .map_err(ConversationError::Message)?;
-                app_core::load_agent_instructions(std::path::Path::new(&resources.cwd), &resources.home)
-                    .map_err(ConversationError::Message)?;
+                let disabled = &resources.disabled_modules;
+                app_core::load_agent_instructions_selected(
+                    std::path::Path::new(&resources.cwd),
+                    &resources.home,
+                    !disabled.iter().any(|id| id == "global-instructions"),
+                    !disabled.iter().any(|id| id == "project-instructions"),
+                )
+                .map_err(ConversationError::Message)?;
                 let (summary_snapshot, projector) =
                     resources.handles.session.with_sync(|writer| -> Result<_, ConversationError> {
                         operation.started_at = Some(writer.rewind_before_message(

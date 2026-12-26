@@ -221,6 +221,11 @@ impl Collaboration {
         self.group.as_ref().is_some_and(|g| g.lock().values().any(|s| s.active.is_some()))
     }
 
+    /// `(is_child, has_group, busy)` used to assemble collaboration modules and tools.
+    pub fn assembly_state(&self) -> (bool, bool, bool) {
+        (self.child.is_some(), self.group.is_some(), self.busy())
+    }
+
     pub async fn shutdown(&self) {
         self.stop_all();
         if let Some(g) = &self.group {

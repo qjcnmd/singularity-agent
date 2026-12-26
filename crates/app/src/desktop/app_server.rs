@@ -38,6 +38,7 @@ struct AppServerInner {
     store: SessionStore,
     models: Arc<ModelConfigManager>,
     mcp: Arc<mcp::McpManager>,
+    config_epoch: app_core::ConfigEpoch,
     home: PathBuf,
     interactive_ui: bool,
     registry: mpsc::UnboundedSender<Command>,
@@ -51,6 +52,7 @@ impl AppServer {
         models: Arc<ModelConfigManager>,
         mcp: Arc<mcp::McpManager>,
         home: PathBuf,
+        config_epoch: app_core::ConfigEpoch,
         stream: mpsc::Sender<StreamEnvelope>,
         interactive_ui: bool,
     ) -> Self {
@@ -63,6 +65,7 @@ impl AppServer {
                 store,
                 models,
                 mcp,
+                config_epoch,
                 home,
                 interactive_ui,
                 registry,
@@ -175,6 +178,7 @@ impl AppServer {
         &self,
         catalog: Option<Arc<protocol::RedactedModelCatalog>>,
     ) -> Result<(), RpcError> {
+        self.inner.config_epoch.bump();
         self.request(move |actor, reply| {
             for conversation in actor.sessions() {
                 conversation.invalidate_prefix(catalog.clone());
@@ -350,6 +354,7 @@ impl AppServer {
                 home: self.inner.home.clone(),
                 models: Arc::clone(&self.inner.models),
                 mcp: Arc::clone(&self.inner.mcp),
+                config_epoch: self.inner.config_epoch.clone(),
                 hub: Arc::clone(&self.inner.hub),
                 interactive_ui: self.inner.interactive_ui,
             },

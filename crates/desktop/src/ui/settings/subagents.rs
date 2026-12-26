@@ -41,7 +41,11 @@ fn group_summary(field: Field, selection: &Option<BTreeSet<String>>) -> String {
 
 fn summary(field: Field, s: &SubagentSettings) -> String {
     match field {
-        Field::Model => s.model.as_deref().unwrap_or(FOLLOW).to_owned(),
+        Field::Model => s
+            .model
+            .as_ref()
+            .map(|selection| format!("{}/{}", selection.provider, selection.model))
+            .unwrap_or_else(|| FOLLOW.to_owned()),
         Field::ReasoningEffort => match s.reasoning_effort.as_deref() {
             Some("default") => "模型默认".to_owned(),
             Some(tier) => tier.to_owned(),
@@ -88,8 +92,15 @@ fn choices(
     match field {
         Field::Model => {
             push(FOLLOW, SubagentSettings { model: None, ..s.clone() });
-            for name in options.models.keys() {
-                push(name, SubagentSettings { model: Some(name.clone()), ..s.clone() });
+            for option in &options.models {
+                let name = format!("{}/{}", option.selection.provider, option.selection.model);
+                push(
+                    &name,
+                    SubagentSettings {
+                        model: Some(option.selection.clone()),
+                        ..s.clone()
+                    },
+                );
             }
         }
         Field::ReasoningEffort => {
@@ -97,8 +108,13 @@ fn choices(
             let mut tiers = options
                 .models
                 .iter()
-                .filter(|(name, _)| s.model.as_ref().is_none_or(|id| id == *name))
-                .flat_map(|(_, tiers)| tiers.iter().cloned())
+                .filter(|option| {
+                    s.model.as_ref().is_none_or(|selection| {
+                        selection.provider == option.selection.provider
+                            && selection.model == option.selection.model
+                    })
+                })
+                .flat_map(|option| option.reasoning_variants.iter().cloned())
                 .collect::<Vec<_>>();
             tiers.sort();
             tiers.dedup();
@@ -176,6 +192,11 @@ pub(super) fn view<S: 'static>(
     let Some(options) = &store.subagent_options else {
         return page_frame(title, None, content, tokens);
     };
+    if let Some(unavailable) = &options.unavailable {
+        content = content.child(lbl(unavailable, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
+    } else if let Some(notice) = &options.notice {
+        content = content.child(lbl(notice, 12.5, 400.0, 17.0, tokens.warning).wrap_anywhere());
+    }
     let draft = store.subagent_draft.as_ref().unwrap_or(&options.settings);
     let busy = store.subagent_settings_busy;
     let save = on_action.clone();

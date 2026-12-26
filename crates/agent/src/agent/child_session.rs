@@ -122,7 +122,7 @@ fn prepare(input: ChildRun, turn_id: String) -> Result<Agent, String> {
         session: writer,
         models: input.parent.models,
         mcp: input.parent.mcp,
-        prefix_cache: Arc::default(),
+        prefix_cache: Arc::new(super::PrefixCache::new(input.parent.prefix_cache.config_epoch())),
         file_reads,
         bash_tasks,
         steering_inbox: input.inbox.clone(),

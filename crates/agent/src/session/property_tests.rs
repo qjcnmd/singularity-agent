@@ -46,6 +46,23 @@ fn open_test_session(tag: &str) -> (TempDir, SessionStore, String, super::Sessio
     (tmp, store, sid.to_string(), mgr)
 }
 
+#[test]
+fn list_drafts_skips_malformed_rows_and_keeps_valid_drafts() {
+    let (tmp, store, _sid, _mgr) = open_test_session("drafts-corrupt");
+    store.save_draft("keep", &json!({"text": "still here"})).expect("save valid draft");
+    let db = rusqlite::Connection::open(tmp.0.join("home").join("singularity.db")).expect("open sqlite");
+    db.execute(
+        "INSERT INTO drafts(session_key, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params!["broken", "{not-json", app_core::now_iso()],
+    )
+    .expect("insert malformed draft");
+    drop(db);
+    let drafts = store.list_drafts().expect("malformed rows must not fail the batch");
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts.get("keep"), Some(&json!({"text": "still here"})));
+    assert!(!drafts.contains_key("broken"));
+}
+
 #[derive(Debug, Clone)]
 enum DagOp {
     AppendUser(String),

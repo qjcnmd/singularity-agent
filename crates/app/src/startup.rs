@@ -71,7 +71,11 @@ fn start(
     interactive_ui: bool,
 ) -> (AppServer, mpsc::Receiver<StreamEnvelope>) {
     let models = Arc::new(ModelConfigManager::open(home.to_path_buf()));
-    let mcp = Arc::new(mcp::McpManager::open(home.to_path_buf()));
+    let config_epoch = app_core::ConfigEpoch::default();
+    let mcp = Arc::new(mcp::McpManager::open_with_epoch(home.to_path_buf(), config_epoch.clone()));
     let (stream, events) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-    (AppServer::new(store, models, mcp, home.to_path_buf(), stream, interactive_ui), events)
+    (
+        AppServer::new(store, models, mcp, home.to_path_buf(), config_epoch, stream, interactive_ui),
+        events,
+    )
 }

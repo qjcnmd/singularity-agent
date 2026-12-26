@@ -152,6 +152,7 @@ pub(crate) struct ConversationContext {
     pub(crate) home: PathBuf,
     pub(crate) models: Arc<model::ModelConfigManager>,
     pub(crate) mcp: Arc<mcp::McpManager>,
+    pub(crate) config_epoch: app_core::ConfigEpoch,
     pub(crate) hub: Arc<StreamHub>,
     pub(crate) interactive_ui: bool,
 }
@@ -198,7 +199,7 @@ impl Conversation {
             session: writer,
             models: context.models,
             mcp: context.mcp,
-            prefix_cache: Arc::new(agent::agent::PrefixCache::default()),
+            prefix_cache: Arc::new(agent::agent::PrefixCache::new(context.config_epoch)),
             bash_tasks,
             file_reads: Arc::new(agent::tools::FileReadTracker::default()),
             steering_inbox: steering_inbox.clone(),

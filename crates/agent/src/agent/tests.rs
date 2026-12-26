@@ -11,7 +11,7 @@ use protocol::{
 use tokio_util::sync::CancellationToken;
 
 use super::dispatch::{can_start_tool, select_next_ready_index};
-use super::modules::{ModuleInputs, assemble};
+use super::modules::{ModuleInputs, SubagentInput, assemble};
 use super::{
     AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
 };
@@ -126,6 +126,7 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
         context_window: None,
         interactive_ui,
         disabled: &[],
+        subagent: SubagentInput::None,
     };
 
     let full = assemble(make_inputs(true));
@@ -167,6 +168,7 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
         context_window: None,
         interactive_ui: true,
         disabled: &[],
+        subagent: SubagentInput::None,
     });
     assert!(
         !empty_skills.modules.iter().any(|m| m.id == "skills"),
@@ -398,4 +400,169 @@ async fn ensure_prefix_returns_aborted_when_cancelled_after_mid_load_invalidatio
         events.iter().all(|event| !matches!(event, AgentEvent::ContextLoaded { .. })),
         "cancelled stale load must not emit ContextLoaded"
     );
+}
+
+#[tokio::test]
+async fn global_config_epoch_invalidates_locked_prefix_and_emits_context_invalidated() {
+    let tmp = TempDir::new("prefix-epoch");
+    let (mut ctx, prefix_cache, cwd) = make_request_context(&tmp);
+    let agents_md = cwd.join("AGENTS.md");
+    std::fs::write(&agents_md, "EPOCH_V1").expect("write v1");
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    ctx.preload_instructions().expect("preload v1");
+    ctx.ensure_prefix(&mut |event| events.push(event), &cancel).await.expect("load v1");
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::ContextLoaded { .. })));
+
+    std::fs::write(&agents_md, "EPOCH_V2").expect("write v2");
+    let before = prefix_cache.generation();
+    prefix_cache.config_epoch().bump();
+    assert_ne!(prefix_cache.generation(), before, "epoch bump must advance the visible generation");
+    events.clear();
+    let loaded = ctx.ensure_prefix(&mut |event| events.push(event), &cancel).await.expect("load v2");
+    let text = loaded
+        .definitions
+        .messages
+        .iter()
+        .map(model::Message::content_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("EPOCH_V2") && !text.contains("EPOCH_V1"));
+    assert!(
+        events.iter().any(|event| matches!(event, AgentEvent::ContextInvalidated)),
+        "configuration invalidation must clear the stale context view"
+    );
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::ContextLoaded { .. })));
+}
+
+#[tokio::test]
+async fn disabled_instruction_modules_do_not_read_corrupt_agents_md() {
+    let tmp = TempDir::new("disabled-instructions");
+    let (mut ctx, _cache, cwd) = make_request_context(&tmp);
+    std::fs::write(cwd.join("AGENTS.md"), [0xff, 0xfe, 0xfd]).expect("write corrupt AGENTS.md");
+    ctx.config.disabled_modules = vec!["global-instructions".into(), "project-instructions".into()];
+    ctx.preload_instructions().expect("disabled instructions must not be read");
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let loaded = ctx
+        .ensure_prefix(&mut |event| events.push(event), &cancel)
+        .await
+        .expect("session prefix loads with instruction modules disabled");
+    let text = loaded
+        .definitions
+        .messages
+        .iter()
+        .map(model::Message::content_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !text.contains("Instructions from"),
+        "disabled instruction modules must not inject AGENTS.md content"
+    );
+}
+
+#[tokio::test]
+async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
+    use super::modules::CollaborationHint;
+    use super::subagent_config::{Delegation, settings};
+
+    let tmp = TempDir::new("subagent-degrade");
+    let (mut ctx, _cache, cwd) = make_request_context(&tmp);
+    let home = ctx.config.instruction_home.clone();
+    let models = Arc::clone(&ctx.handles.models);
+    let parent = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    ctx.handles.collaboration = super::Collaboration::root(SteeringInboxHandle::default(), || {});
+
+    let stale = serde_json::json!({
+        "model": { "provider": "gone", "model": "old", "reasoning": null },
+        "tools": ["read", "ghost-tool"]
+    });
+    std::fs::write(home.join("subagents.json"), stale.to_string()).expect("write stale config");
+    let options =
+        settings(&home, &models, Vec::new(), None).expect("unlocked stale settings remain readable");
+    assert_eq!(options.settings.model, None, "unlocked invalid model falls back to parent");
+    assert!(
+        options.notice.as_deref().is_some_and(|notice| notice.contains("已回退")),
+        "settings must surface a degradation hint: {:?}",
+        options.notice
+    );
+    let policy = Delegation::load(&home, &parent, &[], &models, Vec::new(), true)
+        .expect("unlocked invalid references degrade instead of disabling subagents");
+    assert!(policy.schema().description.contains("local/demo"));
+    assert!(!policy.schema().description.contains("gone/old"));
+    let request = policy.resolve(&serde_json::json!({"prompt": "task"})).expect("resolve defaults");
+    assert_eq!(request.selection.provider, "local");
+
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    ctx.ensure_prefix(&mut |event| events.push(event), &cancel).await.expect("runtime prefix");
+    let runtime_modules = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ContextLoaded { context, .. } => Some(context.clone()),
+            _ => None,
+        })
+        .expect("ContextLoaded event");
+    let runtime_tokens = runtime_modules
+        .iter()
+        .find(|module| module.id == "subagent")
+        .expect("subagent module")
+        .tokens;
+    let hint = CollaborationHint {
+        child: false,
+        has_group: true,
+        busy: false,
+        parent: parent.clone(),
+    };
+    let inspected = super::modules::inspect(
+        &cwd,
+        &ctx.config,
+        Arc::clone(&ctx.handles.models),
+        &ctx.handles.mcp,
+        hint,
+        Some(ctx.context_window()),
+        &cancel,
+    )
+    .await
+    .expect("inspect uses the same assembly");
+    let inspect_tokens = inspected
+        .iter()
+        .find(|module| module.id == "subagent")
+        .expect("subagent module in inspect")
+        .tokens;
+    assert!(runtime_tokens > 0, "subagent tools must be counted in runtime context");
+    assert_eq!(inspect_tokens, runtime_tokens, "inspect and runtime subagent tokens must agree");
+
+    let locked = serde_json::json!({
+        "model": { "provider": "gone", "model": "old", "reasoning": null },
+        "locked": ["model"]
+    });
+    std::fs::write(home.join("subagents.json"), locked.to_string()).expect("write locked config");
+    let error = Delegation::load(&home, &parent, &[], &models, Vec::new(), true)
+        .expect_err("locked invalid model must disable the subagent module");
+    assert!(error.contains("已锁定") && error.contains("gone/old"), "clear reason expected: {error}");
+    let options = settings(&home, &models, Vec::new(), None).expect("settings still load for repair");
+    assert!(options.unavailable.as_deref().is_some_and(|reason| reason.contains("已锁定")));
+    let inspected = super::modules::inspect(
+        &cwd,
+        &ctx.config,
+        Arc::clone(&ctx.handles.models),
+        &ctx.handles.mcp,
+        CollaborationHint {
+            child: false,
+            has_group: true,
+            busy: false,
+            parent: parent.clone(),
+        },
+        Some(ctx.context_window()),
+        &cancel,
+    )
+    .await
+    .expect("inspect survives an unavailable subagent module");
+    let module = inspected.iter().find(|module| module.id == "subagent").expect("subagent module");
+    assert!(!module.enabled && module.detail.contains("已锁定"), "module must be marked unavailable");
 }

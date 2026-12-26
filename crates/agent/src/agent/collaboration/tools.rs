@@ -1,7 +1,6 @@
 use super::{Active, ChildRun, Collaboration, Record, Slot, State, VisibleSubagent, new_entry_id};
 use crate::agent::{
-    Agent, AgentError, RequestContext, SteeringInboxHandle,
-    modules::Assembly,
+    Agent, SteeringInboxHandle,
     request::LoadedPrefix,
     subagent_config::{Delegation, DelegationRequest},
 };
@@ -9,7 +8,7 @@ use crate::tools::ToolExecution;
 use model::ToolDefinition;
 use protocol::BuiltinToolName as Name;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
@@ -65,76 +64,6 @@ impl Capabilities {
             description: description.into(),
             parameters_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
         })
-    }
-}
-
-impl RequestContext {
-    pub(in crate::agent) async fn configure_collaboration(&self, cwd: &Path, assembly: &mut Assembly) {
-        let collab = &self.handles.collaboration;
-        let caps = if collab.child.is_some() {
-            assembly.modules.retain(|m| m.id != "subagent");
-            assembly.messages.insert(0, model::Message::developer(
-                "You are a subagent. Treat inherited history as background. Finish background commands before returning. Your final answer goes to the parent automatically."
-            ));
-            Capabilities::Child
-        } else if collab.group.is_none() || self.config.disabled_modules.iter().any(|s| s == "subagent") {
-            return;
-        } else {
-            let policy = match self.delegation(cwd).await {
-                Ok(policy) => Some(Arc::new(policy)),
-                Err(error) => {
-                    tracing::warn!(%error, "subagent configuration unavailable");
-                    let busy = collab.busy();
-                    if let Some(module) = assembly.modules.iter_mut().find(|m| m.id == "subagent") {
-                        module.enabled = busy;
-                        module.detail = error.to_string();
-                    }
-                    if !busy {
-                        return;
-                    }
-                    None
-                }
-            };
-            Capabilities::Root(policy)
-        };
-        let defs = Name::ALL.iter().filter_map(|name| caps.schema(*name)).collect::<Vec<_>>();
-        let tokens = model::estimate_tool_tokens(&defs);
-        if let Some(m) = assembly
-            .modules
-            .iter_mut()
-            .find(|m| m.id == "subagent" || matches!(caps, Capabilities::Child) && m.id == "system")
-        {
-            m.tokens += tokens;
-        }
-        assembly.registry.collaboration = caps;
-    }
-
-    async fn delegation(&self, cwd: &Path) -> Result<Delegation, AgentError> {
-        let selection = self.handles.session.read_async(|s| s.latest_selection().clone()).await;
-        let servers = self
-            .handles
-            .mcp
-            .list(cwd)
-            .await
-            .map_err(std::io::Error::other)?
-            .into_iter()
-            .map(|s| s.server.server_id)
-            .collect();
-        let config = self.config.clone();
-        let models = Arc::clone(&self.handles.models);
-        let result = tokio::task::spawn_blocking(move || {
-            Delegation::load(
-                &config.instruction_home,
-                &selection,
-                &config.disabled_modules,
-                &models,
-                servers,
-                config.interactive_ui,
-            )
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-        result.map_err(|error| std::io::Error::other(error).into())
     }
 }
 
