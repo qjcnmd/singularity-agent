@@ -198,7 +198,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
 }
 
 #[test]
-fn draft_serialization_debounce_and_clear_if_unchanged() {
+fn draft_serialization_debounce_and_removal() {
     let now = Instant::now();
     let mut store = DraftStore::default();
     let img = ImageUpload {
@@ -218,8 +218,7 @@ fn draft_serialization_debounce_and_clear_if_unchanged() {
     let parsed = Draft::from_json(draft.to_json()).expect("parse draft");
     assert_eq!(parsed, draft);
 
-    store.set("s1", draft.clone(), now);
-    assert!(store.has_pending_save("s1"));
+    store.set("s1", draft, now);
     assert_eq!(store.next_save(), Some(now + Duration::from_millis(250)));
     assert!(store.take_due(now + Duration::from_millis(249)).is_empty());
     let due = store.take_due(now + Duration::from_millis(250));
@@ -228,14 +227,13 @@ fn draft_serialization_debounce_and_clear_if_unchanged() {
     assert!(matches!(due[0], DraftWrite::Save { .. }));
 
     store.edit("s1", now, |_| false);
-    assert!(!store.has_pending_save("s1"));
-    let mut modified = draft.clone();
-    modified.text = "新草稿".into();
-    store.set("s1", modified, now);
-    let write = store.clear_if_unchanged("s1", &draft, now);
-    assert!(matches!(write, Some(DraftWrite::Save { .. })));
-    assert_eq!(store.get("s1").text, "新草稿");
-    assert!(store.get("s1").annotations.is_empty());
+    assert_eq!(store.next_save(), None);
+    let target = store.attachment_target("s1");
+    assert!(matches!(store.remove(vec!["s1".into()]), DraftWrite::Remove { .. }));
+    assert!(!store.get("s1").is_non_empty());
+    let next = store.attachment_target("s1");
+    assert!(!store.accepts_attachment(&target));
+    assert!(store.accepts_attachment(&next));
 }
 
 #[test]
@@ -591,6 +589,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.prefs.sidebar_view.collapsed.push(ws_key.clone());
     store.drafts.set(TEST_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
+    let draft_key = store.drafts.attachment_target(TEST_SESSION_ID);
     store.prefs.viewport_anchors.insert(
         TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
@@ -612,6 +611,15 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         BridgeEvent::WorkspaceRemoved {
             root: TEST_WORKSPACE_ROOT.into(),
             result: Ok(()),
+        },
+        None,
+        now,
+    );
+    store.apply_bridge_event(
+        BridgeEvent::AttachmentRead {
+            draft_key,
+            path: "late.txt".into(),
+            result: Ok(None),
         },
         None,
         now,
@@ -856,8 +864,13 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
 
     store.mark_loading("s2".into());
     assert!(!store.needs_load("s2"));
+    assert!(!store.is_ready("s2"));
     assert!(store.apply_loaded("s2", Some(cold_draft.to_json())));
     assert_eq!(store.get("s2").text, "cold");
+    let target = store.attachment_target("s2");
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    assert_eq!(store.get("s2").text, "cold");
+    drop(target);
     // Clean inactive s2 is evicted back to persisted_keys; active s1 stays in RAM.
     assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
     assert!(!store.get("s2").is_non_empty());
@@ -883,14 +896,28 @@ fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
     };
     // Unconfirmed save still protects s2 from eviction.
     assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.mark_saved("s2", *seq, false);
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.set("s2", cold_draft.clone(), now);
+    let writes = store.flush_all();
+    let DraftWrite::Save { seq: latest, .. } = &writes[0] else {
+        panic!("expected save")
+    };
     store.mark_saved("s2", *seq, true);
+    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
+    store.mark_saved("s2", *latest, true);
     assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
     assert!(store.needs_load("s2"));
 
     // Failed disk read must not leave key stuck in an infinite retry loop.
     store.mark_loading("s2".into());
-    store.mark_load_failed("s2");
+    assert!(!store.apply_loaded("s2", None));
     assert!(!store.needs_load("s2"));
+    assert!(store.is_ready("s2"));
+    store.evict_clean_inactive(None);
+    store.mark_loading("s1".into());
+    store.remove(vec!["s1".into()]);
+    assert!(!store.apply_loaded("s1", Some(active_draft.to_json())));
 }
 
 #[test]

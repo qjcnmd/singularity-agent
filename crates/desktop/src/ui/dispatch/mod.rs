@@ -9,7 +9,7 @@ mod tests;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use protocol::HistoryItem;
+use protocol::{HistoryItem, HistoryMessageRole};
 use rune::TextEdit;
 
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
@@ -41,7 +41,7 @@ pub use composer::{
     handle_annotations, handle_composer, handle_conversation, handle_diagram, handle_model_picker,
 };
 pub(crate) use composer::{rect_close, sync_picker_effort};
-pub(crate) use panels::{active_changes_cwd, sync_right_rail_open};
+pub(crate) use panels::sync_right_rail_open;
 pub use panels::{handle_file_panel, handle_right_rail};
 pub use settings::handle_settings;
 pub use sidebar::{handle_header, handle_sidebar};
@@ -72,44 +72,23 @@ fn sync_dialog<T>(
     }
 }
 
-pub(super) fn sync_active_workspace_diff_ui(app: &mut DesktopApp) {
-    let ws_key = active_changes_cwd(app).map(|cwd| workspace_key(&cwd));
-    app.file_panel.diff_errors.clear();
-    app.file_panel.inflight_diffs.clear();
-    if let Some(ws) = ws_key.as_deref() {
-        for ((k_ws, path), err) in &app.diff_errors {
-            if k_ws == ws {
-                app.file_panel.diff_errors.insert(path.clone(), err.clone());
-            }
-        }
-        for (k_ws, path) in &app.inflight_diffs {
-            if k_ws == ws {
-                app.file_panel.inflight_diffs.insert(path.clone());
-            }
-        }
-        if app.last_changes_ws_key.as_deref() != Some(ws) {
-            app.last_changes_ws_key = Some(ws.to_owned());
-            app.file_panel.expanded_diff_files =
-                app.expanded_diff_files_by_ws.get(ws).cloned().unwrap_or_default();
-        }
-    } else {
-        app.last_changes_ws_key = None;
-    }
-}
-
-fn search_row<'a>(rows: &'a [TimelineRow], entry_id: &str, query: &str) -> Option<&'a str> {
+fn search_row<'a>(rows: &'a [TimelineRow], entry_id: &str, query: &str) -> Option<(&'a str, bool)> {
     // The search index combines text blocks. History gives each block its own row.
     let prefix = format!("{entry_id}:text:");
     let needle = query.to_lowercase();
     let mut first = None;
     for row in rows {
         if let TimelineItem::History(item) = &row.item
-            && let HistoryItem::Message { id, text, .. } = item.as_ref()
+            && let HistoryItem::Message { id, text, role, .. } = item.as_ref()
             && id.starts_with(&prefix)
         {
-            first.get_or_insert(row.key.as_str());
-            if text.to_lowercase().contains(&needle) {
-                return Some(&row.key);
+            first.get_or_insert((row.key.as_str(), false));
+            let folded = text.to_lowercase();
+            if let Some(pos) = folded.find(&needle) {
+                let hidden = *role == HistoryMessageRole::User
+                    && folded[..pos].bytes().filter(|&b| b == b'\n').count()
+                        >= super::conversation::USER_PREVIEW_LINE_COUNT;
+                return Some((&row.key, hidden));
             }
         }
     }
@@ -117,7 +96,7 @@ fn search_row<'a>(rows: &'a [TimelineRow], entry_id: &str, query: &str) -> Optio
 }
 
 fn sync_search_landing(app: &mut DesktopApp) {
-    let Some((target, query)) = app.search_landing.as_ref() else {
+    let Some(target) = app.search_landing.as_mut() else {
         return;
     };
     if target.selection_request != app.store.selection_request()
@@ -125,7 +104,6 @@ fn sync_search_landing(app: &mut DesktopApp) {
         || app.store.session_load.is_error()
     {
         app.search_landing = None;
-        app.pending_branch_switch = None;
         return;
     }
     let action = PendingAction::SwitchBranch(target.session_id.clone());
@@ -135,19 +113,21 @@ fn sync_search_landing(app: &mut DesktopApp) {
     {
         return;
     }
-    if let Some(pending) = app.pending_branch_switch.take() {
-        if let Some(bridge) = app.bridge.as_ref() {
-            app.store.switch_branch(pending.session_id, pending.entry_id, bridge);
+    // Switching at a shared ancestor would select its newest descendant and leave the active branch.
+    if let Some((key, hidden)) = search_row(app.store.active_timeline(), &target.entry_id, &target.query) {
+        if hidden {
+            app.conversation.expanded_keys.insert(key.to_owned());
         }
-        return;
-    }
-    if !app.store.action_errors.contains_key(&action.origin())
-        && let Some(key) = search_row(app.store.active_timeline(), &target.entry_id, query)
-    {
         app.conversation.pending_restore = Some(ViewportAnchor::Anchored {
             anchor_item_id: key.to_owned(),
             offset: -24.0,
         });
+    } else if !target.branch_requested
+        && let Some(bridge) = app.bridge.as_ref()
+        && app.store.switch_branch(target.session_id.clone(), target.entry_id.clone(), bridge)
+    {
+        target.branch_requested = true;
+        return;
     }
     app.search_landing = None;
 }
@@ -203,9 +183,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         let valid_ws_keys: BTreeSet<String> =
             bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
         app.sidebar.expanded_workspaces.retain(|r| valid_ws_keys.contains(&workspace_key(r)));
-        app.inflight_diffs.retain(|(ws, _)| valid_ws_keys.contains(ws));
-        app.diff_errors.retain(|(ws, _), _| valid_ws_keys.contains(ws));
-        app.expanded_diff_files_by_ws.retain(|ws, _| valid_ws_keys.contains(ws));
     }
 
     for comp in std::mem::take(&mut app.store.rewind_completions) {
@@ -259,16 +236,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         |d| &mut d.pending,
         |d| &mut d.error,
     );
-
-    for (ws, path, err) in std::mem::take(&mut app.store.failed_diffs) {
-        let key = (workspace_key(&ws), normalize_path(&path));
-        app.inflight_diffs.remove(&key);
-        app.diff_errors.insert(key, err);
-    }
-    let changes = &app.store.workspace_changes;
-    app.inflight_diffs.retain(|(ws, path)| !changes.has_cached_diff_by_key(ws, path));
-    app.diff_errors.retain(|(ws, path), _| !changes.has_cached_diff_by_key(ws, path));
-    sync_active_workspace_diff_ui(app);
 
     let open_docs = &app.store.open_documents;
     let failed_docs = &app.store.failed_file_tabs;
@@ -338,10 +305,6 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.context_preview_errors.clear();
     app.store.failed_file_tabs.clear();
     app.images.clear_all_failures();
-    app.inflight_diffs.clear();
-    app.diff_errors.clear();
-    app.file_panel.inflight_diffs.clear();
-    app.file_panel.diff_errors.clear();
     app.file_panel.tab_errors.clear();
     if let Some(bridge) = app.bridge.as_ref() {
         app.store.resync(bridge);
@@ -365,9 +328,8 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
     ensure_active_draft_loaded(app);
     ensure_images_loaded(app);
     ensure_session_context_loaded(app);
-    ensure_active_file_tab_loaded(app);
     ensure_active_workspace_data_loaded(app);
-    sync_active_workspace_diff_ui(app);
+    ensure_active_file_tab_loaded(app);
 }
 
 fn ensure_active_draft_loaded(app: &mut DesktopApp) {
@@ -403,29 +365,13 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
     };
     match tab {
         FileTab::Changes { cwd, focus_path, .. } => {
-            let ws_key = workspace_key(&cwd);
-            // The active workspace is checked below with its current version.
-            if app.store.active_workspace().is_none_or(|ws| workspace_key(ws) != ws_key)
-                && let Some(bridge) = app.bridge.as_ref()
-                && let Some(seq) = app.store.workspace_changes.request_files(&cwd, false)
-            {
-                bridge.changed_files(cwd.clone(), seq);
+            if app.store.active_workspace().is_none_or(|ws| workspace_key(ws) != workspace_key(&cwd)) {
+                panels::request_changes(app, &cwd, false);
             }
             if let Some(path) = focus_path {
-                let norm_path = normalize_path(&path);
-                let expanded_set = app.expanded_diff_files_by_ws.entry(ws_key.clone()).or_default();
-                expanded_set.insert(path.clone());
-                app.file_panel.expanded_diff_files.insert(path.clone());
-                let diff_key = (ws_key, norm_path);
-                if app.store.workspace_changes.cached_diff(&cwd, &path).is_none()
-                    && !app.inflight_diffs.contains(&diff_key)
-                    && !app.diff_errors.contains_key(&diff_key)
-                {
-                    app.inflight_diffs.insert(diff_key);
-                    let seq = app.store.workspace_changes.begin_request();
-                    if let Some(bridge) = app.bridge.as_ref() {
-                        bridge.file_diff(cwd, path, seq);
-                    }
+                app.store.workspace_changes.set_expanded(&cwd, &path, true);
+                if app.store.workspace_changes.diff_error(&cwd, &path).is_none() {
+                    panels::request_diff(app, cwd, path, false);
                 }
             }
         }
@@ -462,30 +408,10 @@ fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
     }
     let ver = workspace_changes_version(app, &ws);
     let stale = app.store.changes_version_by_ws.get(&ws_key).map(String::as_str) != Some(ver.as_str());
-    if let Some(seq) = app.store.workspace_changes.request_files(&ws, stale) {
-        app.store.changes_version_by_ws.insert(ws_key.clone(), ver);
-        if stale {
-            app.inflight_diffs.retain(|(k_ws, _)| k_ws != &ws_key);
-            app.diff_errors.retain(|(k_ws, _), _| k_ws != &ws_key);
-        }
-        if let Some(bridge) = app.bridge.as_ref() {
-            bridge.changed_files(ws.clone(), seq);
-        }
-        if stale {
-            let expanded: Vec<String> = app
-                .expanded_diff_files_by_ws
-                .get(&ws_key)
-                .map(|set| set.iter().cloned().collect())
-                .unwrap_or_default();
-            for path in expanded {
-                app.inflight_diffs.insert((ws_key.clone(), normalize_path(&path)));
-                let dseq = app.store.workspace_changes.begin_request();
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.file_diff(ws.clone(), path, dseq);
-                }
-            }
-        }
+    if stale {
+        app.store.changes_version_by_ws.insert(ws_key, ver);
     }
+    panels::request_changes(app, &ws, stale);
 }
 
 pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {

@@ -455,16 +455,48 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
             entry_id: "entry-target".into(),
         },
     );
-    assert!(h.app.pending_branch_switch.is_some());
+    assert!(!h.app.search_landing.as_ref().unwrap().branch_requested);
 
     handle_sidebar(&mut h.app, SidebarAction::SelectSession(sid_b));
-    assert_eq!(h.app.pending_branch_switch, None);
+    assert!(h.app.search_landing.is_none());
 
     handle_sidebar(&mut h.app, SidebarAction::SelectSession(sid_a.clone()));
     h.drive_until(Duration::from_secs(2), |a| !a.store.session_load.is_loading());
     h.app.store.apply_session_read_ok(test_session_read());
     h.app.store.session_load = LoadStatus::Idle;
     sync_after_state_change(&mut h.app);
+    assert!(!h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a.clone())));
+
+    // A hit on the current branch, including a shared ancestor, only moves the viewport.
+    seed_session_images(&mut h.app, 1, false);
+    let session = h.app.store.sync.session.as_mut().unwrap();
+    let turn = std::sync::Arc::make_mut(&mut session.facts[0]);
+    let HistoryItem::Message { id, text, .. } = &mut turn.items[0] else {
+        unreachable!()
+    };
+    *id = "shared:text:0".into();
+    *text = "1\n2\n3\n4\n5\n6\n7\n8\nneedle".into();
+    h.app.store.refresh_timeline_cache();
+    h.app.store.search_query = "old".into();
+    h.app.store.search_results = Some(vec![]);
+    h.app.sidebar.search = rune::TextEdit::new("needle");
+    handle_sidebar(&mut h.app, SidebarAction::SearchChanged);
+    assert!(h.app.store.search_results.is_none());
+    h.app.store.apply_bridge_event(
+        BridgeEvent::SessionsSearched { query: "old".into(), result: Ok(vec![]) },
+        None,
+        Instant::now(),
+    );
+    assert!(h.app.store.search_results.is_none());
+    handle_sidebar(
+        &mut h.app,
+        SidebarAction::OpenSearchHit {
+            session_id: sid_a.clone(),
+            entry_id: "shared".into(),
+        },
+    );
+    assert!(h.app.search_landing.is_none());
+    assert!(h.app.conversation.expanded_keys.contains("user:shared:text:0"));
     assert!(!h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a.clone())));
 
     handle_sidebar(
@@ -474,10 +506,9 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
             entry_id: "entry-live".into(),
         },
     );
-    assert_eq!(h.app.pending_branch_switch, None);
+    assert!(h.app.search_landing.as_ref().unwrap().branch_requested);
     assert!(h.app.store.is_pending(&PendingAction::SwitchBranch(sid_a)));
-    assert_eq!(h.app.search_landing.as_ref().unwrap().0.entry_id, "entry-live");
-    h.app.store.search_query = "needle".into();
+    assert_eq!(h.app.search_landing.as_ref().unwrap().entry_id, "entry-live");
     handle_sidebar(
         &mut h.app,
         SidebarAction::OpenSearchHit {
@@ -486,8 +517,10 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
         },
     );
     handle_sidebar(&mut h.app, SidebarAction::ClearSearch);
-    assert_eq!(h.app.pending_branch_switch.as_ref().unwrap().entry_id, "entry-next");
-    assert_eq!(h.app.search_landing.as_ref().unwrap().1, "needle");
+    let next = h.app.search_landing.as_ref().unwrap();
+    assert!(!next.branch_requested);
+    assert_eq!(next.entry_id, "entry-next");
+    assert_eq!(next.query, "needle");
     handle_sidebar(&mut h.app, SidebarAction::SelectSession("sess-b-search".into()));
     assert!(h.app.search_landing.is_none());
 }

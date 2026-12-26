@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::state::execution::SessionContext;
-use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
+use crate::state::workspace::{FileTab, workspace_doc_key};
 
 use super::DesktopApp;
 
 use super::{
     DiagramViewerAction, FilePanelAction, RightRailAction, apply_diagram_action, ensure_data_loaded,
-    settings_workspace, sync_active_workspace_diff_ui,
+    settings_workspace,
 };
 
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
@@ -108,28 +108,35 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
     }
 }
 
-pub(crate) fn active_changes_cwd(app: &DesktopApp) -> Option<String> {
+fn active_changes_cwd(app: &DesktopApp) -> Option<String> {
     match app.store.file_tabs.active_tab() {
         Some(FileTab::Changes { cwd, .. }) => Some(cwd.clone()),
         _ => app.store.active_workspace().map(str::to_owned),
     }
 }
 
-fn request_diff(app: &mut DesktopApp, cwd: String, path: String) {
-    let key = (workspace_key(&cwd), normalize_path(&path));
-    if app.bridge.is_none()
-        || app.store.workspace_changes.cached_diff(&cwd, &path).is_some()
-        || app.inflight_diffs.contains(&key)
+pub(super) fn request_diff(app: &mut DesktopApp, cwd: String, path: String, refresh: bool) {
+    if let Some(bridge) = app.bridge.as_ref()
+        && let Some(seq) = app.store.workspace_changes.request_diff(&cwd, &path, refresh)
     {
-        return;
-    }
-    app.diff_errors.remove(&key);
-    app.inflight_diffs.insert(key);
-    let seq = app.store.workspace_changes.begin_request();
-    if let Some(bridge) = app.bridge.as_ref() {
         bridge.file_diff(cwd, path, seq);
     }
-    sync_active_workspace_diff_ui(app);
+}
+
+pub(super) fn request_changes(app: &mut DesktopApp, cwd: &str, refresh: bool) {
+    if let Some(bridge) = app.bridge.as_ref()
+        && let Some(seq) = app.store.workspace_changes.request_files(cwd, refresh)
+    {
+        bridge.changed_files(cwd.to_owned(), seq);
+        if let Some(paths) = app.store.workspace_changes.expanded_paths(cwd).cloned() {
+            for path in paths {
+                // Failed list and diff reads must not keep reissuing one another.
+                if app.store.workspace_changes.diff_error(cwd, &path).is_none() {
+                    request_diff(app, cwd.to_owned(), path, refresh);
+                }
+            }
+        }
+    }
 }
 
 pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
@@ -137,7 +144,6 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
     match action {
         FilePanelAction::SelectTab(id) => {
             app.store.file_tabs.select(&id);
-            sync_active_workspace_diff_ui(app);
             ensure_data_loaded(app);
         }
         FilePanelAction::CloseTab(id) => {
@@ -167,7 +173,6 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             if app.store.file_tabs.tabs.is_empty() {
                 app.store.file_panel_hidden = true;
             }
-            sync_active_workspace_diff_ui(app);
         }
         FilePanelAction::HidePanel => app.store.file_panel_hidden = true,
         FilePanelAction::ResizeWidth(w) => {
@@ -183,46 +188,22 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             if let Some(cwd) = active_changes_cwd(app)
                 && app.bridge.is_some()
             {
-                let ws_key = workspace_key(&cwd);
                 app.store.workspace_changes.clear(Some(&cwd));
-                app.inflight_diffs.retain(|(k_ws, _)| k_ws != &ws_key);
-                app.diff_errors.retain(|(k_ws, _), _| k_ws != &ws_key);
-                if let Some(bridge) = app.bridge.as_ref()
-                    && let Some(seq) = app.store.workspace_changes.request_files(&cwd, true)
-                {
-                    bridge.changed_files(cwd.clone(), seq);
-                }
-                let expanded: Vec<String> = app
-                    .expanded_diff_files_by_ws
-                    .get(&ws_key)
-                    .map(|set| set.iter().cloned().collect())
-                    .unwrap_or_default();
-                for path in expanded {
-                    app.inflight_diffs.insert((ws_key.clone(), normalize_path(&path)));
-                    let dseq = app.store.workspace_changes.begin_request();
-                    if let Some(bridge) = app.bridge.as_ref() {
-                        bridge.file_diff(cwd.clone(), path, dseq);
-                    }
-                }
-                sync_active_workspace_diff_ui(app);
+                request_changes(app, &cwd, false);
             }
         }
         FilePanelAction::PrefetchDiff(path) => {
             if let Some(cwd) = active_changes_cwd(app) {
-                request_diff(app, cwd, path);
+                request_diff(app, cwd, path, false);
             }
         }
         FilePanelAction::ToggleDiffFile(path) => {
-            app.file_panel.toggle_diff_file(&path);
-            let expanded = app.file_panel.expanded_diff_files.contains(&path);
             if let Some(cwd) = active_changes_cwd(app) {
-                let ws_key = workspace_key(&cwd);
-                let entry = app.expanded_diff_files_by_ws.entry(ws_key).or_default();
-                if expanded {
-                    entry.insert(path.clone());
-                    request_diff(app, cwd, path);
-                } else {
-                    entry.remove(&path);
+                let changes = &mut app.store.workspace_changes;
+                let open = !changes.expanded_paths(&cwd).is_some_and(|paths| paths.contains(&path));
+                changes.set_expanded(&cwd, &path, open);
+                if open {
+                    request_diff(app, cwd, path, false);
                 }
             }
         }
@@ -274,10 +255,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             ensure_data_loaded(app);
         }
         FilePanelAction::RetryDiff { cwd, path } => {
-            let key = (workspace_key(&cwd), normalize_path(&path));
-            app.diff_errors.remove(&key);
-            app.inflight_diffs.remove(&key);
-            request_diff(app, cwd, path);
+            request_diff(app, cwd, path, false);
         }
     }
 }

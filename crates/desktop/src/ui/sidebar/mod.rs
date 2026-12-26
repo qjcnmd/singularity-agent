@@ -2,7 +2,7 @@ mod rows;
 
 use std::collections::BTreeSet;
 
-use protocol::{SessionSearchHit, Workspace};
+use protocol::Workspace;
 use rune::{
     Color, Cursor, El, InputMode, Key, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input,
 };
@@ -269,8 +269,8 @@ pub fn sidebar_view<S: 'static>(
         .child(lbl("新建任务", 13.0, 400.0, 18.0, tokens.ink));
 
     let search = search_input_row(tokens, ui, on_action.clone(), on_search_edit);
-    let middle = if !ui.search.text.trim().is_empty() {
-        search_results_section(store, tokens, &store.search_results, on_action.clone())
+    let middle = if !store.search_query.is_empty() {
+        search_results_section(store, tokens, on_action.clone())
     } else {
         workspace_section(store, tokens, ui, now_secs, on_action.clone())
     };
@@ -491,7 +491,6 @@ pub(super) fn search_input_row<S: 'static>(
 pub(super) fn search_results_section<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    hits: &[SessionSearchHit],
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
     let mut list = col()
@@ -502,6 +501,9 @@ pub(super) fn search_results_section<S: 'static>(
         .gap(4.0)
         .pb(14.0)
         .scroll(ScrollSpec { stick_bottom: false });
+    let Some(hits) = store.search_results.as_ref() else {
+        return list;
+    };
     if hits.is_empty() {
         return list.child(el().w_full().px(10.0).py(8.0).child(lbl(
             "没有匹配的任务",
