@@ -55,6 +55,7 @@ struct Slot {
     active: Option<Active>,
 }
 struct Active {
+    turn_id: String,
     inbox: SteeringInboxHandle,
     cancel: CancellationToken,
     suppressed: bool,
@@ -184,10 +185,15 @@ impl Collaboration {
             .unwrap_or_default()
     }
 
-    pub fn directory(&self, id: &str) -> Result<PathBuf, String> {
+    pub fn history_target(&self, id: &str) -> Result<(PathBuf, Option<String>), String> {
         self.group
             .as_ref()
-            .and_then(|g| g.lock().get(id).map(|s| s.dir.clone()))
+            .and_then(|g| {
+                let slots = g.lock();
+                let slot = slots.get(id)?;
+                let turn = slot.active.as_ref().map(|active| active.turn_id.clone());
+                Some((slot.dir.clone(), turn))
+            })
             .ok_or_else(|| "未知子代理".into())
     }
 
@@ -249,12 +255,18 @@ impl Group {
         loop {
             let g = Arc::clone(&self);
             let key = id.clone();
+            let turn_id = {
+                let slots = self.lock();
+                let Some(active) = slots.get(&id).and_then(|slot| slot.active.as_ref()) else {
+                    return;
+                };
+                active.turn_id.clone()
+            };
             let mut again = input.clone();
-            let outcome =
-                tokio::spawn(
-                    async move { child_session::run(input, move |event| g.observe(&key, event)).await },
-                )
-                .await;
+            let outcome = tokio::spawn(async move {
+                child_session::run(input, turn_id, move |event| g.observe(&key, event)).await
+            })
+            .await;
             let group = Arc::clone(&self);
             let key = id.clone();
             let resume = tokio::task::spawn_blocking(move || {
@@ -272,6 +284,7 @@ impl Group {
                 } else {
                     match outcome {
                         Ok(Ok(_)) if active.inbox.has_user_input() => {
+                            active.turn_id = new_entry_id();
                             return true;
                         }
                         Ok(Ok(answer)) => (State::Completed, format!("Completed: {answer}")),

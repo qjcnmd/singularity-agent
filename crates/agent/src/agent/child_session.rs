@@ -144,10 +144,10 @@ fn failure(error: &AgentError) -> String {
 
 pub(super) async fn run(
     input: ChildRun,
+    turn_id: String,
     mut on_event: impl FnMut(AgentEvent) + Send + 'static,
 ) -> Result<String, String> {
     let cancel = input.cancel.clone();
-    let turn_id = new_entry_id();
     let start = turn_id.clone();
     let mut agent = tokio::task::spawn_blocking(move || prepare(input, start))
         .await

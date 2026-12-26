@@ -23,15 +23,19 @@ impl SessionActor {
             let _ = reply.send(Err(ConversationError::Busy));
             return;
         }
-        let directory = self.resources.handles.collaboration.directory(agent_id);
+        let target = self.resources.handles.collaboration.history_target(agent_id);
         self.spawn_worker(WorkerKind::Auxiliary, async move {
             let result = tokio::task::spawn_blocking(move || {
-                let dir = directory.map_err(ConversationError::Message)?;
+                let (dir, turn_id) = target.map_err(ConversationError::Message)?;
                 let session =
                     agent::agent::child_session::history(&dir).map_err(ConversationError::Message)?;
-                super::view::ConversationView::from_session(session.data(), 0)
+                let mut history = super::view::ConversationView::from_session(session.data(), 0)
                     .snapshot_history()
-                    .map_err(ConversationError::Session)
+                    .map_err(ConversationError::Session)?;
+                if let Some(id) = turn_id {
+                    super::activity::Activity::default().merge_turn(&mut history, &id);
+                }
+                Ok(history)
             })
             .await
             .unwrap_or_else(|error| Err(ConversationError::Message(error.to_string())));

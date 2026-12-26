@@ -90,6 +90,7 @@ impl Activity {
         }
         let turn = std::sync::Arc::make_mut(turn_arc);
         turn.status = TurnStatus::Running;
+        page.summary.status = Some(turn.status);
         turn.stats = None;
         let active_by_id: HashMap<&str, usize> = if self.items.is_empty() {
             HashMap::new()

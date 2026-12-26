@@ -249,6 +249,7 @@ impl Agent {
                 dir,
                 record,
                 active: Some(Active {
+                    turn_id: new_entry_id(),
                     inbox,
                     cancel,
                     suppressed: false,
