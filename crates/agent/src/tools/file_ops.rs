@@ -4,14 +4,19 @@ use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use model::Message;
 use protocol::BuiltinToolName;
 use similar::{ChangeTag, TextDiff};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
-use super::registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution};
+use super::registry::{
+    ABORTED_MESSAGE, COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution, error_result,
+    normalized_joined_path_key,
+};
 use crate::session::{SessionData, SessionEntry};
 
 const MAX_EDIT_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -176,12 +181,124 @@ fn normalize_msys_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn read_opened_text_file(mut file: File, display_path: &str) -> Result<String, String> {
-    let metadata = file.metadata().map_err(|error| format!("Could not inspect {display_path}: {error}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{display_path} is not a regular file"));
+pub(super) enum FileChange {
+    Edit(Vec<super::edit::Replacement>),
+    Write(String),
+}
+
+// Scheduling only orders one batch. Independent sessions and nested tools can target the same file.
+pub(super) fn write_lock(target: &Path) -> Arc<AsyncMutex<()>> {
+    static LOCKS: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>> = Mutex::new(BTreeMap::new());
+    let key = normalized_joined_path_key(target);
+    let mut locks = LOCKS.lock().expect("file lock registry poisoned");
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
     }
-    let meta_len = metadata.len();
+    let lock = Arc::new(AsyncMutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+impl FileChange {
+    pub(super) async fn execute(
+        self,
+        cwd: PathBuf,
+        path: String,
+        reads: Arc<FileReadTracker>,
+        signal: CancellationToken,
+    ) -> ToolExecution {
+        let (path, target, lock) = tokio::task::spawn_blocking(move || {
+            let target = resolve_tool_path(&cwd, &path);
+            let lock = write_lock(&target);
+            (path, target, lock)
+        })
+        .await
+        .expect("file path worker completes");
+        let guard = tokio::select! {
+            biased;
+            () = signal.cancelled() => return error_result(ABORTED_MESSAGE),
+            guard = lock.lock_owned() => guard,
+        };
+        tokio::task::spawn_blocking(move || {
+            self.apply(&path, target, &reads, &signal, guard).unwrap_or_else(error_result)
+        })
+        .await
+        .expect("file change worker completes")
+    }
+
+    fn apply(
+        self,
+        path: &str,
+        target: PathBuf,
+        reads: &FileReadTracker,
+        signal: &CancellationToken,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<ToolExecution, String> {
+        if signal.is_cancelled() {
+            return Err(ABORTED_MESSAGE.into());
+        }
+        let write = matches!(self, Self::Write(_));
+        let (target, before, existed) = match std::fs::metadata(&target) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(format!("{path} is not a regular file"));
+                }
+                let canonical =
+                    target.canonicalize().map_err(|e| format!("Could not inspect {path}: {e}"))?;
+                let file = File::open(&canonical).map_err(|e| format!("Could not read {path}: {e}"))?;
+                let meta = file.metadata().map_err(|e| format!("Could not inspect {path}: {e}"))?;
+                if reads.check_status(&app_core::workspace_key(&canonical), &meta)
+                    == FileTrackStatus::ChangedOnDisk
+                {
+                    let verb = if write { "overwrite" } else { "edit" };
+                    return Err(format!(
+                        "Cannot {verb} {path}: file changed on disk since last read; read it again."
+                    ));
+                }
+                let content = read_opened_text_file(file, path, meta.len());
+                let before = if write {
+                    content.unwrap_or_default()
+                } else {
+                    content?
+                };
+                (canonical, before, true)
+            }
+            Err(error) if write && error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Could not create parent directory for {path}: {e}"))?;
+                }
+                (target, String::new(), false)
+            }
+            Err(error) => return Err(format!("Could not inspect {path}: {error}")),
+        };
+        let (view, updated, fuzzy) = match self {
+            Self::Edit(edits) => super::edit::apply_edits(&before, path, &edits)?,
+            Self::Write(text) => {
+                (Cow::Borrowed(before.as_str()), super::write::preserve_format(&before, text), false)
+            }
+        };
+        if signal.is_cancelled() {
+            return Err(ABORTED_MESSAGE.into());
+        }
+        app_core::write_bytes_atomic(&target, updated.as_bytes())
+            .map_err(|error| format!("Could not write {path}: {error}"))?;
+        if let Ok(meta) = std::fs::metadata(&target)
+            && let Ok(canonical) = target.canonicalize()
+        {
+            reads.record_metadata(app_core::workspace_key(&canonical), &meta);
+        }
+        drop(guard);
+        Ok(if write {
+            format_write_result(existed, path, &view, &updated)
+        } else {
+            format_edit_result(path, &view, &updated, fuzzy)
+        })
+    }
+}
+
+fn read_opened_text_file(mut file: File, display_path: &str, meta_len: u64) -> Result<String, String> {
     if meta_len > MAX_EDIT_FILE_BYTES {
         return Err(format!("{display_path} exceeds the 20 MB text file limit"));
     }
@@ -539,15 +656,9 @@ fn build_diff_execution(message: String, report: DiffReport, file_created: Optio
     }
 }
 
-pub(super) fn format_diff_result(
-    verb: &str,
-    path: &str,
-    before: &str,
-    after: &str,
-    used_fuzzy: bool,
-) -> ToolExecution {
+fn format_edit_result(path: &str, before: &str, after: &str, used_fuzzy: bool) -> ToolExecution {
     let report = compute_diff(before, after, used_fuzzy);
-    let mut message = format!("{verb} {path} (+{} -{} lines", report.added, report.deleted);
+    let mut message = format!("Edited {path} (+{} -{} lines", report.added, report.deleted);
     match report.changed_range {
         Some((start, end)) if start == end => {
             let _ = write!(message, ", L{start}");
@@ -564,7 +675,7 @@ pub(super) fn format_diff_result(
     build_diff_execution(message, report, None)
 }
 
-pub(super) fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
+fn format_write_result(existed: bool, path: &str, before: &str, after: &str) -> ToolExecution {
     let report = compute_diff(before, after, false);
     let message = if existed {
         format!("Wrote {path} (+{} -{} lines).", report.added, report.deleted)

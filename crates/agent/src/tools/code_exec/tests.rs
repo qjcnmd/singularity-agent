@@ -246,6 +246,42 @@ async fn parallel_same_file_edits_serialize_safely_without_clobbering() {
     assert!(!exec.is_error(), "serialized edits should both succeed: {}", exec.content());
     let disk = std::fs::read_to_string(ctx.cwd.join("same.txt")).expect("read same");
     assert_eq!(disk, "first=100\nsecond=2\nthird=300\n");
+
+    let mut other_ctx = ctx.clone();
+    other_ctx.file_reads = Arc::new(FileReadTracker::default());
+    let read = r#"await tools.read({ path: "./same.txt" });"#;
+    assert!(!run_script(&reg, &other_ctx, read, None).await.0.is_error());
+    let edit = r#"await tools.edit({path:"same.txt", old_text:"second=2", new_text:"second=200"});"#;
+    let write = r#"await tools.write({path:"./same.txt", content:"updated"});"#;
+    let ((a, _), (b, _)) =
+        tokio::join!(run_script(&reg, &ctx, edit, None), run_script(&reg, &other_ctx, write, None));
+    assert_ne!(a.is_error(), b.is_error());
+    let conflict = if a.is_error() { &a } else { &b };
+    assert!(conflict.content().contains("changed on disk"), "{}", conflict.content());
+    let edited = disk.replace("second=2", "second=200");
+    let disk = std::fs::read_to_string(ctx.cwd.join("same.txt")).unwrap();
+    assert_eq!(disk, if a.is_error() { "updated" } else { &edited });
+
+    let lock = crate::tools::file_ops::write_lock(&ctx.cwd.join("same.txt"));
+    let _held = lock.lock().await;
+    let blocked = r#"await tools.write({ path: "./same.txt", content: "cancelled" });"#;
+    let other = r#"await tools.write({ path: "other.txt", content: "ok" });"#;
+    let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let cancel = async {
+            while Arc::strong_count(&lock) == 1 {
+                tokio::task::yield_now().await;
+            }
+            let (done, _) = run_script(&reg, &ctx, other, None).await;
+            assert!(!done.is_error(), "{}", done.content());
+            ctx.signal.cancel();
+        };
+        tokio::join!(run_script(&reg, &ctx, blocked, None), cancel).0
+    })
+    .await
+    .expect("another path and cancellation must finish while the first path is locked");
+    assert!(result.is_error() && result.content().contains(crate::tools::ABORTED_MESSAGE));
+    assert_eq!(std::fs::read_to_string(ctx.cwd.join("same.txt")).unwrap(), disk);
+    assert_eq!(std::fs::read_to_string(ctx.cwd.join("other.txt")).unwrap(), "ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

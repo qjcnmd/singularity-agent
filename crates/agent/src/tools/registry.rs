@@ -45,7 +45,7 @@ pub(crate) fn command_cap_summary() -> String {
     format!("{COMMAND_MODEL_MAX_LINES} lines or {}KB", COMMAND_MODEL_MAX_BYTES / 1024)
 }
 
-fn normalized_joined_path_key(joined: &Path) -> String {
+pub(super) fn normalized_joined_path_key(joined: &Path) -> String {
     if let Ok(canonical) = joined.canonicalize() {
         return app_core::workspace_key(&canonical);
     }
