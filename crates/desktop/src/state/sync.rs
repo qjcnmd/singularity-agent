@@ -388,6 +388,24 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                 }
             }
         }
+        StreamEvent::SubagentsUpdated { session_id, phase, subagents } => {
+            let prev = state.live_sessions.get(&session_id).map(|l| l.phase);
+            let Some((_, selected)) = advance_session(state, &session_id, frame.revision, phase) else {
+                return outcome;
+            };
+            outcome.live_phase_change = Some((session_id, prev, phase));
+            if let Some(view) = selected {
+                if let Some(detail) = &mut view.subagent_detail {
+                    let same = |s: &&protocol::VisibleSubagent| s.agent_id == detail.agent_id;
+                    match subagents.iter().find(same) {
+                        None => view.subagent_detail = None,
+                        Some(next) if Some(next) != view.subagents.iter().find(same) => detail.seq = None,
+                        _ => {}
+                    }
+                }
+                view.subagents = subagents;
+            }
+        }
         StreamEvent::BackgroundTaskUpdated { session_id, payload } => {
             let prev = state.live_sessions.get(&session_id).map(|l| l.phase);
             let phase = payload.phase;

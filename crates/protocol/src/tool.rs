@@ -41,4 +41,8 @@ builtin_tools! {
     WebFetch => "web_fetch",
     McpSchema => "mcp_schema",
     McpCall => "mcp_call",
+    Subagent => "subagent",
+    SendMessage => "send_message",
+    WaitAgent => "wait_agent",
+    StopAgent => "stop_agent",
 }

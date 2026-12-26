@@ -101,6 +101,7 @@ pub(crate) fn test_session_read() -> SessionReadResult {
             detail: String::new(),
         }]),
         background_tasks: Vec::new(),
+        subagents: Vec::new(),
     }
 }
 
@@ -767,6 +768,48 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     };
     apply(&mut store, TurnEvent::ToolPreparing(progress.clone()));
     assert_eq!(preparing(&store), Some(progress.clone()));
+
+    let update_children = |store: &mut AppStore, id: &str, state| {
+        let child = protocol::VisibleSubagent {
+            agent_id: "child".into(),
+            description: "审查".into(),
+            selection: store.sync.session.as_ref().unwrap().runtime.selection.clone(),
+            state,
+            error: None,
+            usage: None,
+        };
+        store.apply_stream_frame(StreamEnvelope {
+            revision: store.sync.revision + 1,
+            event: StreamEvent::SubagentsUpdated {
+                session_id: id.into(),
+                phase: SessionPhase::Running,
+                subagents: vec![child],
+            },
+        });
+    };
+    let revision = store.timeline_revision();
+    update_children(&mut store, "other", protocol::SubagentState::Running);
+    assert!(store.sync.session.as_ref().unwrap().subagents.is_empty());
+    update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Running);
+    let session = store.sync.session.as_mut().unwrap();
+    assert_eq!(session.subagents.len(), 1);
+    session.subagent_detail = Some(super::execution::SubagentDetail {
+        agent_id: "child".into(),
+        seq: Some(7),
+        history: None,
+    });
+    update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Completed);
+    assert!(!store.apply_bridge_event(
+        BridgeEvent::SubagentRead {
+            seq: 7,
+            result: Ok(test_session_read().history)
+        },
+        None,
+        Instant::now(),
+    ));
+    let detail = store.sync.session.as_ref().unwrap().subagent_detail.as_ref().unwrap();
+    assert!(detail.seq.is_none() && detail.history.is_none());
+    assert_eq!(store.timeline_revision(), revision);
 
     let update = |store: &mut AppStore, id: &str, phase, state| {
         store.apply_stream_frame(StreamEnvelope {

@@ -92,6 +92,29 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
             app.right_rail.todo_auto_fold_at = None;
             app.right_rail.todo_open = !app.right_rail.todo_open;
         }
+        RightRailAction::ToggleSubagents => {
+            app.right_rail.subagents_folded = !app.right_rail.subagents_folded;
+        }
+        RightRailAction::ToggleSubagent(id) => {
+            app.right_rail.subagent_activity = None;
+            if let Some(bridge) = &app.bridge {
+                app.store.toggle_subagent(id, bridge);
+            }
+        }
+        RightRailAction::ToggleSubagentActivity(id) => {
+            let active = &mut app.right_rail.subagent_activity;
+            *active = (active.as_ref() != Some(&id)).then_some(id);
+        }
+        RightRailAction::RefreshSubagent => {
+            if let Some(bridge) = &app.bridge {
+                app.store.refresh_subagent(bridge);
+            }
+        }
+        RightRailAction::StopSubagent(id) => {
+            if let Some(bridge) = &app.bridge {
+                app.store.stop_subagent(id, bridge);
+            }
+        }
         RightRailAction::ToggleBackgroundTask(id) => app.right_rail.toggle_bg_task(&id),
         RightRailAction::HoverBackgroundTask(id) => app.right_rail.hovered_bg_task = id,
         RightRailAction::StopBackgroundTask(task_id) => {

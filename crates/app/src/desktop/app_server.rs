@@ -196,6 +196,24 @@ impl AppServer {
         Ok(result)
     }
 
+    pub async fn subagent_settings(
+        &self,
+        change: Option<protocol::SubagentSettings>,
+    ) -> Result<protocol::SubagentOptions, RpcError> {
+        let home = self.inner.home.clone();
+        let models = Arc::clone(&self.inner.models);
+        let servers = self.mcp_list(None).await?.into_iter().map(|s| s.server.server_id).collect();
+        let saving = change.is_some();
+        let options =
+            blocking(move || agent::agent::subagent_config::settings(&home, &models, servers, change))
+                .await
+                .map_err(RpcError::new)?;
+        if saving {
+            self.invalidate_session_prefixes(None).await?;
+        }
+        Ok(options)
+    }
+
     pub async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
         let models = Arc::clone(&self.inner.models);
         let hub = Arc::clone(&self.inner.hub);

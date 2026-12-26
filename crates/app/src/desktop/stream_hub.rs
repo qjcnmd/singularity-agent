@@ -154,6 +154,7 @@ fn high_frequency_session(event: &StreamEvent) -> Option<&str> {
         }
         StreamEvent::Ready
         | StreamEvent::AppChanged { .. }
+        | StreamEvent::SubagentsUpdated { .. }
         | StreamEvent::SessionChanged { .. }
         | StreamEvent::SessionSettled { .. }
         | StreamEvent::SessionSummaryChanged { .. }

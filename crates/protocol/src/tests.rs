@@ -16,6 +16,8 @@ fn rpc_method_samples() -> Vec<(&'static str, Value)> {
         ("instructions.save", json!({ "workspaceRoot": null, "content": "rule" })),
         ("workspace.add", json!({ "root": "/repo" })),
         ("workspace.remove", json!({ "workspaceRoot": "/repo" })),
+        ("subagent.settingsRead", json!({})),
+        ("subagent.settingsSave", json!({"locked": ["skills"], "skills": false})),
         ("model.read", json!({})),
         (
             "model.saveProvider",
@@ -102,6 +104,8 @@ fn rpc_method_samples() -> Vec<(&'static str, Value)> {
         ("session.abort", json!({ "sessionId": "s1" })),
         ("session.compact", json!({ "sessionId": "s1" })),
         ("session.context", json!({ "sessionId": "s1" })),
+        ("session.readSubagent", json!({ "sessionId": "s1", "agentId": "a1" })),
+        ("session.stopSubagent", json!({ "sessionId": "s1", "agentId": "a1" })),
         ("session.stopBackgroundTask", json!({ "sessionId": "s1", "taskId": "t1" })),
         (
             "session.updateSettings",

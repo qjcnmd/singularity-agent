@@ -272,6 +272,25 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::ToggleClearWebSearchKey => {
             app.settings.web_search_clear_key = !app.settings.web_search_clear_key;
         }
+        SettingsAction::EditSubagents(draft) => {
+            if !app.store.subagent_settings_busy {
+                app.store.subagent_draft = Some(*draft);
+                app.store.subagent_settings_error = None;
+            }
+        }
+        SettingsAction::ToggleSubagentField(field) => {
+            let expanded = &mut app.settings.expanded_subagent;
+            *expanded = (*expanded != Some(field)).then_some(field);
+        }
+        SettingsAction::SaveSubagents => {
+            if !app.store.subagent_settings_busy
+                && let Some(bridge) = app.bridge.as_ref()
+                && let Some(draft) = &app.store.subagent_draft
+            {
+                app.store.subagent_settings_busy = true;
+                bridge.subagent_settings(Some(draft.clone()));
+            }
+        }
         SettingsAction::SaveWebSearch => {
             if let Some(bridge) = app.bridge.as_ref() {
                 if !app.store.begin_pending(PendingAction::SaveWebSearch) {

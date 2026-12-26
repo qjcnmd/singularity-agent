@@ -139,7 +139,7 @@ pub struct ThreadTurn {
     pub stats: Option<SessionModelUsage>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageSummary {
     pub input_tokens: u64,
@@ -148,7 +148,7 @@ pub struct TokenUsageSummary {
     pub total_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionModelUsage {
     pub ttft_ms: u64,

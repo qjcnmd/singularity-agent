@@ -133,7 +133,17 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
     let expected_non_mcp: Vec<&str> = BuiltinToolName::ALL
         .iter()
         .copied()
-        .filter(|t| !matches!(t, BuiltinToolName::McpSchema | BuiltinToolName::McpCall))
+        .filter(|t| {
+            !matches!(
+                t,
+                BuiltinToolName::McpSchema
+                    | BuiltinToolName::McpCall
+                    | BuiltinToolName::Subagent
+                    | BuiltinToolName::SendMessage
+                    | BuiltinToolName::WaitAgent
+                    | BuiltinToolName::StopAgent
+            )
+        })
         .map(BuiltinToolName::as_str)
         .collect();
     assert_eq!(full_names, expected_non_mcp);
@@ -176,11 +186,68 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
                     | BuiltinToolName::AskUserQuestion
                     | BuiltinToolName::McpSchema
                     | BuiltinToolName::McpCall
+                    | BuiltinToolName::Subagent
+                    | BuiltinToolName::SendMessage
+                    | BuiltinToolName::WaitAgent
+                    | BuiltinToolName::StopAgent
             )
         })
         .map(BuiltinToolName::as_str)
         .collect();
     assert_eq!(headless_names, expected_headless);
+}
+
+#[tokio::test]
+async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_execution() {
+    use super::subagent_config::{Delegation, settings};
+    use protocol::{SubagentField, SubagentSettings};
+    use serde_json::json;
+
+    let tmp = TempDir::new("delegation-options");
+    let (context, _, _) = make_request_context(&tmp);
+    let home = &context.config.instruction_home;
+    let models = &context.handles.models;
+    let parent = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let servers = vec!["selected".into(), "other".into()];
+    let defaults = SubagentSettings {
+        skills: Some(false),
+        mcp: Some(["selected".to_owned()].into()),
+        locked: [SubagentField::Model, SubagentField::Mcp, SubagentField::Skills].into(),
+        ..SubagentSettings::default()
+    };
+    settings(home, models, servers.clone(), Some(defaults)).expect("save settings");
+    let policy =
+        Delegation::load(home, &parent, &["write".into()], models, servers, true).expect("load settings");
+    let schema = policy.schema();
+    assert!(schema.description.contains("local/demo") && schema.description.contains("selected"));
+    assert!(!schema.description.contains("other"));
+    for key in ["model", "mcp", "skills"] {
+        assert!(schema.parameters_schema["properties"]["overrides"]["properties"].get(key).is_none());
+    }
+    assert!(policy.resolve(&json!({"prompt":"task","overrides":{"skills":true}})).is_err());
+    assert!(policy.resolve(&json!({"prompt":"task","agent_id":"a","overrides":{"tools":[]}})).is_err());
+    assert!(policy.resolve(&json!({"prompt":"task","tools":["read"]})).is_err());
+    let default = policy.resolve(&json!({"prompt":"task"})).expect("use defaults");
+    assert!(!default.fork_context);
+    assert_eq!(default.selection, parent);
+    let run = policy
+        .resolve(&json!({"prompt":"task","overrides":{"fork_context":true}}))
+        .expect("allowed override");
+    assert_eq!(run.selection, parent);
+    assert!(run.fork_context);
+    assert_eq!(run.allowed_mcp, Some(vec!["selected".to_owned()]));
+    let no_tools = policy
+        .resolve(&json!({"prompt":"task","overrides":{"tools":[]}}))
+        .expect("disable optional tools");
+    assert!(no_tools.disabled_modules.iter().any(|id| id == "web"));
+    for id in ["write", "skills", "mcp:other"] {
+        assert!(run.disabled_modules.iter().any(|item| item == id));
+    }
+    assert!(!run.disabled_modules.iter().any(|item| item == "mcp:selected"));
 }
 
 fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, PathBuf) {
@@ -219,6 +286,7 @@ fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, Pat
     let writer = SessionWriter::new(session);
     let prefix_cache = Arc::new(PrefixCache::default());
     let handles = SessionHandles {
+        collaboration: Default::default(),
         bash_tasks: BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
         session: writer,
         models,

@@ -79,6 +79,7 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
     let prefix_cache = Arc::new(PrefixCache::default());
     let steering_inbox = SteeringInboxHandle::default();
     let handles = SessionHandles {
+        collaboration: Default::default(),
         bash_tasks: agent::tools::BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
         session: writer.clone(),
         models: Arc::new(ModelConfigManager::open(home.clone())),

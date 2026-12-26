@@ -8,7 +8,7 @@ use agent::session::{
 use model::Message;
 use protocol::{
     BranchInfo, ContextUsage, HistoryItem, ModelSelection, SessionModelUsage, ThreadHistory, ThreadSummary,
-    ThreadTurn, TokenUsageSummary, ToolStatus, TurnStatus,
+    ThreadTurn, ToolStatus, TurnStatus,
 };
 
 #[derive(Default)]
@@ -40,7 +40,7 @@ impl HistoryProjector {
         let id = self.last_observed_entry_id.get_or_insert_with(String::new);
         id.clear();
         id.push_str(entry_id);
-        accumulate_request_usage(&mut self.usage, observation);
+        observation.accumulate_into(&mut self.usage);
         if let Some(turn) = self.turns.last_mut().map(Arc::make_mut) {
             turn.stats = Some(self.usage.clone());
         }
@@ -227,39 +227,5 @@ impl LatestContextUsage {
         let capacity = capacity.filter(|capacity| *capacity > 0)?;
         (self.provider == selected.provider && self.model == selected.model)
             .then_some(ContextUsage { used: self.used, capacity })
-    }
-}
-
-fn accumulate_request_usage(usage: &mut SessionModelUsage, observation: &RequestObservation) {
-    if let Some(ttft_ms) = observation.ttft_ms {
-        usage.ttft_ms = usage.ttft_ms.saturating_add(ttft_ms);
-        usage.ttft_requests = usage.ttft_requests.saturating_add(1);
-    }
-    let Some(request_usage) = &observation.usage else {
-        return;
-    };
-    match &mut usage.tokens {
-        Some(tokens) => {
-            tokens.input_tokens = tokens.input_tokens.saturating_add(request_usage.input_tokens);
-            tokens.cached_input_tokens = match (tokens.cached_input_tokens, request_usage.cached_input_tokens)
-            {
-                (Some(acc), Some(cached)) => Some(acc.saturating_add(cached)),
-                _ => None,
-            };
-            tokens.total_tokens = tokens.total_tokens.saturating_add(request_usage.total_tokens);
-        }
-        None => {
-            usage.tokens = Some(TokenUsageSummary {
-                input_tokens: request_usage.input_tokens,
-                cached_input_tokens: request_usage.cached_input_tokens,
-                total_tokens: request_usage.total_tokens,
-            });
-        }
-    }
-    if let Some(ms) = observation.decode_ms
-        && ms > 0
-    {
-        usage.decode_ms = usage.decode_ms.saturating_add(ms);
-        usage.decode_tokens = usage.decode_tokens.saturating_add(request_usage.output_tokens);
     }
 }

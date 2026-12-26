@@ -65,11 +65,14 @@ impl FileReadTracker {
     }
 
     pub(crate) fn rehydrate_from_session(&self, data: &SessionData) {
+        self.rehydrate_from_entries(data.cwd(), data.entries());
+    }
+
+    pub(crate) fn rehydrate_from_entries(&self, cwd: &Path, entries: &[SessionEntry]) {
         const MTIME_GRACE: Duration = Duration::from_secs(2);
-        let cwd = data.cwd();
         let mut call_map: HashMap<&str, &serde_json::Value> = HashMap::new();
         let mut latest_seen: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
-        for entry in data.entries() {
+        for entry in entries {
             let SessionEntry::Message { message, timestamp, .. } = entry else {
                 continue;
             };

@@ -37,6 +37,7 @@ fn seed_session(store: &mut AppStore, pending_question: Option<PendingQuestion>)
         },
         context: None,
         background_tasks: Vec::new(),
+        subagents: Vec::new(),
     });
 }
 
@@ -398,6 +399,7 @@ fn expanded_running_thinking_skips_ticker_and_sticks_header_with_scrollbar() {
         },
         context: None,
         background_tasks: Vec::new(),
+        subagents: Vec::new(),
     });
 
     struct Harness {

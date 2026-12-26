@@ -339,6 +339,7 @@ pub struct QueuedInput {
 
 #[derive(Debug, Clone)]
 pub(super) enum QueuedInputKind {
+    Agent(String),
     User(UserInput),
     Background { task_id: String },
 }
@@ -361,7 +362,7 @@ impl QueuedInput {
     fn user_input(&self) -> Option<&UserInput> {
         match &self.input {
             QueuedInputKind::User(input) => Some(input),
-            QueuedInputKind::Background { .. } => None,
+            QueuedInputKind::Agent(_) | QueuedInputKind::Background { .. } => None,
         }
     }
 
@@ -373,14 +374,63 @@ impl QueuedInput {
 #[derive(Debug, Default)]
 struct SteeringInbox {
     entries: VecDeque<QueuedInput>,
+    deferred: VecDeque<QueuedInput>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>);
+pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>, Arc<tokio::sync::Notify>);
 
 impl SteeringInboxHandle {
+    pub(super) fn delegate(&self, text: String) {
+        self.enqueue(QueuedInput::new(UserInput {
+            text,
+            images: Vec::new(),
+            files: Vec::new(),
+            annotations: Vec::new(),
+            skills: Vec::new(),
+        }));
+    }
+
     pub fn enqueue(&self, request: QueuedInput) {
         self.lock().entries.push_back(request);
+        self.1.notify_one();
+    }
+
+    pub(super) fn pending_replies(&self) -> usize {
+        self.lock().entries.iter().filter(|entry| entry.user_input().is_some()).count()
+    }
+
+    pub(super) async fn wait(&self, previous_replies: Option<usize>) {
+        // The current tool owns the only consumer until it returns.
+        while previous_replies.map_or_else(|| self.is_empty(), |count| self.pending_replies() <= count) {
+            self.1.notified().await;
+        }
+    }
+
+    pub(super) fn agent_message(&self, id: String, text: String) {
+        self.enqueue(QueuedInput {
+            input: QueuedInputKind::Agent(text),
+            message_id: id,
+        });
+    }
+
+    pub(super) fn defer_agent_message(&self, id: String, text: String) {
+        self.lock().deferred.push_back(QueuedInput {
+            input: QueuedInputKind::Agent(text),
+            message_id: id,
+        });
+    }
+
+    // Opening history must never start a provider request.
+    pub(super) fn restore_deferred(&self) {
+        let mut inbox = self.lock();
+        let SteeringInbox { entries, deferred } = &mut *inbox;
+        deferred.append(entries);
+        std::mem::swap(entries, deferred);
+    }
+
+    pub fn clear_agent_messages(&self) {
+        self.lock().entries.retain(|e| !matches!(e.input, QueuedInputKind::Agent(_)));
     }
 
     pub fn cancel(&self) {
@@ -388,7 +438,7 @@ impl SteeringInboxHandle {
     }
 
     pub(crate) fn clear(&self) {
-        self.lock().entries.clear();
+        *self.lock() = SteeringInbox::default();
     }
 
     pub fn is_empty(&self) -> bool {

@@ -13,6 +13,13 @@ pub struct EmptyParams {}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentParams {
+    pub session_id: String,
+    pub agent_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackgroundTaskParams {
     pub session_id: String,
     pub task_id: String,
@@ -286,6 +293,8 @@ rpc_methods! {
     InstructionsSave => "instructions.save" (InstructionsSaveParams) -> TextDocument,
     WorkspaceAdd => "workspace.add" (WorkspaceAddParams) -> Workspace,
     WorkspaceRemove => "workspace.remove" (WorkspaceParams) -> (),
+    SubagentSettingsRead => "subagent.settingsRead" (EmptyParams) -> crate::SubagentOptions,
+    SubagentSettingsSave => "subagent.settingsSave" (crate::SubagentSettings) -> crate::SubagentOptions,
     ModelRead => "model.read" (EmptyParams) -> ModelCatalogResult,
     ModelSaveProvider => "model.saveProvider" (ProviderSaveParams) -> ModelCatalogResult,
     ModelDiscover => "model.discover" (DiscoverModelsParams) -> Vec<String>,
@@ -307,6 +316,8 @@ rpc_methods! {
     SessionAbort => "session.abort" (SessionParams) -> (),
     SessionCompact => "session.compact" (SessionParams) -> (),
     SessionContext => "session.context" (SessionParams) -> (),
+    SubagentRead => "session.readSubagent" (SubagentParams) -> crate::ThreadHistory,
+    SubagentStop => "session.stopSubagent" (SubagentParams) -> (),
     BackgroundTaskStop => "session.stopBackgroundTask" (BackgroundTaskParams) -> (),
     SessionUpdateSettings => "session.updateSettings" (UpdateSettingsParams) -> (),
     SessionChangedFiles => "session.changedFiles" (WorkspaceParams) -> Vec<ChangedFile>,

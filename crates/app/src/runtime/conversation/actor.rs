@@ -64,7 +64,7 @@ enum BackgroundShutdown {
 pub(super) enum WorkerKind {
     Write,
     Operation(protocol::SessionOperation),
-    BackgroundStop,
+    Auxiliary,
     BackgroundShutdown,
 }
 
@@ -186,6 +186,7 @@ impl SessionActor {
         let defer = self.writing
             && match &command {
                 SessionCommand::Read { .. }
+                | SessionCommand::ReadSubagent { .. }
                 | SessionCommand::Compact { .. }
                 | SessionCommand::Rename { .. }
                 | SessionCommand::Rewind { .. }
@@ -203,6 +204,7 @@ impl SessionActor {
                 | SessionCommand::StartInitial { .. }
                 | SessionCommand::AnswerQuestion { .. }
                 | SessionCommand::Abort { .. }
+                | SessionCommand::StopSubagent { .. }
                 | SessionCommand::StopBackgroundTask { .. }
                 | SessionCommand::BeginInspect { .. }
                 | SessionCommand::TryMarkClosingIfIdle { .. }
@@ -301,6 +303,7 @@ impl SessionActor {
             | SessionCommand::Compact { reply }
             | SessionCommand::Rename { reply, .. }
             | SessionCommand::UpdateSettings { reply, .. }
+            | SessionCommand::StopSubagent { reply, .. }
             | SessionCommand::StopBackgroundTask { reply, .. }
                 if !self.lifecycle.is_active() =>
             {
@@ -336,6 +339,12 @@ impl SessionActor {
                 self.rewind(message_id, message, keep_image_ids, reply);
             }
             SessionCommand::SwitchBranch { entry_id, reply } => self.switch_branch(entry_id, reply),
+            SessionCommand::ReadSubagent { agent_id, reply } => self.read_subagent(&agent_id, reply),
+            SessionCommand::StopSubagent { agent_id, reply } => {
+                let result =
+                    self.resources.handles.collaboration.stop(&agent_id).map_err(ConversationError::Message);
+                let _ = reply.send(result);
+            }
             SessionCommand::StopBackgroundTask { task_id, reply } => {
                 self.stop_background_task(task_id, reply);
             }
@@ -377,7 +386,7 @@ impl SessionActor {
                         BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
                 }
             }
-            Some(WorkerKind::BackgroundStop) | None => {}
+            Some(WorkerKind::Auxiliary) | None => {}
         }
     }
 
@@ -527,6 +536,7 @@ impl SessionActor {
 
     fn has_work(&self) -> bool {
         self.writing
+            || self.resources.handles.collaboration.busy()
             || self.state.pending_model.is_some()
             || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
     }
@@ -571,9 +581,11 @@ impl SessionActor {
         match &state.background {
             BackgroundShutdown::Pending => {
                 state.background = BackgroundShutdown::Waiting;
+                let children = self.resources.handles.collaboration.clone();
                 let tasks = Arc::clone(&self.resources.handles.bash_tasks);
                 let mailbox = self.mailbox.clone();
                 self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
+                    children.shutdown().await;
                     let result = tasks.shutdown().await;
                     let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
                         if let Some(state) = actor.lifecycle.shutdown_state_mut() {

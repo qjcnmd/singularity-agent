@@ -288,7 +288,13 @@ pub(super) fn workspace_changes_version(app: &DesktopApp, ws: &str) -> String {
         mutating = app.store.timeline_summary().completed_mutations;
     }
     let bg_sig = app.store.active_background_tasks().len();
-    format!("{phase}:{fact_count}:{mutating}:{bg_sig}")
+    let finished_agents = app
+        .store
+        .sync
+        .session
+        .as_ref()
+        .map_or(0, |s| s.subagents.iter().filter(|agent| !agent.state.is_active()).count());
+    format!("{phase}:{fact_count}:{mutating}:{bg_sig}:{finished_agents}")
 }
 
 pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
@@ -468,6 +474,12 @@ pub(super) fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSect
         return;
     };
     match section {
+        SettingsSection::Subagents => {
+            if !app.store.subagent_settings_busy {
+                app.store.subagent_settings_busy = true;
+                bridge.subagent_settings(None);
+            }
+        }
         SettingsSection::Models => bridge.read_models(),
         SettingsSection::Mcp => {
             let ws = app.store.active_workspace().map(str::to_owned);

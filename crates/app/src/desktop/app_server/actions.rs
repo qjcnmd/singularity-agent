@@ -96,6 +96,26 @@ impl AppServer {
         Ok(SessionFileDiffResult { path: rel_path, output })
     }
 
+    pub async fn read_subagent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<protocol::ThreadHistory, RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .read_subagent(agent_id)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub async fn stop_subagent(&self, session_id: &str, agent_id: &str) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .stop_subagent(agent_id)
+            .await
+            .map_err(conversation_error)
+    }
+
     pub async fn stop_background_task(&self, session_id: &str, task_id: &str) -> Result<(), RpcError> {
         self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
             .await?

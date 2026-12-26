@@ -117,6 +117,13 @@ impl SessionManager {
         &self.data
     }
 
+    pub(crate) fn contains_entry_on_any_branch(&self, id: &str) -> Result<bool> {
+        let db = self.store.lock_read();
+        Ok(db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE session_id = ?1 AND id = ?2)")?
+            .query_row(params![self.data.session_id(), id], |row| row.get(0))?)
+    }
+
     pub(crate) fn append_compaction_with_id(
         &mut self,
         id: &str,
@@ -278,13 +285,17 @@ impl SessionManager {
     }
 
     pub fn switch_branch(&mut self, entry_id: &str) -> Result<bool> {
+        self.select_branch(entry_id, true)
+    }
+
+    pub(crate) fn select_branch(&mut self, entry_id: &str, descend: bool) -> Result<bool> {
         let existing_ids: HashMap<&str, usize> =
             self.data.entries.iter().enumerate().map(|(idx, e)| (e.id(), idx)).collect();
         let (leaf, shared_prefix, suffix_raw, branches) = {
             let mut db = self.store.lock();
             let txn = db.transaction()?;
-            let leaf: String = txn
-                .prepare_cached(
+            let leaf: String = if descend {
+                txn.prepare_cached(
                     "WITH RECURSIVE descendants(id, seq) AS (
                      SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
                      UNION ALL
@@ -295,7 +306,10 @@ impl SessionManager {
                 )?
                 .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))
                 .optional()?
-                .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
+                .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?
+            } else {
+                entry_id.to_owned()
+            };
             if Some(leaf.as_str()) == self.data.leaf() {
                 return Ok(false);
             }

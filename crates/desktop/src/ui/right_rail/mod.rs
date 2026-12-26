@@ -1,4 +1,5 @@
 mod context;
+mod subagents;
 mod tasks;
 
 use std::collections::BTreeSet;
@@ -61,6 +62,11 @@ pub enum RightRailAction {
     OpenChangedFile(String),
     OpenFileTab(String),
     ToggleTodoFold,
+    ToggleSubagents,
+    ToggleSubagent(String),
+    ToggleSubagentActivity(String),
+    RefreshSubagent,
+    StopSubagent(String),
     ToggleBackgroundTask(String),
     HoverBackgroundTask(Option<String>),
     StopBackgroundTask(String),
@@ -83,6 +89,8 @@ pub struct RightRailUi {
     pub last_todos_all_done: bool,
     todo_checks: Vec<Option<EnterAnim>>,
     pub copied_key: TimedFlag<String>,
+    pub subagents_folded: bool,
+    pub subagent_activity: Option<String>,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub time_sec: f32,
@@ -102,6 +110,8 @@ impl Default for RightRailUi {
             last_todos_all_done: false,
             todo_checks: Vec::new(),
             copied_key: TimedFlag::default(),
+            subagents_folded: false,
+            subagent_activity: None,
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             time_sec: 0.0,
@@ -224,6 +234,8 @@ impl RightRailUi {
     }
 
     pub fn reset_for_session(&mut self) {
+        self.subagents_folded = false;
+        self.subagent_activity = None;
         self.todo_checks.clear();
         self.todo_auto_fold_at = None;
         self.last_todos_all_done = false;
@@ -356,6 +368,12 @@ pub fn right_rail_view<S: 'static>(
     }
     if session_id.is_some() && !todos.is_empty() {
         sections.push(todo_section(todos, phase == SessionPhase::Running, tokens, ui, on_action.clone()));
+    }
+    if let Some(session) = store.sync.session.as_ref()
+        && session_id == Some(session.summary.thread_id.as_str())
+        && !session.subagents.is_empty()
+    {
+        sections.push(subagents::section(store, session, tokens, ui, on_action.clone()));
     }
     if session_id.is_some() && !running_tasks.is_empty() {
         sections.push(background_tasks_section(

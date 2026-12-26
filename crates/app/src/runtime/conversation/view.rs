@@ -156,6 +156,7 @@ impl SessionActor {
             history,
             runtime,
             background_tasks,
+            subagents: self.resources.handles.collaboration.list(),
             context: self.view.context.clone(),
         }
     }

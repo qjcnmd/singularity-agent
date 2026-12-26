@@ -76,6 +76,14 @@ enum SessionCommand {
         entry_id: String,
         reply: oneshot::Sender<Result<protocol::SessionReadResult, ConversationError>>,
     },
+    ReadSubagent {
+        agent_id: String,
+        reply: oneshot::Sender<Result<protocol::ThreadHistory, ConversationError>>,
+    },
+    StopSubagent {
+        agent_id: String,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
+    },
     StopBackgroundTask {
         task_id: String,
         reply: oneshot::Sender<Result<(), ConversationError>>,
@@ -176,7 +184,17 @@ impl Conversation {
                 }
             }),
         );
+        let changes = mailbox.downgrade();
+        let collaboration = agent::agent::Collaboration::root(steering_inbox.clone(), move || {
+            if let Some(mailbox) = changes.upgrade() {
+                let _ = mailbox.send(Command::Internal(Box::new(|actor| {
+                    actor.on_subagents_updated();
+                    actor.begin_pending_operation();
+                })));
+            }
+        });
         let handles = SessionHandles {
+            collaboration,
             session: writer,
             models: context.models,
             mcp: context.mcp,
@@ -185,7 +203,7 @@ impl Conversation {
             file_reads: Arc::new(agent::tools::FileReadTracker::default()),
             steering_inbox: steering_inbox.clone(),
         };
-        handles.session.with_sync(|writer| handles.sync_after_branch_change(writer.data()));
+        handles.session.with_sync(|writer| handles.sync_after_branch_change(writer));
         let resources = Arc::new(ConversationResources {
             cwd: cwd.clone(),
             disabled_modules,
@@ -330,6 +348,19 @@ impl Conversation {
     ) -> Result<protocol::SessionReadResult, ConversationError> {
         let entry_id = entry_id.to_owned();
         self.request(|reply| SessionCommand::SwitchBranch { entry_id, reply }).await?
+    }
+
+    pub(crate) async fn read_subagent(
+        &self,
+        agent_id: &str,
+    ) -> Result<protocol::ThreadHistory, ConversationError> {
+        let agent_id = agent_id.to_owned();
+        self.request(|reply| SessionCommand::ReadSubagent { agent_id, reply }).await?
+    }
+
+    pub(crate) async fn stop_subagent(&self, agent_id: &str) -> Result<(), ConversationError> {
+        let agent_id = agent_id.to_owned();
+        self.request(|reply| SessionCommand::StopSubagent { agent_id, reply }).await?
     }
 
     pub(crate) async fn stop_background_task(&self, task_id: &str) -> Result<(), ConversationError> {

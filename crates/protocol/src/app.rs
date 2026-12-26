@@ -211,6 +211,7 @@ pub struct SessionReadResult {
     pub history: ThreadHistory,
     pub runtime: SessionRuntime,
     pub background_tasks: Vec<crate::VisibleBackgroundTask>,
+    pub subagents: Vec<crate::VisibleSubagent>,
     pub context: Option<Vec<crate::ContextModule>>,
 }
 
@@ -263,6 +264,11 @@ pub enum StreamEvent {
     },
     SessionSummaryChanged {
         summary: ThreadSummary,
+    },
+    SubagentsUpdated {
+        session_id: String,
+        phase: SessionPhase,
+        subagents: Vec<crate::VisibleSubagent>,
     },
     BackgroundTaskUpdated {
         session_id: String,

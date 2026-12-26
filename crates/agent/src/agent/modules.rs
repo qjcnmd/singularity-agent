@@ -13,11 +13,11 @@ use super::{AgentConfig, AgentError};
 use crate::tools::{self, ToolRegistrySnapshot};
 
 const SYSTEM_PROMPT: &str = "system";
-const GLOBAL_INSTRUCTIONS: &str = "global-instructions";
-const PROJECT_INSTRUCTIONS: &str = "project-instructions";
-const WEB_MODULE_ID: &str = "web";
-const SKILLS_MODULE_ID: &str = "skills";
-const MCP_PREFIX: &str = "mcp:";
+pub(super) const GLOBAL_INSTRUCTIONS: &str = "global-instructions";
+pub(super) const PROJECT_INSTRUCTIONS: &str = "project-instructions";
+pub(super) const WEB_MODULE_ID: &str = "web";
+pub(super) const SKILLS_MODULE_ID: &str = "skills";
+pub(super) const MCP_PREFIX: &str = "mcp:";
 
 const MCP_SUMMARY_MAX_CHARS: usize = 120;
 
@@ -253,6 +253,14 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
 
+    collector.push(
+        "subagent",
+        ContextGroup::Tools,
+        "subagent",
+        "委派任务、收发消息与停止子代理".into(),
+        0,
+        false,
+    );
     let today_utc = app_core::today_utc();
     let core_system = assemble_developer_instructions(&registry);
     let environment = assemble_environment_section(cwd, &today_utc);

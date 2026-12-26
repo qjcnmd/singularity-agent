@@ -15,7 +15,16 @@ pub enum SessionContext {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SubagentDetail {
+    pub agent_id: String,
+    pub seq: Option<u64>,
+    pub history: Option<Result<protocol::ThreadHistory, protocol::RpcError>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionView {
+    pub subagents: Vec<protocol::VisibleSubagent>,
+    pub subagent_detail: Option<SubagentDetail>,
     pub summary: ThreadSummary,
     pub runtime: SessionRuntime,
     pub facts: Vec<Arc<ThreadTurn>>,
@@ -42,6 +51,8 @@ pub fn has_error_item(turn: &ThreadTurn, error: Option<&TurnErrorDetail>) -> boo
 
 pub fn read_execution(source: SessionReadResult) -> (SessionView, Vec<VisibleBackgroundTask>, u64) {
     let view = SessionView {
+        subagents: source.subagents,
+        subagent_detail: None,
         summary: source.history.summary,
         runtime: source.runtime,
         facts: source.history.turns,

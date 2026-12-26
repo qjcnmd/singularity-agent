@@ -114,6 +114,7 @@ pub fn settings_modal_view<S: 'static>(
                 SettingsSection::Skills => {
                     skills_section_view(store, theme, ui, on_action.clone(), on_ui.clone())
                 }
+                SettingsSection::Subagents => super::subagents::view(store, tokens, ui, on_action.clone()),
                 SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
             }),
         ui.pane_enter.progress(),

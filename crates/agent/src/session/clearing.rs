@@ -23,8 +23,12 @@ const CLEARED_BACKGROUND_PLACEHOLDER: &str =
     "[Old background task output cleared to free context; re-run or check task output if needed.]";
 
 pub(crate) fn cleared_tool_result_ids(session: &SessionData) -> HashSet<&str> {
+    cleared_ids_in(session.entries())
+}
+
+pub(super) fn cleared_ids_in(entries: &[SessionEntry]) -> HashSet<&str> {
     let mut cleared = HashSet::new();
-    for entry in session.entries() {
+    for entry in entries {
         if let SessionEntry::Record {
             record: LedgerRecord::ToolResultsCleared { entry_ids },
             ..
@@ -237,6 +241,10 @@ fn cleared_tool_placeholder(
             | BuiltinToolName::Write
             | BuiltinToolName::Todo
             | BuiltinToolName::AskUserQuestion
+            | BuiltinToolName::Subagent
+            | BuiltinToolName::SendMessage
+            | BuiltinToolName::WaitAgent
+            | BuiltinToolName::StopAgent
             | BuiltinToolName::Skill
             | BuiltinToolName::WebSearch
             | BuiltinToolName::WebFetch

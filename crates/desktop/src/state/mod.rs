@@ -124,6 +124,10 @@ pub struct AppStore {
     pub failed_file_tabs: BTreeMap<(String, String), String>,
     pub context_preview: BTreeMap<String, Vec<ContextModule>>,
     pub context_preview_errors: BTreeMap<String, String>,
+    pub subagent_options: Option<protocol::SubagentOptions>,
+    pub subagent_draft: Option<protocol::SubagentSettings>,
+    pub subagent_settings_busy: bool,
+    pub subagent_settings_error: Option<String>,
     pub mcp_servers: BTreeMap<Option<String>, Vec<McpServerState>>,
     pub skills: SkillCandidateCache,
     pub skills_errors: BTreeMap<String, String>,
@@ -195,6 +199,10 @@ impl AppStore {
             failed_file_tabs: BTreeMap::new(),
             context_preview: BTreeMap::new(),
             context_preview_errors: BTreeMap::new(),
+            subagent_options: None,
+            subagent_draft: None,
+            subagent_settings_busy: false,
+            subagent_settings_error: None,
             mcp_servers: BTreeMap::new(),
             skills: SkillCandidateCache::default(),
             skills_errors: BTreeMap::new(),
@@ -425,6 +433,7 @@ impl AppStore {
             changed |= self.apply_bridge_event(event, Some(bridge), now);
         }
         changed |= self.flush_pending_delta();
+        self.sync_subagent_detail(bridge);
         // Persistence alone does not change the view or require another data sync.
         for write in self.drafts.take_due(now) {
             dispatch_draft_write(bridge, write);

@@ -2,6 +2,7 @@ mod mcp;
 mod models;
 mod sections;
 mod skills_instructions;
+mod subagents;
 #[cfg(test)]
 mod tests;
 mod widgets;
@@ -39,16 +40,18 @@ pub enum SettingsSection {
     Instructions,
     Skills,
     Mcp,
+    Subagents,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Models,
         Self::WebSearch,
         Self::Instructions,
         Self::Skills,
         Self::Mcp,
+        Self::Subagents,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -59,6 +62,7 @@ impl SettingsSection {
             Self::Instructions => "自定义指令",
             Self::Skills => "Skills",
             Self::Mcp => "MCP",
+            Self::Subagents => "子代理",
         }
     }
 
@@ -70,6 +74,7 @@ impl SettingsSection {
             Self::Instructions => 3,
             Self::Skills => 4,
             Self::Mcp => 5,
+            Self::Subagents => 6,
         }
     }
 }
@@ -329,6 +334,9 @@ pub enum SettingsAction {
     ConfirmRemoveProvider,
     CancelRemoveProvider,
     ToggleClearWebSearchKey,
+    EditSubagents(Box<protocol::SubagentSettings>),
+    ToggleSubagentField(protocol::SubagentField),
+    SaveSubagents,
     SaveWebSearch,
     ToggleMcpServer(String),
     OpenNewMcp,
@@ -375,6 +383,7 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
+    pub expanded_subagent: Option<protocol::SubagentField>,
     pub web_search_saving: Option<(u64, u64)>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
@@ -417,6 +426,7 @@ impl Default for SettingsUi {
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
+            expanded_subagent: None,
             web_search_saving: None,
             skill_search: TextEdit::new(""),
             selected_skill: None,

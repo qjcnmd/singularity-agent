@@ -136,6 +136,15 @@ pub enum BridgeEvent {
         seq: u64,
         result: Result<Vec<ContextModule>, RpcError>,
     },
+    SubagentRead {
+        seq: u64,
+        result: Result<protocol::ThreadHistory, RpcError>,
+    },
+    SubagentStopped {
+        session_id: String,
+        agent_id: String,
+        result: Result<(), RpcError>,
+    },
     BackgroundTaskStopped {
         session_id: String,
         task_id: String,
@@ -155,6 +164,9 @@ pub enum BridgeEvent {
     WebSearchSaved {
         seq: u64,
         result: Result<ModelCatalogResult, RpcError>,
+    },
+    SubagentSettings {
+        result: Result<protocol::SubagentOptions, RpcError>,
     },
     ModelsDiscovered {
         provider_id: String,
@@ -521,7 +533,10 @@ impl Bridge {
         search_sessions(query: String, workspace_root: Option<String>) -> SessionsSearched { query } => |s| s.search_sessions(query.clone(), workspace_root);
         switch_branch(session_id: String, entry_id: String) -> BranchSwitched { session_id } => |s| s.switch_branch(&session_id, &entry_id);
         context_preview(workspace_root: String, seq: u64) -> ContextPreviewLoaded { workspace_root, seq } => |s| s.context_preview(workspace_root.clone());
+        read_subagent(session_id: String, agent_id: String, seq: u64) -> SubagentRead { seq } => |s| s.read_subagent(&session_id, &agent_id);
+        stop_subagent(session_id: String, agent_id: String) -> SubagentStopped { session_id, agent_id } => |s| s.stop_subagent(&session_id, &agent_id);
         stop_background_task(session_id: String, task_id: String) -> BackgroundTaskStopped { session_id, task_id } => |s| s.stop_background_task(&session_id, &task_id);
+        subagent_settings(change: Option<protocol::SubagentSettings>) -> SubagentSettings {} => |s| s.subagent_settings(change);
         read_models() -> ModelsRead {} => |s| s.read_models();
         remove_provider(provider_id: String) -> ProviderRemoved { provider_id } => |s| s.remove_provider(provider_id.clone());
         save_web_search(base_url: String, api_key: Option<String>, seq: u64) -> WebSearchSaved { seq } => |s| s.save_web_search(base_url, api_key);

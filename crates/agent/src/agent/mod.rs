@@ -1,9 +1,13 @@
+pub mod child_session;
+pub(crate) mod collaboration;
+pub use collaboration::Collaboration;
 mod compaction;
 mod dispatch;
 mod inbox;
 pub mod modules;
 mod questions;
 pub(crate) mod request;
+pub mod subagent_config;
 #[cfg(test)]
 mod tests;
 
@@ -99,6 +103,7 @@ pub(crate) type Result<T> = std::result::Result<T, AgentError>;
 
 #[derive(Clone)]
 pub struct SessionHandles {
+    pub collaboration: Collaboration,
     pub session: SessionWriter,
     pub models: Arc<model::ModelConfigManager>,
     pub mcp: Arc<mcp::McpManager>,
@@ -109,11 +114,13 @@ pub struct SessionHandles {
 }
 
 impl SessionHandles {
-    pub fn sync_after_branch_change(&self, data: &crate::session::SessionData) {
+    pub fn sync_after_branch_change(&self, session: &crate::session::SessionManager) {
+        let data = session.data();
         self.file_reads.rehydrate_from_session(data);
         self.bash_tasks.reload_recorded(data);
         self.prefix_cache.invalidate();
         self.steering_inbox.clear();
+        self.collaboration.restore(session);
     }
 }
 
@@ -160,10 +167,16 @@ pub struct Agent {
     requests: RequestContext,
     questions: Arc<UserQuestions>,
     inbox: SteeringInboxHandle,
+    final_answer: String,
 }
 impl Agent {
     pub fn new(requests: RequestContext, inbox: SteeringInboxHandle, questions: Arc<UserQuestions>) -> Self {
-        Self { requests, questions, inbox }
+        Self {
+            requests,
+            questions,
+            inbox,
+            final_answer: String::new(),
+        }
     }
 
     pub async fn run(
@@ -171,6 +184,7 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<()> {
+        self.inbox.restore_deferred();
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
@@ -210,6 +224,14 @@ impl Agent {
                 },
             });
             let has_tool_calls = !tool_calls.is_empty();
+            if self.requests.handles.collaboration.is_child() {
+                if has_tool_calls || consecutive_length_truncations == 0 {
+                    self.final_answer.clear();
+                }
+                if !has_tool_calls {
+                    self.final_answer.push_str(&assistant.content_text());
+                }
+            }
             if has_tool_calls {
                 self.dispatch_tools(
                     &loaded,
@@ -272,6 +294,13 @@ impl Agent {
     ) -> Result<()> {
         let input = match &request.input {
             QueuedInputKind::User(input) => input,
+            QueuedInputKind::Agent(text) => {
+                let message = Message::Notification {
+                    content: vec![model::ContentBlock::text(text.clone())],
+                };
+                self.append_message(&request.message_id, message, None, &[], true).await?;
+                return Ok(());
+            }
             QueuedInputKind::Background { task_id } => {
                 let tasks = Arc::clone(&self.requests.handles.bash_tasks);
                 let id = task_id.clone();

@@ -6,13 +6,46 @@ use protocol::{SessionFailure, SessionOperation, StreamEvent};
 use tokio::sync::oneshot;
 
 impl SessionActor {
+    pub(super) fn on_subagents_updated(&mut self) {
+        self.publish(StreamEvent::SubagentsUpdated {
+            session_id: self.thread_id.clone(),
+            phase: self.state.phase(),
+            subagents: self.resources.handles.collaboration.list(),
+        });
+    }
+
+    pub(super) fn read_subagent(
+        &mut self,
+        agent_id: &str,
+        reply: oneshot::Sender<Result<protocol::ThreadHistory, ConversationError>>,
+    ) {
+        if !self.lifecycle.is_active() {
+            let _ = reply.send(Err(ConversationError::Busy));
+            return;
+        }
+        let directory = self.resources.handles.collaboration.directory(agent_id);
+        self.spawn_worker(WorkerKind::Auxiliary, async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let dir = directory.map_err(ConversationError::Message)?;
+                let session =
+                    agent::agent::child_session::history(&dir).map_err(ConversationError::Message)?;
+                super::view::ConversationView::from_session(session.data(), 0)
+                    .snapshot_history()
+                    .map_err(ConversationError::Session)
+            })
+            .await
+            .unwrap_or_else(|error| Err(ConversationError::Message(error.to_string())));
+            let _ = reply.send(result);
+        });
+    }
+
     pub(super) fn stop_background_task(
         &mut self,
         task_id: String,
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
         let tasks = Arc::clone(&self.resources.handles.bash_tasks);
-        self.spawn_worker(WorkerKind::BackgroundStop, async move {
+        self.spawn_worker(WorkerKind::Auxiliary, async move {
             let result = tasks.stop(&task_id).await.map_err(ConversationError::Message);
             let _ = reply.send(result);
         });

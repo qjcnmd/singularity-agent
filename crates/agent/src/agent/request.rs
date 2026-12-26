@@ -250,9 +250,20 @@ impl RequestContext {
         cancellation: &CancellationToken,
     ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
         let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
-        let assembly = modules::load(
+        let mut config = self.config.clone();
+        if let Some(allowed) = &self.handles.collaboration.allowed_mcp {
+            let servers = self.handles.mcp.list(&cwd).await.map_err(std::io::Error::other)?;
+            config.disabled_modules.extend(
+                servers
+                    .into_iter()
+                    .map(|s| s.server.server_id)
+                    .filter(|id| !allowed.contains(id))
+                    .map(|id| format!("{}{id}", modules::MCP_PREFIX)),
+            );
+        }
+        let mut assembly = modules::load(
             &cwd,
-            &self.config,
+            &config,
             preloaded_instructions,
             std::sync::Arc::clone(&self.handles.models),
             &self.handles.mcp,
@@ -260,6 +271,13 @@ impl RequestContext {
             cancellation,
         )
         .await?;
+        if let Err(e) = self.configure_collaboration(&cwd, &mut assembly).await {
+            tracing::warn!(%e,"subagent configuration unavailable");
+            if let Some(m) = assembly.modules.iter_mut().find(|m| m.id == "subagent") {
+                m.enabled = false;
+                m.detail = e.to_string();
+            }
+        }
         let tools = assembly.registry.provider_schemas();
         let definitions = RequestDefinitions::new(assembly.messages, tools);
         let prefix = LoadedPrefix { definitions, registry: assembly.registry };

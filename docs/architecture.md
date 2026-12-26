@@ -22,6 +22,12 @@ Singularity 是本地单用户 AI 编程工作台：原生桌面 GUI（`singular
 * **`StreamHub`**：单一临界区内校验焦点过滤、分配全局 `revision` 并 `try_reserve` 投递（高吞吐流式事件为生命周期控制帧预留缓冲余量）；满载处理遵循[已确认的取舍](decisions.md)。
 * **桌面端单一来源**（`crates/desktop/src/`）：`bridge/` 统一收口全部 `EmbeddedServer` 调用与有界流队列；`state/` 对齐后端 `revision` 并复用 `app_core::identity::APP_NAME`、`app_core::workspace_key` 与 `protocol::BuiltinToolName`；`bootstrap_load` 处于错误态时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
 
+### 子代理
+
+`SessionActor` 持有会话级 `Collaboration`，由 `agent/collaboration/tools.rs` 按当前任务和子代理设置生成委派工具定义。每个子代理在 `child_session.rs` 中运行独立的 Agent 循环，使用自己的会话库、工具状态、收件箱和取消信号。子代理只可向父级发消息，不能继续分派。父会话有活动子代理时不可驱逐或切换分支。
+
+子会话位于父任务输出目录的 `subagents/<id>/`。每次委派以父消息为锚点保存子会话叶节点，切换分支时恢复对应历史。主动消息和最终回复通过收件箱进入父会话，`wait_agent` 只唤醒。终态结果以稳定消息 ID 对照父会话日志补投。进度经 `SubagentsUpdated` 更新状态面板，不进入模型上下文。
+
 ## 核心状态机视图
 
 ### `RegistryActor` 会话生命周期

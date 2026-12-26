@@ -153,11 +153,14 @@ impl Agent {
             .session
             .read_async(|data| (data.cwd().to_path_buf(), data.output_directory()))
             .await;
+        let batch_size = tool_calls.len();
         let raw_pending: Vec<_> = tool_calls
             .into_iter()
             .enumerate()
             .map(|(index, call)| {
-                let tool = if length_truncated {
+                let tool = if call.tool_name == "wait_agent" && index + 1 < batch_size {
+                    Err(error_result("Place wait_agent last, after all pending actions."))
+                } else if length_truncated {
                     Err(error_result(
                         "tool execution failed: model output was truncated before the tool call completed",
                     ))
@@ -205,6 +208,20 @@ impl Agent {
                 };
                 let worker = match tool {
                     Err(execution) if workers.is_empty() => {
+                        if let Err(error) = self
+                            .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)
+                            .await
+                        {
+                            save_error = Some(error);
+                            signal.cancel();
+                        }
+                        continue;
+                    }
+                    Ok(DispatchedTool::Collaboration(name, args)) => {
+                        let started = Instant::now();
+                        let mut execution =
+                            self.collaborate(name, args, loaded, assistant_result_entry_id, &signal).await;
+                        execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
                         if let Err(error) = self
                             .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)
                             .await

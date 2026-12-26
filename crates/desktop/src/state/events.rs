@@ -317,6 +317,23 @@ impl AppStore {
                 self.flush_queued_frames();
                 true
             }
+            BridgeEvent::SubagentRead { seq, result } => {
+                if let Some(detail) = self.sync.session.as_mut().and_then(|s| s.subagent_detail.as_mut())
+                    && detail.seq == Some(seq)
+                {
+                    detail.history = Some(result);
+                    return true;
+                }
+                false
+            }
+            BridgeEvent::SubagentStopped { session_id, agent_id, result } => {
+                let origin =
+                    self.finish_pending_origin(&PendingAction::StopSubagent { session_id, agent_id });
+                if let Err(err) = result {
+                    self.report_error(err.message, origin);
+                }
+                true
+            }
             BridgeEvent::BackgroundTaskStopped { session_id, task_id, result } => {
                 let origin =
                     self.finish_pending_origin(&PendingAction::StopBackgroundTask { session_id, task_id });
@@ -385,6 +402,18 @@ impl AppStore {
                         self.settings_completions.push(SettingsCompletion::WebSearchSaved { seq });
                     }
                     Err(err) => self.report_error(err.message, origin),
+                }
+                true
+            }
+            BridgeEvent::SubagentSettings { result } => {
+                self.subagent_settings_busy = false;
+                match result {
+                    Ok(options) => {
+                        self.subagent_options = Some(options);
+                        self.subagent_draft = None;
+                        self.subagent_settings_error = None;
+                    }
+                    Err(error) => self.subagent_settings_error = Some(error.message),
                 }
                 true
             }

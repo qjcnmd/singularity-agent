@@ -221,6 +221,46 @@ impl AppStore {
         true
     }
 
+    pub fn toggle_subagent(&mut self, agent_id: String, bridge: &Bridge) {
+        let Some(view) = self.sync.session.as_mut() else {
+            return;
+        };
+        view.subagent_detail = if view.subagent_detail.as_ref().is_some_and(|d| d.agent_id == agent_id) {
+            None
+        } else {
+            Some(super::execution::SubagentDetail { agent_id, seq: None, history: None })
+        };
+        self.refresh_subagent(bridge);
+    }
+
+    pub(super) fn sync_subagent_detail(&mut self, bridge: &Bridge) {
+        let selected = self.sync.session.as_ref().and_then(|s| s.subagent_detail.as_ref());
+        if selected.is_some_and(|detail| detail.seq.is_none()) {
+            self.refresh_subagent(bridge);
+        }
+    }
+
+    pub fn refresh_subagent(&mut self, bridge: &Bridge) {
+        let seq = self.next_rpc_seq();
+        if let Some(view) = self.sync.session.as_mut()
+            && let Some(detail) = view.subagent_detail.as_mut()
+        {
+            detail.seq = Some(seq);
+            bridge.read_subagent(view.summary.thread_id.clone(), detail.agent_id.clone(), seq);
+        }
+    }
+
+    pub fn stop_subagent(&mut self, agent_id: String, bridge: &Bridge) {
+        if let Some(session_id) = self.active_session_id().map(str::to_owned)
+            && self.begin_pending(PendingAction::StopSubagent {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+            })
+        {
+            bridge.stop_subagent(session_id, agent_id);
+        }
+    }
+
     pub fn stop_background_task(&mut self, session_id: String, task_id: String, bridge: &Bridge) -> bool {
         if !self.begin_pending(PendingAction::StopBackgroundTask {
             session_id: session_id.clone(),

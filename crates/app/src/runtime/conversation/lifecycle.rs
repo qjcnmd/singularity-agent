@@ -115,9 +115,10 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
-        if !self.state.turn.abort() {
+        if !self.state.turn.abort() && !self.resources.handles.collaboration.busy() {
             return Err(ConversationError::Busy);
         }
+        self.resources.handles.collaboration.stop_all();
         self.resources.steering_inbox.cancel();
         self.state.auto_resume = false;
         self.publish_changed();
@@ -221,7 +222,7 @@ impl SessionActor {
                         let data = writer.data();
                         let summary_snapshot = data.summary_snapshot();
                         let projector = HistoryProjector::from_session(data);
-                        resources.handles.sync_after_branch_change(data);
+                        resources.handles.sync_after_branch_change(writer);
                         Ok((summary_snapshot, projector))
                     })?;
                 Ok((operation, summary_snapshot, projector))
@@ -266,7 +267,7 @@ impl SessionActor {
                     let summary_snapshot = data.summary_snapshot();
                     let context_window = resources.handles.models.context_window(&selection);
                     let projector = HistoryProjector::from_session(data);
-                    resources.handles.sync_after_branch_change(data);
+                    resources.handles.sync_after_branch_change(writer);
                     Ok(Some((selection, summary_snapshot, context_window, projector)))
                 })
             },
@@ -312,6 +313,9 @@ impl SessionActor {
     fn check_branch_idle(&self, operation: &str) -> Result<(), ConversationError> {
         if self.state.turn.is_busy() {
             return Err(ConversationError::Message(format!("当前任务正在运行，请先停止后再{operation}。")));
+        }
+        if self.resources.handles.collaboration.busy() {
+            return Err(ConversationError::Message(format!("子代理仍在运行，请先停止后再{operation}。")));
         }
         if self.resources.handles.bash_tasks.is_busy() {
             return Err(ConversationError::Message(format!(

@@ -25,7 +25,15 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
             | BuiltinToolName::Grep
             | BuiltinToolName::Glob,
         ) => true,
-        Some(BuiltinToolName::Write | BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion) => false,
+        Some(
+            BuiltinToolName::Write
+            | BuiltinToolName::Todo
+            | BuiltinToolName::AskUserQuestion
+            | BuiltinToolName::Subagent
+            | BuiltinToolName::SendMessage
+            | BuiltinToolName::WaitAgent
+            | BuiltinToolName::StopAgent,
+        ) => false,
         // Legacy tool names retained for SQLite v1 historical session micro-clearing.
         None => matches!(name, "view_image" | "task_output"),
     }
