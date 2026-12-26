@@ -559,6 +559,7 @@ fn truncate_iter<'a>(
     let mut parts: Vec<&'a str> = Vec::new();
     let (mut output_bytes, mut raw_lines, mut raw_bytes) = (0usize, 0usize, 0usize);
     let (mut truncated_by, mut partial_line) = (TruncatedBy::Bytes, false);
+    let mut trailing_repeat = None;
     while let Some((text, item_lines, item_bytes)) = if from_end { items.next_back() } else { items.next() } {
         if parts.len() >= max_lines {
             truncated_by = TruncatedBy::Lines;
@@ -581,11 +582,18 @@ fn truncate_iter<'a>(
             break;
         }
         parts.push(text);
+        trailing_repeat = (item_lines > 1).then_some((item_lines, item_bytes));
         output_bytes += text.len() + sep;
         raw_lines += item_lines;
         raw_bytes += item_bytes;
     }
     if from_end {
+        // A repeat count alone tells the model nothing about the line it describes.
+        if !partial_line && let Some((lines, bytes)) = trailing_repeat {
+            parts.pop();
+            raw_lines -= lines;
+            raw_bytes -= bytes;
+        }
         parts.reverse();
     }
     let output_lines = parts.len();

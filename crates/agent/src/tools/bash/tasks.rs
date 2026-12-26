@@ -580,7 +580,7 @@ fn notification_header(task: &BackgroundTask) -> String {
 fn interrupted_notification(task: &BackgroundTask) -> (String, MessageDisplay) {
     let header = notification_header(task);
     let text = format!(
-        "{header}\n[previous background command was interrupted and is no longer running.]\n</background-task>",
+        "{header}\n[previous background command was interrupted and is no longer running. Earlier output is a snapshot and may be incomplete.]\n</background-task>",
     );
     (text, MessageDisplay::Notification { header, spill_path: None })
 }
