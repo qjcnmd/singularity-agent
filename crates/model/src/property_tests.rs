@@ -10,8 +10,8 @@ use crate::messages::messages_stream_request_payload;
 use crate::responses::openai_responses_stream_request_payload;
 use crate::transport::stream::{SseStreamDecoder, drive_sse_decoder_chunks};
 use crate::types::{
-    ContentBlock, Message, ModelToolCall, ModelTurnOutcome, ModelTurnRequest, ProviderBlockMetadata,
-    ProviderMessageMetadata,
+    ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest, ModelUsage,
+    ProviderBlockMetadata, ProviderMessageMetadata,
 };
 
 #[derive(Default)]
@@ -269,7 +269,9 @@ proptest! {
         let mut expected_events: Vec<Vec<u8>> = Vec::new();
         let mut last_has_data = false;
         for (idx, lines) in events.iter().enumerate() {
-            raw.extend_from_slice(format!(":keepalive{eol}event: message{eol}").as_bytes());
+            if idx != 0 || !with_bom {
+                raw.extend_from_slice(format!(":keepalive{eol}event: message{eol}").as_bytes());
+            }
             let mut joined = String::new();
             for (prefix, body) in lines {
                 let raw_val = format!("{prefix}{body}");
@@ -599,7 +601,7 @@ proptest! {
     }
 
     #[test]
-    fn failed_sse_streams_drop_usage_and_redact_api_key(
+    fn sse_streams_redact_errors_retry_early_eof_and_report_final_usage(
         api_key in "sk-[a-zA-Z0-9]{12,24}",
         input_tokens in 10u64..10_000,
         embedded_error in any::<bool>(),
@@ -610,56 +612,83 @@ proptest! {
             base_url: "https://api.anthropic.com".into(),
             api_key: api_key.clone(),
         };
-        let msg_sel = SelectedModel {
-            model_name: "claude-sonnet-4".into(),
-            protocol: ProviderApiProtocol::Messages,
-            max_context_tokens: 64_000,
-            max_output_tokens: 4096,
-            reasoning_variant: None,
+        let decode = |protocol, raw: &str| {
+            let selection = SelectedModel {
+                model_name: "demo".into(), protocol, max_context_tokens: 64_000,
+                max_output_tokens: 4096, reasoning_variant: None,
+            };
+            let chunks: Vec<_> = raw.as_bytes().chunks(chunk_size).collect();
+            match protocol {
+                ProviderApiProtocol::Messages => crate::messages::decode_messages_stream_chunks(
+                    &chunks, &cfg, &selection, "https://api.anthropic.com/v1/messages",
+                ),
+                ProviderApiProtocol::Responses => crate::responses::decode_responses_stream_chunks(
+                    &chunks, &cfg, &selection, "https://api.example/v1/responses",
+                ),
+            }
         };
-        let msg_raw = if embedded_error {
-            format!(
-                "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":5}}}}}}\n\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"invalid key {api_key} rejected\"}}}}\n\n"
-            )
-        } else {
-            format!(
-                "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":5}}}}}}\n\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
-            )
-        };
-        let msg_chunks: Vec<&[u8]> = msg_raw.as_bytes().chunks(chunk_size).collect();
-        let msg_res = crate::messages::decode_messages_stream_chunks(
-            &msg_chunks,
-            &cfg,
-            &msg_sel,
-            "https://api.anthropic.com/v1/messages",
-        );
-        let ModelTurnOutcome::Failed(msg_failed) = msg_res else {
-            return Err(TestCaseError::fail("failed Messages stream must return Failed outcome"));
-        };
-        prop_assert!(!msg_failed.error.to_string().contains(&api_key), "Messages stream error leaked api_key");
-
-        let resp_sel = SelectedModel {
-            protocol: ProviderApiProtocol::Responses,
-            ..msg_sel
-        };
-        let resp_raw = if embedded_error {
-            format!(
-                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}}\n\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"auth failed for {api_key}\"}}}}\n\n"
-            )
-        } else {
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".to_owned()
-        };
-        let resp_chunks: Vec<&[u8]> = resp_raw.as_bytes().chunks(chunk_size).collect();
-        let resp_res = crate::responses::decode_responses_stream_chunks(
-            &resp_chunks,
-            &cfg,
-            &resp_sel,
-            "https://api.example/v1/responses",
-        );
-        let ModelTurnOutcome::Failed(resp_failed) = resp_res else {
-            return Err(TestCaseError::fail("failed Responses stream must return Failed outcome"));
-        };
-        prop_assert!(!resp_failed.error.to_string().contains(&api_key), "Responses stream error leaked api_key");
+        use std::fmt::Write as _;
+        let mut msg_raw = format!("data: {}\n\n", json!({
+            "type":"message_start", "message":{"usage":{
+                "input_tokens": input_tokens, "output_tokens":5,
+                "cache_creation_input_tokens":3, "cache_read_input_tokens":7
+            }}
+        }));
+        msg_raw.push_str("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"partial\"}}\n\n");
+        let mut resp_raw = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".to_owned();
+        if embedded_error {
+            write!(msg_raw, "data: {}\n\n", json!({
+                "type":"error", "error":{"type":"authentication_error","message":format!("invalid key {api_key} rejected")}
+            })).expect("write SSE event");
+            write!(resp_raw, "data: {}\n\n", json!({
+                "type":"error", "error":{"message":format!("auth failed for {api_key}")}
+            })).expect("write SSE event");
+        }
+        for outcome in [
+            decode(ProviderApiProtocol::Messages, &msg_raw),
+            decode(ProviderApiProtocol::Responses, &resp_raw),
+        ] {
+            let ModelTurnOutcome::Failed(failure) = outcome else {
+                return Err(TestCaseError::fail("failed stream must return Failed outcome"));
+            };
+            prop_assert!(!failure.error.to_string().contains(&api_key));
+            prop_assert_eq!(failure.partial_message.content_text(), "partial");
+            if embedded_error {
+                prop_assert!(failure.error.message.contains("[redacted]"));
+            } else {
+                prop_assert_eq!(failure.error.kind, ModelErrorKind::Temporary);
+            }
+        }
+        if !embedded_error {
+            // 同一段流补齐结束事件后，两种协议应给出相同的用量和截断状态。
+            msg_raw.push_str(concat!(
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":12}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ));
+            write!(resp_raw, "data: {}\n\n", json!({
+                "type":"response.incomplete", "response":{
+                    "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}],
+                    "usage":{"input_tokens":input_tokens + 10, "output_tokens":12,
+                             "input_tokens_details":{"cached_tokens":7}}
+                }
+            })).expect("write SSE event");
+            let expected = Some(ModelUsage {
+                input_tokens: input_tokens + 10, output_tokens: 12,
+                total_tokens: input_tokens + 22, cached_input_tokens: Some(7),
+            });
+            for outcome in [
+                decode(ProviderApiProtocol::Messages, &msg_raw),
+                decode(ProviderApiProtocol::Responses, &resp_raw),
+            ] {
+                let ModelTurnOutcome::Completed(turn) = outcome else {
+                    return Err(TestCaseError::fail("terminal stream should report usage"));
+                };
+                prop_assert_eq!(turn.stop, ModelStopKind::Length);
+                prop_assert_eq!(&turn.usage, &expected);
+            }
+        }
     }
 }
 
