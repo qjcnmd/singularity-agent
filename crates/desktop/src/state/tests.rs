@@ -325,13 +325,24 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
     assert_eq!(todo_summary(&todos), "1/3 · B");
     assert_eq!(plain_command_output("\x1b[31merr\x1b[0m ok"), "err ok");
 
-    let rows = build_timeline(&[turn], None, None);
+    let rows = build_timeline(std::slice::from_ref(&turn), None, None);
     assert_eq!(rows.len(), 2);
     match &rows[1].item {
         TimelineItem::ActivityGroup { rows: act } => {
             let summary = summarize_activity(act, &[]);
             assert_eq!(summary.step_count, 3);
             assert_eq!(summary.label, "已运行命令");
+            let mut failed = (*turn).clone();
+            let Some(HistoryItem::Tool { status, name, .. }) = failed.items.last_mut() else {
+                unreachable!()
+            };
+            *name = "write".into();
+            *status = ToolStatus::Failed;
+            let rows = build_timeline(&[Arc::new(failed)], None, None);
+            let TimelineItem::ActivityGroup { rows } = &rows[1].item else {
+                unreachable!()
+            };
+            assert_eq!(summarize_activity(rows, &[]).status, ToolStatus::Failed);
         }
         _ => panic!("expected ActivityGroup"),
     }

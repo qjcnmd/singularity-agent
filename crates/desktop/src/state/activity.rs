@@ -144,9 +144,28 @@ pub struct ActivitySummary {
     pub icon: ActivityIconKind,
 }
 
+fn history_status(item: &HistoryItem, tasks: &[VisibleBackgroundTask]) -> ToolStatus {
+    match item {
+        HistoryItem::Tool { name, status, args, result, .. } => {
+            tool_state(name, *status, args, result.as_ref(), tasks).0
+        }
+        HistoryItem::Compaction { .. } => ToolStatus::Completed,
+        HistoryItem::Thinking { status, .. }
+        | HistoryItem::CompactionResult { status, .. }
+        | HistoryItem::Message { status, .. } => match status {
+            TurnStatus::Running => ToolStatus::Running,
+            TurnStatus::Completed => ToolStatus::Completed,
+            TurnStatus::Failed => ToolStatus::Failed,
+            TurnStatus::Stopped | TurnStatus::Interrupted => ToolStatus::Interrupted,
+        },
+    }
+}
+
 pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask]) -> ActivitySummary {
     let mut step_count = 0usize;
     let mut has_failed_tool = false;
+    let mut completed = Vec::new();
+    let mut thinking = 0;
     let mut running_is_thinking = false;
     let mut running_is_compaction = false;
     let mut has_running = false;
@@ -169,21 +188,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
             }
             ActivityRowItem::History(history_item) => {
                 step_count += 1;
-                let status = match history_item.as_ref() {
-                    HistoryItem::Tool { name, status, args, result, .. } => {
-                        tool_state(name, *status, args, result.as_ref(), tasks).0
-                    }
-                    HistoryItem::Compaction { .. } => ToolStatus::Completed,
-                    HistoryItem::Thinking { status, .. }
-                    | HistoryItem::CompactionResult { status, .. }
-                    | HistoryItem::Message { status, .. } => match status {
-                        TurnStatus::Running => ToolStatus::Running,
-                        TurnStatus::Completed => ToolStatus::Completed,
-                        TurnStatus::Failed => ToolStatus::Failed,
-                        TurnStatus::Stopped | TurnStatus::Interrupted => ToolStatus::Interrupted,
-                    },
-                };
-                match status {
+                match history_status(history_item, tasks) {
                     ToolStatus::Running => {
                         has_running = true;
                         running_is_thinking = matches!(history_item.as_ref(), HistoryItem::Thinking { .. });
@@ -198,7 +203,20 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
                         }
                     }
                     ToolStatus::Interrupted => has_interrupted = true,
-                    ToolStatus::Completed => has_completed = true,
+                    ToolStatus::Completed => {
+                        has_completed = true;
+                        match history_item.as_ref() {
+                            HistoryItem::Tool { name, .. } => {
+                                let category = get_tool_spec(name)
+                                    .map_or(ToolActivityCategory::Other, |s| s.activity_category);
+                                if !completed.contains(&category) {
+                                    completed.push(category);
+                                }
+                            }
+                            HistoryItem::Thinking { .. } => thinking += 1,
+                            _ => {}
+                        }
+                    }
                     ToolStatus::Pending => {}
                 }
             }
@@ -208,11 +226,11 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
     let multi = step_count > 1;
     let status = if has_running || has_typing {
         ToolStatus::Running
-    } else if turn_failed || (!multi && has_failed_tool) {
+    } else if turn_failed || (has_failed_tool && completed.is_empty()) {
         ToolStatus::Failed
     } else if terminal_text.is_some() || has_interrupted {
         ToolStatus::Interrupted
-    } else if has_completed || has_failed_tool {
+    } else if has_completed {
         ToolStatus::Completed
     } else {
         ToolStatus::Pending
@@ -249,7 +267,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
         } else if !multi && matches!(first_history, Some(HistoryItem::CompactionResult { .. })) {
             COMPACTION_UNFINISHED.to_owned()
         } else {
-            let (lbl, ic) = summarize_completed_actions(rows, step_count);
+            let (lbl, ic) = summarize_completed_actions(&completed, thinking, step_count);
             icon = ic;
             lbl
         }
@@ -258,7 +276,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
             icon = ActivityIconKind::Thinking;
             "已思考".to_owned()
         } else {
-            let (lbl, ic) = summarize_completed_actions(rows, step_count);
+            let (lbl, ic) = summarize_completed_actions(&completed, thinking, step_count);
             icon = ic;
             lbl
         }
@@ -269,39 +287,23 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
     ActivitySummary { status, label, step_count, icon }
 }
 
-fn summarize_completed_actions(rows: &[ActivityRow], step_count: usize) -> (String, ActivityIconKind) {
-    let (mut ask, mut edit, mut read, mut bash, mut web, mut thinking) = (0, 0, 0, 0, 0, 0);
-    for row in rows {
-        if let ActivityRowItem::History(item) = &row.item {
-            match item.as_ref() {
-                HistoryItem::Thinking { .. } => thinking += 1,
-                HistoryItem::Tool { name, .. } => {
-                    match get_tool_spec(name).map_or(ToolActivityCategory::Other, |s| s.activity_category) {
-                        ToolActivityCategory::Ask => ask += 1,
-                        ToolActivityCategory::Edit => edit += 1,
-                        ToolActivityCategory::Read => read += 1,
-                        ToolActivityCategory::Bash => bash += 1,
-                        ToolActivityCategory::Web => web += 1,
-                        ToolActivityCategory::Other => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+fn summarize_completed_actions(
+    completed: &[ToolActivityCategory],
+    thinking: usize,
+    step_count: usize,
+) -> (String, ActivityIconKind) {
     let rules = [
-        (ask, "已询问问题", "已询问问题", ActivityIconKind::Question),
-        (edit, "已编辑文件", "编辑了文件", ActivityIconKind::Edit),
-        (read, "已读取文件", "读取了文件", ActivityIconKind::File),
-        (bash, "已运行命令", "运行了命令", ActivityIconKind::Terminal),
-        (web, "已检索网页", "检索了网页", ActivityIconKind::Search),
+        (ToolActivityCategory::Ask, "已询问问题", "已询问问题", ActivityIconKind::Question),
+        (ToolActivityCategory::Edit, "已编辑文件", "编辑了文件", ActivityIconKind::Edit),
+        (ToolActivityCategory::Read, "已读取文件", "读取了文件", ActivityIconKind::File),
+        (ToolActivityCategory::Bash, "已运行命令", "运行了命令", ActivityIconKind::Terminal),
+        (ToolActivityCategory::Web, "已检索网页", "检索了网页", ActivityIconKind::Search),
     ];
 
     let mut parts = Vec::new();
     let mut icon = ActivityIconKind::Steps;
-    for (count, first, rest, kind) in rules {
-        if count == 0 {
+    for (category, first, rest, kind) in rules {
+        if !completed.contains(&category) {
             continue;
         }
         parts.push(if parts.is_empty() { first } else { rest });
