@@ -502,6 +502,10 @@ impl WorkspaceChangesCache {
         self.expanded.get(&workspace_key(root))
     }
 
+    pub fn is_expanded(&self, root: &str, path: &str) -> bool {
+        self.expanded_paths(root).is_some_and(|paths| paths.contains(&normalize_path(path)))
+    }
+
     pub fn set_expanded(&mut self, root: &str, path: &str, open: bool) {
         let paths = self.expanded.entry(workspace_key(root)).or_default();
         if open {

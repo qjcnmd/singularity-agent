@@ -491,9 +491,8 @@ pub(super) fn changed_files_body<S: 'static>(
         .pt(4.0)
         .pb(24.0)
         .gap(4.0);
-    let expanded = store.workspace_changes.expanded_paths(cwd);
     for file in files {
-        let is_open = expanded.is_some_and(|paths| paths.contains(&file.path));
+        let is_open = store.workspace_changes.is_expanded(cwd, &file.path);
         let (name, dir) = split_path_name_dir(&file.path);
         let (pt, pp, act_t, act_p) =
             (file.path.clone(), file.path.clone(), on_action.clone(), on_action.clone());

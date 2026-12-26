@@ -110,6 +110,71 @@ async fn write_and_tool_validation_contracts() {
     assert!(!read::execute(&reread, &tmp.0, &reads, super::OutputBudget::Model, &sig).is_error());
     assert!(!run_write("after reread\n").await.is_error());
 
+    // Rehydrated sessions allow writes to unchanged files and keep conflicts for external edits.
+    let home = TempDir::new("tool-rehydrate-home");
+    let store = crate::session::SessionStore::open(&home.0).expect("session store");
+    let ws_info = store.add_workspace(&tmp.0).expect("workspace registration");
+    let mut session = store
+        .create(
+            &PathBuf::from(&ws_info.root),
+            uuid::Uuid::now_v7(),
+            protocol::ModelSelection {
+                provider: "p".into(),
+                model: "m".into(),
+                reasoning: None,
+            },
+            Vec::new(),
+        )
+        .expect("session");
+    session
+        .append_message_with_id(
+            "assistant_read",
+            model::Message::Assistant {
+                content: vec![model::ContentBlock::ToolCall(model::ModelToolCall {
+                    tool_call_id: "read_1".into(),
+                    tool_name: "read".into(),
+                    arguments: json!({ "path": "note.txt" }),
+                    metadata: None,
+                })],
+                provider_metadata: None,
+            },
+            None,
+            None,
+        )
+        .expect("append call");
+    session
+        .append_message_with_id(
+            "result_read",
+            model::Message::ToolResult {
+                content: vec![model::ContentBlock::text("after reread\n")],
+                tool_call_id: "read_1".into(),
+                is_error: false,
+            },
+            None,
+            None,
+        )
+        .expect("append result");
+    let sid = session.data().session_id().to_owned();
+    drop(session);
+    let reopened = store.open_session(&sid).expect("reopen session");
+    reads.rehydrate_from_session(reopened.data());
+    assert!(!run_write("unchanged after restart\n").await.is_error());
+
+    std::fs::write(&note, "external_mod\n").expect("external write");
+    std::fs::File::options()
+        .write(true)
+        .open(&note)
+        .expect("open note for mtime")
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .expect("advance mtime");
+    reads.rehydrate_from_session(reopened.data());
+    let rehydrated_conflict = run_write("stale after restart\n").await;
+    assert!(rehydrated_conflict.is_error() && rehydrated_conflict.content().contains("changed on disk"));
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "external_mod\n");
+    assert!(!read::execute(&reread, &tmp.0, &reads, super::OutputBudget::Model, &sig).is_error());
+    assert!(!run_write("after rehydrated reread\n").await.is_error());
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "after rehydrated reread\n");
+
     std::fs::write(tmp.0.join("direct.txt"), "x = 1\ny = 2\n").expect("write direct");
     let Ok(DispatchedTool::Worker(WorkerTool::Edit(direct_edit))) = reg.preflight(
         "edit",
@@ -707,129 +772,4 @@ proptest! {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn rehydrated_reads_reject_writes_until_file_is_read_again() {
-    use crate::session::SessionStore;
-    use model::{ContentBlock, Message, ModelToolCall};
-    use protocol::ModelSelection;
-
-    let root = std::env::temp_dir().join(format!("agent-rehydrate-stale-{}", uuid::Uuid::now_v7()));
-    let home = root.join("home");
-    let ws = root.join("workspace");
-    std::fs::create_dir_all(&ws).expect("workspace");
-    let store = SessionStore::open(&home).expect("session store");
-    let ws_info = store.add_workspace(&ws).expect("workspace registration");
-    let mut session = store
-        .create(
-            &std::path::PathBuf::from(&ws_info.root),
-            uuid::Uuid::now_v7(),
-            ModelSelection {
-                provider: "p".into(),
-                model: "m".into(),
-                reasoning: None,
-            },
-            Vec::new(),
-        )
-        .expect("session");
-
-    let path = ws.join("guard.txt");
-    std::fs::write(&path, "before").expect("create file");
-    session
-        .append_message_with_id(
-            "assistant_read",
-            Message::Assistant {
-                content: vec![ContentBlock::ToolCall(ModelToolCall {
-                    tool_call_id: "read_1".into(),
-                    tool_name: "read".into(),
-                    arguments: json!({"path":"guard.txt"}),
-                    metadata: None,
-                })],
-                provider_metadata: None,
-            },
-            None,
-            None,
-        )
-        .expect("append call");
-    session
-        .append_message_with_id(
-            "result_read",
-            Message::ToolResult {
-                content: vec![ContentBlock::text("before")],
-                tool_call_id: "read_1".into(),
-                is_error: false,
-            },
-            None,
-            None,
-        )
-        .expect("append result");
-    let result_time = app_core::now_iso();
-    let session_id = session.data().session_id().to_owned();
-    drop(session);
-    let db = rusqlite::Connection::open(home.join("singularity.db")).expect("open test db");
-    for entry_id in ["assistant_read", "result_read"] {
-        let payload: String = db
-            .query_row(
-                "SELECT payload_json FROM entries WHERE session_id = ?1 AND id = ?2",
-                rusqlite::params![session_id, entry_id],
-                |row| row.get(0),
-            )
-            .expect("read test entry");
-        let mut value: serde_json::Value = serde_json::from_str(&payload).expect("parse entry");
-        value["timestamp"] = serde_json::json!(result_time);
-        db.execute(
-            "UPDATE entries SET timestamp = ?1, payload_json = ?2 WHERE session_id = ?3 AND id = ?4",
-            rusqlite::params![result_time, value.to_string(), session_id, entry_id],
-        )
-        .expect("set deterministic entry time");
-    }
-    drop(db);
-    let session = store.open_session(&session_id).expect("reopen test session");
-    // A result timestamp cannot restore the metadata observed by the original read.
-    std::fs::write(&path, "after!").expect("external write, same length");
-    let tracker = std::sync::Arc::new(FileReadTracker::default());
-    tracker.rehydrate_from_session(session.data());
-    let result = super::write::execute(
-        super::write::WriteArgs {
-            path: "guard.txt".into(),
-            content: "model output".into(),
-        },
-        ws.clone(),
-        std::sync::Arc::clone(&tracker),
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    assert!(
-        result.is_error(),
-        "a post-read external change must reject model writes: {}",
-        result.content()
-    );
-    assert_eq!(std::fs::read_to_string(&path).expect("read final content"), "after!");
-
-    let reread = super::read::execute(
-        &super::read::ReadArgs {
-            path: "guard.txt".into(),
-            offset: None,
-            limit: None,
-        },
-        &ws,
-        &tracker,
-        super::OutputBudget::Model,
-        &tokio_util::sync::CancellationToken::new(),
-    );
-    assert!(!reread.is_error(), "read after recovery should refresh metadata");
-    let result = super::write::execute(
-        super::write::WriteArgs {
-            path: "guard.txt".into(),
-            content: "model output".into(),
-        },
-        ws.clone(),
-        tracker,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    assert!(!result.is_error(), "write after reread should succeed: {}", result.content());
-    assert_eq!(std::fs::read_to_string(&path).expect("read updated content"), "model output");
-    let _ = std::fs::remove_dir_all(root);
 }

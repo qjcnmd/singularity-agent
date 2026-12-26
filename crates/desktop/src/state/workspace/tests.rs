@@ -197,4 +197,8 @@ fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
     cache.trim_cold(Some("C:/ws1"), None, true);
     assert!(cache.cached_diff("C:/ws1", "c.rs").is_none());
     assert!(cache.expanded_paths("C:/ws1").unwrap().is_empty());
+
+    cache.set_expanded("C:/ws1", r"src\lib.rs", true);
+    assert!(cache.is_expanded("C:/ws1", "src/lib.rs"));
+    assert!(cache.is_expanded("C:/ws1", r"src\lib.rs"));
 }

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use model::Message;
 use protocol::BuiltinToolName;
@@ -65,9 +65,10 @@ impl FileReadTracker {
     }
 
     pub(crate) fn rehydrate_from_session(&self, data: &SessionData) {
+        const MTIME_GRACE: Duration = Duration::from_secs(2);
         let cwd = data.cwd();
         let mut call_map: HashMap<&str, &serde_json::Value> = HashMap::new();
-        let mut seen_paths = std::collections::BTreeSet::new();
+        let mut latest_seen: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
         for entry in data.entries() {
             let SessionEntry::Message { message, timestamp, .. } = entry else {
                 continue;
@@ -95,28 +96,36 @@ impl FileReadTracker {
                     else {
                         continue;
                     };
-                    if app_core::iso_to_system_time(timestamp).is_none() {
+                    let Some(entry_time) = app_core::iso_to_system_time(timestamp) else {
                         continue;
-                    }
+                    };
                     let Ok(canonical) = resolve_tool_path(cwd, raw_path).canonicalize() else {
                         continue;
                     };
-                    seen_paths.insert(canonical);
+                    latest_seen
+                        .entry(canonical)
+                        .and_modify(|slot| *slot = (*slot).max(entry_time))
+                        .or_insert(entry_time);
                 }
                 _ => {}
             }
         }
 
         let mut hydrated_files = BTreeMap::new();
-        for path in seen_paths {
+        for (path, seen_at) in latest_seen {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() {
+            let Some(mtime) = meta.is_file().then(|| meta.modified().ok()).flatten() else {
                 continue;
-            }
+            };
             let key = app_core::workspace_key(&path);
-            hydrated_files.insert(key, FileStamp::Stale);
+            let stamp = if seen_at.checked_add(MTIME_GRACE).is_some_and(|limit| mtime > limit) {
+                FileStamp::Stale
+            } else {
+                FileStamp::from_metadata(&meta)
+            };
+            hydrated_files.insert(key, stamp);
         }
         *self.files.lock().expect("file read tracker lock poisoned") = hydrated_files;
     }

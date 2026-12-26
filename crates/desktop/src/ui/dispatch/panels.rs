@@ -200,7 +200,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         FilePanelAction::ToggleDiffFile(path) => {
             if let Some(cwd) = active_changes_cwd(app) {
                 let changes = &mut app.store.workspace_changes;
-                let open = !changes.expanded_paths(&cwd).is_some_and(|paths| paths.contains(&path));
+                let open = !changes.is_expanded(&cwd, &path);
                 changes.set_expanded(&cwd, &path, open);
                 if open {
                     request_diff(app, cwd, path, false);
