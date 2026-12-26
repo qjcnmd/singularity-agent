@@ -28,10 +28,10 @@ impl ModelConfigurationSnapshot {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ModelConfigManager {
     directory: PathBuf,
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl ModelConfigManager {
@@ -102,7 +102,7 @@ impl ModelConfigManager {
     }
 
     pub fn open(directory: PathBuf) -> Self {
-        Self { directory, write_lock: Mutex::new(()) }
+        Self { directory, write_lock: Arc::default() }
     }
 
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {

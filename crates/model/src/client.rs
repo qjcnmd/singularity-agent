@@ -2,7 +2,7 @@ use protocol::ProviderApiProtocol;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::selection::{ProviderConfig, SelectedModel};
-use crate::config::{ModelConfigManager, ModelConfigurationSnapshot};
+use crate::config::{ModelConfigManager, ModelConfigurationSnapshot, configuration_error};
 use crate::error::{ProviderError, provider_error_kind_for_http_status};
 use crate::messages::{encode_messages_stream_request, read_messages_sse_stream};
 use crate::provider::{ProviderStreamEvent, endpoint};
@@ -13,22 +13,26 @@ use crate::transport::http::{
 };
 use crate::types::{ModelTurnOutcome, ModelTurnRequest};
 
+#[derive(Debug)]
 pub struct ModelClient {
-    config: ProviderConfig,
-    selected_model: SelectedModel,
+    models: ModelConfigManager,
+    selection: protocol::ModelSelection,
+    limits: ModelConfigurationSnapshot,
     client: reqwest::Client,
 }
 
-impl std::fmt::Debug for ModelClient {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ModelClient")
-            .field("provider_name", &self.config.provider_name)
-            .field("base_url", &self.config.base_url)
-            .field("api_key", &"[redacted]")
-            .field("model_name", &self.selected_model.model_name)
-            .field("api_protocol", &self.selected_model.protocol)
-            .finish_non_exhaustive()
+struct ResolvedRequest<'a> {
+    config: ProviderConfig,
+    selected_model: SelectedModel,
+    client: &'a reqwest::Client,
+}
+
+impl SelectedModel {
+    fn limits(&self) -> ModelConfigurationSnapshot {
+        ModelConfigurationSnapshot {
+            max_context_tokens: self.max_context_tokens,
+            max_output_tokens: self.max_output_tokens,
+        }
     }
 }
 
@@ -37,27 +41,71 @@ impl ModelClient {
         models: &ModelConfigManager,
         selection: &protocol::ModelSelection,
     ) -> Result<Self, ProviderError> {
-        let (config, selected_model) = models.resolve(selection)?;
-        let client = provider_client()?;
-        Ok(Self { config, selected_model, client })
+        let (_, selected) = models.resolve(selection)?;
+        Ok(Self {
+            models: models.clone(),
+            selection: selection.clone(),
+            limits: selected.limits(),
+            client: provider_client()?,
+        })
+    }
+
+    async fn resolve(&self) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
+        let models = self.models.clone();
+        let selection = self.selection.clone();
+        tokio::task::spawn_blocking(move || models.resolve(&selection))
+            .await
+            .map_err(|error| configuration_error(error.to_string()))?
+    }
+
+    pub async fn refresh_limits(&mut self) -> Result<bool, ProviderError> {
+        let (_, selected) = self.resolve().await?;
+        let previous = std::mem::replace(&mut self.limits, selected.limits());
+        Ok(previous != self.limits)
     }
 
     pub fn model_configuration(&self) -> ModelConfigurationSnapshot {
-        ModelConfigurationSnapshot {
-            max_context_tokens: self.selected_model.max_context_tokens,
-            max_output_tokens: self.selected_model.max_output_tokens,
-        }
+        self.limits
     }
 
     pub fn provider_name(&self) -> &str {
-        &self.config.provider_name
+        &self.selection.provider
     }
 
     pub fn model_name(&self) -> &str {
-        &self.selected_model.model_name
+        &self.selection.model
     }
 
     pub async fn complete_stream(
+        &self,
+        request: &ModelTurnRequest,
+        cancellation: &CancellationToken,
+        on_event: &mut (dyn FnMut(ProviderStreamEvent) + Send),
+    ) -> ModelTurnOutcome {
+        // Tool discovery and retry backoff may outlive the configuration used to budget this request.
+        let (config, selected_model) = match self.resolve().await {
+            Ok(resolved) => resolved,
+            Err(error) => return failed(error),
+        };
+        if selected_model.limits() != self.limits {
+            return failed(configuration_error("模型上下文或输出上限已更改，请重试"));
+        }
+        ResolvedRequest {
+            config,
+            selected_model,
+            client: &self.client,
+        }
+        .send(request, cancellation, on_event)
+        .await
+    }
+}
+
+fn failed(error: ProviderError) -> ModelTurnOutcome {
+    ModelTurnOutcome::failed(error, crate::Message::assistant(String::new(), String::new(), Vec::new(), None))
+}
+
+impl ResolvedRequest<'_> {
+    async fn send(
         &self,
         request: &ModelTurnRequest,
         cancellation: &CancellationToken,
@@ -79,21 +127,11 @@ impl ModelClient {
         };
         let (endpoint, payload) = match encoded {
             Ok(encoded) => encoded,
-            Err(error) => {
-                return ModelTurnOutcome::failed(
-                    error,
-                    crate::Message::assistant(String::new(), String::new(), Vec::new(), None),
-                );
-            }
+            Err(error) => return failed(error),
         };
         let response = match self.send_request(&endpoint, payload, cancellation).await {
             Ok(response) => response,
-            Err(error) => {
-                return ModelTurnOutcome::failed(
-                    error,
-                    crate::Message::assistant(String::new(), String::new(), Vec::new(), None),
-                );
-            }
+            Err(error) => return failed(error),
         };
         match selection.protocol {
             ProviderApiProtocol::Messages => {

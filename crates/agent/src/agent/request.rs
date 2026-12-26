@@ -127,6 +127,14 @@ impl RequestContext {
         self.clear_local_prefix_state();
     }
 
+    async fn refresh_limits(&mut self) -> Result<bool> {
+        let changed = self.provider.refresh_limits().await?;
+        if changed {
+            self.invalidate_context();
+        }
+        Ok(changed)
+    }
+
     async fn check_idle_cold(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<()> {
         let (idle_cold, idle_cleared) = self
             .handles
@@ -211,6 +219,7 @@ impl RequestContext {
         cancellation: &CancellationToken,
         mut after_load: impl FnMut(u64),
     ) -> Result<std::sync::Arc<LoadedPrefix>> {
+        self.refresh_limits().await?;
         self.check_idle_cold(on_event).await?;
         loop {
             if cancellation.is_cancelled() {
@@ -269,6 +278,44 @@ impl RequestContext {
         let definitions = RequestDefinitions::new(assembly.messages, tools);
         let prefix = LoadedPrefix { definitions, registry: assembly.registry };
         Ok((prefix, assembly.modules))
+    }
+
+    // A changed budget needs normal preparation again, not cleanup based on the old overflow.
+    async fn recover_overflow(
+        &mut self,
+        overflow: model::ProviderError,
+        overflow_input_tokens: u64,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
+        let previous = self.provider.model_configuration();
+        let loaded = self.ensure_prefix(on_event, cancellation).await?;
+        if self.provider.model_configuration() != previous {
+            return Ok(false);
+        }
+        let definition_tokens = loaded.definitions.estimated_tokens;
+        let compacted = match self
+            .compact_now(&loaded, on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
+            .await
+        {
+            Ok(compacted) => compacted,
+            Err(AgentError::Aborted) => return Err(AgentError::Aborted),
+            Err(error) if error.is_session_failure() => return Err(error),
+            Err(error) => {
+                tracing::warn!(error = %error, "overflow compaction failed; attempting tail tool-result fallback");
+                false
+            }
+        };
+        if self.refresh_limits().await? {
+            return Ok(false);
+        }
+        let tail_cleared =
+            self.clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event).await?;
+        if !compacted && !tail_cleared {
+            return Err(AgentError::Provider(overflow));
+        }
+        Ok(true)
     }
 
     async fn request_response(
@@ -398,29 +445,10 @@ impl Agent {
                 }
                 Err((error, _)) => return Err(error),
             };
-        tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
-        let definition_tokens = loaded.definitions.estimated_tokens;
-        let compacted = match self
+        auto_attempted = self
             .requests
-            .compact_now(&loaded, on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
-            .await
-        {
-            Ok(compacted) => compacted,
-            Err(AgentError::Aborted) => return Err(AgentError::Aborted),
-            Err(error) if error.is_session_failure() => return Err(error),
-            Err(error) => {
-                tracing::warn!(error = %error, "overflow compaction failed; attempting tail tool-result fallback");
-                false
-            }
-        };
-        let tail_cleared = self
-            .requests
-            .clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event)
+            .recover_overflow(overflow, overflow_input_tokens, on_event, cancellation)
             .await?;
-        if !compacted && !tail_cleared {
-            return Err(AgentError::Provider(overflow));
-        }
-        auto_attempted = true;
         let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
         let executed = self
             .requests

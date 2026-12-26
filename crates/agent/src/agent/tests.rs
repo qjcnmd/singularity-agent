@@ -368,6 +368,12 @@ async fn ensure_prefix_reloads_when_invalidated_mid_load_and_only_emits_fresh_co
         .expect("cached ensure_prefix");
     assert!(Arc::ptr_eq(&loaded, &cached));
     assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ContextLoaded { .. })).count(), 1);
+
+    ctx.handles.models.remove_provider("local").expect("remove selected provider");
+    assert!(matches!(
+        ctx.ensure_prefix(&mut |_| {}, &cancel).await,
+        Err(AgentError::Provider(error)) if !error.is_retryable() && error.message.contains("local")
+    ));
 }
 
 #[tokio::test]
