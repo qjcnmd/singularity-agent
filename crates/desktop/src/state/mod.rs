@@ -326,7 +326,6 @@ impl AppStore {
         if self.pending.resyncing {
             return;
         }
-        self.ui.queued_frames.clear();
         self.ui.pending_delta = None;
         self.pending.latest_read_id = None;
         self.pending.bootstrap_load = LoadStatus::Loading;
@@ -336,8 +335,18 @@ impl AppStore {
 
     pub fn poll_bridge(&mut self, bridge: &Bridge, now: Instant) -> bool {
         let mut changed = false;
-        for event in bridge.poll() {
+        for event in bridge.poll_rpc() {
             changed |= self.apply_bridge_event(event, Some(bridge), now);
+        }
+        // Snapshot replies arrive independently of the stream. Keep frames in the bounded
+        // channel until the matching baseline has been installed.
+        if self.can_consume_stream() {
+            for event in bridge.poll_stream() {
+                changed |= self.apply_bridge_event(event, Some(bridge), now);
+                if self.pending.resyncing || self.pending.bootstrap_load.is_error() {
+                    break;
+                }
+            }
         }
         changed |= self.flush_pending_delta();
         self.sync_subagent_detail(bridge);
@@ -377,22 +386,18 @@ impl AppStore {
         true
     }
 
-    pub fn apply_stream_frame(&mut self, frame: StreamEnvelope) -> bool {
-        if self.pending.bootstrap_load.is_error() {
-            return false;
-        }
-        if self.pending.resyncing
-            || self.pending.latest_read_id.is_some()
-            || self.is_buffering_selected_session()
-            || (!matches!(frame.event, StreamEvent::Ready) && self.backend.sync.bootstrap.is_none())
-        {
-            self.ui.queued_frames.push(frame);
-            return false;
-        }
-        self.apply_stream_frame_now(frame)
+    fn can_consume_stream(&self) -> bool {
+        !self.pending.bootstrap_load.is_error()
+            && !self.pending.resyncing
+            && self.pending.latest_read_id.is_none()
+            && self.backend.sync.bootstrap.is_some()
+            && !self.is_buffering_selected_session()
     }
 
-    fn apply_stream_frame_now(&mut self, frame: StreamEnvelope) -> bool {
+    pub fn apply_stream_frame(&mut self, frame: StreamEnvelope) -> bool {
+        if !self.can_consume_stream() {
+            return false;
+        }
         if let StreamEnvelope {
             revision,
             event: StreamEvent::TurnEvent { ref session_id, ref payload },
@@ -621,12 +626,6 @@ impl AppStore {
         true
     }
 
-    pub(super) fn flush_queued_frames(&mut self) {
-        for frame in std::mem::take(&mut self.ui.queued_frames) {
-            self.apply_stream_frame(frame);
-        }
-    }
-
     #[must_use]
     pub(crate) fn begin_pending(&mut self, action: PendingAction) -> bool {
         self.pending.begin_action(action)
@@ -654,8 +653,9 @@ impl AppStore {
 
     pub(super) fn is_buffering_selected_session(&self) -> bool {
         self.backend.prefs.selected_session_id.as_deref().is_some_and(|sid| {
-            self.is_pending(&PendingAction::RewindSession(sid.to_owned()))
-                || self.is_pending(&PendingAction::SwitchBranch(sid.to_owned()))
+            self.pending.pending_actions.iter().any(|action| {
+                matches!(action, PendingAction::RewindSession(id) | PendingAction::SwitchBranch(id) if id == sid)
+            })
         })
     }
 
@@ -694,9 +694,6 @@ impl AppStore {
                 .instructions
                 .retain(|k, _| k.is_none() || k.as_deref() == active_ws_key.as_deref());
             self.backend.skills.invalidate(None);
-            if self.ui.queued_frames.is_empty() {
-                self.ui.queued_frames.shrink_to_fit();
-            }
             if self.ui.decoded_image_queue.is_empty() {
                 self.ui.decoded_image_queue.shrink_to_fit();
             }

@@ -16,7 +16,7 @@ use agent::{
     session::{SessionError, SessionManager, SessionStore},
 };
 use model::{ModelConfigManager, ProviderError};
-use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEnvelope, StreamEvent};
+use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEvent};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -53,7 +53,7 @@ impl AppServer {
         mcp: Arc<mcp::McpManager>,
         home: PathBuf,
         config_epoch: app_core::ConfigEpoch,
-        stream: mpsc::Sender<StreamEnvelope>,
+        hub: Arc<StreamHub>,
         interactive_ui: bool,
     ) -> Self {
         let (registry, inbox) = mpsc::unbounded_channel();
@@ -61,7 +61,7 @@ impl AppServer {
         tokio::spawn(RegistryActor::run(inbox, registry_stopped.clone()));
         Self {
             inner: Arc::new(AppServerInner {
-                hub: StreamHub::new(stream),
+                hub,
                 store,
                 models,
                 mcp,

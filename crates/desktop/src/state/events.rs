@@ -56,7 +56,6 @@ impl AppStore {
                             }
                         }
                         self.pending.bootstrap_load = LoadStatus::Idle;
-                        self.flush_queued_frames();
                     }
                     Err(err) => self.pending.bootstrap_load = LoadStatus::Error(err.message),
                 }
@@ -104,7 +103,6 @@ impl AppStore {
                 if self.backend.prefs.selected_session_id.as_deref() != Some(session_id.as_str()) {
                     if self.backend.prefs.selected_session_id.is_none() {
                         self.pending.latest_read_id = None;
-                        self.flush_queued_frames();
                     }
                     return false;
                 }
@@ -123,7 +121,6 @@ impl AppStore {
                         self.pending.session_load = LoadStatus::Error(err.message);
                     }
                 }
-                self.flush_queued_frames();
                 true
             }
             BridgeEvent::SessionContextInspected { request_id, result } => {
@@ -296,7 +293,6 @@ impl AppStore {
                     Ok(read) => self.apply_rewound_session(read, now, bridge),
                     Err(err) => self.push_toast(err.message),
                 }
-                self.flush_queued_frames();
                 true
             }
             BridgeEvent::SessionRewound { session_id, message_id, edit_seq, result } => {
@@ -320,7 +316,6 @@ impl AppStore {
                         });
                     }
                 }
-                self.flush_queued_frames();
                 true
             }
             BridgeEvent::SubagentRead { seq, result } => {
@@ -406,11 +401,18 @@ impl AppStore {
                 true
             }
             BridgeEvent::WebSearchSaved { seq, result } => {
+                let Some((_, key_hash)) =
+                    self.pending.web_search_saving.take_if(|(pending_seq, _)| *pending_seq == seq)
+                else {
+                    return false;
+                };
                 let origin = self.finish_pending_origin(&PendingAction::SaveWebSearch);
                 match result {
                     Ok(catalog) => {
                         accept_model_catalog(&mut self.backend.sync, catalog);
-                        self.pending.settings_completions.push(SettingsCompletion::WebSearchSaved { seq });
+                        self.pending
+                            .settings_completions
+                            .push(SettingsCompletion::WebSearchSaved { key_hash });
                     }
                     Err(err) => self.report_error(err.message, origin),
                 }
@@ -438,7 +440,8 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::McpRemoved { workspace_root, result } => {
+            BridgeEvent::McpRemoved { workspace_root, server_id, result } => {
+                self.finish_pending(&PendingAction::RemoveMcp(server_id));
                 match result {
                     Ok(servers) => {
                         self.backend.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);

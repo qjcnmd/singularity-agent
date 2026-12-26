@@ -17,17 +17,20 @@ pub struct EmbeddedServer {
 
 impl EmbeddedServer {
     pub fn start(interactive_ui: bool) -> Result<Self, String> {
-        let (data_lock, server, events) = startup::init(interactive_ui, "embedded backend starting")?;
-        Ok(Self {
-            _data_lock: data_lock,
-            server,
-            events: Some(events),
-        })
+        Self::start_with_wake(None, interactive_ui, None)
     }
 
     pub fn start_in(home: &std::path::Path, interactive_ui: bool) -> Result<Self, String> {
+        Self::start_with_wake(Some(home), interactive_ui, None)
+    }
+
+    pub fn start_with_wake(
+        home: Option<&std::path::Path>,
+        interactive_ui: bool,
+        wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
         let (data_lock, server, events) =
-            startup::init_in(home, interactive_ui, "embedded backend starting")?;
+            startup::init(home, interactive_ui, "embedded backend starting", wake)?;
         Ok(Self {
             _data_lock: data_lock,
             server,

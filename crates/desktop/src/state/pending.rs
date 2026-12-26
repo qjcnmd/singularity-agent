@@ -48,6 +48,7 @@ pub enum PendingAction {
     RemoveProvider(String),
     SaveWebSearch,
     SaveMcp(String),
+    RemoveMcp(String),
     SaveInstructions(Option<String>),
     SaveSubagents,
 }
@@ -72,6 +73,7 @@ impl PendingAction {
             Self::RemoveProvider(pid) => origin_remove_provider(pid),
             Self::SaveWebSearch => ORIGIN_WEB_SEARCH.to_owned(),
             Self::SaveMcp(sid) => origin_save_mcp(sid),
+            Self::RemoveMcp(sid) => format!("inline:mcp.remove:{sid}"),
             Self::SaveInstructions(key) => {
                 format!("inline:instructions.save:{}", key.as_deref().unwrap_or("global"))
             }
@@ -95,7 +97,7 @@ pub enum SettingsCompletion {
     ProviderSaved(String),
     ProviderRemoved(String),
     WebSearchSaved {
-        seq: u64,
+        key_hash: u64,
     },
     McpSaved {
         server_id: String,

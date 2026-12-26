@@ -198,13 +198,13 @@ pub(super) fn view<S: 'static>(
     };
     if let Some(unavailable) = &options.unavailable {
         content = content.child(lbl(unavailable, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
-    } else if let Some(notice) = &options.notice {
+    }
+    if let Some(notice) = &options.notice {
         content = content.child(lbl(notice, 12.5, 400.0, 17.0, tokens.warning).wrap_anywhere());
     }
     let draft = store.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
-    let busy = store.pending.subagent_settings_busy;
     let save = on_action.clone();
-    let button = primary_button("保存", busy || draft == &options.settings, tokens, move |s| {
+    let button = primary_button("保存", store.subagent_settings_to_save().is_none(), tokens, move |s| {
         save(s, SettingsAction::SaveSubagents);
     });
     let mut rows = Vec::new();
@@ -253,7 +253,7 @@ pub(super) fn view<S: 'static>(
                         tokens.ink_soft
                     },
                     tokens.soft_fill,
-                    busy,
+                    store.pending.subagent_settings_busy,
                     move |s| lock(s, SettingsAction::EditSubagents(Box::new(next.clone()))),
                 )
                 .key(format!("subagent-lock-{field:?}"))

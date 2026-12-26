@@ -51,7 +51,6 @@ pub(crate) struct UiViewState {
     pub(crate) timeline_summary: OnceLock<TimelineSummary>,
     pub(crate) timeline_revision: u64,
     pub(crate) timeline_changed_from: usize,
-    pub(crate) queued_frames: Vec<protocol::StreamEnvelope>,
     pub(crate) pending_delta: Option<PendingTextDelta>,
     pub(crate) prefs_debouncer: PrefsDebouncer,
     pub(crate) viewport_width: f32,
@@ -76,7 +75,6 @@ impl UiViewState {
             timeline_summary: OnceLock::new(),
             timeline_revision: 0,
             timeline_changed_from: 0,
-            queued_frames: Vec::new(),
             pending_delta: None,
             prefs_debouncer: PrefsDebouncer::default(),
             viewport_width,
@@ -169,7 +167,6 @@ impl PendingRequests {
         self.pending_actions.contains(action)
     }
 
-    /// True while any Settings save, discovery result, or completion is still outstanding.
     #[must_use]
     pub(crate) fn has_pending_settings_save(&self) -> bool {
         let action_pending = self.pending_actions.iter().any(|action| {
@@ -179,13 +176,13 @@ impl PendingRequests {
                     | PendingAction::RemoveProvider(_)
                     | PendingAction::SaveWebSearch
                     | PendingAction::SaveMcp(_)
+                    | PendingAction::RemoveMcp(_)
                     | PendingAction::SaveInstructions(_)
                     | PendingAction::SaveSubagents
             )
         });
         action_pending
             || !self.settings_completions.is_empty()
-            || self.subagent_settings_busy
             || self.web_search_saving.is_some()
             || self.instructions_save_seq.is_some()
     }

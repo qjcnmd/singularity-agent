@@ -299,7 +299,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
     let dkey = lookup.clone().unwrap_or_else(|| "global".into());
     let saved = store.backend.instructions.get(&lookup);
     let fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
-    let draft = ui.instructions_drafts.get(&dkey).unwrap_or(&fallback);
+    let draft = ui.instructions_drafts.get(&dkey).map_or(&fallback, |d| &d.editor);
     let dirty = saved.is_some_and(|d| draft.text != d.content);
     let dkey_e = dkey;
     let saving = store.pending.instructions_save_seq.is_some();
@@ -311,7 +311,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .rows(20)
         .max_height(340.0)
         .scroll_bar(true)
-        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&dkey_e))
+        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&dkey_e).map(|d| &mut d.editor))
         .build(kit)
         .w_full();
 

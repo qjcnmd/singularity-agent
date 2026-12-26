@@ -60,11 +60,22 @@ fn dummy_bg_update(session_id: &str, state: BackgroundTaskState) -> StreamEvent 
 
 #[test]
 fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
-    let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 4);
-    let hub = StreamHub::new(tx.clone());
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(4096);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_count = Arc::clone(&wakes);
+    let hub = StreamHub::new(
+        tx.clone(),
+        Some(Arc::new(move || {
+            wake_count.fetch_add(1, Ordering::Relaxed);
+        })),
+    );
     hub.set_focused_session(Some("s1".into()), Some(1));
 
-    for i in 0..4u64 {
+    for i in 0..3072u64 {
         let rev = hub.emit(StreamEvent::TurnEvent {
             session_id: "s1".into(),
             payload: Box::new(TurnEventEnvelope {
@@ -80,6 +91,7 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
         assert_eq!(rev, i + 1);
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3072);
 
     let baseline_rev = hub.revision();
     for i in 0..20 {
@@ -112,6 +124,7 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
         assert_eq!(hub.emit(event), baseline_rev, "telemetry frame #{i} must drop inside reserve");
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3072);
 
     let critical = vec![
         StreamEvent::SessionChanged {
@@ -196,17 +209,21 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
             },
         },
     ];
-    let expected_count = 4 + critical.len();
+    let expected_count = 3072 + critical.len();
     for (idx, event) in critical.into_iter().enumerate() {
         let rev = hub.emit(event);
         assert_eq!(rev, baseline_rev + idx as u64 + 1, "critical frame #{idx} must not be dropped");
     }
 
-    let mut received = Vec::new();
-    while let Ok(frame) = rx.try_recv() {
-        received.push(frame);
+    for _ in expected_count..4096 {
+        hub.emit(StreamEvent::Ready);
     }
-    assert_eq!(received.len(), expected_count);
+    assert_eq!(hub.emit(StreamEvent::Ready), 4096);
+    assert_eq!(wakes.load(Ordering::Relaxed), 4096);
+    for revision in 1..=4096 {
+        assert_eq!(rx.try_recv().expect("accepted frame").revision, revision);
+    }
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -258,7 +275,7 @@ fn format_git_diff_handles_multi_section_typechange_and_trailing_empty_section()
 #[test]
 fn stream_hub_focus_seq_ordering_and_reset_focus() {
     let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 8);
-    let hub = StreamHub::new(tx);
+    let hub = StreamHub::new(tx, None);
     let emit_delta = |sid: &str| {
         hub.emit(StreamEvent::TurnEvent {
             session_id: sid.into(),
@@ -393,7 +410,15 @@ async fn desktop_bootstrap_returns_draft_keys_without_selecting_active_task() {
     let models = std::sync::Arc::new(model::ModelConfigManager::open(home.clone()));
     let mcp = std::sync::Arc::new(mcp::McpManager::open(home.clone()));
     let (stream_tx, _stream_rx) = mpsc::channel(8);
-    let server = AppServer::new(store, models, mcp, home, app_core::ConfigEpoch::default(), stream_tx, true);
+    let server = AppServer::new(
+        store,
+        models,
+        mcp,
+        home,
+        app_core::ConfigEpoch::default(),
+        StreamHub::new(stream_tx, None),
+        true,
+    );
     let (bootstrap, mut draft_keys) = server.bootstrap_desktop().await.expect("desktop bootstrap");
     draft_keys.sort();
     assert_eq!(draft_keys, vec!["new-task".to_owned(), "session-selected".to_owned()]);

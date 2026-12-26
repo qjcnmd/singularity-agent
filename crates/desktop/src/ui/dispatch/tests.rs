@@ -93,11 +93,7 @@ impl IsolatedAppHarness {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let now = Instant::now();
-            let events = self.bridge().poll();
-            for event in events {
-                self.app.store.apply_bridge_event(event, self.app.bridge.as_ref(), now);
-            }
-            self.app.store.flush_pending_delta();
+            self.app.store.poll_bridge(self.app.bridge.as_ref().expect("active bridge"), now);
             sync_after_state_change(&mut self.app);
             if pred(&self.app) {
                 return;
@@ -717,8 +713,8 @@ fn settings_close_waits_for_every_save_item() {
     assert_blocked("instructions reply", |app| {
         app.store.pending.instructions_save_seq = Some(7);
     });
-    assert_blocked("subagents save", |app| {
-        app.store.pending.subagent_settings_busy = true;
+    assert_blocked("remove mcp", |app| {
+        assert!(app.store.begin_pending(PendingAction::RemoveMcp("mcp-a".into())));
     });
     assert_blocked("pending completion", |app| {
         app.store
@@ -734,6 +730,50 @@ fn settings_close_waits_for_every_save_item() {
     app.store.finish_pending(&PendingAction::SaveProvider("p".into()));
     handle_settings(&mut app, SettingsAction::Close);
     assert!(!app.store.ui.settings_modal_open, "settled saves allow closing Settings");
+
+    app.store.open_settings();
+    app.store.pending.subagent_settings_busy = true;
+    handle_settings(&mut app, SettingsAction::Close);
+    assert!(!app.store.ui.settings_modal_open, "reading subagent settings allows closing Settings");
+
+    app.store.open_settings();
+    assert!(app.store.begin_pending(PendingAction::SaveWebSearch));
+    app.store.pending.web_search_saving = Some((2, 0));
+    app.settings.web_search_key = rune::TextEdit::new("unsaved-key");
+    let failed = |seq| BridgeEvent::WebSearchSaved {
+        seq,
+        result: Err(RpcError::new("save failed")),
+    };
+    assert!(!app.store.apply_bridge_event(failed(1), None, Instant::now()));
+    assert!(app.store.is_pending(&PendingAction::SaveWebSearch));
+    assert!(app.store.apply_bridge_event(failed(2), None, Instant::now()));
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.web_search_key.text, "unsaved-key");
+    handle_settings(&mut app, SettingsAction::Close);
+    assert!(!app.store.ui.settings_modal_open, "failed web search save allows closing Settings");
+}
+
+#[test]
+fn subagent_fallback_can_be_saved_without_edits() {
+    let mut h = IsolatedAppHarness::start("subagent-fallback", false);
+    let config = h._tmp.0.join("home").join("subagents.json");
+    std::fs::write(&config, r#"{"mcp":["missing"],"forkContext":true}"#).unwrap();
+    handle_settings(
+        &mut h.app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Subagents),
+    );
+    h.drive_until(Duration::from_secs(5), |app| !app.store.pending.subagent_settings_busy);
+    let options = h.app.store.backend.subagent_options.as_ref().expect("loaded");
+    assert!(options.notice.is_some());
+    assert!(h.app.store.ui.subagent_draft.is_none());
+    let resolved = options.settings.clone();
+    handle_settings(&mut h.app, SettingsAction::SaveSubagents);
+    assert!(h.app.store.pending.has_pending_settings_save());
+    h.drive_until(Duration::from_secs(5), |app| !app.store.pending.subagent_settings_busy);
+    assert!(h.app.store.backend.subagent_options.as_ref().unwrap().notice.is_none());
+    assert!(h.app.store.subagent_settings_to_save().is_none());
+    let saved: protocol::SubagentSettings = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(saved, resolved);
 }
 
 #[test]

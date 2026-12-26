@@ -95,7 +95,6 @@ impl AppStore {
             self.save_prefs_now(b);
             b.set_focused_session(None, Some(self.next_focus_seq()));
         }
-        self.flush_queued_frames();
     }
 
     pub fn submit_draft(&mut self, bridge: &Bridge, now: Instant) -> bool {
@@ -470,6 +469,13 @@ impl AppStore {
 
     pub fn cancel_discover_models(&mut self) {
         let _ = self.begin_discover_models();
+    }
+
+    pub(crate) fn subagent_settings_to_save(&self) -> Option<&protocol::SubagentSettings> {
+        let options = self.backend.subagent_options.as_ref()?;
+        let draft = self.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
+        (!self.pending.subagent_settings_busy && (options.notice.is_some() || draft != &options.settings))
+            .then_some(draft)
     }
 
     pub fn begin_save_web_search(&mut self) -> u64 {

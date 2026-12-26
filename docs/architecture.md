@@ -20,8 +20,10 @@ Singularity 是本地单用户 AI 编程工作台：原生桌面 GUI（`singular
 * **`SessionActor`**：串行维护单会话回合（`TurnLifecycle`）、后台任务、内存历史投影（`HistoryProjector`）与视图，长耗时 I/O（模型请求、压缩、存储）在独立任务执行；历史投影同时维护结构化 `todos`，直接从成功的 `todo` 工具结果更新并投影到 `SessionRuntime`。
 * **`McpActor` & 停机**：独占连接槽位表；停机顺序严格为「排空应用请求 → 并发停止会话 → 取消并等待 MCP 当前及已撤销连接」。
 * **`StreamHub` 与 `ConfigEpoch`**：`StreamHub` 是流事件的唯一焦点过滤、分类与限流点，在单一临界区内分配全局 `revision` 并 `try_reserve` 投递（高吞吐流式事件为生命周期控制帧预留缓冲余量）；`ConfigEpoch` 在任一持久化配置变化时单调递增，使活跃会话、子代理与 MCP 连接共用同一失效信号并广播 `ContextInvalidated`，前缀缓存在下一次请求重新加载。满载处理遵循[已确认的取舍](decisions.md)。
-* **桌面端单一来源**（`crates/desktop/src/`）：`bridge/` 统一收口全部 `EmbeddedServer` 调用，`BridgeQueue` 只负责待消费流队列与唤醒；`state/` 对齐后端 `revision` 并复用 `app_core::identity::APP_NAME`、`app_core::workspace_key` 与 `protocol::BuiltinToolName`，其中 `BackendMirror` 保存后端镜像、`UiViewState` 保存视图临时状态、`PendingRequests` 统一保存进行中动作、请求序号、完成队列与错误，全部 Settings 保存完成前阻止关闭弹窗；视图回调统一经 `ui/dispatch` 触发操作；`SessionRuntime.todos` 与历史工具项中的结构化 `todos` 是 todo 的唯一来源，后端已处理 ANSI 控制序列，桌面不再解析参数 JSON 或重复剥离 ANSI；`bootstrap_load` 处于错误态时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
-* **Bootstrap 与草稿**：桌面 bootstrap 只返回已存草稿的键列表与界面偏好，由桌面按当前选中任务通过 `read_draft` 懒加载正文并带脏写保护；后端不读取 `ui_prefs.selectedSessionId`，也不硬编码 `new-task` 草稿键。无头 `app.bootstrap` 仍按既有契约返回完整快照。
+* **桌面端单一来源**（`crates/desktop/src/`）：`bridge/` 统一收口全部 `EmbeddedServer` 调用，桌面端先处理 RPC 回执，等待基线期间流帧留在 `StreamHub` 的有界通道中，基线就绪后由 `Bridge` 直接读取，`BridgeQueue` 缓存 RPC 结果并合并两类事件的唤醒；`state/` 对齐后端 `revision` 并复用 `app_core::identity::APP_NAME`、`app_core::workspace_key` 与 `protocol::BuiltinToolName`，其中 `BackendMirror` 保存后端镜像、`UiViewState` 保存视图临时状态、`PendingRequests` 统一保存进行中动作、请求序号、完成队列与错误，全部 Settings 保存完成前阻止关闭弹窗；视图回调统一经 `ui/dispatch` 触发操作；`SessionRuntime.todos` 与历史工具项中的结构化 `todos` 是 todo 的唯一来源，后端已处理 ANSI 控制序列，桌面不再解析参数 JSON 或重复剥离 ANSI；`bootstrap_load` 处于错误态时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
+* **Bootstrap 与草稿**：桌面 bootstrap 只返回已存草稿的键列表与界面偏好，由桌面按当前选中任务通过 `read_draft` 懒加载正文并带脏写保护。Bridge 在派发前确定指令读写、草稿读写及删除和偏好保存的顺序，退出时在停机时限内等候提交完成。后端不读取 `ui_prefs.selectedSessionId`，也不硬编码 `new-task` 草稿键。无头 `app.bootstrap` 仍按既有契约返回完整快照。
+
+内置 `edit` 和 `write` 按规范路径共享进程内互斥锁，覆盖读取、版本检查、原子替换与读取记录更新。嵌套工具和其他会话遵循同一规则，外部编辑器与 shell 命令不受该锁控制。
 
 模型选择在回合内固定。生成和压缩在准备上下文时刷新模型预算，每次发送（含重试）再按该选择解析当前地址、协议和凭据。选择失效或准备期间预算变化时停止发送。已发出的请求沿用发送时的配置。
 
@@ -29,7 +31,9 @@ Singularity 是本地单用户 AI 编程工作台：原生桌面 GUI（`singular
 
 `SessionActor` 持有会话级 `Collaboration`，由 `agent/collaboration/tools.rs` 按当前任务和子代理设置生成委派工具定义。每个子代理在 `child_session.rs` 中运行独立的 Agent 循环，使用自己的会话库、工具状态、收件箱和取消信号。子代理只可向父级发消息，不能继续分派。父会话有活动子代理时不可驱逐或切换分支。委派配置读取失败时仍可管理活动子代理。指定的 MCP 服务器范围由 MCP Actor 在发现连接前按同一份配置筛选。
 
-子会话保存在父任务输出目录的 `subagents/<id>/`。父会话用委派消息定位子会话的历史分支。父会话 SQLite 的 `subagents` 表保存子代理状态（`Running` / `Finalizing` / `Undelivered` / `Delivered` / `Suppressed`）与投递元数据，是跨重启的唯一事实来源，不再写独立 anchor JSON；消息和结果经收件箱投递，`wait_agent` 只负责唤醒。重开会话或切换分支时按父历史对账，补投未写入父会话的结果，已压制或已送达的分支不会重复注入。历史搜索通过递归 CTE 只命中当前活跃分支，已回退的废弃分支仍保留但不能搜到。
+子会话保存在父任务输出目录的 `subagents/<id>/`。父库的 `subagents` 表按会话、子代理和委派消息保存快照。重开或切分支时，每个子代理选取当前父分支上最后一次委派，恢复对应的子会话叶节点。`Running` 和 `Finalizing` 期间都保留活动句柄，收尾可接收续派或抑制投递。子会话提交终态后返回结果和叶节点，父收件箱中的结果仍为 `Undelivered`。只有父历史写入后才记为 `Delivered`，`wait_agent` 只负责唤醒。恢复时核对当前分支上的历次投递 ID，补投缺失结果，跳过 `Suppressed` 和已送达项。
+
+历史搜索先按查询和工作区选出候选消息，再从候选会话的当前叶节点沿父链核对。每个会话只返回活跃分支上最新的匹配消息。
 
 父子会话独立压缩。压缩后的每次请求按需补充协作信息。主代理看到活动任务和已移出上下文的待答问题，子代理看到被压缩的本轮委派及最近一条补充指示。这些信息计入请求预算，不写入历史。
 

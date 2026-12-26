@@ -2,7 +2,6 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +17,6 @@ use rune::Waker;
 use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
 
 pub use decode::{
     decode_base64, decode_data_url, decode_data_url_bytes, encode_base64, open_local_path,
@@ -181,6 +179,7 @@ pub enum BridgeEvent {
     },
     McpRemoved {
         workspace_root: Option<String>,
+        server_id: String,
         result: Result<Vec<McpServerState>, RpcError>,
     },
     McpReconnected {
@@ -231,62 +230,35 @@ pub enum BridgeEvent {
     ImageReloadRequested(ImageDecodeKey),
 }
 
-#[derive(Default)]
-struct QueueInner {
-    rpc_events: VecDeque<BridgeEvent>,
-    stream_events: VecDeque<StreamEnvelope>,
-}
-
 #[derive(Clone)]
 pub struct BridgeQueue {
-    inner: Arc<Mutex<QueueInner>>,
+    rpc_events: Arc<Mutex<Vec<BridgeEvent>>>,
     wake_pending: Arc<AtomicBool>,
-    waker: Option<Waker>,
+    wake: Option<Waker>,
 }
 
 impl BridgeQueue {
-    pub fn new(waker: Option<Waker>) -> Self {
+    fn new(waker: Option<Waker>) -> Self {
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake = waker.map(|waker| {
+            let pending = Arc::clone(&wake_pending);
+            Arc::new(move || {
+                if !pending.swap(true, Ordering::AcqRel) {
+                    waker();
+                }
+            }) as Waker
+        });
         Self {
-            inner: Arc::new(Mutex::new(QueueInner::default())),
-            wake_pending: Arc::new(AtomicBool::new(false)),
-            waker,
+            rpc_events: Arc::new(Mutex::new(Vec::new())),
+            wake_pending,
+            wake,
         }
     }
 
     pub fn push_event(&self, event: BridgeEvent) {
-        {
-            let mut inner = self.inner.lock().expect("bridge queue lock poisoned");
-            inner.rpc_events.push_back(event);
-        }
-        self.wake();
-    }
-
-    pub fn push_stream(&self, envelope: StreamEnvelope) {
-        {
-            let mut inner = self.inner.lock().expect("bridge queue lock poisoned");
-            inner.stream_events.push_back(envelope);
-        }
-        self.wake();
-    }
-
-    pub fn drain(&self) -> Vec<BridgeEvent> {
-        let mut inner = self.inner.lock().expect("bridge queue lock poisoned");
-        self.wake_pending.store(false, Ordering::Release);
-        let total = inner.rpc_events.len() + inner.stream_events.len();
-        if total == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(total);
-        out.extend(inner.rpc_events.drain(..));
-        out.extend(inner.stream_events.drain(..).map(BridgeEvent::Stream));
-        out
-    }
-
-    fn wake(&self) {
-        if let Some(waker) = &self.waker
-            && !self.wake_pending.swap(true, Ordering::AcqRel)
-        {
-            waker();
+        self.rpc_events.lock().expect("bridge queue lock poisoned").push(event);
+        if let Some(wake) = &self.wake {
+            wake();
         }
     }
 }
@@ -312,16 +284,17 @@ macro_rules! rpc_methods {
 pub struct Bridge {
     runtime: Option<Runtime>,
     server: Arc<app::EmbeddedServer>,
-    pump: Mutex<Option<JoinHandle<()>>>,
+    stream: Mutex<mpsc::Receiver<StreamEnvelope>>,
     queue: BridgeQueue,
     decode_permits: Arc<Semaphore>,
+    persistence: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutting_down: AtomicBool,
     next_request_id: AtomicU64,
 }
 
 impl Bridge {
     pub fn start(interactive_ui: bool, waker: Option<Waker>) -> Result<Self, String> {
-        Self::start_with(waker, || app::EmbeddedServer::start(interactive_ui))
+        Self::start_with(None, interactive_ui, waker)
     }
 
     #[cfg(test)]
@@ -330,33 +303,33 @@ impl Bridge {
         interactive_ui: bool,
         waker: Option<Waker>,
     ) -> Result<Self, String> {
-        Self::start_with(waker, || app::EmbeddedServer::start_in(home, interactive_ui))
+        Self::start_with(Some(home), interactive_ui, waker)
     }
 
     fn start_with(
+        home: Option<&std::path::Path>,
+        interactive_ui: bool,
         waker: Option<Waker>,
-        init_server: impl FnOnce() -> Result<app::EmbeddedServer, String>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        let mut server = {
-            // Required so MCP initialization inside EmbeddedServer::start sees an active reactor.
-            let _enter = runtime.enter();
-            init_server()?
-        };
-        let events = server.take_events();
-        let server = Arc::new(server);
         let queue = BridgeQueue::new(waker);
-        let pump = events.map(|rx| spawn_event_pump(&runtime, rx, queue.clone()));
+        let mut server = {
+            // MCP initialization requires an active reactor.
+            let _enter = runtime.enter();
+            app::EmbeddedServer::start_with_wake(home, interactive_ui, queue.wake.clone())?
+        };
+        let stream = server.take_events().expect("fresh embedded server owns its stream");
         Ok(Self {
             runtime: Some(runtime),
-            server,
-            pump: Mutex::new(pump),
+            server: Arc::new(server),
+            stream: Mutex::new(stream),
             queue,
             decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES)),
+            persistence: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             next_request_id: AtomicU64::new(1),
         })
@@ -366,8 +339,20 @@ impl Bridge {
         &self.queue
     }
 
+    #[cfg(test)]
     pub fn poll(&self) -> Vec<BridgeEvent> {
-        self.queue.drain()
+        self.poll_rpc().into_iter().chain(self.poll_stream()).collect()
+    }
+
+    pub(crate) fn poll_rpc(&self) -> Vec<BridgeEvent> {
+        self.queue.wake_pending.swap(false, Ordering::AcqRel);
+        std::mem::take(&mut *self.queue.rpc_events.lock().expect("bridge queue lock poisoned"))
+    }
+
+    pub(crate) fn poll_stream(&self) -> impl Iterator<Item = BridgeEvent> + '_ {
+        let mut stream = self.stream.lock().expect("bridge stream lock poisoned");
+        // Leave concurrent arrivals to the next frame so a hot producer cannot starve the UI.
+        (0..stream.len()).map_while(move |_| stream.try_recv().ok().map(BridgeEvent::Stream))
     }
 
     pub fn next_request_id(&self) -> u64 {
@@ -399,21 +384,27 @@ impl Bridge {
         });
     }
 
-    fn spawn_fire_and_forget<F, Fut>(&self, task: F)
+    // Link operations before spawning. Acquiring a lock inside each task would order them
+    // by runtime scheduling, allowing an older save to undo a newer save or removal.
+    fn persist_in_order<F, Fut>(&self, task: F)
     where
-        F: FnOnce(Arc<app::EmbeddedServer>) -> Fut + Send + 'static,
+        F: FnOnce(Arc<app::EmbeddedServer>, BridgeQueue) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        let mut tail = self.persistence.lock().expect("persistence lock poisoned");
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
+        let Some(runtime) = &self.runtime else { return };
         let server = Arc::clone(&self.server);
-        runtime.spawn(async move {
-            task(server).await;
-        });
+        let queue = self.queue.clone();
+        let previous = tail.take();
+        *tail = Some(runtime.spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            task(server, queue).await;
+        }));
     }
 
     #[must_use]
@@ -435,36 +426,53 @@ impl Bridge {
         });
     }
 
+    pub fn read_instructions(&self, workspace_root: Option<String>) {
+        self.persist_in_order(move |s, queue| async move {
+            let result = s.read_instructions(workspace_root.clone()).await;
+            queue.push_event(BridgeEvent::InstructionsRead { workspace_root, result });
+        });
+    }
+
+    pub fn save_instructions(&self, workspace_root: Option<String>, content: String, seq: u64) {
+        self.persist_in_order(move |s, queue| async move {
+            let result = s.save_instructions(workspace_root.clone(), content).await;
+            queue.push_event(BridgeEvent::InstructionsSaved { workspace_root, seq, result });
+        });
+    }
+
     pub fn read_draft(&self, session_key: String) {
-        self.spawn_rpc(move |s| async move {
+        self.persist_in_order(move |s, queue| async move {
             let result = s.read_draft(session_key.clone()).await;
-            BridgeEvent::DraftRead { session_key, result }
+            queue.push_event(BridgeEvent::DraftRead { session_key, result });
         });
     }
 
     pub fn save_draft(&self, session_key: String, seq: u64, draft_json: Value) {
-        self.spawn_rpc(move |s| async move {
+        self.persist_in_order(move |s, queue| async move {
             let ok = s.save_draft(session_key.clone(), draft_json).await.is_ok();
-            BridgeEvent::DraftSaved { session_key, seq, ok }
+            queue.push_event(BridgeEvent::DraftSaved { session_key, seq, ok });
         });
     }
 
     pub fn remove_drafts(&self, session_keys: Vec<String>) {
-        self.spawn_fire_and_forget(move |s| async move {
+        self.persist_in_order(move |s, _| async move {
             let _ = s.remove_drafts(session_keys).await;
         });
     }
 
     pub fn save_prefs(&self, prefs_json: Value) {
-        self.spawn_fire_and_forget(move |s| async move {
+        self.persist_in_order(move |s, _| async move {
             let _ = s.save_prefs(prefs_json).await;
         });
     }
 
     pub fn trim_memory(&self, aggressive: bool) {
-        self.spawn_fire_and_forget(move |s| async move {
-            s.trim_memory(aggressive).await;
-        });
+        if let Some(runtime) = &self.runtime
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            let server = Arc::clone(&self.server);
+            runtime.spawn(async move { server.trim_memory(aggressive).await });
+        }
     }
 
     rpc_methods! {
@@ -496,11 +504,9 @@ impl Bridge {
         discover_models(provider_id: String, api_protocol: ProviderApiProtocol, base_url: String, api_key: Option<String>, seq: u64) -> ModelsDiscovered { provider_id, seq } => |s| s.discover_models(&provider_id, api_protocol, &base_url, api_key.as_deref());
         mcp_list(workspace_root: Option<String>) -> McpListed { workspace_root } => |s| s.mcp_list(workspace_root.clone());
         mcp_save(workspace_root: Option<String>, server: McpServerInput) where { server_id = server.server_id.clone() } -> McpSaved { workspace_root, server_id } => |s| s.mcp_save(workspace_root.clone(), server);
-        mcp_remove(workspace_root: Option<String>, server_id: String) -> McpRemoved { workspace_root } => |s| s.mcp_remove(workspace_root.clone(), &server_id);
+        mcp_remove(workspace_root: Option<String>, server_id: String) -> McpRemoved { workspace_root, server_id } => |s| s.mcp_remove(workspace_root.clone(), &server_id);
         mcp_reconnect(workspace_root: Option<String>, server_id: String) -> McpReconnected { workspace_root, server_id } => |s| s.mcp_reconnect(workspace_root.clone(), &server_id);
         list_skills(workspace_root: String, refresh: bool) -> SkillsListed { workspace_root } => |s| s.list_skills(workspace_root.clone(), refresh);
-        read_instructions(workspace_root: Option<String>) -> InstructionsRead { workspace_root } => |s| s.read_instructions(workspace_root.clone());
-        save_instructions(workspace_root: Option<String>, content: String, seq: u64) -> InstructionsSaved { workspace_root, seq } => |s| s.save_instructions(workspace_root.clone(), content);
         read_text_file(cwd: String, path: String) -> TextFileRead { cwd, path } => |s| s.read_text_file(cwd.clone(), path.clone());
     }
 
@@ -616,13 +622,20 @@ impl Bridge {
         }
         if let Some(runtime) = &self.runtime {
             let server = Arc::clone(&self.server);
-            let _ = runtime.block_on(async move {
-                tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown()).await
+            let persistence = self.persistence.lock().expect("persistence lock poisoned").take();
+            let result = runtime.block_on(async move {
+                let finish = async {
+                    if let Some(tail) = persistence {
+                        let _ = tail.await;
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    tokio::join!(finish, server.shutdown())
+                })
+                .await
             });
-            let pump = self.pump.lock().expect("bridge pump lock poisoned").take();
-            if let Some(handle) = pump {
-                handle.abort();
-                let _ = runtime.block_on(handle);
+            if result.is_err() {
+                tracing::warn!("timed out waiting for desktop persistence and shutdown");
             }
         }
     }
@@ -635,16 +648,4 @@ impl Drop for Bridge {
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
         }
     }
-}
-
-fn spawn_event_pump(
-    runtime: &Runtime,
-    mut rx: mpsc::Receiver<StreamEnvelope>,
-    queue: BridgeQueue,
-) -> JoinHandle<()> {
-    runtime.spawn(async move {
-        while let Some(envelope) = rx.recv().await {
-            queue.push_stream(envelope);
-        }
-    })
 }

@@ -86,9 +86,9 @@ impl ConversationView {
         Ok(self.projector.snapshot(&self.summary))
     }
 
-    pub(super) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
+    pub(super) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<bool, SessionError> {
         if self.projector_error.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         self.projector.apply_committed_entry(entry)
     }
@@ -170,13 +170,17 @@ impl SessionActor {
         if let Some(summary) = summary {
             self.view.sync_summary(summary);
         }
-        if let Err(error) = self.view.apply_committed_entry(entry) {
-            tracing::error!(
-                thread_id = %self.thread_id,
-                %error,
-                "failed to project committed ledger entry"
-            );
-            self.view.set_projector_error(error.to_string());
+        match self.view.apply_committed_entry(entry) {
+            Ok(true) => self.publish_changed(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(
+                    thread_id = %self.thread_id,
+                    %error,
+                    "failed to project committed ledger entry"
+                );
+                self.view.set_projector_error(error.to_string());
+            }
         }
     }
 

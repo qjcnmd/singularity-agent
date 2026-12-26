@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use protocol::{
@@ -10,10 +9,9 @@ use protocol::{
     StreamEnvelope, StreamEvent, ThreadHistory, ThreadSummary, ThreadTurn, TodoItem, TodoStatus, ToolResult,
     ToolStatus, TurnErrorDetail, TurnEvent, TurnEventEnvelope, TurnStatus, Workspace,
 };
-use rune::Waker;
 use serde_json::json;
 
-use crate::bridge::{BridgeEvent, BridgeQueue};
+use crate::bridge::BridgeEvent;
 use crate::state::annotations::{DraftAnnotation, capture_text_annotation};
 use crate::state::drafts::{
     Draft, DraftStore, DraftWrite, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
@@ -910,27 +908,6 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
 
     store.new_task(Some(TEST_WORKSPACE_ROOT.into()), None);
     assert!(store.active_timeline().is_empty());
-}
-
-#[test]
-fn stream_queue_wakes_once_per_drain_and_preserves_order() {
-    let wakes = Arc::new(AtomicU64::new(0));
-    let wakes_ref = Arc::clone(&wakes);
-    let waker: Waker = Arc::new(move || {
-        wakes_ref.fetch_add(1, Ordering::Relaxed);
-    });
-    let queue = BridgeQueue::new(Some(waker));
-    queue.push_stream(StreamEnvelope { revision: 1, event: StreamEvent::Ready });
-    queue.push_stream(StreamEnvelope { revision: 2, event: StreamEvent::Ready });
-    assert_eq!(wakes.load(Ordering::Relaxed), 1);
-    let drained: Vec<_> = queue.drain();
-    assert_eq!(drained.len(), 2);
-    assert!(matches!(&drained[0], BridgeEvent::Stream(envelope) if envelope.revision == 1));
-    assert!(matches!(&drained[1], BridgeEvent::Stream(envelope) if envelope.revision == 2));
-    assert!(queue.drain().is_empty());
-    queue.push_stream(StreamEnvelope { revision: 3, event: StreamEvent::Ready });
-    assert_eq!(wakes.load(Ordering::Relaxed), 2);
-    assert_eq!(queue.drain().len(), 1);
 }
 
 #[test]

@@ -30,7 +30,7 @@ impl HistoryProjector {
         Ok(projector)
     }
 
-    pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
+    pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<bool, SessionError> {
         self.apply_entry(entry, None)
     }
 
@@ -103,7 +103,11 @@ impl HistoryProjector {
         }
     }
 
-    fn apply_entry(&mut self, entry: &SessionEntry, branch: Option<&BranchInfo>) -> Result<(), SessionError> {
+    fn apply_entry(
+        &mut self,
+        entry: &SessionEntry,
+        branch: Option<&BranchInfo>,
+    ) -> Result<bool, SessionError> {
         if entry.resets_context_usage() {
             self.latest_context = None;
         }
@@ -117,7 +121,7 @@ impl HistoryProjector {
         &mut self,
         entry: &SessionEntry,
         branch: Option<&BranchInfo>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         if let SessionEntry::Record {
             id: turn_id,
             timestamp,
@@ -135,11 +139,12 @@ impl HistoryProjector {
                 items: Vec::new(),
                 stats: Some(self.usage.clone()),
             }));
-            return Ok(());
+            return Ok(false);
         }
         let Some(turn) = self.turns.last_mut().map(Arc::make_mut) else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut todos_changed = false;
         match entry {
             SessionEntry::Message {
                 message,
@@ -202,6 +207,7 @@ impl HistoryProjector {
                         && let Some(parsed) = TodoItem::parse_list(args)
                     {
                         *todos = Some(parsed.clone());
+                        todos_changed = self.todos != parsed;
                         self.todos = parsed;
                     }
                     *result = Some(displayed);
@@ -226,7 +232,7 @@ impl HistoryProjector {
             }
             SessionEntry::Record { .. } => {}
         }
-        Ok(())
+        Ok(todos_changed)
     }
 }
 

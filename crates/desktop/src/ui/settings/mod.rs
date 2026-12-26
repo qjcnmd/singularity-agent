@@ -359,6 +359,12 @@ pub enum SettingsAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct InstructionDraft {
+    pub editor: TextEdit,
+    saved: String,
+}
+
+#[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat independent UI/persisted flags; nesting adds indirection"
@@ -391,7 +397,7 @@ pub struct SettingsUi {
     pub skill_spin_sec: f32,
     pub skill_error: Option<String>,
     pub instructions_target: Option<String>,
-    pub instructions_drafts: BTreeMap<String, TextEdit>,
+    pub instructions_drafts: BTreeMap<String, InstructionDraft>,
     pub instructions_loading: bool,
     pub instructions_error: Option<String>,
     pub nav_slider: SlidingPill,
@@ -478,7 +484,7 @@ impl SettingsUi {
             .pending
             .pending_actions
             .iter()
-            .any(|action| matches!(action, PendingAction::SaveMcp(_)));
+            .any(|action| matches!(action, PendingAction::SaveMcp(_) | PendingAction::RemoveMcp(_)));
         let cur_fs = store.backend.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
             self.last_synced_font_size = cur_fs;
@@ -493,9 +499,16 @@ impl SettingsUi {
     }
 
     pub fn ensure_instruction_draft(&mut self, key: &str, saved_content: &str) {
-        self.instructions_drafts
-            .entry(key.to_owned())
-            .or_insert_with(|| TextEdit::new(saved_content));
+        let draft = self.instructions_drafts.entry(key.to_owned()).or_insert_with(|| InstructionDraft {
+            editor: TextEdit::new(saved_content),
+            saved: saved_content.to_owned(),
+        });
+        if draft.saved != saved_content {
+            if draft.editor.text == draft.saved {
+                draft.editor = TextEdit::new(saved_content);
+            }
+            saved_content.clone_into(&mut draft.saved);
+        }
     }
 
     pub fn toggle_mcp_expanded(&mut self, server_id: &str) {

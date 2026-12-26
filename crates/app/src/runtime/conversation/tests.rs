@@ -100,7 +100,7 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
     let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
     let actor = SessionActor::new(
         thread_id.clone(),
-        StreamHub::new(tx),
+        StreamHub::new(tx, None),
         resources,
         mailbox.clone(),
         Arc::new(AtomicBool::new(true)),
@@ -460,8 +460,8 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     assert_eq!(reopened.data().summary().title.as_deref(), Some("Renamed while busy"));
 }
 
-#[test]
-fn history_projector_tracks_successful_todo_results_only() {
+#[tokio::test]
+async fn history_projector_tracks_successful_todo_results_only() {
     use agent::session::{LedgerRecord, SessionEntry};
     use model::{ContentBlock, Message, ModelToolCall};
     use protocol::{HistoryItem, ThreadSummary, TodoItem, TodoStatus};
@@ -582,4 +582,37 @@ fn history_projector_tracks_successful_todo_results_only() {
     assert!(projector.todos().is_empty(), "successful empty todo list clears the projection");
     let (cleared_todos, _) = snapshot(&projector);
     assert_eq!(cleared_todos, Some(Vec::new()));
+
+    let selection = ModelSelection {
+        provider: "local".into(),
+        model: "demo".into(),
+        reasoning: None,
+    };
+    let TestActor { mut actor, mut stream_rx, .. } = build_actor("live-todos", selection);
+    actor.apply_committed_entry(&record("turn-todo", LedgerRecord::OperationStarted), None);
+    for (id, items, changed) in [
+        ("create", expected.clone(), true),
+        ("repeat", expected, false),
+        ("clear", Vec::new(), true),
+    ] {
+        actor.apply_committed_entry(&todo_call(id, json!({ "todos": items })), None);
+        assert!(stream_rx.try_recv().is_err());
+        let entry = todo_result(id, false);
+        let SessionEntry::Message { message, .. } = &entry else {
+            unreachable!()
+        };
+        let result = agent::message::public_tool_result(message, None).expect("tool result");
+        actor.on_event(AgentEvent::TurnCommitted {
+            entry: Box::new(entry),
+            summary: None,
+            event: TurnEvent::ToolFinished { item_id: id.into(), result },
+        });
+        let mut updates = Vec::new();
+        while let Ok(frame) = stream_rx.try_recv() {
+            if let StreamEvent::SessionChanged { payload, .. } = frame.event {
+                updates.push(payload.todos);
+            }
+        }
+        assert_eq!(updates, changed.then_some(items).into_iter().collect::<Vec<_>>());
+    }
 }

@@ -287,9 +287,8 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             *expanded = (*expanded != Some(field)).then_some(field);
         }
         SettingsAction::SaveSubagents => {
-            if !app.store.pending.subagent_settings_busy
-                && let Some(bridge) = app.bridge.as_ref()
-                && let Some(draft) = app.store.ui.subagent_draft.clone()
+            if let Some(bridge) = app.bridge.as_ref()
+                && let Some(draft) = app.store.subagent_settings_to_save().cloned()
                 && app.store.begin_pending(PendingAction::SaveSubagents)
             {
                 app.store.pending.subagent_settings_busy = true;
@@ -423,7 +422,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.mcp_confirm_remove = Some(s);
         }
         SettingsAction::ConfirmRemoveMcp => {
-            if let (Some(s), Some(bridge)) = (app.settings.mcp_confirm_remove.take(), app.bridge.as_ref()) {
+            if let (Some(s), Some(bridge)) = (app.settings.mcp_confirm_remove.take(), app.bridge.as_ref())
+                && app.store.begin_pending(PendingAction::RemoveMcp(s.server_id.clone()))
+            {
                 bridge.mcp_remove(app.store.active_workspace().map(str::to_owned), s.server_id);
             }
         }
@@ -478,7 +479,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::SaveInstructions => {
             let target = app.settings.instructions_target.clone();
             let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "global".to_owned());
-            if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.text.clone())
+            if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.editor.text.clone())
                 && app.bridge.is_some()
                 && app
                     .store
@@ -566,15 +567,10 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 }
                 needs_context_refresh = true;
             }
-            crate::state::SettingsCompletion::WebSearchSaved { seq } => {
-                if let Some((pending_seq, key_hash)) = app.store.pending.web_search_saving
-                    && pending_seq == seq
-                {
-                    app.store.pending.web_search_saving = None;
-                    if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
-                        app.settings.web_search_key = TextEdit::new("");
-                        app.settings.web_search_clear_key = false;
-                    }
+            crate::state::SettingsCompletion::WebSearchSaved { key_hash } => {
+                if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
+                    app.settings.web_search_key = TextEdit::new("");
+                    app.settings.web_search_clear_key = false;
                 }
                 needs_context_refresh = true;
             }

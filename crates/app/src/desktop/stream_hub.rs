@@ -8,6 +8,7 @@ pub(crate) const LIFECYCLE_RESERVE: usize = 1024;
 pub(crate) struct StreamHub {
     state: Mutex<StreamState>,
     stream: mpsc::Sender<StreamEnvelope>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -18,10 +19,14 @@ struct StreamState {
 }
 
 impl StreamHub {
-    pub(crate) fn new(stream: mpsc::Sender<StreamEnvelope>) -> Arc<Self> {
+    pub(crate) fn new(
+        stream: mpsc::Sender<StreamEnvelope>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(StreamState::default()),
             stream,
+            wake,
         })
     }
 
@@ -116,6 +121,10 @@ impl StreamHub {
                 state.revision += 1;
                 let current = state.revision;
                 permit.send(StreamEnvelope { revision: current, event: build(value) });
+                drop(state);
+                if let Some(wake) = &self.wake {
+                    wake();
+                }
                 current
             }
             Err(mpsc::error::TrySendError::Closed(())) => state.revision,
