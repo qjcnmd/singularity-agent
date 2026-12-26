@@ -273,11 +273,13 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
     $prevHome = $env:SINGULARITY_HOME
     $prevLog = $env:SINGULARITY_LOG
     $prevRustLog = $env:RUST_LOG
+    $prevNoTray = $env:SINGULARITY_NO_TRAY
     $proc = $null
     $procStartTicks = [int64]0
 
     try {
         $env:SINGULARITY_HOME = $verifyHome
+        $env:SINGULARITY_NO_TRAY = '1'
         # Do not inherit caller log filters (e.g. SINGULARITY_LOG=off / RUST_LOG=off) that could hide WARN/ERROR or [desktop-ready].
         Remove-Item Env:SINGULARITY_LOG -ErrorAction SilentlyContinue
         Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue
@@ -383,6 +385,7 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
         if ($null -eq $prevHome) { Remove-Item Env:SINGULARITY_HOME -ErrorAction SilentlyContinue } else { $env:SINGULARITY_HOME = $prevHome }
         if ($null -eq $prevLog) { Remove-Item Env:SINGULARITY_LOG -ErrorAction SilentlyContinue } else { $env:SINGULARITY_LOG = $prevLog }
         if ($null -eq $prevRustLog) { Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue } else { $env:RUST_LOG = $prevRustLog }
+        if ($null -eq $prevNoTray) { Remove-Item Env:SINGULARITY_NO_TRAY -ErrorAction SilentlyContinue } else { $env:SINGULARITY_NO_TRAY = $prevNoTray }
         Remove-DirWithRetry $verifyRoot
     }
 }
