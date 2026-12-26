@@ -4,9 +4,9 @@ use protocol::McpConnectionState;
 use rune::{Key, KeyEvent, Tx, Waker, WindowEvent};
 
 use crate::bridge::Bridge;
+use crate::state::LoadStatus;
 use crate::state::prefs::{SCROLL_ANCHOR_ID, ViewportAnchor};
 use crate::state::timeline::TimelineItem;
-use crate::state::{LoadStatus, ToastKind};
 
 use super::DesktopApp;
 use super::dispatch;
@@ -140,7 +140,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     }
     for url in std::mem::take(&mut app.pending_open_urls) {
         if let Err(err) = tx.open_url(&url) {
-            app.store.push_toast(ToastKind::Error, format!("无法打开链接：{err}"));
+            app.store.push_toast(format!("无法打开链接：{err}"));
             changed = true;
         }
     }
@@ -234,7 +234,6 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     app.right_rail.copied_key.arm_if_unset(clock_sec, 1.2);
     app.annotations.copied_selection.arm_if_unset(clock_sec, 1.2);
     app.annotations.flash_annotation_id.arm_if_unset(clock_sec, 1.5);
-    app.settings.web_search_saved.arm_if_unset(clock_sec, 2.4);
 
     let file_panel_open = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
     app.sidebar.sync_session_slider_from_store(&app.store);
@@ -277,7 +276,6 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     changed |= app.file_panel.clear_expired(clock_sec);
     changed |= app.right_rail.clear_expired(clock_sec);
     changed |= app.annotations.clear_expired(clock_sec);
-    changed |= app.settings.clear_expired(clock_sec);
 
     if app.search_due.is_some_and(|due| clock_sec >= due) {
         app.search_due = None;

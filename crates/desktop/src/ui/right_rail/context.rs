@@ -45,8 +45,7 @@ pub(super) fn run_section<S: 'static>(
     let can_compact = store.model_available()
         && session.is_some_and(|s| !s.facts.is_empty())
         && phase == SessionPhase::Idle
-        && !compacting
-        && !ui.compact_done;
+        && !compacting;
     let pct_color = match tone {
         ContextUsageTone::Warning => tokens.panel_warn,
         ContextUsageTone::Danger => tokens.danger,
@@ -58,8 +57,6 @@ pub(super) fn run_section<S: 'static>(
         ("重试", false, true)
     } else if ui.compact_confirming {
         ("确认", true, false)
-    } else if ui.compact_done {
-        ("已压缩", false, false)
     } else {
         ("压缩", false, false)
     };
@@ -95,7 +92,6 @@ pub(super) fn run_section<S: 'static>(
                 confirm: btn_cfm,
                 error: btn_err,
                 disabled: btn_disabled,
-                done: ui.compact_done,
                 busy: compacting,
             },
             ui.time_sec,
@@ -183,7 +179,7 @@ pub(super) fn context_drawer<S: 'static>(
         ));
     }
     let Some(SessionContext::Loaded(modules)) = context else {
-        return out.child(lbl("读取中…", 11.5, 400.0, 16.0, tokens.ink_faint));
+        return out;
     };
     let enabled: Vec<&ContextModule> = modules.iter().filter(|m| m.enabled).collect();
     if enabled.is_empty() {

@@ -2,7 +2,7 @@ use protocol::ProviderApiProtocol;
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
 use rune_kit::{Kit, TextInput};
 
-use crate::icons::{CIRCLE_CHECK, MINUS, PLUS, lucide};
+use crate::icons::{MINUS, PLUS, lucide};
 use crate::state::prefs::{
     AccentId, MESSAGE_FONT_SIZE_MAX, MESSAGE_FONT_SIZE_MIN, ModelPickerStyle, ThemeMode,
 };
@@ -436,18 +436,8 @@ fn web_search_section_view<S: 'static>(
     if let Some(err) = store.action_errors.get(ORIGIN_WEB_SEARCH) {
         form = form.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
-    let mut saved_el = row().gap(6.0).center_y();
-    if ui.web_search_saved.is_set() {
-        saved_el = saved_el.child(lucide(&CIRCLE_CHECK, 14.0, tokens.positive)).child(lbl(
-            "已保存",
-            12.5,
-            400.0,
-            16.0,
-            tokens.positive,
-        ));
-    }
     let save_act = on_action.clone();
-    form = form.child(row().w_full().center_y().child(saved_el).child(el().grow(1.0)).child(primary_button(
+    form = form.child(row().w_full().center_y().child(el().grow(1.0)).child(primary_button(
         if busy { "保存中…" } else { "保存配置" },
         busy || unreadable,
         tokens,

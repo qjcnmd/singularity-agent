@@ -211,8 +211,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     if let Some(session) = app.store.sync.session.as_mut()
         && std::mem::take(&mut session.compaction_committed)
     {
-        app.right_rail.compact_done = true;
-        app.right_rail.compact_done_timer = 1.4;
         app.right_rail.compact_confirming = false;
     }
     sync_dialog(

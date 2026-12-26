@@ -4,7 +4,7 @@ use protocol::{McpServerInput, McpTransportConfig, ModelConfigurationInput, Prov
 use rune::TextEdit;
 
 use crate::state::PendingAction;
-use crate::state::models::parse_capacity;
+use crate::state::models::{capacity_configuration_error, parse_capacity};
 use crate::state::workspace::{normalize_path, workspace_doc_key, workspace_key};
 
 use super::DesktopApp;
@@ -182,14 +182,8 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 }
                 let max_ctx = parse_capacity(&m_form.context_text.text);
                 let max_out = parse_capacity(&m_form.output_text.text);
-                if max_ctx.is_none() || max_out.is_none() {
-                    m_form.error = Some("请填写有效的上下文窗口与最大输出（例如 200K / 16K）。".to_owned());
-                    return;
-                }
-                if let (Some(c), Some(o)) = (max_ctx, max_out)
-                    && o >= c
-                {
-                    m_form.error = Some("最大输出须小于上下文窗口。".to_owned());
+                if let Some(err) = capacity_configuration_error(max_ctx, max_out) {
+                    m_form.error = Some(err.to_owned());
                     return;
                 }
                 let cfg = ModelConfigurationInput {
@@ -399,6 +393,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.mcp_editor = None;
         }
         SettingsAction::RequestRemoveMcp(s) => {
+            app.settings.mcp_error = None;
             app.settings.sub_dialog_enter.restart();
             app.settings.mcp_confirm_remove = Some(s);
         }
@@ -443,7 +438,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::SelectInstructionsTarget(target) => {
             app.settings.instructions_save_seq = None;
-            app.settings.instructions_saved = false;
             app.settings.instructions_error = None;
             app.settings.instructions_target = target.clone();
             app.settings.instructions_enter.restart();
@@ -464,8 +458,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             {
                 let seq = app.store.begin_save_instructions(target.as_deref());
                 app.settings.instructions_save_seq = Some(seq);
-                app.settings.instructions_saved = false;
-                app.settings.instructions_saved_timer = 0.0;
                 if let Some(bridge) = app.bridge.as_ref() {
                     bridge.save_instructions(target, content, seq);
                 }
@@ -551,7 +543,6 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                     && pending_seq == seq
                 {
                     app.settings.web_search_saving = None;
-                    app.settings.web_search_saved.set_pending(());
                     if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
                         app.settings.web_search_key = TextEdit::new("");
                         app.settings.web_search_clear_key = false;
@@ -563,9 +554,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 let matches_editor =
                     app.settings.mcp_editor.as_ref().is_some_and(|e| e.server_id.text.trim() == server_id);
                 if let Some(err) = error {
-                    if matches_editor {
-                        app.settings.mcp_error = Some(err);
-                    }
+                    app.settings.mcp_error = Some(err);
                 } else {
                     if matches_editor {
                         app.settings.mcp_editor = None;
@@ -578,13 +567,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 let succeeded = error.is_none();
                 if app.settings.instructions_save_seq == Some(seq) && target_key == current_inst_key {
                     app.settings.instructions_save_seq = None;
-                    if let Some(err) = error {
-                        app.settings.instructions_error = Some(err);
-                    } else {
-                        app.settings.instructions_error = None;
-                        app.settings.instructions_saved = true;
-                        app.settings.instructions_saved_timer = 2.4;
-                    }
+                    app.settings.instructions_error = error;
                 }
                 if succeeded {
                     needs_context_refresh = true;

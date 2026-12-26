@@ -7,7 +7,7 @@ use protocol::{ContextGroup, SessionPhase, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
-use crate::icons::{compact_tick_icon, loader_circle};
+use crate::icons::loader_circle;
 use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::sync::selected_session_phase;
@@ -76,14 +76,11 @@ pub struct RightRailUi {
     pub context_open: bool,
     pub active_context_group: Option<ContextGroup>,
     pub compact_confirming: bool,
-    pub compact_done: bool,
-    pub compact_done_timer: f32,
     pub changes_open: bool,
     pub todo_open: bool,
     pub todo_pill: super::motion::SlidingPill,
     pub todo_auto_fold_at: Option<f64>,
     pub last_todos_all_done: bool,
-    pub done_tag_enter: EnterAnim,
     todo_checks: Vec<Option<EnterAnim>>,
     pub copied_key: TimedFlag<String>,
     pub expanded_bg_tasks: BTreeSet<String>,
@@ -98,14 +95,11 @@ impl Default for RightRailUi {
             context_open: false,
             active_context_group: None,
             compact_confirming: false,
-            compact_done: false,
-            compact_done_timer: 0.0,
             changes_open: false,
             todo_open: true,
             todo_pill: super::motion::SlidingPill::new(0.30),
             todo_auto_fold_at: None,
             last_todos_all_done: false,
-            done_tag_enter: EnterAnim::settled(super::motion::DUR_FADE),
             todo_checks: Vec::new(),
             copied_key: TimedFlag::default(),
             expanded_bg_tasks: BTreeSet::new(),
@@ -152,13 +146,6 @@ impl RightRailUi {
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
         let mut active = false;
-        if self.compact_done_timer > 0.0 {
-            self.compact_done_timer = (self.compact_done_timer - dt).max(0.0);
-            if self.compact_done_timer == 0.0 {
-                self.compact_done = false;
-            }
-            active = true;
-        }
         if !self.is_visible() {
             self.todo_checks.clear();
             return active;
@@ -173,7 +160,6 @@ impl RightRailUi {
             self.compact_confirming = false;
         }
         active |= self.todo_pill.tick_with_reduced(f64::from(dt), rm);
-        active |= self.done_tag_enter.tick_with_reduced(f64::from(dt), rm);
         let todos = &store.timeline_summary().todos;
         let previous_len = self.todo_checks.len();
         self.todo_checks.resize(todos.len(), None);
@@ -203,10 +189,6 @@ impl RightRailUi {
         } else if previous_len == 0 {
             self.todo_open = false;
             self.todo_auto_fold_at = None;
-            self.done_tag_enter.snap_settled();
-        } else if !self.last_todos_all_done && !rm {
-            self.done_tag_enter.restart();
-            active = true;
         }
         self.last_todos_all_done = all_done;
         let todos_moving = !rm
@@ -247,7 +229,6 @@ impl RightRailUi {
         self.last_todos_all_done = false;
         self.active_context_group = None;
         self.compact_confirming = false;
-        self.compact_done = false;
     }
 
     pub fn toggle_context_group(&mut self, group: ContextGroup) {
@@ -405,13 +386,7 @@ pub fn right_rail_view<S: 'static>(
         .min_w(0.0)
         .child(body.scroll(ScrollSpec { stick_bottom: false }).max_h(scroll_max_h));
     if !metrics.is_empty() {
-        let mut r = row()
-            .w_full()
-            .px(12.0)
-            .pt(8.0)
-            .pb(10.0)
-            .gap(8.0)
-            .help("平均首 token 时间 · 平均输出速度 · 会话总用量 · 缓存命中率");
+        let mut r = row().w_full().px(12.0).pt(8.0).pb(10.0).gap(8.0);
         for item in metrics {
             r = r.child(
                 col()
@@ -447,7 +422,6 @@ pub(super) struct CapsuleButtonState {
     pub(super) confirm: bool,
     pub(super) error: bool,
     pub(super) disabled: bool,
-    pub(super) done: bool,
     pub(super) busy: bool,
 }
 
@@ -459,7 +433,7 @@ pub(super) fn capsule_button<S: 'static>(
     spin_sec: f32,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let CapsuleButtonState { confirm, error, disabled, done, busy } = state;
+    let CapsuleButtonState { confirm, error, disabled, busy } = state;
     let (bg, fg, rim) = if confirm {
         (tokens.accent, tokens.ink_on_accent, tokens.accent)
     } else if error {
@@ -485,8 +459,6 @@ pub(super) fn capsule_button<S: 'static>(
         content = content.child(
             el().rotate((spin_sec / 0.75) * std::f32::consts::TAU).child(loader_circle(11.0, fg, 2.0)),
         );
-    } else if done {
-        content = content.child(compact_tick_icon(11.0, tokens.positive));
     }
     let btn = el()
         .key(key)
@@ -501,7 +473,7 @@ pub(super) fn capsule_button<S: 'static>(
         .center()
         .child(content.child(lbl(label_text, 11.0, 500.0, 11.0, fg)));
     if disabled {
-        btn.opacity(if busy || done { 0.92 } else { 0.55 })
+        btn.opacity(if busy { 0.92 } else { 0.55 })
     } else {
         btn.cursor(Cursor::Pointer).hover_fill(hover).press_scale(0.96).on_press(on_press)
     }

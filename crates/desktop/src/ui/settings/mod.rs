@@ -21,8 +21,8 @@ use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 use super::motion::{
-    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, TimedFlag, apply_modal_enter,
-    apply_slide_y_enter, clamp_dt, fast_anim, next_expiry_delay,
+    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, apply_modal_enter, apply_slide_y_enter,
+    clamp_dt, fast_anim, next_expiry_delay,
 };
 use super::primitives::toggle_set;
 pub(crate) use super::primitives::{hline, lbl};
@@ -362,7 +362,6 @@ pub struct SettingsUi {
     pub web_search_url: TextEdit,
     pub web_search_key: TextEdit,
     pub web_search_clear_key: bool,
-    pub web_search_saved: TimedFlag<()>,
     pub provider_editor: Option<ProviderFormState>,
     pub provider_confirm_remove: Option<RedactedProvider>,
     pub model_editor: Option<ModelFormState>,
@@ -387,8 +386,6 @@ pub struct SettingsUi {
     pub instructions_drafts: BTreeMap<String, TextEdit>,
     pub instructions_loading: bool,
     pub instructions_save_seq: Option<u64>,
-    pub instructions_saved: bool,
-    pub instructions_saved_timer: f64,
     pub instructions_error: Option<String>,
     pub nav_slider: SlidingPill,
     pub modal_enter: EnterAnim,
@@ -407,7 +404,6 @@ impl Default for SettingsUi {
             web_search_url: TextEdit::new(""),
             web_search_key: TextEdit::new(""),
             web_search_clear_key: false,
-            web_search_saved: TimedFlag::default(),
             provider_editor: None,
             provider_confirm_remove: None,
             model_editor: None,
@@ -432,8 +428,6 @@ impl Default for SettingsUi {
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
             instructions_save_seq: None,
-            instructions_saved: false,
-            instructions_saved_timer: 0.0,
             instructions_error: None,
             nav_slider: SlidingPill::new(DUR_SMOOTH),
             modal_enter: EnterAnim::settled(DUR_SPRING),
@@ -464,13 +458,6 @@ impl SettingsUi {
         active |= self.skill_detail_enter.tick_with_reduced(dt, rm);
         active |= self.instructions_enter.tick_with_reduced(dt, rm);
         active |= self.sub_dialog_enter.tick_with_reduced(dt, rm);
-        if self.instructions_saved_timer > 0.0 {
-            self.instructions_saved_timer = (self.instructions_saved_timer - clamp_dt(dt)).max(0.0);
-            if self.instructions_saved_timer == 0.0 {
-                self.instructions_saved = false;
-            }
-            active = true;
-        }
         if self.skill_loading && !rm {
             self.skill_spin_sec = (self.skill_spin_sec + clamp_dt(dt) as f32) % 0.8;
             active = true;
@@ -480,18 +467,8 @@ impl SettingsUi {
         active
     }
 
-    pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
-        self.web_search_saved.clear_expired(clock_sec)
-    }
-
     pub fn next_timer_delay(&self, clock_sec: f64) -> Option<std::time::Duration> {
-        [
-            self.web_search_saved.remaining(clock_sec),
-            next_expiry_delay(&[self.mcp_poll_next_at], clock_sec),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        next_expiry_delay(&[self.mcp_poll_next_at], clock_sec)
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {

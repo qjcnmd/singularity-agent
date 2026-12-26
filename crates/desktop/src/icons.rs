@@ -50,12 +50,6 @@ lucide_icon!(
     r#"<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>"#
 );
 lucide_icon!(
-    CIRCLE_CHECK,
-    circle_check,
-    "circle-check",
-    r#"<circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/>"#
-);
-lucide_icon!(
     COPY,
     copy,
     "copy",
@@ -197,16 +191,6 @@ pub const STEP_CHECK: Icon = Icon::svg(
     r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="8" cy="8" r="6.25" stroke-width="1.45"/><path d="M5.1 8.2l2 2 3.8-4.2" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
 
-pub const COMPACT_TICK: Icon = Icon::svg(
-    "compact-tick",
-    r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 8.4l3.1 3.1 6.2-6.9"/></svg>"#,
-);
-
-pub const TODO_CHECK: Icon = Icon::svg(
-    "todo-check",
-    r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.5l3.1 3 6.5-6.9"/></svg>"#,
-);
-
 pub const STOP_SQUARE: Icon = Icon::svg(
     "stop-square",
     r#"<svg viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="2.5"/></svg>"#,
@@ -230,16 +214,6 @@ pub const RUST_GEAR_ICON: Icon = Icon::svg(
 #[inline]
 pub fn step_check_icon(size: f32, color: Color) -> El {
     icon(&STEP_CHECK, size).color(color)
-}
-
-#[inline]
-pub fn compact_tick_icon(size: f32, color: Color) -> El {
-    icon(&COMPACT_TICK, size).color(color)
-}
-
-#[inline]
-pub fn todo_check_icon(size: f32, color: Color) -> El {
-    icon(&TODO_CHECK, size).color(color)
 }
 
 #[inline]

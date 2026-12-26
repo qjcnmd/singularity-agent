@@ -1,7 +1,7 @@
 use rune::{Color, Cursor, El, Key, SurfaceFit, TextStyle, col, el, row, text, text_input};
 
 use crate::icons;
-use crate::state::{LoadStatus, ToastKind};
+use crate::state::LoadStatus;
 use crate::theme::{
     RADIUS_LG, RADIUS_MD, RADIUS_XL, TITLEBAR_HEIGHT, ThemeTokens, apply_shadows, color_mix_srgb,
 };
@@ -211,14 +211,9 @@ pub(super) fn status_banner_and_toasts(app: &DesktopApp, tokens: &ThemeTokens) -
         );
     }
     let mut toast_items = Vec::new();
+    let (bg, fg, border) =
+        (Color::srgba_u8(196, 41, 31, 240), Color::WHITE, Color::srgba_u8(196, 41, 31, 240));
     for toast in app.store.toasts.iter().rev().take(3) {
-        let (bg, fg, border) = match toast.kind {
-            ToastKind::Error => {
-                (Color::srgba_u8(196, 41, 31, 240), Color::WHITE, Color::srgba_u8(196, 41, 31, 240))
-            }
-            ToastKind::Success => (tokens.canvas, tokens.ink, tokens.line_strong),
-            ToastKind::Info => (tokens.canvas, tokens.ink_soft, tokens.line),
-        };
         let tid = toast.id;
         let card = row()
             .key(format!("toast-{tid}"))

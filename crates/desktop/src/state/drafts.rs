@@ -142,8 +142,6 @@ impl DraftStore {
         }
     }
 
-    /// Releases clean, already-persisted inactive drafts from RAM back to `persisted_keys`
-    /// so they are reloaded on demand when the user switches back to that session.
     pub fn evict_clean_inactive(&mut self, active_key: Option<&str>) -> usize {
         self.attachment_targets.retain(|key| Arc::strong_count(key) > 1);
         let before = self.entries.len();

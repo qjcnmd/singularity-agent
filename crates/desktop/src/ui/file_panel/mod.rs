@@ -58,7 +58,6 @@ pub struct FilePanelUi {
     pub resize_start_width: f32,
     pub loading_tabs: BTreeSet<String>,
     pub tab_errors: BTreeMap<String, String>,
-    pub action_errors: BTreeMap<String, String>,
     pub copied_key: TimedFlag<String>,
     drawer: DrawerTween,
 }
@@ -71,7 +70,6 @@ impl Default for FilePanelUi {
             resize_start_width: 0.0,
             loading_tabs: BTreeSet::new(),
             tab_errors: BTreeMap::new(),
-            action_errors: BTreeMap::new(),
             copied_key: TimedFlag::default(),
             drawer: DrawerTween::new(DUR_DRAWER, 0.0),
         }
@@ -98,7 +96,6 @@ impl FilePanelUi {
         self.markdown_source_tabs.retain(|id| open_ids.contains(id));
         self.loading_tabs.retain(|id| open_ids.contains(id));
         self.tab_errors.retain(|id, _| open_ids.contains(id));
-        self.action_errors.retain(|id, _| open_ids.contains(id));
     }
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
         self.copied_key.clear_expired(clock_sec)
@@ -170,17 +167,8 @@ pub fn file_panel_view<S: 'static>(
         return el().key("file-panel-empty");
     };
     let mut body = col().w_full().min_w(0.0);
-    if let Some(err) = ui.action_errors.get(active.id()) {
-        body = body
-            .child(
-                col().w_full().min_w(0.0).px(16.0).py(6.0).child(
-                    lbl(err, 12.0, 400.0, 16.0, tokens.danger_ink).w_full().min_w(0.0).wrap_anywhere(),
-                ),
-            )
-            .child(hline(tokens.line));
-    }
     let content = if ui.loading_tabs.contains(active.id()) {
-        el().px(16.0).py(16.0).child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint))
+        el()
     } else if let Some(err) = ui.tab_errors.get(active.id()) {
         let (tid, act) = (active.id().to_owned(), on_action.clone());
         inline_error_retry_row(err, 12.0, 16.0, false, "重试", tokens, move |s: &mut S| {
@@ -191,7 +179,7 @@ pub fn file_panel_view<S: 'static>(
     } else {
         match active {
             FileTab::Changes { cwd, .. } => match store.workspace_changes.latest_changed_files(cwd) {
-                None => el().px(16.0).py(16.0).child(lbl("读取中…", 12.0, 400.0, 16.0, tokens.ink_faint)),
+                None => el(),
                 Some(files) => changed_files_body(cwd, files, store, tokens, syn_theme, on_action.clone()),
             },
             FileTab::File { id, path, cwd, .. } => match find_open_document(store, cwd, path) {
@@ -210,13 +198,7 @@ pub fn file_panel_view<S: 'static>(
                     (id, path, doc.content.as_str(), tokens.dark, tokens.accent_id),
                     || el().w_full().pt(4.0).pb(24.0).child(code_view(&doc.content, path, tokens, syn_theme)),
                 ),
-                None => el().px(16.0).py(16.0).child(lbl(
-                    "尚未加载文件内容。",
-                    12.0,
-                    400.0,
-                    16.0,
-                    tokens.ink_faint,
-                )),
+                None => el(),
             },
         }
     };
@@ -566,14 +548,6 @@ pub(super) fn changed_files_body<S: 'static>(
                     .px(16.0)
                     .py(10.0),
                 );
-            } else {
-                card = card.child(el().px(16.0).py(10.0).child(lbl(
-                    "加载差异中…",
-                    12.0,
-                    400.0,
-                    16.0,
-                    tokens.ink_faint,
-                )));
             }
         }
         list = list.child(card);

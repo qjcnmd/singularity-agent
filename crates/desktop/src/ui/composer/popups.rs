@@ -64,20 +64,7 @@ pub(super) fn build_candidate_popup<S: 'static>(
                 return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
             }
             if skills_loading {
-                let shell = col()
-                    .w_full()
-                    .padding(5.0)
-                    .radius(RADIUS_PANEL)
-                    .fill(tokens.raised)
-                    .border(1.0, tokens.line_strong)
-                    .child(el().px(10.0).py(6.0).child(lbl(
-                        "正在读取 Skills…",
-                        12.5,
-                        400.0,
-                        18.0,
-                        tokens.ink_faint,
-                    )));
-                return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
+                return None;
             }
             let owned;
             let cat = if !explicit_skills.is_empty() {
