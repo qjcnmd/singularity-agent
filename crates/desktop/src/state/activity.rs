@@ -2,7 +2,7 @@ use protocol::{BackgroundTaskState, HistoryItem, ToolResult, ToolStatus, TurnSta
 use serde_json::Value;
 
 use crate::state::copy::{COMPACTION_RUNNING, COMPACTION_UNFINISHED, SESSION_FAILED_LABEL};
-use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus};
+use crate::state::timeline::{ActivityRow, ActivityRowItem};
 use crate::state::tool_catalog::{ToolActivityCategory, get_tool_spec, tool_tracks_live_tasks};
 
 pub fn plain_command_output(raw: &str) -> String {
@@ -175,19 +175,11 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
     let mut turn_failed = false;
     let mut has_interrupted = false;
     let mut has_completed = false;
-    let mut terminal_text: Option<&str> = None;
 
     for row in rows {
         match &row.item {
             ActivityRowItem::Typing(_) => has_typing = true,
-            ActivityRowItem::Terminal { status, text, .. } => {
-                if *status == TerminalStatus::Failed {
-                    turn_failed = true;
-                } else {
-                    has_interrupted = true;
-                    terminal_text = Some(text.as_str());
-                }
-            }
+            ActivityRowItem::Failure(_) => turn_failed = true,
             ActivityRowItem::History(history_item) => {
                 step_count += 1;
                 match history_status(history_item, tasks) {
@@ -230,7 +222,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
         ToolStatus::Running
     } else if turn_failed || (has_failed_tool && completed.is_empty()) {
         ToolStatus::Failed
-    } else if terminal_text.is_some() || has_interrupted {
+    } else if has_interrupted {
         ToolStatus::Interrupted
     } else if has_completed {
         ToolStatus::Completed
@@ -260,19 +252,13 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
         }
     } else if status == ToolStatus::Failed {
         SESSION_FAILED_LABEL.to_owned()
+    } else if status == ToolStatus::Interrupted
+        && !multi
+        && matches!(first_history, Some(HistoryItem::CompactionResult { .. }))
+    {
+        COMPACTION_UNFINISHED.to_owned()
     } else if status == ToolStatus::Interrupted {
-        if let Some(text) = terminal_text {
-            text.to_owned()
-        } else if !multi && matches!(first_history, Some(HistoryItem::Thinking { .. })) {
-            icon = ActivityIconKind::Thinking;
-            "已思考".to_owned()
-        } else if !multi && matches!(first_history, Some(HistoryItem::CompactionResult { .. })) {
-            COMPACTION_UNFINISHED.to_owned()
-        } else {
-            let (lbl, ic) = summarize_completed_actions(&completed, thinking, step_count);
-            icon = ic;
-            lbl
-        }
+        format!("{step_count} 个步骤")
     } else if status == ToolStatus::Completed {
         if !multi && matches!(first_history, Some(HistoryItem::Thinking { .. })) {
             icon = ActivityIconKind::Thinking;

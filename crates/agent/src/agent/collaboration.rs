@@ -112,10 +112,7 @@ impl Slot {
             slot.record.result = Some(Delivery {
                 repeats: None,
                 id: new_entry_id(),
-                text: format!(
-                    "[{}] Interrupted. Check the current state before repeating actions.",
-                    view.agent_id
-                ),
+                text: format!("[{}] Interrupted. Check for side effects before retrying.", view.agent_id),
             });
             slot.capture_leaf();
             slot.save()?;
@@ -284,7 +281,10 @@ impl Group {
                         }
                         Err(e) => {
                             tracing::error!(%id,%e,"child execution interrupted");
-                            (State::Interrupted, "Interrupted. Check side effects before retrying.".into())
+                            (
+                                State::Interrupted,
+                                "Interrupted. Check for side effects before retrying.".into(),
+                            )
                         }
                     }
                 };

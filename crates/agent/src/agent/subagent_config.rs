@@ -218,8 +218,8 @@ impl Delegation {
         let effort = self.default_effort(&model);
         let mut properties = json!({
             "prompt":{"type":"string","minLength":1},
-            "description":{"type":"string","description":"Short task title"},
-            "agent_id":{"type":"string","description":"Continue a finished child with its original configuration. No overrides."}
+            "description":{"type":"string","description":"Short title shown to the user."},
+            "agent_id":{"type":"string","description":"Continue an existing subagent with its original settings. Omit overrides."}
         });
         let candidates = options
             .models
@@ -274,7 +274,7 @@ impl Delegation {
         if !overrides.is_empty() {
             properties["overrides"] = json!({
               "type":"object", "properties":overrides, "additionalProperties":false,
-              "description":"Omit unless the user or an applicable instruction explicitly specifies a child setting. Only include those settings. Lists replace the entire selection."
+              "description":"Omit unless the user or an instruction explicitly specifies a setting. Include only those settings. Lists replace defaults."
             });
         }
         let defaults = Value::Object(defaults);
@@ -282,7 +282,7 @@ impl Delegation {
         ToolDefinition {
             name: "subagent".into(),
             description: format!(
-                "Delegate asynchronously. Send a self-contained task. Results arrive automatically; do not poll. Use send_message for a running child. Normally pass only prompt and description. A request to use agents does not request any settings changes. Unsupported default effort falls back to the chosen model default. Bash is always enabled. Children cannot delegate or ask the user directly. Defaults: {defaults}. Locked: {locked}."
+                "Delegate a self-contained task in the shared workspace. Returns an ID immediately. Results arrive automatically. Subagents always have Bash and cannot delegate or ask the user directly.\nDefaults: {defaults}\nLocked: {locked}"
             ),
             parameters_schema: json!({"type":"object","properties":properties,"required":["prompt"],"additionalProperties":false}),
         }
@@ -291,11 +291,11 @@ impl Delegation {
     pub fn resolve(&self, args: &Value) -> Result<DelegationRequest, String> {
         let input: Input = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         if input.prompt.trim().is_empty() || input.agent_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
-            return Err("Expected a non-empty prompt and agent ID if provided.".into());
+            return Err("prompt and any supplied agent_id must be nonempty.".into());
         }
         if let Some(values) = args.get("overrides") {
             if input.agent_id.is_some() {
-                return Err("Existing subagents keep their original settings.".into());
+                return Err("Omit overrides when using agent_id.".into());
             }
             let schema = self.schema();
             let fields = &schema.parameters_schema["properties"]["overrides"]["properties"];

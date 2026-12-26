@@ -23,10 +23,18 @@ const ROWS: [(Field, &str); 7] = [
     (Field::Mcp, "MCP"),
 ];
 
-fn group_summary(selection: &Option<BTreeSet<String>>) -> String {
+fn empty_label(field: Field) -> &'static str {
+    match field {
+        Field::Instructions => "仅系统提示词",
+        Field::Tools => "仅 Bash",
+        _ => "关闭",
+    }
+}
+
+fn group_summary(field: Field, selection: &Option<BTreeSet<String>>) -> String {
     match selection {
         None => FOLLOW.to_owned(),
-        Some(ids) if ids.is_empty() => "全关".to_owned(),
+        Some(ids) if ids.is_empty() => empty_label(field).to_owned(),
         Some(ids) => format!("已选 {} 项", ids.len()),
     }
 }
@@ -40,9 +48,9 @@ fn summary(field: Field, s: &SubagentSettings) -> String {
             None => FOLLOW.to_owned(),
         },
         Field::ForkContext => if s.fork_context { "继承对话" } else { "独立" }.to_owned(),
-        Field::Instructions => group_summary(&s.instructions),
-        Field::Tools => group_summary(&s.tools),
-        Field::Mcp => group_summary(&s.mcp),
+        Field::Instructions => group_summary(field, &s.instructions),
+        Field::Tools => group_summary(field, &s.tools),
+        Field::Mcp => group_summary(field, &s.mcp),
         Field::Skills => match s.skills {
             None => FOLLOW,
             Some(true) => "开启",
@@ -132,7 +140,7 @@ fn choices(
             push(FOLLOW, follow);
             let mut empty = s.clone();
             *selector(&mut empty) = Some(BTreeSet::new());
-            push("全关", empty);
+            push(empty_label(field), empty);
             if !ids.is_empty() {
                 for id in ids {
                     let mut next = s.clone();
@@ -224,20 +232,19 @@ pub(super) fn view<S: 'static>(
                     move |s| lock(s, SettingsAction::EditSubagents(Box::new(next.clone()))),
                 )
                 .key(format!("subagent-lock-{field:?}"))
-                .help(format!("{label} · 切换锁定"))
                 .shrink_by(0.0),
             );
         let mut block = col().w_full().child(head);
         if expanded {
             let mut list = col().w_full().px(14.0).pb(10.0);
-            let note = match field {
-                Field::Tools => Some("Bash 始终开启"),
-                Field::Instructions => Some("系统提示词始终开启"),
-                Field::Mcp if options.mcp.is_empty() => Some("尚未配置 MCP 服务器"),
-                _ => None,
-            };
-            if let Some(text) = note {
-                list = list.child(el().px(8.0).py(5.0).child(lbl(text, 12.0, 400.0, 16.0, tokens.ink_faint)));
+            if field == Field::Mcp && options.mcp.is_empty() {
+                list = list.child(el().px(8.0).py(5.0).child(lbl(
+                    "尚未配置 MCP 服务器",
+                    12.0,
+                    400.0,
+                    16.0,
+                    tokens.ink_faint,
+                )));
             }
             for (name, selected, next) in choices(field, options, draft) {
                 let choose = on_action.clone();
@@ -281,17 +288,6 @@ pub(super) fn view<S: 'static>(
         }
         rows.push(block);
     }
-    content = content
-        .child(
-            lbl(
-                "仅在用户或适用指令明确要求时，主代理才可覆盖未锁定的默认值。",
-                12.5,
-                400.0,
-                17.0,
-                tokens.ink_soft,
-            )
-            .wrap_anywhere(),
-        )
-        .child(settings_card(rows, tokens));
+    content = content.child(settings_card(rows, tokens));
     page_frame(title, Some(button), content, tokens)
 }

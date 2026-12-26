@@ -5,7 +5,7 @@ use rune_kit::Markdown;
 use crate::icons;
 use crate::state::activity::{summarize_activity, tool_state};
 use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED, COMPACTION_RUNNING};
-use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus, compaction_result_text};
+use crate::state::timeline::{ActivityRow, ActivityRowItem, compaction_result_text};
 use crate::state::tool_catalog::{first_line, get_tool_spec, tool_argument, tool_summary};
 use crate::state::workspace::display_path;
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens};
@@ -455,42 +455,28 @@ pub(super) fn render_activity_row<S: 'static>(
     let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
         ActivityRowItem::Typing(_) => typing_indicator(tokens, ui.anim_time_sec, ctx.reduced_motion),
-        ActivityRowItem::Terminal { status, text: msg, .. } => {
-            let is_failed = *status == TerminalStatus::Failed;
-            row()
-                .key(row_item.key.clone())
-                .w_full()
-                .min_w(0.0)
-                .px(8.0)
-                .py(4.0)
-                .gap(7.0)
-                .radius(RADIUS_MD)
-                .fill(if is_failed {
-                    tokens.danger_soft.alpha(0.75)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .center_y()
-                .children(
-                    is_failed
-                        .then(|| el().shrink_by(0.0).child(icons::circle_alert(14.0, tokens.danger, 1.8))),
-                )
-                .child(
-                    col().grow(1.0).min_w(0.0).child(
-                        text(msg.clone())
-                            .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
-                            .color(if is_failed {
-                                tokens.danger_ink
-                            } else {
-                                tokens.step_faint
-                            })
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap_anywhere()
-                            .selectable(true),
-                    ),
-                )
-        }
+        ActivityRowItem::Failure(msg) => row()
+            .key(row_item.key.clone())
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(7.0)
+            .radius(RADIUS_MD)
+            .fill(tokens.danger_soft.alpha(0.75))
+            .center_y()
+            .child(el().shrink_by(0.0).child(icons::circle_alert(14.0, tokens.danger, 1.8)))
+            .child(
+                col().grow(1.0).min_w(0.0).child(
+                    text(msg.clone())
+                        .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
+                        .color(tokens.danger_ink)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+            ),
         ActivityRowItem::History(history) => match history.as_ref() {
             HistoryItem::Thinking { status, text: t, .. } => {
                 render_thinking_row(&row_item.key, *status, t, in_group, step_hovered, ctx)

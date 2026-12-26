@@ -275,7 +275,7 @@ impl ConversationUi {
                         }
                         _ => false,
                     },
-                    ActivityRowItem::Terminal { .. } => false,
+                    ActivityRowItem::Failure(_) => false,
                 })
             });
         }

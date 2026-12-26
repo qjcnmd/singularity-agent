@@ -57,7 +57,7 @@ impl super::Group {
                 "running"
             };
             if section.is_empty() {
-                section.push_str("Currently active subagents:");
+                section.push_str("Active subagents:");
             }
             let _ = write!(section, "\n- {id} ({state}) {}", excerpt(&view.description, 180));
             if waiting
@@ -96,16 +96,10 @@ fn assignment(entries: &[SessionEntry], cut: usize) -> String {
     let Some(first) = requests.next() else {
         return String::new();
     };
-    let mut text = format!(
-        "Current delegation (later guidance supersedes it):\n{}",
-        excerpt(&first.content_text(), 2048)
-    );
+    let mut text = format!("Assignment:\n{}", excerpt(&first.content_text(), 2048));
     if let Some(last) = requests.next_back() {
-        let _ = write!(
-            text,
-            "\nLatest parent guidance before retained history: {}",
-            excerpt(&last.content_text(), 1024)
-        );
+        let _ =
+            write!(text, "\nLast guidance before retained history: {}", excerpt(&last.content_text(), 1024));
     }
     text
 }

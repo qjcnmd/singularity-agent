@@ -524,7 +524,7 @@ pub(super) fn composer_toolbar<S: 'static>(
     let on = matches!(mode, SendMode::Send | SendMode::Stop);
     let label = match mode {
         SendMode::Send => "发送消息",
-        SendMode::Stop => "停止当前回合",
+        SendMode::Stop => "停止任务",
         SendMode::Busy => "正在处理",
         SendMode::Idle => store.submission_state().blocked_reason.unwrap_or("发送消息"),
     };

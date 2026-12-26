@@ -63,16 +63,17 @@ fn agent_row<S: 'static>(
     tokens: &ThemeTokens,
     action: impl Fn(&mut S, RightRailAction) + Clone + 'static,
 ) -> El {
-    let (label, color) = match agent.state {
-        SubagentState::Running => ("运行中", tokens.accent_ink),
-        SubagentState::Waiting => ("等待回复", tokens.panel_warn),
-        SubagentState::Completed => ("已完成", tokens.positive),
-        SubagentState::Failed => ("失败", tokens.danger_ink),
-        SubagentState::Interrupted => ("中断", tokens.panel_warn),
-        SubagentState::Stopped => ("已停止", tokens.ink_faint),
+    let (label, icon) = match agent.state {
+        SubagentState::Running => ("运行中", icons::loader_circle(14.0, tokens.accent_ink, 1.8)),
+        SubagentState::Waiting => ("等待回复", icons::help_circle(14.0, tokens.panel_warn, 1.8)),
+        SubagentState::Completed => ("已完成", icons::step_check_icon(14.0, tokens.positive)),
+        SubagentState::Failed => ("失败", icons::circle_alert(14.0, tokens.danger_ink, 1.8)),
+        SubagentState::Interrupted => ("中断", icons::circle_alert(14.0, tokens.panel_warn, 1.8)),
+        SubagentState::Stopped => ("已停止", icons::stop_square_icon(8.0, tokens.ink_faint)),
     };
     let id = agent.agent_id.clone();
     let toggle = action.clone();
+    let title = lbl(agent.description.as_str(), 12.0, 470.0, 16.0, tokens.ink).grow(1.0).min_w(0.0);
     let mut entry = row()
         .key(format!("subagent-{}", agent.agent_id))
         .w_full()
@@ -86,21 +87,19 @@ fn agent_row<S: 'static>(
                 .expanded(expanded)
                 .grow(1.0)
                 .min_w(0.0)
-                .h(28.0)
+                .min_h(28.0)
                 .px(4.0)
                 .gap(5.0)
                 .cursor(Cursor::Pointer)
                 .center_y()
-                .help(agent.description.as_str())
                 .on_press(move |s: &mut S| toggle(s, RightRailAction::ToggleSubagent(id.clone())))
                 .child(chevron_glyph(expanded, 11.5, tokens.ink_faint))
-                .child(
-                    lbl(agent.description.as_str(), 12.0, 470.0, 16.0, tokens.ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(lbl(label, 11.0, 450.0, 15.0, color)),
+                .child(if expanded {
+                    title.wrap_anywhere()
+                } else {
+                    title.truncate()
+                })
+                .child(el().size(16.0, 16.0).center().role("img").label(label).child(icon)),
         );
     if agent.state.is_active() {
         let id = agent.agent_id.clone();
@@ -217,8 +216,8 @@ fn history_item<S: 'static>(
     let (title, color, content) = match item {
         HistoryItem::Message { role, text, .. } => {
             let label = match role {
-                HistoryMessageRole::Assistant => "回复",
-                HistoryMessageRole::User => "任务",
+                HistoryMessageRole::Assistant => "子代理",
+                HistoryMessageRole::User => "主代理",
             };
             return col()
                 .w_full()

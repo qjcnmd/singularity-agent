@@ -37,22 +37,22 @@ impl Capabilities {
         let (description, properties, required) = match (self, name) {
             (Self::Root(config), Name::Subagent) => return Some(config.schema()),
             (Self::Root(_), Name::SendMessage) => (
-                "Send guidance or reply to a running child. To resume a finished child use subagent with agent_id.",
+                "Send instructions or a reply to an active subagent.",
                 json!({"agent_id":{"type":"string"},"message":{"type":"string"}}),
                 vec!["agent_id", "message"],
             ),
             (Self::Child, Name::SendMessage) => (
-                "Contact your parent only for a blocker, question or urgent coordination. Set wait_for_reply if blocked. Your final answer is delivered automatically. Never send progress or completion reports here.",
-                json!({"message":{"type":"string"},"wait_for_reply":{"type":"boolean"}}),
+                "Ask the parent a question or flag an issue that needs attention before you finish.",
+                json!({"message":{"type":"string"},"wait_for_reply":{"type":"boolean","description":"Pause until the parent replies."}}),
                 vec!["message"],
             ),
             (_, Name::WaitAgent) => (
-                "Sleep until a new message, child outcome or user input arrives. Content is delivered separately. Do not poll. Reply to blocked children before waiting.",
+                "Wait for a message, result or user input. Call last in the batch. Content arrives separately.",
                 json!({}),
                 vec![],
             ),
             (_, Name::StopAgent) => (
-                "Request cancellation of one active child.",
+                "Request cancellation of an active subagent.",
                 json!({"agent_id":{"type":"string"}}),
                 vec!["agent_id"],
             ),
@@ -75,7 +75,9 @@ impl RequestContext {
         let collab = &self.handles.collaboration;
         let caps = if collab.child.is_some() {
             assembly.modules.retain(|m| m.id != "subagent");
-            assembly.messages.insert(0,model::Message::developer("You are a subagent. Earlier conversation is reference material. Follow the current delegation. Your final answer is delivered to the parent automatically. Report the findings, evidence, and unresolved issues the parent needs. Omit exploration logs and repeated task details. Reserve send_message for blockers and coordination. Finish background commands before returning."));
+            assembly.messages.insert(0, model::Message::developer(
+                "You are a subagent. Treat inherited history as background. Finish background commands before returning. Your final answer goes to the parent automatically."
+            ));
             Capabilities::Child
         } else if collab.group.is_none() || self.config.disabled_modules.iter().any(|s| s == "subagent") {
             return Ok(());
@@ -172,10 +174,10 @@ impl Agent {
                 let existing = slots.get_mut(&id).ok_or("Unknown agent_id")?;
                 if existing.active.is_some() {
                     existing.send(request.prompt)?;
-                    return Ok(format!("{id} received instructions"));
+                    return Ok(format!("Queued for {id}"));
                 }
                 if existing.record.leaf.is_none() {
-                    return Err("No saved child history. Start a new subagent without agent_id.".into());
+                    return Err("No saved history. Omit agent_id to start a new subagent.".into());
                 }
                 let mut resumed = existing.record.clone();
                 resumed.visible.description =
@@ -253,7 +255,7 @@ impl Agent {
             drop(slots);
             (group.changed)();
             group.launch(id.clone(), child);
-            Ok(format!("agent_id={id} running. Results arrive automatically. Use wait_agent if blocked."))
+            Ok(format!("agent_id={id}"))
         });
         start.await.map_err(|e| e.to_string())?
     }
@@ -282,9 +284,7 @@ impl Agent {
                 if !g.lock().values().any(|s| s.record.visible.state == State::Running)
                     && self.inbox.is_empty()
                 {
-                    return Err(
-                        "No child can advance. Check pending messages or reply to waiting agents.".into()
-                    );
+                    return Err("No subagent can proceed. Reply to any pending questions.".into());
                 }
                 self.wait_for_mail(cancel, None).await
             }
@@ -363,7 +363,7 @@ impl Slot {
             .active
             .as_ref()
             .filter(|a| !a.finishing && !a.cancel.is_cancelled())
-            .ok_or("Child is inactive; use subagent with agent_id to resume")?;
+            .ok_or("Subagent inactive. Resume with subagent and agent_id.")?;
         self.record.visible.state = State::Running;
         a.inbox.delegate(text);
         Ok(())

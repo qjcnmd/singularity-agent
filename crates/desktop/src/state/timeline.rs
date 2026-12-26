@@ -7,8 +7,8 @@ use protocol::{
 };
 
 use crate::state::copy::{
-    COMPACTION_FAILED, COMPACTION_RUNNING, COMPACTION_UNCHANGED, COMPACTION_UNFINISHED, INTERRUPTED_LABEL,
-    SESSION_FAILED_LABEL, format_token_count,
+    COMPACTION_FAILED, COMPACTION_RUNNING, COMPACTION_UNCHANGED, COMPACTION_UNFINISHED, SESSION_FAILED_LABEL,
+    format_token_count,
 };
 use crate::state::execution::has_error_item;
 use crate::state::tool_catalog::get_tool_spec;
@@ -72,12 +72,6 @@ pub struct TurnFileEdit {
     pub added: u32,
     pub deleted: u32,
     pub created: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalStatus {
-    Failed,
-    Interrupted,
 }
 
 #[derive(Debug, Clone)]
@@ -165,11 +159,7 @@ impl PartialEq for SharedHistoryItem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityRowItem {
     History(SharedHistoryItem),
-    Terminal {
-        status: TerminalStatus,
-        text: String,
-        at: Option<String>,
-    },
+    Failure(String),
     Typing(Option<protocol::ToolPreparation>),
 }
 
@@ -196,18 +186,10 @@ pub struct TimelineRow {
 
 enum RawContent {
     History(SharedHistoryItem),
-    Terminal {
-        status: TerminalStatus,
-        text: String,
-        at: Option<String>,
-    },
+    Failure(String),
     Typing(Option<protocol::ToolPreparation>),
-    TurnChanges {
-        edits: Vec<TurnFileEdit>,
-    },
-    Stats {
-        at: String,
-    },
+    TurnChanges { edits: Vec<TurnFileEdit> },
+    Stats { at: String },
 }
 
 struct RawTimelineRow {
@@ -226,7 +208,7 @@ impl RawContent {
                     | HistoryItem::Compaction { .. }
                     | HistoryItem::CompactionResult { .. }
             ),
-            Self::Terminal { .. } | Self::Typing(_) => true,
+            Self::Failure(_) | Self::Typing(_) => true,
             _ => false,
         }
     }
@@ -234,7 +216,7 @@ impl RawContent {
     fn into_activity(self) -> Option<ActivityRowItem> {
         match self {
             Self::History(item) => Some(ActivityRowItem::History(item)),
-            Self::Terminal { status, text, at } => Some(ActivityRowItem::Terminal { status, text, at }),
+            Self::Failure(text) => Some(ActivityRowItem::Failure(text)),
             Self::Typing(progress) => Some(ActivityRowItem::Typing(progress)),
             _ => None,
         }
@@ -245,10 +227,10 @@ impl RawContent {
             Self::History(item) => TimelineItem::History(item),
             Self::TurnChanges { edits } => TimelineItem::TurnChanges { edits },
             Self::Stats { at } => TimelineItem::Stats { at },
-            Self::Terminal { status, text, at } => TimelineItem::ActivityGroup {
+            Self::Failure(text) => TimelineItem::ActivityGroup {
                 rows: vec![ActivityRow {
                     key: "terminal".to_owned(),
-                    item: ActivityRowItem::Terminal { status, text, at },
+                    item: ActivityRowItem::Failure(text),
                 }],
             },
             Self::Typing(progress) => TimelineItem::ActivityGroup {
@@ -401,11 +383,7 @@ pub fn build_timeline(
         raw.push(RawTimelineRow {
             key: "terminal:failed".to_owned(),
             stable: false,
-            item: RawContent::Terminal {
-                status: TerminalStatus::Failed,
-                text,
-                at: None,
-            },
+            item: RawContent::Failure(text),
         });
     }
 
@@ -521,12 +499,6 @@ fn turn_rows(
         && !keep_inline
         && trailing_at.is_some()
         && (has_turn_stats || has_turn_changes || last_assistant.is_some());
-    let terminal_at = if keep_inline || has_trailing_end_time {
-        None
-    } else {
-        turn.finished_at.clone()
-    };
-
     let working = items.iter().any(|item| {
         matches!(
             item.as_ref(),
@@ -589,17 +561,6 @@ fn turn_rows(
             item: RawContent::Typing(preparing.cloned()),
         });
     }
-    if turn.status == TurnStatus::Interrupted {
-        result.push(RawTimelineRow {
-            key: format!("content:{}:terminal", turn.turn_id),
-            stable: true,
-            item: RawContent::Terminal {
-                status: TerminalStatus::Interrupted,
-                text: INTERRUPTED_LABEL.to_owned(),
-                at: terminal_at.clone(),
-            },
-        });
-    }
     if turn.status == TurnStatus::Failed
         && !has_error_item(turn, turn.error.as_ref())
         && (turn.error.is_some() || !failure_from_runtime)
@@ -607,14 +568,9 @@ fn turn_rows(
         result.push(RawTimelineRow {
             key: format!("content:{}:terminal", turn.turn_id),
             stable: true,
-            item: RawContent::Terminal {
-                status: TerminalStatus::Failed,
-                text: turn
-                    .error
-                    .as_ref()
-                    .map_or_else(|| SESSION_FAILED_LABEL.to_owned(), |e| e.message.clone()),
-                at: terminal_at,
-            },
+            item: RawContent::Failure(
+                turn.error.as_ref().map_or_else(|| SESSION_FAILED_LABEL.to_owned(), |e| e.message.clone()),
+            ),
         });
     }
     if has_turn_changes {
