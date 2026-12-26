@@ -405,15 +405,23 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
                     .as_ref()
                     .and_then(|s| {
                         s.facts.iter().flat_map(|t| t.items.iter()).find_map(|item| match item {
-                            HistoryItem::Message { id, files, annotations, images, .. }
-                                if id == &message_id =>
-                            {
-                                Some((
-                                    files.clone(),
-                                    annotations.clone(),
-                                    images.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
-                                ))
-                            }
+                            HistoryItem::Message {
+                                id,
+                                files,
+                                annotations,
+                                images,
+                                status: _,
+                                role: _,
+                                text: _,
+                                branch: _,
+                                at: _,
+                                stats: _,
+                                skills: _,
+                            } if id == &message_id => Some((
+                                files.clone(),
+                                annotations.clone(),
+                                images.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+                            )),
                             _ => None,
                         })
                     })

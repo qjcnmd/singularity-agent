@@ -128,9 +128,12 @@ impl AppStore {
                     SessionStartParams {
                         workspace_root,
                         selection,
-                        text: draft.text,
-                        images: draft.images,
-                        files: draft.files,
+                        input: MessageInput {
+                            text: draft.text,
+                            images: draft.images,
+                            files: draft.files,
+                            annotations: active_message_annotations(&draft.annotations),
+                        },
                         disabled_modules: self.prefs.disabled_modules.clone(),
                     },
                     self.selection_request,

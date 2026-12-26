@@ -342,9 +342,21 @@ async fn git_diff_and_rewind_invariants() {
     );
     for query in ["压", "压缩", "压缩报错", r#""quoted""#] {
         let hits = restarted.rpc_ok("session.search", json!({ "query": query, "workspaceRoot": ws })).await;
+        assert_eq!(
+            hits,
+            json!([]),
+            "discarded branch content must not match active-branch search for {query}"
+        );
+    }
+    for query in ["edited", "edited prompt"] {
+        let hits = restarted.rpc_ok("session.search", json!({ "query": query, "workspaceRoot": ws })).await;
         assert_eq!(hits.as_array().expect("search hits").len(), 1, "query {query}");
         assert_eq!(hits[0]["sessionId"], s_git, "query {query}");
-        assert!(hits[0]["snippet"].as_str().is_some_and(|snippet| snippet.contains(query)));
+        assert!(
+            hits[0]["snippet"]
+                .as_str()
+                .is_some_and(|snippet| snippet.to_lowercase().contains(&query.to_lowercase()))
+        );
     }
     let elsewhere = restarted
         .rpc_ok("session.search", json!({"query": "压缩", "workspaceRoot": plain_ws}))
@@ -360,6 +372,12 @@ async fn git_diff_and_rewind_invariants() {
         .await;
     assert!(original["history"].to_string().contains("TURN_2_MUTATED"));
     assert!(!original["history"].to_string().contains("TURN_2_EDITED_OK"));
+    let original_hits = restarted
+        .rpc_ok("session.search", json!({"query": "压缩报错", "workspaceRoot": ws}))
+        .await;
+    assert_eq!(original_hits.as_array().map(Vec::len), Some(1));
+    assert_eq!(original_hits[0]["sessionId"], s_git);
+    assert!(original_hits[0]["snippet"].as_str().is_some_and(|snippet| snippet.contains("压缩报错")));
     let image = restarted
         .rpc_ok("session.imageRead", json!({"sessionId": s_git, "imageId": old_image}))
         .await;
@@ -368,6 +386,10 @@ async fn git_diff_and_rewind_invariants() {
         .rpc_ok("session.switchBranch", json!({"sessionId": s_git, "entryId": ids[1]}))
         .await;
     assert_eq!(replacement["history"]["turns"], after_restart["history"]["turns"]);
+    let replacement_hits = restarted
+        .rpc_ok("session.search", json!({"query": "压缩报错", "workspaceRoot": ws}))
+        .await;
+    assert_eq!(replacement_hits, json!([]));
     restarted.rpc_ok("session.delete", json!({"sessionId": s_git})).await;
     let hits = restarted.rpc_ok("session.search", json!({"query": "压缩报错"})).await;
     assert_eq!(hits, json!([]));

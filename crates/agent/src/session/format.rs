@@ -243,15 +243,25 @@ pub(super) fn entry_id_from_text_item(item_id: &str) -> &str {
 pub(crate) fn user_visible_text<'a>(
     display: Option<&'a MessageDisplay>,
     index: usize,
-    text: &'a str,
+    block: &'a model::ContentBlock,
 ) -> Option<&'a str> {
-    if index > 0 && app_core::skills::parse_injected_skill_name(text).is_some() {
+    let model::ContentBlock::Text { text, injected, .. } = block else {
+        return None;
+    };
+    if injected.is_some() {
         return None;
     }
     Some(match display {
         Some(MessageDisplay::User { display_text: Some(display), .. }) if index == 0 => display,
         _ => text,
     })
+}
+
+pub(crate) fn injected_skill(block: &model::ContentBlock) -> Option<(&str, Option<&str>)> {
+    match block.injection() {
+        Some(model::InjectedBlock::Skill { name, path }) => Some((name, path.as_deref())),
+        None => None,
+    }
 }
 
 pub(crate) fn text_item_id(entry_id: &str, index: usize) -> String {

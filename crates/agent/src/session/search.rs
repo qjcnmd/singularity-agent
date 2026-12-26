@@ -19,6 +19,7 @@ macro_rules! search_sql {
                    FROM ",
             $table,
             " f JOIN search_docs d ON d.rowid = f.rowid
+                   JOIN active_branch b ON b.session_id = d.session_id AND b.entry_id = d.entry_id
                    WHERE ",
             $table,
             " MATCH ?1 GROUP BY d.session_id) matches
@@ -32,6 +33,7 @@ macro_rules! search_sql {
              FROM ",
             $table,
             " f JOIN search_docs d ON d.rowid = f.rowid
+             JOIN active_branch b ON b.session_id = d.session_id AND b.entry_id = d.entry_id
              JOIN sessions s ON s.id = d.session_id
              JOIN workspaces w ON w.root_key = s.root_key
              WHERE ",
@@ -41,7 +43,15 @@ macro_rules! search_sql {
     };
     ($query:expr) => {
         concat!(
-            "WITH hits AS MATERIALIZED (",
+            "WITH RECURSIVE active_branch(session_id, entry_id) AS (
+                 SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
+                 UNION
+                 SELECT e.session_id, e.parent_id
+                 FROM entries e
+                 JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
+                 WHERE e.parent_id IS NOT NULL
+             ),
+             hits AS MATERIALIZED (",
             $query,
             " ORDER BY s.updated_at DESC, s.id LIMIT 50)
              SELECT hits.id, hits.root, hits.title, d.entry_id, d.content,
@@ -57,21 +67,39 @@ const SEARCH_TRIGRAM_WS_SQL: &str = search_sql!("entries_fts", workspace);
 const SEARCH_CJK_ALL_SQL: &str = search_sql!("entries_cjk_fts", global);
 const SEARCH_CJK_WS_SQL: &str = search_sql!("entries_cjk_fts", workspace);
 const SEARCH_INSTR_ALL_SQL: &str = "
+    WITH RECURSIVE active_branch(session_id, entry_id) AS (
+        SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
+        UNION
+        SELECT e.session_id, e.parent_id
+        FROM entries e
+        JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
+        WHERE e.parent_id IS NOT NULL
+    )
     SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
     FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
     JOIN search_docs d ON d.rowid = (
-        SELECT rowid FROM search_docs
-        WHERE session_id = s.id AND instr(content_folded, ?1) > 0
-        ORDER BY rowid DESC LIMIT 1
+        SELECT sd.rowid FROM search_docs sd
+        JOIN active_branch b ON b.session_id = sd.session_id AND b.entry_id = sd.entry_id
+        WHERE sd.session_id = s.id AND instr(sd.content_folded, ?1) > 0
+        ORDER BY sd.rowid DESC LIMIT 1
     )
     ORDER BY s.updated_at DESC, s.id LIMIT 50";
 const SEARCH_INSTR_WS_SQL: &str = "
+    WITH RECURSIVE active_branch(session_id, entry_id) AS (
+        SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
+        UNION
+        SELECT e.session_id, e.parent_id
+        FROM entries e
+        JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
+        WHERE e.parent_id IS NOT NULL
+    )
     SELECT s.id, w.root, s.title, d.entry_id, d.content, instr(d.content_folded, ?3), s.updated_at
     FROM sessions s JOIN workspaces w ON w.root_key = s.root_key
     JOIN search_docs d ON d.rowid = (
-        SELECT rowid FROM search_docs
-        WHERE session_id = s.id AND instr(content_folded, ?1) > 0
-        ORDER BY rowid DESC LIMIT 1
+        SELECT sd.rowid FROM search_docs sd
+        JOIN active_branch b ON b.session_id = sd.session_id AND b.entry_id = sd.entry_id
+        WHERE sd.session_id = s.id AND instr(sd.content_folded, ?1) > 0
+        ORDER BY sd.rowid DESC LIMIT 1
     )
     WHERE s.root_key = ?2
     ORDER BY s.updated_at DESC, s.id LIMIT 50";
@@ -245,11 +273,12 @@ pub(super) fn index_entry(
         let ContentBlock::Text { text, .. } = block else {
             continue;
         };
-        let Some(part) = (if is_user {
-            user_visible_text(display.as_ref(), index, text)
+        let part = if is_user {
+            user_visible_text(display.as_ref(), index, block)
         } else {
             Some(text.as_str())
-        }) else {
+        };
+        let Some(part) = part else {
             continue;
         };
         match &mut content {

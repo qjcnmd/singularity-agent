@@ -89,3 +89,19 @@ CREATE TABLE IF NOT EXISTS ui_prefs (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS subagents (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    anchor TEXT NOT NULL,
+    leaf TEXT,
+    visible_json TEXT NOT NULL,
+    disabled_modules_json TEXT NOT NULL,
+    allowed_mcp_json TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running', 'finalizing', 'undelivered', 'delivered', 'suppressed')),
+    result_json TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS subagents_session_anchor ON subagents(session_id, anchor);

@@ -7,6 +7,7 @@ use model::{ContentBlock, Message};
 use protocol::{BranchInfo, ModelSelection, ThreadSummary, TurnStatus};
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::SubagentMeta;
 use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
     entry_id_from_text_item, user_visible_text,
@@ -122,6 +123,18 @@ impl SessionManager {
         Ok(db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE session_id = ?1 AND id = ?2)")?
             .query_row(params![self.data.session_id(), id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn contains_entry_on_active_branch(&self, id: &str) -> bool {
+        self.data.entries.iter().any(|entry| entry.id() == id)
+    }
+
+    pub(crate) fn list_subagents(&self) -> Result<Vec<SubagentMeta>> {
+        self.store.list_subagents(self.data.session_id())
+    }
+
+    pub(crate) fn save_subagent(&self, meta: &SubagentMeta) -> Result<()> {
+        self.store.save_subagent(self.data.session_id(), meta)
     }
 
     pub(crate) fn append_compaction_with_id(
@@ -308,6 +321,12 @@ impl SessionManager {
                 .optional()?
                 .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?
             } else {
+                let exists: bool = txn
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE session_id = ?1 AND id = ?2)")?
+                    .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))?;
+                if !exists {
+                    return Err(SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")));
+                }
                 entry_id.to_owned()
             };
             if Some(leaf.as_str()) == self.data.leaf() {
@@ -495,7 +514,7 @@ fn derive_user_title(
     let mut title = String::new();
     let mut remaining = max_chars;
     let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
-        ContentBlock::Text { text, .. } => user_visible_text(display, index, text).map(str::split_whitespace),
+        ContentBlock::Text { .. } => user_visible_text(display, index, block).map(str::split_whitespace),
         _ => None,
     });
     for word in words.flatten() {

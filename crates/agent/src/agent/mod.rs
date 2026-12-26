@@ -300,6 +300,7 @@ impl Agent {
                     content: vec![model::ContentBlock::text(text.clone())],
                 };
                 self.append_message(&request.message_id, message, None, &[], true).await?;
+                self.requests.handles.collaboration.mark_delivered(&request.message_id);
                 return Ok(());
             }
             QueuedInputKind::Background { task_id } => {

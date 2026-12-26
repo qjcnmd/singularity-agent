@@ -150,9 +150,8 @@ pub struct SessionFocusParams {
 pub struct SessionStartParams {
     pub workspace_root: String,
     pub selection: ModelSelection,
-    pub text: String,
-    pub images: Vec<ImageUpload>,
-    pub files: Vec<String>,
+    #[serde(flatten)]
+    pub input: MessageInput,
     pub disabled_modules: Vec<String>,
 }
 

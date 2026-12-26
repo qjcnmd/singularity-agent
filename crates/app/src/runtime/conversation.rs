@@ -186,14 +186,15 @@ impl Conversation {
             }),
         );
         let changes = mailbox.downgrade();
-        let collaboration = agent::agent::Collaboration::root(steering_inbox.clone(), move || {
-            if let Some(mailbox) = changes.upgrade() {
-                let _ = mailbox.send(Command::Internal(Box::new(|actor| {
-                    actor.on_subagents_updated();
-                    actor.begin_pending_operation();
-                })));
-            }
-        });
+        let collaboration =
+            agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
+                if let Some(mailbox) = changes.upgrade() {
+                    let _ = mailbox.send(Command::Internal(Box::new(|actor| {
+                        actor.on_subagents_updated();
+                        actor.begin_pending_operation();
+                    })));
+                }
+            });
         let handles = SessionHandles {
             collaboration,
             session: writer,

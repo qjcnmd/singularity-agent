@@ -3,6 +3,7 @@ use super::{Agent, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
 use crate::tools::{DispatchedTool, ToolConcurrency, ToolExecution, error_result};
 use model::ModelToolCall;
+use protocol::BuiltinToolName;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -158,7 +159,9 @@ impl Agent {
             .into_iter()
             .enumerate()
             .map(|(index, call)| {
-                let tool = if call.tool_name == "wait_agent" && index + 1 < batch_size {
+                let tool = if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::WaitAgent)
+                    && index + 1 < batch_size
+                {
                     Err(error_result("Place wait_agent last, after all pending actions."))
                 } else if length_truncated {
                     Err(error_result(

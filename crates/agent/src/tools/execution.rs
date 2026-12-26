@@ -33,6 +33,7 @@ struct ToolClearingMeta {
 #[derive(Debug)]
 pub(crate) struct ToolExecution {
     content: String,
+    injected: Option<Box<model::InjectedBlock>>,
     display: Option<Box<ToolDisplay>>,
     clearing: Option<Box<ToolClearingMeta>>,
     images: Vec<crate::image::InputImage>,
@@ -51,6 +52,7 @@ impl ToolExecution {
     pub(crate) fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            injected: None,
             display: None,
             clearing: None,
             images: Vec::new(),
@@ -63,6 +65,7 @@ impl ToolExecution {
     pub(crate) fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            injected: None,
             display: None,
             clearing: None,
             images: Vec::new(),
@@ -164,6 +167,15 @@ impl ToolExecution {
 
     pub(crate) fn take_content(&mut self) -> String {
         std::mem::take(&mut self.content)
+    }
+
+    pub(crate) fn with_injected(mut self, injected: model::InjectedBlock) -> Self {
+        self.injected = Some(Box::new(injected));
+        self
+    }
+
+    pub(crate) fn take_injected(&mut self) -> Option<Box<model::InjectedBlock>> {
+        self.injected.take()
     }
 
     pub(crate) fn take_display(&mut self) -> Option<ToolDisplay> {

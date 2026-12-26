@@ -28,7 +28,13 @@ pub(crate) fn spec() -> model::ToolDefinition {
 
 pub(crate) fn execute(args: &SkillArgs, catalog: &SkillCatalog) -> ToolExecution {
     match catalog.model_skills().find(|skill| skill.name == args.name) {
-        Some(skill) => skill.load_instructions().map_or_else(error_result, ToolExecution::text),
+        Some(skill) => match skill.load_instructions() {
+            Ok(text) => ToolExecution::text(text).with_injected(model::InjectedBlock::skill(
+                skill.name.clone(),
+                Some(app_core::display_path(&skill.path)),
+            )),
+            Err(error) => error_result(error),
+        },
         None => error_result(format!("Unknown skill: {}", args.name)),
     }
 }

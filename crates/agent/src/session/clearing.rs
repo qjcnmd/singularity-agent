@@ -74,13 +74,8 @@ fn user_injected_skill_bytes(message: &Message) -> usize {
     };
     content
         .iter()
-        .enumerate()
-        .filter_map(|(index, block)| match block {
-            ContentBlock::Text { text, .. }
-                if index > 0 && app_core::skills::parse_injected_skill_name(text).is_some() =>
-            {
-                Some(text.len())
-            }
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } if block.injection().is_some() => Some(text.len()),
             _ => None,
         })
         .sum()
@@ -283,8 +278,13 @@ pub(super) fn cleared_entry_message(
     match message {
         Message::ToolResult { tool_call_id, is_error, .. } => {
             let text = first_or_joined_text(message);
-            let placeholder = if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(&text) {
-                cleared_skill_placeholder(name, path)
+            let injected = message
+                .content()
+                .iter()
+                .find_map(super::format::injected_skill)
+                .map(|(name, path)| (name.to_owned(), path.map(str::to_owned)));
+            let placeholder = if let Some((name, path)) = injected {
+                cleared_skill_placeholder(&name, path.as_deref())
             } else {
                 cleared_tool_placeholder(call, display, text.len(), *is_error)
             };
@@ -308,15 +308,11 @@ pub(super) fn cleared_entry_message(
         Message::User { content } if user_injected_skill_bytes(message) > 0 => {
             let rewritten = content
                 .iter()
-                .enumerate()
-                .map(|(index, block)| match block {
-                    ContentBlock::Text { text, .. } if index > 0 => {
-                        if let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text) {
-                            ContentBlock::text(cleared_skill_placeholder(name, path))
-                        } else {
-                            block.clone()
-                        }
-                    }
+                .map(|block| match block {
+                    ContentBlock::Text { .. } => match super::format::injected_skill(block) {
+                        Some((name, path)) => ContentBlock::text(cleared_skill_placeholder(name, path)),
+                        None => block.clone(),
+                    },
                     _ => block.clone(),
                 })
                 .collect();

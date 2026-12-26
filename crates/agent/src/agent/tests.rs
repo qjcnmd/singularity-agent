@@ -475,7 +475,8 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
         model: "demo".into(),
         reasoning: None,
     };
-    ctx.handles.collaboration = super::Collaboration::root(SteeringInboxHandle::default(), || {});
+    ctx.handles.collaboration =
+        super::Collaboration::root(SteeringInboxHandle::default(), ctx.handles.session.clone(), || {});
 
     let stale = serde_json::json!({
         "model": { "provider": "gone", "model": "old", "reasoning": null },
@@ -565,4 +566,173 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
     .expect("inspect survives an unavailable subagent module");
     let module = inspected.iter().find(|module| module.id == "subagent").expect("subagent module");
     assert!(!module.enabled && module.detail.contains("已锁定"), "module must be marked unavailable");
+}
+
+fn test_subagent_meta(
+    agent_id: &str,
+    anchor: &str,
+    status: crate::session::SubagentStatus,
+    result: Option<crate::session::SubagentDelivery>,
+) -> crate::session::SubagentMeta {
+    use crate::session::SubagentMeta;
+    use protocol::{SubagentState as State, VisibleSubagent};
+
+    SubagentMeta {
+        agent_id: agent_id.into(),
+        anchor: anchor.into(),
+        leaf: None,
+        visible: VisibleSubagent {
+            agent_id: agent_id.into(),
+            description: "task".into(),
+            selection: ModelSelection {
+                provider: "local".into(),
+                model: "demo".into(),
+                reasoning: None,
+            },
+            state: State::Running,
+            error: None,
+            usage: None,
+        },
+        disabled_modules: Vec::new(),
+        allowed_mcp: None,
+        status,
+        result,
+    }
+}
+
+#[tokio::test]
+async fn subagent_restore_reconciles_interrupted_suppressed_and_discarded_branches() {
+    use super::Collaboration;
+    use crate::session::{SubagentDelivery, SubagentStatus};
+    use model::Message;
+    use protocol::SubagentState as State;
+
+    let tmp = TempDir::new("subagent-restore");
+    let (ctx, _cache, _cwd) = make_request_context(&tmp);
+    let writer = ctx.handles.session;
+    writer.with_sync(|session| {
+        session
+            .append_message_with_id("anchor", Message::user("anchor"), None, None)
+            .expect("append anchor");
+        let running = test_subagent_meta("a_running", "anchor", SubagentStatus::Finalizing, None);
+        session.save_subagent(&running).expect("save running");
+        let suppressed = test_subagent_meta(
+            "a_suppressed",
+            "anchor",
+            SubagentStatus::Suppressed,
+            Some(SubagentDelivery {
+                repeats: None,
+                id: "suppressed_res".into(),
+                text: "[a_suppressed] Completed: hidden".into(),
+            }),
+        );
+        session.save_subagent(&suppressed).expect("save suppressed");
+        session
+            .append_message_with_id("old_only", Message::user("old branch"), None, None)
+            .expect("append discarded branch");
+        session.select_branch("anchor", false).expect("switch to anchor");
+        let discarded = test_subagent_meta(
+            "a_discarded",
+            "old_only",
+            SubagentStatus::Undelivered,
+            Some(SubagentDelivery {
+                repeats: None,
+                id: "discarded_res".into(),
+                text: "[a_discarded] Completed: stale".into(),
+            }),
+        );
+        session.save_subagent(&discarded).expect("save discarded");
+    });
+
+    let inbox = SteeringInboxHandle::default();
+    let collaboration = Collaboration::root(inbox.clone(), writer.clone(), || {});
+    writer.with_sync(|session| collaboration.restore(session));
+    let listed = collaboration.list();
+    assert_eq!(listed.len(), 2, "discarded branch subagents must not be restored: {listed:?}");
+    let interrupted = listed
+        .iter()
+        .find(|subagent| subagent.agent_id == "a_running")
+        .expect("interrupted subagent");
+    assert_eq!(interrupted.state, State::Interrupted);
+    let stored = writer.with_sync(|session| session.list_subagents().expect("list subagents"));
+    let running = stored.iter().find(|meta| meta.agent_id == "a_running").expect("running meta");
+    assert_eq!(running.status, SubagentStatus::Undelivered);
+    let delivery = running.result.as_ref().expect("interrupted delivery");
+    assert!(delivery.text.contains("Interrupted") && inbox.has_message(&delivery.id));
+    let suppressed = stored.iter().find(|meta| meta.agent_id == "a_suppressed").expect("suppressed meta");
+    assert_eq!(suppressed.status, SubagentStatus::Suppressed);
+    assert!(suppressed.result.is_none(), "suppressed results must never be resurrected");
+    assert!(!inbox.has_message("suppressed_res") && !inbox.has_message("discarded_res"));
+}
+
+#[tokio::test]
+async fn subagent_restore_marks_delivered_and_reassigns_results_from_other_branches() {
+    use super::Collaboration;
+    use crate::session::{SubagentDelivery, SubagentStatus};
+    use model::Message;
+
+    let tmp = TempDir::new("subagent-delivered");
+    let (ctx, _cache, _cwd) = make_request_context(&tmp);
+    let writer = ctx.handles.session;
+    writer.with_sync(|session| {
+        session
+            .append_message_with_id("base", Message::user("base"), None, None)
+            .expect("append base");
+        session
+            .append_message_with_id(
+                "delivered_res",
+                Message::Notification {
+                    content: vec![model::ContentBlock::text("done")],
+                },
+                None,
+                None,
+            )
+            .expect("append delivered result");
+        let delivered = test_subagent_meta(
+            "a_delivered",
+            "base",
+            SubagentStatus::Undelivered,
+            Some(SubagentDelivery {
+                repeats: None,
+                id: "delivered_res".into(),
+                text: "[a_delivered] Completed: ok".into(),
+            }),
+        );
+        session.save_subagent(&delivered).expect("save delivered");
+        session
+            .append_message_with_id(
+                "old_res",
+                Message::Notification {
+                    content: vec![model::ContentBlock::text("old branch")],
+                },
+                None,
+                None,
+            )
+            .expect("append old branch result");
+        session.select_branch("delivered_res", false).expect("discard old branch");
+        let collision = test_subagent_meta(
+            "a_collision",
+            "base",
+            SubagentStatus::Undelivered,
+            Some(SubagentDelivery {
+                repeats: None,
+                id: "old_res".into(),
+                text: "[a_collision] Completed: fresh".into(),
+            }),
+        );
+        session.save_subagent(&collision).expect("save collision");
+    });
+
+    let inbox = SteeringInboxHandle::default();
+    let collaboration = Collaboration::root(inbox.clone(), writer.clone(), || {});
+    writer.with_sync(|session| collaboration.restore(session));
+    let stored = writer.with_sync(|session| session.list_subagents().expect("list subagents"));
+    let delivered = stored.iter().find(|meta| meta.agent_id == "a_delivered").expect("delivered meta");
+    assert_eq!(delivered.status, SubagentStatus::Delivered);
+    assert!(!inbox.has_message("delivered_res"));
+    let collision = stored.iter().find(|meta| meta.agent_id == "a_collision").expect("collision meta");
+    let reassigned = collision.result.as_ref().expect("reassigned delivery");
+    assert_ne!(reassigned.id, "old_res", "a result ID from another branch must not be reused");
+    assert!(inbox.has_message(&reassigned.id));
+    assert_eq!(collision.status, SubagentStatus::Undelivered);
 }

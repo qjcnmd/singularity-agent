@@ -6,7 +6,6 @@ use model::{ContentBlock, Message, ModelConfigurationSnapshot};
 
 use serde::Deserialize as _;
 
-use super::clearing::first_or_joined_text;
 use super::context::{
     ActiveTranscript, ContextEntry, PairedEntry, cleared_tool_result_ids, context_entry,
     context_token_estimate_with_dir, frame_compacted_summary, iter_paired_entries, message_content_mut,
@@ -245,10 +244,8 @@ fn collect_activated_skills<'a>(
         match item {
             PairedEntry::Single(entry) => {
                 if let Some(ContextEntry::Message(Message::User { content }, _)) = context_entry(entry) {
-                    for block in content.iter().skip(1) {
-                        if let ContentBlock::Text { text, .. } = block
-                            && let Some((name, path)) = app_core::skills::parse_injected_skill_meta(text)
-                        {
+                    for block in content {
+                        if let Some((name, path)) = super::format::injected_skill(block) {
                             record(name, path);
                         }
                     }
@@ -265,9 +262,12 @@ fn collect_activated_skills<'a>(
                         continue;
                     };
                     if let Some(name) = call.arguments.get("name").and_then(serde_json::Value::as_str) {
-                        let text = first_or_joined_text(result.message);
-                        let path =
-                            app_core::skills::parse_injected_skill_meta(&text).and_then(|(_, path)| path);
+                        let path = result
+                            .message
+                            .content()
+                            .iter()
+                            .find_map(super::format::injected_skill)
+                            .and_then(|(_, path)| path);
                         record(name.trim(), path);
                     }
                 }

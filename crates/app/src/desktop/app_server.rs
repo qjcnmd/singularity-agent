@@ -299,10 +299,10 @@ impl AppServer {
         let (root, params, input) = blocking(move || {
             let workspace = app.workspace(&params.workspace_root)?;
             let input = UserInput::from_uploads(
-                std::mem::take(&mut params.text),
-                std::mem::take(&mut params.images),
-                std::mem::take(&mut params.files),
-                Vec::new(),
+                std::mem::take(&mut params.input.text),
+                std::mem::take(&mut params.input.images),
+                std::mem::take(&mut params.input.files),
+                std::mem::take(&mut params.input.annotations),
                 Path::new(&workspace.root),
                 &app.inner.home,
             )

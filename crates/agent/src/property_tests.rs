@@ -661,7 +661,11 @@ proptest! {
             Message::User {
                 content: vec![
                     ContentBlock::text("use skill"),
-                    ContentBlock::text("<skill>\nName: mounted_skill\nPath: /skills/mounted/SKILL.md\n</skill>"),
+                    ContentBlock::injected_skill(
+                        "<skill>\nName: mounted_skill\nPath: /skills/mounted/SKILL.md\n</skill>",
+                        "mounted_skill",
+                        Some("/skills/mounted/SKILL.md".into()),
+                    ),
                 ],
             },
             None,
@@ -724,9 +728,11 @@ proptest! {
             mgr.append_message_with_id(
                 &format!("r_sk_{i}"),
                 Message::ToolResult {
-                    content: vec![ContentBlock::text(format!(
-                        "<skill>\nName: {name}\nPath: /skills/{name}/SKILL.md\n</skill>"
-                    ))],
+                    content: vec![ContentBlock::injected_skill(
+                        format!("<skill>\nName: {name}\nPath: /skills/{name}/SKILL.md\n</skill>"),
+                        name.clone(),
+                        Some(format!("/skills/{name}/SKILL.md")),
+                    )],
                     tool_call_id: format!("tc_sk_{i}"),
                     is_error: false,
                 },

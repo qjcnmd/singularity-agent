@@ -293,10 +293,19 @@ proptest! {
             let folded: String = query.trim().chars().flat_map(char::to_lowercase).collect();
             let mut stmt = conn
                 .prepare(
-                    "WITH hits AS MATERIALIZED (
+                    "WITH RECURSIVE active_branch(session_id, entry_id) AS (
+                        SELECT id, active_leaf_id FROM sessions WHERE active_leaf_id IS NOT NULL
+                        UNION
+                        SELECT e.session_id, e.parent_id
+                        FROM entries e
+                        JOIN active_branch b ON b.session_id = e.session_id AND e.id = b.entry_id
+                        WHERE e.parent_id IS NOT NULL
+                     ),
+                     hits AS MATERIALIZED (
                         SELECT s.id, s.updated_at, max(d.rowid) AS seq
                         FROM search_docs d JOIN sessions s ON s.id = d.session_id
                         JOIN workspaces w ON w.root_key = s.root_key
+                        JOIN active_branch b ON b.session_id = d.session_id AND b.entry_id = d.entry_id
                         WHERE instr(d.content_folded, ?1) > 0
                         GROUP BY s.id ORDER BY s.updated_at DESC, s.id LIMIT 50
                      )
@@ -929,11 +938,13 @@ fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
     let (_tmp, _store, _sid, mut mgr) = open_test_session("idle-200k-skill");
     let skill_block =
         format!("<skill>\nName: demo\nPath: /skills/demo/SKILL.md\n\n{}\n</skill>", "s".repeat(4_000));
-    assert_eq!(app_core::skills::parse_injected_skill_name(&skill_block), Some("demo"));
     mgr.append_message_with_id(
         "u_skill",
         Message::User {
-            content: vec![ContentBlock::text("run demo"), ContentBlock::text(skill_block)],
+            content: vec![
+                ContentBlock::text("run demo"),
+                ContentBlock::injected_skill(skill_block, "demo", Some("/skills/demo/SKILL.md".into())),
+            ],
         },
         None,
         None,
@@ -1025,6 +1036,73 @@ fn idle_clearing_respects_200k_token_floor_and_preserves_skills() {
     .expect("append high-usage assistant");
     let cleared = clearing::select_idle_clearable_entry_ids(mgr.data(), far_future);
     assert_eq!(cleared, vec!["tr_read_old".to_string()]);
+}
+
+#[test]
+fn search_only_matches_the_active_branch_across_fts_cjk_and_instr() {
+    let (_tmp, store, _sid, mut mgr) = open_test_session("search-active-branch");
+    let cwd = mgr.data().cwd_string();
+    for (id, text) in [
+        ("u_base", "common starting point"),
+        ("u_old", "needle old branch 旧分支内容"),
+    ] {
+        mgr.append_message_with_id(id, Message::user(text), None, None)
+            .expect("append old branch");
+    }
+    assert!(mgr.select_branch("u_base", false).expect("switch to base"));
+    mgr.append_message_with_id("u_new", Message::user("needle new branch 新分支内容"), None, None)
+        .expect("append new branch");
+
+    for root in [None, Some(cwd.as_str())] {
+        let hits = store.search("needle", root).expect("search trigram");
+        assert_eq!(hits.len(), 1, "only the active branch should match: {hits:?}");
+        assert_eq!(hits[0].entry_id, "u_new");
+
+        let short = store.search("ne", root).expect("search instr");
+        assert_eq!(short.len(), 1, "instr query must ignore discarded branches: {short:?}");
+        assert_eq!(short[0].entry_id, "u_new");
+
+        assert!(
+            store.search("旧分", root).expect("cjk search").is_empty(),
+            "discarded branch content must not appear in CJK search"
+        );
+        let cjk = store.search("新分", root).expect("cjk search active branch");
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].entry_id, "u_new");
+    }
+}
+
+#[test]
+fn structured_skill_injection_hides_only_marked_blocks() {
+    let display = MessageDisplay::User {
+        display_text: Some("typed".into()),
+        files: Vec::new(),
+        annotations: Vec::new(),
+        skills: Vec::new(),
+    };
+    let plain = ContentBlock::text("<skill>\nName: quoted\n</skill>");
+    let injected = ContentBlock::injected_skill(
+        "<skill>\nName: mounted\n</skill>",
+        "mounted",
+        Some("/skills/mounted/SKILL.md".into()),
+    );
+    assert_eq!(super::user_visible_text(Some(&display), 0, &plain), Some("typed"));
+    assert_eq!(
+        super::user_visible_text(Some(&display), 1, &plain),
+        Some("<skill>\nName: quoted\n</skill>"),
+        "plain user text that resembles markup must stay visible"
+    );
+    assert_eq!(super::user_visible_text(Some(&display), 1, &injected), None);
+    let skill = ContentBlock::injected_skill(
+        "<skill>\nName: demo\nPath: /skills/demo/SKILL.md\n</skill>",
+        "demo",
+        Some("/skills/demo/SKILL.md".into()),
+    );
+    assert_eq!(
+        super::format::injected_skill(&skill),
+        Some(("demo", Some("/skills/demo/SKILL.md"))),
+        "structured marker must carry skill metadata without parsing text"
+    );
 }
 
 fn make_test_png(pixel: [u8; 4], name: &str) -> (crate::image::InputImage, String) {

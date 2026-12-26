@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use super::{Collaboration, State};
-use crate::session::{LedgerRecord, SessionData, SessionEntry};
+use crate::session::{LedgerRecord, SessionData, SessionEntry, SubagentStatus};
 use model::Message;
 
 impl Collaboration {
@@ -44,7 +44,7 @@ impl super::Group {
         let mut section = String::new();
         for (id, slot) in self.lock().iter() {
             let Some(active) = &slot.active else { continue };
-            if active.suppressed || active.finishing {
+            if active.suppressed || slot.record.status == SubagentStatus::Finalizing {
                 continue;
             }
             let view = &slot.record.visible;

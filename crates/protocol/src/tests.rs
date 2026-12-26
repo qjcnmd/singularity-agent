@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::{MessageInput, RpcRequest, SessionRewindParams, SessionTextParams, UserQuestion};
+use crate::{
+    MessageInput, RpcRequest, SessionRewindParams, SessionStartParams, SessionTextParams, UserQuestion,
+};
 
 fn rpc_method_samples() -> Vec<(&'static str, Value)> {
     vec![
@@ -165,6 +167,28 @@ fn all_rpc_methods_deserialize_valid_params_and_reject_unknown_fields() {
 
 #[test]
 fn flattened_message_input_enforces_contract() {
+    let start: SessionStartParams = serde_json::from_value(json!({
+        "workspaceRoot": "/ws",
+        "selection": { "provider": "p", "model": "m", "reasoning": null },
+        "text": "start",
+        "files": ["src/main.rs"],
+        "disabledModules": []
+    }))
+    .expect("flattened start input");
+    assert_eq!(start.input.text, "start");
+    assert_eq!(start.input.files, vec!["src/main.rs"]);
+    assert!(
+        serde_json::from_value::<SessionStartParams>(json!({
+            "workspaceRoot": "/ws",
+            "selection": { "provider": "p", "model": "m", "reasoning": null },
+            "text": "start",
+            "disabledModules": [],
+            "extraOuter": 1
+        }))
+        .is_err(),
+        "start params must reject unknown outer fields"
+    );
+
     let minimal_text: SessionTextParams =
         serde_json::from_value(json!({ "sessionId": "s1", "text": "hello" })).expect("minimal submit");
     assert_eq!(minimal_text.session_id, "s1");

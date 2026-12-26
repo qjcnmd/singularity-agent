@@ -1,4 +1,4 @@
-use protocol::{SubagentField as Field, SubagentOptions, SubagentSettings};
+use protocol::{BuiltinToolName, SubagentField as Field, SubagentOptions, SubagentSettings};
 use rune::{Cursor, El, col, el, row};
 use std::collections::BTreeSet;
 
@@ -65,11 +65,15 @@ fn summary(field: Field, s: &SubagentSettings) -> String {
 }
 
 fn option_label(id: &str) -> &str {
+    if Some(id) == BuiltinToolName::CodeExec.module_id() {
+        return "code_exec";
+    }
+    if Some(id) == BuiltinToolName::WebSearch.module_id() {
+        return "web_*";
+    }
     match id {
         "global-instructions" => "全局指令",
         "project-instructions" => "项目指令",
-        "code-exec" => "code_exec",
-        "web" => "web_*",
         _ => id,
     }
 }

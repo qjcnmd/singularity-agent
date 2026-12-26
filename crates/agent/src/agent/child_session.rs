@@ -84,8 +84,12 @@ fn open_session(input: &ChildRun) -> Result<SessionManager, String> {
             store.create(&cwd, id, input.selection.clone(), input.config.disabled_modules.clone())
         })
         .map_err(|error| error.to_string())?;
-    if let Some(anchor) = &input.fork_context {
-        fork_messages(&mut session, &input.parent.session, anchor)?;
+    if let Some(anchor) = &input.fork_context
+        && let Err(error) = fork_messages(&mut session, &input.parent.session, anchor)
+    {
+        drop(session);
+        let _ = std::fs::remove_dir_all(&input.dir);
+        return Err(error);
     }
     Ok(session)
 }

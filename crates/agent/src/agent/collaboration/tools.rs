@@ -1,9 +1,10 @@
-use super::{Active, ChildRun, Collaboration, Record, Slot, State, VisibleSubagent, new_entry_id};
+use super::{Active, ChildRun, Collaboration, Slot, State, VisibleSubagent, new_entry_id};
 use crate::agent::{
     Agent, SteeringInboxHandle,
     request::LoadedPrefix,
     subagent_config::{Delegation, DelegationRequest},
 };
+use crate::session::{SubagentDelivery, SubagentMeta, SubagentStatus};
 use crate::tools::ToolExecution;
 use model::ToolDefinition;
 use protocol::BuiltinToolName as Name;
@@ -119,6 +120,12 @@ impl Agent {
                 let existing = slots.get_mut(&id).ok_or("Unknown agent_id")?;
                 if existing.active.is_some() {
                     existing.send(request.prompt)?;
+                    let meta = existing.record.clone();
+                    drop(slots);
+                    if let Err(error) = group.persist(&meta) {
+                        tracing::warn!(%error, agent_id = %id, "saving queued subagent message");
+                    }
+                    (group.changed)();
                     return Ok(format!("Queued for {id}"));
                 }
                 if existing.record.leaf.is_none() {
@@ -139,12 +146,14 @@ impl Agent {
                     error: None,
                     usage: None,
                 };
-                Record {
+                SubagentMeta {
+                    agent_id: id.clone(),
                     anchor: anchor.clone(),
                     leaf: None,
                     visible,
                     allowed_mcp: request.allowed_mcp,
                     disabled_modules: request.disabled_modules,
+                    status: SubagentStatus::Running,
                     result: None,
                 }
             };
@@ -152,6 +161,7 @@ impl Agent {
             let previous_leaf = record.leaf.take();
             record.anchor = anchor.clone();
             record.result = None;
+            record.status = SubagentStatus::Running;
             record.visible.error = None;
             record.visible.state = State::Running;
             config.disabled_modules = record.disabled_modules.clone();
@@ -182,12 +192,11 @@ impl Agent {
                     inbox,
                     cancel,
                     suppressed: false,
-                    finishing: false,
                     last_sent: None,
                 }),
             };
             std::fs::create_dir_all(&slot.dir).map_err(|e| e.to_string())?;
-            slot.save()?;
+            group.persist(&slot.record)?;
             let mut slots = group.lock();
             if signal.is_cancelled() {
                 drop(slots);
@@ -195,7 +204,11 @@ impl Agent {
                 let mut stopped = slot;
                 stopped.record.leaf = previous_leaf;
                 stopped.record.visible.state = State::Stopped;
-                stopped.save()?;
+                stopped.record.status = SubagentStatus::Suppressed;
+                stopped.record.result = None;
+                if let Err(error) = group.persist(&stopped.record) {
+                    tracing::warn!(%error, agent_id = %id, "saving cancelled subagent");
+                }
                 return Err("Cancelled".into());
             }
             slots.insert(id.clone(), slot);
@@ -256,7 +269,7 @@ impl Agent {
                         }
                         let message_id = new_entry_id();
                         if let Some(active) = s.active.as_mut() {
-                            active.last_sent = Some(super::Delivery {
+                            active.last_sent = Some(SubagentDelivery {
                                 id: message_id.clone(),
                                 text: message.trim().to_owned(),
                                 repeats: None,
@@ -301,18 +314,5 @@ impl Agent {
             ()=signal.cancelled()=>Err("Cancelled".into()),
             ()=self.inbox.wait(previous_replies)=>Ok("Input available".into()),
         }
-    }
-}
-
-impl Slot {
-    fn send(&mut self, text: String) -> Result<(), String> {
-        let a = self
-            .active
-            .as_ref()
-            .filter(|a| !a.finishing && !a.cancel.is_cancelled())
-            .ok_or("Subagent inactive. Resume with subagent and agent_id.")?;
-        self.record.visible.state = State::Running;
-        a.inbox.delegate(text);
-        Ok(())
     }
 }

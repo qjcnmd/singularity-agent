@@ -277,7 +277,8 @@ impl SubagentConfig {
     ) -> Result<Delegation, String> {
         let mut options = build_options(models, servers);
         if !interactive_ui {
-            options.tools.retain(|name| name != "todo");
+            let todo = BuiltinToolName::Todo.module_id().expect("todo module id");
+            options.tools.retain(|name| name != todo);
         }
         let settings = {
             let _guard = self.lock();
@@ -286,7 +287,7 @@ impl SubagentConfig {
         let mut settings = settings;
         normalize_model(&mut settings);
         if !interactive_ui && let Some(tools) = &mut settings.tools {
-            tools.remove("todo");
+            tools.remove(BuiltinToolName::Todo.module_id().expect("todo module id"));
         }
         let resolved = resolve_loaded(&settings, &options, Some(parent));
         if let Some(reason) = &resolved.unavailable {
@@ -570,7 +571,10 @@ impl Delegation {
         let overrides = input.overrides;
         let selection = self.selection(overrides.model.as_deref(), overrides.reasoning_effort.as_deref())?;
         let options = &self.options;
-        let mut disabled_modules = vec!["ask-user-question".into(), "subagent".into()];
+        let mut disabled_modules = vec![
+            BuiltinToolName::AskUserQuestion.module_id().expect("ask-user-question module id").into(),
+            BuiltinToolName::Subagent.module_id().expect("subagent module id").into(),
+        ];
         let pin_mcp = overrides.mcp.is_some() || s.mcp.is_some() || s.locked.contains(&Field::Mcp);
         let mut allowed_mcp = None;
         // Preserve exclusions even if web credentials or new servers appear after launch.

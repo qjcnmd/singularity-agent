@@ -46,3 +46,17 @@ builtin_tools! {
     WaitAgent => "wait_agent",
     StopAgent => "stop_agent",
 }
+
+impl BuiltinToolName {
+    /// Module identifier used by disabled-module sets and module option lists.
+    pub const fn module_id(self) -> Option<&'static str> {
+        match self {
+            Self::Todo => Some("todo"),
+            Self::AskUserQuestion => Some("ask-user-question"),
+            Self::CodeExec => Some("code-exec"),
+            Self::WebSearch | Self::WebFetch => Some("web"),
+            Self::Subagent | Self::SendMessage | Self::WaitAgent | Self::StopAgent => Some("subagent"),
+            _ => None,
+        }
+    }
+}

@@ -127,7 +127,13 @@ impl UserInput {
             skills,
         });
         let mut content = vec![model::ContentBlock::text(model_text)];
-        content.extend(self.skills.iter().map(|skill| model::ContentBlock::text(skill.content.clone())));
+        content.extend(self.skills.iter().map(|skill| {
+            model::ContentBlock::injected_skill(
+                skill.content.clone(),
+                skill.name.clone(),
+                Some(skill.path.clone()),
+            )
+        }));
         content.extend(self.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
         (model::Message::User { content }, display)
     }
@@ -419,6 +425,11 @@ impl SteeringInboxHandle {
             input: QueuedInputKind::Agent(text),
             message_id: id,
         });
+    }
+
+    pub(super) fn has_message(&self, id: &str) -> bool {
+        let inbox = self.lock();
+        inbox.entries.iter().chain(&inbox.deferred).any(|entry| entry.message_id == id)
     }
 
     // Opening history must never start a provider request.

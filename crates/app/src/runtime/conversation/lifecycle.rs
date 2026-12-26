@@ -66,6 +66,7 @@ impl SessionActor {
         // Input queued while a manual compaction runs belongs to the next turn. Only a failed
         // turn discards it; a failed compaction leaves the queue intact.
         if failed && source != SessionOperation::Compaction {
+            self.resources.handles.collaboration.stop_waiting();
             self.state.pause_background_resume(&self.resources.steering_inbox);
         }
         if failure.is_some() {
