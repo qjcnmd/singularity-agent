@@ -168,7 +168,7 @@ async fn failed_manual_compaction_keeps_queued_user_input() {
 }
 
 #[tokio::test]
-async fn aborting_manual_compaction_leaves_queued_input_and_children_untouched() {
+async fn abort_keeps_queued_input_during_manual_compaction_and_pauses_resume_during_a_turn() {
     let selection = ModelSelection {
         provider: "local".into(),
         model: "demo".into(),
@@ -190,6 +190,23 @@ async fn aborting_manual_compaction_leaves_queued_input_and_children_untouched()
         "aborting manual compaction must not discard queued user input"
     );
     assert!(actor.state.auto_resume);
+
+    actor.state.turn = TurnLifecycle::Turn {
+        turn_id: "turn".into(),
+        compacting: false,
+        token: CancellationToken::new(),
+        user_stopped: Arc::default(),
+        questions: Arc::default(),
+        activity: Activity::default(),
+    };
+    actor.abort().expect("abort main turn");
+    let inbox = &actor.resources.steering_inbox;
+    assert!(!inbox.has_user_input());
+    inbox.enqueue(QueuedInput::background("late-result".into()));
+    actor.state.turn = TurnLifecycle::Idle;
+    actor.begin_pending_operation();
+    assert!(!actor.state.turn.is_busy());
+    assert!(!actor.resources.steering_inbox.is_empty());
 }
 
 #[tokio::test]

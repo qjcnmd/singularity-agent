@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use model::ModelClient;
 use protocol::{ModelSelection, TurnErrorDetail, TurnStatus};
@@ -7,13 +6,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Agent, AgentConfig, AgentError, AgentEvent, Collaboration, QueuedInput, RequestContext, SessionHandles,
+    Agent, AgentConfig, AgentError, AgentEvent, Collaboration, RequestContext, SessionHandles,
     SteeringInboxHandle,
 };
 use crate::session::{
     LedgerRecord, SessionEntry, SessionManager, SessionStore, SessionWriter, context, new_entry_id,
 };
-use crate::tools::{BashTasks, FileReadTracker};
 
 pub(super) enum RunResult {
     Completed(String),
@@ -108,39 +106,18 @@ fn prepare(input: ChildRun, turn_id: String) -> Result<Agent, String> {
     let mut session = open_session(&input)?;
     let provider =
         ModelClient::new(&input.parent.models, &input.selection).map_err(|error| error.to_string())?;
-    let file_reads = Arc::new(FileReadTracker::default());
-    let data = session.data();
-    if let Some(index) = data.entries().iter().position(|entry| {
-        matches!(
-            entry,
-            SessionEntry::Record {
-                record: LedgerRecord::OperationStarted,
-                ..
-            }
-        )
-    }) {
-        file_reads.rehydrate_from_entries(data.cwd(), &data.entries()[index..]);
-    }
     session.append_operation_started(turn_id).map_err(|error| error.to_string())?;
-    let writer = SessionWriter::new(session);
-    let inbox = input.inbox.clone();
-    let bash_tasks = BashTasks::new(
-        writer.clone(),
-        Arc::new(move |id| inbox.enqueue(QueuedInput::background(id))),
-        Arc::new(|_| {}),
+    let handles = SessionHandles::new(
+        SessionWriter::new(session),
+        input.parent.models,
+        input.parent.mcp,
+        input.parent.prefix_cache.config_epoch(),
+        input.inbox,
+        input.collaboration,
+        |_| {},
     );
-    let handles = SessionHandles {
-        session: writer,
-        models: input.parent.models,
-        mcp: input.parent.mcp,
-        prefix_cache: Arc::new(super::PrefixCache::new(input.parent.prefix_cache.config_epoch())),
-        file_reads,
-        bash_tasks,
-        steering_inbox: input.inbox.clone(),
-        collaboration: input.collaboration,
-    };
     let requests = RequestContext::new(provider, input.config, handles);
-    Ok(Agent::new(requests, input.inbox, Arc::default()))
+    Ok(Agent::new(requests, Default::default()))
 }
 
 fn failure(error: &AgentError) -> String {
@@ -157,7 +134,7 @@ pub(super) async fn run(
     input: ChildRun,
     turn_id: String,
     mut on_event: impl FnMut(AgentEvent) + Send + 'static,
-) -> Result<(RunResult, String), String> {
+) -> Result<RunResult, String> {
     let cancel = input.cancel.clone();
     let start = turn_id.clone();
     let mut agent = tokio::task::spawn_blocking(move || prepare(input, start))
@@ -194,13 +171,13 @@ pub(super) async fn run(
             Ok(answer) => (TurnStatus::Completed, None, RunResult::Completed(answer)),
         }
     };
-    let leaf = handles
+    handles
         .session
         .write_async(move |writer| {
-            let entry = writer.append_record(LedgerRecord::OperationFinished { turn_id, outcome, error })?;
-            Ok(entry.id().to_owned())
+            writer.append_record(LedgerRecord::OperationFinished { turn_id, outcome, error })?;
+            Ok(())
         })
         .await
         .map_err(|error| error.to_string())?;
-    Ok((result, leaf))
+    Ok(result)
 }

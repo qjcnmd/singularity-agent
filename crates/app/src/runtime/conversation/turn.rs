@@ -187,7 +187,7 @@ impl ConversationResources {
         }
         let context = self.prepare_request_context(selection)?;
         let context_window = context.context_window();
-        let agent = Agent::new(context, self.steering_inbox.clone(), Arc::clone(questions));
+        let agent = Agent::new(context, Arc::clone(questions));
         if token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }

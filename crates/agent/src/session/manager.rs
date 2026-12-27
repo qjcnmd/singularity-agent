@@ -125,16 +125,8 @@ impl SessionManager {
             .query_row(params![self.data.session_id(), id], |row| row.get(0))?)
     }
 
-    pub(crate) fn contains_entry_on_active_branch(&self, id: &str) -> bool {
-        self.data.entries.iter().any(|entry| entry.id() == id)
-    }
-
     pub(crate) fn list_subagents(&self) -> Result<Vec<SubagentMeta>> {
         self.store.list_subagents(self.data.session_id())
-    }
-
-    pub(crate) fn delete_subagent(&self, agent_id: &str, anchor: &str) -> Result<()> {
-        self.store.delete_subagent(self.data.session_id(), agent_id, anchor)
     }
 
     pub(crate) fn save_subagent(&self, meta: &SubagentMeta) -> Result<()> {

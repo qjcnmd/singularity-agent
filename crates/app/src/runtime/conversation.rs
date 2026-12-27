@@ -171,20 +171,6 @@ impl Conversation {
         let steering_inbox = SteeringInboxHandle::default();
         let (mailbox, receiver) = mpsc::unbounded_channel();
         let updates = mailbox.downgrade();
-        let completion_inbox = steering_inbox.clone();
-        let bash_tasks = agent::tools::BashTasks::new(
-            writer.clone(),
-            Arc::new(move |task_id| {
-                completion_inbox.enqueue(agent::agent::QueuedInput::background(task_id));
-            }),
-            Arc::new(move |update| {
-                if let Some(mailbox) = updates.upgrade() {
-                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
-                        actor.on_background_update(update);
-                    })));
-                }
-            }),
-        );
         let changes = mailbox.downgrade();
         let collaboration =
             agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
@@ -195,17 +181,21 @@ impl Conversation {
                     })));
                 }
             });
-        let handles = SessionHandles {
+        let handles = SessionHandles::new(
+            writer,
+            context.models,
+            context.mcp,
+            context.config_epoch,
+            steering_inbox.clone(),
             collaboration,
-            session: writer,
-            models: context.models,
-            mcp: context.mcp,
-            prefix_cache: Arc::new(agent::agent::PrefixCache::new(context.config_epoch)),
-            bash_tasks,
-            file_reads: Arc::new(agent::tools::FileReadTracker::default()),
-            steering_inbox: steering_inbox.clone(),
-        };
-        handles.session.with_sync(|writer| handles.sync_after_branch_change(writer));
+            move |update| {
+                if let Some(mailbox) = updates.upgrade() {
+                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+                        actor.on_background_update(update);
+                    })));
+                }
+            },
+        );
         let resources = Arc::new(ConversationResources {
             cwd: cwd.clone(),
             disabled_modules,

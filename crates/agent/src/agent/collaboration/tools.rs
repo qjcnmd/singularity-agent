@@ -4,7 +4,7 @@ use crate::agent::{
     request::LoadedPrefix,
     subagent_config::{Delegation, DelegationRequest},
 };
-use crate::session::{SubagentDelivery, SubagentMeta, SubagentStatus};
+use crate::session::{SubagentMeta, SubagentStatus};
 use crate::tools::ToolExecution;
 use model::ToolDefinition;
 use protocol::BuiltinToolName as Name;
@@ -119,12 +119,12 @@ impl Agent {
             let mut record = if resume {
                 let existing = slots.get_mut(&id).ok_or("Unknown agent_id")?;
                 if existing.active.is_some() {
-                    existing.send(request.prompt, Some(anchor))?;
+                    existing.send(request.prompt)?;
                     drop(slots);
                     (group.changed)();
                     return Ok(format!("Queued for {id}"));
                 }
-                if existing.record.leaf.is_none() {
+                if !existing.dir.join("singularity.db").is_file() {
                     return Err("No saved history. Omit agent_id to start a new subagent.".into());
                 }
                 let mut resumed = existing.record.clone();
@@ -145,25 +145,21 @@ impl Agent {
                 SubagentMeta {
                     agent_id: id.clone(),
                     anchor: anchor.clone(),
-                    leaf: None,
                     visible,
                     allowed_mcp: request.allowed_mcp,
                     disabled_modules: request.disabled_modules,
                     status: SubagentStatus::Running,
-                    result: None,
+                    pending: Vec::new(),
                 }
             };
             drop(slots);
-            record.leaf = None;
-            record.anchor = anchor.clone();
-            record.result = None;
             record.status = SubagentStatus::Running;
             record.visible.error = None;
             record.visible.state = State::Running;
             config.disabled_modules = record.disabled_modules.clone();
 
             let inbox = SteeringInboxHandle::default();
-            inbox.delegate(request.prompt, None);
+            inbox.delegate(request.prompt);
             let cancel = CancellationToken::new();
             let child = ChildRun {
                 dir: dir.clone(),
@@ -188,10 +184,10 @@ impl Agent {
                     inbox,
                     cancel,
                     suppressed: false,
-                    last_sent: None,
+                    question: None,
                 }),
             };
-            group.register(slot, resume, &signal)?;
+            group.register(slot, &signal)?;
             group.launch(id.clone(), child);
             Ok(format!("agent_id={id}"))
         });
@@ -247,12 +243,7 @@ impl Agent {
                         }
                         let message_id = new_entry_id();
                         if let Some(active) = s.active.as_mut() {
-                            active.last_sent = Some(SubagentDelivery {
-                                delivered_ids: Vec::new(),
-                                id: message_id.clone(),
-                                text: message.trim().to_owned(),
-                                repeats: None,
-                            });
+                            active.question = wait.then(|| message.trim().to_owned());
                         }
                         previous_replies = self.inbox.pending_replies();
                         let kind = if wait {
@@ -261,7 +252,7 @@ impl Agent {
                         } else {
                             "Message"
                         };
-                        g.parent.agent_message(message_id, format!("[{id}] {kind}: {message}"));
+                        g.parent.agent_message(id, message_id, format!("[{id}] {kind}: {message}"), false);
                     }
                     (g.changed)();
                     if wait {
@@ -276,7 +267,7 @@ impl Agent {
                     g.lock()
                         .get_mut(string("agent_id")?)
                         .ok_or("Unknown agent_id")?
-                        .send(message.to_owned(), None)?;
+                        .send(message.to_owned())?;
                 }
                 Ok("Queued".into())
             }
@@ -297,45 +288,15 @@ impl Agent {
 }
 
 impl super::Group {
-    pub(super) fn register(
-        &self,
-        slot: Slot,
-        resume: bool,
-        signal: &CancellationToken,
-    ) -> Result<(), String> {
-        let id = &slot.record.agent_id;
-        if !resume {
-            std::fs::create_dir_all(&slot.dir).map_err(|e| e.to_string())?;
-        }
-        if let Err(error) = self.persist(&slot.record) {
-            if !resume {
-                let _ = std::fs::remove_dir(&slot.dir);
+    pub(super) fn register(&self, slot: Slot, signal: &CancellationToken) -> Result<(), String> {
+        self.session.with_sync(|session| {
+            if signal.is_cancelled() {
+                return Err("Cancelled".to_owned());
             }
-            return Err(error);
-        }
-        let mut slots = self.lock();
-        if signal.is_cancelled() {
-            let previous = slots
-                .get(id)
-                .filter(|old| old.record.anchor == slot.record.anchor)
-                .map(|old| old.record.clone());
-            drop(slots);
-            self.session
-                .with_sync(|session| {
-                    if let Some(previous) = previous {
-                        session.save_subagent(&previous)
-                    } else {
-                        session.delete_subagent(id, &slot.record.anchor)
-                    }
-                })
-                .map_err(|error| error.to_string())?;
-            if !resume {
-                std::fs::remove_dir(&slot.dir).map_err(|error| error.to_string())?;
-            }
-            return Err("Cancelled".into());
-        }
-        slots.insert(id.clone(), slot);
-        drop(slots);
+            session.save_subagent(&slot.record).map_err(|error| error.to_string())?;
+            self.lock().insert(slot.record.agent_id.clone(), slot);
+            Ok::<_, String>(())
+        })?;
         (self.changed)();
         Ok(())
     }

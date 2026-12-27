@@ -39,44 +39,40 @@ impl SubagentStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubagentDelivery {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) repeats: Option<String>,
     pub(crate) id: String,
     pub(crate) text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) delivered_ids: Vec<String>,
 }
 
-impl SubagentDelivery {
-    pub(crate) fn remember_delivery(&mut self) {
-        if !self.delivered_ids.contains(&self.id) {
-            self.delivered_ids.push(self.id.clone());
-        }
-    }
+// Keep the single-report object readable when a new assignment finishes before
+// the parent has consumed its previous result.
+#[derive(Serialize, Deserialize)]
+struct StoredResult {
+    #[serde(flatten)]
+    latest: SubagentDelivery,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<SubagentDelivery>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SubagentMeta {
     pub(crate) agent_id: String,
     pub(crate) anchor: String,
-    pub(crate) leaf: Option<String>,
     pub(crate) visible: VisibleSubagent,
     pub(crate) disabled_modules: Vec<String>,
     pub(crate) allowed_mcp: Option<Vec<String>>,
     pub(crate) status: SubagentStatus,
-    pub(crate) result: Option<SubagentDelivery>,
+    pub(crate) pending: Vec<SubagentDelivery>,
 }
 
 impl SessionStore {
     pub(crate) fn list_subagents(&self, session_id: &str) -> Result<Vec<SubagentMeta>> {
-        type RawSubagentRow =
-            (String, String, Option<String>, String, String, Option<String>, String, Option<String>);
+        type RawSubagentRow = (String, String, String, String, Option<String>, String, Option<String>);
         let raw: Vec<RawSubagentRow> = {
             let db = self.lock_read();
             let mut statement = db.prepare_cached(
-                "SELECT agent_id, anchor, leaf, visible_json, disabled_modules_json,
+                "SELECT agent_id, anchor, visible_json, disabled_modules_json,
                         allowed_mcp_json, status, result_json
-                 FROM subagents WHERE session_id = ?1 ORDER BY agent_id",
+                 FROM subagents WHERE session_id = ?1 ORDER BY updated_at DESC, rowid DESC",
             )?;
             let rows = statement.query_map([session_id], |row| {
                 Ok((
@@ -87,50 +83,63 @@ impl SessionStore {
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
-                    row.get(7)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut metas = Vec::with_capacity(raw.len());
-        for (agent_id, anchor, leaf, visible_json, disabled_json, allowed_json, status, result_json) in raw {
+        let mut metas = std::collections::BTreeMap::new();
+        for (agent_id, anchor, visible_json, disabled_json, allowed_json, status, result_json) in raw {
+            if metas.contains_key(&agent_id) {
+                continue;
+            }
             let status = SubagentStatus::parse(&status).ok_or_else(|| {
                 super::SessionError::InvalidSession(format!("invalid subagent status: {status}"))
             })?;
-            metas.push(SubagentMeta {
-                agent_id,
-                anchor,
-                leaf,
-                visible: serde_json::from_str(&visible_json)?,
-                disabled_modules: serde_json::from_str(&disabled_json)?,
-                allowed_mcp: allowed_json.as_deref().map(serde_json::from_str).transpose()?,
-                status,
-                result: result_json.as_deref().map(serde_json::from_str).transpose()?,
-            });
+            metas.insert(
+                agent_id.clone(),
+                SubagentMeta {
+                    agent_id,
+                    anchor,
+                    visible: serde_json::from_str(&visible_json)?,
+                    disabled_modules: serde_json::from_str(&disabled_json)?,
+                    allowed_mcp: allowed_json.as_deref().map(serde_json::from_str).transpose()?,
+                    status,
+                    pending: match result_json {
+                        Some(json)
+                            if matches!(status, SubagentStatus::Running | SubagentStatus::Undelivered) =>
+                        {
+                            let StoredResult { latest, mut earlier } = serde_json::from_str(&json)?;
+                            earlier.push(latest);
+                            earlier
+                        }
+                        _ => Vec::new(),
+                    },
+                },
+            );
         }
-        Ok(metas)
-    }
-
-    pub(crate) fn delete_subagent(&self, session_id: &str, agent_id: &str, anchor: &str) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM subagents WHERE session_id = ?1 AND agent_id = ?2 AND anchor = ?3",
-            rusqlite::params![session_id, agent_id, anchor],
-        )?;
-        Ok(())
+        Ok(metas.into_values().collect())
     }
 
     pub(crate) fn save_subagent(&self, session_id: &str, meta: &SubagentMeta) -> Result<()> {
         let visible_json = serde_json::to_string(&meta.visible)?;
         let disabled_json = serde_json::to_string(&meta.disabled_modules)?;
         let allowed_json = meta.allowed_mcp.as_ref().map(serde_json::to_string).transpose()?;
-        let result_json = meta.result.as_ref().map(serde_json::to_string).transpose()?;
+        let result_json = meta
+            .pending
+            .split_last()
+            .map(|(latest, earlier)| {
+                serde_json::to_string(&StoredResult {
+                    latest: latest.clone(),
+                    earlier: earlier.to_vec(),
+                })
+            })
+            .transpose()?;
         self.lock().execute(
             "INSERT INTO subagents(
-                session_id, agent_id, anchor, leaf, visible_json, disabled_modules_json,
+                session_id, agent_id, anchor, visible_json, disabled_modules_json,
                 allowed_mcp_json, status, result_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(session_id, agent_id, anchor) DO UPDATE SET
-                leaf = excluded.leaf,
                 visible_json = excluded.visible_json,
                 disabled_modules_json = excluded.disabled_modules_json,
                 allowed_mcp_json = excluded.allowed_mcp_json,
@@ -141,7 +150,6 @@ impl SessionStore {
                 session_id,
                 meta.agent_id,
                 meta.anchor,
-                meta.leaf,
                 visible_json,
                 disabled_json,
                 allowed_json,

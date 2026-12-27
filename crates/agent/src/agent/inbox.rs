@@ -345,20 +345,15 @@ pub struct QueuedInput {
 
 #[derive(Debug, Clone)]
 pub(super) enum QueuedInputKind {
-    Agent(String),
-    User {
-        input: UserInput,
-        anchor: Option<String>,
-    },
-    Background {
-        task_id: String,
-    },
+    Agent { sender: String, text: String },
+    User(UserInput),
+    Background { task_id: String },
 }
 
 impl QueuedInput {
     pub fn new(input: UserInput) -> Self {
         Self {
-            input: QueuedInputKind::User { input, anchor: None },
+            input: QueuedInputKind::User(input),
             message_id: crate::session::new_entry_id(),
         }
     }
@@ -372,8 +367,8 @@ impl QueuedInput {
 
     fn user_input(&self) -> Option<&UserInput> {
         match &self.input {
-            QueuedInputKind::User { input, .. } => Some(input),
-            QueuedInputKind::Agent(_) | QueuedInputKind::Background { .. } => None,
+            QueuedInputKind::User(input) => Some(input),
+            QueuedInputKind::Agent { .. } | QueuedInputKind::Background { .. } => None,
         }
     }
 
@@ -392,7 +387,7 @@ struct SteeringInbox {
 pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>, Arc<tokio::sync::Notify>);
 
 impl SteeringInboxHandle {
-    pub(super) fn delegate(&self, text: String, anchor: Option<String>) {
+    pub(super) fn delegate(&self, text: String) {
         let input = UserInput {
             text,
             images: Vec::new(),
@@ -400,10 +395,7 @@ impl SteeringInboxHandle {
             annotations: Vec::new(),
             skills: Vec::new(),
         };
-        self.enqueue(QueuedInput {
-            input: QueuedInputKind::User { input, anchor },
-            message_id: crate::session::new_entry_id(),
-        });
+        self.enqueue(QueuedInput::new(input));
     }
 
     pub fn enqueue(&self, request: QueuedInput) {
@@ -422,20 +414,19 @@ impl SteeringInboxHandle {
         }
     }
 
-    pub(super) fn agent_message(&self, id: String, text: String) {
-        self.enqueue(QueuedInput {
-            input: QueuedInputKind::Agent(text),
+    pub(super) fn agent_message(&self, sender: &str, id: String, text: String, deferred: bool) {
+        let request = QueuedInput {
+            input: QueuedInputKind::Agent { sender: sender.to_owned(), text },
             message_id: id,
-        });
+        };
+        if deferred {
+            self.lock().deferred.push_back(request);
+        } else {
+            self.enqueue(request);
+        }
     }
 
-    pub(super) fn defer_agent_message(&self, id: String, text: String) {
-        self.lock().deferred.push_back(QueuedInput {
-            input: QueuedInputKind::Agent(text),
-            message_id: id,
-        });
-    }
-
+    #[cfg(test)]
     pub(super) fn has_message(&self, id: &str) -> bool {
         let inbox = self.lock();
         inbox.entries.iter().chain(&inbox.deferred).any(|entry| entry.message_id == id)
@@ -449,14 +440,17 @@ impl SteeringInboxHandle {
         std::mem::swap(entries, deferred);
     }
 
-    pub fn clear_agent_messages(&self) {
-        self.lock().entries.retain(|e| !matches!(e.input, QueuedInputKind::Agent(_)));
-    }
-
     pub fn cancel(&self) {
         self.lock().entries.retain(|entry| entry.user_input().is_none());
     }
 
+    pub(super) fn on_branch_change(&self) {
+        let mut inbox = self.lock();
+        let SteeringInbox { entries, deferred } = &mut *inbox;
+        deferred.extend(entries.drain(..).filter(|msg| matches!(msg.input, QueuedInputKind::Agent { .. })));
+    }
+
+    #[cfg(test)]
     pub(crate) fn clear(&self) {
         *self.lock() = SteeringInbox::default();
     }
@@ -465,11 +459,12 @@ impl SteeringInboxHandle {
         self.lock().entries.is_empty()
     }
 
-    pub(super) fn first_user(&self) -> Option<(String, Option<String>)> {
-        self.lock().entries.iter().find_map(|entry| match &entry.input {
-            QueuedInputKind::User { anchor, .. } => Some((entry.message_id.clone(), anchor.clone())),
-            _ => None,
-        })
+    pub(super) fn first_user_id(&self) -> Option<String> {
+        self.lock()
+            .entries
+            .iter()
+            .find(|entry| entry.user_input().is_some())
+            .map(|entry| entry.message_id.clone())
     }
 
     pub fn has_user_input(&self) -> bool {

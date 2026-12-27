@@ -66,7 +66,6 @@ impl SessionActor {
         // Input queued while a manual compaction runs belongs to the next turn. Only a failed
         // turn discards it; a failed compaction leaves the queue intact.
         if failed && source != SessionOperation::Compaction {
-            self.resources.handles.collaboration.stop_waiting();
             self.state.pause_background_resume(&self.resources.steering_inbox);
         }
         if failure.is_some() {
@@ -118,12 +117,10 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
-        let manual_compaction = matches!(self.state.turn, TurnLifecycle::ManualCompaction { .. });
-        if !self.state.turn.abort() && !self.resources.handles.collaboration.busy() {
+        if !self.state.turn.abort() {
             return Err(ConversationError::Busy);
         }
-        if !manual_compaction {
-            self.resources.handles.collaboration.stop_all();
+        if matches!(self.state.turn, TurnLifecycle::Turn { .. }) {
             self.resources.steering_inbox.cancel();
             self.state.auto_resume = false;
         }

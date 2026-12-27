@@ -222,15 +222,11 @@ impl RequestContext {
         let min_out = min_compaction_output_tokens(model);
         let base_limit = window.saturating_sub(min_out);
         let margin = input_safety_margin(window, base_limit);
-        let collaboration = self.handles.collaboration.clone();
         let identity = self.model_identity();
         let cleared_summary = self
             .handles
             .session
             .write_async(move |writer| {
-                let data = writer.data();
-                let transcript = context::ActiveTranscript::from_session(data);
-                let (_, definition_tokens) = collaboration.checkpoint(data, &transcript, definition_tokens);
                 let message_window = base_limit.saturating_sub(margin).saturating_sub(definition_tokens);
                 if message_window == 0 {
                     return Ok(None);
@@ -396,7 +392,7 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> std::result::Result<ExecutedRequest, (AgentError, u64)> {
-        let definition_tokens = prepared.definition_tokens;
+        let definition_tokens = loaded.definitions.estimated_tokens;
         let (request, input_tokens) =
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
                 .await

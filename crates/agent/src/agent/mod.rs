@@ -115,13 +115,60 @@ pub struct SessionHandles {
 }
 
 impl SessionHandles {
+    pub fn new(
+        session: SessionWriter,
+        models: Arc<model::ModelConfigManager>,
+        mcp: Arc<mcp::McpManager>,
+        epoch: app_core::ConfigEpoch,
+        steering_inbox: SteeringInboxHandle,
+        collaboration: Collaboration,
+        on_background: impl Fn(crate::tools::BashTaskUpdate) + Send + Sync + 'static,
+    ) -> Self {
+        let inbox = steering_inbox.clone();
+        let bash_tasks = crate::tools::BashTasks::new(
+            session.clone(),
+            Arc::new(move |id| inbox.enqueue(QueuedInput::background(id))),
+            Arc::new(on_background),
+        );
+        let file_reads = Arc::new(crate::tools::FileReadTracker::default());
+        session.with_sync(|writer| {
+            let data = writer.data();
+            if collaboration.is_child() {
+                // Inherited parent messages do not establish reads by this session.
+                if let Some(index) = data.entries().iter().position(|entry| {
+                    matches!(
+                        entry,
+                        crate::session::SessionEntry::Record {
+                            record: crate::session::LedgerRecord::OperationStarted,
+                            ..
+                        }
+                    )
+                }) {
+                    file_reads.rehydrate_from_entries(data.cwd(), &data.entries()[index..]);
+                }
+            } else {
+                file_reads.rehydrate_from_session(data);
+                collaboration.restore(writer);
+            }
+        });
+        Self {
+            session,
+            models,
+            mcp,
+            prefix_cache: Arc::new(PrefixCache::new(epoch)),
+            file_reads,
+            steering_inbox,
+            collaboration,
+            bash_tasks,
+        }
+    }
+
     pub fn sync_after_branch_change(&self, session: &crate::session::SessionManager) {
         let data = session.data();
         self.file_reads.rehydrate_from_session(data);
         self.bash_tasks.reload_recorded(data);
+        self.steering_inbox.on_branch_change();
         self.prefix_cache.invalidate();
-        self.steering_inbox.clear();
-        self.collaboration.restore(session);
     }
 }
 
@@ -171,7 +218,8 @@ pub struct Agent {
     final_answer: String,
 }
 impl Agent {
-    pub fn new(requests: RequestContext, inbox: SteeringInboxHandle, questions: Arc<UserQuestions>) -> Self {
+    pub fn new(requests: RequestContext, questions: Arc<UserQuestions>) -> Self {
+        let inbox = requests.handles.steering_inbox.clone();
         Self {
             requests,
             questions,
@@ -294,8 +342,8 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
         let input = match &request.input {
-            QueuedInputKind::User { input, .. } => input,
-            QueuedInputKind::Agent(text) => {
+            QueuedInputKind::User(input) => input,
+            QueuedInputKind::Agent { text, .. } => {
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text.clone())],
                 };
@@ -355,21 +403,17 @@ impl Agent {
         let session = self.requests.handles.session.clone();
         let collaboration = self.requests.handles.collaboration.clone();
         let inbox = source.map(|_| self.inbox.clone());
-        let delivery = matches!(source, Some(QueuedInputKind::Agent(_)));
-        let anchor = match source {
-            Some(QueuedInputKind::User { anchor, .. }) => anchor.clone(),
+        let sender = match source {
+            Some(QueuedInputKind::Agent { sender, .. }) => Some(sender.clone()),
             _ => None,
         };
         let id = id.to_string();
         let images = images.to_vec();
         Ok(tokio::task::spawn_blocking(move || {
             session.with_sync(|writer| {
-                if let Some(anchor) = anchor {
-                    collaboration.begin_assignment(writer, anchor)?;
-                }
                 let entry = writer.append_message_with_images(&id, message, None, display, &images)?.clone();
-                if delivery {
-                    collaboration.mark_delivered(writer, &id);
+                if let Some(sender) = sender {
+                    collaboration.mark_delivered(writer, &sender, &id);
                 }
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
