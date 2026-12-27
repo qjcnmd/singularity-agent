@@ -323,8 +323,7 @@ impl RequestContext {
     ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
         let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
         let parent = self.handles.session.read_async(|data| data.latest_selection().clone()).await;
-        let (child, has_group, busy) = self.handles.collaboration.assembly_state();
-        let collaboration = modules::CollaborationHint { child, has_group, busy, parent };
+        let collaboration = self.handles.collaboration.assembly_hint(parent);
         let assembly = modules::load(
             &cwd,
             &self.config,

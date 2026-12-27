@@ -195,6 +195,7 @@ pub fn builtin_tool_spec(name: BuiltinToolName) -> ToolSpec {
             ..ToolSpec::new(Some("委派任务"), Icon::Skill, Activity::Other)
         },
         BuiltinToolName::SendMessage => ToolSpec::new(Some("发送消息"), Icon::Question, Activity::Other),
+        BuiltinToolName::ListAgents => ToolSpec::new(Some("查看代理"), Icon::Todo, Activity::Other),
         BuiltinToolName::WaitAgent => ToolSpec::new(Some("等待代理"), Icon::Todo, Activity::Other),
         BuiltinToolName::StopAgent => ToolSpec::new(Some("停止代理"), Icon::Skill, Activity::Other),
         BuiltinToolName::McpSchema => ToolSpec::new(None, Icon::Mcp, Activity::Other),
@@ -245,7 +246,10 @@ pub fn tool_argument(name: &str, args: &Value) -> Option<String> {
             text_field(input, "description").or_else(|| text_field(input, "agent_id"))
         }
         BuiltinToolName::SendMessage | BuiltinToolName::StopAgent => text_field(input, "agent_id"),
-        BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion | BuiltinToolName::WaitAgent => None,
+        BuiltinToolName::Todo
+        | BuiltinToolName::AskUserQuestion
+        | BuiltinToolName::ListAgents
+        | BuiltinToolName::WaitAgent => None,
     }
 }
 
@@ -279,6 +283,7 @@ pub fn tool_summary(name: &str, args: &Value) -> Option<String> {
         BuiltinToolName::Read
         | BuiltinToolName::Subagent
         | BuiltinToolName::SendMessage
+        | BuiltinToolName::ListAgents
         | BuiltinToolName::WaitAgent
         | BuiltinToolName::StopAgent
         | BuiltinToolName::Grep

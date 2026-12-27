@@ -248,6 +248,7 @@ pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
 pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
     match tool {
         BuiltinToolName::Subagent
+        | BuiltinToolName::ListAgents
         | BuiltinToolName::WaitAgent
         | BuiltinToolName::SendMessage
         | BuiltinToolName::StopAgent => BuiltinToolPolicy {
@@ -452,6 +453,7 @@ impl ToolRegistrySnapshot {
         }
         match tool_name {
             BuiltinToolName::Subagent
+            | BuiltinToolName::ListAgents
             | BuiltinToolName::WaitAgent
             | BuiltinToolName::SendMessage
             | BuiltinToolName::StopAgent => Ok(DispatchedTool::Collaboration(tool_name, args.clone())),

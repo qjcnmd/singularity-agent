@@ -22,7 +22,7 @@ pub(crate) use ledger::CommandOutputSnapshot;
 pub use ledger::{BackgroundTask, ProviderAttemptStatus, RequestObservation, RequestPurpose};
 pub use manager::{RewindMessage, SessionData, SessionManager};
 pub use store::SessionStore;
-pub(crate) use subagents::{SubagentDelivery, SubagentMeta, SubagentStatus};
+pub(crate) use subagents::{SubagentDelivery, SubagentMeta};
 
 pub(super) const ATTACHMENT_CATEGORIES: [&str; 2] = ["images", "outputs"];
 

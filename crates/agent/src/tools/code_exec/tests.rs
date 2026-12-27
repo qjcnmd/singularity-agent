@@ -189,7 +189,20 @@ async fn script_exposure_and_raw_invocation_match_enabled_admission_exactly() {
 
     let (_tmp, mut full_reg, ctx) = make_env("admission-parity");
     full_reg.set_skills(Arc::new(app_core::skills::SkillCatalog::default()));
-    check_rejected(&full_reg, &["code_exec", "ask_user_question", "skill", "todo"]);
+    full_reg.collaboration = crate::agent::collaboration::Capabilities::Root(None);
+    check_rejected(
+        &full_reg,
+        &[
+            "code_exec",
+            "ask_user_question",
+            "skill",
+            "todo",
+            "send_message",
+            "list_agents",
+            "wait_agent",
+            "stop_agent",
+        ],
+    );
     std::fs::write(ctx.cwd.join("sample.rs"), "fn main() {}\n").expect("write sample");
 
     let probe = r#"

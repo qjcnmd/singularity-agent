@@ -5,15 +5,8 @@ use crate::session::SessionStore;
 use model::Message;
 use protocol::ModelSelection;
 
-fn test_subagent_meta(
-    agent_id: &str,
-    anchor: &str,
-    status: SubagentStatus,
-    result: Option<SubagentDelivery>,
-) -> SubagentMeta {
+fn test_subagent_meta(agent_id: &str, state: State, result: Option<SubagentDelivery>) -> SubagentMeta {
     SubagentMeta {
-        agent_id: agent_id.into(),
-        anchor: anchor.into(),
         visible: VisibleSubagent {
             agent_id: agent_id.into(),
             description: "task".into(),
@@ -22,13 +15,12 @@ fn test_subagent_meta(
                 model: "demo".into(),
                 reasoning: None,
             },
-            state: State::Running,
+            state,
             error: None,
             usage: None,
         },
         disabled_modules: Vec::new(),
         allowed_mcp: None,
-        status,
         pending: result.into_iter().collect(),
     }
 }
@@ -42,39 +34,28 @@ async fn restore_keeps_children_and_unread_results_across_parent_branches() {
         session
             .append_message_with_id("anchor", Message::user("anchor"), None, None)
             .expect("append anchor");
-        let running = test_subagent_meta("a_running", "anchor", SubagentStatus::Finalizing, None);
+        let running = test_subagent_meta("a_running", State::Waiting, None);
         session.save_subagent(&running).expect("save running");
-        let suppressed = test_subagent_meta(
-            "a_suppressed",
-            "anchor",
-            SubagentStatus::Suppressed,
-            Some(SubagentDelivery {
-                id: "suppressed_res".into(),
-                text: "[a_suppressed] Completed: hidden".into(),
-            }),
-        );
-        session.save_subagent(&suppressed).expect("save suppressed");
         session
             .append_message_with_id("old_only", Message::user("old branch"), None, None)
             .expect("append discarded branch");
-        session.select_branch("anchor", false).expect("switch to anchor");
         let discarded = test_subagent_meta(
             "a_discarded",
-            "old_only",
-            SubagentStatus::Undelivered,
+            State::Completed,
             Some(SubagentDelivery {
                 id: "discarded_res".into(),
                 text: "[a_discarded] Completed: stale".into(),
             }),
         );
         session.save_subagent(&discarded).expect("save discarded");
+        session.select_branch("anchor", false).expect("switch to anchor");
     });
 
     let inbox = SteeringInboxHandle::default();
     let collaboration = Collaboration::root(inbox.clone(), writer.clone(), || {});
     writer.with_sync(|session| collaboration.restore(session));
     let listed = collaboration.list();
-    assert_eq!(listed.len(), 3);
+    assert_eq!(listed.len(), 2);
     assert!(inbox.is_empty(), "opening history must not wake the parent");
     let interrupted = listed
         .iter()
@@ -82,14 +63,11 @@ async fn restore_keeps_children_and_unread_results_across_parent_branches() {
         .expect("interrupted subagent");
     assert_eq!(interrupted.state, State::Interrupted);
     let stored = writer.with_sync(|session| session.list_subagents().expect("list subagents"));
-    let running = stored.iter().find(|meta| meta.agent_id == "a_running").expect("running meta");
-    assert_eq!(running.status, SubagentStatus::Undelivered);
+    let running = stored.iter().find(|meta| meta.visible.agent_id == "a_running").expect("running meta");
+    assert_eq!(running.visible.state, State::Interrupted);
     let delivery = running.pending.first().expect("interrupted delivery");
     assert!(delivery.text.contains("Interrupted") && inbox.has_message(&delivery.id));
-    let suppressed = stored.iter().find(|meta| meta.agent_id == "a_suppressed").expect("suppressed meta");
-    assert_eq!(suppressed.status, SubagentStatus::Suppressed);
-    assert!(suppressed.pending.is_empty(), "suppressed results must never be resurrected");
-    assert!(!inbox.has_message("suppressed_res") && inbox.has_message("discarded_res"));
+    assert!(inbox.has_message("discarded_res"));
 }
 
 #[tokio::test]
@@ -113,8 +91,7 @@ async fn restore_never_replays_a_result_already_saved_by_the_parent() {
             .expect("append delivered result");
         let delivered = test_subagent_meta(
             "a_delivered",
-            "base",
-            SubagentStatus::Undelivered,
+            State::Completed,
             Some(SubagentDelivery {
                 id: "delivered_res".into(),
                 text: "[a_delivered] Completed: ok".into(),
@@ -134,8 +111,7 @@ async fn restore_never_replays_a_result_already_saved_by_the_parent() {
         session.select_branch("delivered_res", false).expect("discard old branch");
         let collision = test_subagent_meta(
             "a_collision",
-            "base",
-            SubagentStatus::Undelivered,
+            State::Completed,
             Some(SubagentDelivery {
                 id: "old_res".into(),
                 text: "[a_collision] Completed: fresh".into(),
@@ -148,12 +124,9 @@ async fn restore_never_replays_a_result_already_saved_by_the_parent() {
     let collaboration = Collaboration::root(inbox.clone(), writer.clone(), || {});
     writer.with_sync(|session| collaboration.restore(session));
     let stored = writer.with_sync(|session| session.list_subagents().expect("list subagents"));
-    let delivered = stored.iter().find(|meta| meta.agent_id == "a_delivered").expect("delivered meta");
-    assert_eq!(delivered.status, SubagentStatus::Delivered);
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|meta| meta.pending.is_empty()));
     assert!(!inbox.has_message("delivered_res"));
-    let collision = stored.iter().find(|meta| meta.agent_id == "a_collision").expect("collision meta");
-    assert!(collision.pending.is_empty());
-    assert_eq!(collision.status, SubagentStatus::Delivered);
     writer.with_sync(|session| {
         for leaf in ["old_res", "delivered_res", "base"] {
             session.select_branch(leaf, false).unwrap();
@@ -179,24 +152,24 @@ async fn followups_share_one_child_history_across_parent_branches() {
         (subagent_dir(session, &id), session.data().latest_selection().clone())
     });
     let inbox = SteeringInboxHandle::default();
-    let slot = |anchor| Slot {
+    let slot = || Slot {
         dir: dir.clone(),
-        record: test_subagent_meta(&id, anchor, SubagentStatus::Running, None),
+        record: test_subagent_meta(&id, State::Running, None),
         active: Some(Active {
             turn_id: new_entry_id(),
             inbox: inbox.clone(),
             cancel: CancellationToken::new(),
             suppressed: false,
-            question: None,
+            last_message: None,
         }),
     };
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    assert!(group.register(slot("z_first"), &cancelled).is_err());
+    assert!(group.register(slot(), &cancelled).is_err());
     assert!(!dir.exists());
     assert!(writer.with_sync(|s| s.list_subagents().unwrap().is_empty()));
 
-    group.register(slot("z_first"), &CancellationToken::new()).unwrap();
+    group.register(slot(), &CancellationToken::new()).unwrap();
     let mut child = SessionStore::open(&dir)
         .unwrap()
         .create(&cwd, id.parse().unwrap(), selection, Vec::new())
@@ -204,7 +177,15 @@ async fn followups_share_one_child_history_across_parent_branches() {
     child.append_message_with_id("one", Message::user("one"), None, None).unwrap();
     ctx.handles.session = SessionWriter::new(child);
     ctx.handles.collaboration = Collaboration { child: Some(id.clone()), ..c.clone() };
-    group.lock().get_mut(&id).unwrap().send("two".into()).unwrap();
+    {
+        let mut slots = group.lock();
+        let slot = slots.get_mut(&id).unwrap();
+        slot.record.visible.state = State::Waiting;
+        slot.active.as_mut().unwrap().last_message = Some("Which branch?".into());
+        slot.send("two".into()).unwrap();
+        assert_eq!(slot.record.visible.state, State::Running);
+        assert!(slot.active.as_ref().unwrap().last_message.is_none());
+    }
     let second = inbox.first_user_id().unwrap();
     ctx.handles.steering_inbox = inbox.clone();
     let mut agent = Agent::new(ctx, Arc::default());
@@ -212,15 +193,13 @@ async fn followups_share_one_child_history_across_parent_branches() {
     drop(agent);
     assert!(!group.finish_run(&id, RunResult::Completed("ok".into()), None));
 
-    for anchor in ["a_resume", "unstarted"] {
-        assert!(group.register(slot(anchor), &cancelled).is_err());
-    }
+    assert!(group.register(slot(), &cancelled).is_err());
     writer.with_sync(|session| {
         let mut stored = session.list_subagents().unwrap();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].status, SubagentStatus::Undelivered);
+        assert_eq!(stored[0].visible.state, State::Completed);
         let pending = stored[0].pending[0].id.clone();
-        stored[0].status = SubagentStatus::Running;
+        stored[0].visible.state = State::Running;
         session.save_subagent(&stored[0]).unwrap();
         c.restore(session);
         let recovered = session.list_subagents().unwrap();
@@ -250,39 +229,25 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
         "child".into(),
         Slot {
             dir: cwd,
-            record: test_subagent_meta("child", "base", SubagentStatus::Running, None),
+            record: test_subagent_meta("child", State::Running, None),
             active: Some(Active {
                 turn_id: new_entry_id(),
                 inbox: child_inbox.clone(),
                 cancel: CancellationToken::new(),
                 suppressed: false,
-                question: None,
+                last_message: None,
             }),
         },
     );
-    {
-        let mut slots = group.lock();
-        let child = slots.get_mut("child").unwrap();
-        child.record.visible.state = State::Waiting;
-        child.active.as_mut().unwrap().question = Some("Which branch?".into());
-    }
-    let mut snapshot = String::new();
-    c.append_snapshot(&mut snapshot);
-    assert!(snapshot.contains("[child] Waiting: task\n  Question: Which branch?"));
-    snapshot.clear();
-    Collaboration { child: Some("child".into()), ..c.clone() }.append_snapshot(&mut snapshot);
-    assert!(snapshot.is_empty());
-    for resume in [true, false] {
+    for (run, resume, unread) in [
+        (RunResult::Completed("ok".into()), true, 0),
+        (RunResult::Failed("unavailable".into()), true, 1),
+        (RunResult::Interrupted, true, 2),
+        (RunResult::Stopped, false, 2),
+    ] {
         let task = writer.with_sync(|_| {
             let worker = Arc::clone(group);
-            let task = std::thread::spawn(move || {
-                worker.finish_run("child", RunResult::Completed("ok".into()), None)
-            });
-            let start = std::time::Instant::now();
-            while group.lock()["child"].record.status != SubagentStatus::Finalizing {
-                assert!(start.elapsed().as_secs() < 5);
-                std::thread::yield_now();
-            }
+            let task = std::thread::spawn(move || worker.finish_run("child", run, None));
             assert!(c.busy());
             if resume {
                 group.lock().get_mut("child").unwrap().send("continue".into()).unwrap();
@@ -293,23 +258,23 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
         });
         assert_eq!(task.join().unwrap(), resume);
         assert_eq!(c.busy(), resume);
-        assert!(inbox.is_empty());
         let rows = writer.with_sync(|s| s.list_subagents().unwrap());
-        let mut snapshot = String::new();
-        c.append_snapshot(&mut snapshot);
-        if resume {
-            assert_eq!(rows[0].status, SubagentStatus::Running);
-            assert!(rows[0].pending.is_empty());
-            assert!(snapshot.contains("[child] Running: task"));
-        } else {
-            assert!(snapshot.is_empty());
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].status, SubagentStatus::Suppressed);
-            assert!(rows[0].pending.is_empty());
-        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].visible.state, if resume { State::Running } else { State::Stopped });
+        assert_eq!(rows[0].pending.len(), unread);
+        assert_eq!(inbox.is_empty(), unread == 0);
+        assert!(rows[0].pending.iter().all(|delivery| inbox.has_message(&delivery.id)));
         assert_eq!(child_inbox.has_user_input(), resume);
         child_inbox.clear();
     }
+    let reopened = SteeringInboxHandle::default();
+    let restored = Collaboration::root(reopened.clone(), writer.clone(), || {});
+    writer.with_sync(|session| restored.restore(session));
+    let stored = writer.with_sync(|s| s.list_subagents().unwrap().pop().unwrap());
+    assert_eq!(stored.pending.len(), 2);
+    assert!(stored.pending[0].text.contains("Failed: unavailable"));
+    assert!(stored.pending[1].text.contains("Interrupted"));
+    assert!(stored.pending.iter().all(|delivery| reopened.has_message(&delivery.id)));
 }
 
 #[tokio::test]
@@ -327,26 +292,26 @@ async fn unconsumed_assignment_is_not_a_followup_and_delivery_waits_for_parent_c
         "child".into(),
         Slot {
             dir: cwd,
-            record: test_subagent_meta("child", "base", SubagentStatus::Running, None),
+            record: test_subagent_meta("child", State::Running, None),
             active: Some(Active {
                 turn_id: new_entry_id(),
                 inbox: child_inbox,
                 cancel: CancellationToken::new(),
                 suppressed: false,
-                question: None,
+                last_message: None,
             }),
         },
     );
     assert!(!group.finish_run("child", RunResult::Failed("unavailable".into()), initial.as_deref()));
     assert!(!c.busy());
     let stored = || writer.with_sync(|s| s.list_subagents().unwrap().pop().unwrap());
-    assert_eq!(stored().status, SubagentStatus::Undelivered);
+    assert_eq!(stored().visible.state, State::Failed);
     let delivery = stored().pending.pop().unwrap();
     assert!(inbox.has_message(&delivery.id));
     ctx.handles.collaboration = c;
     ctx.handles.steering_inbox = inbox;
     let mut agent = Agent::new(ctx, Arc::default());
     agent.drain_inputs(&mut |_| {}, &CancellationToken::new()).await.unwrap();
-    assert_eq!(stored().status, SubagentStatus::Delivered);
+    assert!(stored().pending.is_empty());
     assert!(writer.with_sync(|s| s.contains_entry_on_any_branch(&delivery.id).unwrap()));
 }

@@ -271,8 +271,6 @@ impl RequestContext {
                 crate::session::RequestPurpose::Compaction,
             )
             .await?;
-            let mut snapshots = snapshots;
-            self.handles.collaboration.append_snapshot(&mut snapshots);
             let summary = validate_summary(&executed.turn, raw_prefix_tokens, &snapshots)?;
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);

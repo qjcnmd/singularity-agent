@@ -164,6 +164,7 @@ impl HistoryItem {
                 | Tool::WebSearch
                 | Tool::WebFetch
                 | Tool::McpSchema
+                | Tool::ListAgents
                 | Tool::WaitAgent,
             ) => false,
             Some(Tool::Bash) => {

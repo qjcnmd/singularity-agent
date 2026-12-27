@@ -13,10 +13,9 @@ use super::{
 };
 
 const FOLLOW: &str = "跟随主代理";
-const ROWS: [(Field, &str); 7] = [
+const ROWS: [(Field, &str); 6] = [
     (Field::Model, "模型"),
     (Field::ReasoningEffort, "思考程度"),
-    (Field::ForkContext, "上下文"),
     (Field::Instructions, "指令"),
     (Field::Tools, "工具"),
     (Field::Skills, "Skills"),
@@ -51,7 +50,6 @@ fn summary(field: Field, s: &SubagentSettings) -> String {
             Some(tier) => tier.to_owned(),
             None => FOLLOW.to_owned(),
         },
-        Field::ForkContext => if s.fork_context { "继承对话" } else { "独立" }.to_owned(),
         Field::Instructions => group_summary(field, &s.instructions),
         Field::Tools => group_summary(field, &s.tools),
         Field::Mcp => group_summary(field, &s.mcp),
@@ -139,10 +137,6 @@ fn choices(
                     },
                 );
             }
-        }
-        Field::ForkContext => {
-            push("独立", SubagentSettings { fork_context: false, ..s.clone() });
-            push("继承对话", SubagentSettings { fork_context: true, ..s.clone() });
         }
         Field::Skills => {
             for (label, skills) in [(FOLLOW, None), ("开启", Some(true)), ("关闭", Some(false))] {

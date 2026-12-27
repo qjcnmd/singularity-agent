@@ -403,13 +403,12 @@ impl SteeringInboxHandle {
         self.1.notify_one();
     }
 
-    pub(super) fn pending_replies(&self) -> usize {
-        self.lock().entries.iter().filter(|entry| entry.user_input().is_some()).count()
-    }
-
-    pub(super) async fn wait(&self, previous_replies: Option<usize>) {
-        // The current tool owns the only consumer until it returns.
-        while previous_replies.map_or_else(|| self.is_empty(), |count| self.pending_replies() <= count) {
+    pub(super) async fn wait(&self, from_parent: bool) {
+        while if from_parent {
+            !self.has_user_input()
+        } else {
+            self.is_empty()
+        } {
             self.1.notified().await;
         }
     }

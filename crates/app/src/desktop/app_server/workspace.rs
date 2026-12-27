@@ -191,7 +191,7 @@ impl AppServer {
             servers,
             web,
             interactive_ui,
-            agent::agent::modules::SubagentInput::Root { policy, busy: false },
+            agent::agent::modules::SubagentInput::Root { policy, active_ids: Vec::new() },
         ))
     }
 

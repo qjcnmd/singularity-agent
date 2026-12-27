@@ -4,7 +4,7 @@ use crate::agent::{
     request::LoadedPrefix,
     subagent_config::{Delegation, DelegationRequest},
 };
-use crate::session::{SubagentMeta, SubagentStatus};
+use crate::session::SubagentMeta;
 use crate::tools::ToolExecution;
 use model::ToolDefinition;
 use protocol::BuiltinToolName as Name;
@@ -26,10 +26,10 @@ impl Capabilities {
             Self::None => false,
             Self::Root(policy) => match name {
                 Name::Subagent => policy.is_some(),
-                Name::SendMessage | Name::StopAgent | Name::WaitAgent => true,
+                Name::SendMessage | Name::StopAgent | Name::ListAgents | Name::WaitAgent => true,
                 _ => false,
             },
-            Self::Child => name == Name::SendMessage,
+            Self::Child => matches!(name, Name::SendMessage | Name::WaitAgent),
         }
     }
     pub(crate) fn schema(&self, name: Name) -> Option<ToolDefinition> {
@@ -44,9 +44,19 @@ impl Capabilities {
                 vec!["agent_id", "message"],
             ),
             (Self::Child, Name::SendMessage) => (
-                "Ask the parent a question or flag an issue that needs attention before you finish.",
-                json!({"message":{"type":"string"},"wait_for_reply":{"type":"boolean","description":"Pause until the parent replies."}}),
+                "Send a message to the parent. For a question, call wait_agent next to receive the reply before acting.",
+                json!({"message":{"type":"string"}}),
                 vec!["message"],
+            ),
+            (Self::Child, Name::WaitAgent) => (
+                "Wait for a message from the parent. Call last in the batch. Read the reply before continuing.",
+                json!({}),
+                vec![],
+            ),
+            (_, Name::ListAgents) => (
+                "List subagent IDs, tasks, current states and messages awaiting a reply.",
+                json!({}),
+                vec![],
             ),
             (_, Name::WaitAgent) => (
                 "Wait for a message, result or user input. Call last in the batch. Content arrives separately.",
@@ -74,13 +84,12 @@ impl Agent {
         name: Name,
         args: Value,
         loaded: &LoadedPrefix,
-        anchor: &str,
         cancel: &CancellationToken,
     ) -> ToolExecution {
         let caps = &loaded.registry.collaboration;
         let result = match (name, caps) {
             (Name::Subagent, Capabilities::Root(Some(policy))) => match policy.resolve(&args) {
-                Ok(request) => self.delegate(request, anchor, cancel).await,
+                Ok(request) => self.delegate(request, cancel).await,
                 Err(error) => Err(error),
             },
             _ => self.control(name, &args, cancel).await,
@@ -94,7 +103,6 @@ impl Agent {
     async fn delegate(
         &self,
         request: DelegationRequest,
-        anchor: &str,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
         let handles = &self.requests.handles;
@@ -106,60 +114,65 @@ impl Agent {
             .join("subagents");
         let mut config = self.requests.config.clone();
         let parent = handles.clone();
-        let anchor = anchor.to_owned();
         let signal = cancel.clone();
         let start = tokio::task::spawn_blocking(move || {
-            let mut slots = group.lock();
             if signal.is_cancelled() {
                 return Err("Cancelled".to_owned());
             }
-            let resume = request.agent_id.is_some();
-            let id = request.agent_id.unwrap_or_else(new_entry_id);
-            let dir = path.join(&id);
-            let mut record = if resume {
-                let existing = slots.get_mut(&id).ok_or("Unknown agent_id")?;
-                if existing.active.is_some() {
-                    existing.send(request.prompt)?;
+            let (record, prompt, resume) = match request {
+                DelegationRequest::Resume { agent_id, prompt, description } => {
+                    let mut slots = group.lock();
+                    let existing = slots.get_mut(&agent_id).ok_or("Unknown agent_id")?;
+                    if existing.active.is_some() {
+                        existing.send(prompt)?;
+                        drop(slots);
+                        (group.changed)();
+                        return Ok(format!("Queued for {agent_id}"));
+                    }
+                    let mut record = existing.record.clone();
                     drop(slots);
-                    (group.changed)();
-                    return Ok(format!("Queued for {id}"));
+                    if !path.join(&agent_id).join("singularity.db").is_file() {
+                        return Err("No saved history. Omit agent_id to start a new subagent.".into());
+                    }
+                    record.visible.description =
+                        description.unwrap_or_else(|| prompt.chars().take(52).collect());
+                    record.visible.error = None;
+                    record.visible.state = State::Running;
+                    (record, prompt, true)
                 }
-                if !existing.dir.join("singularity.db").is_file() {
-                    return Err("No saved history. Omit agent_id to start a new subagent.".into());
-                }
-                let mut resumed = existing.record.clone();
-                resumed.visible.description =
-                    request.description.unwrap_or_else(|| request.prompt.chars().take(52).collect());
-                resumed
-            } else {
-                let description =
-                    request.description.unwrap_or_else(|| request.prompt.chars().take(52).collect());
-                let visible = VisibleSubagent {
-                    agent_id: id.clone(),
+                DelegationRequest::New {
+                    prompt,
                     description,
-                    selection: request.selection,
-                    state: State::Running,
-                    error: None,
-                    usage: None,
-                };
-                SubagentMeta {
-                    agent_id: id.clone(),
-                    anchor: anchor.clone(),
-                    visible,
-                    allowed_mcp: request.allowed_mcp,
-                    disabled_modules: request.disabled_modules,
-                    status: SubagentStatus::Running,
-                    pending: Vec::new(),
+                    selection,
+                    allowed_mcp,
+                    disabled_modules,
+                } => {
+                    let visible = VisibleSubagent {
+                        agent_id: new_entry_id(),
+                        description: description.unwrap_or_else(|| prompt.chars().take(52).collect()),
+                        selection,
+                        state: State::Running,
+                        error: None,
+                        usage: None,
+                    };
+                    (
+                        SubagentMeta {
+                            visible,
+                            allowed_mcp,
+                            disabled_modules,
+                            pending: Vec::new(),
+                        },
+                        prompt,
+                        false,
+                    )
                 }
             };
-            drop(slots);
-            record.status = SubagentStatus::Running;
-            record.visible.error = None;
-            record.visible.state = State::Running;
+            let id = record.visible.agent_id.clone();
+            let dir = path.join(&id);
             config.disabled_modules = record.disabled_modules.clone();
 
             let inbox = SteeringInboxHandle::default();
-            inbox.delegate(request.prompt);
+            inbox.delegate(prompt);
             let cancel = CancellationToken::new();
             let child = ChildRun {
                 dir: dir.clone(),
@@ -167,7 +180,6 @@ impl Agent {
                 parent,
                 config,
                 selection: record.visible.selection.clone(),
-                fork_context: (!resume && request.fork_context).then_some(anchor),
                 inbox: inbox.clone(),
                 cancel: cancel.clone(),
                 collaboration: Collaboration {
@@ -184,7 +196,7 @@ impl Agent {
                     inbox,
                     cancel,
                     suppressed: false,
-                    question: None,
+                    last_message: None,
                 }),
             };
             group.register(slot, &signal)?;
@@ -204,23 +216,75 @@ impl Agent {
                 .ok_or_else(|| format!("Missing {key}"))
         };
         let allowed = match (name, &c.child) {
-            (Name::WaitAgent, None) => &[][..],
+            (Name::WaitAgent, _) | (Name::ListAgents, None) => &[][..],
             (Name::StopAgent, None) => &["agent_id"][..],
             (Name::SendMessage, None) => &["agent_id", "message"][..],
-            (Name::SendMessage, Some(_)) => &["message", "wait_for_reply"][..],
+            (Name::SendMessage, Some(_)) => &["message"][..],
             _ => return Err("Unavailable capability".into()),
         };
         if !args.as_object().is_some_and(|a| a.keys().all(|k| allowed.contains(&k.as_str()))) {
             return Err("Invalid arguments".into());
         }
         match name {
+            Name::ListAgents => {
+                let agents = g
+                    .lock()
+                    .values()
+                    .map(|slot| {
+                        let current = &slot.record.visible;
+                        let mut row = json!({
+                            "agent_id": current.agent_id,
+                            "description": current.description,
+                            "state": current.state,
+                        });
+                        if current.state == State::Waiting
+                            && let Some(message) =
+                                slot.active.as_ref().and_then(|active| active.last_message.as_ref())
+                        {
+                            row["message"] = json!(message);
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Value::Array(agents).to_string())
+            }
             Name::WaitAgent => {
-                if !g.lock().values().any(|s| s.record.visible.state == State::Running)
-                    && self.inbox.is_empty()
-                {
-                    return Err("No subagent can proceed. Reply to any pending questions.".into());
+                if let Some(id) = &c.child {
+                    {
+                        let mut slots = g.lock();
+                        let slot = slots.get_mut(id).ok_or("Unknown sender")?;
+                        if self.inbox.has_user_input() {
+                            return Ok("Input available".into());
+                        }
+                        if slot.active.as_ref().is_none_or(|active| active.last_message.is_none()) {
+                            return Err("Send the parent a message before waiting for a reply.".into());
+                        }
+                        slot.record.visible.state = State::Waiting;
+                    }
+                    g.settled.notify_waiters();
+                    (g.changed)();
+                    tokio::select! {
+                        () = cancel.cancelled() => Err("Cancelled".into()),
+                        () = self.inbox.wait(true) => Ok("Input available".into()),
+                    }
+                } else {
+                    loop {
+                        // A child can start waiting after the parent consumed its question.
+                        let changed = g.settled.notified();
+                        if !g.lock().values().any(|s| s.record.visible.state == State::Running)
+                            && self.inbox.is_empty()
+                        {
+                            return Err(
+                                "No subagent can proceed. Check list_agents for pending questions.".into()
+                            );
+                        }
+                        tokio::select! {
+                            () = cancel.cancelled() => return Err("Cancelled".into()),
+                            () = self.inbox.wait(false) => return Ok("Input available".into()),
+                            () = changed => {}
+                        }
+                    }
                 }
-                self.wait_for_mail(cancel, None).await
             }
             Name::StopAgent => {
                 c.stop(string("agent_id")?)?;
@@ -229,60 +293,24 @@ impl Agent {
             Name::SendMessage => {
                 let message = string("message")?;
                 if let Some(id) = &c.child {
-                    let wait = match args.get("wait_for_reply") {
-                        None => false,
-                        Some(v) => v.as_bool().ok_or("Expected boolean wait_for_reply")?,
-                    };
-                    let previous_replies;
-                    {
-                        let mut slots = g.lock();
-                        let s = slots.get_mut(id).ok_or("Unknown sender")?;
-                        if cancel.is_cancelled() || s.active.as_ref().is_none_or(|a| a.cancel.is_cancelled())
-                        {
-                            return Err("Stopped".into());
-                        }
-                        let message_id = new_entry_id();
-                        if let Some(active) = s.active.as_mut() {
-                            active.question = wait.then(|| message.trim().to_owned());
-                        }
-                        previous_replies = self.inbox.pending_replies();
-                        let kind = if wait {
-                            s.record.visible.state = State::Waiting;
-                            "Question"
-                        } else {
-                            "Message"
-                        };
-                        g.parent.agent_message(id, message_id, format!("[{id}] {kind}: {message}"), false);
+                    let mut slots = g.lock();
+                    let active =
+                        slots.get_mut(id).and_then(|slot| slot.active.as_mut()).ok_or("Unknown sender")?;
+                    if cancel.is_cancelled() || active.cancel.is_cancelled() {
+                        return Err("Stopped".into());
                     }
-                    (g.changed)();
-                    if wait {
-                        let result = self.wait_for_mail(cancel, Some(previous_replies)).await;
-                        if let Some(s) = g.lock().get_mut(id) {
-                            s.record.visible.state = State::Running;
-                        }
-                        (g.changed)();
-                        return result;
-                    }
+                    active.last_message = Some(message.to_owned());
+                    g.parent.agent_message(id, new_entry_id(), format!("[{id}] Message: {message}"), false);
                 } else {
                     g.lock()
                         .get_mut(string("agent_id")?)
                         .ok_or("Unknown agent_id")?
                         .send(message.to_owned())?;
                 }
+                (g.changed)();
                 Ok("Queued".into())
             }
             _ => Err("Unknown action".into()),
-        }
-    }
-
-    async fn wait_for_mail(
-        &self,
-        signal: &CancellationToken,
-        previous_replies: Option<usize>,
-    ) -> Result<String, String> {
-        tokio::select! {
-            ()=signal.cancelled()=>Err("Cancelled".into()),
-            ()=self.inbox.wait(previous_replies)=>Ok("Input available".into()),
         }
     }
 }
@@ -294,7 +322,7 @@ impl super::Group {
                 return Err("Cancelled".to_owned());
             }
             session.save_subagent(&slot.record).map_err(|error| error.to_string())?;
-            self.lock().insert(slot.record.agent_id.clone(), slot);
+            self.lock().insert(slot.record.visible.agent_id.clone(), slot);
             Ok::<_, String>(())
         })?;
         (self.changed)();

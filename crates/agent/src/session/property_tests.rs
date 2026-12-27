@@ -625,10 +625,6 @@ proptest! {
                 }
                 DagOp::AppendToolBatch { tool_count, large_result } => {
                     seq += 1;
-                    let expected_fork = context::project_messages(
-                        context::ActiveTranscript::from_session(mgr.data()).entries(),
-                        &context::cleared_tool_result_ids(mgr.data()),
-                    );
                     let calls: Vec<ContentBlock> =
                         (0..tool_count).map(|i| read_tool_call(&format!("tc_{seq}_{i}"), "f.txt")).collect();
                     mgr.append_message_with_id(
@@ -648,8 +644,6 @@ proptest! {
                         )
                         .expect("append tool result");
                     }
-                    let fork = context::messages_before(mgr.data(), &format!("ta_{seq}"));
-                    prop_assert_eq!(fork, Some(expected_fork));
                     branches[active_branch] = entry_ids(&mgr);
                 }
                 DagOp::AppendCompaction => {
@@ -706,7 +700,7 @@ proptest! {
                         mgr.rewind_before_message(&item_id, format!("turn_{seq}"), replacement)
                             .expect("rewind succeeds");
                         prop_assert!(mgr.contains_entry_on_any_branch(target_msg_id).expect("prior branch"));
-                        prop_assert!(context::messages_before(mgr.data(), target_msg_id).is_none());
+                        prop_assert!(!entry_ids(&mgr).contains(target_msg_id));
                         branches.push(entry_ids(&mgr));
                         active_branch = branches.len() - 1;
                     }

@@ -757,7 +757,11 @@ fn settings_close_waits_for_every_save_item() {
 fn subagent_fallback_can_be_saved_without_edits() {
     let mut h = IsolatedAppHarness::start("subagent-fallback", false);
     let config = h._tmp.0.join("home").join("subagents.json");
-    std::fs::write(&config, r#"{"mcp":["missing"],"forkContext":true}"#).unwrap();
+    std::fs::write(
+        &config,
+        r#"{"mcp":["missing"],"forkContext":true,"skills":false,"locked":["fork_context","skills"]}"#,
+    )
+    .unwrap();
     handle_settings(
         &mut h.app,
         SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Subagents),
@@ -765,6 +769,8 @@ fn subagent_fallback_can_be_saved_without_edits() {
     h.drive_until(Duration::from_secs(5), |app| !app.store.pending.subagent_settings_busy);
     let options = h.app.store.backend.subagent_options.as_ref().expect("loaded");
     assert!(options.notice.is_some());
+    assert_eq!(options.settings.skills, Some(false));
+    assert_eq!(options.settings.locked, [protocol::SubagentField::Skills].into());
     assert!(h.app.store.ui.subagent_draft.is_none());
     let resolved = options.settings.clone();
     handle_settings(&mut h.app, SettingsAction::SaveSubagents);

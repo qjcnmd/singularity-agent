@@ -52,6 +52,9 @@ impl BackgroundEntryGuard {
             let mut table = self.manager.lock_table();
             *entry.task.lock().expect("bash task lock") = task.clone();
             table.recorded.insert(self.task_id.clone(), task);
+            if let Err(error) = &completion {
+                table.completion_error.get_or_insert_with(|| error.message().to_owned());
+            }
             table.entries.remove(&self.task_id);
         }
         if let Some(task_id) = completed_task_id {
@@ -71,6 +74,7 @@ impl Drop for BackgroundEntryGuard {
         };
         let message = "后台任务监控异常中断".to_owned();
         let failed_task = self.manager.table.lock().ok().and_then(|mut table| {
+            table.completion_error.get_or_insert_with(|| message.clone());
             let entry = table.entries.remove(&self.task_id);
             let task = table.recorded.get_mut(&self.task_id)?;
             if task.state.is_running() {
@@ -106,6 +110,8 @@ impl CompletionError {
 struct BashTaskTable {
     entries: BTreeMap<String, Arc<Entry>>,
     recorded: BTreeMap<String, BackgroundTask>,
+    // A child can finish after a monitor or storage failure but before the UI callback.
+    completion_error: Option<String>,
 }
 
 pub struct BashTasks {
@@ -133,7 +139,11 @@ impl BashTasks {
     ) -> Arc<Self> {
         let recorded = writer.with_sync(|writer| load_recorded_tasks(writer.data().entries()));
         Arc::new(Self {
-            table: Mutex::new(BashTaskTable { entries: BTreeMap::new(), recorded }),
+            table: Mutex::new(BashTaskTable {
+                entries: BTreeMap::new(),
+                recorded,
+                completion_error: None,
+            }),
             on_update,
             writer,
             on_completed,
@@ -293,6 +303,10 @@ impl BashTasks {
             .expect("bash task lookup completes while the runtime is running")
     }
 
+    pub(crate) fn completion_error(&self) -> Option<String> {
+        self.lock_table().completion_error.clone()
+    }
+
     pub async fn shutdown(&self) -> Result<(), String> {
         let entries: Vec<_> = self.lock_table().entries.values().cloned().collect();
         for entry in &entries {
@@ -430,7 +444,9 @@ impl BashTasks {
             .await
             .expect("bash output read completes while the runtime is running")
             .expect("background command was registered");
-        result.append_content("\n\nRunning in the background; completion arrives via <background-task>. End your turn or continue independent work, and use task_action=\"output\" only if you need live output now.");
+        result.append_content(
+            "\n\nCompletion arrives via <background-task>. Use task_action=\"output\" for live output.",
+        );
         let result = if yield_ms.is_some_and(|ms| ms > 0) {
             result.with_background_yield()
         } else {

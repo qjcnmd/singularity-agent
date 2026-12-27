@@ -43,6 +43,7 @@ builtin_tools! {
     McpCall => "mcp_call",
     Subagent => "subagent",
     SendMessage => "send_message",
+    ListAgents => "list_agents",
     WaitAgent => "wait_agent",
     StopAgent => "stop_agent",
 }
@@ -55,7 +56,9 @@ impl BuiltinToolName {
             Self::AskUserQuestion => Some("ask-user-question"),
             Self::CodeExec => Some("code-exec"),
             Self::WebSearch | Self::WebFetch => Some("web"),
-            Self::Subagent | Self::SendMessage | Self::WaitAgent | Self::StopAgent => Some("subagent"),
+            Self::Subagent | Self::SendMessage | Self::ListAgents | Self::WaitAgent | Self::StopAgent => {
+                Some("subagent")
+            }
             _ => None,
         }
     }

@@ -133,23 +133,8 @@ impl SessionHandles {
         let file_reads = Arc::new(crate::tools::FileReadTracker::default());
         session.with_sync(|writer| {
             let data = writer.data();
-            if collaboration.is_child() {
-                // Inherited parent messages do not establish reads by this session.
-                if let Some(index) = data.entries().iter().position(|entry| {
-                    matches!(
-                        entry,
-                        crate::session::SessionEntry::Record {
-                            record: crate::session::LedgerRecord::OperationStarted,
-                            ..
-                        }
-                    )
-                }) {
-                    file_reads.rehydrate_from_entries(data.cwd(), &data.entries()[index..]);
-                }
-            } else {
-                file_reads.rehydrate_from_session(data);
-                collaboration.restore(writer);
-            }
+            file_reads.rehydrate_from_session(data);
+            collaboration.restore(writer);
         });
         Self {
             session,

@@ -9,7 +9,6 @@ use crate::ModelSelection;
 pub enum SubagentField {
     Model,
     ReasoningEffort,
-    ForkContext,
     Instructions,
     Tools,
     Skills,
@@ -21,7 +20,6 @@ pub enum SubagentField {
 pub struct SubagentSettings {
     pub model: Option<ModelSelection>,
     pub reasoning_effort: Option<String>,
-    pub fork_context: bool,
     pub instructions: Option<BTreeSet<String>>,
     pub tools: Option<BTreeSet<String>>,
     pub skills: Option<bool>,

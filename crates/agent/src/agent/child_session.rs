@@ -9,9 +9,7 @@ use super::{
     Agent, AgentConfig, AgentError, AgentEvent, Collaboration, RequestContext, SessionHandles,
     SteeringInboxHandle,
 };
-use crate::session::{
-    LedgerRecord, SessionEntry, SessionManager, SessionStore, SessionWriter, context, new_entry_id,
-};
+use crate::session::{LedgerRecord, SessionManager, SessionStore, SessionWriter};
 
 pub(super) enum RunResult {
     Completed(String),
@@ -27,7 +25,6 @@ pub(super) struct ChildRun {
     pub(super) config: AgentConfig,
     pub(super) selection: ModelSelection,
     pub(super) resume: bool,
-    pub(super) fork_context: Option<String>,
     pub(super) inbox: SteeringInboxHandle,
     pub(super) collaboration: Collaboration,
     pub(super) cancel: CancellationToken,
@@ -50,53 +47,17 @@ pub fn history(dir: &Path) -> Result<SessionManager, String> {
         .map_err(|error| error.to_string())
 }
 
-fn fork_messages(child: &mut SessionManager, parent: &SessionWriter, anchor: &str) -> Result<(), String> {
-    let (messages, source) = parent.with_sync(|writer| {
-        let data = writer.data();
-        (context::messages_before(data, anchor), data.image_directory())
-    });
-    let messages = messages.ok_or("父会话已切换分支，无法复制指定上下文")?;
-    let target = child.data().image_directory();
-    let mut entries = Vec::with_capacity(messages.len());
-    let timestamp = app_core::now_iso();
-    // Parent messages precede the first child turn. They inform the model without contributing
-    // parent turns, usage, background jobs or file access to the child's own history.
-    for message in messages {
-        for image in message.images() {
-            let id = Uuid::try_parse(&image.id).map_err(|error| error.to_string())?.to_string();
-            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
-            std::fs::copy(source.join(&id), target.join(id)).map_err(|error| error.to_string())?;
-        }
-        entries.push(SessionEntry::Message {
-            id: new_entry_id(),
-            timestamp: timestamp.clone(),
-            message,
-            observation: None,
-            display: None,
-        });
-    }
-    child.append_entries(entries).map_err(|error| error.to_string())
-}
-
 fn open_session(input: &ChildRun) -> Result<SessionManager, String> {
     if input.resume {
         return history(&input.dir);
     }
     let id = child_id(&input.dir)?;
     let cwd = input.parent.session.with_sync(|writer| writer.data().cwd().to_owned());
-    let mut session = SessionStore::open(&input.dir)
+    SessionStore::open(&input.dir)
         .and_then(|store| {
             store.create(&cwd, id, input.selection.clone(), input.config.disabled_modules.clone())
         })
-        .map_err(|error| error.to_string())?;
-    if let Some(anchor) = &input.fork_context
-        && let Err(error) = fork_messages(&mut session, &input.parent.session, anchor)
-    {
-        drop(session);
-        let _ = std::fs::remove_dir_all(&input.dir);
-        return Err(error);
-    }
-    Ok(session)
+        .map_err(|error| error.to_string())
 }
 
 fn prepare(input: ChildRun, turn_id: String) -> Result<Agent, String> {
@@ -147,6 +108,7 @@ pub(super) async fn run(
         Ok(agent.final_answer)
     })
     .await;
+    let unfinished = handles.bash_tasks.is_busy();
     let cleanup = handles.bash_tasks.shutdown().await;
     let mut result = match result {
         Ok(value) => value,
@@ -154,10 +116,18 @@ pub(super) async fn run(
         Err(e) => Err(e.to_string()),
     };
     if let Err(error) = cleanup {
+        tracing::warn!(%error, "subagent background cleanup failed");
         result = Err(match result {
             Ok(_) => error,
             Err(previous) => format!("{previous}; {error}"),
         });
+    }
+    if result.is_ok() {
+        if let Some(error) = handles.bash_tasks.completion_error() {
+            result = Err(format!("Background command failed: {error}"));
+        } else if unfinished {
+            result = Err("Subagent returned with unfinished background commands. They were stopped.".into());
+        }
     }
     let (outcome, error, result) = if cancel.is_cancelled() {
         (TurnStatus::Stopped, None, RunResult::Stopped)

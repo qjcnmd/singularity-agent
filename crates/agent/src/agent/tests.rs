@@ -141,6 +141,7 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
                     | BuiltinToolName::McpCall
                     | BuiltinToolName::Subagent
                     | BuiltinToolName::SendMessage
+                    | BuiltinToolName::ListAgents
                     | BuiltinToolName::WaitAgent
                     | BuiltinToolName::StopAgent
             )
@@ -190,6 +191,7 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
                     | BuiltinToolName::McpCall
                     | BuiltinToolName::Subagent
                     | BuiltinToolName::SendMessage
+                    | BuiltinToolName::ListAgents
                     | BuiltinToolName::WaitAgent
                     | BuiltinToolName::StopAgent
             )
@@ -201,7 +203,7 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
 
 #[tokio::test]
 async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_execution() {
-    use super::subagent_config::{Delegation, settings};
+    use super::subagent_config::{Delegation, DelegationRequest, settings};
     use protocol::{SubagentField, SubagentSettings};
     use serde_json::json;
 
@@ -218,8 +220,11 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         .unwrap()
         .resolve(&json!({"prompt":"task"}))
         .unwrap();
-    assert!(inherited.disabled_modules.iter().any(|id| id == "mcp:offline"));
-    assert!(inherited.allowed_mcp.is_none());
+    assert!(matches!(
+        inherited,
+        DelegationRequest::New { disabled_modules, allowed_mcp: None, .. }
+            if disabled_modules.iter().any(|id| id == "mcp:offline")
+    ));
     let servers = vec!["selected".into(), "other".into()];
     let defaults = SubagentSettings {
         skills: Some(false),
@@ -233,34 +238,41 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
     let schema = policy.schema();
     assert!(schema.description.contains("local/demo") && schema.description.contains("selected"));
     assert!(!schema.description.contains("other"));
-    for key in ["model", "mcp", "skills"] {
+    for key in ["model", "mcp", "skills", "fork_context"] {
         assert!(schema.parameters_schema["properties"]["overrides"]["properties"].get(key).is_none());
     }
     assert!(policy.resolve(&json!({"prompt":"task","overrides":{"skills":true}})).is_err());
+    assert!(policy.resolve(&json!({"prompt":"task","overrides":{"fork_context":true}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","agent_id":"a","overrides":{"tools":[]}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","tools":["read"]})).is_err());
-    let default = policy.resolve(&json!({"prompt":"task"})).expect("use defaults");
-    assert!(!default.fork_context);
-    assert_eq!(default.selection, parent);
+    assert!(matches!(
+        policy.resolve(&json!({"prompt":"continue","agent_id":"a"})),
+        Ok(DelegationRequest::Resume { agent_id, prompt, .. }) if agent_id == "a" && prompt == "continue"
+    ));
     assert!(
         policy
             .resolve(&json!({"prompt":"task","overrides":{"reasoning_effort":"unsupported"}}))
             .is_err()
     );
-    let run = policy
-        .resolve(&json!({"prompt":"task","overrides":{"fork_context":true}}))
-        .expect("allowed override");
-    assert_eq!(run.selection, parent);
-    assert!(run.fork_context);
-    assert_eq!(run.allowed_mcp, Some(vec!["selected".to_owned()]));
+    let DelegationRequest::New {
+        selection, disabled_modules, allowed_mcp, ..
+    } = policy.resolve(&json!({"prompt":"task"})).expect("use defaults")
+    else {
+        unreachable!("no agent_id was supplied")
+    };
+    assert_eq!(selection, parent);
+    assert_eq!(allowed_mcp, Some(vec!["selected".to_owned()]));
     let no_tools = policy
         .resolve(&json!({"prompt":"task","overrides":{"tools":[]}}))
         .expect("disable optional tools");
-    assert!(no_tools.disabled_modules.iter().any(|id| id == "web"));
+    assert!(matches!(
+        no_tools,
+        DelegationRequest::New { disabled_modules, .. } if disabled_modules.iter().any(|id| id == "web")
+    ));
     for id in ["write", "skills", "mcp:other"] {
-        assert!(run.disabled_modules.iter().any(|item| item == id));
+        assert!(disabled_modules.iter().any(|item| item == id));
     }
-    assert!(!run.disabled_modules.iter().any(|item| item == "mcp:selected"));
+    assert!(!disabled_modules.iter().any(|item| item == "mcp:selected"));
 }
 
 pub(super) fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<PrefixCache>, PathBuf) {
@@ -504,7 +516,9 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
     assert!(policy.schema().description.contains("local/demo"));
     assert!(!policy.schema().description.contains("gone/old"));
     let request = policy.resolve(&serde_json::json!({"prompt": "task"})).expect("resolve defaults");
-    assert_eq!(request.selection.provider, "local");
+    assert!(
+        matches!(request, super::subagent_config::DelegationRequest::New { selection, .. } if selection.provider == "local")
+    );
 
     let cancel = CancellationToken::new();
     let mut events = Vec::new();
@@ -521,11 +535,9 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
         .find(|module| module.id == "subagent")
         .expect("subagent module")
         .tokens;
-    let hint = CollaborationHint {
-        child: false,
-        has_group: true,
-        busy: false,
+    let hint = CollaborationHint::Root {
         parent: parent.clone(),
+        active_ids: Vec::new(),
     };
     let inspected = super::modules::inspect(
         &cwd,
@@ -564,19 +576,28 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
             None,
             Arc::clone(&models),
             (&ctx.handles.mcp, None),
-            CollaborationHint { busy, ..hint.clone() },
+            CollaborationHint::Root {
+                parent: parent.clone(),
+                active_ids: if busy { vec!["child-42".to_owned()] } else { vec![] },
+            },
             Some(ctx.context_window()),
             &cancel,
         )
         .await
         .expect("load survives an unavailable subagent module");
+        assert_eq!(
+            assembly.messages.iter().any(|message| message.content().iter().any(
+                |block| matches!(block, model::ContentBlock::Text {text, ..} if text.contains("child-42"))
+            )),
+            busy
+        );
         let module = assembly.modules.iter().find(|m| m.id == "subagent").expect("subagent module");
         assert_eq!(module.detail.contains("已锁定"), !disabled);
         assert_eq!(module.enabled, busy);
         assert_eq!(module.tokens > 0, busy);
         let tools = assembly.registry.provider_schemas();
         assert!(!tools.iter().any(|tool| tool.name == "subagent"));
-        for name in ["send_message", "wait_agent", "stop_agent"] {
+        for name in ["send_message", "list_agents", "wait_agent", "stop_agent"] {
             assert_eq!(tools.iter().any(|tool| tool.name == name), busy, "{name}");
         }
     }

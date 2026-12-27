@@ -15,12 +15,15 @@ use tokio_util::sync::CancellationToken;
 const MAX_PARALLEL_TOOLS: usize = 8;
 const QUESTION_SKIP_MESSAGE: &str =
     "Skipped because ask_user_question was just answered; inspect the user's answer before continuing.";
+const INPUT_SKIP_MESSAGE: &str =
+    "Skipped. Review the preceding tool result and any new input before continuing.";
 const BASH_YIELD_SKIP_MESSAGE: &str = "Skipped because an earlier bash command yielded to the background; wait for it to finish or inspect its status before continuing.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchBarrier {
     None,
     BashYielded,
+    AwaitingModel,
     QuestionAnswered,
 }
 
@@ -61,6 +64,7 @@ fn skip_reason(
     }
     match barrier {
         BatchBarrier::QuestionAnswered => Some(QUESTION_SKIP_MESSAGE),
+        BatchBarrier::AwaitingModel => Some(INPUT_SKIP_MESSAGE),
         BatchBarrier::BashYielded if !concurrency.is_read_only() => Some(BASH_YIELD_SKIP_MESSAGE),
         _ => None,
     }
@@ -154,16 +158,11 @@ impl Agent {
             .session
             .read_async(|data| (data.cwd().to_path_buf(), data.output_directory()))
             .await;
-        let batch_size = tool_calls.len();
         let raw_pending: Vec<_> = tool_calls
             .into_iter()
             .enumerate()
             .map(|(index, call)| {
-                let tool = if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::WaitAgent)
-                    && index + 1 < batch_size
-                {
-                    Err(error_result("Place wait_agent last, after all pending actions."))
-                } else if length_truncated {
+                let tool = if length_truncated {
                     Err(error_result(
                         "tool execution failed: model output was truncated before the tool call completed",
                     ))
@@ -226,8 +225,12 @@ impl Agent {
                     }
                     Ok(DispatchedTool::Collaboration(name, args)) => {
                         let started = Instant::now();
-                        let mut execution =
-                            self.collaborate(name, args, loaded, assistant_result_entry_id, &signal).await;
+                        let mut execution = self.collaborate(name, args, loaded, &signal).await;
+                        if name == BuiltinToolName::WaitAgent
+                            || (name == BuiltinToolName::SendMessage && execution.is_error())
+                        {
+                            barrier = BatchBarrier::AwaitingModel;
+                        }
                         execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
                         if let Err(error) = self
                             .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)

@@ -32,6 +32,7 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
             | BuiltinToolName::AskUserQuestion
             | BuiltinToolName::Subagent
             | BuiltinToolName::SendMessage
+            | BuiltinToolName::ListAgents
             | BuiltinToolName::WaitAgent
             | BuiltinToolName::StopAgent,
         ) => false,

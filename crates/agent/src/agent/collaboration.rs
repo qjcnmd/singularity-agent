@@ -6,10 +6,9 @@ mod tools;
 use super::{
     AgentEvent, SteeringInboxHandle,
     child_session::{self, ChildRun, RunResult},
+    modules::CollaborationHint,
 };
-use crate::session::{
-    SessionManager, SessionWriter, SubagentDelivery, SubagentMeta, SubagentStatus, new_entry_id,
-};
+use crate::session::{SessionManager, SessionWriter, SubagentDelivery, SubagentMeta, new_entry_id};
 use protocol::{SubagentState as State, VisibleSubagent};
 use std::{
     collections::BTreeMap,
@@ -45,7 +44,7 @@ struct Active {
     inbox: SteeringInboxHandle,
     cancel: CancellationToken,
     suppressed: bool,
-    question: Option<String>,
+    last_message: Option<String>,
 }
 
 fn subagent_dir(session: &SessionManager, agent_id: &str) -> PathBuf {
@@ -56,10 +55,11 @@ impl Slot {
     fn send(&mut self, text: String) -> Result<(), String> {
         let active = self
             .active
-            .as_ref()
+            .as_mut()
             .filter(|active| !active.cancel.is_cancelled())
             .ok_or("Subagent inactive. Resume with subagent and agent_id.")?;
         active.inbox.delegate(text);
+        active.last_message = None;
         self.record.visible.state = State::Running;
         self.record.visible.error = None;
         Ok(())
@@ -91,7 +91,7 @@ impl Collaboration {
 
     pub(super) fn restore(&self, session: &SessionManager) {
         let Some(group) = &self.group else { return };
-        if self.child.is_some() {
+        if self.is_child() {
             return;
         }
         let metas = match session.list_subagents() {
@@ -104,14 +104,14 @@ impl Collaboration {
         };
         let mut slots = BTreeMap::new();
         for mut meta in metas {
-            let dir = subagent_dir(session, &meta.agent_id);
+            let id = &meta.visible.agent_id;
+            let dir = subagent_dir(session, id);
             let mut changed = false;
-            if matches!(meta.status, SubagentStatus::Running | SubagentStatus::Finalizing) {
+            if meta.visible.state.is_active() {
                 meta.visible.state = State::Interrupted;
-                meta.status = SubagentStatus::Undelivered;
                 meta.pending.push(SubagentDelivery {
                     id: new_entry_id(),
-                    text: format!("[{}] Interrupted. Check for side effects before retrying.", meta.agent_id),
+                    text: format!("[{id}] Interrupted. Check for side effects before retrying."),
                 });
                 changed = true;
             }
@@ -122,7 +122,7 @@ impl Collaboration {
                     false
                 }
                 Ok(false) => {
-                    group.parent.agent_message(&meta.agent_id, result.id.clone(), result.text.clone(), true);
+                    group.parent.agent_message(id, result.id.clone(), result.text.clone(), true);
                     true
                 }
                 Err(error) => {
@@ -130,13 +130,10 @@ impl Collaboration {
                     true
                 }
             });
-            if meta.pending.is_empty() && meta.status == SubagentStatus::Undelivered {
-                meta.status = SubagentStatus::Delivered;
-            }
             if changed && let Err(error) = session.save_subagent(&meta) {
-                tracing::warn!(%error, agent_id = %meta.agent_id, "saving restored subagent");
+                tracing::warn!(%error, agent_id = %id, "saving restored subagent");
             }
-            slots.insert(meta.agent_id.clone(), Slot { dir, record: meta, active: None });
+            slots.insert(id.clone(), Slot { dir, record: meta, active: None });
         }
         *group.lock() = slots;
     }
@@ -146,27 +143,6 @@ impl Collaboration {
             .as_ref()
             .map(|group| group.lock().values().map(|slot| slot.record.visible.clone()).collect())
             .unwrap_or_default()
-    }
-
-    pub(super) fn append_snapshot(&self, summary: &mut String) {
-        let Some(group) = &self.group else { return };
-        if self.is_child() {
-            return;
-        }
-        let mut first = true;
-        for slot in group.lock().values().filter(|slot| slot.active.is_some()) {
-            if first {
-                summary.push_str("\n\n## Active subagents at compaction\n");
-                first = false;
-            }
-            let agent = &slot.record.visible;
-            let _ = writeln!(summary, "- [{}] {:?}: {}", agent.agent_id, agent.state, agent.description);
-            if agent.state == State::Waiting
-                && let Some(question) = slot.active.as_ref().and_then(|a| a.question.as_ref())
-            {
-                let _ = writeln!(summary, "  Question: {question}");
-            }
-        }
     }
 
     pub fn history_target(&self, id: &str) -> Result<(PathBuf, Option<String>), String> {
@@ -207,9 +183,20 @@ impl Collaboration {
             .is_some_and(|group| group.lock().values().any(|slot| slot.active.is_some()))
     }
 
-    /// `(is_child, has_group, busy)` used to assemble collaboration modules and tools.
-    pub fn assembly_state(&self) -> (bool, bool, bool) {
-        (self.child.is_some(), self.group.is_some(), self.busy())
+    pub fn assembly_hint(&self, parent: protocol::ModelSelection) -> CollaborationHint {
+        if self.is_child() {
+            return CollaborationHint::Child;
+        }
+        let Some(group) = &self.group else {
+            return CollaborationHint::None;
+        };
+        let active_ids = group
+            .lock()
+            .iter()
+            .filter(|(_, slot)| slot.active.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        CollaborationHint::Root { parent, active_ids }
     }
 
     pub(super) fn mark_delivered(&self, session: &SessionManager, sender: &str, delivery_id: &str) {
@@ -222,13 +209,10 @@ impl Collaboration {
                 return;
             };
             record.pending.remove(index);
-            if record.pending.is_empty() && record.status == SubagentStatus::Undelivered {
-                record.status = SubagentStatus::Delivered;
-            }
-            slot.record.clone()
+            record.clone()
         };
         if let Err(error) = session.save_subagent(&record) {
-            tracing::warn!(%error, agent_id = %record.agent_id, "marking subagent result delivered");
+            tracing::warn!(%error, agent_id = %sender, "marking subagent result delivered");
         }
     }
 
@@ -263,11 +247,6 @@ impl Group {
 
     fn launch(self: Arc<Self>, id: String, input: ChildRun) {
         tokio::spawn(self.supervise(id, input));
-    }
-
-    fn finish_notify(&self) {
-        self.settled.notify_waiters();
-        (self.changed)();
     }
 
     async fn supervise(self: Arc<Self>, id: String, mut input: ChildRun) {
@@ -307,18 +286,16 @@ impl Group {
             }
             input = again;
             input.resume = true;
-            input.fork_context = None;
         }
     }
 
     // Keep the active slot reachable by stop_all and delegate until the last write completes.
     fn finish_run(&self, id: &str, run: RunResult, initial_input: Option<&str>) -> bool {
         let dir = {
-            let mut slots = self.lock();
-            let Some(slot) = slots.get_mut(id) else {
+            let slots = self.lock();
+            let Some(slot) = slots.get(id) else {
                 return false;
             };
-            slot.record.status = SubagentStatus::Finalizing;
             slot.dir.clone()
         };
         let (state, error, text) = match run {
@@ -340,7 +317,6 @@ impl Group {
             let mut meta = self.lock()[id].record.clone();
             meta.visible.state = state;
             meta.visible.error = error;
-            meta.status = SubagentStatus::Undelivered;
             meta.pending.push(result.clone());
             if let Err(error) = session.save_subagent(&meta) {
                 tracing::error!(%error, agent_id = %id, "saving child result");
@@ -350,25 +326,22 @@ impl Group {
             let mut slots = self.lock();
             let slot = slots.get_mut(id).expect("active child");
             let active = slot.active.as_mut().expect("child is finalizing");
+            // A failed preparation can leave its own assignment unconsumed.
             let resume = !active.cancel.is_cancelled()
                 && active.inbox.first_user_id().is_some_and(|next| initial_input != Some(&next));
             if resume {
-                // A failed preparation can leave its own assignment unconsumed.
                 active.turn_id = new_entry_id();
-                slot.record.status = SubagentStatus::Running;
-                slot.record.visible.state = State::Running;
-                slot.record.visible.error = None;
-            } else if active.suppressed {
+                meta.visible.state = State::Running;
+                meta.visible.error = None;
+            }
+            // A followup replaces a successful answer, but the parent must still learn about failures.
+            if active.suppressed || (resume && state == State::Completed) {
                 meta.pending.pop();
-                meta.status = if meta.pending.is_empty() {
-                    SubagentStatus::Suppressed
-                } else {
-                    SubagentStatus::Undelivered
-                };
-                slot.record = meta;
             } else {
                 self.parent.agent_message(id, result.id, result.text, false);
-                slot.record = meta;
+            }
+            slot.record = meta;
+            if !resume && !active.suppressed {
                 slot.active = None;
                 return false;
             }
@@ -383,8 +356,9 @@ impl Group {
             resume
         });
         if !resume {
-            self.finish_notify();
+            self.settled.notify_waiters();
         }
+        (self.changed)();
         resume
     }
 }

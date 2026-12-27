@@ -27,7 +27,16 @@ fn config_lock(home: &Path) -> Arc<Mutex<()>> {
 fn read_settings(home: &Path) -> Result<SubagentSettings, String> {
     let path = home.join(CONFIG_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(app_core::strip_utf8_bom(&text))
+        Ok(text) => serde_json::from_str::<Value>(app_core::strip_utf8_bom(&text))
+            .and_then(|mut settings| {
+                if let Some(fields) = settings.as_object_mut() {
+                    fields.remove("forkContext");
+                    if let Some(locked) = fields.get_mut("locked").and_then(Value::as_array_mut) {
+                        locked.retain(|field| field != "fork_context");
+                    }
+                }
+                serde_json::from_value(settings)
+            })
             .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SubagentSettings::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -318,14 +327,19 @@ pub struct Delegation {
 }
 
 #[derive(Debug)]
-pub struct DelegationRequest {
-    pub prompt: String,
-    pub description: Option<String>,
-    pub agent_id: Option<String>,
-    pub selection: ModelSelection,
-    pub disabled_modules: Vec<String>,
-    pub allowed_mcp: Option<Vec<String>>,
-    pub fork_context: bool,
+pub enum DelegationRequest {
+    New {
+        prompt: String,
+        description: Option<String>,
+        selection: ModelSelection,
+        disabled_modules: Vec<String>,
+        allowed_mcp: Option<Vec<String>>,
+    },
+    Resume {
+        prompt: String,
+        description: Option<String>,
+        agent_id: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -343,7 +357,6 @@ struct Input {
 struct Overrides {
     model: Option<String>,
     reasoning_effort: Option<String>,
-    fork_context: Option<bool>,
     instructions: Option<BTreeSet<String>>,
     tools: Option<BTreeSet<String>>,
     skills: Option<bool>,
@@ -358,7 +371,6 @@ fn override_field(name: &str) -> Option<Field> {
     match name {
         "model" => Some(Field::Model),
         "reasoning_effort" => Some(Field::ReasoningEffort),
-        "fork_context" => Some(Field::ForkContext),
         "instructions" => Some(Field::Instructions),
         "tools" => Some(Field::Tools),
         "skills" => Some(Field::Skills),
@@ -459,7 +471,7 @@ impl Delegation {
             Field::Model => !self.candidate_models().is_empty(),
             Field::ReasoningEffort => self.effort_options().len() > 1,
             Field::Mcp => !self.options.mcp.is_empty(),
-            Field::ForkContext | Field::Instructions | Field::Tools | Field::Skills => true,
+            Field::Instructions | Field::Tools | Field::Skills => true,
         }
     }
 
@@ -492,7 +504,6 @@ impl Delegation {
                 json!({"type":"string","enum":efforts}),
                 self.field_available(Field::ReasoningEffort),
             ),
-            (Field::ForkContext, json!(s.fork_context), json!({"type":"boolean"}), true),
             (
                 Field::Instructions,
                 json!(self.enabled(&s.instructions, &options.instructions, "")),
@@ -532,7 +543,7 @@ impl Delegation {
         ToolDefinition {
             name: "subagent".into(),
             description: format!(
-                "Delegate a self-contained task in the shared workspace. Returns an ID immediately. Results arrive automatically. Subagents always have Bash and cannot delegate or ask the user directly.\nDefaults: {defaults}\nLocked: {locked}"
+                "Delegate a self-contained task in the shared workspace. New subagents start without the parent conversation. Returns an ID immediately. Results arrive automatically. Subagents always have Bash and cannot delegate or ask the user directly.\nDefaults: {defaults}\nLocked: {locked}"
             ),
             parameters_schema: json!({"type":"object","properties":properties,"required":["prompt"],"additionalProperties":false}),
         }
@@ -543,11 +554,18 @@ impl Delegation {
         if input.prompt.trim().is_empty() || input.agent_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
             return Err("prompt and any supplied agent_id must be nonempty.".into());
         }
-        let s = &self.options.settings;
-        if let Some(values) = args.get("overrides") {
-            if input.agent_id.is_some() {
+        if let Some(agent_id) = input.agent_id {
+            if args.get("overrides").is_some() {
                 return Err("Omit overrides when using agent_id.".into());
             }
+            return Ok(DelegationRequest::Resume {
+                prompt: input.prompt,
+                description: input.description,
+                agent_id,
+            });
+        }
+        let s = &self.options.settings;
+        if let Some(values) = args.get("overrides") {
             let values = values.as_object().ok_or("Expected overrides object")?;
             for (name, value) in values {
                 let available = override_field(name)
@@ -556,17 +574,6 @@ impl Delegation {
                     return Err(format!("Subagent setting '{name}' is locked or unavailable."));
                 }
             }
-        }
-        if input.agent_id.is_some() {
-            return Ok(DelegationRequest {
-                prompt: input.prompt,
-                description: input.description,
-                agent_id: input.agent_id,
-                selection: self.parent.clone(),
-                disabled_modules: Vec::new(),
-                allowed_mcp: None,
-                fork_context: false,
-            });
         }
         let overrides = input.overrides;
         let selection = self.selection(overrides.model.as_deref(), overrides.reasoning_effort.as_deref())?;
@@ -611,14 +618,12 @@ impl Delegation {
         if !overrides.skills.unwrap_or_else(|| self.skills()) {
             disabled_modules.push(SKILLS_MODULE_ID.into());
         }
-        Ok(DelegationRequest {
+        Ok(DelegationRequest::New {
             prompt: input.prompt,
             description: input.description,
-            agent_id: None,
             selection,
             disabled_modules,
             allowed_mcp,
-            fork_context: overrides.fork_context.unwrap_or(s.fork_context),
         })
     }
 
