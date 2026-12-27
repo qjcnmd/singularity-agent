@@ -40,7 +40,6 @@ pub(crate) struct ToolExecution {
     outcome: ToolOutcome,
     duration_ms: Option<u64>,
     invalidate_prefix: bool,
-    pub(crate) mcp_read_only: bool,
 }
 
 #[derive(Debug)]
@@ -60,7 +59,6 @@ impl ToolExecution {
             outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
             duration_ms: None,
             invalidate_prefix: false,
-            mcp_read_only: false,
         }
     }
 
@@ -74,7 +72,6 @@ impl ToolExecution {
             outcome: ToolOutcome::Error,
             duration_ms: None,
             invalidate_prefix: false,
-            mcp_read_only: false,
         }
     }
 

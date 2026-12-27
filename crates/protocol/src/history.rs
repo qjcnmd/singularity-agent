@@ -58,8 +58,6 @@ pub struct DiffStats {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
-    #[serde(skip)]
-    pub mcp_read_only: bool,
     pub output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_task_id: Option<String>,
@@ -150,7 +148,7 @@ pub enum HistoryItem {
 impl HistoryItem {
     fn blocks_message_edit(&self) -> bool {
         use crate::BuiltinToolName as Tool;
-        let Self::Tool { name, args, result, .. } = self else {
+        let Self::Tool { name, args, .. } = self else {
             return false;
         };
         match Tool::from_name(name) {
@@ -163,17 +161,17 @@ impl HistoryItem {
                 | Tool::Skill
                 | Tool::WebSearch
                 | Tool::WebFetch
-                | Tool::McpSchema
                 | Tool::ListAgents
                 | Tool::WaitAgent,
             ) => false,
             Some(Tool::Bash) => {
                 !matches!(args.get("task_action").and_then(Value::as_str), Some("list" | "output"))
             }
-            Some(Tool::McpCall) => !result.as_ref().is_some_and(|r| r.mcp_read_only),
             Some(
                 Tool::Edit
                 | Tool::Write
+                | Tool::McpSchema
+                | Tool::McpCall
                 | Tool::CodeExec
                 | Tool::Subagent
                 | Tool::SendMessage

@@ -192,7 +192,6 @@ pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnve
                     read_source: None,
                     file_created: None,
                     diff_stats: None,
-                    mcp_read_only: false,
                     is_error: false,
                     duration_ms: None,
                 });

@@ -220,7 +220,6 @@ fn viewed_images_identifies_direct_image_reads_without_output_prefix_guessing() 
                         read_source: None,
                         file_created: None,
                         diff_stats: None,
-                        mcp_read_only: false,
                         is_error,
                         duration_ms: None,
                     }),

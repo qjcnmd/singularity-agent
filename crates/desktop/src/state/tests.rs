@@ -292,7 +292,6 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
                     read_source: None,
                     file_created: None,
                     diff_stats: None,
-                    mcp_read_only: false,
                     is_error: false,
                     duration_ms: Some(1),
                 }),
@@ -310,7 +309,6 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
                     read_source: None,
                     file_created: None,
                     diff_stats: None,
-                    mcp_read_only: false,
                     is_error: false,
                     duration_ms: Some(5),
                 }),
@@ -320,24 +318,22 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
     };
     let turn = std::sync::Arc::new(turn);
     assert!(protocol::editable_message_ids(std::slice::from_ref(&turn)).next().is_none());
-    for (tool, args, mcp_read_only, editable) in [
-        ("grep", json!({}), false, true),
-        ("bash", json!({"task_action": "output"}), false, true),
-        ("bash", json!({"task_action": "stop"}), false, false),
-        ("mcp_call", json!({}), true, true),
-        ("mcp_call", json!({}), false, false),
-        ("subagent", json!({}), false, false),
+    for (tool, args, editable) in [
+        ("read", json!({}), true),
+        ("grep", json!({}), true),
+        ("bash", json!({"task_action": "output"}), true),
+        ("bash", json!({"task_action": "stop"}), false),
+        ("mcp_schema", json!({}), false),
+        ("mcp_call", json!({}), false),
+        ("code_exec", json!({}), false),
+        ("subagent", json!({}), false),
     ] {
         let mut variant = (*turn).clone();
-        let Some(HistoryItem::Tool {
-            name, args: input, result: Some(result), ..
-        }) = variant.items.last_mut()
-        else {
+        let Some(HistoryItem::Tool { name, args: input, .. }) = variant.items.last_mut() else {
             unreachable!()
         };
         *name = tool.into();
         *input = args;
-        result.mcp_read_only = mcp_read_only;
         assert_eq!(
             protocol::editable_message_ids(&[Arc::new(variant)]).any(|id| id == "u1"),
             editable,

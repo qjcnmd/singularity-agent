@@ -67,7 +67,6 @@ impl Activity {
                         read_source: None,
                         file_created: None,
                         diff_stats: None,
-                        mcp_read_only: false,
                         is_error: false,
                         duration_ms: None,
                     });

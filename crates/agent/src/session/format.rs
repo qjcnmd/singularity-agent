@@ -82,8 +82,6 @@ pub struct ToolDisplayRecord {
     pub bash_status: Option<BashStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_header: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub mcp_read_only: bool,
 }
 
 impl ToolDisplayRecord {
@@ -98,7 +96,6 @@ impl ToolDisplayRecord {
             spill_path,
             bash_status,
             task_header,
-            mcp_read_only,
         } = self;
         output.is_none()
             && background_task_id.is_none()
@@ -109,7 +106,6 @@ impl ToolDisplayRecord {
             && spill_path.is_none()
             && bash_status.is_none()
             && task_header.is_none()
-            && !mcp_read_only
     }
 }
 
