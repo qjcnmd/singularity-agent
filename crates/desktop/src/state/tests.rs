@@ -340,6 +340,35 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
             "{tool}"
         );
     }
+    let mut mixed = (*turn).clone();
+    let [
+        ..,
+        HistoryItem::Tool { name, result: Some(result), .. },
+        HistoryItem::Tool { name: control, .. },
+    ] = mixed.items.as_mut_slice()
+    else {
+        unreachable!()
+    };
+    *name = "subagent".into();
+    result.output = "agent_id=a1".into();
+    *control = "wait_agent".into();
+    mixed.status = TurnStatus::Running;
+    let mixed = [Arc::new(mixed)];
+    let preparing = protocol::ToolPreparation {
+        ordinal: 1,
+        name: "send_message".into(),
+        path: None,
+        argument_bytes: 8,
+    };
+    let main = build_timeline(&mixed, None, Some(&preparing));
+    let TimelineItem::ActivityGroup { rows } = &main[1].item else {
+        unreachable!()
+    };
+    assert_eq!(main.len(), 2);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].delegated_id(), Some("a1"));
+    let child = timeline::build_subagent_timeline(&mixed, Some(&preparing));
+    assert!(matches!(&child[1].item, TimelineItem::ActivityGroup { rows } if rows.len() == 4));
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
     assert!(store.timeline_summary().todos.is_empty());
@@ -828,7 +857,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     session.subagent_detail = Some(super::execution::SubagentDetail {
         agent_id: "child".into(),
         seq: Some(7),
-        history: None,
+        ..Default::default()
     });
     update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Completed);
     assert!(!store.apply_bridge_event(

@@ -207,18 +207,13 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             }
             ensure_data_loaded(app);
         }
-        FilePanelAction::ToggleSubagentActivity(id) => {
-            if let Some(FileTab::Subagent { expanded_item, .. }) =
-                app.store.backend.file_tabs.active_tab_mut()
-            {
-                *expanded_item = (expanded_item.as_ref() != Some(&id)).then_some(id);
-            }
-        }
-        FilePanelAction::RefreshSubagent => {
-            if let Some(bridge) = &app.bridge {
-                app.store.refresh_subagent(bridge);
-            }
-        }
+        FilePanelAction::Subagent(action) => match action {
+            super::ConversationAction::OpenDiagram { .. }
+            | super::ConversationAction::OpenExternalUrl { .. }
+            | super::ConversationAction::OpenFile { .. }
+            | super::ConversationAction::OpenChangedFiles { .. } => super::handle_conversation(app, action),
+            other => crate::ui::conversation::apply_row_action(&mut app.file_panel.subagent, other),
+        },
         FilePanelAction::HidePanel => app.store.backend.file_panel_hidden = true,
         FilePanelAction::ResizeWidth(w) => {
             app.store.set_file_panel_width(w, app.stage_width(), now);

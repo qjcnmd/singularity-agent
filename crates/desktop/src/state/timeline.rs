@@ -1,3 +1,6 @@
+mod grouping;
+
+use grouping::group_activity_runs;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -282,7 +285,7 @@ pub(super) fn rebuild_tail(
         .filter(|(_, row)| matches!(&row.item, TimelineItem::History(item) if is_user(item)))
         .nth(user_count - 1)?;
     rows.truncate(start);
-    rows.extend(group_activity_runs(turn_rows(turn, false, session.preparing.as_ref())));
+    rows.extend(group_activity_runs(turn_rows(turn, false, session.preparing.as_ref()), true));
     Some(start)
 }
 
@@ -360,6 +363,22 @@ pub fn build_timeline(
     runtime: Option<&SessionRuntime>,
     preparing: Option<&protocol::ToolPreparation>,
 ) -> Vec<TimelineRow> {
+    timeline_for_session(turns, runtime, preparing, true)
+}
+
+pub fn build_subagent_timeline(
+    turns: &[Arc<ThreadTurn>],
+    preparing: Option<&protocol::ToolPreparation>,
+) -> Vec<TimelineRow> {
+    timeline_for_session(turns, None, preparing, false)
+}
+
+fn timeline_for_session(
+    turns: &[Arc<ThreadTurn>],
+    runtime: Option<&SessionRuntime>,
+    preparing: Option<&protocol::ToolPreparation>,
+    main_chat: bool,
+) -> Vec<TimelineRow> {
     let failure_from_runtime = runtime.is_some_and(|r| r.failure.is_some());
     let mut raw = Vec::new();
     for (idx, turn) in turns.iter().enumerate() {
@@ -367,7 +386,7 @@ pub fn build_timeline(
         raw.extend(turn_rows(turn, failure_from_runtime && last, preparing.filter(|_| last)));
     }
     let Some(runtime) = runtime else {
-        return group_activity_runs(raw);
+        return group_activity_runs(raw, main_chat);
     };
 
     if let Some(failure) = runtime.failure.as_ref()
@@ -419,7 +438,7 @@ pub fn build_timeline(
         }
     }
 
-    group_activity_runs(raw)
+    group_activity_runs(raw, main_chat)
 }
 
 fn turn_rows(
@@ -586,42 +605,6 @@ fn turn_rows(
     }
     result.extend(trailing_compactions);
     result
-}
-
-fn group_activity_runs(raw: Vec<RawTimelineRow>) -> Vec<TimelineRow> {
-    let mut grouped = Vec::new();
-    let mut iter = raw.into_iter().peekable();
-    while let Some(first) = iter.next() {
-        if !first.item.is_activity() {
-            grouped.push(TimelineRow {
-                key: first.key,
-                stable: first.stable,
-                item: first.item.into_timeline_item(),
-            });
-            continue;
-        }
-        let group_key = format!("activity:{}", first.key);
-        let mut stable = first.stable;
-        let mut rows = Vec::new();
-        if let Some(item) = first.item.into_activity() {
-            rows.push(ActivityRow { key: first.key, item });
-        }
-        while iter.peek().is_some_and(|next| next.item.is_activity()) {
-            let Some(next) = iter.next() else {
-                break;
-            };
-            stable &= next.stable;
-            if let Some(item) = next.item.into_activity() {
-                rows.push(ActivityRow { key: next.key, item });
-            }
-        }
-        grouped.push(TimelineRow {
-            key: group_key,
-            stable,
-            item: TimelineItem::ActivityGroup { rows },
-        });
-    }
-    grouped
 }
 
 fn extract_tool_edit(item: &HistoryItem) -> Option<TurnFileEdit> {

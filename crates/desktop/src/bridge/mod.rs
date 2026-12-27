@@ -125,6 +125,10 @@ pub enum BridgeEvent {
         seq: u64,
         result: Result<protocol::ThreadHistory, RpcError>,
     },
+    SubagentUpdate {
+        seq: u64,
+        event: Option<protocol::TurnEvent>,
+    },
     SubagentStopped {
         session_id: String,
         agent_id: String,
@@ -275,6 +279,7 @@ pub struct Bridge {
     runtime: Option<Runtime>,
     server: Arc<app::EmbeddedServer>,
     stream: Mutex<mpsc::Receiver<StreamEnvelope>>,
+    subagent_reader: Mutex<Option<tokio::task::AbortHandle>>,
     queue: BridgeQueue,
     decode_permits: Arc<Semaphore>,
     persistence: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -317,6 +322,7 @@ impl Bridge {
             runtime: Some(runtime),
             server: Arc::new(server),
             stream: Mutex::new(stream),
+            subagent_reader: Mutex::default(),
             queue,
             decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES)),
             persistence: Mutex::default(),
@@ -353,6 +359,39 @@ impl Bridge {
         if !self.shutting_down.load(Ordering::Acquire) {
             self.server.set_focused_session(session_id, focus_seq);
         }
+    }
+
+    pub fn stop_subagent_reader(&self) {
+        if let Some(reader) = self.subagent_reader.lock().expect("subagent reader poisoned").take() {
+            reader.abort();
+        }
+    }
+
+    pub fn read_subagent(&self, session_id: String, agent_id: String, seq: u64) {
+        self.stop_subagent_reader();
+        let Some(runtime) = &self.runtime else { return };
+        let server = Arc::clone(&self.server);
+        let queue = self.queue.clone();
+        let reader = runtime.spawn(async move {
+            let (result, events) = match server.watch_subagent(&session_id, &agent_id).await {
+                Ok((history, events)) => (Ok(history), events),
+                Err(error) => (Err(error), None),
+            };
+            // A background command can keep the child alive before its next turn starts.
+            let current = result.as_ref().ok().and_then(|h| h.turns.last()).map(|turn| turn.turn_id.clone());
+            queue.push_event(BridgeEvent::SubagentRead { seq, result });
+            if let Some((turn_id, mut events)) = events {
+                while let Ok(event) = events.recv().await {
+                    if current.as_ref() != Some(&turn_id) {
+                        break;
+                    }
+                    queue.push_event(BridgeEvent::SubagentUpdate { seq, event: Some(event) });
+                }
+                // A closed turn or missed events require a fresh committed snapshot.
+                queue.push_event(BridgeEvent::SubagentUpdate { seq, event: None });
+            }
+        });
+        *self.subagent_reader.lock().expect("subagent reader poisoned") = Some(reader.abort_handle());
     }
 
     fn spawn_rpc<F, Fut>(&self, map_event: F)
@@ -459,7 +498,6 @@ impl Bridge {
         search_sessions(query: String, workspace_root: Option<String>) -> SessionsSearched { query } => |s| s.search_sessions(query.clone(), workspace_root);
         switch_branch(session_id: String, entry_id: String) -> BranchSwitched { session_id } => |s| s.switch_branch(&session_id, &entry_id);
         context_preview(workspace_root: String, seq: u64) -> ContextPreviewLoaded { workspace_root, seq } => |s| s.context_preview(workspace_root.clone());
-        read_subagent(session_id: String, agent_id: String, seq: u64) -> SubagentRead { seq } => |s| s.read_subagent(&session_id, &agent_id);
         stop_subagent(session_id: String, agent_id: String) -> SubagentStopped { session_id, agent_id } => |s| s.stop_subagent(&session_id, &agent_id);
         stop_background_task(session_id: String, task_id: String) -> BackgroundTaskStopped { session_id, task_id } => |s| s.stop_background_task(&session_id, &task_id);
         subagent_settings(change: Option<protocol::SubagentSettings>) -> SubagentSettings {} => |s| s.subagent_settings(change);
@@ -585,6 +623,7 @@ impl Bridge {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.stop_subagent_reader();
         if let Some(runtime) = &self.runtime {
             let server = Arc::clone(&self.server);
             let persistence = self.persistence.lock().expect("persistence lock poisoned").take();

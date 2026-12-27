@@ -231,6 +231,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     }
 
     app.conversation.copied_key.arm_if_unset(clock_sec, 1.2);
+    app.file_panel.subagent.copied_key.arm_if_unset(clock_sec, 1.2);
     app.file_panel.copied_key.arm_if_unset(clock_sec, 1.2);
     app.right_rail.copied_key.arm_if_unset(clock_sec, 1.2);
     app.annotations.copied_selection.arm_if_unset(clock_sec, 1.2);
@@ -240,6 +241,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
     animating |= app.conversation.tick(&app.store, dt as f32, rm);
+    animating |= app.file_panel.subagent.tick_subagent(&app.store, dt as f32, rm);
     let prev_all_done = app.right_rail.last_todos_all_done;
     animating |= app.right_rail.tick_for_store(&app.store, dt as f32, rm);
     if !prev_all_done && app.right_rail.last_todos_all_done && app.right_rail.todo_open {
@@ -293,6 +295,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     animating |= app.dialog_enter.tick_with_reduced(dt, rm);
 
     changed |= app.conversation.clear_expired(clock_sec);
+    changed |= app.file_panel.subagent.clear_expired(clock_sec);
     changed |= app.file_panel.clear_expired(clock_sec);
     changed |= app.right_rail.clear_expired(clock_sec);
     changed |= app.annotations.clear_expired(clock_sec);
@@ -362,6 +365,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
             push(app.store.next_persistence_deadline().map(|due| due.saturating_duration_since(now)));
         }
         push(app.conversation.next_timer_delay(clock_sec));
+        push(app.file_panel.subagent.next_timer_delay(clock_sec));
         push(app.file_panel.next_timer_delay(clock_sec));
         push(app.right_rail.next_timer_delay(clock_sec));
         push(app.annotations.next_timer_delay(clock_sec));

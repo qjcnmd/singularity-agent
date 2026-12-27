@@ -14,6 +14,12 @@ use super::{
 };
 use crate::session::{LedgerRecord, SessionManager, SessionStore, SessionWriter};
 
+pub struct LiveHistory {
+    pub turn_id: String,
+    pub activity: super::activity::Activity,
+    pub events: tokio::sync::broadcast::Receiver<protocol::TurnEvent>,
+}
+
 pub(super) enum RunResult {
     Completed(String),
     Background(String),

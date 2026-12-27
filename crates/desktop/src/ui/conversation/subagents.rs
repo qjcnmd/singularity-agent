@@ -1,14 +1,16 @@
-use protocol::{BuiltinToolName, HistoryItem, SubagentActivity, SubagentState, VisibleSubagent};
+use protocol::{SubagentActivity, SubagentState, VisibleSubagent};
 use rune::{Cursor, El, el, row};
 
-use super::cards::{render_step_texts, step_visual_colors, txt};
+use super::activity::{LiveStep, live_header};
+use super::cards::typing_dots;
+use super::cards::{render_step_texts, running_shimmer_text_colored, step_visual_colors, txt};
 use super::{ConvCtx, ConversationAction};
 use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::AppStore;
 use crate::state::models::selected_model;
-use crate::state::timeline::{ActivityRow, ActivityRowItem};
-use crate::state::tool_catalog::get_tool_spec;
-use crate::state::workspace::display_path;
+use crate::state::timeline::ActivityRow;
+use crate::theme::ThemeTokens;
+use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 
 pub(super) fn delegated<'a>(rows: &[ActivityRow], store: &'a AppStore) -> Vec<&'a VisibleSubagent> {
     let Some(session) = &store.backend.sync.session else {
@@ -16,16 +18,7 @@ pub(super) fn delegated<'a>(rows: &[ActivityRow], store: &'a AppStore) -> Vec<&'
     };
     rows.iter()
         .filter_map(|r| {
-            let ActivityRowItem::History(h) = &r.item else {
-                return None;
-            };
-            let HistoryItem::Tool { name, result: Some(result), .. } = h.as_ref() else {
-                return None;
-            };
-            if name != BuiltinToolName::Subagent.as_str() || result.is_error {
-                return None;
-            }
-            let id = result.output.trim().strip_prefix("agent_id=")?;
+            let id = r.delegated_id()?;
             session.subagents.iter().find(|a| a.agent_id == id)
         })
         .collect()
@@ -36,11 +29,20 @@ pub(super) fn animates(agent: &VisibleSubagent) -> bool {
 }
 
 pub(super) fn avatar<S>(agent: &VisibleSubagent, size: f32, ctx: &ConvCtx<'_, S>) -> El {
-    let catalog = ctx.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    model_avatar(agent, size, ctx.store, &ctx.theme.tokens)
+}
+
+pub(in crate::ui) fn model_avatar(
+    agent: &VisibleSubagent,
+    size: f32,
+    store: &AppStore,
+    tokens: &ThemeTokens,
+) -> El {
+    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
     let icon = selected_model(catalog, Some(&agent.selection))
         .and_then(|c| c.model.icon.as_deref())
         .and_then(find_model_icon);
-    let ink = ctx.theme.tokens.ink;
+    let ink = tokens.ink;
     el().size(size, size)
         .shrink_by(0.0)
         .help(agent.selection.model.clone())
@@ -57,38 +59,93 @@ pub(super) fn avatar<S>(agent: &VisibleSubagent, size: f32, ctx: &ConvCtx<'_, S>
         ))
 }
 
+pub(in crate::ui) fn identity_row(
+    agent: &VisibleSubagent,
+    store: &AppStore,
+    tokens: &ThemeTokens,
+    time: Option<f32>,
+    size: f32,
+    hovered: bool,
+) -> El {
+    let active = agent.state.is_active();
+    let (_, base, gleam, _) =
+        step_visual_colors(active, agent.state == SubagentState::Failed, hovered, tokens);
+    let color = if active || hovered || agent.state == SubagentState::Failed {
+        base
+    } else {
+        tokens.ink_soft
+    };
+    let name = running_shimmer_text_colored(
+        txt(agent.description.clone(), size, 450.0, color),
+        active && time.is_some(),
+        color,
+        gleam,
+        time.unwrap_or_default(),
+    );
+    row()
+        .min_w(0.0)
+        .min_h(28.0)
+        .center_y()
+        .gap(8.0)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .child(model_avatar(agent, 15.0, store, tokens))
+        .child(
+            name.max_w(if agent.state == SubagentState::Completed {
+                500.0
+            } else {
+                240.0
+            })
+            .min_w(0.0)
+            .truncate()
+            .help(agent.description.clone()),
+        )
+}
+
 pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S>) -> El {
     let tokens = &ctx.theme.tokens;
     let running = animates(agent);
-    let (title, preview) = match agent.state {
-        SubagentState::Running => match &agent.activity {
-            Some(SubagentActivity::Tool { name, args }) => (
-                get_tool_spec(name).and_then(|s| s.title).unwrap_or(name.as_str()),
-                args["path"]
-                    .as_str()
-                    .map(|p| display_path(p, ctx.cwd, ctx.user_home))
-                    .or_else(|| args["description"].as_str().map(str::to_owned)),
-            ),
-            Some(SubagentActivity::Thinking) => ("思考中", None),
-            Some(SubagentActivity::Compacting) => ("压缩上下文", None),
-            Some(SubagentActivity::Responding) => ("正在生成", None),
-            Some(SubagentActivity::Background) => ("后台运行中", None),
-            None => ("运行中", None),
-        },
-        SubagentState::Waiting => ("等待回复", None),
-        SubagentState::Completed => ("已完成", None),
-        SubagentState::Stopped => ("已停止", None),
-        SubagentState::Interrupted => ("已中断", None),
-        SubagentState::Failed => ("失败", None),
-    };
     let key = format!("open-agent-{}", agent.agent_id);
     let hovered = ctx.ui.hovered_step_key.as_ref() == Some(&key);
-    let (_, verb, gleam, arg) =
+    let (color, verb, gleam, arg) =
         step_visual_colors(running, agent.state == SubagentState::Failed, hovered, tokens);
+    let step = match &agent.activity {
+        Some(SubagentActivity::Tool { name, args }) => Some(LiveStep::Tool(name, args, None)),
+        Some(SubagentActivity::Thinking) => Some(LiveStep::Thinking("")),
+        Some(SubagentActivity::Compacting) => Some(LiveStep::Compaction),
+        _ => None,
+    };
+    let (icon, title, preview) = match agent.state {
+        SubagentState::Running => {
+            if let Some(step) = step {
+                let m = live_header(step, &key, color, ctx);
+                (Some(m.icon_el), m.title, m.preview)
+            } else if agent.activity == Some(SubagentActivity::Background) {
+                (
+                    Some(render_activity_icon(
+                        ActivityIcon::Command,
+                        14.5,
+                        color,
+                        !ctx.reduced_motion,
+                        ctx.ui.anim_time_sec,
+                    )),
+                    "后台运行中".into(),
+                    None,
+                )
+            } else {
+                (Some(typing_dots(tokens, ctx.ui.anim_time_sec, ctx.reduced_motion)), String::new(), None)
+            }
+        }
+        SubagentState::Waiting => (None, "等待回复".into(), None),
+        SubagentState::Completed => (None, String::new(), None),
+        SubagentState::Stopped => (None, "已停止".into(), None),
+        SubagentState::Interrupted => (None, "已中断".into(), None),
+        SubagentState::Failed => (None, "失败".into(), None),
+    };
     let size = tokens.block_font_size;
-    let rendered = (agent.state != SubagentState::Completed).then(|| {
+    let rendered = (!title.is_empty()).then(|| {
         render_step_texts(
-            title,
+            &title,
             preview.as_deref(),
             None,
             None,
@@ -104,40 +161,25 @@ pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S
     let id = agent.agent_id.clone();
     let cb = std::rc::Rc::clone(ctx.cb);
     let hover = std::rc::Rc::clone(ctx.cb);
-    el().w_full().min_w(0.0).pl(22.5).child(
-        row()
-            .key(key.clone())
-            .w_fit()
-            .max_w_full()
-            .min_w(0.0)
-            .min_h(28.0)
-            .center_y()
-            .gap(8.0)
-            .px(6.0)
-            .cursor(Cursor::Pointer)
-            .on_hover_change(move |s: &mut S, over, _| {
-                hover(s, ConversationAction::HoverStep { key: key.clone(), over });
-            })
-            .role("button")
-            .label(format!("{} {}", agent.description, title))
-            .on_press(move |s: &mut S| cb(s, ConversationAction::OpenSubagent(id.clone())))
-            .child(avatar(agent, 15.0, ctx))
-            .child(
-                txt(
-                    agent.description.clone(),
-                    size,
-                    450.0,
-                    if hovered { tokens.ink } else { tokens.ink_soft },
-                )
-                .max_w(if agent.state == SubagentState::Completed {
-                    500.0
-                } else {
-                    240.0
-                })
-                .min_w(0.0)
-                .truncate()
-                .help(agent.description.clone()),
-            )
-            .children(rendered.into_iter().flat_map(|r| std::iter::once(r.title_el).chain(r.preview_el))),
+    el().w_full().min_w(0.0).child(
+        identity_row(
+            agent,
+            ctx.store,
+            tokens,
+            (!ctx.reduced_motion).then_some(ctx.ui.anim_time_sec),
+            size,
+            hovered,
+        )
+        .key(key.clone())
+        .w_fit()
+        .max_w_full()
+        .px(6.0)
+        .on_hover_change(move |s: &mut S, over, _| {
+            hover(s, ConversationAction::HoverStep { key: key.clone(), over });
+        })
+        .label(format!("{} {}", agent.description, title))
+        .on_press(move |s: &mut S| cb(s, ConversationAction::OpenSubagent(id.clone())))
+        .children(icon.map(|ic| el().shrink_by(0.0).child(ic)))
+        .children(rendered.into_iter().flat_map(|r| std::iter::once(r.title_el).chain(r.preview_el))),
     )
 }

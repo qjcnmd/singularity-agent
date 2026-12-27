@@ -301,9 +301,37 @@ impl AppStore {
                     && detail.seq == Some(seq)
                 {
                     detail.history = Some(result);
+                    detail.preparing = None;
                     return true;
                 }
                 false
+            }
+            BridgeEvent::SubagentUpdate { seq, event } => {
+                let Some(detail) = self
+                    .backend
+                    .sync
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.subagent_detail.as_mut())
+                    .filter(|d| d.seq == Some(seq))
+                else {
+                    return false;
+                };
+                if let (Some(event), Some(Ok(history))) = (event, &mut detail.history) {
+                    detail.timeline.clear();
+                    super::execution::apply_turn_event(
+                        &mut history.turns,
+                        &mut detail.preparing,
+                        protocol::TurnEventEnvelope {
+                            turn_id: None,
+                            phase: protocol::SessionPhase::Running,
+                            event,
+                        },
+                    );
+                } else {
+                    detail.seq = None;
+                }
+                true
             }
             BridgeEvent::SubagentStopped { session_id, agent_id, result } => {
                 let origin =

@@ -329,8 +329,19 @@ impl AppStore {
 
     pub fn poll_bridge(&mut self, bridge: &Bridge, now: Instant) -> bool {
         let mut changed = false;
+        use crate::bridge::BridgeEvent;
+        let mut child_changed = false;
         for event in bridge.poll_rpc() {
-            changed |= self.apply_bridge_event(event, Some(bridge), now);
+            let child =
+                matches!(event, BridgeEvent::SubagentUpdate { .. } | BridgeEvent::SubagentRead { .. });
+            let applied = self.apply_bridge_event(event, Some(bridge), now);
+            child_changed |= child && applied;
+            changed |= applied;
+        }
+        if child_changed
+            && let Some(detail) = self.backend.sync.session.as_mut().and_then(|s| s.subagent_detail.as_mut())
+        {
+            detail.rebuild();
         }
         // Snapshot replies arrive independently of the stream. Keep frames in the bounded
         // channel until the matching baseline has been installed.
@@ -487,6 +498,7 @@ impl AppStore {
                 self.ui.cached_timeline.last_mut().map(|r| &mut r.item)
             && let Some(timeline::ActivityRowItem::Typing(Some(cached))) =
                 rows.last_mut().map(|row| &mut row.item)
+            && cached.name == progress.name
         {
             cached.clone_from(progress);
         } else if outcome.timeline_dirty {

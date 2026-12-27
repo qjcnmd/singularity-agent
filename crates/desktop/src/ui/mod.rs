@@ -355,8 +355,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let tokens = &theme.tokens;
     cx.caption_color(tokens.ink_soft);
     let kit = &theme.kit;
-    let syn_theme = &theme.syntax_theme;
-    let md_style = &theme.markdown_style;
     let win_size = cx.window_size();
     app.viewport_size.set(win_size);
     let selection_rects = cx.selection_rects();
@@ -492,9 +490,8 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         panel_space = panel_width * app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
         let panel = file_panel_view(
             &app.store,
-            tokens,
-            syn_theme,
-            md_style,
+            &theme,
+            reduced_motion,
             &app.file_panel,
             panel_width,
             dispatch::handle_file_panel,
@@ -523,7 +520,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         let rail = right_rail_view(
             &app.store,
             tokens,
-            kit,
+            (!reduced_motion).then_some(app.conversation.anim_time_sec),
             &app.right_rail,
             rail_max_w,
             rail_max_h,

@@ -277,7 +277,6 @@ pub enum FileTab {
         id: String,
         agent_id: String,
         title: String,
-        expanded_item: Option<String>,
     },
     File {
         id: String,
@@ -345,7 +344,6 @@ impl FileTabState {
             id: format!("subagent:{session_id}:{agent_id}"),
             agent_id,
             title,
-            expanded_item: None,
         });
     }
 

@@ -496,7 +496,7 @@ pub(super) fn attached_images_view<S: 'static>(
     images: &[ImageAttachment],
     session_id: &str,
     slot_prefix: &str,
-    decoded: &BTreeMap<(String, String), Pixels>,
+    decoded: Option<&BTreeMap<(String, String), Pixels>>,
     tokens: &ThemeTokens,
     cb: &ConvCb<S>,
 ) -> El {
@@ -518,7 +518,7 @@ pub(super) fn attached_images_view<S: 'static>(
             .clip_rounded(14.0)
             .fill(tokens.card)
             .border(0.75, tokens.line_strong);
-        let card = if let Some(px) = decoded.get(&key) {
+        let card = if let Some(px) = decoded.and_then(|map| map.get(&key)) {
             box_el.pixels_fit(px, SurfaceFit::Fit)
         } else {
             box_el
@@ -529,6 +529,10 @@ pub(super) fn attached_images_view<S: 'static>(
                 .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).truncate())
                 .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint))
         };
+        if decoded.is_none() {
+            strip = strip.child(card);
+            continue;
+        }
         let (sid_open, img_open, cb_open) = (session_id.to_owned(), img.clone(), std::rc::Rc::clone(cb));
         let (sid_vis, iid_vis, slot_vis, cb_vis) =
             (session_id.to_owned(), img.id.clone(), slot_key, std::rc::Rc::clone(cb));

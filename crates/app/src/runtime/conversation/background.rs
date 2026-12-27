@@ -17,7 +17,7 @@ impl SessionActor {
     pub(super) fn read_subagent(
         &mut self,
         agent_id: &str,
-        reply: oneshot::Sender<Result<protocol::ThreadHistory, ConversationError>>,
+        reply: oneshot::Sender<Result<super::SubagentSnapshot, ConversationError>>,
     ) {
         if !self.lifecycle.is_active() {
             let _ = reply.send(Err(ConversationError::Busy));
@@ -26,16 +26,17 @@ impl SessionActor {
         let target = self.resources.handles.collaboration.history_target(agent_id);
         self.spawn_worker(WorkerKind::Auxiliary, async move {
             let result = tokio::task::spawn_blocking(move || {
-                let (dir, turn_id) = target.map_err(ConversationError::Message)?;
+                let (dir, live) = target.map_err(ConversationError::Message)?;
                 let session =
                     agent::agent::child_session::history(&dir).map_err(ConversationError::Message)?;
                 let mut history = super::view::ConversationView::from_session(session.data(), 0)
                     .snapshot_history()
                     .map_err(ConversationError::Session)?;
-                if let Some(id) = turn_id {
-                    super::activity::Activity::default().merge_turn(&mut history, &id);
-                }
-                Ok(history)
+                let events = live.map(|live| {
+                    live.activity.merge_turn(&mut history, &live.turn_id);
+                    (live.turn_id, live.events)
+                });
+                Ok((history, events))
             })
             .await
             .unwrap_or_else(|error| Err(ConversationError::Message(error.to_string())));

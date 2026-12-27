@@ -14,11 +14,24 @@ pub enum SessionContext {
     Loaded(Vec<ContextModule>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubagentDetail {
     pub agent_id: String,
     pub seq: Option<u64>,
     pub history: Option<Result<protocol::ThreadHistory, protocol::RpcError>>,
+    pub preparing: Option<protocol::ToolPreparation>,
+    pub timeline: Vec<super::timeline::TimelineRow>,
+    pub revision: u64,
+}
+
+impl SubagentDetail {
+    pub(super) fn rebuild(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.timeline = match &self.history {
+            Some(Ok(h)) => super::timeline::build_subagent_timeline(&h.turns, self.preparing.as_ref()),
+            _ => Vec::new(),
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,7 +124,14 @@ fn upsert_item(turn: &mut ThreadTurn, item: HistoryItem) {
 }
 
 pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnvelope) {
-    let facts = &mut session.facts;
+    apply_turn_event(&mut session.facts, &mut session.preparing, envelope);
+}
+
+pub(super) fn apply_turn_event(
+    facts: &mut Vec<Arc<ThreadTurn>>,
+    preparing: &mut Option<protocol::ToolPreparation>,
+    envelope: TurnEventEnvelope,
+) {
     if matches!(envelope.event, TurnEvent::ContextLoaded { .. } | TurnEvent::ContextInvalidated) {
         return;
     }
@@ -135,7 +155,7 @@ pub fn accept_execution_event(session: &mut SessionView, envelope: TurnEventEnve
     // Only the current request can own a transient preparation. Actual calls
     // arrive atomically with MessageFinished, and retries discard the old attempt.
     if idx + 1 == facts.len() {
-        session.preparing = match &envelope.event {
+        *preparing = match &envelope.event {
             TurnEvent::ToolPreparing(progress) if envelope.phase == protocol::SessionPhase::Running => {
                 Some(progress.clone())
             }

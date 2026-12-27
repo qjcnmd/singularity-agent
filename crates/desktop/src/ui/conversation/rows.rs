@@ -100,7 +100,7 @@ pub(super) fn render_timeline_row<S: 'static>(
             });
             let version = (
                 ctx.session_id,
-                store.timeline_revision(),
+                ctx.revision,
                 tokens.dark,
                 tokens.accent_id,
                 tokens.message_font_size.to_bits(),
@@ -218,7 +218,8 @@ pub(super) fn render_user_message<S: 'static>(
         || !images.is_empty()
         || !files.is_empty()
         || status == TurnStatus::Failed;
-    let show_meta = ui.hovered_user_msg.as_deref() == Some(message_id) || branch.is_some_and(|b| b.total > 1);
+    let show_meta = ui.hovered_user_msg.as_deref() == Some(message_id)
+        || (ctx.inline_lens.is_some() && branch.is_some_and(|b| b.total > 1));
     let editing = ui.editing_message_id.as_deref() == Some(message_id);
     let can_edit =
         ctx.can_edit
@@ -241,7 +242,7 @@ pub(super) fn render_user_message<S: 'static>(
         stack = stack.child(sent);
     }
 
-    if is_editing {
+    if is_editing && let Some(inline_lens) = inline_lens {
         let (mid, mid_k, draft_text, cb_c, cb_s, cb_k, lens, lens_k) = (
             message_id.to_owned(),
             message_id.to_owned(),

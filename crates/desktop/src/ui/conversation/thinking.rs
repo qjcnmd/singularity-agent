@@ -145,7 +145,7 @@ pub(super) fn render_thinking_row<S: 'static>(
             let text_key = format!("thinking-text-{item_key}");
             let inputs = (
                 ctx.session_id,
-                ctx.store.timeline_revision(),
+                ctx.revision,
                 trimmed.len(),
                 tokens.dark,
                 tokens.accent_id,

@@ -49,7 +49,14 @@ enum StopSource {
     Shutdown,
 }
 
+#[derive(Default)]
+struct LiveTurn {
+    activity: super::activity::Activity,
+    updates: Option<tokio::sync::broadcast::Sender<TurnEvent>>,
+}
+
 struct Active {
+    live: LiveTurn,
     turn_id: String,
     inbox: SteeringInboxHandle,
     cancel: CancellationToken,
@@ -150,22 +157,36 @@ impl Collaboration {
     }
 
     pub fn list(&self) -> Vec<VisibleSubagent> {
-        self.group
-            .as_ref()
-            .map(|group| group.lock().values().map(|slot| slot.record.visible.clone()).collect())
-            .unwrap_or_default()
+        let Some(group) = &self.group else {
+            return Vec::new();
+        };
+        let slots = group.lock();
+        let mut records: Vec<_> = slots.values().map(|slot| &slot.record).collect();
+        // Result and agent IDs are chronological UUIDv7s. Keep active rows stable as they stream.
+        records.sort_by_key(|record| {
+            let visible = &record.visible;
+            let last = record.last_result_id.as_ref().unwrap_or(&visible.agent_id);
+            std::cmp::Reverse((visible.state.is_active(), last))
+        });
+        records.into_iter().map(|record| record.visible.clone()).collect()
     }
 
-    pub fn history_target(&self, id: &str) -> Result<(PathBuf, Option<String>), String> {
-        self.group
-            .as_ref()
-            .and_then(|group| {
-                let slots = group.lock();
-                let slot = slots.get(id)?;
-                let turn = slot.active.as_ref().map(|active| active.turn_id.clone());
-                Some((slot.dir.clone(), turn))
-            })
-            .ok_or_else(|| "未知子代理".into())
+    pub fn history_target(
+        &self,
+        id: &str,
+    ) -> Result<(PathBuf, Option<super::child_session::LiveHistory>), String> {
+        let group = self.group.as_ref().ok_or("未启用子代理")?;
+        let mut slots = group.lock();
+        let slot = slots.get_mut(id).ok_or("未知子代理")?;
+        let live = slot.active.as_mut().map(|active| {
+            let updates = active.live.updates.get_or_insert_with(|| tokio::sync::broadcast::channel(256).0);
+            super::child_session::LiveHistory {
+                turn_id: active.turn_id.clone(),
+                activity: active.live.activity.clone(),
+                events: updates.subscribe(),
+            }
+        });
+        Ok((slot.dir.clone(), live))
     }
 
     pub fn stop_by_user(&self, id: &str) -> Result<(), String> {
@@ -277,6 +298,16 @@ impl Group {
     }
 
     fn observe(&self, id: &str, event: AgentEvent, tools: &mut Vec<(String, SubagentActivity)>) {
+        if let AgentEvent::Turn(event) | AgentEvent::TurnCommitted { event, .. } = &event
+            && let Some(active) = self.lock().get_mut(id).and_then(|slot| slot.active.as_mut())
+        {
+            active.live.activity.apply(event);
+            if let Some(tx) = &active.live.updates
+                && tx.receiver_count() > 0
+            {
+                let _ = tx.send(event.clone());
+            }
+        }
         let activity = match event {
             AgentEvent::ProviderAttempt { observation, .. } => {
                 if let Some(slot) = self.lock().get_mut(id) {
@@ -286,8 +317,9 @@ impl Group {
             }
             AgentEvent::CompactionStateChanged(active) => active.then_some(SubagentActivity::Compacting),
             AgentEvent::Turn(TurnEvent::TextDelta { thinking: true, .. }) => Some(SubagentActivity::Thinking),
-            AgentEvent::Turn(TurnEvent::TextDelta { .. } | TurnEvent::ToolPreparing(_)) => {
-                Some(SubagentActivity::Responding)
+            AgentEvent::Turn(TurnEvent::TextDelta { .. }) => Some(SubagentActivity::Responding),
+            AgentEvent::Turn(TurnEvent::ToolPreparing(progress)) => {
+                Some(tool_activity(progress.name, &serde_json::json!({"path": progress.path})))
             }
             AgentEvent::Turn(TurnEvent::ItemUpdated {
                 item: HistoryItem::Tool { id, name, args, .. },
@@ -410,6 +442,7 @@ impl Group {
             meta.visible.state = state;
             meta.visible.activity = (state == State::Running).then_some(SubagentActivity::Background);
             meta.visible.error = error;
+            meta.last_result_id = Some(result.id.clone());
             meta.pending.push(result.clone());
             if let Err(error) = session.save_subagent(&meta) {
                 tracing::error!(%error, agent_id = %id, "saving child result");
@@ -427,6 +460,7 @@ impl Group {
             if resume {
                 active.last_message = None;
                 active.turn_id = new_entry_id();
+                active.live = LiveTurn::default();
                 meta.visible.state = State::Running;
                 meta.visible.error = None;
             }

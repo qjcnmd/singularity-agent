@@ -13,6 +13,7 @@ pub(crate) struct SubagentDelivery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubagentMeta {
     pub(crate) visible: VisibleSubagent,
+    pub(crate) last_result_id: Option<String>,
     pub(crate) disabled_modules: Vec<String>,
     pub(crate) allowed_mcp: Option<Vec<String>>,
     pub(crate) pending: Vec<SubagentDelivery>,

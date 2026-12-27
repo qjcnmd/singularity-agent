@@ -205,33 +205,29 @@ impl AppStore {
     }
 
     pub(crate) fn sync_subagent_detail(&mut self, bridge: &Bridge) {
+        let target = self.backend.file_tabs.active_tab().and_then(|tab| match tab {
+            FileTab::Subagent { agent_id, .. } if !self.backend.file_panel_hidden => Some(agent_id),
+            _ => None,
+        });
         let Some(view) = self.backend.sync.session.as_mut() else {
+            bridge.stop_subagent_reader();
             return;
         };
-        let Some(FileTab::Subagent { agent_id, .. }) = self.backend.file_tabs.active_tab() else {
+        let Some(id) = target.filter(|id| view.subagents.iter().any(|a| &a.agent_id == *id)) else {
             view.subagent_detail = None;
+            bridge.stop_subagent_reader();
             return;
         };
-        if self.backend.file_panel_hidden || !view.subagents.iter().any(|a| &a.agent_id == agent_id) {
-            return;
-        }
-        if view.subagent_detail.as_ref().is_none_or(|d| &d.agent_id != agent_id) {
+        if view.subagent_detail.as_ref().is_none_or(|d| &d.agent_id != id) {
             view.subagent_detail = Some(super::execution::SubagentDetail {
-                agent_id: agent_id.clone(),
-                seq: None,
-                history: None,
+                agent_id: id.clone(),
+                ..Default::default()
             });
         }
-        if view.subagent_detail.as_ref().is_some_and(|d| d.seq.is_none()) {
-            self.refresh_subagent(bridge);
-        }
-    }
-
-    pub fn refresh_subagent(&mut self, bridge: &Bridge) {
-        let seq = self.next_rpc_seq();
-        if let Some(view) = self.backend.sync.session.as_mut()
-            && let Some(detail) = view.subagent_detail.as_mut()
+        if let Some(detail) = &mut view.subagent_detail
+            && detail.seq.is_none()
         {
+            let seq = bridge.next_request_id();
             detail.seq = Some(seq);
             bridge.read_subagent(view.summary.thread_id.clone(), detail.agent_id.clone(), seq);
         }

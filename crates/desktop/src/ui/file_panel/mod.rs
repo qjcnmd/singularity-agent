@@ -5,9 +5,10 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::CachedTheme;
+use super::conversation::{ConversationAction, ConversationUi};
 use protocol::{ChangedFile, ChangedFileStatus, TextDocument};
 use rune::{Color, Cursor, El, Key, ScrollSpec, col, el, row};
-use rune_kit::markdown::MarkdownStyle;
 use rune_kit::syntax::{SyntaxSession, SyntaxTheme};
 
 use super::motion::{DUR_DRAWER, DrawerTween, TimedFlag};
@@ -39,8 +40,7 @@ pub enum FilePanelAction {
     ResizeWidth(f32),
     SetResizing(bool),
     RefreshChanges,
-    RefreshSubagent,
-    ToggleSubagentActivity(String),
+    Subagent(ConversationAction),
     PrefetchDiff(String),
     ToggleDiffFile(String),
     ToggleMarkdownSource(String),
@@ -54,8 +54,9 @@ pub enum FilePanelAction {
     RetryDiff { cwd: String, path: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FilePanelUi {
+    pub(super) subagent: ConversationUi,
     pub markdown_source_tabs: BTreeSet<String>,
     pub resizing: bool,
     pub resize_start_width: f32,
@@ -69,6 +70,7 @@ pub struct FilePanelUi {
 impl Default for FilePanelUi {
     fn default() -> Self {
         Self {
+            subagent: ConversationUi::default(),
             markdown_source_tabs: BTreeSet::new(),
             resizing: false,
             resize_start_width: 0.0,
@@ -161,13 +163,13 @@ pub(super) fn find_open_document<'a>(store: &'a AppStore, cwd: &str, path: &str)
 
 pub fn file_panel_view<S: 'static>(
     store: &AppStore,
-    tokens: &ThemeTokens,
-    syn_theme: &SyntaxTheme,
-    md_style: &MarkdownStyle,
+    theme: &CachedTheme,
+    reduced_motion: bool,
     ui: &FilePanelUi,
     panel_width: f32,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
 ) -> El {
+    let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
     let Some(active) = store.backend.file_tabs.active_tab() else {
         return el().key("file-panel-empty");
     };
@@ -183,14 +185,9 @@ pub fn file_panel_view<S: 'static>(
         .py(16.0)
     } else {
         match active {
-            FileTab::Subagent { agent_id, expanded_item, .. } => subagent::history(
-                store,
-                agent_id,
-                expanded_item.as_deref(),
-                tokens,
-                md_style,
-                on_action.clone(),
-            ),
+            FileTab::Subagent { agent_id, .. } => {
+                subagent::history(store, agent_id, &ui.subagent, theme, reduced_motion, on_action.clone())
+            }
             FileTab::Changes { cwd, .. } => match store.backend.workspace_changes.latest_changed_files(cwd) {
                 None => el(),
                 Some(files) => changed_files_body(cwd, files, store, tokens, syn_theme, on_action.clone()),
@@ -308,6 +305,16 @@ pub(super) fn tab_bar_view<S: 'static>(
         };
         let (tid_s, tid_c, act_s, act_c) =
             (tab.id().to_owned(), tab.id().to_owned(), on_action.clone(), on_action.clone());
+        let avatar = match tab {
+            FileTab::Subagent { agent_id, .. } => store
+                .backend
+                .sync
+                .session
+                .as_ref()
+                .and_then(|s| s.subagents.iter().find(|a| &a.agent_id == agent_id))
+                .map(|a| crate::ui::conversation::subagents::model_avatar(a, 14.0, store, tokens)),
+            _ => None,
+        };
         let tab_btn = row()
             .role("tab")
             .checked(selected)
@@ -321,6 +328,7 @@ pub(super) fn tab_bar_view<S: 'static>(
             .center_y()
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| act_s(s, FilePanelAction::SelectTab(tid_s.clone())))
+            .children(avatar)
             .child(
                 lbl(label, 12.5, 450.0, 16.0, if selected { tokens.ink } else { tokens.ink_soft }).truncate(),
             );
@@ -377,7 +385,7 @@ pub(super) fn toolbar_view<S: 'static>(
 ) -> El {
     let bar = row().w_full().min_h(36.0).pl(16.0).pr(10.0).gap(8.0).center_y();
     match active {
-        FileTab::Subagent { agent_id, .. } => subagent::toolbar(bar, store, agent_id, tokens, on_action),
+        FileTab::Subagent { agent_id, .. } => subagent::toolbar(bar, store, agent_id, tokens),
         FileTab::Changes { cwd, .. } => {
             let files = store.backend.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]);
             let (added, deleted) =

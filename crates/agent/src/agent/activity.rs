@@ -2,13 +2,13 @@ use std::collections::HashMap;
 
 use protocol::{HistoryItem, HistoryMessageRole, ThreadHistory, ToolStatus, TurnEvent, TurnStatus};
 
-#[derive(Default)]
-pub(super) struct Activity {
+#[derive(Clone, Default)]
+pub struct Activity {
     items: Vec<HistoryItem>,
 }
 
 impl Activity {
-    pub(super) fn apply(&mut self, event: &TurnEvent) {
+    pub fn apply(&mut self, event: &TurnEvent) {
         match event {
             TurnEvent::TextDelta { item_id, thinking, delta } => {
                 if let Some(HistoryItem::Message { text, .. } | HistoryItem::Thinking { text, .. }) =
@@ -52,7 +52,7 @@ impl Activity {
                 self.items.retain(|item| item.id() != item_id);
             }
             TurnEvent::MessageFinished { message_id, .. } | TurnEvent::MessageDiscarded { message_id } => {
-                self.items.retain(|item| !agent::session::is_streaming_item_of(item.id(), message_id));
+                self.items.retain(|item| !crate::session::is_streaming_item_of(item.id(), message_id));
             }
             TurnEvent::ToolOutput { item_id, output } => {
                 if let Some(HistoryItem::Tool { result, .. }) =
@@ -81,7 +81,7 @@ impl Activity {
         }
     }
 
-    pub(super) fn merge_turn(&self, page: &mut ThreadHistory, turn_id: &str) {
+    pub fn merge_turn(&self, page: &mut ThreadHistory, turn_id: &str) {
         let Some(turn_arc) = page.turns.last_mut() else {
             return;
         };
@@ -118,7 +118,7 @@ impl Activity {
         }
     }
 
-    pub(super) fn merge_manual_compaction(&self, page: &mut ThreadHistory) {
+    pub fn merge_manual_compaction(&self, page: &mut ThreadHistory) {
         let Some(turn_arc) = page.turns.last_mut() else {
             return;
         };

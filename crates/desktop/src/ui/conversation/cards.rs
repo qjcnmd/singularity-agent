@@ -325,6 +325,15 @@ pub(super) fn tool_step_icon(
 }
 
 pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_motion: bool) -> El {
+    row()
+        .w_full()
+        .h(28.0)
+        .px(6.0)
+        .center_y()
+        .child(typing_dots(tokens, time_sec, reduced_motion))
+}
+
+pub(super) fn typing_dots(tokens: &ThemeTokens, time_sec: f32, reduced_motion: bool) -> El {
     let dot = |delay: f32| {
         let (opacity, scale) = if reduced_motion {
             (0.55, 1.0)
@@ -337,7 +346,7 @@ pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_moti
             .scale(scale)
             .opacity(opacity)
     };
-    let dots = row()
+    row()
         .key("typing-indicator")
         .role("status")
         .label("正在等待回复")
@@ -347,8 +356,7 @@ pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_moti
         .center_y()
         .child(dot(0.0))
         .child(dot(0.18))
-        .child(dot(0.36));
-    row().w_full().h(28.0).px(6.0).center_y().child(dots)
+        .child(dot(0.36))
 }
 
 pub(super) fn copy_button<S: 'static>(

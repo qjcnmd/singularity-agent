@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod child_session;
 pub(crate) mod collaboration;
 pub use collaboration::Collaboration;

@@ -399,7 +399,16 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                     let same = |s: &&protocol::VisibleSubagent| s.agent_id == detail.agent_id;
                     match subagents.iter().find(same) {
                         None => view.subagent_detail = None,
-                        Some(next) if Some(next) != view.subagents.iter().find(same) => detail.seq = None,
+                        Some(next)
+                            if view
+                                .subagents
+                                .iter()
+                                .find(same)
+                                .is_none_or(|prev| prev.state != next.state)
+                                || detail.history.as_ref().is_some_and(Result::is_err) =>
+                        {
+                            detail.seq = None;
+                        }
                         _ => {}
                     }
                 }

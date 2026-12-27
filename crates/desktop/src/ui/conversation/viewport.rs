@@ -180,9 +180,11 @@ fn context<'a, S: 'static>(
         can_edit,
         ui,
         annotations_ui,
-        session_images,
+        session_images: Some(session_images),
         cb,
-        inline_lens,
+        inline_lens: Some(inline_lens),
+        timeline: store.active_timeline(),
+        revision: store.timeline_revision(),
     }
 }
 
@@ -211,13 +213,13 @@ fn document<S: 'static>(ctx: &ConvCtx<'_, S>) -> El {
 }
 
 fn render_row<S: 'static>(ctx: &ConvCtx<'_, S>, idx: usize) -> El {
-    let timeline = ctx.store.active_timeline();
+    let timeline = ctx.timeline;
     let prev_key = idx.checked_sub(1).map(|i| timeline[i].key.as_str());
     render_timeline_row(&timeline[idx], prev_key, idx == 0, ctx)
 }
 
-fn all_rows<S: 'static>(doc: El, ctx: &ConvCtx<'_, S>) -> El {
-    doc.children((0..ctx.store.active_timeline().len()).map(|idx| render_row(ctx, idx)))
+pub(in crate::ui) fn all_rows<S: 'static>(doc: El, ctx: &ConvCtx<'_, S>) -> El {
+    doc.children((0..ctx.timeline.len()).map(|idx| render_row(ctx, idx)))
 }
 
 fn at_bottom(pos: ScrollPos) -> bool {

@@ -101,6 +101,14 @@ impl AppServer {
         session_id: &str,
         agent_id: &str,
     ) -> Result<protocol::ThreadHistory, RpcError> {
+        Ok(self.watch_subagent(session_id, agent_id).await?.0)
+    }
+
+    pub async fn watch_subagent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<crate::runtime::SubagentSnapshot, RpcError> {
         self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
             .await?
             .read_subagent(agent_id)

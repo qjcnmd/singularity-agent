@@ -3,7 +3,7 @@ mod assistant;
 mod cards;
 pub(crate) mod question;
 mod rows;
-mod subagents;
+pub(super) mod subagents;
 #[cfg(test)]
 mod tests;
 mod thinking;
@@ -49,9 +49,11 @@ pub(super) struct ConvCtx<'a, S: 'static> {
     pub can_edit: bool,
     pub ui: &'a ConversationUi,
     pub annotations_ui: &'a AnnotationsUi,
-    pub session_images: &'a BTreeMap<(String, String), Pixels>,
+    pub session_images: Option<&'a BTreeMap<(String, String), Pixels>>,
     pub cb: &'a ConvCb<S>,
-    pub inline_lens: &'a EditLens<S>,
+    pub inline_lens: Option<&'a EditLens<S>>,
+    pub timeline: &'a [crate::state::TimelineRow],
+    pub revision: u64,
 }
 
 pub(super) const USER_PREVIEW_LINE_COUNT: usize = 8;
@@ -156,6 +158,36 @@ impl ConversationUi {
 
     pub fn step_decode_age(&self, key: &str) -> Option<f32> {
         self.step_first_seen.get(key).map(|&seen| self.step_decode_clock - seen)
+    }
+
+    pub(super) fn tick_subagent(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
+        let session = store.backend.sync.session.as_ref();
+        let detail = session.and_then(|s| s.subagent_detail.as_ref());
+        let agent_id = detail.map(|d| d.agent_id.as_str());
+        if self.seen_session_id.as_deref() != agent_id {
+            *self = Self {
+                seen_session_id: agent_id.map(str::to_owned),
+                ..Self::default()
+            };
+        }
+        let Some(detail) = detail else { return false };
+        if rm
+            || !session.is_some_and(|s| {
+                s.subagents.iter().any(|a| a.agent_id == detail.agent_id && subagents::animates(a))
+            })
+        {
+            self.thinking_flow = thinking::ThinkingFlow::default();
+            return false;
+        }
+        let dt = clamp_dt_f32(dt_sec);
+        self.anim_time_sec = (self.anim_time_sec + dt) % 600.0;
+        self.thinking_flow.tick(
+            &detail.timeline,
+            &self.expanded_keys,
+            dt,
+            crate::theme::block_font_size(store.backend.prefs.message_font_size),
+        );
+        true
     }
 
     pub fn tick(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
@@ -306,7 +338,7 @@ impl ConversationUi {
                     .sync
                     .session
                     .as_ref()
-                    .is_some_and(|session| session.subagents.iter().any(subagents::animates)))
+                    .is_some_and(|session| session.subagents.iter().any(|a| a.state.is_active())))
         {
             self.anim_time_sec = (self.anim_time_sec + dt_f32) % 600.0;
             animating = true;
@@ -397,25 +429,6 @@ pub fn apply_conversation_action(
     action: ConversationAction,
 ) {
     match action {
-        ConversationAction::ToggleChanges { key } => {
-            toggle_set(&mut ui.expanded_keys, &key);
-            ui.revealing_changes = ui.expanded_keys.contains(&key).then_some(key);
-        }
-        ConversationAction::ChangesRevealed => ui.revealing_changes = None,
-        ConversationAction::ToggleExpanded { key } => toggle_set(&mut ui.expanded_keys, &key),
-        ConversationAction::ToggleActivityGroup { key } => toggle_set(&mut ui.toggled_activity_groups, &key),
-        ConversationAction::ToggleMermaidSource { key } => {
-            ui.mermaid_menu_key = None;
-            toggle_set(&mut ui.mermaid_source_shown, &key);
-        }
-        ConversationAction::ToggleMermaidMenu { key } => {
-            if ui.mermaid_menu_key.as_deref() == Some(key.as_str()) {
-                ui.mermaid_menu_key = None;
-            } else {
-                ui.mermaid_menu_key = Some(key);
-            }
-        }
-        ConversationAction::HoverCodeKey(k) => ui.hovered_code_key = k,
         ConversationAction::OpenFile { path } => {
             if let Some(cwd) = store
                 .backend
@@ -458,16 +471,6 @@ pub fn apply_conversation_action(
             ui.inline_edit_error = None;
             ui.pending_focus_key = None;
         }
-        ConversationAction::Copied { key } => ui.copied_key.set_pending(key),
-        ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
-        ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
-        ConversationAction::HoverStep { key, over } => {
-            if over {
-                ui.hovered_step_key = Some(key);
-            } else if ui.hovered_step_key.as_deref() == Some(key.as_str()) {
-                ui.hovered_step_key = None;
-            }
-        }
         ConversationAction::ReturnToLatest => {
             ui.away_from_latest = false;
             ui.scroll_to_latest_seq += 1;
@@ -480,14 +483,42 @@ pub fn apply_conversation_action(
             let _ = apply_question_event(store, ui, event);
         }
         ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann),
-        ConversationAction::OpenSubagent(_)
-        | ConversationAction::OpenDiagram { .. }
-        | ConversationAction::OpenImage { .. }
-        | ConversationAction::ImageVisibilityChanged { .. }
-        | ConversationAction::OpenExternalUrl { .. }
-        | ConversationAction::SwitchBranch { .. }
-        | ConversationAction::SubmitEditMessage { .. }
-        | ConversationAction::RetrySession => {}
+        other => apply_row_action(ui, other),
+    }
+}
+
+pub(super) fn apply_row_action(ui: &mut ConversationUi, action: ConversationAction) {
+    match action {
+        ConversationAction::ToggleChanges { key } => {
+            toggle_set(&mut ui.expanded_keys, &key);
+            ui.revealing_changes = ui.expanded_keys.contains(&key).then_some(key);
+        }
+        ConversationAction::ChangesRevealed => ui.revealing_changes = None,
+        ConversationAction::ToggleExpanded { key } => toggle_set(&mut ui.expanded_keys, &key),
+        ConversationAction::ToggleActivityGroup { key } => toggle_set(&mut ui.toggled_activity_groups, &key),
+        ConversationAction::ToggleMermaidSource { key } => {
+            ui.mermaid_menu_key = None;
+            toggle_set(&mut ui.mermaid_source_shown, &key);
+        }
+        ConversationAction::ToggleMermaidMenu { key } => {
+            if ui.mermaid_menu_key.as_deref() == Some(key.as_str()) {
+                ui.mermaid_menu_key = None;
+            } else {
+                ui.mermaid_menu_key = Some(key);
+            }
+        }
+        ConversationAction::HoverCodeKey(k) => ui.hovered_code_key = k,
+        ConversationAction::Copied { key } => ui.copied_key.set_pending(key),
+        ConversationAction::HoverUserMessage(id) => ui.hovered_user_msg = id,
+        ConversationAction::HoverTurnKey(key) => ui.hovered_turn_key = key,
+        ConversationAction::HoverStep { key, over } => {
+            if over {
+                ui.hovered_step_key = Some(key);
+            } else if ui.hovered_step_key.as_deref() == Some(key.as_str()) {
+                ui.hovered_step_key = None;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -626,7 +657,7 @@ pub fn apply_question_event(
 
 mod viewport;
 pub use viewport::conversation_view;
-pub(super) use viewport::desktop_view;
+pub(super) use viewport::{all_rows, desktop_view};
 
 pub(super) fn render_no_session<S: 'static>(store: &AppStore, tokens: &ThemeTokens, cb: &ConvCb<S>) -> El {
     let LoadStatus::Error(msg) = &store.pending.session_load else {

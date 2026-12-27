@@ -156,6 +156,7 @@ impl Agent {
                     };
                     (
                         SubagentMeta {
+                            last_result_id: None,
                             visible,
                             allowed_mcp,
                             disabled_modules,
@@ -191,6 +192,7 @@ impl Agent {
                 dir,
                 record,
                 active: Some(Active {
+                    live: Default::default(),
                     turn_id: new_entry_id(),
                     inbox,
                     cancel,

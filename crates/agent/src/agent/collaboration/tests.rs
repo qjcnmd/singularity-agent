@@ -7,6 +7,7 @@ use protocol::ModelSelection;
 
 fn test_subagent_meta(agent_id: &str, state: State, result: Option<SubagentDelivery>) -> SubagentMeta {
     SubagentMeta {
+        last_result_id: None,
         visible: VisibleSubagent {
             agent_id: agent_id.into(),
             description: "task".into(),
@@ -157,6 +158,7 @@ async fn followups_share_one_child_history_across_parent_branches() {
         dir: dir.clone(),
         record: test_subagent_meta(&id, State::Running, None),
         active: Some(Active {
+            live: Default::default(),
             turn_id: new_entry_id(),
             inbox: inbox.clone(),
             cancel: CancellationToken::new(),
@@ -242,6 +244,7 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
             dir: cwd,
             record: test_subagent_meta("child", State::Running, None),
             active: Some(Active {
+                live: Default::default(),
                 turn_id: new_entry_id(),
                 inbox: child_inbox.clone(),
                 cancel: CancellationToken::new(),
@@ -320,6 +323,7 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
     ] {
         let cancel = CancellationToken::new();
         group.lock().get_mut("child").unwrap().active = Some(Active {
+            live: Default::default(),
             turn_id: new_entry_id(),
             inbox: child_inbox.clone(),
             cancel: cancel.clone(),
@@ -361,6 +365,7 @@ async fn unconsumed_assignment_is_not_a_followup_and_delivery_waits_for_parent_c
             dir: cwd,
             record: test_subagent_meta("child", State::Running, None),
             active: Some(Active {
+                live: Default::default(),
                 turn_id: new_entry_id(),
                 inbox: child_inbox,
                 cancel: CancellationToken::new(),

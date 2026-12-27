@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 
 use protocol::{ContextGroup, SessionPhase, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::Kit;
 
 use crate::icons::loader_circle;
 use crate::state::AppStore;
@@ -329,7 +328,7 @@ pub fn has_right_rail_content(store: &AppStore) -> bool {
 pub fn right_rail_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    _kit: &Kit,
+    agent_time: Option<f32>,
     ui: &RightRailUi,
     max_width: f32,
     max_height: f32,
@@ -378,7 +377,7 @@ pub fn right_rail_view<S: 'static>(
         && session_id == Some(session.summary.thread_id.as_str())
         && !session.subagents.is_empty()
     {
-        sections.push(subagents::section(store, session, tokens, ui, on_action.clone()));
+        sections.push(subagents::section(store, session, tokens, ui, agent_time, on_action.clone()));
     }
     if session_id.is_some() && !running_tasks.is_empty() {
         sections.push(background_tasks_section(

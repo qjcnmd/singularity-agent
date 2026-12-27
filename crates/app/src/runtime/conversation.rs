@@ -1,4 +1,4 @@
-mod activity;
+use agent::agent::activity;
 mod actor;
 mod background;
 mod lifecycle;
@@ -27,6 +27,11 @@ struct InspectPermit {
     cancel: CancellationToken,
     context_window: Option<u64>,
 }
+
+pub(crate) type SubagentSnapshot = (
+    protocol::ThreadHistory,
+    Option<(String, tokio::sync::broadcast::Receiver<protocol::TurnEvent>)>,
+);
 
 enum SessionCommand {
     Status {
@@ -78,7 +83,7 @@ enum SessionCommand {
     },
     ReadSubagent {
         agent_id: String,
-        reply: oneshot::Sender<Result<protocol::ThreadHistory, ConversationError>>,
+        reply: oneshot::Sender<Result<SubagentSnapshot, ConversationError>>,
     },
     StopSubagent {
         agent_id: String,
@@ -342,10 +347,7 @@ impl Conversation {
         self.request(|reply| SessionCommand::SwitchBranch { entry_id, reply }).await?
     }
 
-    pub(crate) async fn read_subagent(
-        &self,
-        agent_id: &str,
-    ) -> Result<protocol::ThreadHistory, ConversationError> {
+    pub(crate) async fn read_subagent(&self, agent_id: &str) -> Result<SubagentSnapshot, ConversationError> {
         let agent_id = agent_id.to_owned();
         self.request(|reply| SessionCommand::ReadSubagent { agent_id, reply }).await?
     }
