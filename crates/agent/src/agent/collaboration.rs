@@ -190,13 +190,13 @@ impl Collaboration {
         let Some(group) = &self.group else {
             return CollaborationHint::None;
         };
-        let active_ids = group
+        let active_agents = group
             .lock()
             .iter()
             .filter(|(_, slot)| slot.active.is_some())
-            .map(|(id, _)| id.clone())
+            .map(|(id, slot)| (id.clone(), slot.record.visible.description.clone()))
             .collect();
-        CollaborationHint::Root { parent, active_ids }
+        CollaborationHint::Root { parent, active_agents }
     }
 
     pub(super) fn mark_delivered(&self, session: &SessionManager, sender: &str, delivery_id: &str) {

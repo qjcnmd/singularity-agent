@@ -122,11 +122,11 @@ pub(super) async fn run(
             Err(previous) => format!("{previous}; {error}"),
         });
     }
-    if result.is_ok() {
+    if let Ok(answer) = &mut result {
         if let Some(error) = handles.bash_tasks.completion_error() {
             result = Err(format!("Background command failed: {error}"));
         } else if unfinished {
-            result = Err("Subagent returned with unfinished background commands. They were stopped.".into());
+            answer.push_str("\n\n[Background commands were still active at return. None remain running.]");
         }
     }
     let (outcome, error, result) = if cancel.is_cancelled() {

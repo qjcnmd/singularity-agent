@@ -20,7 +20,7 @@ pub enum CollaborationHint {
     Child,
     Root {
         parent: protocol::ModelSelection,
-        active_ids: Vec<String>,
+        active_agents: Vec<(String, String)>,
     },
 }
 
@@ -31,7 +31,7 @@ pub enum SubagentInput {
     RootDisabled,
     Root {
         policy: Result<Arc<super::subagent_config::Delegation>, String>,
-        active_ids: Vec<String>,
+        active_agents: Vec<(String, String)>,
     },
 }
 
@@ -41,10 +41,10 @@ impl std::fmt::Debug for SubagentInput {
             Self::None => f.write_str("None"),
             Self::Child => f.write_str("Child"),
             Self::RootDisabled => f.write_str("RootDisabled"),
-            Self::Root { policy, active_ids } => f
+            Self::Root { policy, active_agents } => f
                 .debug_struct("Root")
                 .field("policy", &policy.as_ref().map(|_| "loaded").map_err(String::as_str))
-                .field("active_ids", active_ids)
+                .field("active_agents", active_agents)
                 .finish(),
         }
     }
@@ -57,7 +57,7 @@ pub(super) const WEB_MODULE_ID: &str = "web";
 pub(super) const SKILLS_MODULE_ID: &str = "skills";
 pub(super) const MCP_PREFIX: &str = "mcp:";
 
-const MCP_SUMMARY_MAX_CHARS: usize = 120;
+const SUMMARY_MAX_CHARS: usize = 120;
 
 fn mcp_proxy_tokens() -> u64 {
     let schema = tools::tool_schema(BuiltinToolName::McpSchema);
@@ -97,7 +97,7 @@ fn format_mcp_prompt<'a>(
 fn brief_summary(description: &str) -> String {
     let line = description.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
     let mut chars = line.chars();
-    let prefix: String = chars.by_ref().take(MCP_SUMMARY_MAX_CHARS).collect();
+    let prefix: String = chars.by_ref().take(SUMMARY_MAX_CHARS).collect();
     if chars.next().is_some() {
         format!("{prefix}…")
     } else {
@@ -296,14 +296,19 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     const SUBAGENT_DETAIL: &str = "委派任务、收发消息与停止子代理";
     let today_utc = app_core::today_utc();
     let mut environment = assemble_environment_section(cwd, &today_utc);
-    if let SubagentInput::Root { active_ids, .. } = &subagent
-        && !active_ids.is_empty()
+    if let SubagentInput::Root { active_agents, .. } = &subagent
+        && !active_agents.is_empty()
     {
-        let _ = write!(
-            environment,
-            "\nSubagents at context creation: {}. Use list_agents for current status.",
-            active_ids.join(", ")
-        );
+        environment.push_str("\n<subagents>");
+        for (id, description) in active_agents {
+            let title = brief_summary(description)
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            let _ = write!(environment, "\n  <agent id=\"{id}\" description=\"{title}\" />");
+        }
+        environment.push_str("\n</subagents>");
     }
     let (caps, detail) = match subagent {
         SubagentInput::None => (Capabilities::None, None),
@@ -312,8 +317,8 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         SubagentInput::Root { policy: Ok(policy), .. } => {
             (Capabilities::Root(Some(policy)), Some(SUBAGENT_DETAIL.to_owned()))
         }
-        SubagentInput::Root { policy: Err(error), active_ids } => {
-            let caps = if !active_ids.is_empty() {
+        SubagentInput::Root { policy: Err(error), active_agents } => {
+            let caps = if !active_agents.is_empty() {
                 Capabilities::Root(None)
             } else {
                 Capabilities::None
@@ -350,7 +355,7 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         messages.push(file_instruction_message(&file_messages.join("\n\n")));
     }
     if matches!(registry.collaboration, Capabilities::Child) {
-        let role = "You are a subagent. Finish or stop background commands before returning. Any still running will be stopped. Your final answer goes to the parent automatically.";
+        let role = "You are a subagent. Your final response is sent to your parent agent automatically.";
         messages.insert(0, Message::developer(role));
         collector.modules[system_index].tokens += collaboration_tokens + estimate_tokens_of(role);
     }
@@ -426,7 +431,7 @@ pub(crate) async fn load(
         CollaborationHint::Root { .. } if config.disabled_modules.iter().any(|id| id == "subagent") => {
             SubagentInput::RootDisabled
         }
-        CollaborationHint::Root { parent, active_ids } => {
+        CollaborationHint::Root { parent, active_agents } => {
             let servers = discovered.configured.clone();
             let disabled = config.disabled_modules.clone();
             let home = config.instruction_home.clone();
@@ -444,7 +449,7 @@ pub(crate) async fn load(
             .await
             .expect("subagent configuration worker completes")
             .map(Arc::new);
-            SubagentInput::Root { policy, active_ids }
+            SubagentInput::Root { policy, active_agents }
         }
     };
     Ok(assemble(ModuleInputs {

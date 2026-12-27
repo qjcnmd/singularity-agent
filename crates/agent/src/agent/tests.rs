@@ -537,7 +537,7 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
         .tokens;
     let hint = CollaborationHint::Root {
         parent: parent.clone(),
-        active_ids: Vec::new(),
+        active_agents: Vec::new(),
     };
     let inspected = super::modules::inspect(
         &cwd,
@@ -578,7 +578,11 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
             (&ctx.handles.mcp, None),
             CollaborationHint::Root {
                 parent: parent.clone(),
-                active_ids: if busy { vec!["child-42".to_owned()] } else { vec![] },
+                active_agents: if busy {
+                    vec![("child-42".into(), "检查 \"A&B\" <库>\nextra".into())]
+                } else {
+                    vec![]
+                },
             },
             Some(ctx.context_window()),
             &cancel,
@@ -587,7 +591,9 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
         .expect("load survives an unavailable subagent module");
         assert_eq!(
             assembly.messages.iter().any(|message| message.content().iter().any(
-                |block| matches!(block, model::ContentBlock::Text {text, ..} if text.contains("child-42"))
+                |block| matches!(block, model::ContentBlock::Text {text, ..} if text.contains(
+                    "<subagents>\n  <agent id=\"child-42\" description=\"检查 &quot;A&amp;B&quot; &lt;库&gt;\" />\n</subagents>"
+                ))
             )),
             busy
         );
