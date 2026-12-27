@@ -55,11 +55,12 @@ impl BackgroundEntryGuard {
             if let Err(error) = &completion {
                 table.completion_error.get_or_insert_with(|| error.message().to_owned());
             }
-            table.entries.remove(&self.task_id);
         }
         if let Some(task_id) = completed_task_id {
             (self.manager.on_completed)(task_id);
         }
+        // Publish the inbox item before the owning session can observe an idle task table.
+        self.manager.lock_table().entries.remove(&self.task_id);
         (self.manager.on_update)(update);
         if let Some(done_tx) = done_tx {
             done_tx.send_replace(Some(completion));

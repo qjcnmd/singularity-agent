@@ -250,6 +250,7 @@ impl Group {
     }
 
     async fn supervise(self: Arc<Self>, id: String, mut input: ChildRun) {
+        let mut resident = None;
         loop {
             let turn_id = {
                 let slots = self.lock();
@@ -262,12 +263,16 @@ impl Group {
             let again = input.clone();
             let group = Arc::clone(&self);
             let key = id.clone();
+            let previous = resident.take();
             let outcome = tokio::spawn(async move {
-                child_session::run(input, turn_id, move |event| group.observe(&key, event)).await
+                child_session::run(input, turn_id, previous, move |event| group.observe(&key, event)).await
             })
             .await;
             let run = match outcome {
-                Ok(Ok(result)) => result,
+                Ok(Ok((result, session))) => {
+                    resident = session;
+                    result
+                }
                 Ok(Err(_)) if again.cancel.is_cancelled() => RunResult::Stopped,
                 Ok(Err(error)) => RunResult::Failed(error),
                 Err(error) => {
@@ -299,6 +304,7 @@ impl Group {
             slot.dir.clone()
         };
         let (state, error, text) = match run {
+            RunResult::Background(answer) => (State::Running, None, format!("Completed: {answer}")),
             RunResult::Completed(answer) => (State::Completed, None, format!("Completed: {answer}")),
             RunResult::Failed(error) => (State::Failed, Some(error.clone()), format!("Failed: {error}")),
             RunResult::Stopped => (State::Stopped, None, "Stopped".into()),
@@ -327,15 +333,18 @@ impl Group {
             let slot = slots.get_mut(id).expect("active child");
             let active = slot.active.as_mut().expect("child is finalizing");
             // A failed preparation can leave its own assignment unconsumed.
-            let resume = !active.cancel.is_cancelled()
+            let followup = !active.cancel.is_cancelled()
                 && active.inbox.first_user_id().is_some_and(|next| initial_input != Some(&next));
+            // A resident child still owns its processes, even if a stop raced this write.
+            let resume = state == State::Running || followup;
             if resume {
+                active.last_message = None;
                 active.turn_id = new_entry_id();
                 meta.visible.state = State::Running;
                 meta.visible.error = None;
             }
             // A followup replaces a successful answer, but the parent must still learn about failures.
-            if active.suppressed || (resume && state == State::Completed) {
+            if active.suppressed || (followup && matches!(state, State::Completed | State::Running)) {
                 meta.pending.pop();
             } else {
                 self.parent.agent_message(id, result.id, result.text, false);

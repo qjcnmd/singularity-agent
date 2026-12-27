@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use model::ModelClient;
 use protocol::{ModelSelection, TurnErrorDetail, TurnStatus};
@@ -13,6 +16,7 @@ use crate::session::{LedgerRecord, SessionManager, SessionStore, SessionWriter};
 
 pub(super) enum RunResult {
     Completed(String),
+    Background(String),
     Failed(String),
     Stopped,
     Interrupted,
@@ -68,6 +72,7 @@ fn prepare(input: ChildRun, turn_id: String) -> Result<Agent, String> {
     let provider =
         ModelClient::new(&input.parent.models, &input.selection).map_err(|error| error.to_string())?;
     session.append_operation_started(turn_id).map_err(|error| error.to_string())?;
+    let inbox = input.inbox.clone();
     let handles = SessionHandles::new(
         SessionWriter::new(session),
         input.parent.models,
@@ -75,7 +80,11 @@ fn prepare(input: ChildRun, turn_id: String) -> Result<Agent, String> {
         input.parent.prefix_cache.config_epoch(),
         input.inbox,
         input.collaboration,
-        |_| {},
+        move |update| {
+            if let crate::tools::BashTaskUpdate::Failed { task, .. } = update {
+                inbox.enqueue(super::QueuedInput::background(task.task_id));
+            }
+        },
     );
     let requests = RequestContext::new(provider, input.config, handles);
     Ok(Agent::new(requests, Default::default()))
@@ -94,52 +103,90 @@ fn failure(error: &AgentError) -> String {
 pub(super) async fn run(
     input: ChildRun,
     turn_id: String,
+    resident: Option<Agent>,
     mut on_event: impl FnMut(AgentEvent) + Send + 'static,
-) -> Result<RunResult, String> {
+) -> Result<(RunResult, Option<Agent>), String> {
     let cancel = input.cancel.clone();
-    let start = turn_id.clone();
-    let mut agent = tokio::task::spawn_blocking(move || prepare(input, start))
-        .await
-        .map_err(|error| error.to_string())??;
-    let handles = agent.requests.handles.clone();
-    let signal = cancel.clone();
-    let result = tokio::spawn(async move {
-        agent.run(&mut on_event, &signal).await.map_err(|e| failure(&e))?;
-        Ok(agent.final_answer)
+    let continuing = resident.is_some();
+    let mut agent = match resident {
+        Some(agent) => agent,
+        None => {
+            let start = turn_id.clone();
+            tokio::task::spawn_blocking(move || prepare(input, start))
+                .await
+                .map_err(|error| error.to_string())??
+        }
+    };
+    let tasks = Arc::clone(&agent.requests.handles.bash_tasks);
+    let outcome = tokio::spawn(async move {
+        let result = run_turn(&mut agent, &cancel, turn_id, continuing, &mut on_event).await?;
+        if let RunResult::Completed(answer) = result {
+            if agent.requests.handles.bash_tasks.is_busy() || !agent.inbox.is_empty() {
+                return Ok((RunResult::Background(answer), Some(agent)));
+            }
+            return Ok((RunResult::Completed(answer), None));
+        }
+        Ok((result, None))
     })
     .await;
-    let unfinished = handles.bash_tasks.is_busy();
-    let cleanup = handles.bash_tasks.shutdown().await;
-    let mut result = match result {
-        Ok(value) => value,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => Err(e.to_string()),
-    };
-    if let Err(error) = cleanup {
-        tracing::warn!(%error, "subagent background cleanup failed");
-        result = Err(match result {
-            Ok(_) => error,
-            Err(previous) => format!("{previous}; {error}"),
-        });
-    }
-    if let Ok(answer) = &mut result {
-        if let Some(error) = handles.bash_tasks.completion_error() {
-            result = Err(format!("Background command failed: {error}"));
-        } else if unfinished {
-            answer.push_str("\n\n[Background commands were still active at return. None remain running.]");
+    if !matches!(outcome, Ok(Ok((_, Some(_))))) {
+        if let Err(error) = tasks.shutdown().await {
+            tracing::warn!(%error, "subagent background cleanup failed");
+            return Ok((RunResult::Failed(error), None));
         }
+        if let Some(error) = tasks.completion_error() {
+            return Ok((RunResult::Failed(error), None));
+        }
+    }
+    match outcome {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn run_turn(
+    agent: &mut Agent,
+    cancel: &CancellationToken,
+    turn_id: String,
+    continuing: bool,
+    on_event: &mut (dyn FnMut(AgentEvent) + Send),
+) -> Result<RunResult, String> {
+    let handles = agent.requests.handles.clone();
+    if continuing {
+        tokio::select! {
+            () = cancel.cancelled() => return Ok(RunResult::Stopped),
+            () = agent.inbox.wait(false) => {}
+        }
+        if let Some(error) = handles.bash_tasks.completion_error() {
+            return Err(error);
+        }
+        let start = turn_id.clone();
+        handles
+            .session
+            .write_async(move |writer| {
+                writer.append_operation_started(start)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut result = agent.run(on_event, cancel).await.map_err(|e| failure(&e));
+    if result.is_ok()
+        && let Some(error) = handles.bash_tasks.completion_error()
+    {
+        result = Err(error);
     }
     let (outcome, error, result) = if cancel.is_cancelled() {
         (TurnStatus::Stopped, None, RunResult::Stopped)
+    } else if let Err(message) = result {
+        (
+            TurnStatus::Failed,
+            Some(TurnErrorDetail { message: message.clone(), item_id: None }),
+            RunResult::Failed(message),
+        )
     } else {
-        match result {
-            Err(message) => (
-                TurnStatus::Failed,
-                Some(TurnErrorDetail { message: message.clone(), item_id: None }),
-                RunResult::Failed(message),
-            ),
-            Ok(answer) => (TurnStatus::Completed, None, RunResult::Completed(answer)),
-        }
+        (TurnStatus::Completed, None, RunResult::Completed(std::mem::take(&mut agent.final_answer)))
     };
     handles
         .session
@@ -148,6 +195,7 @@ pub(super) async fn run(
             Ok(())
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
+
     Ok(result)
 }

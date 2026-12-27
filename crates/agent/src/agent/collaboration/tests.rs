@@ -239,6 +239,14 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
             }),
         },
     );
+    assert!(group.finish_run("child", RunResult::Background("ready".into()), None));
+    assert!(c.busy());
+    let report = writer.with_sync(|s| s.list_subagents().unwrap().pop().unwrap());
+    assert_eq!(report.visible.state, State::Running);
+    assert_eq!(report.pending[0].text, "[child] Completed: ready");
+    assert!(inbox.has_message(&report.pending[0].id));
+    writer.with_sync(|s| c.mark_delivered(s, "child", &report.pending[0].id));
+    inbox.clear();
     for (run, resume, unread) in [
         (RunResult::Completed("ok".into()), true, 0),
         (RunResult::Failed("unavailable".into()), true, 1),
