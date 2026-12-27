@@ -39,11 +39,18 @@ struct Slot {
     active: Option<Active>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopSource {
+    User,
+    Parent,
+    Shutdown,
+}
+
 struct Active {
     turn_id: String,
     inbox: SteeringInboxHandle,
     cancel: CancellationToken,
-    suppressed: bool,
+    stop_source: Option<StopSource>,
     last_message: Option<String>,
 }
 
@@ -57,7 +64,7 @@ impl Slot {
             .active
             .as_mut()
             .filter(|active| !active.cancel.is_cancelled())
-            .ok_or("Subagent inactive. Resume with subagent and agent_id.")?;
+            .ok_or("Subagent is stopping.")?;
         active.inbox.delegate(text);
         active.last_message = None;
         self.record.visible.state = State::Running;
@@ -157,11 +164,16 @@ impl Collaboration {
             .ok_or_else(|| "未知子代理".into())
     }
 
-    pub fn stop(&self, id: &str) -> Result<(), String> {
+    pub fn stop_by_user(&self, id: &str) -> Result<(), String> {
+        self.stop(id, StopSource::User)
+    }
+
+    fn stop(&self, id: &str, source: StopSource) -> Result<(), String> {
         let group = self.group.as_ref().ok_or("未启用子代理")?;
-        let slots = group.lock();
-        let slot = slots.get(id).ok_or("未知子代理")?;
-        if let Some(active) = &slot.active {
+        let mut slots = group.lock();
+        let slot = slots.get_mut(id).ok_or("未知子代理")?;
+        if let Some(active) = &mut slot.active {
+            active.stop_source.get_or_insert(source);
             active.cancel.cancel();
         }
         Ok(())
@@ -171,7 +183,7 @@ impl Collaboration {
     pub fn stop_all(&self) {
         if let Some(group) = &self.group {
             for active in group.lock().values_mut().filter_map(|slot| slot.active.as_mut()) {
-                active.suppressed = true;
+                active.stop_source = Some(StopSource::Shutdown);
                 active.cancel.cancel();
             }
         }
@@ -296,17 +308,21 @@ impl Group {
 
     // Keep the active slot reachable by stop_all and delegate until the last write completes.
     fn finish_run(&self, id: &str, run: RunResult, initial_input: Option<&str>) -> bool {
-        let dir = {
+        let (dir, stopped_by_user) = {
             let slots = self.lock();
             let Some(slot) = slots.get(id) else {
                 return false;
             };
-            slot.dir.clone()
+            (
+                slot.dir.clone(),
+                slot.active.as_ref().is_some_and(|a| a.stop_source == Some(StopSource::User)),
+            )
         };
         let (state, error, text) = match run {
             RunResult::Background(answer) => (State::Running, None, format!("Completed: {answer}")),
             RunResult::Completed(answer) => (State::Completed, None, format!("Completed: {answer}")),
             RunResult::Failed(error) => (State::Failed, Some(error.clone()), format!("Failed: {error}")),
+            RunResult::Stopped if stopped_by_user => (State::Stopped, None, "Stopped by the user.".into()),
             RunResult::Stopped => (State::Stopped, None, "Stopped".into()),
             RunResult::Interrupted => (
                 State::Interrupted,
@@ -344,13 +360,14 @@ impl Group {
                 meta.visible.error = None;
             }
             // A followup replaces a successful answer, but the parent must still learn about failures.
-            if active.suppressed || (followup && matches!(state, State::Completed | State::Running)) {
+            let suppressed = active.stop_source == Some(StopSource::Shutdown);
+            if suppressed || (followup && matches!(state, State::Completed | State::Running)) {
                 meta.pending.pop();
             } else {
                 self.parent.agent_message(id, result.id, result.text, false);
             }
             slot.record = meta;
-            if !resume && !active.suppressed {
+            if !resume && !suppressed {
                 slot.active = None;
                 return false;
             }

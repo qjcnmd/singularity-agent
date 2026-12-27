@@ -245,10 +245,8 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
     assert!(policy.resolve(&json!({"prompt":"task","overrides":{"fork_context":true}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","agent_id":"a","overrides":{"tools":[]}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","tools":["read"]})).is_err());
-    assert!(matches!(
-        policy.resolve(&json!({"prompt":"continue","agent_id":"a"})),
-        Ok(DelegationRequest::Resume { agent_id, prompt, .. }) if agent_id == "a" && prompt == "continue"
-    ));
+    assert!(schema.parameters_schema["properties"].get("agent_id").is_none());
+    assert!(policy.resolve(&json!({"prompt":"continue","agent_id":"a"})).is_err());
     assert!(
         policy
             .resolve(&json!({"prompt":"task","overrides":{"reasoning_effort":"unsupported"}}))

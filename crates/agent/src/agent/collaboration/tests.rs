@@ -159,7 +159,7 @@ async fn followups_share_one_child_history_across_parent_branches() {
             turn_id: new_entry_id(),
             inbox: inbox.clone(),
             cancel: CancellationToken::new(),
-            suppressed: false,
+            stop_source: None,
             last_message: None,
         }),
     };
@@ -214,6 +214,16 @@ async fn followups_share_one_child_history_across_parent_branches() {
             assert_eq!(child.data().entries().last().unwrap().id(), second);
         }
     });
+    for (source, expected) in [
+        (StopSource::User, "Stopped by the user."),
+        (StopSource::Parent, "Stopped"),
+    ] {
+        group.register(slot(), &CancellationToken::new()).unwrap();
+        c.stop(&id, source).unwrap();
+        assert!(!group.finish_run(&id, RunResult::Stopped, None));
+        let stopped = writer.with_sync(|s| s.list_subagents().unwrap().pop().unwrap());
+        assert_eq!(stopped.pending[0].text, format!("[{id}] {expected}"));
+    }
 }
 
 #[tokio::test]
@@ -234,7 +244,7 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
                 turn_id: new_entry_id(),
                 inbox: child_inbox.clone(),
                 cancel: CancellationToken::new(),
-                suppressed: false,
+                stop_source: None,
                 last_message: None,
             }),
         },
@@ -305,7 +315,7 @@ async fn unconsumed_assignment_is_not_a_followup_and_delivery_waits_for_parent_c
                 turn_id: new_entry_id(),
                 inbox: child_inbox,
                 cancel: CancellationToken::new(),
-                suppressed: false,
+                stop_source: None,
                 last_message: None,
             }),
         },

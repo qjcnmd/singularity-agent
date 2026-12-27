@@ -337,7 +337,6 @@ pub enum DelegationRequest {
     },
     Resume {
         prompt: String,
-        description: Option<String>,
         agent_id: String,
     },
 }
@@ -347,7 +346,6 @@ pub enum DelegationRequest {
 struct Input {
     prompt: String,
     description: Option<String>,
-    agent_id: Option<String>,
     #[serde(default)]
     overrides: Overrides,
 }
@@ -483,8 +481,7 @@ impl Delegation {
         let effort = default.reasoning.as_deref().unwrap_or("default");
         let mut properties = json!({
             "prompt":{"type":"string","minLength":1},
-            "description":{"type":"string","description":"Short title shown to the user."},
-            "agent_id":{"type":"string","description":"Continue an existing subagent with its original settings. Omit overrides."}
+            "description":{"type":"string","description":"Title for the new subagent."}
         });
         let candidates = self.candidate_models();
         let models: Vec<String> = candidates.iter().map(|o| selection_label(&o.selection)).collect();
@@ -551,18 +548,8 @@ impl Delegation {
 
     pub fn resolve(&self, args: &Value) -> Result<DelegationRequest, String> {
         let input: Input = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-        if input.prompt.trim().is_empty() || input.agent_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
-            return Err("prompt and any supplied agent_id must be nonempty.".into());
-        }
-        if let Some(agent_id) = input.agent_id {
-            if args.get("overrides").is_some() {
-                return Err("Omit overrides when using agent_id.".into());
-            }
-            return Ok(DelegationRequest::Resume {
-                prompt: input.prompt,
-                description: input.description,
-                agent_id,
-            });
+        if input.prompt.trim().is_empty() {
+            return Err("prompt must be nonempty.".into());
         }
         let s = &self.options.settings;
         if let Some(values) = args.get("overrides") {

@@ -346,8 +346,12 @@ impl SessionActor {
             SessionCommand::SwitchBranch { entry_id, reply } => self.switch_branch(entry_id, reply),
             SessionCommand::ReadSubagent { agent_id, reply } => self.read_subagent(&agent_id, reply),
             SessionCommand::StopSubagent { agent_id, reply } => {
-                let result =
-                    self.resources.handles.collaboration.stop(&agent_id).map_err(ConversationError::Message);
+                let result = self
+                    .resources
+                    .handles
+                    .collaboration
+                    .stop_by_user(&agent_id)
+                    .map_err(ConversationError::Message);
                 let _ = reply.send(result);
             }
             SessionCommand::StopBackgroundTask { task_id, reply } => {

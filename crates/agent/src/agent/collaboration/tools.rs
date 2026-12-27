@@ -1,4 +1,4 @@
-use super::{Active, ChildRun, Collaboration, Slot, State, VisibleSubagent, new_entry_id};
+use super::{Active, ChildRun, Collaboration, Slot, State, StopSource, VisibleSubagent, new_entry_id};
 use crate::agent::{
     Agent, SteeringInboxHandle,
     request::LoadedPrefix,
@@ -39,7 +39,7 @@ impl Capabilities {
         let (description, properties, required) = match (self, name) {
             (Self::Root(Some(config)), Name::Subagent) => return Some(config.schema()),
             (Self::Root(_), Name::SendMessage) => (
-                "Send instructions or a reply to an active subagent.",
+                "Send a message to an existing subagent. If idle, it resumes with its previous context and settings.",
                 json!({"agent_id":{"type":"string"},"message":{"type":"string"}}),
                 vec!["agent_id", "message"],
             ),
@@ -120,7 +120,7 @@ impl Agent {
                 return Err("Cancelled".to_owned());
             }
             let (record, prompt, resume) = match request {
-                DelegationRequest::Resume { agent_id, prompt, description } => {
+                DelegationRequest::Resume { agent_id, prompt } => {
                     let mut slots = group.lock();
                     let existing = slots.get_mut(&agent_id).ok_or("Unknown agent_id")?;
                     if existing.active.is_some() {
@@ -132,10 +132,8 @@ impl Agent {
                     let mut record = existing.record.clone();
                     drop(slots);
                     if !path.join(&agent_id).join("singularity.db").is_file() {
-                        return Err("No saved history. Omit agent_id to start a new subagent.".into());
+                        return Err("No saved history. Start a new subagent.".into());
                     }
-                    record.visible.description =
-                        description.unwrap_or_else(|| prompt.chars().take(52).collect());
                     record.visible.error = None;
                     record.visible.state = State::Running;
                     (record, prompt, true)
@@ -195,7 +193,7 @@ impl Agent {
                     turn_id: new_entry_id(),
                     inbox,
                     cancel,
-                    suppressed: false,
+                    stop_source: None,
                     last_message: None,
                 }),
             };
@@ -287,7 +285,7 @@ impl Agent {
                 }
             }
             Name::StopAgent => {
-                c.stop(string("agent_id")?)?;
+                c.stop(string("agent_id")?, StopSource::Parent)?;
                 Ok("Stop requested".into())
             }
             Name::SendMessage => {
@@ -302,10 +300,15 @@ impl Agent {
                     active.last_message = Some(message.to_owned());
                     g.parent.agent_message(id, new_entry_id(), format!("[{id}] Message: {message}"), false);
                 } else {
-                    g.lock()
-                        .get_mut(string("agent_id")?)
-                        .ok_or("Unknown agent_id")?
-                        .send(message.to_owned())?;
+                    return self
+                        .delegate(
+                            DelegationRequest::Resume {
+                                agent_id: string("agent_id")?.to_owned(),
+                                prompt: message.to_owned(),
+                            },
+                            cancel,
+                        )
+                        .await;
                 }
                 (g.changed)();
                 Ok("Queued".into())

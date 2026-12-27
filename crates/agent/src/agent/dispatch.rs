@@ -226,9 +226,7 @@ impl Agent {
                     Ok(DispatchedTool::Collaboration(name, args)) => {
                         let started = Instant::now();
                         let mut execution = self.collaborate(name, args, loaded, &signal).await;
-                        if name == BuiltinToolName::WaitAgent
-                            || (name == BuiltinToolName::SendMessage && execution.is_error())
-                        {
+                        if name == BuiltinToolName::WaitAgent {
                             barrier = BatchBarrier::AwaitingModel;
                         }
                         execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
