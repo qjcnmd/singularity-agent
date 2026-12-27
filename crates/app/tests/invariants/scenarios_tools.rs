@@ -434,15 +434,6 @@ rl.on('line', (line) => {
     script
 }
 
-async fn wait_for_file(path: &std::path::Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !path.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(path.exists(), "expected {} to appear before timeout", path.display());
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-}
-
 #[tokio::test]
 async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblings() {
     let env = TestEnv::new("mcp-contract-drift");
@@ -529,7 +520,18 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     );
     let turn1_reqs = server.model_requests();
     assert!(turn1_reqs.len() >= 2 && turn1_reqs[1].body.to_string().contains("EXITED_GEN1"));
-    wait_for_file(&exited_file).await;
+    // The server writes its marker before the client observes the closed transport.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let servers = client.rpc_ok("mcp.list", json!({ "workspaceRoot": ws })).await;
+            if exited_file.exists() && servers[0]["connection"]["status"] == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("drift server exited and transport closed");
 
     std::fs::write(&mode_file, "gen2").expect("switch to gen2");
     client.submit(&sid, "turn 2").await;
