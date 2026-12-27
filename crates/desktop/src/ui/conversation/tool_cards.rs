@@ -175,6 +175,8 @@ pub(super) fn tool_card_view<S: 'static>(
         time_sec,
         ctx.reduced_motion,
     );
+    let is_diff =
+        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && status == ToolStatus::Completed;
     let mut toggle = row()
         .key(format!("tool-toggle-{item_key}"))
         .w_fit()
@@ -210,6 +212,12 @@ pub(super) fn tool_card_view<S: 'static>(
             inline_diff
                 .and_then(|d| diff_counts(d.added, d.deleted, false, tokens).map(|c| c.shrink_by(0.0))),
         )
+        .children(
+            duration
+                .as_deref()
+                .filter(|_| expanded && !is_bash && !is_diff)
+                .map(|dur| txt(format!("耗时 {dur}"), 11.5, 400.0, tokens.ink_faint).shrink_by(0.0)),
+        )
         .children(can_expand.then(|| {
             el().shrink_by(0.0)
                 .opacity(if hovered {
@@ -235,8 +243,6 @@ pub(super) fn tool_card_view<S: 'static>(
         return col().key(item_key.to_owned()).w_full().min_w(0.0).child(toggle);
     }
 
-    let is_diff =
-        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && status == ToolStatus::Completed;
     let body_el = if expanded {
         let images = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty());
         let mut body = col()
@@ -247,14 +253,6 @@ pub(super) fn tool_card_view<S: 'static>(
             .fill(tokens.card)
             .border(0.75, tokens.line_strong)
             .clip_rounded(RADIUS_LG);
-        if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
-            body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
-                format!("耗时 {dur}"),
-                11.5,
-                400.0,
-                tokens.ink_faint,
-            )));
-        }
         let output_el = render_tool_output(
             item_key,
             spec,

@@ -367,6 +367,19 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
     assert_eq!(main.len(), 2);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].delegated_id(), Some("a1"));
+    let mut interrupted = (*mixed[0]).clone();
+    interrupted.status = TurnStatus::Interrupted;
+    for (output, expected) in [("Cancelled", 2), ("No subagent can proceed.", 3)] {
+        let Some(HistoryItem::Tool { status, result: Some(result), .. }) = interrupted.items.last_mut()
+        else {
+            unreachable!()
+        };
+        *status = ToolStatus::Failed;
+        result.is_error = true;
+        result.output = output.into();
+        let history = build_timeline(&[Arc::new(interrupted.clone())], None, None);
+        assert!(matches!(&history[1].item, TimelineItem::ActivityGroup { rows } if rows.len() == expected));
+    }
     let child = timeline::build_subagent_timeline(&mixed, Some(&preparing));
     assert!(matches!(&child[1].item, TimelineItem::ActivityGroup { rows } if rows.len() == 4));
     let mut store = AppStore::new(false, 1280.0);

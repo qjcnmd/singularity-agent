@@ -451,6 +451,15 @@ fn turn_rows(
     let mut prev_was_thinking = false;
 
     for (idx, item) in turn.items.iter().enumerate() {
+        // A cancelled wait belongs to the turn interruption, not a separate tool failure.
+        if matches!(turn.status, TurnStatus::Stopped | TurnStatus::Interrupted)
+            && let HistoryItem::Tool { name, result: Some(result), .. } = item
+            && name == protocol::BuiltinToolName::WaitAgent.as_str()
+            && result.is_error
+            && result.output == "Cancelled"
+        {
+            continue;
+        }
         if turn.status != TurnStatus::Running
             && let Some(edit) = extract_tool_edit(item)
         {
