@@ -9,7 +9,6 @@ use crate::bridge::Bridge;
 use crate::state::annotations::{DraftAnnotation, active_message_annotations};
 use crate::state::copy::{SELECT_MODEL_FIRST, UNKNOWN_ERROR_MESSAGE};
 use crate::state::drafts::Draft;
-use crate::state::events::dispatch_draft_write;
 use crate::state::prefs::{
     AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
     normalize_message_font_size,
@@ -59,7 +58,6 @@ impl AppStore {
         self.backend.sync.session = None;
         self.clear_timeline_cache();
         self.ui.unread_sessions.remove(session_id);
-        self.backend.drafts.evict_clean_inactive(Some(session_id));
         if ws_changed {
             self.backend.file_panel_hidden = true;
         }
@@ -81,7 +79,6 @@ impl AppStore {
         self.backend.sync.session = None;
         self.clear_timeline_cache();
         self.pending.session_load = LoadStatus::Idle;
-        self.backend.drafts.evict_clean_inactive(Some("new-task"));
         if ws_changed {
             self.backend.file_panel_hidden = true;
         }
@@ -106,7 +103,6 @@ impl AppStore {
         else {
             return false;
         };
-        let draft = self.backend.drafts.get(&key).clone();
         let session_id = self.backend.prefs.selected_session_id.clone();
         let selection = self.model_selection();
         let pending = PendingAction::SubmitSession(session_id.clone());
@@ -115,13 +111,13 @@ impl AppStore {
             return false;
         }
         self.set_viewport_anchor(ViewportAnchor::Following, now);
-        dispatch_draft_write(bridge, self.backend.drafts.remove(vec![key.clone()]));
+        let draft = self.ui.drafts.remove(&key).expect("submittable draft");
         self.pending.in_flight_submits.insert(origin.clone(), (key, draft.clone()));
         match session_id {
             None => {
                 let Some(selection) = selection else {
                     self.finish_pending(&pending);
-                    self.restore_failed_submit(&origin, now);
+                    self.restore_failed_submit(&origin);
                     self.push_toast(SELECT_MODEL_FIRST);
                     return false;
                 };
@@ -156,57 +152,40 @@ impl AppStore {
         true
     }
 
-    pub(crate) fn edit_draft(&mut self, now: Instant, f: impl FnOnce(&mut Draft) -> bool) {
-        if let Some(key) = self.ready_draft_key().map(str::to_owned) {
-            self.backend.drafts.edit(&key, now, f);
+    pub(crate) fn edit_draft(&mut self, f: impl FnOnce(&mut Draft)) {
+        if let Some(key) = self.draft_key().map(str::to_owned) {
+            self.ui.drafts.edit(&key, f);
         }
     }
 
-    pub fn set_draft_text(&mut self, text: String, now: Instant) {
-        self.edit_draft(now, |draft| {
-            if draft.text == text {
-                return false;
-            }
-            draft.text = text;
-            true
-        });
+    pub fn set_draft_text(&mut self, text: String) {
+        self.edit_draft(|draft| draft.text = text);
     }
 
-    pub fn add_annotation(&mut self, annotation: DraftAnnotation, now: Instant) {
+    pub fn add_annotation(&mut self, annotation: DraftAnnotation) {
         if self.backend.prefs.selected_session_id.is_some() {
-            self.edit_draft(now, |draft| {
-                draft.annotations.push(annotation);
-                true
-            });
+            self.edit_draft(|draft| draft.annotations.push(annotation));
         }
     }
 
-    pub fn update_annotation(&mut self, id: &str, comment: String, now: Instant) {
-        self.edit_draft(now, |draft| {
-            let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) else {
-                return false;
-            };
-            item.comment = comment;
-            true
+    pub fn update_annotation(&mut self, id: &str, comment: String) {
+        self.edit_draft(|draft| {
+            if let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) {
+                item.comment = comment;
+            }
         });
     }
 
-    pub fn set_annotation_resolved(&mut self, id: &str, resolved: bool, now: Instant) {
-        self.edit_draft(now, |draft| {
-            let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) else {
-                return false;
-            };
-            item.resolved = resolved;
-            true
+    pub fn set_annotation_resolved(&mut self, id: &str, resolved: bool) {
+        self.edit_draft(|draft| {
+            if let Some(item) = draft.annotations.iter_mut().find(|a| a.id == id) {
+                item.resolved = resolved;
+            }
         });
     }
 
-    pub fn remove_annotation(&mut self, id: &str, now: Instant) {
-        self.edit_draft(now, |draft| {
-            let before = draft.annotations.len();
-            draft.annotations.retain(|a| a.id != id);
-            draft.annotations.len() != before
-        });
+    pub fn remove_annotation(&mut self, id: &str) {
+        self.edit_draft(|draft| draft.annotations.retain(|a| a.id != id));
     }
 
     pub fn abort_session(&mut self, session_id: String, bridge: &Bridge) -> bool {

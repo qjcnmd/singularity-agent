@@ -327,7 +327,6 @@ fn expanded_running_thinking_skips_ticker_and_sticks_header_with_scrollbar() {
     use rune::{Env, Runtime};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
-    use std::time::Instant;
 
     let mut flow = super::thinking::ThinkingFlow::default();
     let step_key = "content:t1:th1".to_owned();
@@ -443,7 +442,7 @@ fn expanded_running_thinking_skips_ticker_and_sticks_header_with_scrollbar() {
                 &s.annotations,
                 &s.images,
                 |s: &mut Harness, a: ConversationAction| {
-                    apply_conversation_action(&mut s.store, &mut s.ui, &mut s.annotations, a, Instant::now());
+                    apply_conversation_action(&mut s.store, &mut s.ui, &mut s.annotations, a);
                 },
                 |s: &mut Harness| &mut s.ui.inline_edit,
             )

@@ -385,7 +385,7 @@ fn resolve_safe_path_blocks_unsafe_windows_prefixes_and_resolves_valid_paths() {
 }
 
 #[tokio::test]
-async fn desktop_bootstrap_returns_draft_keys_without_selecting_active_task() {
+async fn desktop_bootstrap_loads_preferences_and_leaves_drafts_to_headless_clients() {
     use agent::session::SessionStore;
     use serde_json::json;
 
@@ -420,14 +420,8 @@ async fn desktop_bootstrap_returns_draft_keys_without_selecting_active_task() {
         StreamHub::new(stream_tx, None),
         true,
     );
-    let (bootstrap, mut draft_keys) = server.bootstrap_desktop().await.expect("desktop bootstrap");
-    draft_keys.sort();
-    assert_eq!(draft_keys, vec!["new-task".to_owned(), "session-selected".to_owned()]);
-    assert_eq!(
-        bootstrap.drafts.as_ref().map(std::collections::BTreeMap::len),
-        Some(0),
-        "backend must not pick an active task or preload any draft body"
-    );
+    let bootstrap = server.bootstrap_desktop().await.expect("desktop bootstrap");
+    assert!(bootstrap.drafts.is_none());
     assert_eq!(
         bootstrap
             .ui_prefs
@@ -437,14 +431,9 @@ async fn desktop_bootstrap_returns_draft_keys_without_selecting_active_task() {
         Some("session-selected"),
         "preferences are passed through as UI state, not interpreted by the backend"
     );
-    assert_eq!(
-        server.read_draft("session-selected".into()).await.expect("lazy draft read"),
-        Some(draft("unsent selected task"))
-    );
-    assert_eq!(
-        server.read_draft("new-task".into()).await.expect("lazy new-task draft read"),
-        Some(draft("unsent new task"))
-    );
+    let drafts = server.bootstrap().await.expect("full bootstrap").drafts.unwrap();
+    assert_eq!(drafts["session-selected"], draft("unsent selected task"));
+    assert_eq!(drafts["new-task"], draft("unsent new task"));
     server.shutdown().await;
     drop(server);
     let _ = std::fs::remove_dir_all(&root);

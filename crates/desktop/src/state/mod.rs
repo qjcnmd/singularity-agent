@@ -34,7 +34,6 @@ use copy::{
     SESSION_LOAD_FAILED, SESSION_LOADING, STOPPING_LABEL, SUBMITTING_LABEL,
 };
 use drafts::Draft;
-use events::dispatch_draft_write;
 use models::selected_model;
 use prefs::PersistedView;
 use sync::{
@@ -239,13 +238,8 @@ impl AppStore {
             .or_else(|| self.backend.prefs.selected_workspace_root.as_ref().map(|_| "new-task"))
     }
 
-    pub(crate) fn ready_draft_key(&self) -> Option<&str> {
-        self.draft_key().filter(|key| self.backend.drafts.is_ready(key))
-    }
-
     pub fn input_draft(&self) -> &Draft {
-        self.draft_key()
-            .map_or_else(|| self.backend.drafts.get(""), |key| self.backend.drafts.get(key))
+        self.ui.drafts.get(self.draft_key().unwrap_or_default())
     }
 
     pub fn model_selection(&self) -> Option<ModelSelection> {
@@ -317,7 +311,7 @@ impl AppStore {
         };
 
         SubmissionState {
-            can_submit: self.ready_draft_key().is_some() && blocked_reason.is_none() && draft.has_content(),
+            can_submit: self.draft_key().is_some() && blocked_reason.is_none() && draft.has_content(),
             blocked_reason,
         }
     }
@@ -351,9 +345,6 @@ impl AppStore {
         changed |= self.flush_pending_delta();
         self.sync_subagent_detail(bridge);
         // Persistence alone does not change the view or require another data sync.
-        for write in self.backend.drafts.take_due(now) {
-            dispatch_draft_write(bridge, write);
-        }
         if self.ui.prefs_debouncer.poll_due(now) {
             self.save_prefs_now(bridge);
         }
@@ -361,18 +352,10 @@ impl AppStore {
     }
 
     pub fn next_persistence_deadline(&self) -> Option<Instant> {
-        self.backend
-            .drafts
-            .next_save()
-            .into_iter()
-            .chain(self.ui.prefs_debouncer.deadline())
-            .min()
+        self.ui.prefs_debouncer.deadline()
     }
 
     pub fn flush_all_persistence(&mut self, bridge: &Bridge) {
-        for write in self.backend.drafts.flush_all() {
-            dispatch_draft_write(bridge, write);
-        }
         if self.ui.prefs_debouncer.cancel() {
             self.save_prefs_now(bridge);
         }
@@ -557,19 +540,9 @@ impl AppStore {
     }
 
     pub fn apply_bootstrap_result(&mut self, bootstrap: protocol::AppBootstrap) {
-        self.apply_bootstrap_result_with_draft_keys(bootstrap, Vec::new());
-    }
-
-    pub fn apply_bootstrap_result_with_draft_keys(
-        &mut self,
-        mut bootstrap: protocol::AppBootstrap,
-        draft_keys: Vec<String>,
-    ) {
-        let drafts = bootstrap.drafts.take();
-        if !self.backend.drafts.is_hydrated() {
+        if self.backend.sync.bootstrap.is_none() {
             self.backend.prefs =
                 PersistedView::load(bootstrap.ui_prefs.as_ref(), self.ui.system_dark, self.ui.viewport_width);
-            self.backend.drafts.hydrate_lazy(drafts.unwrap_or_default(), draft_keys);
         }
         let prev_phases: BTreeMap<String, SessionPhase> = self
             .backend
@@ -671,7 +644,7 @@ impl AppStore {
 
     pub(crate) fn save_prefs_now(&mut self, bridge: &Bridge) {
         self.ui.prefs_debouncer.cancel();
-        if !self.backend.drafts.is_hydrated() {
+        if self.backend.sync.bootstrap.is_none() {
             return;
         }
         bridge.save_prefs(self.backend.prefs.to_json());
@@ -683,8 +656,6 @@ impl AppStore {
     }
 
     pub fn trim_cold_caches(&mut self, keep_diff_ws: Option<&str>, aggressive: bool) {
-        let active_draft = self.draft_key().map(str::to_owned);
-        self.backend.drafts.evict_clean_inactive(active_draft.as_deref());
         let active_ws = self.active_workspace().map(str::to_owned);
         self.backend.workspace_changes.trim_cold(keep_diff_ws, active_ws.as_deref(), aggressive);
         if aggressive {

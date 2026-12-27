@@ -30,7 +30,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
     match action {
         ComposerAction::DraftChanged => {
             let text = app.composer.input.text.clone();
-            app.store.set_draft_text(text, now);
+            app.store.set_draft_text(text);
             app.composer.suggestions_open = active_composer_trigger(&app.composer).is_some();
             app.composer.suggestion_index = 0;
             refresh_composer_candidates(app);
@@ -46,7 +46,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::Submit => {
             let text = app.composer.input.text.clone();
-            app.store.set_draft_text(text, now);
+            app.store.set_draft_text(text);
             if let Some(bridge) = app.bridge.as_ref()
                 && app.store.submit_draft(bridge, now)
             {
@@ -65,12 +65,11 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::Attach | ComposerAction::DropFiles(_) => {
-            let (Some(key), Some(bridge)) =
-                (app.store.ready_draft_key().map(str::to_owned), app.bridge.as_ref())
+            let (Some(key), Some(bridge)) = (app.store.draft_key().map(str::to_owned), app.bridge.as_ref())
             else {
                 return;
             };
-            let target = app.store.backend.drafts.attachment_target(&key);
+            let target = app.store.ui.drafts.attachment_target(&key);
             if let ComposerAction::DropFiles(paths) = action {
                 for path in paths {
                     bridge.read_attachment_image_async(&target, path);
@@ -80,7 +79,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::PasteImagePng { png, width: _, height: _ } => {
-            if app.store.ready_draft_key().is_none() {
+            if app.store.draft_key().is_none() {
                 return;
             }
             if png.len() > MAX_IMAGE_BYTES {
@@ -100,9 +99,8 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url,
             };
-            app.store.edit_draft(now, |draft| {
+            app.store.edit_draft(|draft| {
                 draft.images.push(upload);
-                true
             });
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
@@ -151,18 +149,16 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::RemoveImage(idx) => {
             if idx < app.store.input_draft().images.len() {
-                app.store.edit_draft(now, |draft| {
+                app.store.edit_draft(|draft| {
                     draft.images.remove(idx);
-                    true
                 });
                 sync_active_draft_thumbnails(app);
             }
         }
         ComposerAction::RemoveFile(idx) => {
             if idx < app.store.input_draft().files.len() {
-                app.store.edit_draft(now, |draft| {
+                app.store.edit_draft(|draft| {
                     draft.files.remove(idx);
-                    true
                 });
             }
         }
@@ -170,9 +166,8 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             app.composer.annotations_expanded = !app.composer.annotations_expanded;
         }
         ComposerAction::ClearAnnotations => {
-            app.store.edit_draft(now, |draft| {
+            app.store.edit_draft(|draft| {
                 draft.annotations.clear();
-                true
             });
         }
         ComposerAction::JumpToAnnotation(id) => {
@@ -182,16 +177,16 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             );
         }
         ComposerAction::RemoveAnnotation(id) => {
-            app.store.remove_annotation(&id, now);
+            app.store.remove_annotation(&id);
         }
         ComposerAction::SelectSkillCandidate { name, start, end } => {
             insert_trigger_candidate(&mut app.composer.input, start, end, &format!("/{name} "));
-            app.store.set_draft_text(app.composer.input.text.clone(), now);
+            app.store.set_draft_text(app.composer.input.text.clone());
             app.composer.suggestions_open = false;
         }
         ComposerAction::SelectFileCandidate { path, start, end } => {
             insert_trigger_candidate(&mut app.composer.input, start, end, &format!("@{path} "));
-            app.store.set_draft_text(app.composer.input.text.clone(), now);
+            app.store.set_draft_text(app.composer.input.text.clone());
             app.composer.suggestions_open = false;
         }
         ComposerAction::MoveSuggestion(delta) => {
@@ -339,7 +334,6 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
 }
 
 pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
-    let now = Instant::now();
     match action {
         ConversationAction::OpenDiagram { source } => {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
@@ -468,20 +462,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             handle_annotations(app, ann);
         }
         other => {
-            apply_conversation_action(
-                &mut app.store,
-                &mut app.conversation,
-                &mut app.annotations,
-                other,
-                now,
-            );
+            apply_conversation_action(&mut app.store, &mut app.conversation, &mut app.annotations, other);
             ensure_data_loaded(app);
         }
     }
 }
 
 pub fn handle_annotations(app: &mut DesktopApp, action: AnnotationsAction) {
-    let now = Instant::now();
     match &action {
         AnnotationsAction::OpenCreate | AnnotationsAction::OpenEdit { .. } => {
             if let Some(rect) = app.last_selection_rect.get() {
@@ -495,7 +482,7 @@ pub fn handle_annotations(app: &mut DesktopApp, action: AnnotationsAction) {
         }
         _ => {}
     }
-    apply_annotations_action(&mut app.store, &mut app.annotations, action, now);
+    apply_annotations_action(&mut app.store, &mut app.annotations, action);
 }
 
 pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {

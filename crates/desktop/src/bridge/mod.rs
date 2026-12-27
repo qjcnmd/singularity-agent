@@ -39,16 +39,6 @@ pub enum BridgeEvent {
     Stream(StreamEnvelope),
     Bootstrap {
         result: Result<AppBootstrap, RpcError>,
-        draft_keys: Vec<String>,
-    },
-    DraftRead {
-        session_key: String,
-        result: Result<Option<Value>, RpcError>,
-    },
-    DraftSaved {
-        session_key: String,
-        seq: u64,
-        ok: bool,
     },
     WorkspaceAdded {
         root: String,
@@ -418,12 +408,7 @@ impl Bridge {
     }
 
     pub fn bootstrap(&self) {
-        self.spawn_rpc(|s| async move {
-            match s.bootstrap_desktop().await {
-                Ok((bootstrap, draft_keys)) => BridgeEvent::Bootstrap { result: Ok(bootstrap), draft_keys },
-                Err(err) => BridgeEvent::Bootstrap { result: Err(err), draft_keys: Vec::new() },
-            }
-        });
+        self.spawn_rpc(|s| async move { BridgeEvent::Bootstrap { result: s.bootstrap_desktop().await } });
     }
 
     pub fn read_instructions(&self, workspace_root: Option<String>) {
@@ -437,26 +422,6 @@ impl Bridge {
         self.persist_in_order(move |s, queue| async move {
             let result = s.save_instructions(workspace_root.clone(), content).await;
             queue.push_event(BridgeEvent::InstructionsSaved { workspace_root, seq, result });
-        });
-    }
-
-    pub fn read_draft(&self, session_key: String) {
-        self.persist_in_order(move |s, queue| async move {
-            let result = s.read_draft(session_key.clone()).await;
-            queue.push_event(BridgeEvent::DraftRead { session_key, result });
-        });
-    }
-
-    pub fn save_draft(&self, session_key: String, seq: u64, draft_json: Value) {
-        self.persist_in_order(move |s, queue| async move {
-            let ok = s.save_draft(session_key.clone(), draft_json).await.is_ok();
-            queue.push_event(BridgeEvent::DraftSaved { session_key, seq, ok });
-        });
-    }
-
-    pub fn remove_drafts(&self, session_keys: Vec<String>) {
-        self.persist_in_order(move |s, _| async move {
-            let _ = s.remove_drafts(session_keys).await;
         });
     }
 

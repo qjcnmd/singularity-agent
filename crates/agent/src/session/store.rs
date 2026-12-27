@@ -390,33 +390,6 @@ impl SessionStore {
         Ok(drafts)
     }
 
-    pub fn list_draft_keys(&self) -> Result<Vec<String>> {
-        let db = self.lock_read();
-        let mut statement = db.prepare_cached("SELECT session_key FROM drafts")?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn read_draft(&self, key: &str) -> Result<Option<Value>> {
-        let db = self.lock_read();
-        let raw = db
-            .prepare_cached("SELECT payload_json FROM drafts WHERE session_key = ?1")?
-            .query_row([key], |row| row.get::<_, String>(0))
-            .optional()?;
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => {
-                tracing::warn!(%error, key, "ignoring malformed persisted draft");
-                Ok(None)
-            }
-        }
-    }
-
     pub fn save_draft(&self, key: &str, draft: &Value) -> Result<()> {
         self.lock()
             .prepare_cached(

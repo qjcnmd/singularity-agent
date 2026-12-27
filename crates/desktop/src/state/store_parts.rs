@@ -14,7 +14,6 @@ use super::{LoadStatus, QuestionDraft, ToastMessage};
 pub(crate) struct BackendMirror {
     pub(crate) prefs: PersistedView,
     pub(crate) sync: SyncState,
-    pub(crate) drafts: DraftStore,
     pub(crate) file_tabs: FileTabState,
     pub(crate) file_panel_hidden: bool,
     pub(crate) workspace_changes: WorkspaceChangesCache,
@@ -39,6 +38,7 @@ impl BackendMirror {
 }
 
 pub(crate) struct UiViewState {
+    pub(crate) drafts: DraftStore,
     pub(crate) question_drafts: BTreeMap<String, QuestionDraft>,
     pub(crate) unread_sessions: BTreeSet<String>,
     pub(crate) settings_modal_open: bool,
@@ -56,13 +56,13 @@ pub(crate) struct UiViewState {
     pub(crate) viewport_width: f32,
     pub(crate) system_dark: bool,
     pub(crate) focus_seq: u64,
-    pub(crate) restore_draft_seq: u64,
     pub(crate) recently_removed_ws_sessions: BTreeMap<String, Vec<String>>,
 }
 
 impl UiViewState {
     pub(crate) fn new(system_dark: bool, viewport_width: f32) -> Self {
         Self {
+            drafts: DraftStore::default(),
             question_drafts: BTreeMap::new(),
             unread_sessions: BTreeSet::new(),
             settings_modal_open: false,
@@ -80,7 +80,6 @@ impl UiViewState {
             viewport_width,
             system_dark,
             focus_seq: 0,
-            restore_draft_seq: 0,
             recently_removed_ws_sessions: BTreeMap::new(),
         }
     }

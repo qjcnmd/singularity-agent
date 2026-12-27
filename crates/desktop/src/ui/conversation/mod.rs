@@ -10,7 +10,6 @@ mod tool_cards;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::time::Instant;
 
 use protocol::{
     BackgroundTaskState, HistoryItem, HistoryMessageRole, ImageAttachment, PendingQuestion, SessionPhase,
@@ -386,7 +385,6 @@ pub fn apply_conversation_action(
     ui: &mut ConversationUi,
     annotations_ui: &mut AnnotationsUi,
     action: ConversationAction,
-    now: Instant,
 ) {
     match action {
         ConversationAction::ToggleChanges { key } => {
@@ -471,7 +469,7 @@ pub fn apply_conversation_action(
         ConversationAction::Question(event) => {
             let _ = apply_question_event(store, ui, event);
         }
-        ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann, now),
+        ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann),
         ConversationAction::OpenDiagram { .. }
         | ConversationAction::OpenImage { .. }
         | ConversationAction::ImageVisibilityChanged { .. }

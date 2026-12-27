@@ -218,11 +218,6 @@ impl AppServer {
         blocking(move || store.search(&query, workspace_root.as_deref()).map_err(storage_error)).await
     }
 
-    pub async fn read_draft(&self, session_key: String) -> Result<Option<serde_json::Value>, RpcError> {
-        let store = self.inner.store.clone();
-        blocking(move || store.read_draft(&session_key).map_err(storage_error)).await
-    }
-
     pub async fn save_draft(
         &self,
         session_key: String,

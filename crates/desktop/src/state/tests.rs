@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use protocol::{
     AppBootstrap, ContextGroup, ContextModule, HistoryItem, HistoryMessageRole, ImageUpload, ModelSelection,
@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::bridge::BridgeEvent;
 use crate::state::annotations::{DraftAnnotation, capture_text_annotation};
 use crate::state::drafts::{
-    Draft, DraftStore, DraftWrite, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
+    Draft, DraftStore, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
     filter_file_candidates, filter_skill_candidates, input_trigger, tokenize_skill_message,
 };
 use crate::state::prefs::ViewportAnchor;
@@ -42,7 +42,7 @@ pub(crate) fn test_summary() -> ThreadSummary {
 pub(crate) fn test_bootstrap() -> AppBootstrap {
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     AppBootstrap {
-        drafts: Some(BTreeMap::new()),
+        drafts: None,
         ui_prefs: Some(json!({
             "selectedWorkspaceRoot": ws_key,
             "selectedSessionId": TEST_SESSION_ID
@@ -198,8 +198,7 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
 }
 
 #[test]
-fn draft_serialization_debounce_and_removal() {
-    let now = Instant::now();
+fn draft_attachments_stay_with_their_session_until_removal() {
     let mut store = DraftStore::default();
     let img = ImageUpload {
         name: "a.png".into(),
@@ -215,22 +214,14 @@ fn draft_serialization_debounce_and_removal() {
         files: vec!["src/main.rs".into()],
         annotations: vec![DraftAnnotation::new("m1", "正文", "批注", 0, 2, "", "")],
     };
-    let parsed = Draft::from_json(draft.to_json()).expect("parse draft");
-    assert_eq!(parsed, draft);
-
-    store.set("s1", draft, now);
-    assert_eq!(store.next_save(), Some(now + Duration::from_millis(250)));
-    assert!(store.take_due(now + Duration::from_millis(249)).is_empty());
-    let due = store.take_due(now + Duration::from_millis(250));
-    assert!(store.next_save().is_none());
-    assert_eq!(due.len(), 1);
-    assert!(matches!(due[0], DraftWrite::Save { .. }));
-
-    store.edit("s1", now, |_| false);
-    assert_eq!(store.next_save(), None);
     let target = store.attachment_target("s1");
-    assert!(matches!(store.remove(vec!["s1".into()]), DraftWrite::Remove { .. }));
-    assert!(!store.get("s1").is_non_empty());
+    store.edit("s1", |current| *current = draft.clone());
+    store.edit("s2", |other| other.text = "second".into());
+    assert!(store.accepts_attachment(&target));
+    assert_eq!(store.get("s1"), &draft);
+    assert_eq!(store.remove("s1"), Some(draft));
+    assert!(!store.get("s1").has_content());
+    assert_eq!(store.get("s2").text, "second");
     let next = store.attachment_target("s1");
     assert!(!store.accepts_attachment(&target));
     assert!(store.accepts_attachment(&next));
@@ -515,23 +506,22 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
 
 #[test]
 fn annotation_add_edit_resolve_and_remove_through_store() {
-    let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
     let ann = capture_text_annotation("a1", "第一句 中文批注 第二句", 4, 8).expect("capture annotation");
     let id = ann.id.clone();
-    store.add_annotation(ann, now);
+    store.add_annotation(ann);
     assert_eq!(store.active_annotations().len(), 1);
-    store.update_annotation(&id, "请细化".into(), now);
+    store.update_annotation(&id, "请细化".into());
     assert_eq!(store.active_annotations()[0].comment, "请细化");
-    store.set_annotation_resolved(&id, true, now);
+    store.set_annotation_resolved(&id, true);
     assert!(store.active_annotations()[0].resolved);
-    store.remove_annotation(&id, now);
+    store.remove_annotation(&id);
     assert!(store.active_annotations().is_empty());
 }
 
 #[test]
-fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
+fn failed_submit_restores_only_the_originating_draft() {
     let now = Instant::now();
     let mut store = AppStore::new(false, 1280.0);
     seed_test_store(&mut store);
@@ -554,7 +544,6 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
     );
     assert!(store.pending.in_flight_submits.contains_key(&origin_b));
 
-    let seq_before = store.ui.restore_draft_seq;
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
             session_id: Some("s-b".into()),
@@ -563,8 +552,10 @@ fn failed_submit_restores_draft_per_origin_and_advances_restore_seq() {
         None,
         now,
     );
-    assert_eq!(store.backend.drafts.get("s-b").text, "msg B");
-    assert_eq!(store.ui.restore_draft_seq, seq_before + 1);
+    assert_eq!(store.ui.drafts.get("s-b").text, "msg B");
+    assert!(store.pending.in_flight_submits.is_empty());
+    assert!(!store.ui.drafts.get("s-a").has_content());
+    assert!(!store.input_draft().has_content());
     assert_eq!(store.ui.toasts.last().map(|t| t.message.as_str()), Some("network error"));
 
     let mut app = crate::ui::DesktopApp::new();
@@ -606,14 +597,7 @@ fn pruned_bootstrap_clears_latest_read_id_and_unblocks_stream() {
     empty_boot.revision += 5;
     empty_boot.workspaces.clear();
     empty_boot.sessions_by_workspace.clear();
-    store.apply_bridge_event(
-        BridgeEvent::Bootstrap {
-            result: Ok(empty_boot),
-            draft_keys: Vec::new(),
-        },
-        None,
-        now,
-    );
+    store.apply_bridge_event(BridgeEvent::Bootstrap { result: Ok(empty_boot) }, None, now);
     assert_eq!(store.pending.latest_read_id, None);
     assert_eq!(store.active_session_id(), None);
 
@@ -665,11 +649,8 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     seed_test_store(&mut store);
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.backend.prefs.sidebar_view.collapsed.push(ws_key.clone());
-    store
-        .backend
-        .drafts
-        .set(TEST_SESSION_ID, Draft { text: "wip".into(), ..Draft::default() }, now);
-    let draft_key = store.backend.drafts.attachment_target(TEST_SESSION_ID);
+    store.set_draft_text("wip".into());
+    let draft_key = store.ui.drafts.attachment_target(TEST_SESSION_ID);
     store.backend.prefs.viewport_anchors.insert(
         TEST_SESSION_ID.into(),
         ViewportAnchor::Anchored {
@@ -705,7 +686,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         now,
     );
     assert!(!store.backend.prefs.sidebar_view.collapsed.contains(&ws_key));
-    assert!(!store.backend.drafts.get(TEST_SESSION_ID).is_non_empty());
+    assert!(!store.ui.drafts.get(TEST_SESSION_ID).has_content());
     assert!(!store.backend.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));
 }
 
@@ -954,73 +935,24 @@ fn model_selection_prefers_pending_selection_while_running() {
 }
 
 #[test]
-fn lazy_draft_hydration_guards_dirty_edits_and_evicts_clean_inactive() {
-    let now = Instant::now();
-    let mut store = DraftStore::default();
-    let active_draft = Draft {
-        text: "active".into(),
-        ..Draft::default()
-    };
-    let cold_draft = Draft { text: "cold".into(), ..Draft::default() };
-    store.hydrate_lazy(
-        BTreeMap::from([("s1".into(), active_draft.to_json())]),
-        vec!["s1".into(), "s2".into()],
-    );
-    assert!(!store.needs_load("s1"));
-    assert!(store.needs_load("s2"));
+fn drafts_survive_session_switches_and_resync_only_in_the_current_app() {
+    let mut store = AppStore::new(false, 1280.0);
+    seed_test_store(&mut store);
+    store.set_draft_text("session".into());
+    store.new_task(None, None);
+    assert!(!store.input_draft().has_content());
+    store.set_draft_text("new".into());
+    store.trim_cold_caches(None, true);
+    store.apply_bootstrap_result(test_bootstrap());
+    assert_eq!(store.input_draft().text, "new");
+    store.backend.prefs.selected_session_id = Some(TEST_SESSION_ID.into());
+    assert_eq!(store.input_draft().text, "session");
 
-    store.mark_loading("s2".into());
-    assert!(!store.needs_load("s2"));
-    assert!(!store.is_ready("s2"));
-    assert!(store.apply_loaded("s2", Some(cold_draft.to_json())));
-    assert_eq!(store.get("s2").text, "cold");
-    let target = store.attachment_target("s2");
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
-    assert_eq!(store.get("s2").text, "cold");
-    drop(target);
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
-    assert!(!store.get("s2").is_non_empty());
-    assert!(store.needs_load("s2"));
-
-    store.mark_loading("s2".into());
-    store.set(
-        "s2",
-        Draft {
-            text: "user-edit".into(),
-            ..Draft::default()
-        },
-        now,
-    );
-    assert!(!store.apply_loaded("s2", Some(cold_draft.to_json())));
-    assert_eq!(store.get("s2").text, "user-edit");
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
-
-    let writes = store.take_due(now + Duration::from_millis(250));
-    let DraftWrite::Save { seq, .. } = &writes[0] else {
-        panic!("expected DraftWrite::Save");
-    };
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
-    store.mark_saved("s2", *seq, false);
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
-    store.set("s2", cold_draft, now);
-    let writes = store.flush_all();
-    let DraftWrite::Save { seq: latest, .. } = &writes[0] else {
-        panic!("expected save")
-    };
-    store.mark_saved("s2", *seq, true);
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 0);
-    store.mark_saved("s2", *latest, true);
-    assert_eq!(store.evict_clean_inactive(Some("s1")), 1);
-    assert!(store.needs_load("s2"));
-
-    store.mark_loading("s2".into());
-    assert!(!store.apply_loaded("s2", None));
-    assert!(!store.needs_load("s2"));
-    assert!(store.is_ready("s2"));
-    store.evict_clean_inactive(None);
-    store.mark_loading("s1".into());
-    store.remove(vec!["s1".into()]);
-    assert!(!store.apply_loaded("s1", Some(active_draft.to_json())));
+    let mut reopened = AppStore::new(false, 1280.0);
+    seed_test_store(&mut reopened);
+    assert!(!reopened.input_draft().has_content());
+    reopened.new_task(None, None);
+    assert!(!reopened.input_draft().has_content());
 }
 
 #[test]

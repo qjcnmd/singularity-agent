@@ -507,12 +507,6 @@ fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
     }
 }
 
-pub fn on_active_trim(app: &mut DesktopApp, _tx: &mut Tx) -> bool {
-    let active_draft = app.store.draft_key().map(str::to_owned);
-    app.store.backend.drafts.evict_clean_inactive(active_draft.as_deref());
-    false
-}
-
 pub fn on_rest(app: &mut DesktopApp, _tx: &mut Tx) -> bool {
     trim_app_caches(app, false);
     false

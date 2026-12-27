@@ -197,7 +197,7 @@ fn retry_session_through_real_bridge_recovers_error_rejects_stale_and_buffers_fr
     h.drive_until(Duration::from_secs(5), |a| !a.store.workspaces().is_empty());
     let real_ws = h.app.store.workspaces()[0].root.clone();
     h.app.store.new_task(Some(real_ws), h.app.bridge.as_ref());
-    h.app.store.set_draft_text("hello retry".into(), Instant::now());
+    h.app.store.set_draft_text("hello retry".into());
     assert!(h.app.store.submit_draft(h.app.bridge.as_ref().unwrap(), Instant::now()));
     h.drive_until(Duration::from_secs(5), |a| {
         a.store.active_session_id().is_some() && a.store.backend.sync.session.is_some()
@@ -476,16 +476,16 @@ fn search_jump_binds_to_selection_and_invalidates_on_navigation_or_error() {
     let annotation =
         |id: &str| crate::state::annotations::DraftAnnotation::new(id, "needle", "note", 16, 22, "", "");
     let shared = annotation("shared:text:0");
-    let draft = crate::state::drafts::Draft {
-        annotations: vec![shared.clone(), annotation("other:text:0")],
-        ..Default::default()
-    };
-    h.app.store.backend.drafts.hydrate_lazy(Default::default(), vec![sid_a.clone()]);
-    h.app.store.backend.drafts.mark_loading(sid_a.clone());
+    h.app.store.add_annotation(shared.clone());
+    h.app.store.add_annotation(annotation("other:text:0"));
+    let mut read = test_session_read();
+    read.history.turns = h.app.store.backend.sync.session.as_ref().unwrap().facts.clone();
+    h.app.store.pending.latest_read_id = Some(1);
     h.app.store.apply_bridge_event(
-        BridgeEvent::DraftRead {
-            session_key: sid_a.clone(),
-            result: Ok(Some(draft.to_json())),
+        BridgeEvent::SessionRead {
+            request_id: 1,
+            session_id: sid_a.clone(),
+            result: Ok(read),
         },
         None,
         Instant::now(),

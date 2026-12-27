@@ -362,7 +362,7 @@ impl AppServer {
     }
 
     async fn publish_app_snapshot(&self, sessions: Vec<Arc<Conversation>>) {
-        match self.bootstrap_snapshot(sessions, false).await {
+        match self.bootstrap_snapshot(sessions, workspace::SnapshotKind::Update).await {
             Ok(payload) => self.inner.hub.emit(StreamEvent::AppChanged { payload }),
             Err(error) => self.inner.hub.emit(StreamEvent::AppReadFailed { error }),
         };

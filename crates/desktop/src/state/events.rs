@@ -5,19 +5,11 @@ use protocol::{HistoryItem, SessionReadResult, StreamEvent};
 
 use crate::bridge::{Bridge, BridgeEvent};
 use crate::state::copy::READ_MODELS_ERROR_MESSAGE;
-use crate::state::drafts::DraftWrite;
 use crate::state::execution::SessionContext;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{accept_model_catalog, accept_session_start};
 use crate::state::workspace::{self, workspace_key};
 use crate::state::{AppStore, LoadStatus, PendingAction, RewindCompletion, SettingsCompletion};
-
-pub(super) fn dispatch_draft_write(bridge: &Bridge, write: DraftWrite) {
-    match write {
-        DraftWrite::Save { session_key, seq, draft_json } => bridge.save_draft(session_key, seq, draft_json),
-        DraftWrite::Remove { session_keys } => bridge.remove_drafts(session_keys),
-    }
-}
 
 impl AppStore {
     #[expect(
@@ -37,11 +29,11 @@ impl AppStore {
                 }
                 self.apply_stream_frame(frame)
             }
-            BridgeEvent::Bootstrap { result, draft_keys } => {
+            BridgeEvent::Bootstrap { result } => {
                 self.pending.resyncing = false;
                 match result {
                     Ok(bootstrap) => {
-                        self.apply_bootstrap_result_with_draft_keys(bootstrap, draft_keys);
+                        self.apply_bootstrap_result(bootstrap);
                         if let Some(session_id) = self.backend.prefs.selected_session_id.clone() {
                             if let Some(b) = bridge {
                                 self.request_session_read(session_id, b, true);
@@ -61,19 +53,6 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::DraftRead { session_key, result } => {
-                let active = self.draft_key() == Some(session_key.as_str());
-                if self.backend.drafts.apply_loaded(&session_key, result.unwrap_or_default()) && active {
-                    self.ui.restore_draft_seq += 1;
-                    self.retain_branch_annotations(now);
-                }
-                // Even a missing or unreadable draft unlocks the composer.
-                active
-            }
-            BridgeEvent::DraftSaved { session_key, seq, ok } => {
-                self.backend.drafts.mark_saved(&session_key, seq, ok);
-                false
-            }
             BridgeEvent::SessionStarted { selection_request, result } => {
                 let pending = PendingAction::SubmitSession(None);
                 let origin = pending.origin();
@@ -90,7 +69,7 @@ impl AppStore {
                         }
                     }
                     Err(err) => {
-                        self.restore_failed_submit(&origin, now);
+                        self.restore_failed_submit(&origin);
                         self.push_toast(err.message);
                     }
                 }
@@ -111,7 +90,7 @@ impl AppStore {
                 match result {
                     Ok(read) => {
                         if self.apply_session_read_ok(read) {
-                            self.retain_branch_annotations(now);
+                            self.retain_branch_annotations();
                         }
                         self.pending.session_load = LoadStatus::Idle;
                     }
@@ -142,7 +121,7 @@ impl AppStore {
                         self.pending.in_flight_submits.remove(&origin);
                     }
                     Err(err) => {
-                        self.restore_failed_submit(&origin, now);
+                        self.restore_failed_submit(&origin);
                         self.push_toast(err.message);
                     }
                 }
@@ -162,9 +141,8 @@ impl AppStore {
                         self.backend.prefs.viewport_anchors.remove(&session_id);
                         self.ui.question_drafts.remove(&session_id);
                         self.pending.in_flight_submits.remove(&super::origin_session(Some(&session_id)));
-                        let write = self.backend.drafts.remove(vec![session_id]);
+                        self.ui.drafts.remove(&session_id);
                         if let Some(b) = bridge {
-                            dispatch_draft_write(b, write);
                             self.save_prefs_now(b);
                         }
                     }
@@ -250,6 +228,7 @@ impl AppStore {
                         for id in &removed_ids {
                             self.backend.prefs.viewport_anchors.remove(id);
                             self.ui.question_drafts.remove(id);
+                            self.ui.drafts.remove(id);
                             self.pending.in_flight_submits.remove(&super::origin_session(Some(id)));
                         }
                         self.backend
@@ -257,9 +236,7 @@ impl AppStore {
                             .sidebar_view
                             .collapsed
                             .retain(|id| id != &key && workspace_key(id) != key);
-                        let write = self.backend.drafts.remove(removed_ids);
                         if let Some(b) = bridge {
-                            dispatch_draft_write(b, write);
                             self.save_prefs_now(b);
                         }
                     }
@@ -569,7 +546,7 @@ impl AppStore {
             }
             BridgeEvent::DirectoryPicked(None) => false,
             BridgeEvent::FilesPicked { draft_key, .. } | BridgeEvent::AttachmentRead { draft_key, .. }
-                if !self.backend.drafts.accepts_attachment(&draft_key) =>
+                if !self.ui.drafts.accepts_attachment(&draft_key) =>
             {
                 false
             }
@@ -583,21 +560,16 @@ impl AppStore {
             }
             BridgeEvent::AttachmentRead { draft_key, path, result } => match result {
                 Ok(Some(image)) => {
-                    self.backend.drafts.edit(&draft_key, now, |draft| {
-                        draft.images.push(image);
-                        true
-                    });
+                    self.ui.drafts.edit(&draft_key, |draft| draft.images.push(image));
                     true
                 }
                 Ok(None) => {
                     let norm = workspace::normalize_path(&path.to_string_lossy());
                     if !norm.is_empty() {
-                        self.backend.drafts.edit(&draft_key, now, |draft| {
-                            if draft.files.contains(&norm) {
-                                return false;
+                        self.ui.drafts.edit(&draft_key, |draft| {
+                            if !draft.files.contains(&norm) {
+                                draft.files.push(norm);
                             }
-                            draft.files.push(norm);
-                            true
                         });
                         true
                     } else {
@@ -640,21 +612,19 @@ impl AppStore {
             return;
         }
         if self.apply_session_read_ok(result) {
-            self.retain_branch_annotations(now);
+            self.retain_branch_annotations();
             self.set_viewport_anchor(ViewportAnchor::Following, now);
         } else if let Some(b) = bridge {
             self.request_session_read(id, b, false);
         }
     }
 
-    // History and draft reads can finish in either order after a branch switch off screen.
-    fn retain_branch_annotations(&mut self, now: Instant) {
+    fn retain_branch_annotations(&mut self) {
         let Some(session) = self.backend.sync.session.as_ref() else {
             return;
         };
         let id = &session.summary.thread_id;
-        if self.active_session_id() != Some(id.as_str()) || self.backend.drafts.get(id).annotations.is_empty()
-        {
+        if self.active_session_id() != Some(id.as_str()) || self.ui.drafts.get(id).annotations.is_empty() {
             return;
         }
         let valid_ids: BTreeSet<&str> = session
@@ -666,20 +636,16 @@ impl AppStore {
                 _ => None,
             })
             .collect();
-        self.backend.drafts.edit(id, now, |draft| {
-            let before = draft.annotations.len();
+        self.ui.drafts.edit(id, |draft| {
             draft.annotations.retain(|a| valid_ids.contains(a.message_id.as_str()));
-            draft.annotations.len() != before
         });
     }
 
-    pub(super) fn restore_failed_submit(&mut self, origin: &str, now: Instant) {
+    pub(super) fn restore_failed_submit(&mut self, origin: &str) {
         if let Some((key, draft)) = self.pending.in_flight_submits.remove(origin)
-            && self.backend.drafts.is_ready(&key)
-            && !self.backend.drafts.get(&key).has_content()
+            && !self.ui.drafts.get(&key).has_content()
         {
-            self.backend.drafts.set(&key, draft, now);
-            self.ui.restore_draft_seq += 1;
+            self.ui.drafts.edit(&key, |current| *current = draft);
         }
     }
 

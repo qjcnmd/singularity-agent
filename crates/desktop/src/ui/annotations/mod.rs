@@ -5,7 +5,6 @@ mod tests;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Instant;
 
 use protocol::{HistoryItem, HistoryMessageRole};
 use rune::TextEdit;
@@ -102,12 +101,7 @@ pub enum AnnotationsAction {
     HoverBadge(Option<String>),
 }
 
-pub fn apply_annotations_action(
-    store: &mut AppStore,
-    ui: &mut AnnotationsUi,
-    action: AnnotationsAction,
-    now: Instant,
-) {
+pub fn apply_annotations_action(store: &mut AppStore, ui: &mut AnnotationsUi, action: AnnotationsAction) {
     match action {
         AnnotationsAction::SelectionChanged { message_id, text } => {
             let cleaned = text.filter(|s| !s.trim().is_empty());
@@ -152,7 +146,7 @@ pub fn apply_annotations_action(
             ui.comment = TextEdit::new(comment);
         }
         AnnotationsAction::SaveEditor => {
-            if store.ready_draft_key().is_none() {
+            if store.draft_key().is_none() {
                 return;
             }
             ui.anchor_rect = None;
@@ -166,20 +160,17 @@ pub fn apply_annotations_action(
                     end_offset,
                     prefix,
                     suffix,
-                } => store.add_annotation(
-                    DraftAnnotation::new(
-                        message_id,
-                        quote,
-                        comment,
-                        start_offset,
-                        end_offset,
-                        prefix,
-                        suffix,
-                    ),
-                    now,
-                ),
+                } => store.add_annotation(DraftAnnotation::new(
+                    message_id,
+                    quote,
+                    comment,
+                    start_offset,
+                    end_offset,
+                    prefix,
+                    suffix,
+                )),
                 AnnotationEditorMode::Edit { annotation_id } => {
-                    store.update_annotation(&annotation_id, comment, now);
+                    store.update_annotation(&annotation_id, comment);
                 }
             }
             ui.comment = TextEdit::new("");
@@ -187,7 +178,7 @@ pub fn apply_annotations_action(
         AnnotationsAction::DeleteEditing => {
             ui.anchor_rect = None;
             if let Some(AnnotationEditorMode::Edit { annotation_id }) = ui.editor.take() {
-                store.remove_annotation(&annotation_id, now);
+                store.remove_annotation(&annotation_id);
             }
             ui.comment = TextEdit::new("");
         }
@@ -201,12 +192,12 @@ pub fn apply_annotations_action(
                 ui.editor = None;
                 ui.comment = TextEdit::new("");
             }
-            store.remove_annotation(&annotation_id, now);
+            store.remove_annotation(&annotation_id);
         }
         AnnotationsAction::ClearDrafts => {
             let ids: Vec<String> = store.active_annotations().iter().map(|a| a.id.clone()).collect();
             for id in ids {
-                store.remove_annotation(&id, now);
+                store.remove_annotation(&id);
             }
             ui.tray_expanded = false;
             if matches!(ui.editor, Some(AnnotationEditorMode::Edit { .. })) {

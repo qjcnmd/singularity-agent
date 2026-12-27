@@ -258,7 +258,7 @@ pub fn composer_view<S: 'static>(
     let draft = store.input_draft();
     let session_id = store.active_session_id();
     let pending_q = store.backend.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some());
-    let input_disabled = store.ready_draft_key().is_none();
+    let input_disabled = store.draft_key().is_none();
     let phase = selected_session_phase(&store.backend.sync, session_id);
     let busy = matches!(phase, SessionPhase::Running | SessionPhase::Compacting | SessionPhase::Stopping);
     let submission = store.submission_state();

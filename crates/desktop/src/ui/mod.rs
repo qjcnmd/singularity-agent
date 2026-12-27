@@ -142,7 +142,6 @@ pub struct DesktopApp {
     pub toast_enter: motion::EnterAnim,
     pub last_toast_id: u64,
     pub last_draft_key: Option<String>,
-    pub last_restore_draft_seq: u64,
     pub last_session_id: Option<String>,
     pub last_scroll_to_latest_seq: u64,
     pub pending_copy: Option<String>,
@@ -202,7 +201,6 @@ impl DesktopApp {
             toast_enter: motion::EnterAnim::settled(motion::DUR_FADE),
             last_toast_id: 0,
             last_draft_key: None,
-            last_restore_draft_seq: 0,
             last_session_id: None,
             last_scroll_to_latest_seq: 0,
             pending_copy: None,
@@ -312,7 +310,7 @@ impl DesktopApp {
     }
 }
 
-pub use events::{on_active_trim, on_key, on_memory_warning, on_rest, on_window_event, poll, setup};
+pub use events::{on_key, on_memory_warning, on_rest, on_window_event, poll, setup};
 use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toasts};
 
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {

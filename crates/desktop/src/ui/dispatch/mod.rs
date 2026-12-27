@@ -141,27 +141,14 @@ fn sync_search_landing(app: &mut DesktopApp) {
 }
 
 pub fn sync_after_state_change(app: &mut DesktopApp) {
-    let key = app.store.draft_key().map(str::to_owned);
-    let draft_text = app.store.input_draft().text.clone();
-    let draft_restored = app.store.ui.restore_draft_seq != app.last_restore_draft_seq;
-    if draft_restored {
-        app.last_restore_draft_seq = app.store.ui.restore_draft_seq;
-    }
-    if app.last_draft_key != key
-        || (draft_text.is_empty()
-            && !app.composer.input.text.is_empty()
-            && !app.store.backend.drafts.is_hydrated())
+    let key = app.store.draft_key();
+    if app.last_draft_key.as_deref() != key
+        || (app.composer.input.text.is_empty() && !app.store.input_draft().text.is_empty())
     {
-        app.last_draft_key = key;
-        app.composer.input = TextEdit::new(draft_text);
+        app.last_draft_key = key.map(str::to_owned);
+        app.composer.input = TextEdit::new(app.store.input_draft().text.clone());
         app.composer.suggestions_open = false;
         app.composer.suggestion_index = 0;
-    } else if app.composer.input.text.is_empty()
-        && !draft_text.is_empty()
-        && (draft_restored
-            || (app.store.backend.drafts.is_hydrated() && !app.store.submission_state().can_submit))
-    {
-        app.composer.input = TextEdit::new(draft_text);
     }
 
     let sid = app.store.active_session_id().map(str::to_owned);
@@ -341,23 +328,10 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
     if app.bridge.is_none() {
         return;
     }
-    ensure_active_draft_loaded(app);
     ensure_images_loaded(app);
     ensure_session_context_loaded(app);
     ensure_active_workspace_data_loaded(app);
     ensure_active_file_tab_loaded(app);
-}
-
-fn ensure_active_draft_loaded(app: &mut DesktopApp) {
-    let Some(key) = app.store.draft_key().map(str::to_owned) else {
-        return;
-    };
-    if app.store.backend.drafts.needs_load(&key)
-        && let Some(bridge) = app.bridge.as_ref()
-    {
-        app.store.backend.drafts.mark_loading(key.clone());
-        bridge.read_draft(key);
-    }
 }
 
 fn ensure_session_context_loaded(app: &mut DesktopApp) {

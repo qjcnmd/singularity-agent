@@ -21,7 +21,7 @@ Singularity 是本地单用户 AI 编程工作台：原生桌面 GUI（`singular
 * **`McpActor` & 停机**：独占连接槽位表；停机顺序严格为「排空应用请求 → 并发停止会话 → 取消并等待 MCP 当前及已撤销连接」。
 * **`StreamHub` 与 `ConfigEpoch`**：`StreamHub` 是流事件的唯一焦点过滤、分类与限流点，在单一临界区内分配全局 `revision` 并 `try_reserve` 投递（高吞吐流式事件为生命周期控制帧预留缓冲余量）；`ConfigEpoch` 在任一持久化配置变化时单调递增，使活跃会话、子代理与 MCP 连接共用同一失效信号并广播 `ContextInvalidated`，前缀缓存在下一次请求重新加载。满载处理遵循[已确认的取舍](decisions.md)。
 * **桌面端单一来源**（`crates/desktop/src/`）：`bridge/` 统一收口全部 `EmbeddedServer` 调用，桌面端先处理 RPC 回执，等待基线期间流帧留在 `StreamHub` 的有界通道中，基线就绪后由 `Bridge` 直接读取，`BridgeQueue` 缓存 RPC 结果并合并两类事件的唤醒；`state/` 对齐后端 `revision` 并复用 `app_core::identity::APP_NAME`、`app_core::workspace_key` 与 `protocol::BuiltinToolName`，其中 `BackendMirror` 保存后端镜像、`UiViewState` 保存视图临时状态、`PendingRequests` 统一保存进行中动作、请求序号、完成队列与错误，全部 Settings 保存完成前阻止关闭弹窗；视图回调统一经 `ui/dispatch` 触发操作；`SessionRuntime.todos` 与历史工具项中的结构化 `todos` 是 todo 的唯一来源，后端已处理 ANSI 控制序列，桌面不再解析参数 JSON 或重复剥离 ANSI；`bootstrap_load` 处于错误态时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
-* **Bootstrap 与草稿**：桌面 bootstrap 只返回已存草稿的键列表与界面偏好，由桌面按当前选中任务通过 `read_draft` 懒加载正文并带脏写保护。Bridge 在派发前确定指令读写、草稿读写及删除和偏好保存的顺序，退出时在停机时限内等候提交完成。后端不读取 `ui_prefs.selectedSessionId`，也不硬编码 `new-task` 草稿键。无头 `app.bootstrap` 仍按既有契约返回完整快照。
+* **桌面草稿与偏好**：桌面 `DraftStore` 按任务在内存中保存输入、附件和批注。Bridge 负责指令文件读写和界面偏好保存的顺序，退出时在停机时限内等候提交完成。无头 `app.bootstrap` 仍返回含持久化草稿的完整快照。
 
 内置 `edit` 和 `write` 按规范路径共享进程内互斥锁，覆盖读取、版本检查、原子替换与读取记录更新。嵌套工具和其他会话遵循同一规则，外部编辑器与 shell 命令不受该锁控制。
 

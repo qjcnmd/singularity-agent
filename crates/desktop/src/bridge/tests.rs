@@ -77,10 +77,9 @@ fn stream_queue_wakes_once_per_drain_and_preserves_order() {
     let now = std::time::Instant::now();
     store.poll_bridge(&bridge, now);
     assert_eq!(bridge.stream.lock().unwrap().len(), 1);
-    let (bootstrap, draft_keys) =
-        bridge.runtime.as_ref().unwrap().block_on(bridge.server.bootstrap_desktop()).unwrap();
+    let bootstrap = bridge.runtime.as_ref().unwrap().block_on(bridge.server.bootstrap_desktop()).unwrap();
     add_workspace("d");
-    bridge.queue().push_event(BridgeEvent::Bootstrap { result: Ok(bootstrap), draft_keys });
+    bridge.queue().push_event(BridgeEvent::Bootstrap { result: Ok(bootstrap) });
     assert_eq!(wakes.load(Ordering::Relaxed), 3);
     assert!(store.poll_bridge(&bridge, now));
     assert_eq!(store.workspaces().len(), 4);
@@ -105,17 +104,15 @@ fn stream_queue_wakes_once_per_drain_and_preserves_order() {
 }
 
 #[test]
-fn draft_writes_and_removals_survive_immediate_shutdown_in_submission_order() {
+fn preferences_and_instructions_survive_immediate_shutdown_in_submission_order() {
     use super::Bridge;
     use serde_json::json;
 
-    let root = std::env::temp_dir().join(format!("singularity-drafts-{}", uuid::Uuid::now_v7()));
+    let root = std::env::temp_dir().join(format!("singularity-prefs-{}", uuid::Uuid::now_v7()));
     let bridge = Bridge::start_in(&root, true, None).unwrap();
     for i in 0..100 {
-        bridge.save_draft(i.to_string(), 1, json!({"text": "first"}));
-        bridge.save_draft(i.to_string(), 2, json!({"text": "second"}));
+        bridge.save_prefs(json!({"sidebarWidth": 200 + i}));
     }
-    bridge.remove_drafts(vec!["0".into()]);
     bridge.save_instructions(None, "first".into(), 1);
     bridge.read_instructions(None);
     bridge.save_instructions(None, "second".into(), 2);
@@ -133,10 +130,8 @@ fn draft_writes_and_removals_survive_immediate_shutdown_in_submission_order() {
     drop(bridge);
     let bridge = Bridge::start_in(&root, true, None).unwrap();
     let runtime = bridge.runtime.as_ref().unwrap();
-    for i in 0..100 {
-        let saved = runtime.block_on(bridge.server.read_draft(i.to_string())).unwrap();
-        assert_eq!(saved, (i != 0).then(|| json!({"text": "second"})));
-    }
+    let bootstrap = runtime.block_on(bridge.server.bootstrap_desktop()).unwrap();
+    assert_eq!(bootstrap.ui_prefs, Some(json!({"sidebarWidth": 299})));
     drop(bridge);
     let _ = std::fs::remove_dir_all(root);
 }
