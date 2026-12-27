@@ -385,7 +385,7 @@ pub(super) fn toolbar_view<S: 'static>(
 ) -> El {
     let bar = row().w_full().min_h(36.0).pl(16.0).pr(10.0).gap(8.0).center_y();
     match active {
-        FileTab::Subagent { agent_id, .. } => subagent::toolbar(bar, store, agent_id, tokens),
+        FileTab::Subagent { .. } => el(),
         FileTab::Changes { cwd, .. } => {
             let files = store.backend.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]);
             let (added, deleted) =
