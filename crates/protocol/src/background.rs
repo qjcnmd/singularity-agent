@@ -50,6 +50,15 @@ impl SubagentState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentActivity {
+    Thinking,
+    Responding,
+    Compacting,
+    Tool { name: String, args: serde_json::Value },
+    Background,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibleSubagent {
@@ -57,6 +66,8 @@ pub struct VisibleSubagent {
     pub description: String,
     pub selection: crate::ModelSelection,
     pub state: SubagentState,
+    #[serde(skip)]
+    pub activity: Option<SubagentActivity>,
     pub error: Option<String>,
     pub usage: Option<crate::SessionModelUsage>,
 }

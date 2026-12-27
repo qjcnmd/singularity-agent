@@ -12,15 +12,30 @@ use super::{
 };
 
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
-    let file_panel_visible =
-        !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
     let should_open = app.store.backend.prefs.background_open
-        && !file_panel_visible
+        && !app.file_panel_open()
         && crate::ui::right_rail::has_right_rail_content(&app.store);
     if !should_open {
         app.right_rail.compact_confirming = false;
     }
     app.right_rail.sync_open(should_open, app.reduced_motion.get());
+}
+
+pub(crate) fn open_subagent_tab(app: &mut DesktopApp, agent_id: String) {
+    let Some(view) = &app.store.backend.sync.session else {
+        return;
+    };
+    let Some(agent) = view.subagents.iter().find(|a| a.agent_id == agent_id) else {
+        return;
+    };
+    app.store
+        .backend
+        .file_tabs
+        .open_subagent(&view.summary.thread_id, agent_id, agent.description.clone());
+    app.store.backend.file_panel_hidden = false;
+    app.store.backend.prefs.background_open = false;
+    sync_right_rail_open(app);
+    ensure_data_loaded(app);
 }
 
 pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
@@ -65,7 +80,13 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
                     .workspace_changes
                     .latest_changed_files(&ws)
                     .is_some_and(<[protocol::ChangedFile]>::is_empty);
-                if empty_changes && !app.store.backend.file_tabs.tabs.is_empty() {
+                let tabs = &mut app.store.backend.file_tabs;
+                let key = crate::state::workspace::workspace_key(&ws);
+                if empty_changes
+                    && let Some(tab) =
+                        tabs.active_tab().into_iter().chain(&tabs.tabs).find(|t| t.belongs_to_workspace(&key))
+                {
+                    tabs.active_id = Some(tab.id().to_owned());
                     app.store.backend.file_panel_hidden = false;
                 } else {
                     app.store.open_changed_files_tab(&ws, None);
@@ -97,21 +118,7 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
         RightRailAction::ToggleSubagents => {
             app.right_rail.subagents_folded = !app.right_rail.subagents_folded;
         }
-        RightRailAction::ToggleSubagent(id) => {
-            app.right_rail.subagent_activity = None;
-            if let Some(bridge) = &app.bridge {
-                app.store.toggle_subagent(id, bridge);
-            }
-        }
-        RightRailAction::ToggleSubagentActivity(id) => {
-            let active = &mut app.right_rail.subagent_activity;
-            *active = (active.as_ref() != Some(&id)).then_some(id);
-        }
-        RightRailAction::RefreshSubagent => {
-            if let Some(bridge) = &app.bridge {
-                app.store.refresh_subagent(bridge);
-            }
-        }
+        RightRailAction::OpenSubagent(id) => open_subagent_tab(app, id),
         RightRailAction::StopSubagent(id) => {
             if let Some(bridge) = &app.bridge {
                 app.store.stop_subagent(id, bridge);
@@ -188,7 +195,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
                     .and_then(|sk| settings_workspace(app).map(|ws| workspace_doc_key(&ws, &sk.path)));
                 let still_open = app.store.backend.file_tabs.tabs.iter().any(|tab| match tab {
                     FileTab::File { cwd, path, .. } => workspace_doc_key(cwd, path) == doc_key,
-                    FileTab::Changes { .. } => false,
+                    FileTab::Changes { .. } | FileTab::Subagent { .. } => false,
                 });
                 if !still_open && skill_doc_key.as_ref() != Some(&doc_key) {
                     app.store.backend.open_documents.remove(&doc_key);
@@ -198,15 +205,28 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             if app.store.backend.file_tabs.tabs.is_empty() {
                 app.store.backend.file_panel_hidden = true;
             }
+            ensure_data_loaded(app);
+        }
+        FilePanelAction::ToggleSubagentActivity(id) => {
+            if let Some(FileTab::Subagent { expanded_item, .. }) =
+                app.store.backend.file_tabs.active_tab_mut()
+            {
+                *expanded_item = (expanded_item.as_ref() != Some(&id)).then_some(id);
+            }
+        }
+        FilePanelAction::RefreshSubagent => {
+            if let Some(bridge) = &app.bridge {
+                app.store.refresh_subagent(bridge);
+            }
         }
         FilePanelAction::HidePanel => app.store.backend.file_panel_hidden = true,
         FilePanelAction::ResizeWidth(w) => {
-            app.store.set_file_panel_width(w, now);
+            app.store.set_file_panel_width(w, app.stage_width(), now);
         }
         FilePanelAction::SetResizing(r) => {
             app.file_panel.resizing = r;
             if r {
-                app.file_panel.resize_start_width = app.store.backend.prefs.file_panel_width;
+                app.file_panel.resize_start_width = app.file_panel_width();
             }
         }
         FilePanelAction::RefreshChanges => {

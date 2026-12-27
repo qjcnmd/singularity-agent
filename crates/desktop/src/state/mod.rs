@@ -343,7 +343,6 @@ impl AppStore {
             }
         }
         changed |= self.flush_pending_delta();
-        self.sync_subagent_detail(bridge);
         // Persistence alone does not change the view or require another data sync.
         if self.ui.prefs_debouncer.poll_due(now) {
             self.save_prefs_now(bridge);

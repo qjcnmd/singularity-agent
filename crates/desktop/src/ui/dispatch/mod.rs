@@ -41,8 +41,8 @@ pub use composer::{
     handle_annotations, handle_composer, handle_conversation, handle_diagram, handle_model_picker,
 };
 pub(crate) use composer::{rect_close, sync_picker_effort};
-pub(crate) use panels::sync_right_rail_open;
 pub use panels::{handle_file_panel, handle_right_rail};
+pub(crate) use panels::{open_subagent_tab, sync_right_rail_open};
 pub use settings::handle_settings;
 pub use sidebar::{
     handle_header, handle_sidebar, submit_delete_session, submit_remove_workspace, submit_rename_dialog,
@@ -155,6 +155,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     let selection_changed = app.last_session_id != sid;
     if selection_changed {
         app.last_session_id = sid.clone();
+        app.store.backend.file_tabs.close_subagents();
         app.right_rail.reset_for_session();
         app.annotations.editor = None;
         app.annotations.selected_text = None;
@@ -325,9 +326,10 @@ pub(super) fn retry_active_session(app: &mut DesktopApp) {
 }
 
 pub fn ensure_data_loaded(app: &mut DesktopApp) {
-    if app.bridge.is_none() {
+    let Some(bridge) = &app.bridge else {
         return;
-    }
+    };
+    app.store.sync_subagent_detail(bridge);
     ensure_images_loaded(app);
     ensure_session_context_loaded(app);
     ensure_active_workspace_data_loaded(app);
@@ -354,6 +356,7 @@ fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
         return;
     };
     match tab {
+        FileTab::Subagent { .. } => {}
         FileTab::Changes { cwd, focus_path, .. } => {
             if app.store.active_workspace().is_none_or(|ws| workspace_key(ws) != workspace_key(&cwd)) {
                 panels::request_changes(app, &cwd, false);

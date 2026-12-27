@@ -45,7 +45,9 @@ fn persisted_view_round_trips_and_clamps_invalid_values() {
     assert_eq!(loaded.accent_color, AccentId::Teal);
     assert_eq!(loaded.disabled_modules, vec!["a", "b"]);
     assert_eq!(loaded.sidebar_width, SIDEBAR_WIDTH_MIN);
-    assert_eq!(loaded.file_panel_width, 640.0);
+    assert_eq!(loaded.file_panel_width, 860.0);
+    assert_eq!(clamp_file_panel_width(480.0, 820.0), 400.0);
+    assert_eq!(clamp_file_panel_width(360.0, 820.0), 360.0);
     assert_eq!(loaded.sidebar_view.collapsed, vec!["ws1"]);
     assert_eq!(loaded.viewport_anchors.len(), 1);
     let serialized = loaded.to_json();

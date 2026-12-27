@@ -273,6 +273,12 @@ pub fn resolve_tab_id(path: &str, cwd: &str, user_home: Option<&str>) -> Option<
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTab {
+    Subagent {
+        id: String,
+        agent_id: String,
+        title: String,
+        expanded_item: Option<String>,
+    },
     File {
         id: String,
         path: String,
@@ -290,19 +296,20 @@ pub enum FileTab {
 impl FileTab {
     pub fn id(&self) -> &str {
         match self {
-            Self::File { id, .. } | Self::Changes { id, .. } => id,
+            Self::File { id, .. } | Self::Changes { id, .. } | Self::Subagent { id, .. } => id,
         }
     }
 
     pub fn title(&self) -> &str {
         match self {
-            Self::File { title, .. } | Self::Changes { title, .. } => title,
+            Self::File { title, .. } | Self::Changes { title, .. } | Self::Subagent { title, .. } => title,
         }
     }
 
-    pub fn cwd(&self) -> &str {
+    pub fn belongs_to_workspace(&self, key: &str) -> bool {
         match self {
-            Self::File { cwd, .. } | Self::Changes { cwd, .. } => cwd,
+            Self::File { cwd, .. } | Self::Changes { cwd, .. } => workspace_key(cwd) == key,
+            Self::Subagent { .. } => false,
         }
     }
 
@@ -331,6 +338,19 @@ impl FileTabState {
             title: label,
         });
         true
+    }
+
+    pub fn open_subagent(&mut self, session_id: &str, agent_id: String, title: String) {
+        self.upsert(FileTab::Subagent {
+            id: format!("subagent:{session_id}:{agent_id}"),
+            agent_id,
+            title,
+            expanded_item: None,
+        });
+    }
+
+    pub fn close_subagents(&mut self) {
+        self.retain_where(|tab| !matches!(tab, FileTab::Subagent { .. }));
     }
 
     pub fn open_changed_files(&mut self, cwd: &str, focus_path: Option<String>) {
@@ -362,7 +382,7 @@ impl FileTabState {
         }
         self.retain_where(|tab| match tab {
             FileTab::Changes { cwd, .. } => existing.contains(&workspace_key(cwd)),
-            FileTab::File { .. } => true,
+            FileTab::File { .. } | FileTab::Subagent { .. } => true,
         })
     }
 

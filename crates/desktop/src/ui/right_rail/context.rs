@@ -388,7 +388,7 @@ pub(super) fn changes_section<S: 'static>(
             let (tid, act) = (tab.id().to_owned(), on_action.clone());
             let ic = match tab {
                 FileTab::File { path, .. } => path.as_str(),
-                FileTab::Changes { title, .. } => title.as_str(),
+                _ => tab.title(),
             };
             list = list.child(
                 row()

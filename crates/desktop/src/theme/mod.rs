@@ -362,7 +362,6 @@ pub struct ThemeTokens {
     pub glass_hover: Color,
     pub mermaid_line: Color,
     pub backdrop_scrim: Color,
-    pub sidebar_scrim: Color,
 
     pub shadows: ThemeShadows,
 
@@ -449,7 +448,6 @@ impl ThemeTokens {
             glass_hover: pick_a(Color::srgba_u8(15, 23, 42, 11), Color::WHITE.alpha(0.065)),
             mermaid_line: pick("#8e8e93", "#98989d"),
             backdrop_scrim: Color::srgba_u8(20, 20, 30, 71),
-            sidebar_scrim: pick_a(Color::BLACK.alpha(0.16), Color::BLACK.alpha(0.48)),
             shadows: if dark {
                 ThemeShadows::dark()
             } else {

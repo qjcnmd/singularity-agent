@@ -14,6 +14,7 @@ pub const SIDEBAR_WIDTH_MAX: f32 = 420.0;
 pub const SIDEBAR_WIDTH_DEFAULT: f32 = 268.0;
 
 pub const FILE_PANEL_WIDTH_MIN: f32 = 320.0;
+pub const MIN_CHAT_WIDTH: f32 = 420.0;
 pub const FILE_PANEL_WIDTH_DEFAULT: f32 = 480.0;
 pub const DEFAULT_VIEWPORT_WIDTH: f32 = 1280.0;
 
@@ -249,7 +250,7 @@ pub fn clamp_file_panel_width(value: f32, viewport_width: f32) -> f32 {
     } else {
         DEFAULT_VIEWPORT_WIDTH
     };
-    let max_width = FILE_PANEL_WIDTH_MIN.max(vw - 640.0);
+    let max_width = FILE_PANEL_WIDTH_MIN.max(vw - MIN_CHAT_WIDTH);
     if value.is_finite() {
         value.clamp(FILE_PANEL_WIDTH_MIN, max_width)
     } else {

@@ -335,6 +335,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
 
 pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
     match action {
+        ConversationAction::OpenSubagent(id) => super::open_subagent_tab(app, id),
         ConversationAction::OpenDiagram { source } => {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
         }

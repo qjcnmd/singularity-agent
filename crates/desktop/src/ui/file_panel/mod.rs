@@ -1,4 +1,5 @@
 mod diff;
+mod subagent;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,8 @@ pub enum FilePanelAction {
     ResizeWidth(f32),
     SetResizing(bool),
     RefreshChanges,
+    RefreshSubagent,
+    ToggleSubagentActivity(String),
     PrefetchDiff(String),
     ToggleDiffFile(String),
     ToggleMarkdownSource(String),
@@ -59,6 +62,7 @@ pub struct FilePanelUi {
     pub loading_tabs: BTreeSet<String>,
     pub tab_errors: BTreeMap<String, String>,
     pub copied_key: TimedFlag<String>,
+    pub revealed_tab: Option<String>,
     drawer: DrawerTween,
 }
 
@@ -71,6 +75,7 @@ impl Default for FilePanelUi {
             loading_tabs: BTreeSet::new(),
             tab_errors: BTreeMap::new(),
             copied_key: TimedFlag::default(),
+            revealed_tab: None,
             drawer: DrawerTween::new(DUR_DRAWER, 0.0),
         }
     }
@@ -178,6 +183,14 @@ pub fn file_panel_view<S: 'static>(
         .py(16.0)
     } else {
         match active {
+            FileTab::Subagent { agent_id, expanded_item, .. } => subagent::history(
+                store,
+                agent_id,
+                expanded_item.as_deref(),
+                tokens,
+                md_style,
+                on_action.clone(),
+            ),
             FileTab::Changes { cwd, .. } => match store.backend.workspace_changes.latest_changed_files(cwd) {
                 None => el(),
                 Some(files) => changed_files_body(cwd, files, store, tokens, syn_theme, on_action.clone()),
@@ -202,6 +215,9 @@ pub fn file_panel_view<S: 'static>(
             },
         }
     };
+    if let FileTab::Subagent { id, .. } = active {
+        body = body.key(id.clone());
+    }
     body = body.child(content);
 
     let start_w = if ui.resizing {
@@ -251,14 +267,16 @@ pub fn file_panel_view<S: 'static>(
         .child(tab_bar_view(store, active, tokens, on_action.clone()))
         .child(hline(tokens.line))
         .child(toolbar_view(store, active, tokens, ui, on_action))
-        .child(body.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }));
+        .child(body.key(format!("file-body-{}", active.id())).grow(1.0).min_h(0.0).scroll(ScrollSpec {
+            stick_bottom: matches!(active, FileTab::Subagent { .. }),
+        }));
     el().key("file-panel-shell")
         .w(panel_width)
         .h_full()
         .fill(tokens.canvas)
         .border_sides([1.0, 0.0, 0.0, 0.0], tokens.line)
         .role("complementary")
-        .label("文件")
+        .label("右侧标签页")
         .child(row().w_full().h_full().child(vline(tokens.line)).child(panel))
         .child(resize)
 }
@@ -286,7 +304,7 @@ pub(super) fn tab_bar_view<S: 'static>(
                     |fs| format!("{title}{ws_suffix} ({})", fs.len()),
                 )
             }
-            FileTab::File { title, .. } => title.clone(),
+            FileTab::File { title, .. } | FileTab::Subagent { title, .. } => title.clone(),
         };
         let (tid_s, tid_c, act_s, act_c) =
             (tab.id().to_owned(), tab.id().to_owned(), on_action.clone(), on_action.clone());
@@ -359,6 +377,7 @@ pub(super) fn toolbar_view<S: 'static>(
 ) -> El {
     let bar = row().w_full().min_h(36.0).pl(16.0).pr(10.0).gap(8.0).center_y();
     match active {
+        FileTab::Subagent { agent_id, .. } => subagent::toolbar(bar, store, agent_id, tokens, on_action),
         FileTab::Changes { cwd, .. } => {
             let files = store.backend.workspace_changes.latest_changed_files(cwd).unwrap_or(&[]);
             let (added, deleted) =

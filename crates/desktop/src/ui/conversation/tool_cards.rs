@@ -10,8 +10,8 @@ use crate::state::activity::{has_task_action, tool_display};
 use crate::state::copy::{format_turn_duration, tool_status_text};
 use crate::state::todo_view::todo_summary;
 use crate::state::tool_catalog::{
-    QuestionPromptItem, SpecialToolOutput, ToolSpec, first_line, get_tool_spec, parse_question_answers,
-    parse_question_args, tool_argument, tool_summary,
+    QuestionPromptItem, SpecialToolOutput, ToolSpec, get_tool_spec, parse_question_answers,
+    parse_question_args, tool_argument, tool_step_summary,
 };
 use crate::state::workspace::display_path;
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
@@ -120,12 +120,7 @@ pub(super) fn tool_card_view<S: 'static>(
         todo_summary(list)
     } else {
         file_path.map_or_else(
-            || {
-                tool_summary(name, args)
-                    .or_else(|| argument.as_deref().map(first_line))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| result.map_or_else(String::new, |r| first_line(&r.output)))
-            },
+            || tool_step_summary(name, args, argument.as_deref(), result),
             |fp| display_path(fp, cwd, user_home),
         )
     };

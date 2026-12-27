@@ -236,8 +236,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     app.annotations.copied_selection.arm_if_unset(clock_sec, 1.2);
     app.annotations.flash_annotation_id.arm_if_unset(clock_sec, 1.5);
 
-    let file_panel_open =
-        !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
+    let file_panel_open = app.file_panel_open();
     app.sidebar.sync_session_slider_from_store(&app.store);
     dispatch::sync_right_rail_open(app);
     animating |= app.conversation.tick(&app.store, dt as f32, rm);
@@ -258,7 +257,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         app.store.backend.prefs.sidebar_width,
         rm,
     );
-    let sidebar_visible = !app.store.backend.prefs.sidebar_collapsed || app.sidebar.is_animating();
+    let sidebar_visible = app.sidebar_width() > 0.0;
     let any_running_session = sidebar_visible
         && app
             .store
@@ -274,6 +273,13 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     ) > 0;
     animating |= app.header.tick(dt, header_running, rm);
     animating |= app.file_panel.tick(dt, file_panel_open, rm);
+    let selected_tab = app.store.backend.file_tabs.active_id.as_ref().filter(|_| file_panel_open);
+    if app.file_panel.revealed_tab.as_ref() != selected_tab {
+        app.file_panel.revealed_tab = selected_tab.cloned();
+        if let Some(id) = selected_tab {
+            tx.scroll_into_view(format!("file-tab-{id}"));
+        }
+    }
     animating |= app.settings.tick(dt, app.store.ui.settings_modal_open, rm);
     animating |= app.diagram_viewer.tick(dt);
     let newest_toast = app.store.ui.toasts.last().map_or(0, |t| t.id);
@@ -418,9 +424,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.right_rail.compact_confirming = false;
             return true;
         }
-        let file_panel_visible =
-            !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
-        if file_panel_visible {
+        if app.file_panel_open() {
             app.store.backend.file_panel_hidden = true;
             return true;
         }
@@ -472,7 +476,8 @@ fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
         .flatten()
         .and_then(|tab| match tab {
             crate::state::workspace::FileTab::Changes { cwd, .. } => Some(cwd.clone()),
-            crate::state::workspace::FileTab::File { .. } => None,
+            crate::state::workspace::FileTab::File { .. }
+            | crate::state::workspace::FileTab::Subagent { .. } => None,
         });
     app.store.trim_cold_caches(active_changes_cwd.as_deref(), aggressive);
     let active_draft_hashes: std::collections::BTreeSet<u64> = app

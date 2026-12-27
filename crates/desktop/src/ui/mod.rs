@@ -25,7 +25,10 @@ use rune_kit::{Kit, math};
 
 use crate::bridge::Bridge;
 use crate::state::AppStore;
-use crate::theme::{HEADER_HEIGHT, TITLEBAR_HEIGHT, ThemeTokens, apply_shadows, build_kit};
+use crate::state::prefs::{
+    FILE_PANEL_WIDTH_MIN, MIN_CHAT_WIDTH, clamp_file_panel_width, clamp_sidebar_width,
+};
+use crate::theme::{HEADER_HEIGHT, TITLEBAR_HEIGHT, ThemeTokens, build_kit};
 
 const APP_TITLE: &str = app_core::identity::APP_NAME;
 
@@ -174,6 +177,37 @@ impl Default for DesktopApp {
 }
 
 impl DesktopApp {
+    fn file_panel_open(&self) -> bool {
+        !self.store.backend.file_tabs.tabs.is_empty() && !self.store.backend.file_panel_hidden
+    }
+
+    fn sidebar_limit(&self) -> f32 {
+        self.viewport_size.get().0 - MIN_CHAT_WIDTH - FILE_PANEL_WIDTH_MIN
+    }
+
+    fn sidebar_displaced(&self) -> bool {
+        self.file_panel.is_visible(self.file_panel_open())
+            && clamp_sidebar_width(self.store.backend.prefs.sidebar_width) > self.sidebar_limit()
+    }
+
+    fn sidebar_width(&self) -> f32 {
+        if self.sidebar_displaced()
+            || (self.store.backend.prefs.sidebar_collapsed && !self.sidebar.is_animating())
+        {
+            0.0
+        } else {
+            clamp_sidebar_width(self.store.backend.prefs.sidebar_width)
+        }
+    }
+
+    fn stage_width(&self) -> f32 {
+        self.viewport_size.get().0 - self.sidebar_width()
+    }
+
+    fn file_panel_width(&self) -> f32 {
+        clamp_file_panel_width(self.store.backend.prefs.file_panel_width, self.stage_width())
+    }
+
     pub fn new() -> Self {
         let system_dark = false;
         Self {
@@ -326,22 +360,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let win_size = cx.window_size();
     app.viewport_size.set(win_size);
     let selection_rects = cx.selection_rects();
-    let file_panel_visible =
-        !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
-    let right_rail_visible = app.right_rail.is_visible();
+    let file_panel_visible = app.file_panel_open();
+    let sidebar_open = app.sidebar_width() > 0.0;
     if app.annotations.editor.is_none() {
         app.last_selection_rect.set(selection_rects.first().copied());
     }
-
-    let sidebar_el = sidebar_view(
-        &app.store,
-        tokens,
-        kit,
-        &app.sidebar,
-        dispatch::handle_sidebar,
-        |s: &mut DesktopApp| &mut s.sidebar.search,
-    );
-    let resize_el = sidebar_resize_handle(&app.store, tokens, &app.sidebar, dispatch::handle_sidebar);
 
     let header_el = header_view(&app.store, tokens, kit, &app.header, dispatch::handle_header);
     let conv_el = conversation::desktop_view(app, &theme, cx.system_screen_reader());
@@ -410,7 +433,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         center_col = center_col.child(conv_el).child(bottom_dock_el);
     }
 
-    let sidebar_open = !app.store.backend.prefs.sidebar_collapsed || app.sidebar.is_animating();
     let main_stage = if sidebar_open {
         el().key("main-stage")
             .grow(1.0)
@@ -443,66 +465,58 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .center_y()
         .window_drag()
         .child(titlebar_sidebar_toggle(
-            !app.store.backend.prefs.sidebar_collapsed,
+            sidebar_open && !app.store.backend.prefs.sidebar_collapsed,
             tokens,
             dispatch::handle_sidebar,
         ))
         .child(el().grow(1.0).h_full())
         .child(el().w(trailing_chrome.max(138.0)).h_full().shrink_by(0.0));
 
-    let shell = col().key("main-shell").w_full().h_full().fill(tokens.sidebar).child(titlebar).child(
-        row()
-            .key("workspace-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(sidebar_el)
-            .child(resize_el)
-            .child(main_stage),
-    );
-
-    let file_panel_overlay = win_size.0 < 960.0;
-    let clamped_fp_w = if file_panel_overlay {
-        app.store.backend.prefs.file_panel_width.min((win_size.0 - 48.0).max(240.0))
-    } else {
-        app.store.backend.prefs.file_panel_width.min((win_size.0 - 420.0).max(280.0))
-    };
-    let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
-
+    let mut workspace = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
+    if sidebar_open {
+        workspace = workspace
+            .child(sidebar_view(
+                &app.store,
+                tokens,
+                kit,
+                &app.sidebar,
+                dispatch::handle_sidebar,
+                |s: &mut DesktopApp| &mut s.sidebar.search,
+            ))
+            .child(sidebar_resize_handle(&app.store, tokens, &app.sidebar, dispatch::handle_sidebar));
+    }
+    workspace = workspace.child(main_stage);
+    let mut panel_space = 0.0;
     if app.file_panel.is_visible(file_panel_visible) {
-        let factor = app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
+        let panel_width = app.file_panel_width();
+        panel_space = panel_width * app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
         let panel = file_panel_view(
             &app.store,
             tokens,
             syn_theme,
             md_style,
             &app.file_panel,
-            clamped_fp_w,
+            panel_width,
             dispatch::handle_file_panel,
         );
-        let drawer = apply_shadows(
-            panel
-                .offset(clamped_fp_w * (1.0 - factor), 0.0)
-                .offset_motion(rune::Spring::NONE)
-                .pixel_snap_offset(false),
-            &tokens.shadows.floating,
-        );
-        if file_panel_overlay && file_panel_visible {
-            root = root.child(
-                el().key("file-panel-backdrop")
-                    .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
-                    .fill(tokens.sidebar_scrim)
-                    .on_press(|s: &mut DesktopApp| s.store.backend.file_panel_hidden = true),
-            );
-        }
-        root = root.child(
-            el().key("file-panel-overlay-anchor")
-                .pin(None, Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
-                .child(drawer),
+        workspace = workspace.child(
+            el().key("file-panel-slot")
+                .w(panel_space)
+                .shrink_by(0.0)
+                .h_full()
+                .clip_soft(0.0)
+                .child(panel.absolute(0.0, 0.0)),
         );
     }
-
-    if right_rail_visible {
+    let shell = col()
+        .key("main-shell")
+        .w_full()
+        .h_full()
+        .fill(tokens.sidebar)
+        .child(titlebar)
+        .child(workspace);
+    let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
+    if panel_space == 0.0 && !file_panel_visible && app.right_rail.is_visible() {
         let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
         let rail_max_w = crate::theme::INSPECTOR_WIDTH.min((win_size.0 - 32.0).max(200.0));
         let rail_max_h = (win_size.1 - TITLEBAR_HEIGHT - 68.0).max(200.0);
@@ -603,12 +617,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             let b = (win_size.1 - trig[1] + 8.0).max(8.0);
             (l, b)
         } else {
-            let sidebar_w = if app.store.backend.prefs.sidebar_collapsed {
-                0.0
-            } else {
-                crate::state::prefs::clamp_sidebar_width(app.store.backend.prefs.sidebar_width)
-            };
-            let main_w = (win_size.0 - sidebar_w).max(400.0);
+            let main_w = (app.stage_width() - panel_space).max(400.0);
             let composer_w = (main_w - 48.0).min(crate::theme::CONVERSATION_MAX_WIDTH);
             let right = ((main_w - composer_w) * 0.5 + 14.0).max(8.0);
             let b = if is_empty_task {
@@ -616,7 +625,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             } else {
                 106.0
             };
-            ((win_size.0 - right - width).max(8.0), b)
+            ((win_size.0 - panel_space - right - width).max(8.0), b)
         };
         root = root.child(
             el().key("model-picker-anchor")
@@ -640,9 +649,13 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(ctx_menu) = sidebar_context_menu(tokens, &app.sidebar, win_size, dispatch::handle_sidebar) {
         root = root.child(ctx_menu);
     }
-    if let Some(h_menu) =
-        header_actions_menu(&app.store, tokens, &app.header, win_size, dispatch::handle_header)
-    {
+    if let Some(h_menu) = header_actions_menu(
+        &app.store,
+        tokens,
+        &app.header,
+        (win_size.0 - panel_space, win_size.1),
+        dispatch::handle_header,
+    ) {
         root = root.child(h_menu);
     }
 

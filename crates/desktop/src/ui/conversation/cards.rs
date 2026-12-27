@@ -315,6 +315,7 @@ pub(super) fn tool_step_icon(
         Some(ToolIconKind::Search) => ActivityIcon::LocalSearch,
         Some(ToolIconKind::Web) => ActivityIcon::WebSearch,
         Some(ToolIconKind::Skill) => ActivityIcon::ReadSkill,
+        Some(ToolIconKind::Subagent) => ActivityIcon::Subagent,
         Some(ToolIconKind::Todo) => ActivityIcon::Todo,
         Some(ToolIconKind::Mcp) => ActivityIcon::Mcp,
         Some(ToolIconKind::Question) => ActivityIcon::AskUser,

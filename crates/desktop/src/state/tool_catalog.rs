@@ -1,4 +1,4 @@
-use protocol::{BuiltinToolName, UserQuestionAnswer};
+use protocol::{BuiltinToolName, ToolResult, UserQuestionAnswer};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub enum ToolIconKind {
     Search,
     Web,
     Skill,
+    Subagent,
     Todo,
     Mcp,
     Question,
@@ -192,12 +193,12 @@ pub fn builtin_tool_spec(name: BuiltinToolName) -> ToolSpec {
         },
         BuiltinToolName::Subagent => ToolSpec {
             mutates_workspace: true,
-            ..ToolSpec::new(Some("委派任务"), Icon::Skill, Activity::Other)
+            ..ToolSpec::new(Some("委派任务"), Icon::Subagent, Activity::Other)
         },
-        BuiltinToolName::SendMessage => ToolSpec::new(Some("发送消息"), Icon::Question, Activity::Other),
-        BuiltinToolName::ListAgents => ToolSpec::new(Some("查看代理"), Icon::Todo, Activity::Other),
-        BuiltinToolName::WaitAgent => ToolSpec::new(Some("等待代理"), Icon::Todo, Activity::Other),
-        BuiltinToolName::StopAgent => ToolSpec::new(Some("停止代理"), Icon::Skill, Activity::Other),
+        BuiltinToolName::SendMessage => ToolSpec::new(Some("发送消息"), Icon::Subagent, Activity::Other),
+        BuiltinToolName::ListAgents => ToolSpec::new(Some("查看代理"), Icon::Subagent, Activity::Other),
+        BuiltinToolName::WaitAgent => ToolSpec::new(Some("等待代理"), Icon::Subagent, Activity::Other),
+        BuiltinToolName::StopAgent => ToolSpec::new(Some("停止代理"), Icon::Subagent, Activity::Other),
         BuiltinToolName::McpSchema => ToolSpec::new(None, Icon::Mcp, Activity::Other),
         BuiltinToolName::McpCall => ToolSpec {
             mutates_workspace: true,
@@ -296,6 +297,23 @@ pub fn tool_summary(name: &str, args: &Value) -> Option<String> {
         | BuiltinToolName::McpSchema
         | BuiltinToolName::McpCall => None,
     }
+}
+
+pub fn tool_step_summary(
+    name: &str,
+    args: &Value,
+    argument: Option<&str>,
+    result: Option<&ToolResult>,
+) -> String {
+    tool_summary(name, args)
+        .or_else(|| argument.map(first_line))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            result
+                .filter(|r| r.is_error || name != BuiltinToolName::WaitAgent.as_str())
+                .map(|r| first_line(&r.output))
+        })
+        .unwrap_or_default()
 }
 
 pub fn tool_tracks_live_tasks(name: &str) -> bool {

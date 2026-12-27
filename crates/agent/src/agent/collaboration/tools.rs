@@ -150,6 +150,7 @@ impl Agent {
                         description: description.unwrap_or_else(|| prompt.chars().take(52).collect()),
                         selection,
                         state: State::Running,
+                        activity: None,
                         error: None,
                         usage: None,
                     };
@@ -258,6 +259,7 @@ impl Agent {
                             return Err("Send the parent a message before waiting for a reply.".into());
                         }
                         slot.record.visible.state = State::Waiting;
+                        slot.record.visible.activity = None;
                     }
                     g.settled.notify_waiters();
                     (g.changed)();

@@ -16,6 +16,7 @@ fn test_subagent_meta(agent_id: &str, state: State, result: Option<SubagentDeliv
                 reasoning: None,
             },
             state,
+            activity: None,
             error: None,
             usage: None,
         },
@@ -249,10 +250,34 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
             }),
         },
     );
+    let mut tools = Vec::new();
+    group.observe(
+        "child",
+        AgentEvent::Turn(TurnEvent::ItemUpdated {
+            item: HistoryItem::Tool {
+                id: "tool".into(),
+                status: protocol::ToolStatus::Running,
+                name: "bash".into(),
+                args: serde_json::json!({"command":"private", "description":"check"}),
+                result: None,
+                todos: None,
+            },
+        }),
+        &mut tools,
+    );
+    assert_eq!(
+        c.list()[0].activity,
+        Some(SubagentActivity::Tool {
+            name: "bash".into(),
+            args: serde_json::json!({"description":"check"})
+        })
+    );
     assert!(group.finish_run("child", RunResult::Background("ready".into()), None));
+    assert_eq!(c.list()[0].activity, Some(SubagentActivity::Background));
     assert!(c.busy());
     let report = writer.with_sync(|s| s.list_subagents().unwrap().pop().unwrap());
     assert_eq!(report.visible.state, State::Running);
+    assert_eq!(report.visible.activity, None);
     assert_eq!(report.pending[0].text, "[child] Completed: ready");
     assert!(inbox.has_message(&report.pending[0].id));
     writer.with_sync(|s| c.mark_delivered(s, "child", &report.pending[0].id));

@@ -13,7 +13,7 @@ use crate::state::prefs::{
     AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
     normalize_message_font_size,
 };
-use crate::state::workspace::workspace_key;
+use crate::state::workspace::{FileTab, workspace_key};
 use crate::state::{AppStore, LoadStatus, PendingAction, ToastMessage};
 
 impl AppStore {
@@ -204,21 +204,25 @@ impl AppStore {
         true
     }
 
-    pub fn toggle_subagent(&mut self, agent_id: String, bridge: &Bridge) {
+    pub(crate) fn sync_subagent_detail(&mut self, bridge: &Bridge) {
         let Some(view) = self.backend.sync.session.as_mut() else {
             return;
         };
-        view.subagent_detail = if view.subagent_detail.as_ref().is_some_and(|d| d.agent_id == agent_id) {
-            None
-        } else {
-            Some(super::execution::SubagentDetail { agent_id, seq: None, history: None })
+        let Some(FileTab::Subagent { agent_id, .. }) = self.backend.file_tabs.active_tab() else {
+            view.subagent_detail = None;
+            return;
         };
-        self.refresh_subagent(bridge);
-    }
-
-    pub(super) fn sync_subagent_detail(&mut self, bridge: &Bridge) {
-        let selected = self.backend.sync.session.as_ref().and_then(|s| s.subagent_detail.as_ref());
-        if selected.is_some_and(|detail| detail.seq.is_none()) {
+        if self.backend.file_panel_hidden || !view.subagents.iter().any(|a| &a.agent_id == agent_id) {
+            return;
+        }
+        if view.subagent_detail.as_ref().is_none_or(|d| &d.agent_id != agent_id) {
+            view.subagent_detail = Some(super::execution::SubagentDetail {
+                agent_id: agent_id.clone(),
+                seq: None,
+                history: None,
+            });
+        }
+        if view.subagent_detail.as_ref().is_some_and(|d| d.seq.is_none()) {
             self.refresh_subagent(bridge);
         }
     }
@@ -340,8 +344,8 @@ impl AppStore {
         self.ui.prefs_debouncer.schedule(now);
     }
 
-    pub fn set_file_panel_width(&mut self, width: f32, now: Instant) {
-        self.backend.prefs.file_panel_width = clamp_file_panel_width(width, self.ui.viewport_width);
+    pub fn set_file_panel_width(&mut self, width: f32, stage_width: f32, now: Instant) {
+        self.backend.prefs.file_panel_width = clamp_file_panel_width(width, stage_width);
         self.ui.prefs_debouncer.schedule(now);
     }
 

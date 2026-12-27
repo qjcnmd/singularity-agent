@@ -806,6 +806,7 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
             description: "审查".into(),
             selection: store.backend.sync.session.as_ref().unwrap().runtime.selection.clone(),
             state,
+            activity: None,
             error: None,
             usage: None,
         };

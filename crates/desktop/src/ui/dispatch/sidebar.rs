@@ -108,6 +108,12 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             });
         }
         SidebarAction::ToggleCollapse => {
+            if app.sidebar_displaced() {
+                app.store.backend.file_panel_hidden = true;
+                if !app.store.backend.prefs.sidebar_collapsed {
+                    return;
+                }
+            }
             app.store.toggle_sidebar(app.bridge.as_ref());
             app.sidebar.tick(
                 0.0,
@@ -117,6 +123,11 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             );
         }
         SidebarAction::ResizeWidth(w) => {
+            let w = if app.file_panel_open() {
+                w.min(app.sidebar_limit())
+            } else {
+                w
+            };
             app.store.set_sidebar_width(clamp_sidebar_width(w), now);
         }
         SidebarAction::SetResizing(resizing) => {
@@ -224,9 +235,7 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
                 app.right_rail.compact_confirming = false;
                 return;
             }
-            let file_panel_visible =
-                !app.store.backend.file_tabs.tabs.is_empty() && !app.store.backend.file_panel_hidden;
-            if file_panel_visible {
+            if app.file_panel_open() {
                 app.store.backend.file_panel_hidden = true;
                 app.store.backend.prefs.background_open = true;
             } else {

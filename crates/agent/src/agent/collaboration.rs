@@ -9,7 +9,9 @@ use super::{
     modules::CollaborationHint,
 };
 use crate::session::{SessionManager, SessionWriter, SubagentDelivery, SubagentMeta, new_entry_id};
-use protocol::{SubagentState as State, VisibleSubagent};
+use protocol::{
+    BuiltinToolName, HistoryItem, SubagentActivity, SubagentState as State, TurnEvent, VisibleSubagent,
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -251,16 +253,70 @@ impl Collaboration {
     }
 }
 
+fn tool_activity(name: String, args: &serde_json::Value) -> SubagentActivity {
+    use BuiltinToolName::{Bash, Edit, Glob, Grep, Read, Write};
+    let field = match BuiltinToolName::from_name(&name) {
+        Some(Read | Edit | Write | Grep | Glob) => Some("path"),
+        Some(Bash) => Some("description"),
+        _ => None,
+    };
+    let mut preview = serde_json::json!({});
+    if let Some(key) = field
+        && let Some(text) = args[key].as_str()
+        && text.len() <= 256
+        && !text.contains(['\r', '\n'])
+    {
+        preview[key] = text.into();
+    }
+    SubagentActivity::Tool { name, args: preview }
+}
+
 impl Group {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Slot>> {
         self.slots.lock().expect("subagent state poisoned")
     }
 
-    fn observe(&self, id: &str, event: AgentEvent) {
-        if let AgentEvent::ProviderAttempt { observation, .. } = event
-            && let Some(slot) = self.lock().get_mut(id)
-        {
-            observation.accumulate_into(slot.record.visible.usage.get_or_insert_default());
+    fn observe(&self, id: &str, event: AgentEvent, tools: &mut Vec<(String, SubagentActivity)>) {
+        let activity = match event {
+            AgentEvent::ProviderAttempt { observation, .. } => {
+                if let Some(slot) = self.lock().get_mut(id) {
+                    observation.accumulate_into(slot.record.visible.usage.get_or_insert_default());
+                }
+                return;
+            }
+            AgentEvent::CompactionStateChanged(active) => active.then_some(SubagentActivity::Compacting),
+            AgentEvent::Turn(TurnEvent::TextDelta { thinking: true, .. }) => Some(SubagentActivity::Thinking),
+            AgentEvent::Turn(TurnEvent::TextDelta { .. } | TurnEvent::ToolPreparing(_)) => {
+                Some(SubagentActivity::Responding)
+            }
+            AgentEvent::Turn(TurnEvent::ItemUpdated {
+                item: HistoryItem::Tool { id, name, args, .. },
+            }) => {
+                let activity = tool_activity(name, &args);
+                tools.push((id, activity.clone()));
+                Some(activity)
+            }
+            AgentEvent::TurnCommitted {
+                event: TurnEvent::ToolFinished { item_id, .. },
+                ..
+            } => {
+                tools.retain(|(key, _)| key != &item_id);
+                tools.last().map(|(_, activity)| activity.clone())
+            }
+            AgentEvent::TurnCommitted {
+                event: TurnEvent::ItemUpdated { item: HistoryItem::Message { .. } },
+                ..
+            }
+            | AgentEvent::Turn(TurnEvent::MessageDiscarded { .. }) => None,
+            _ => return,
+        };
+        let mut slots = self.lock();
+        let Some(slot) = slots.get_mut(id) else { return };
+        let visible = &mut slot.record.visible;
+        if visible.state == State::Running && visible.activity != activity {
+            visible.activity = activity;
+            drop(slots);
+            (self.changed)();
         }
     }
 
@@ -284,7 +340,11 @@ impl Group {
             let key = id.clone();
             let previous = resident.take();
             let outcome = tokio::spawn(async move {
-                child_session::run(input, turn_id, previous, move |event| group.observe(&key, event)).await
+                let mut tools = Vec::new();
+                child_session::run(input, turn_id, previous, move |event| {
+                    group.observe(&key, event, &mut tools);
+                })
+                .await
             })
             .await;
             let run = match outcome {
@@ -348,6 +408,7 @@ impl Group {
         let resume = self.session.with_sync(|session| {
             let mut meta = self.lock()[id].record.clone();
             meta.visible.state = state;
+            meta.visible.activity = (state == State::Running).then_some(SubagentActivity::Background);
             meta.visible.error = error;
             meta.pending.push(result.clone());
             if let Err(error) = session.save_subagent(&meta) {

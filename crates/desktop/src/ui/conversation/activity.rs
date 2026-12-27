@@ -6,7 +6,7 @@ use crate::icons;
 use crate::state::activity::{summarize_activity, tool_state};
 use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED, COMPACTION_RUNNING};
 use crate::state::timeline::{ActivityRow, ActivityRowItem, compaction_result_text};
-use crate::state::tool_catalog::{first_line, get_tool_spec, tool_argument, tool_summary};
+use crate::state::tool_catalog::{get_tool_spec, tool_argument, tool_step_summary};
 use crate::state::workspace::display_path;
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens};
 use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
@@ -21,6 +21,7 @@ use super::thinking::{render_thinking_row, thinking_tail_preview};
 use super::{ConvCb, ConvCtx, ConversationAction};
 
 struct LiveHeaderMirror {
+    delegation: bool,
     source_key: String,
     icon_el: El,
     title: String,
@@ -43,6 +44,7 @@ fn latest_running_header_mirror<S: 'static>(
             .and_then(|s| s.title)
             .map_or_else(|| "正在生成工具参数".to_owned(), |title| format!("准备{title}"));
         return Some(LiveHeaderMirror {
+            delegation: false,
             source_key: row.key.clone(),
             icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
             title,
@@ -86,6 +88,7 @@ fn latest_running_header_mirror<S: 'static>(
             let trimmed = raw.trim();
             let preview = (!trimmed.is_empty()).then(|| thinking_tail_preview(trimmed, 400));
             Some(LiveHeaderMirror {
+                delegation: false,
                 source_key: source_key.to_owned(),
                 icon_el: render_activity_icon(
                     ActivityIcon::Thinking,
@@ -100,6 +103,7 @@ fn latest_running_header_mirror<S: 'static>(
             })
         }
         HistoryItem::CompactionResult { .. } | HistoryItem::Compaction { .. } => Some(LiveHeaderMirror {
+            delegation: false,
             source_key: source_key.to_owned(),
             icon_el: render_activity_icon(ActivityIcon::Compaction, 14.5, icon_color, anim_running, time_sec),
             title: COMPACTION_RUNNING.to_owned(),
@@ -116,14 +120,7 @@ fn latest_running_header_mirror<S: 'static>(
                 .filter(|s| !s.trim().is_empty());
             let title = spec.and_then(|s| s.title).unwrap_or(name).to_owned();
             let mut summary = file_path.map_or_else(
-                || {
-                    tool_summary(name, args)
-                        .or_else(|| argument.as_deref().map(first_line))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            result.as_ref().map_or_else(String::new, |r| first_line(&r.output))
-                        })
-                },
+                || tool_step_summary(name, args, argument.as_deref(), result.as_ref()),
                 |fp| display_path(fp, ctx.cwd, ctx.user_home),
             );
             if spec.is_some_and(|s| s.openable_file)
@@ -132,6 +129,10 @@ fn latest_running_header_mirror<S: 'static>(
                 summary.push_str(&range);
             }
             Some(LiveHeaderMirror {
+                delegation: matches!(
+                    BuiltinToolName::from_name(name),
+                    Some(BuiltinToolName::WaitAgent | BuiltinToolName::Subagent)
+                ),
                 source_key: source_key.to_owned(),
                 icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
                 title,
@@ -297,7 +298,8 @@ pub(super) fn render_activity_group<S: 'static>(
         )) => history,
         _ => rows,
     };
-    if rows.len() == 1 && !body_rows.is_empty() {
+    let agents = super::subagents::delegated(rows, ctx.store);
+    if agents.is_empty() && rows.len() == 1 && !body_rows.is_empty() {
         return col()
             .key(group_key.to_owned())
             .w_full()
@@ -318,7 +320,35 @@ pub(super) fn render_activity_group<S: 'static>(
 
     let live_mirror = is_running.then(|| latest_running_header_mirror(rows, h_icon_c, ctx)).flatten();
 
-    let (head_icon, head_label, rendered) = if let Some(m) = live_mirror {
+    let show_agents = !agents.is_empty() && !is_failed && live_mirror.as_ref().is_none_or(|m| m.delegation);
+    let (head_icon, head_label, rendered) = if show_agents {
+        let active = agents.iter().any(|a| super::subagents::animates(a));
+        let title = format!("委派了 {} 个子代理", agents.len());
+        let r = render_step_texts(
+            &title,
+            None,
+            None,
+            None,
+            active,
+            h_verb_c,
+            h_gleam_c,
+            h_arg_c,
+            tokens.block_font_size,
+            ui.anim_time_sec,
+            ctx.reduced_motion,
+        );
+        (
+            Some(render_activity_icon(
+                ActivityIcon::Subagent,
+                14.5,
+                h_icon_c,
+                active && !ctx.reduced_motion,
+                ui.anim_time_sec,
+            )),
+            title,
+            r,
+        )
+    } else if let Some(m) = live_mirror {
         let age = ui.step_decode_age(&m.source_key);
         let r = render_step_texts(
             &m.title,
@@ -394,6 +424,12 @@ pub(super) fn render_activity_group<S: 'static>(
             cb_h(s, ConversationAction::HoverStep { key: hk.clone(), over });
         })
         .children(head_icon.map(|ic| el().shrink_by(0.0).opacity(rendered.icon_opacity).child(ic)))
+        .children(
+            agents
+                .iter()
+                .take(if show_agents { 3 } else { 0 })
+                .map(|a| super::subagents::avatar(a, 14.5, ctx)),
+        )
         .child(rendered.title_el)
         .children(rendered.preview_el)
         .children(collapsible.then(|| {
@@ -435,16 +471,22 @@ pub(super) fn render_activity_group<S: 'static>(
         el()
     };
 
-    col().key(group_key.to_owned()).w_full().min_w(0.0).child(head).child(
-        col()
-            .key(format!("activity-body-{group_key}"))
-            .w_full()
-            .min_w(0.0)
-            .animated_height_auto(open_group, crate::ui::motion::disclosure_anim())
-            .opacity(if open_group { 1.0 } else { 0.0 })
-            .opacity_motion(crate::ui::motion::fast_anim())
-            .child(body),
-    )
+    col()
+        .key(group_key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .child(head)
+        .children(agents.iter().map(|agent| super::subagents::agent_row(agent, ctx)))
+        .child(
+            col()
+                .key(format!("activity-body-{group_key}"))
+                .w_full()
+                .min_w(0.0)
+                .animated_height_auto(open_group, crate::ui::motion::disclosure_anim())
+                .opacity(if open_group { 1.0 } else { 0.0 })
+                .opacity_motion(crate::ui::motion::fast_anim())
+                .child(body),
+        )
 }
 
 pub(super) fn render_activity_row<S: 'static>(

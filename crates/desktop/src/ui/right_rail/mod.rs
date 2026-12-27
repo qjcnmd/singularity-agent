@@ -63,9 +63,7 @@ pub enum RightRailAction {
     OpenFileTab(String),
     ToggleTodoFold,
     ToggleSubagents,
-    ToggleSubagent(String),
-    ToggleSubagentActivity(String),
-    RefreshSubagent,
+    OpenSubagent(String),
     StopSubagent(String),
     ToggleBackgroundTask(String),
     HoverBackgroundTask(Option<String>),
@@ -90,7 +88,6 @@ pub struct RightRailUi {
     todo_checks: Vec<Option<EnterAnim>>,
     pub copied_key: TimedFlag<String>,
     pub subagents_folded: bool,
-    pub subagent_activity: Option<String>,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub time_sec: f32,
@@ -111,7 +108,6 @@ impl Default for RightRailUi {
             todo_checks: Vec::new(),
             copied_key: TimedFlag::default(),
             subagents_folded: false,
-            subagent_activity: None,
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             time_sec: 0.0,
@@ -235,7 +231,6 @@ impl RightRailUi {
 
     pub fn reset_for_session(&mut self) {
         self.subagents_folded = false;
-        self.subagent_activity = None;
         self.todo_checks.clear();
         self.todo_auto_fold_at = None;
         self.last_todos_all_done = false;
@@ -327,7 +322,7 @@ pub fn has_right_rail_content(store: &AppStore) -> bool {
     let has_changes =
         store.backend.workspace_changes.latest_changed_files(cwd).is_some_and(|f| !f.is_empty());
     let ws_key = workspace_key(cwd);
-    let has_tabs = store.backend.file_tabs.tabs.iter().any(|t| workspace_key(t.cwd()) == ws_key);
+    let has_tabs = store.backend.file_tabs.tabs.iter().any(|t| t.belongs_to_workspace(&ws_key));
     has_changes || has_tabs
 }
 
@@ -347,7 +342,7 @@ pub fn right_rail_view<S: 'static>(
     let ws_tabs: Vec<&FileTab> = cwd
         .map(|root| {
             let k = workspace_key(root);
-            store.backend.file_tabs.tabs.iter().filter(|t| workspace_key(t.cwd()) == k).collect()
+            store.backend.file_tabs.tabs.iter().filter(|t| t.belongs_to_workspace(&k)).collect()
         })
         .unwrap_or_default();
     let todos = &store.timeline_summary().todos;

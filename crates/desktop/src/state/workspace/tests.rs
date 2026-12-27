@@ -18,6 +18,13 @@ fn path_and_tab_helpers_match_expected_behavior() {
     tabs.open_changed_files("C:/repo", Some("src/a.rs".into()));
     assert_eq!(tabs.tabs.len(), 2);
     assert!(tabs.active_tab().is_some_and(FileTab::is_changes));
+    tabs.open_subagent("parent", "one".into(), "审查".into());
+    tabs.open_subagent("parent", "two".into(), "审查".into());
+    tabs.open_subagent("parent", "one".into(), "审查".into());
+    assert_eq!(tabs.tabs.len(), 4);
+    assert!(matches!(tabs.active_tab(), Some(FileTab::Subagent { agent_id, .. }) if agent_id == "one"));
+    tabs.close_subagents();
+    assert!(tabs.active_tab().is_some_and(FileTab::is_changes));
     assert!(tabs.close_workspace_changes(if cfg!(windows) { "c:\\repo" } else { "C:/repo" }));
     assert_eq!(tabs.tabs.len(), 1);
     assert!(tabs.active_tab().is_some_and(|t| !t.is_changes()));

@@ -16,6 +16,7 @@ pub enum ActivityIcon {
     AskUser,
     LocalSearch,
     ReadSkill,
+    Subagent,
     Todo,
     Mcp,
     Compaction,
@@ -169,6 +170,7 @@ pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running
         }
         ActivityIcon::AskUser => build_ask_user(w, color, running, time_sec),
         ActivityIcon::ReadSkill => build_read_skill(w, color, running, time_sec),
+        ActivityIcon::Subagent => build_subagent(w, color, running, time_sec),
         ActivityIcon::Todo => build_todo(w, color, running, time_sec),
         ActivityIcon::Mcp => build_mcp(w, color, running, time_sec),
         ActivityIcon::Compaction => build_compaction(w, color, running, time_sec),
@@ -469,6 +471,22 @@ fn build_read_skill(w: f32, color: Color, running: bool, time_sec: f32) -> Shape
     };
     s = draw_star(s, [19.0, 5.0], 3.0, 0.0);
     draw_star(s, [18.0, 17.0], 2.1, 0.38)
+}
+
+fn build_subagent(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
+    static HEAD: OnceLock<Path> = OnceLock::new();
+    let head = cached_path(&HEAD, "M9 3H12V6 M7 6H17Q21 6 21 10V17Q21 21 17 21H7Q3 21 3 17V10Q3 6 7 6Z");
+    let blink = if running {
+        (0.5 - 0.5 * (TAU * time_sec / 1.68).cos()).powi(10)
+    } else {
+        0.0
+    };
+    let half = (1.75 * (1.0 - blink)).max(0.08);
+    let mut shape = push_path(Shape::new(), head, w, color);
+    for x in [9.0, 15.0] {
+        shape = shape.segment([x, 13.5 - half], [x, 13.5 + half], w * 1.2, LineCap::Round, color);
+    }
+    shape
 }
 
 #[expect(clippy::cast_precision_loss, reason = "small loop indices fit exactly in f32")]

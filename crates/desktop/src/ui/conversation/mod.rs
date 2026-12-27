@@ -3,6 +3,7 @@ mod assistant;
 mod cards;
 pub(crate) mod question;
 mod rows;
+mod subagents;
 #[cfg(test)]
 mod tests;
 mod thinking;
@@ -298,7 +299,15 @@ impl ConversationUi {
             self.step_decode_clock += dt_f32;
             animating = true;
         }
-        if !rm && self.cached_has_running_activity {
+        if !rm
+            && (self.cached_has_running_activity
+                || store
+                    .backend
+                    .sync
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.subagents.iter().any(subagents::animates)))
+        {
             self.anim_time_sec = (self.anim_time_sec + dt_f32) % 600.0;
             animating = true;
         }
@@ -325,6 +334,7 @@ pub enum ConversationAction {
         key: String,
     },
     HoverCodeKey(Option<String>),
+    OpenSubagent(String),
     OpenDiagram {
         source: String,
     },
@@ -470,7 +480,8 @@ pub fn apply_conversation_action(
             let _ = apply_question_event(store, ui, event);
         }
         ConversationAction::Annotation(ann) => apply_annotations_action(store, annotations_ui, ann),
-        ConversationAction::OpenDiagram { .. }
+        ConversationAction::OpenSubagent(_)
+        | ConversationAction::OpenDiagram { .. }
         | ConversationAction::OpenImage { .. }
         | ConversationAction::ImageVisibilityChanged { .. }
         | ConversationAction::OpenExternalUrl { .. }
