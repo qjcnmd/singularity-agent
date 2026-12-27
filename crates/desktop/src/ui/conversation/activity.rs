@@ -3,161 +3,21 @@ use rune::{Color, Cursor, El, Shadow, TextStyle, Tx, col, el, row, text};
 use rune_kit::Markdown;
 
 use crate::icons;
-use crate::state::activity::{summarize_activity, tool_state};
-use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED, COMPACTION_RUNNING};
+use crate::state::activity::summarize_activity;
+use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED};
 use crate::state::timeline::{ActivityRow, ActivityRowItem, compaction_result_text};
-use crate::state::tool_catalog::{get_tool_spec, tool_argument, tool_step_summary};
-use crate::state::workspace::display_path;
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens};
 use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 
 use super::cards::{
-    activity_group_icon, expand_chevron, render_step_texts, step_visual_colors, tool_step_icon, txt,
-    typing_indicator,
+    activity_group_icon, expand_chevron, render_step_texts, step_visual_colors, txt, typing_indicator,
 };
-use super::tool_cards::{attached_images_view, read_line_range_suffix, tool_card_view};
+use super::tool_cards::{attached_images_view, tool_card_view};
 
-use super::thinking::{render_thinking_row, thinking_tail_preview};
+use super::thinking::render_thinking_row;
 use super::{ConvCb, ConvCtx, ConversationAction};
 
-pub(super) struct LiveHeaderMirror {
-    source_key: String,
-    pub(super) icon_el: El,
-    pub(super) title: String,
-    pub(super) preview: Option<String>,
-    ticker: Option<f32>,
-}
-
-fn latest_running_header_mirror<S: 'static>(
-    rows: &[ActivityRow],
-    icon_color: Color,
-    ctx: &ConvCtx<'_, S>,
-) -> Option<LiveHeaderMirror> {
-    let time_sec = ctx.ui.anim_time_sec;
-    let anim_running = !ctx.reduced_motion;
-    if let Some(row) = rows.last()
-        && let ActivityRowItem::Typing(Some(progress)) = &row.item
-    {
-        let spec = get_tool_spec(&progress.name);
-        let title = spec
-            .and_then(|s| s.title)
-            .map_or_else(|| "正在生成工具参数".to_owned(), |title| format!("准备{title}"));
-        return Some(LiveHeaderMirror {
-            source_key: row.key.clone(),
-            icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
-            title,
-            preview: Some(super::tool_cards::preparation_preview(
-                progress,
-                spec.is_some_and(|s| s.file_arg),
-                ctx,
-            )),
-            ticker: None,
-        });
-    }
-    let is_item_running = |h: &HistoryItem| -> bool {
-        match h {
-            HistoryItem::Thinking { status, .. } | HistoryItem::CompactionResult { status, .. } => {
-                *status == TurnStatus::Running
-            }
-            HistoryItem::Tool { name, status, args, result, .. } => {
-                tool_state(name, *status, args, result.as_ref(), ctx.tasks).0 == protocol::ToolStatus::Running
-            }
-            HistoryItem::Compaction { .. } | HistoryItem::Message { .. } => false,
-        }
-    };
-
-    let (source_key, target) = rows
-        .iter()
-        .rev()
-        .filter_map(|r| match &r.item {
-            ActivityRowItem::History(h) => Some((r.key.as_str(), h.as_ref())),
-            _ => None,
-        })
-        .find(|(_, h)| is_item_running(h))
-        .or_else(|| {
-            rows.iter().rev().find_map(|r| match &r.item {
-                ActivityRowItem::History(h) => Some((r.key.as_str(), h.as_ref())),
-                _ => None,
-            })
-        })?;
-
-    let step = match target {
-        HistoryItem::Thinking { text, .. } => LiveStep::Thinking(text),
-        HistoryItem::CompactionResult { .. } | HistoryItem::Compaction { .. } => LiveStep::Compaction,
-        HistoryItem::Tool { name, args, result, .. } => LiveStep::Tool(name, args, result.as_ref()),
-        HistoryItem::Message { .. } => return None,
-    };
-    Some(live_header(step, source_key, icon_color, ctx))
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum LiveStep<'a> {
-    Thinking(&'a str),
-    Compaction,
-    Tool(&'a str, &'a serde_json::Value, Option<&'a protocol::ToolResult>),
-}
-
-pub(super) fn live_header<S: 'static>(
-    step: LiveStep<'_>,
-    source_key: &str,
-    icon_color: Color,
-    ctx: &ConvCtx<'_, S>,
-) -> LiveHeaderMirror {
-    let time_sec = ctx.ui.anim_time_sec;
-    let anim_running = !ctx.reduced_motion;
-    match step {
-        LiveStep::Thinking(raw) => {
-            let trimmed = raw.trim();
-            let preview = (!trimmed.is_empty()).then(|| thinking_tail_preview(trimmed, 400));
-            LiveHeaderMirror {
-                source_key: source_key.to_owned(),
-                icon_el: render_activity_icon(
-                    ActivityIcon::Thinking,
-                    14.5,
-                    icon_color,
-                    anim_running,
-                    time_sec,
-                ),
-                title: "思考中".to_owned(),
-                preview,
-                ticker: Some(ctx.ui.thinking_flow.offset(source_key)),
-            }
-        }
-        LiveStep::Compaction => LiveHeaderMirror {
-            source_key: source_key.to_owned(),
-            icon_el: render_activity_icon(ActivityIcon::Compaction, 14.5, icon_color, anim_running, time_sec),
-            title: COMPACTION_RUNNING.to_owned(),
-            preview: None,
-            ticker: None,
-        },
-        LiveStep::Tool(name, args, result) => {
-            let spec = get_tool_spec(name);
-            let argument = tool_argument(name, args);
-            let file_path = spec
-                .is_some_and(|s| s.file_arg)
-                .then_some(argument.as_deref())
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let title = spec.and_then(|s| s.title).unwrap_or(name).to_owned();
-            let mut summary = file_path.map_or_else(
-                || tool_step_summary(name, args, argument.as_deref(), result),
-                |fp| display_path(fp, ctx.cwd, ctx.user_home),
-            );
-            if spec.is_some_and(|s| s.openable_file)
-                && let Some(range) = read_line_range_suffix(args, result)
-            {
-                summary.push_str(&range);
-            }
-            LiveHeaderMirror {
-                source_key: source_key.to_owned(),
-                icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
-                title,
-                preview: (!summary.is_empty()).then_some(summary),
-                ticker: None,
-            }
-        }
-    }
-}
+use super::live_step::latest_running_header_mirror;
 
 fn is_direct_image_read_tool(name: &str) -> bool {
     BuiltinToolName::from_name(name) == Some(BuiltinToolName::Read) || name == "view_image"
@@ -343,7 +203,7 @@ pub(super) fn render_activity_group<S: 'static>(
     let show_agents = !agents.is_empty() && body_rows.len() == rows.len();
     let (head_icon, head_label, rendered) = if show_agents {
         let active = agents.iter().any(|a| super::subagents::animates(a));
-        let title = format!("委派了 {} 个子代理", agents.len());
+        let title = format!("{}个子代理", agents.len());
         let r = render_step_texts(
             &title,
             None,

@@ -86,7 +86,8 @@ pub struct RightRailUi {
     pub last_todos_all_done: bool,
     todo_checks: Vec<Option<EnterAnim>>,
     pub copied_key: TimedFlag<String>,
-    pub subagents_folded: bool,
+    pub subagents_open: bool,
+    had_active_subagents: bool,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub time_sec: f32,
@@ -106,7 +107,8 @@ impl Default for RightRailUi {
             last_todos_all_done: false,
             todo_checks: Vec::new(),
             copied_key: TimedFlag::default(),
-            subagents_folded: false,
+            subagents_open: false,
+            had_active_subagents: false,
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             time_sec: 0.0,
@@ -151,6 +153,13 @@ impl RightRailUi {
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
         let mut active = false;
+        if let Some(session) = &store.backend.sync.session {
+            let running = session.subagents.iter().any(|agent| agent.state.is_active());
+            if running != self.had_active_subagents {
+                self.had_active_subagents = running;
+                self.subagents_open = running;
+            }
+        }
         if !self.is_visible() {
             self.todo_checks.clear();
             return active;
@@ -229,7 +238,8 @@ impl RightRailUi {
     }
 
     pub fn reset_for_session(&mut self) {
-        self.subagents_folded = false;
+        self.subagents_open = false;
+        self.had_active_subagents = false;
         self.todo_checks.clear();
         self.todo_auto_fold_at = None;
         self.last_todos_all_done = false;

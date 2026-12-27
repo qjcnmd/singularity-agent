@@ -1,6 +1,7 @@
 mod activity;
 mod assistant;
 mod cards;
+mod live_step;
 pub(crate) mod question;
 mod rows;
 pub(super) mod subagents;

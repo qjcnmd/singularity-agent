@@ -1,9 +1,9 @@
 use protocol::{SubagentActivity, SubagentState, VisibleSubagent};
 use rune::{Cursor, El, el, row};
 
-use super::activity::{LiveStep, live_header};
 use super::cards::typing_dots;
 use super::cards::{render_step_texts, running_shimmer_text_colored, step_visual_colors, txt};
+use super::live_step::{LiveStep, live_header};
 use super::{ConvCtx, ConversationAction};
 use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::AppStore;
@@ -66,6 +66,7 @@ pub(in crate::ui) fn identity_row(
     time: Option<f32>,
     size: f32,
     hovered: bool,
+    paths: Option<(&str, Option<&str>)>,
 ) -> El {
     let active = agent.state.is_active();
     let (_, base, gleam, _) =
@@ -82,7 +83,7 @@ pub(in crate::ui) fn identity_row(
         gleam,
         time.unwrap_or_default(),
     );
-    row()
+    let identity = row()
         .min_w(0.0)
         .min_h(28.0)
         .center_y()
@@ -91,7 +92,7 @@ pub(in crate::ui) fn identity_row(
         .role("button")
         .child(model_avatar(agent, 15.0, store, tokens))
         .child(
-            name.max_w(if agent.state == SubagentState::Completed {
+            name.max_w(if matches!(agent.state, SubagentState::Completed | SubagentState::Stopped) {
                 500.0
             } else {
                 240.0
@@ -99,50 +100,39 @@ pub(in crate::ui) fn identity_row(
             .min_w(0.0)
             .truncate()
             .help(agent.description.clone()),
-        )
-}
-
-pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S>) -> El {
-    let tokens = &ctx.theme.tokens;
+        );
     let running = animates(agent);
-    let key = format!("open-agent-{}", agent.agent_id);
-    let hovered = ctx.ui.hovered_step_key.as_ref() == Some(&key);
+    let key = &agent.agent_id;
+    let reduced_motion = time.is_none();
+    let now = time.unwrap_or_default();
     let (color, verb, gleam, arg) =
         step_visual_colors(running, agent.state == SubagentState::Failed, hovered, tokens);
     let step = match &agent.activity {
         Some(SubagentActivity::Tool { name, args }) => Some(LiveStep::Tool(name, args, None)),
-        Some(SubagentActivity::Thinking) => Some(LiveStep::Thinking("")),
+        Some(SubagentActivity::Thinking) => Some(LiveStep::Thinking("", None)),
         Some(SubagentActivity::Compacting) => Some(LiveStep::Compaction),
         _ => None,
     };
     let (icon, title, preview) = match agent.state {
         SubagentState::Running => {
             if let Some(step) = step {
-                let m = live_header(step, &key, color, ctx);
+                let m = live_header(step, key, color, time, paths);
                 (Some(m.icon_el), m.title, m.preview)
             } else if agent.activity == Some(SubagentActivity::Background) {
                 (
-                    Some(render_activity_icon(
-                        ActivityIcon::Command,
-                        14.5,
-                        color,
-                        !ctx.reduced_motion,
-                        ctx.ui.anim_time_sec,
-                    )),
+                    Some(render_activity_icon(ActivityIcon::Command, 14.5, color, !reduced_motion, now)),
                     "后台运行中".into(),
                     None,
                 )
             } else {
-                (Some(typing_dots(tokens, ctx.ui.anim_time_sec, ctx.reduced_motion)), String::new(), None)
+                (Some(typing_dots(tokens, now, reduced_motion)), String::new(), None)
             }
         }
         SubagentState::Waiting => (None, "等待回复".into(), None),
-        SubagentState::Completed => (None, String::new(), None),
-        SubagentState::Stopped => (None, "已停止".into(), None),
+        SubagentState::Completed | SubagentState::Stopped => (None, String::new(), None),
         SubagentState::Interrupted => (None, "已中断".into(), None),
         SubagentState::Failed => (None, "失败".into(), None),
     };
-    let size = tokens.block_font_size;
     let rendered = (!title.is_empty()).then(|| {
         render_step_texts(
             &title,
@@ -154,10 +144,20 @@ pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S
             gleam,
             arg,
             size,
-            ctx.ui.anim_time_sec,
-            ctx.reduced_motion,
+            now,
+            reduced_motion,
         )
     });
+    identity
+        .label(format!("{} {}", agent.description, title))
+        .children(icon.map(|ic| el().shrink_by(0.0).child(ic)))
+        .children(rendered.into_iter().flat_map(|r| std::iter::once(r.title_el).chain(r.preview_el)))
+}
+
+pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S>) -> El {
+    let tokens = &ctx.theme.tokens;
+    let key = format!("open-agent-{}", agent.agent_id);
+    let hovered = ctx.ui.hovered_step_key.as_ref() == Some(&key);
     let id = agent.agent_id.clone();
     let cb = std::rc::Rc::clone(ctx.cb);
     let hover = std::rc::Rc::clone(ctx.cb);
@@ -167,8 +167,9 @@ pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S
             ctx.store,
             tokens,
             (!ctx.reduced_motion).then_some(ctx.ui.anim_time_sec),
-            size,
+            tokens.block_font_size,
             hovered,
+            Some((ctx.cwd, ctx.user_home)),
         )
         .key(key.clone())
         .w_fit()
@@ -177,9 +178,6 @@ pub(super) fn agent_row<S: 'static>(agent: &VisibleSubagent, ctx: &ConvCtx<'_, S
         .on_hover_change(move |s: &mut S, over, _| {
             hover(s, ConversationAction::HoverStep { key: key.clone(), over });
         })
-        .label(format!("{} {}", agent.description, title))
-        .on_press(move |s: &mut S| cb(s, ConversationAction::OpenSubagent(id.clone())))
-        .children(icon.map(|ic| el().shrink_by(0.0).child(ic)))
-        .children(rendered.into_iter().flat_map(|r| std::iter::once(r.title_el).chain(r.preview_el))),
+        .on_press(move |s: &mut S| cb(s, ConversationAction::OpenSubagent(id.clone()))),
     )
 }

@@ -1,4 +1,4 @@
-use protocol::{SubagentState, VisibleSubagent};
+use protocol::VisibleSubagent;
 use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
 
 use super::{RightRailAction, RightRailUi, disclosure_toggle};
@@ -18,7 +18,7 @@ pub(super) fn section<S: 'static>(
     action: impl Fn(&mut S, RightRailAction) + Clone + 'static,
 ) -> El {
     let toggle = action.clone();
-    let open = !ui.subagents_folded;
+    let open = ui.subagents_open;
     let count = session.subagents.len();
     let head = row()
         .w_full()
@@ -68,20 +68,11 @@ fn agent_row<S: 'static>(
 ) -> El {
     let id = agent.agent_id.clone();
     let toggle = action.clone();
-    let status = match agent.state {
-        SubagentState::Waiting => Some(("等待回复", tokens.panel_warn)),
-        SubagentState::Failed => Some(("失败", tokens.danger_ink)),
-        SubagentState::Interrupted => Some(("已中断", tokens.panel_warn)),
-        SubagentState::Stopped => Some(("已停止", tokens.ink_faint)),
-        SubagentState::Running | SubagentState::Completed => None,
-    };
     let mut entry = row().key(format!("subagent-{}", agent.agent_id)).w_full().min_w(0.0).center_y().child(
-        identity_row(agent, store, tokens, time, 12.0, false)
+        identity_row(agent, store, tokens, time, 12.0, false, None)
             .grow(1.0)
             .px(4.0)
-            .label(agent.description.clone())
-            .on_press(move |s: &mut S| toggle(s, RightRailAction::OpenSubagent(id.clone())))
-            .children(status.map(|(label, color)| lbl(label, 12.0, 400.0, 16.0, color).shrink_by(0.0))),
+            .on_press(move |s: &mut S| toggle(s, RightRailAction::OpenSubagent(id.clone()))),
     );
     if agent.state.is_active() {
         let id = agent.agent_id.clone();

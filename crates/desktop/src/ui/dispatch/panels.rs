@@ -116,7 +116,7 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
             app.right_rail.todo_open = !app.right_rail.todo_open;
         }
         RightRailAction::ToggleSubagents => {
-            app.right_rail.subagents_folded = !app.right_rail.subagents_folded;
+            app.right_rail.subagents_open = !app.right_rail.subagents_open;
         }
         RightRailAction::OpenSubagent(id) => open_subagent_tab(app, id),
         RightRailAction::StopSubagent(id) => {
