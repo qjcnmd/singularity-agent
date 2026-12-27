@@ -285,6 +285,30 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
         assert_eq!(child_inbox.has_user_input(), resume);
         child_inbox.clear();
     }
+    c.shutdown().await.unwrap();
+    for (run, expected) in [
+        (RunResult::Failed("provider failed".into()), Ok(())),
+        (
+            RunResult::CleanupFailed("process still running".into()),
+            Err("[child] Failed: process still running".to_owned()),
+        ),
+    ] {
+        let cancel = CancellationToken::new();
+        group.lock().get_mut("child").unwrap().active = Some(Active {
+            turn_id: new_entry_id(),
+            inbox: child_inbox.clone(),
+            cancel: cancel.clone(),
+            stop_source: None,
+            last_message: None,
+        });
+        let (result, resumed) = tokio::join!(c.shutdown(), async {
+            cancel.cancelled().await;
+            group.finish_run("child", run, None)
+        });
+        assert!(!resumed);
+        assert_eq!(result, expected);
+    }
+    c.shutdown().await.unwrap();
     let reopened = SteeringInboxHandle::default();
     let restored = Collaboration::root(reopened.clone(), writer.clone(), || {});
     writer.with_sync(|session| restored.restore(session));

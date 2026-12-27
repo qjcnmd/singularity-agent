@@ -31,6 +31,7 @@ struct Group {
     session: SessionWriter,
     changed: Box<dyn Fn() + Send + Sync>,
     settled: tokio::sync::Notify,
+    shutdown_errors: Mutex<Vec<String>>,
 }
 
 struct Slot {
@@ -92,6 +93,7 @@ impl Collaboration {
                 changed: Box::new(changed),
                 slots: Mutex::default(),
                 settled: tokio::sync::Notify::new(),
+                shutdown_errors: Mutex::default(),
             })),
         }
     }
@@ -228,18 +230,23 @@ impl Collaboration {
         }
     }
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<(), String> {
+        let Some(group) = &self.group else { return Ok(()) };
         self.stop_all();
-        if let Some(group) = &self.group {
-            loop {
-                let done = group.settled.notified();
-                tokio::pin!(done);
-                done.as_mut().enable();
-                if !self.busy() {
-                    break;
-                }
-                done.await;
+        loop {
+            let done = group.settled.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if !self.busy() {
+                break;
             }
+            done.await;
+        }
+        let errors = std::mem::take(&mut *group.shutdown_errors.lock().expect("shutdown errors poisoned"));
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 }
@@ -318,10 +325,13 @@ impl Group {
                 slot.active.as_ref().is_some_and(|a| a.stop_source == Some(StopSource::User)),
             )
         };
+        let cleanup_failed = matches!(run, RunResult::CleanupFailed(_));
         let (state, error, text) = match run {
             RunResult::Background(answer) => (State::Running, None, format!("Completed: {answer}")),
             RunResult::Completed(answer) => (State::Completed, None, format!("Completed: {answer}")),
-            RunResult::Failed(error) => (State::Failed, Some(error.clone()), format!("Failed: {error}")),
+            RunResult::Failed(error) | RunResult::CleanupFailed(error) => {
+                (State::Failed, Some(error.clone()), format!("Failed: {error}"))
+            }
             RunResult::Stopped if stopped_by_user => (State::Stopped, None, "Stopped by the user.".into()),
             RunResult::Stopped => (State::Stopped, None, "Stopped".into()),
             RunResult::Interrupted => (
@@ -361,6 +371,12 @@ impl Group {
             }
             // A followup replaces a successful answer, but the parent must still learn about failures.
             let suppressed = active.stop_source == Some(StopSource::Shutdown);
+            if suppressed && cleanup_failed {
+                self.shutdown_errors
+                    .lock()
+                    .expect("shutdown errors poisoned")
+                    .push(format!("[{id}] {text}"));
+            }
             if suppressed || (followup && matches!(state, State::Completed | State::Running)) {
                 meta.pending.pop();
             } else {

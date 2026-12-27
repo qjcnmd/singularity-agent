@@ -599,8 +599,11 @@ impl SessionActor {
                 let tasks = Arc::clone(&self.resources.handles.bash_tasks);
                 let mailbox = self.mailbox.clone();
                 self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
-                    children.shutdown().await;
-                    let result = tasks.shutdown().await;
+                    let child_result = children.shutdown().await;
+                    let result = match (child_result, tasks.shutdown().await) {
+                        (Err(child), Err(parent)) => Err(format!("{child}; {parent}")),
+                        (children, parent) => children.and(parent),
+                    };
                     let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
                         if let Some(state) = actor.lifecycle.shutdown_state_mut() {
                             state.background = BackgroundShutdown::Finished(result);

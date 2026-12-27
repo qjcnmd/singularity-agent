@@ -18,6 +18,7 @@ pub(super) enum RunResult {
     Completed(String),
     Background(String),
     Failed(String),
+    CleanupFailed(String),
     Stopped,
     Interrupted,
 }
@@ -132,7 +133,11 @@ pub(super) async fn run(
     if !matches!(outcome, Ok(Ok((_, Some(_))))) {
         if let Err(error) = tasks.shutdown().await {
             tracing::warn!(%error, "subagent background cleanup failed");
-            return Ok((RunResult::Failed(error), None));
+            return Ok((RunResult::CleanupFailed(error), None));
+        }
+        // A monitor may have removed its entry before shutdown took its snapshot.
+        if let Some(error) = tasks.cleanup_error() {
+            return Ok((RunResult::CleanupFailed(error), None));
         }
         if let Some(error) = tasks.completion_error() {
             return Ok((RunResult::Failed(error), None));

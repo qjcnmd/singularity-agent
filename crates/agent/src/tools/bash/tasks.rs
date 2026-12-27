@@ -52,8 +52,10 @@ impl BackgroundEntryGuard {
             let mut table = self.manager.lock_table();
             *entry.task.lock().expect("bash task lock") = task.clone();
             table.recorded.insert(self.task_id.clone(), task);
-            if let Err(error) = &completion {
-                table.completion_error.get_or_insert_with(|| error.message().to_owned());
+            if let Err(error) = &completion
+                && (table.completion_error.is_none() || matches!(error, CompletionError::Cleanup(_)))
+            {
+                table.completion_error = Some(error.clone());
             }
         }
         if let Some(task_id) = completed_task_id {
@@ -75,7 +77,7 @@ impl Drop for BackgroundEntryGuard {
         };
         let message = "后台任务监控异常中断".to_owned();
         let failed_task = self.manager.table.lock().ok().and_then(|mut table| {
-            table.completion_error.get_or_insert_with(|| message.clone());
+            table.completion_error = Some(CompletionError::Cleanup(message.clone()));
             let entry = table.entries.remove(&self.task_id);
             let task = table.recorded.get_mut(&self.task_id)?;
             if task.state.is_running() {
@@ -95,6 +97,7 @@ impl Drop for BackgroundEntryGuard {
     }
 }
 
+#[derive(Clone)]
 enum CompletionError {
     Cleanup(String),
     Store(String),
@@ -112,7 +115,7 @@ struct BashTaskTable {
     entries: BTreeMap<String, Arc<Entry>>,
     recorded: BTreeMap<String, BackgroundTask>,
     // A child can finish after a monitor or storage failure but before the UI callback.
-    completion_error: Option<String>,
+    completion_error: Option<CompletionError>,
 }
 
 pub struct BashTasks {
@@ -305,7 +308,14 @@ impl BashTasks {
     }
 
     pub(crate) fn completion_error(&self) -> Option<String> {
-        self.lock_table().completion_error.clone()
+        self.lock_table().completion_error.as_ref().map(|error| error.message().to_owned())
+    }
+
+    pub(crate) fn cleanup_error(&self) -> Option<String> {
+        match self.lock_table().completion_error.as_ref() {
+            Some(CompletionError::Cleanup(message)) => Some(message.clone()),
+            _ => None,
+        }
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
