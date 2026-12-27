@@ -163,6 +163,7 @@ pub(crate) fn tool_result_message(
         spill_path: execution.spill_path().map(str::to_owned),
         bash_status: execution.bash_status(),
         task_header: execution.task_header().map(str::to_owned),
+        mcp_read_only: execution.mcp_read_only,
     };
     let display = (!record.is_empty()).then_some(MessageDisplay::Tool(record));
     let message = Message::ToolResult {
@@ -192,6 +193,7 @@ pub fn public_tool_result(
         _ => (message.content_text(), None, None, None, None, None),
     };
     Some(protocol::ToolResult {
+        mcp_read_only: matches!(display, Some(MessageDisplay::Tool(record)) if record.mcp_read_only),
         output,
         background_task_id,
         images: message.images().cloned().collect(),

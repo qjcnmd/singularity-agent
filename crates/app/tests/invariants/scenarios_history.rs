@@ -50,7 +50,6 @@ async fn git_diff_and_rewind_invariants() {
     run_git(&env.workspace, &["config", "diff.relative", "true"]);
 
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "NON_GIT_OK", 40, 0, 10, "end_turn")));
-    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN_1_BASELINE", 60, 0, 15, "end_turn")));
     server.enqueue(ScriptedResponse::sse(messages_tools_sse(
         None,
         vec![
@@ -59,13 +58,21 @@ async fn git_diff_and_rewind_invariants() {
             ("w_extra", "write", json!({ "path": "extra.txt", "content": "extra\n" })),
             ("w_noop", "write", json!({ "path": "tracked.txt", "content": "v2\n" })),
         ],
-        80,
+        60,
         30,
+        "tool_use",
+    )));
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN_1_MUTATED", 80, 0, 15, "end_turn")));
+    server.enqueue(ScriptedResponse::sse(messages_tools_sse(
+        None,
+        vec![("r_after", "read", json!({ "path": "tracked.txt" }))],
+        90,
+        10,
         "tool_use",
     )));
     server.enqueue(ScriptedResponse::sse(messages_text_sse(
         None,
-        "TURN_2_MUTATED 压缩报错 \"quoted\"",
+        "TURN_2_REVIEW 压缩报错 \"quoted\"",
         100,
         0,
         15,
@@ -83,14 +90,16 @@ async fn git_diff_and_rewind_invariants() {
     let plain_changed = client.rpc_ok("session.changedFiles", json!({ "workspaceRoot": plain_ws })).await;
     assert_eq!(plain_changed.as_array().map(Vec::len), Some(0));
 
-    let s_git = client.start_session(&ws, "local", "demo", None, "baseline turn", vec![], vec![]).await;
+    let s_git = client
+        .start_session(&ws, "local", "demo", None, "mutate tracked files", vec![], vec![])
+        .await;
     client.wait_settled(&s_git).await;
 
     client
         .rpc_ok(
             "session.submit",
             json!({
-                "sessionId": s_git, "text": "mutate tracked files",
+                "sessionId": s_git, "text": "review tracked files",
                 "images": [{"name": "old-branch.png", "dataUrl": TINY_PNG_DATA_URL}]
             }),
         )
@@ -105,7 +114,18 @@ async fn git_diff_and_rewind_invariants() {
     let turns = before_rewind.pointer("/history/turns").and_then(Value::as_array).expect("turns");
     assert_eq!(turns.len(), 2);
     let turn2_items = turns[1].get("items").and_then(Value::as_array).expect("turn 2 items");
-    let created_flags: Vec<(&str, Option<bool>)> = turn2_items
+    let turn1_items = turns[0].get("items").and_then(Value::as_array).expect("turn 1 items");
+    let blocked = client
+        .rpc_err(
+            "session.rewind",
+            json!({
+                "sessionId": s_git, "messageId": turn1_items[0]["id"], "text": "skip writing"
+            }),
+        )
+        .await;
+    assert!(blocked.contains("无法编辑"), "{blocked}");
+    assert_eq!(client.read_session(&s_git).await["history"]["turns"], before_rewind["history"]["turns"]);
+    let created_flags: Vec<(&str, Option<bool>)> = turn1_items
         .iter()
         .filter(|item| {
             item.get("type").and_then(Value::as_str) == Some("tool")
@@ -303,7 +323,7 @@ async fn git_diff_and_rewind_invariants() {
         TINY_PNG_DATA_URL
     );
     assert!(after_edit.to_string().contains("TURN_2_EDITED_OK"));
-    assert!(!after_edit.to_string().contains("TURN_2_MUTATED"));
+    assert!(!after_edit.to_string().contains("TURN_2_REVIEW"));
     assert_eq!(after_edit.pointer("/history/summary/title").and_then(Value::as_str), Some("Keep Title"));
     assert_eq!(std::fs::read_to_string(&tracked).expect("read tracked after rewind"), "v2\n");
     assert!(extra.exists(), "rewind must leave extra.txt untouched");
@@ -370,7 +390,7 @@ async fn git_diff_and_rewind_invariants() {
     let original = restarted
         .rpc_ok("session.switchBranch", json!({"sessionId": s_git, "entryId": ids[0]}))
         .await;
-    assert!(original["history"].to_string().contains("TURN_2_MUTATED"));
+    assert!(original["history"].to_string().contains("TURN_2_REVIEW"));
     assert!(!original["history"].to_string().contains("TURN_2_EDITED_OK"));
     let original_hits = restarted
         .rpc_ok("session.search", json!({"query": "压缩报错", "workspaceRoot": ws}))

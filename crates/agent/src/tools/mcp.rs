@@ -356,6 +356,7 @@ pub(super) async fn execute(
                 }
             }
         }
+        execution.mcp_read_only = tool.read_only;
         execution
     })
     .await

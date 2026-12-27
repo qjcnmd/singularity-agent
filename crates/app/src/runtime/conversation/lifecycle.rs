@@ -178,7 +178,16 @@ impl SessionActor {
         keep_image_ids: Vec<String>,
         reply: oneshot::Sender<Result<Box<protocol::SessionReadResult>, ConversationError>>,
     ) {
-        if let Err(error) = self.check_branch_idle("编辑") {
+        if let Err(error) = self.check_branch_idle("编辑").and_then(|()| {
+            let history = self.view.snapshot_history()?;
+            if protocol::editable_message_ids(&history.turns)
+                .any(|id| agent::session::is_streaming_item_of(id, &message_id))
+            {
+                Ok(())
+            } else {
+                Err(ConversationError::Message("无法编辑该消息，编辑不能撤销后续操作。".into()))
+            }
+        }) {
             let _ = reply.send(Err(error));
             return;
         }

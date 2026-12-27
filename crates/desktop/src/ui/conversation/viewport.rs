@@ -165,6 +165,7 @@ fn context<'a, S: 'static>(
     let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
     let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
     let can_edit = session.runtime.phase == SessionPhase::Idle
+        && !session.subagents.iter().any(|agent| agent.state.is_active())
         && !tasks.iter().any(|t| matches!(t.state, BackgroundTaskState::Running));
     ConvCtx {
         store,

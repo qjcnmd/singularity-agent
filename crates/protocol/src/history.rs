@@ -58,6 +58,8 @@ pub struct DiffStats {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
+    #[serde(skip)]
+    pub mcp_read_only: bool,
     pub output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_task_id: Option<String>,
@@ -146,6 +148,40 @@ pub enum HistoryItem {
 }
 
 impl HistoryItem {
+    fn blocks_message_edit(&self) -> bool {
+        use crate::BuiltinToolName as Tool;
+        let Self::Tool { name, args, result, .. } = self else {
+            return false;
+        };
+        match Tool::from_name(name) {
+            Some(
+                Tool::Read
+                | Tool::Grep
+                | Tool::Glob
+                | Tool::Todo
+                | Tool::AskUserQuestion
+                | Tool::Skill
+                | Tool::WebSearch
+                | Tool::WebFetch
+                | Tool::McpSchema
+                | Tool::WaitAgent,
+            ) => false,
+            Some(Tool::Bash) => {
+                !matches!(args.get("task_action").and_then(Value::as_str), Some("list" | "output"))
+            }
+            Some(Tool::McpCall) => !result.as_ref().is_some_and(|r| r.mcp_read_only),
+            Some(
+                Tool::Edit
+                | Tool::Write
+                | Tool::CodeExec
+                | Tool::Subagent
+                | Tool::SendMessage
+                | Tool::StopAgent,
+            )
+            | None => true,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Message { id, .. }
@@ -178,6 +214,19 @@ pub struct ThreadTurn {
     pub items: Vec<HistoryItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<SessionModelUsage>,
+}
+
+// Rewinding changes only the transcript. Stop at the last action it cannot undo.
+pub fn editable_message_ids(turns: &[std::sync::Arc<ThreadTurn>]) -> impl Iterator<Item = &str> {
+    turns
+        .iter()
+        .rev()
+        .flat_map(|turn| turn.items.iter().rev())
+        .take_while(|item| !item.blocks_message_edit())
+        .filter_map(|item| match item {
+            HistoryItem::Message { role: HistoryMessageRole::User, id, .. } => Some(id.as_str()),
+            _ => None,
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

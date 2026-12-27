@@ -80,6 +80,7 @@ pub fn tool_display(
             read_source: None,
             file_created: None,
             diff_stats: None,
+            mcp_read_only: false,
             is_error: live_status == ToolStatus::Failed,
             duration_ms,
         }),

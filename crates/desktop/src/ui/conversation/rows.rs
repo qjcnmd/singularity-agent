@@ -197,9 +197,8 @@ pub(super) fn render_user_message<S: 'static>(
         return el();
     };
     let (status, branch, at) = (*status, branch.as_ref(), at.as_deref());
-    let (session_id, can_edit, tokens, ui, annotations_ui, session_images, cb, inline_lens) = (
+    let (session_id, tokens, ui, annotations_ui, session_images, cb, inline_lens) = (
         ctx.session_id,
-        ctx.can_edit,
         &ctx.theme.tokens,
         ctx.ui,
         ctx.annotations_ui,
@@ -219,7 +218,15 @@ pub(super) fn render_user_message<S: 'static>(
         || !images.is_empty()
         || !files.is_empty()
         || status == TurnStatus::Failed;
-    let is_editing = can_edit && ui.editing_message_id.as_deref() == Some(message_id);
+    let show_meta = ui.hovered_user_msg.as_deref() == Some(message_id) || branch.is_some_and(|b| b.total > 1);
+    let editing = ui.editing_message_id.as_deref() == Some(message_id);
+    let can_edit =
+        ctx.can_edit
+            && (show_meta || editing)
+            && ctx.store.backend.sync.session.as_ref().is_some_and(|session| {
+                protocol::editable_message_ids(&session.facts).any(|id| id == message_id)
+            });
+    let is_editing = can_edit && editing;
     let mut stack = col().w_full().gap(4.0).pt(if is_first { 0.0 } else { 14.0 });
 
     let cb_ann = std::rc::Rc::clone(cb);
@@ -403,8 +410,6 @@ pub(super) fn render_user_message<S: 'static>(
     }
 
     if !is_editing {
-        let show_meta =
-            ui.hovered_user_msg.as_deref() == Some(message_id) || branch.is_some_and(|b| b.total > 1);
         let meta_row = row().w_full().h(20.0).pr(2.0).center_y();
         let meta_row = if show_meta {
             let mut meta = row().gap(4.0).center_y();
@@ -424,7 +429,9 @@ pub(super) fn render_user_message<S: 'static>(
                     &on_copied,
                 ));
             }
-            if can_edit && let Some(br) = branch.filter(|b| b.total > 1) {
+            if ctx.can_edit
+                && let Some(br) = branch.filter(|b| b.total > 1)
+            {
                 meta = meta.child(render_branch_switcher(br, session_id, tokens, cb));
             }
             if can_edit {
