@@ -511,7 +511,18 @@ fn skill_and_file_input_candidate_filtering_and_tokenizer() {
         name: "wf-qa".into(),
         path: ".agents/skills/wf-qa/SKILL.md".into(),
     }];
-    let segs = tokenize_skill_message("运行 /wf-qa 和 `/wf-qa`", &skills);
+    let text = "运行 /wf-qa 和 `/wf-qa`\r\n~~~\n/wf-qa\n~~~\n`x`/wf-qa\u{3000}/wf-qa";
+    let segs = tokenize_skill_message(text, &skills);
+    let highlighted: Vec<_> = segs
+        .iter()
+        .filter_map(|segment| match segment {
+            SkillTextSegment::Skill { start, end, .. } => Some(*start..*end),
+            SkillTextSegment::Text { .. } => None,
+        })
+        .collect();
+    let first = "运行 ".len();
+    let len = "/wf-qa".len();
+    assert_eq!(highlighted, [first..first + len, text.len() - len..text.len()]);
     assert!(segs.iter().any(|s| matches!(s, SkillTextSegment::Skill { text, .. } if text == "/wf-qa")));
     assert!(
         segs.iter()
