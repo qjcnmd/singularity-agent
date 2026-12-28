@@ -121,9 +121,9 @@ impl BackendClient {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let parsed: Value = serde_json::from_str(&line).expect("valid JSON line from backend");
+                let mut parsed: Value = serde_json::from_str(&line).expect("valid JSON line from backend");
                 if let Some(id) = parsed.get("id").and_then(Value::as_u64) {
-                    let response = parsed.get("response").cloned().unwrap_or(Value::Null);
+                    let response = parsed["response"].take();
                     if let Some(tx) = pending_reader.lock().expect("pending lock").remove(&id) {
                         let _ = tx.send(response);
                     }
@@ -215,14 +215,14 @@ impl BackendClient {
     }
 
     pub(crate) async fn rpc_ok(&mut self, method: &str, params: Value) -> Value {
-        let response = self.rpc_raw(method, params).await;
+        let mut response = self.rpc_raw(method, params).await;
         assert_eq!(
             response.get("type").and_then(Value::as_str),
             Some("success"),
             "RPC {method} failed: {response};\n{}",
             self.diagnostics()
         );
-        response.get("result").cloned().unwrap_or(Value::Null)
+        response["result"].take()
     }
 
     pub(crate) async fn rpc_err(&mut self, method: &str, params: Value) -> String {
@@ -243,7 +243,7 @@ impl BackendClient {
         while let Ok(frame) = self.events_rx.try_recv() {
             self.buffered_events.push(frame);
         }
-        std::mem::take(&mut self.buffered_events)
+        self.take_buffered_events()
     }
 
     pub(crate) async fn wait_event(
@@ -266,11 +266,11 @@ impl BackendClient {
                 .unwrap_or_else(|| {
                     panic!("backend event stream ended unexpectedly;\n{}", self.diagnostics())
                 });
-            let matched = pred(&frame);
-            self.buffered_events.push(frame.clone());
-            if matched {
+            if pred(&frame) {
+                self.buffered_events.push(frame.clone());
                 return frame;
             }
+            self.buffered_events.push(frame);
         }
     }
 
@@ -291,44 +291,26 @@ impl BackendClient {
         assert!(status.success(), "backend exited with {status};\n{}", self.diagnostics());
     }
 
-    #[expect(clippy::too_many_arguments, reason = "test harness RPC builder helper")]
-    pub(crate) async fn setup_workspace_and_provider(
-        &mut self,
-        workspace: &str,
-        provider_id: &str,
-        protocol: &str,
-        base_url: &str,
-        model_id: &str,
-        max_context_tokens: u32,
-        max_output_tokens: u32,
-    ) -> String {
-        let added = self.rpc_ok("workspace.add", json!({ "root": workspace })).await;
-        let canonical = added.get("root").and_then(Value::as_str).expect("workspace.add root").to_string();
-        self.rpc_ok(
-            "model.saveProvider",
-            json!({
-                "provider": provider_config_json(
-                    provider_id,
-                    protocol,
-                    provider_id,
-                    base_url,
-                    model_id,
-                    max_context_tokens,
-                    max_output_tokens,
-                ),
-                "apiKey": "test-secret-key"
-            }),
-        )
-        .await;
-        canonical
+    pub(crate) async fn setup_local(&mut self, workspace: &str, base_url: &str) {
+        let provider = provider_config_json("local", "messages", "local", base_url, "demo", 64_000, 4096);
+        self.setup_workspace(workspace, &provider).await;
     }
 
-    #[expect(clippy::too_many_arguments, reason = "test harness RPC builder helper")]
+    pub(crate) async fn setup_workspace(&mut self, workspace: &str, provider: &Value) {
+        let added = self.rpc_ok("workspace.add", json!({ "root": workspace })).await;
+        added.get("root").and_then(Value::as_str).expect("workspace.add root");
+        self.rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": "test-secret-key" }))
+            .await;
+    }
+
+    pub(crate) async fn start_local(&mut self, workspace: &str, text: &str) -> String {
+        self.start_session(workspace, ("local", "demo"), None, text, vec![], vec![]).await
+    }
+
     pub(crate) async fn start_session(
         &mut self,
         workspace: &str,
-        provider: &str,
-        model: &str,
+        (provider, model): (&str, &str),
         reasoning: Option<&str>,
         text: &str,
         images: Vec<Value>,
@@ -378,21 +360,32 @@ impl BackendClient {
             .to_owned()
     }
 
-    pub(crate) async fn register_test_mcp(&mut self, workspace: &str, script_path: &std::path::Path) {
+    pub(crate) async fn register_test_mcp(&mut self, workspace: &str, script_path: &Path) {
+        self.register_node_mcp(workspace, "probe", &script_path.to_string_lossy(), json!({}))
+            .await;
+    }
+
+    pub(crate) async fn register_node_mcp(
+        &mut self,
+        workspace: &str,
+        server_id: &str,
+        script: &str,
+        env: Value,
+    ) {
         self.rpc_ok(
             "mcp.save",
             json!({
                 "workspaceRoot": workspace,
                 "server": {
-                    "serverId": "probe",
+                    "serverId": server_id,
                     "startupTimeoutSec": 20,
                     "toolTimeoutSec": 20,
                     "transport": {
                         "type": "stdio",
                         "command": "node",
-                        "args": [script_path.to_string_lossy()],
+                        "args": [script],
                         "cwd": workspace,
-                        "env": {}
+                        "env": env
                     }
                 }
             }),

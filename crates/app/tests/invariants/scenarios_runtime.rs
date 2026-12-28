@@ -46,9 +46,7 @@ async fn mcp_lazy_loading_and_module_gating() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "gated completed", 100, 0, 20, "end_turn")));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
     client.register_test_mcp(&ws, &mcp_script).await;
     client
         .rpc_ok(
@@ -57,9 +55,7 @@ async fn mcp_lazy_loading_and_module_gating() {
         )
         .await;
 
-    let s1 = client
-        .start_session(&ws, "local", "demo", None, "inspect and call mcp", vec![], vec![])
-        .await;
+    let s1 = client.start_local(&ws, "inspect and call mcp").await;
     client.wait_settled(&s1).await;
 
     let reqs = server.model_requests();
@@ -88,8 +84,7 @@ async fn mcp_lazy_loading_and_module_gating() {
     let s2 = client
         .start_session(
             &ws,
-            "local",
-            "demo",
+            ("local", "demo"),
             None,
             "run without mcp and skills; ignore `/demo-skill` in code; load /demo-skill",
             vec![],
@@ -253,14 +248,10 @@ async fn tool_scheduling_question_barrier_and_queued_input() {
     )));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
     client.register_test_mcp(&ws, &mcp_script).await;
 
-    let session_id = client
-        .start_session(&ws, "local", "demo", None, "start parallel + question", vec![], vec![])
-        .await;
+    let session_id = client.start_local(&ws, "start parallel + question").await;
 
     let question_frame = client
         .wait_event(DEFAULT_TIMEOUT, |frame| {
@@ -407,11 +398,9 @@ async fn background_bash_resume_and_cleanup() {
     )));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
 
-    let session_id = client.start_session(&ws, "local", "demo", None, "run bg task", vec![], vec![]).await;
+    let session_id = client.start_local(&ws, "run bg task").await;
 
     client.wait_settled(&session_id).await;
     let reqs_after_yield = server.model_requests();
@@ -538,16 +527,12 @@ async fn web_tools_http_boundary_invariants() {
     )));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &model_server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &model_server.base_url).await;
     client
         .rpc_ok("model.saveWebSearch", json!({ "baseUrl": web_server.origin_url(), "apiKey": web_secret }))
         .await;
 
-    let session_id = client
-        .start_session(&ws, "local", "demo", None, "exercise web search and fetch", vec![], vec![])
-        .await;
+    let session_id = client.start_local(&ws, "exercise web search and fetch").await;
     let settled = client.wait_settled(&session_id).await;
     assert_eq!(settled.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
 
@@ -627,21 +612,19 @@ async fn mcp_remove_live_connection_invariants() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "POST_REMOVE_OK", 100, 0, 20, "end_turn")));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
     for (id, exit_file) in [("probe", &probe_exit), ("keep", &keep_exit)] {
-        let cfg = json!({
-            "serverId": id, "startupTimeoutSec": 20, "toolTimeoutSec": 20,
-            "transport": {
-                "type": "stdio", "command": "node", "args": [mcp_script.to_string_lossy()],
-                "cwd": ws, "env": { "TEST_MCP_EXIT_FILE": exit_file.to_string_lossy() }
-            }
-        });
-        client.rpc_ok("mcp.save", json!({ "workspaceRoot": ws, "server": cfg })).await;
+        client
+            .register_node_mcp(
+                &ws,
+                id,
+                &mcp_script.to_string_lossy(),
+                json!({ "TEST_MCP_EXIT_FILE": exit_file.to_string_lossy() }),
+            )
+            .await;
     }
 
-    let s1 = client.start_session(&ws, "local", "demo", None, "connect mcp", vec![], vec![]).await;
+    let s1 = client.start_local(&ws, "connect mcp").await;
     assert_eq!(
         client.wait_settled(&s1).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
@@ -681,7 +664,7 @@ async fn mcp_remove_live_connection_invariants() {
     assert!(disk.pointer("/mcpServers/probe").is_none());
     assert!(disk.pointer("/mcpServers/keep").is_some());
 
-    let s2 = client.start_session(&ws, "local", "demo", None, "post remove", vec![], vec![]).await;
+    let s2 = client.start_local(&ws, "post remove").await;
     assert_eq!(
         client.wait_settled(&s2).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
@@ -802,14 +785,11 @@ async fn disabled_instruction_modules_tolerate_corrupt_agents_md_in_session() {
         "end_turn",
     )));
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
     let sid = client
         .start_session(
             &ws,
-            "local",
-            "demo",
+            ("local", "demo"),
             None,
             "corrupt AGENTS.md is disabled",
             vec![],

@@ -87,13 +87,9 @@ async fn stream_fault_recovery_and_truncation_invariants() {
     }
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
 
-    let session_id = client
-        .start_session(&ws, "local", "demo", None, "trigger transient retry", vec![], vec![])
-        .await;
+    let session_id = client.start_local(&ws, "trigger transient retry").await;
     let settled1 = client.wait_settled(&session_id).await;
     assert_eq!(settled1.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
     let events1 = client.drain_events();
@@ -166,16 +162,14 @@ async fn abort_delete_persistence_and_focus_invariants() {
     let ws = env.workspace_str();
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
 
     let abort_gate = Arc::new(Notify::new());
     server.enqueue(ScriptedResponse::sse_gated(
         messages_text_sse(None, "partial before abort", 50, 0, 10, "end_turn"),
         Arc::clone(&abort_gate),
     ));
-    let s_abort = client.start_session(&ws, "local", "demo", None, "will abort", vec![], vec![]).await;
+    let s_abort = client.start_local(&ws, "will abort").await;
     server.wait_for_request_count(1).await;
     let busy_remove_err = client.rpc_err("workspace.remove", json!({ "workspaceRoot": ws })).await;
     assert!(!busy_remove_err.is_empty(), "workspace.remove must reject while a session is running");
@@ -275,8 +269,7 @@ async fn abort_delete_persistence_and_focus_invariants() {
     let s_del = client
         .start_session(
             &ws,
-            "local",
-            "demo",
+            ("local", "demo"),
             None,
             "will delete while running",
             vec![json!({ "name": "del.png", "dataUrl": TINY_PNG_DATA_URL })],
@@ -298,9 +291,7 @@ async fn abort_delete_persistence_and_focus_invariants() {
         Arc::clone(&focus_gate),
     ));
     let expected_focus_reqs = server.model_requests().len() + 1;
-    let s_unfocused = client
-        .start_session(&ws, "local", "demo", None, "check focus filter", vec![], vec![])
-        .await;
+    let s_unfocused = client.start_local(&ws, "check focus filter").await;
     client.rpc_ok("session.focus", json!({ "sessionId": s_abort })).await;
     let _ = client.drain_events();
     server.wait_for_request_count(expected_focus_reqs).await;
@@ -379,13 +370,9 @@ async fn session_cache_lru_eviction_invariants() {
     });
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
 
-    let busy_id = client
-        .start_session(&ws, "local", "demo", None, "BUSY_SESSION_PROMPT", vec![], vec![])
-        .await;
+    let busy_id = client.start_local(&ws, "BUSY_SESSION_PROMPT").await;
     server.wait_for_request_count(1).await;
 
     const MAX_CACHE_PROBE: usize = 64;
@@ -403,7 +390,7 @@ async fn session_cache_lru_eviction_invariants() {
             );
         }
         let prompt = format!("IDLE_SESSION_PROMPT_{idx}");
-        let id = client.start_session(&ws, "local", "demo", None, &prompt, vec![], vec![]).await;
+        let id = client.start_local(&ws, &prompt).await;
         let settled = client.wait_settled(&id).await;
         assert_eq!(settled.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
         let _ = client.drain_events();
@@ -512,11 +499,9 @@ async fn failed_session_cache_cap_invariants() {
     let server = MockModelServer::start().await;
     let ws = env.workspace_str();
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64_000, 4_096)
-        .await;
     let provider =
         provider_config_json("local", "messages", "local", &server.base_url, "demo", 64_000, 4_096);
+    client.setup_workspace(&ws, &provider).await;
 
     let mut session_ids = Vec::new();
     for index in 0..17 {
@@ -597,22 +582,20 @@ async fn workspace_remove_reclaims_cached_mcp_child_invariants() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "CACHED_MCP_OK", 140, 0, 20, "end_turn")));
 
     let mut client = BackendClient::spawn(&env.home).await;
+    client.setup_local(&ws, &server.base_url).await;
     client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
-    let cfg = json!({
-        "serverId": "cached", "startupTimeoutSec": 20, "toolTimeoutSec": 20,
-        "transport": {
-            "type": "stdio", "command": "node", "args": [mcp_script.to_string_lossy()],
-            "cwd": ws, "env": {
+        .register_node_mcp(
+            &ws,
+            "cached",
+            &mcp_script.to_string_lossy(),
+            json!({
                 "TEST_MCP_EXIT_FILE": exit_file.to_string_lossy(),
                 "TEST_MCP_EXIT_DELAY_MS": "400"
-            }
-        }
-    });
-    client.rpc_ok("mcp.save", json!({ "workspaceRoot": ws, "server": cfg })).await;
+            }),
+        )
+        .await;
 
-    let session_id = client.start_session(&ws, "local", "demo", None, "cache mcp", vec![], vec![]).await;
+    let session_id = client.start_local(&ws, "cache mcp").await;
     assert_eq!(
         client.wait_settled(&session_id).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
@@ -658,11 +641,9 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "MCP2_OK", 130, 0, 15, "end_turn")));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
 
-    let sid = client.start_session(&ws, "local", "demo", None, "turn 1", vec![], vec![]).await;
+    let sid = client.start_local(&ws, "turn 1").await;
     assert_eq!(
         client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
@@ -770,17 +751,17 @@ async fn hot_session_instructions_save_and_mcp_reconnect_invariants() {
         "hot session must pick up saved AGENTS.md on the very next turn"
     );
 
-    let cfg = json!({
-        "serverId": "probe", "startupTimeoutSec": 20, "toolTimeoutSec": 20,
-        "transport": {
-            "type": "stdio", "command": "node", "args": [mcp_script.to_string_lossy()],
-            "cwd": ws, "env": {
+    client
+        .register_node_mcp(
+            &ws,
+            "probe",
+            &mcp_script.to_string_lossy(),
+            json!({
                 "TEST_MCP_EXIT_FILE": exit_file.to_string_lossy(),
                 "TEST_MCP_EXIT_DELAY_MS": "200"
-            }
-        }
-    });
-    client.rpc_ok("mcp.save", json!({ "workspaceRoot": ws, "server": cfg })).await;
+            }),
+        )
+        .await;
     client.submit(&sid, "use mcp 1").await;
     assert_eq!(
         client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
