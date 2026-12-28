@@ -288,6 +288,7 @@ impl McpFormState {
 
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
+    HoverIcon(String, bool),
     Close,
     SelectSection(SettingsSection),
     SetTheme(ThemeMode),
@@ -355,6 +356,8 @@ pub struct InstructionDraft {
     reason = "flat independent UI/persisted flags; nesting adds indirection"
 )]
 pub struct SettingsUi {
+    pub hovered_icon: Option<String>,
+    pub icon_motion: EnterAnim,
     pub active_section: SettingsSection,
     pub font_size_edit: TextEdit,
     pub last_synced_font_size: f32,
@@ -425,12 +428,33 @@ impl Default for SettingsUi {
             instructions_error: None,
             skill_detail_enter: EnterAnim::settled(DUR_SMOOTH),
             instructions_enter: EnterAnim::settled(DUR_FADE),
+            hovered_icon: None,
+            icon_motion: EnterAnim::settled(0.85),
             sub_dialog_enter: EnterAnim::settled(DUR_SPRING),
         }
     }
 }
 
 impl SettingsUi {
+    fn icon_row<S: 'static>(
+        &self,
+        row: El,
+        key: String,
+        icon: Option<super::activity_icons::ActivityIcon>,
+        color: Color,
+        action: impl Fn(&mut S, SettingsAction) + 'static,
+    ) -> El {
+        let row = row.key(key.clone()).gap(9.0);
+        let Some(icon) = icon else {
+            return row.child(el().size(16.0, 16.0));
+        };
+        let active = self.hovered_icon.as_ref() == Some(&key) && self.icon_motion.is_active();
+        let progress = if active { self.icon_motion.progress() } else { 1.0 };
+        let glyph = super::activity_icons::hover_icon(icon, 16.0, color, progress);
+        row.on_hover_change(move |s: &mut S, over, _| action(s, SettingsAction::HoverIcon(key.clone(), over)))
+            .child(glyph)
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
@@ -441,6 +465,7 @@ impl SettingsUi {
         }
         let mut active = self.skill_detail_enter.tick_with_reduced(dt, rm);
         active |= self.instructions_enter.tick_with_reduced(dt, rm);
+        active |= self.icon_motion.tick_with_reduced(dt, rm);
         active |= self.sub_dialog_enter.tick_with_reduced(dt, rm);
         if self.skill_loading && !rm {
             self.skill_spin_sec = (self.skill_spin_sec + clamp_dt(dt) as f32) % 0.8;

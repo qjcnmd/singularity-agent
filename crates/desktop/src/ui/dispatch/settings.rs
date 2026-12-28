@@ -20,6 +20,15 @@ use super::{
 )]
 pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
     match action {
+        SettingsAction::HoverIcon(key, over) => {
+            if over && !app.reduced_motion.get() {
+                app.settings.hovered_icon = Some(key);
+                app.settings.icon_motion.restart();
+            } else if app.settings.hovered_icon.as_ref() == Some(&key) {
+                app.settings.hovered_icon = None;
+                app.settings.icon_motion.snap_settled();
+            }
+        }
         SettingsAction::Close => {
             if app.store.pending.has_pending_settings_save() {
                 app.store.push_toast("请等待当前设置保存完成后再关闭。".to_owned());

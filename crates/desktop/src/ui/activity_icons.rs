@@ -23,6 +23,10 @@ pub enum ActivityIcon {
     OtherTool,
 }
 
+const BLINK_SEC: f32 = 1.68;
+const THINK_SEC: f32 = 0.72;
+const MCP_SEC: f32 = 0.96;
+const TOOL_SEC: f32 = 0.48;
 const CYCLE_SEC: f32 = 1.44;
 
 fn ease_in_out(t: f32) -> f32 {
@@ -156,6 +160,20 @@ fn push_dot(shape: Shape, c: [f32; 2], r: f32, color: Color) -> Shape {
     shape.segment([c[0] - 0.01, c[1]], [c[0] + 0.01, c[1]], r * 2.0, LineCap::Round, color)
 }
 
+pub(super) fn hover_icon(kind: ActivityIcon, size: f32, color: Color, progress: f32) -> El {
+    let period = match kind {
+        ActivityIcon::WebSearch | ActivityIcon::LocalSearch => {
+            return search_hover_icon(size, color, progress);
+        }
+        ActivityIcon::Thinking => THINK_SEC,
+        ActivityIcon::Subagent => BLINK_SEC,
+        ActivityIcon::Mcp => MCP_SEC,
+        ActivityIcon::OtherTool => TOOL_SEC,
+        _ => CYCLE_SEC,
+    };
+    render_activity_icon(kind, size, color, progress < 1.0, progress * period)
+}
+
 pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running: bool, time_sec: f32) -> El {
     let w = stroke_w(size, 1.85);
     let shape = match kind {
@@ -264,7 +282,7 @@ fn build_thinking(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
         return push_path(Shape::new(), path, w, color);
     }
     let mut s = push_path(Shape::new(), path, w * 0.92, color.alpha(0.28));
-    let head = (time_sec / 0.72).fract();
+    let head = (time_sec / THINK_SEC).fract();
     let tail_len = 0.34;
     if let Some(sub) = path.subpaths.first() {
         let seg_tail = slice_polyline(&sub.points, true, head, head + tail_len);
@@ -490,7 +508,7 @@ fn build_subagent(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     static HEAD: OnceLock<Path> = OnceLock::new();
     let head = cached_path(&HEAD, "M9 3H12V6 M7 6H17Q21 6 21 10V17Q21 21 17 21H7Q3 21 3 17V10Q3 6 7 6Z");
     let blink = if running {
-        (0.5 - 0.5 * (TAU * time_sec / 1.68).cos()).powi(10)
+        (0.5 - 0.5 * (TAU * time_sec / BLINK_SEC).cos()).powi(10)
     } else {
         0.0
     };
@@ -555,7 +573,7 @@ fn build_mcp(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     if !running {
         return s;
     }
-    let t = (time_sec / 0.96).fract();
+    let t = (time_sec / MCP_SEC).fract();
     let p1 = ease_in_out(t);
     let x1 = 7.6 + (16.4 - 7.6) * p1;
     let y1 = 10.6 + (6.2 - 10.6) * p1;
@@ -610,7 +628,7 @@ fn build_other_tool(w: f32, color: Color, running: bool, time_sec: f32) -> Shape
     let angle = if !running {
         0.0
     } else {
-        let step_f = (time_sec / 0.48) % 6.0;
+        let step_f = (time_sec / TOOL_SEC) % 6.0;
         let idx = step_f.floor();
         let frac = step_f - idx;
         let click = if frac < 0.46 {

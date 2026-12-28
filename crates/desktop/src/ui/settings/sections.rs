@@ -12,6 +12,7 @@ use crate::theme::{
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
 };
 use crate::ui::CachedTheme;
+use crate::ui::activity_icons::ActivityIcon;
 use crate::ui::primitives::{close_button, icon_button, vline};
 
 use super::mcp::{mcp_editor_dialog, mcp_section_view};
@@ -43,26 +44,42 @@ pub fn settings_modal_view<S: 'static>(
     for section in SettingsSection::ALL {
         let selected = ui.active_section == section;
         let act = on_action.clone();
-        let item_el = row()
-            .key(format!("settings-nav-{}", section.label()))
-            .role("button")
-            .w_full()
-            .h(32.0)
-            .px(11.0)
-            .radius(RADIUS_MD)
-            .center_y()
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                tx.instant();
-                act(s, SettingsAction::SelectSection(section));
-            })
-            .child(lbl(
-                section.label(),
-                13.0,
-                if selected { 500.0 } else { 400.0 },
-                16.0,
-                if selected { tokens.ink } else { tokens.ink_soft },
-            ));
+        let key = format!("settings-nav-{}", section.label());
+        let icon = match section {
+            SettingsSection::Skills => Some(ActivityIcon::ReadSkill),
+            SettingsSection::Mcp => Some(ActivityIcon::Mcp),
+            SettingsSection::Subagents => Some(ActivityIcon::Subagent),
+            SettingsSection::WebSearch => Some(ActivityIcon::WebSearch),
+            SettingsSection::Models | SettingsSection::Instructions | SettingsSection::Appearance => None,
+        };
+        let item_el = if section == SettingsSection::Appearance {
+            let glyph = if tokens.dark {
+                crate::icons::sun
+            } else {
+                crate::icons::moon
+            };
+            row().key(key).gap(9.0).child(glyph(16.0, tokens.ink_soft, 1.65))
+        } else {
+            ui.icon_row(row(), key, icon, tokens.ink_soft, on_action.clone())
+        }
+        .role("button")
+        .w_full()
+        .h(32.0)
+        .px(11.0)
+        .radius(RADIUS_MD)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+            tx.instant();
+            act(s, SettingsAction::SelectSection(section));
+        })
+        .child(lbl(
+            section.label(),
+            13.0,
+            if selected { 500.0 } else { 400.0 },
+            16.0,
+            if selected { tokens.ink } else { tokens.ink_soft },
+        ));
         nav = nav.child(if selected {
             item_el.fill(tokens.soft_fill_hover)
         } else {
@@ -78,7 +95,14 @@ pub fn settings_modal_view<S: 'static>(
         .pt(16.0)
         .pb(14.0)
         .gap(12.0)
-        .child(el().pl(10.0).child(lbl("设置", 15.0, 600.0, 20.0, tokens.ink)))
+        .child(
+            row()
+                .pl(10.0)
+                .center_y()
+                .gap(9.0)
+                .child(crate::icons::settings(16.0, tokens.ink, 1.65))
+                .child(lbl("设置", 15.0, 600.0, 20.0, tokens.ink)),
+        )
         .child(nav_stack);
 
     let pane_body = col()
