@@ -572,13 +572,13 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
     handle_settings(&mut h.app, SettingsAction::OpenNewProvider);
     h.app.settings.provider_editor.as_mut().unwrap().base_url = rune::TextEdit::new("http://127.0.0.1:1/v1");
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
-    let seq1 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
-    assert!(h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
+    let seq1 = h.app.store.pending.discovery.as_ref().unwrap().seq;
+    assert!(h.app.store.pending.discovery.is_some());
 
     h.app.settings.provider_editor.as_mut().unwrap().provider_id = rune::TextEdit::new("my-provider");
     sync_after_state_change(&mut h.app);
     assert!(
-        !h.app.settings.provider_editor.as_ref().unwrap().is_fetching(),
+        h.app.store.pending.discovery.is_none(),
         "editing provider_id must release fetching immediately"
     );
 
@@ -586,28 +586,28 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
         Duration::from_secs(3),
         |ev| matches!(ev, BridgeEvent::ModelsDiscovered { seq, .. } if *seq == seq1),
     );
-    assert!(!h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
+    assert!(h.app.store.pending.discovery.is_none());
     assert_eq!(h.app.settings.provider_editor.as_ref().unwrap().failure, None);
 
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
-    let seq2 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
+    let seq2 = h.app.store.pending.discovery.as_ref().unwrap().seq;
     handle_settings(&mut h.app, SettingsAction::SetProviderProtocol(ProviderApiProtocol::Responses));
-    assert!(!h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
-    h.app.store.apply_bridge_event(
-        BridgeEvent::ModelsDiscovered {
-            provider_id: "my-provider".into(),
-            seq: seq2,
-            result: Ok(vec!["stale-model".into()]),
-        },
-        h.app.bridge.as_ref(),
-        Instant::now(),
-    );
+    assert!(h.app.store.pending.discovery.is_none());
+    let stale = || BridgeEvent::ModelsDiscovered {
+        provider_id: "my-provider".into(),
+        seq: seq2,
+        result: Ok(vec!["stale-model".into()]),
+    };
+    assert!(!h.app.store.apply_bridge_event(stale(), h.app.bridge.as_ref(), Instant::now()));
     sync_after_state_change(&mut h.app);
-    assert_eq!(h.app.settings.discovered_models, None);
+    assert!(h.app.settings.discovered_models.is_none());
 
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
-    let seq3 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
+    let seq3 = h.app.store.pending.discovery.as_ref().unwrap().seq;
+    assert!(!h.app.store.apply_bridge_event(stale(), h.app.bridge.as_ref(), Instant::now()));
+    assert_eq!(h.app.store.pending.discovery.as_ref().unwrap().seq, seq3);
     handle_settings(&mut h.app, SettingsAction::Close);
+    assert!(h.app.store.pending.discovery.is_none());
     h.app.store.apply_bridge_event(
         BridgeEvent::ModelsDiscovered {
             provider_id: "my-provider".into(),
@@ -618,7 +618,7 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
         Instant::now(),
     );
     sync_after_state_change(&mut h.app);
-    assert_eq!(h.app.settings.discovered_models, None);
+    assert!(h.app.settings.discovered_models.is_none());
 }
 
 #[test]

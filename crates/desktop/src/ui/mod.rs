@@ -288,7 +288,7 @@ impl DesktopApp {
     }
 
     pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
-        self.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+        self.store.model_catalog()
     }
 
     pub fn current_selection(&self) -> Option<ModelSelection> {

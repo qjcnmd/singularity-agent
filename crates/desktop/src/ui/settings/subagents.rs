@@ -78,7 +78,7 @@ fn model_section<S: 'static>(
     use crate::model_icons::{find_model_icon, render_model_icon};
     use crate::state::models::sort_reasoning_variants;
     use crate::ui::model_picker::ModelPickerAction;
-    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.model_catalog();
     let parent = store.model_selection();
     let fixed = draft.model.is_some();
     let choose = |model: &protocol::ModelSelection| {

@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use super::drafts::{Draft, DraftStore, SkillCandidateCache};
-use super::pending::{DecodedImageEvent, PendingAction, RewindCompletion, SettingsCompletion};
+use super::pending::{
+    DecodedImageEvent, ModelDiscovery, PendingAction, RewindCompletion, SettingsCompletion,
+};
 use super::prefs::{PersistedView, PrefsDebouncer};
 use super::sync::SyncState;
 use super::timeline::{TimelineRow, TimelineSummary};
@@ -89,13 +91,12 @@ pub(crate) struct PendingRequests {
     pub(crate) rewind_completions: Vec<RewindCompletion>,
     pub(crate) subagent_settings_seq: Option<u64>,
     pub(crate) subagent_settings_error: Option<String>,
-    pub(crate) discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
+    pub(crate) discovery: Option<ModelDiscovery>,
     pub(crate) file_reads: BTreeMap<(String, String), LoadStatus>,
     pub(crate) context_preview_errors: BTreeMap<String, String>,
     pub(crate) skills_errors: BTreeMap<String, String>,
     pub(crate) instructions_errors: BTreeMap<Option<String>, String>,
     pub(crate) context_preview_req_seq: BTreeMap<String, u64>,
-    pub(crate) discover_models_req_seq: u64,
     pub(crate) instructions_save_req_seq: BTreeMap<Option<String>, u64>,
     pub(crate) web_search_saving: Option<(u64, u64)>,
     pub(crate) instructions_save_seq: Option<u64>,
@@ -126,6 +127,10 @@ impl PendingRequests {
             bootstrap_load: LoadStatus::Loading,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn take_discovery_result(&mut self) -> Option<Result<Vec<String>, String>> {
+        self.discovery.take_if(|d| d.result.is_some())?.result
     }
 
     pub(crate) fn provider_pending(&self) -> bool {

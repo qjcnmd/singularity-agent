@@ -446,7 +446,7 @@ pub(super) fn composer_toolbar<S: 'static>(
             1.9,
         ));
 
-    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.model_catalog();
     let sel = store.model_selection();
     let choice = selected_model(catalog, sel.as_ref());
     let model_lbl = choice.as_ref().map_or("选择模型", |c| c.model.model_id.as_str());

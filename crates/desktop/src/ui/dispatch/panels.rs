@@ -7,7 +7,6 @@ use super::DesktopApp;
 
 use super::{
     DiagramViewerAction, FilePanelAction, RightRailAction, apply_diagram_action, ensure_data_loaded,
-    settings_workspace,
 };
 
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
@@ -174,11 +173,10 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             tabs.close(&id);
             app.file_panel.markdown_source_tabs.remove(&id);
             if let Some(doc_key) = closed_doc_key {
-                let skill_doc_key = app
-                    .settings
-                    .selected_skill
-                    .as_ref()
-                    .and_then(|sk| settings_workspace(app).map(|ws| workspace_doc_key(&ws, &sk.path)));
+                let skill_doc_key =
+                    app.settings.selected_skill.as_ref().and_then(|sk| {
+                        app.store.settings_workspace().map(|ws| workspace_doc_key(ws, &sk.path))
+                    });
                 let still_open = app
                     .store
                     .backend

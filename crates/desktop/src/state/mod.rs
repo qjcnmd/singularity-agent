@@ -168,6 +168,10 @@ impl AppStore {
         self.backend.prefs.selected_workspace_root.as_deref()
     }
 
+    pub(crate) fn settings_workspace(&self) -> Option<&str> {
+        self.active_workspace().or_else(|| self.workspaces().first().map(|w| w.root.as_str()))
+    }
+
     pub fn active_session_id(&self) -> Option<&str> {
         self.backend.prefs.selected_session_id.as_deref()
     }
@@ -252,6 +256,22 @@ impl AppStore {
         self.ui.drafts.get(self.draft_key().unwrap_or_default())
     }
 
+    pub(crate) fn visible_mcp_servers(&self) -> &[protocol::McpServerState] {
+        let servers = &self.backend.mcp_servers;
+        self.active_workspace()
+            .and_then(|root| servers.get(&Some(workspace_key(root))))
+            .or_else(|| servers.get(&None))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn model_catalog(&self) -> Option<&protocol::RedactedModelCatalog> {
+        self.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+    }
+
+    pub(crate) fn provider(&self, id: &str) -> Option<&protocol::RedactedProvider> {
+        self.model_catalog()?.providers.iter().find(|p| p.provider_id == id)
+    }
+
     pub fn model_selection(&self) -> Option<ModelSelection> {
         if self.backend.prefs.selected_session_id.is_some()
             && let Some(session) = self.backend.sync.session.as_ref()
@@ -264,7 +284,7 @@ impl AppStore {
                     .unwrap_or_else(|| session.runtime.selection.clone()),
             );
         }
-        let catalog = self.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        let catalog = self.model_catalog();
         if let Some(last) = self.backend.prefs.last_model_selection.as_ref()
             && (catalog.is_none() || selected_model(catalog, Some(last)).is_some())
         {
@@ -274,7 +294,7 @@ impl AppStore {
     }
 
     pub fn model_available(&self) -> bool {
-        let catalog = self.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        let catalog = self.model_catalog();
         let selection = self.model_selection();
         selected_model(catalog, selection.as_ref()).is_some()
     }

@@ -1,18 +1,68 @@
 use std::time::Instant;
 
-use protocol::{McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderConfigurationInput};
 use rune::TextEdit;
 
-use crate::state::PendingAction;
-use crate::state::models::{capacity_configuration_error, parse_capacity};
 use crate::state::workspace::{normalize_path, workspace_doc_key, workspace_key};
-
-use super::DesktopApp;
+use crate::state::{PendingAction, SettingsCompletion};
+use crate::ui::settings::{DiscoveredModels, McpFormState, ModelFormState, ProviderFormState, optional_text};
 
 use super::{
-    McpTransportKind, SettingsAction, SettingsSection, ensure_data_loaded, fetch_settings_section,
-    rect_close, refresh_context_preview, settings_workspace, sync_instruction_draft,
+    DesktopApp, SettingsAction, SettingsSection, ensure_data_loaded, rect_close, refresh_context_preview,
 };
+
+pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
+    app.store.open_settings();
+    app.settings.active_section = section;
+    app.settings.sync_from_store(&app.store);
+    fetch_settings_section(app, section);
+}
+
+fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
+    match (section, &app.bridge) {
+        (SettingsSection::Instructions, bridge) => {
+            let key = app.settings.instructions_key();
+            let loaded = app.settings.sync_instruction_draft(&app.store, key);
+            if let Some(bridge) = bridge {
+                app.settings.instructions_loading = !loaded;
+                bridge.read_instructions(app.settings.instructions_target.clone());
+            }
+        }
+        (SettingsSection::Subagents, Some(bridge)) => app.store.sync_subagent_settings(bridge, None),
+        (SettingsSection::Models, Some(bridge)) => bridge.read_models(),
+        (SettingsSection::Mcp, Some(bridge)) => {
+            bridge.mcp_list(app.store.active_workspace().map(str::to_owned));
+        }
+        (SettingsSection::Skills, _) => fetch_skills(app, false),
+        (SettingsSection::Appearance | SettingsSection::WebSearch, _) | (_, None) => {}
+    }
+}
+
+fn fetch_skills(app: &mut DesktopApp, refresh: bool) {
+    if let (Some(ws), Some(bridge)) = (app.store.settings_workspace(), &app.bridge) {
+        app.settings.skill_loading = true;
+        app.settings.skill_error = None;
+        bridge.list_skills(ws.to_owned(), refresh);
+    }
+}
+
+fn close_provider_popups(app: &mut DesktopApp) {
+    app.store.pending.discovery = None;
+    app.settings.discovered_models = None;
+    app.settings.protocol_picker_open = false;
+}
+
+fn finish_provider_edit(app: &mut DesktopApp, id: &str) {
+    if app.settings.provider_editor.as_ref().is_some_and(|editor| editor.active_id() == id) {
+        app.store.pending.discovery = None;
+        app.settings.protocol_picker_open = false;
+        app.settings.provider_editor = None;
+    }
+}
+
+fn set_font_size(app: &mut DesktopApp, size: f32) {
+    let normalized = app.store.set_message_font_size(size, app.bridge.as_ref());
+    app.settings.sync_font_size(normalized);
+}
 
 #[expect(
     clippy::cognitive_complexity,
@@ -34,21 +84,13 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 app.store.push_toast("请等待当前设置保存完成后再关闭。".to_owned());
                 return;
             }
-            app.store.cancel_discover_models();
-            if let Some(form) = app.settings.provider_editor.as_mut() {
-                form.clear_discovery();
-            }
-            app.settings.discovered_models = None;
-            app.settings.discovered_picked.clear();
-            app.settings.protocol_picker_open = false;
+            close_provider_popups(app);
             app.store.ui.settings_modal_open = false;
             refresh_context_preview(app);
             ensure_data_loaded(app);
         }
         SettingsAction::SelectSection(section) => {
-            if app.settings.active_section != section {
-                app.settings.active_section = section;
-            }
+            app.settings.active_section = section;
             fetch_settings_section(app, section);
         }
         SettingsAction::SetTheme(theme) => app.store.set_theme(theme, app.bridge.as_ref()),
@@ -56,39 +98,23 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.store.set_model_picker_style(style, app.bridge.as_ref());
         }
         SettingsAction::SetAccent(accent) => app.store.set_accent_color(accent, app.bridge.as_ref()),
-        SettingsAction::SetMessageFontSize(size) => {
-            let n = app.store.set_message_font_size(size, app.bridge.as_ref());
-            app.settings.last_synced_font_size = n;
-            app.settings.font_size_edit = TextEdit::new(crate::ui::settings::format_font_size(n));
-        }
+        SettingsAction::SetMessageFontSize(size) => set_font_size(app, size),
         SettingsAction::CommitFontSize => {
             if let Ok(parsed) = app.settings.font_size_edit.text.trim().parse::<f32>() {
-                let n = app.store.set_message_font_size(parsed, app.bridge.as_ref());
-                app.settings.last_synced_font_size = n;
-                app.settings.font_size_edit = TextEdit::new(crate::ui::settings::format_font_size(n));
+                set_font_size(app, parsed);
             }
         }
         SettingsAction::SetStepsDefaultExpanded(expanded) => {
             app.store.backend.prefs.steps_default_expanded = expanded;
             app.store.schedule_prefs_save(Instant::now());
         }
-        SettingsAction::RefreshModels => {
-            if let Some(bridge) = app.bridge.as_ref() {
-                bridge.read_models();
-            }
-        }
+        SettingsAction::RefreshModels => fetch_settings_section(app, SettingsSection::Models),
         SettingsAction::OpenNewProvider => {
-            app.store.cancel_discover_models();
-            app.settings.discovered_models = None;
-            app.settings.discovered_picked.clear();
-            app.settings.protocol_picker_open = false;
-            app.settings.provider_editor = Some(crate::ui::settings::ProviderFormState::new_blank());
+            close_provider_popups(app);
+            app.settings.provider_editor = Some(ProviderFormState::new_blank());
         }
         SettingsAction::ToggleProvider(id) => {
-            app.store.cancel_discover_models();
-            app.settings.discovered_models = None;
-            app.settings.discovered_picked.clear();
-            app.settings.protocol_picker_open = false;
+            close_provider_popups(app);
             if app
                 .settings
                 .provider_editor
@@ -96,26 +122,18 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 .is_some_and(|e| e.original_id.as_deref() == Some(id.as_str()))
             {
                 app.settings.provider_editor = None;
-            } else if let Some(p) = app
-                .model_catalog()
-                .and_then(|c| c.providers.iter().find(|p| p.provider_id == id))
-                .cloned()
-            {
-                app.settings.provider_editor =
-                    Some(crate::ui::settings::ProviderFormState::from_provider(&p));
+            } else if let Some(p) = app.store.provider(&id) {
+                app.settings.provider_editor = Some(ProviderFormState::from_provider(p));
             }
         }
         SettingsAction::CloseProviderEditor => {
-            app.store.cancel_discover_models();
-            app.settings.discovered_models = None;
-            app.settings.discovered_picked.clear();
-            app.settings.protocol_picker_open = false;
+            close_provider_popups(app);
             app.settings.provider_editor = None;
         }
         SettingsAction::SetProviderProtocol(proto) => {
             if let Some(form) = app.settings.provider_editor.as_mut() {
                 form.protocol = proto;
-                form.invalidate_discovery_if_changed(&mut app.store);
+                app.settings.invalidate_discovery_if_changed(&mut app.store);
             }
             app.settings.protocol_picker_open = false;
         }
@@ -129,34 +147,27 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::DiscoverModels => {
             if let Some(form) = app.settings.provider_editor.as_mut() {
-                let provider_id = form.provider_id.text.trim().to_owned();
-                let protocol = form.protocol;
-                let base_url = form.base_url.text.trim().to_owned();
-                let key = {
-                    let t = form.api_key.text.trim();
-                    (!t.is_empty()).then(|| t.to_owned())
-                };
-                let seq = app.store.begin_discover_models();
-                form.begin_discovery(seq);
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.discover_models(provider_id, protocol, base_url, key, seq);
-                }
+                form.failure = None;
+                app.store.discover_models(
+                    form.provider_id.text.trim(),
+                    form.protocol,
+                    form.base_url.text.trim(),
+                    optional_text(&form.api_key),
+                    app.bridge.as_ref(),
+                );
             }
         }
         SettingsAction::ToggleDiscoveredModel(id) => app.settings.toggle_discovered(&id),
         SettingsAction::AdoptDiscoveredModels => app.settings.adopt_discovered(),
-        SettingsAction::CloseDiscoveredModels => {
-            app.settings.discovered_models = None;
-            app.settings.discovered_picked.clear();
-        }
+        SettingsAction::CloseDiscoveredModels => app.settings.discovered_models = None,
         SettingsAction::OpenNewModel => {
             app.settings.sub_dialog_enter.restart();
-            app.settings.model_editor = Some(crate::ui::settings::ModelFormState::new_blank());
+            app.settings.model_editor = Some(ModelFormState::new_blank());
         }
         SettingsAction::EditModel(idx) => {
-            if let Some(m) = app.settings.provider_editor.as_ref().and_then(|f| f.models.get(idx)).cloned() {
+            if let Some(m) = app.settings.provider_editor.as_ref().and_then(|f| f.models.get(idx)) {
                 app.settings.sub_dialog_enter.restart();
-                app.settings.model_editor = Some(crate::ui::settings::ModelFormState::from_model(idx, &m));
+                app.settings.model_editor = Some(ModelFormState::from_model(idx, m));
             }
         }
         SettingsAction::ToggleModelReasoning(tier) => {
@@ -174,46 +185,13 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::ConfirmModelEditor => {
-            if let (Some(m_form), Some(p_form)) =
+            if let (Some(model), Some(provider)) =
                 (app.settings.model_editor.as_mut(), app.settings.provider_editor.as_mut())
             {
-                let id = m_form.model_id.text.trim().to_owned();
-                if id.is_empty() {
-                    m_form.error = Some("请输入模型 ID。".to_owned());
-                    return;
+                match model.apply_to(&mut provider.models) {
+                    Ok(()) => app.settings.model_editor = None,
+                    Err(error) => model.error = Some(error),
                 }
-                let dup = p_form
-                    .models
-                    .iter()
-                    .enumerate()
-                    .any(|(i, m)| Some(i) != m_form.index && m.model_id == id);
-                if dup {
-                    m_form.error = Some(format!("模型 ID “{id}” 已存在。"));
-                    return;
-                }
-                let max_ctx = parse_capacity(&m_form.context_text.text);
-                let max_out = parse_capacity(&m_form.output_text.text);
-                if let Some(err) = capacity_configuration_error(max_ctx, max_out) {
-                    m_form.error = Some(err.to_owned());
-                    return;
-                }
-                let cfg = ModelConfigurationInput {
-                    model_id: id,
-                    max_context_tokens: max_ctx,
-                    max_output_tokens: max_out,
-                    reasoning_variants: (!m_form.reasoning_variants.is_empty())
-                        .then_some(m_form.reasoning_variants.clone()),
-                    icon: m_form.icon.clone(),
-                };
-                let idx = m_form.index;
-                if let Some(idx) = idx
-                    && idx < p_form.models.len()
-                {
-                    p_form.models[idx] = cfg;
-                } else {
-                    p_form.models.push(cfg);
-                }
-                app.settings.model_editor = None;
             }
         }
         SettingsAction::CloseModelEditor => app.settings.model_editor = None,
@@ -225,44 +203,18 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SaveProvider => {
-            let existing_ids: Vec<String> = app
-                .model_catalog()
-                .map(|c| c.providers.iter().map(|p| p.provider_id.clone()).collect())
-                .unwrap_or_default();
             if let (Some(form), Some(bridge)) = (app.settings.provider_editor.as_mut(), app.bridge.as_ref()) {
-                let pid = form.provider_id.text.trim().to_owned();
-                if pid.is_empty() {
-                    form.failure = Some("请输入提供方 ID。".to_owned());
-                    return;
-                }
-                if form.is_new && existing_ids.iter().any(|x| x == &pid) {
-                    form.failure = Some(format!("提供方 ID “{pid}” 已存在。"));
-                    return;
-                }
-                if form.base_url.text.trim().is_empty() {
-                    form.failure = Some("请输入 API 地址。".to_owned());
-                    return;
-                }
+                let provider = match form.configuration(&app.store) {
+                    Ok(provider) => provider,
+                    Err(error) => {
+                        form.failure = Some(error);
+                        return;
+                    }
+                };
                 form.failure = None;
-                let display_name = {
-                    let t = form.display_name.text.trim();
-                    (!t.is_empty()).then(|| t.to_owned())
-                };
-                let provider = ProviderConfigurationInput {
-                    provider_id: pid.clone(),
-                    display_name,
-                    api_protocol: form.protocol,
-                    base_url: form.base_url.text.trim().to_owned(),
-                    models: form.models.clone(),
-                };
-                let key = {
-                    let t = form.api_key.text.trim();
-                    (!t.is_empty()).then(|| t.to_owned())
-                };
-                if !app.store.begin_pending(PendingAction::SaveProvider(pid)) {
-                    return;
+                if app.store.begin_pending(PendingAction::SaveProvider(provider.provider_id.clone())) {
+                    bridge.save_provider(provider, optional_text(&form.api_key));
                 }
-                bridge.save_provider(provider, key);
             }
         }
         SettingsAction::RequestRemoveProvider(p) => {
@@ -299,8 +251,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 let key = if app.settings.web_search_clear_key {
                     Some(String::new())
                 } else {
-                    let t = app.settings.web_search_key.text.trim();
-                    (!t.is_empty()).then(|| t.to_owned())
+                    optional_text(&app.settings.web_search_key)
                 };
                 bridge.save_web_search(app.settings.web_search_url.text.trim().to_owned(), key, seq);
             }
@@ -308,11 +259,11 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::ToggleMcpServer(id) => app.settings.toggle_mcp_expanded(&id),
         SettingsAction::OpenNewMcp => {
             app.settings.sub_dialog_enter.restart();
-            app.settings.mcp_editor = Some(crate::ui::settings::McpFormState::new_blank());
+            app.settings.mcp_editor = Some(McpFormState::new_blank());
         }
         SettingsAction::EditMcp(input) => {
             app.settings.sub_dialog_enter.restart();
-            app.settings.mcp_editor = Some(crate::ui::settings::McpFormState::from_server(&input));
+            app.settings.mcp_editor = Some(McpFormState::from_server(&input));
         }
         SettingsAction::SetMcpTransportKind(kind) => {
             if let Some(f) = app.settings.mcp_editor.as_mut() {
@@ -320,89 +271,18 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SaveMcp => {
-            let ws_key = app.store.active_workspace().map(workspace_key);
-            let existing_ids: Vec<String> = app
-                .store
-                .backend
-                .mcp_servers
-                .get(&ws_key)
-                .map(|list| list.iter().map(|s| s.server.server_id.clone()).collect())
-                .unwrap_or_default();
             if let (Some(form), Some(bridge)) = (app.settings.mcp_editor.as_ref(), app.bridge.as_ref()) {
-                let sid = form.server_id.text.trim().to_owned();
-                if sid.is_empty() {
-                    app.settings.mcp_error = Some("请输入 MCP 服务 ID。".to_owned());
-                    return;
-                }
-                if form.is_new && existing_ids.iter().any(|x| x == &sid) {
-                    app.settings.mcp_error = Some(format!("MCP 服务 ID “{sid}” 已存在。"));
-                    return;
-                }
-                let startup_timeout_sec: u64 = match form.startup_timeout.text.trim().parse() {
-                    Ok(v) if v > 0 => v,
-                    _ => {
-                        app.settings.mcp_error = Some("启动超时须为正整数秒。".to_owned());
+                let server = match form.server(&app.store) {
+                    Ok(server) => server,
+                    Err(error) => {
+                        app.settings.mcp_error = Some(error);
                         return;
-                    }
-                };
-                let tool_timeout_sec: u64 = match form.tool_timeout.text.trim().parse() {
-                    Ok(v) if v > 0 => v,
-                    _ => {
-                        app.settings.mcp_error = Some("工具超时须为正整数秒。".to_owned());
-                        return;
-                    }
-                };
-                let transport = match form.transport_kind {
-                    McpTransportKind::Stdio => {
-                        let args: Vec<String> = match serde_json::from_str(&form.args_json.text) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                app.settings.mcp_error = Some(format!("参数 JSON 无效：{e}"));
-                                return;
-                            }
-                        };
-                        let env = match serde_json::from_str(&form.env_json.text) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                app.settings.mcp_error = Some(format!("环境变量 JSON 无效：{e}"));
-                                return;
-                            }
-                        };
-                        McpTransportConfig::Stdio {
-                            command: form.command.text.trim().to_owned(),
-                            args,
-                            cwd: {
-                                let t = form.cwd.text.trim();
-                                (!t.is_empty()).then(|| t.to_owned())
-                            },
-                            env,
-                        }
-                    }
-                    McpTransportKind::Http => {
-                        let headers = match serde_json::from_str(&form.headers_json.text) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                app.settings.mcp_error = Some(format!("请求头 JSON 无效：{e}"));
-                                return;
-                            }
-                        };
-                        McpTransportConfig::Http {
-                            url: form.url.text.trim().to_owned(),
-                            headers,
-                        }
                     }
                 };
                 app.settings.mcp_error = None;
-                if !app.store.begin_pending(PendingAction::SaveMcp(sid.clone())) {
-                    return;
+                if app.store.begin_pending(PendingAction::SaveMcp(server.server_id.clone())) {
+                    bridge.mcp_save(app.store.active_workspace().map(str::to_owned), server);
                 }
-                let server = McpServerInput {
-                    server_id: sid,
-                    transport,
-                    startup_timeout_sec,
-                    tool_timeout_sec,
-                };
-                bridge.mcp_save(app.store.active_workspace().map(str::to_owned), server);
             }
         }
         SettingsAction::CloseMcpEditor => {
@@ -428,17 +308,11 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::RetryLoadMcp => fetch_settings_section(app, SettingsSection::Mcp),
-        SettingsAction::RefreshSkills => {
-            if let (Some(ws), Some(bridge)) = (settings_workspace(app), app.bridge.as_ref()) {
-                app.settings.skill_loading = true;
-                app.settings.skill_error = None;
-                bridge.list_skills(ws, true);
-            }
-        }
+        SettingsAction::RefreshSkills => fetch_skills(app, true),
         SettingsAction::SelectSkill(skill) => {
             app.settings.skill_detail_enter.restart();
-            if let (Some(ws), Some(bridge)) = (settings_workspace(app), app.bridge.as_ref()) {
-                bridge.read_text_file(ws, normalize_path(&skill.path));
+            if let (Some(ws), Some(bridge)) = (app.store.settings_workspace(), app.bridge.as_ref()) {
+                bridge.read_text_file(ws.to_owned(), normalize_path(&skill.path));
             }
             app.settings.selected_skill = Some(skill);
         }
@@ -448,104 +322,78 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::RetrySkillDetail => {
             if let (Some(skill), Some(ws), Some(bridge)) =
-                (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
+                (app.settings.selected_skill.as_ref(), app.store.settings_workspace(), app.bridge.as_ref())
             {
-                let key = workspace_doc_key(&ws, &skill.path);
-                app.store.pending.file_reads.remove(&key);
+                let ws = ws.to_owned();
+                app.store.pending.file_reads.remove(&workspace_doc_key(&ws, &skill.path));
                 bridge.read_text_file(ws, normalize_path(&skill.path));
             }
         }
         SettingsAction::SelectInstructionsTarget(target) => {
             app.store.pending.instructions_save_seq = None;
             app.settings.instructions_error = None;
-            app.settings.instructions_target = target.clone();
+            app.settings.instructions_target = target;
             app.settings.instructions_enter.restart();
-            sync_instruction_draft(app);
-            if let Some(bridge) = app.bridge.as_ref() {
-                let inst_key = target.as_deref().map(workspace_key);
-                if !app.store.backend.instructions.contains_key(&inst_key) {
-                    app.settings.instructions_loading = true;
-                }
-                bridge.read_instructions(target);
-            }
+            fetch_settings_section(app, SettingsSection::Instructions);
         }
         SettingsAction::SaveInstructions => {
-            let target = app.settings.instructions_target.clone();
-            let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "global".to_owned());
-            if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.editor.text.clone())
-                && app.bridge.is_some()
-                && app
-                    .store
-                    .begin_pending(PendingAction::SaveInstructions(target.as_deref().map(workspace_key)))
+            let key = app.settings.instructions_key();
+            if let (Some(draft), Some(bridge)) = (app.settings.instructions_drafts.get(&key), &app.bridge)
+                && app.store.begin_pending(PendingAction::SaveInstructions(key))
             {
+                let target = app.settings.instructions_target.clone();
                 let seq = app.store.begin_save_instructions(target.as_deref());
                 app.store.pending.instructions_save_seq = Some(seq);
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.save_instructions(target, content, seq);
-                }
+                bridge.save_instructions(target, draft.editor.text.clone(), seq);
             }
         }
     }
 }
 
 pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
-    if let Some(form) = app.settings.provider_editor.as_mut() {
-        form.invalidate_discovery_if_changed(&mut app.store);
-    }
+    app.settings.invalidate_discovery_if_changed(&mut app.store);
 
+    let current_inst_key = app.settings.instructions_key();
     if app.store.ui.settings_modal_open {
         app.settings.sync_from_store(&app.store);
-        sync_instruction_draft(app);
-        if let Some(ws) = settings_workspace(app) {
-            let ws_key = workspace_key(&ws);
-            if app.store.backend.skills.get(&ws, Instant::now()).is_some() {
+        app.settings.sync_instruction_draft(&app.store, current_inst_key.clone());
+        if let Some(ws) = app.store.settings_workspace() {
+            if app.store.backend.skills.get(ws, Instant::now()).is_some() {
                 app.settings.skill_loading = false;
                 app.settings.skill_error = None;
-            } else if let Some(err) = app.store.pending.skills_errors.get(&ws_key) {
+            } else if let Some(err) = app.store.pending.skills_errors.get(&workspace_key(ws)) {
                 app.settings.skill_loading = false;
                 app.settings.skill_error = Some(err.clone());
             }
         }
-        let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if let Some(err) = app.store.pending.instructions_errors.get(&inst_key) {
+        if let Some(err) = app.store.pending.instructions_errors.get(&current_inst_key) {
             app.settings.instructions_loading = false;
             app.settings.instructions_error = Some(err.clone());
         }
     }
-    if let Some((seq, result)) = app.store.pending.discovered_models_result.take()
+    if let Some(result) = app.store.pending.take_discovery_result()
         && app.store.ui.settings_modal_open
-        && let Some(p) = app.settings.provider_editor.as_mut()
-        && p.discover_seq() == Some(seq)
+        && let Some(form) = app.settings.provider_editor.as_mut()
     {
-        p.clear_discovery();
-        match result {
-            Ok(models) => {
-                p.failure = None;
-                if models.is_empty() {
-                    p.failure = Some("未获取到任何模型。".to_owned());
-                } else {
-                    app.settings.discovered_models = Some(models);
-                    app.settings.discovered_picked.clear();
-                    app.settings.sub_dialog_enter.restart();
-                }
+        form.failure = match result {
+            Ok(models) if models.is_empty() => Some("未获取到任何模型。".to_owned()),
+            Ok(candidates) => {
+                app.settings.discovered_models =
+                    Some(DiscoveredModels { candidates, picked: Default::default() });
+                app.settings.sub_dialog_enter.restart();
+                None
             }
-            Err(err) => {
-                p.failure = Some(err);
-            }
-        }
+            Err(err) => Some(err),
+        };
     }
     let mut needs_context_refresh = false;
-    let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
     for comp in std::mem::take(&mut app.store.pending.settings_completions) {
         match comp {
-            crate::state::SettingsCompletion::ProviderSaved(saved_pid) => {
-                if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == saved_pid) {
-                    app.settings.protocol_picker_open = false;
-                    app.settings.provider_editor = None;
-                }
+            SettingsCompletion::ProviderSaved(saved_pid) => {
+                finish_provider_edit(app, &saved_pid);
                 needs_context_refresh = true;
             }
-            crate::state::SettingsCompletion::ProviderRemoved(removed_pid) => {
+            SettingsCompletion::ProviderRemoved(removed_pid) => {
                 if app
                     .settings
                     .provider_confirm_remove
@@ -554,20 +402,17 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 {
                     app.settings.provider_confirm_remove = None;
                 }
-                if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == removed_pid) {
-                    app.settings.provider_editor = None;
-                    app.settings.protocol_picker_open = false;
-                }
+                finish_provider_edit(app, &removed_pid);
                 needs_context_refresh = true;
             }
-            crate::state::SettingsCompletion::WebSearchSaved { key_hash } => {
+            SettingsCompletion::WebSearchSaved { key_hash } => {
                 if key_hash == crate::state::content_hash(&app.settings.web_search_key.text) {
                     app.settings.web_search_key = TextEdit::new("");
                     app.settings.web_search_clear_key = false;
                 }
                 needs_context_refresh = true;
             }
-            crate::state::SettingsCompletion::McpSaved { server_id, error } => {
+            SettingsCompletion::McpSaved { server_id, error } => {
                 let matches_editor =
                     app.settings.mcp_editor.as_ref().is_some_and(|e| e.server_id.text.trim() == server_id);
                 if let Some(err) = error {
@@ -580,7 +425,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                     needs_context_refresh = true;
                 }
             }
-            crate::state::SettingsCompletion::InstructionsSaved { seq, target_key, error } => {
+            SettingsCompletion::InstructionsSaved { seq, target_key, error } => {
                 let succeeded = error.is_none();
                 if app.store.pending.instructions_save_seq == Some(seq) && target_key == current_inst_key {
                     app.store.pending.instructions_save_seq = None;

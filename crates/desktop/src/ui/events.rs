@@ -43,7 +43,7 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     }
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
-        app.store.ui.settings_modal_open = true;
+        app.store.open_settings();
         app.settings.sync_from_store(&app.store);
     }
     if let Some(open) = app.pending_scene_rail_open.take() {
@@ -157,11 +157,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         tx.focus("composer-input", false);
     }
     let now = Instant::now();
-    if let Some(form) = app.settings.provider_editor.as_mut()
-        && form.invalidate_discovery_if_changed(&mut app.store)
-    {
-        changed = true;
-    }
+    changed |= app.settings.invalidate_discovery_if_changed(&mut app.store);
     if let Some(bridge) = &app.bridge
         && app.store.poll_bridge(bridge, now)
     {
@@ -203,7 +199,7 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         let sel = app.store.model_selection();
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
         let picker = &mut app.model_picker;
-        let catalog = app.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+        let catalog = app.store.model_catalog();
         let cur = crate::state::models::selected_model(catalog, sel.as_ref());
         let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
         if picker.open && std::mem::take(&mut picker.pending_scroll_selected) {
@@ -310,15 +306,11 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
     let mcp_connecting = app.store.ui.settings_modal_open
         && app.settings.active_section == settings::SettingsSection::Mcp
-        && {
-            let ws_key = app.store.active_workspace().map(crate::state::workspace::workspace_key);
-            app.store
-                .backend
-                .mcp_servers
-                .get(&ws_key)
-                .or_else(|| app.store.backend.mcp_servers.get(&None))
-                .is_some_and(|list| list.iter().any(|s| s.connection == McpConnectionState::Connecting))
-        };
+        && app
+            .store
+            .visible_mcp_servers()
+            .iter()
+            .any(|s| s.connection == McpConnectionState::Connecting);
     if mcp_connecting {
         let due = app.settings.mcp_poll_next_at.get_or_insert(clock_sec + 1.0);
         if clock_sec >= *due {

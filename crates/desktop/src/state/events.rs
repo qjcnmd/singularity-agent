@@ -403,43 +403,22 @@ impl AppStore {
                 true
             }
             BridgeEvent::InstructionsRead { workspace_root, result } => {
-                let key = workspace_root.map(|r| workspace_key(&r));
-                match result {
-                    Ok(doc) => {
-                        self.pending.instructions_errors.remove(&key);
-                        self.backend.instructions.insert(key, doc);
-                    }
-                    Err(err) => {
-                        self.pending.instructions_errors.insert(key, err.message);
-                    }
-                }
+                self.apply_instructions(workspace_root.as_deref().map(workspace_key), result);
                 true
             }
             BridgeEvent::InstructionsSaved { workspace_root, seq, result } => {
-                let key = workspace_root.map(|r| workspace_key(&r));
+                let key = workspace_root.as_deref().map(workspace_key);
                 if self.pending.instructions_save_req_seq.get(&key).is_some_and(|&latest| seq < latest) {
                     return false;
                 }
                 self.finish_pending(&PendingAction::SaveInstructions(key.clone()));
-                match result {
-                    Ok(doc) => {
-                        self.pending.instructions_errors.remove(&key);
-                        self.backend.instructions.insert(key.clone(), doc);
-                        self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved {
-                            seq,
-                            target_key: key,
-                            error: None,
-                        });
-                    }
-                    Err(err) => {
-                        self.pending.instructions_errors.insert(key.clone(), err.message.clone());
-                        self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved {
-                            seq,
-                            target_key: key,
-                            error: Some(err.message),
-                        });
-                    }
-                }
+                let error = result.as_ref().err().map(|err| err.message.clone());
+                self.apply_instructions(key.clone(), result);
+                self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved {
+                    seq,
+                    target_key: key,
+                    error,
+                });
                 true
             }
             BridgeEvent::TextFileRead { cwd, path, result } => {
@@ -516,11 +495,11 @@ impl AppStore {
                     false
                 }
             }
-            BridgeEvent::ModelsDiscovered { provider_id: _, seq, result } => {
-                if seq < self.pending.discover_models_req_seq {
+            BridgeEvent::ModelsDiscovered { seq, result, .. } => {
+                let Some(discovery) = self.pending.discovery.as_mut().filter(|d| d.seq == seq) else {
                     return false;
-                }
-                self.pending.discovered_models_result = Some((seq, result.map_err(|err| err.message)));
+                };
+                discovery.result = Some(result.map_err(|err| err.message));
                 true
             }
         }
@@ -606,6 +585,18 @@ impl AppStore {
             Err(err) => {
                 self.pending.action_errors.insert(action, display_error(err.message));
                 None
+            }
+        }
+    }
+
+    fn apply_instructions(&mut self, key: Option<String>, result: Result<protocol::TextDocument, RpcError>) {
+        match result {
+            Ok(doc) => {
+                self.pending.instructions_errors.remove(&key);
+                self.backend.instructions.insert(key, doc);
+            }
+            Err(err) => {
+                self.pending.instructions_errors.insert(key, err.message);
             }
         }
     }

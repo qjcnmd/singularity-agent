@@ -10,15 +10,18 @@ mod widgets;
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{
-    McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderApiProtocol, RedactedProvider,
-    SkillMetadata,
+    McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderApiProtocol,
+    ProviderConfigurationInput, RedactedProvider, SkillMetadata,
 };
 use rune::{Color, Cursor, El, TextEdit, col, el};
 
 use crate::state::AppStore;
 use crate::state::copy::format_token_count;
-use crate::state::models::{format_capacity_input, sort_reasoning_variants};
-use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
+use crate::state::models::{
+    capacity_configuration_error, format_capacity_input, parse_capacity, sort_reasoning_variants,
+};
+use crate::state::prefs::{AccentId, MESSAGE_FONT_SIZE_DEFAULT, ModelPickerStyle, ThemeMode};
+use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
 use super::motion::{DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, clamp_dt, fast_anim, next_expiry_delay};
@@ -71,23 +74,14 @@ pub enum McpTransportKind {
     Http,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoverFingerprint {
-    provider_id: String,
-    protocol: ProviderApiProtocol,
-    base_url: String,
-    api_key_hash: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveDiscovery {
-    pub seq: u64,
-    pub fingerprint: DiscoverFingerprint,
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveredModels {
+    pub(crate) candidates: Vec<String>,
+    pub(crate) picked: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProviderFormState {
-    pub is_new: bool,
     pub original_id: Option<String>,
     pub credential_configured: bool,
     pub provider_id: TextEdit,
@@ -96,14 +90,12 @@ pub struct ProviderFormState {
     pub api_key: TextEdit,
     pub protocol: ProviderApiProtocol,
     pub models: Vec<ModelConfigurationInput>,
-    pub discovery: Option<ActiveDiscovery>,
     pub failure: Option<String>,
 }
 
 impl ProviderFormState {
     pub fn new_blank() -> Self {
         Self {
-            is_new: true,
             original_id: None,
             credential_configured: false,
             provider_id: TextEdit::new(""),
@@ -112,14 +104,12 @@ impl ProviderFormState {
             api_key: TextEdit::new(""),
             protocol: ProviderApiProtocol::Messages,
             models: Vec::new(),
-            discovery: None,
             failure: None,
         }
     }
 
     pub fn from_provider(p: &RedactedProvider) -> Self {
         Self {
-            is_new: false,
             original_id: Some(p.provider_id.clone()),
             credential_configured: p.credential_configured,
             provider_id: TextEdit::new(&p.provider_id),
@@ -138,54 +128,33 @@ impl ProviderFormState {
                     icon: m.icon.clone(),
                 })
                 .collect(),
-            discovery: None,
             failure: None,
         }
     }
 
+    pub(crate) fn configuration(&self, store: &AppStore) -> Result<ProviderConfigurationInput, String> {
+        let id = self.provider_id.text.trim();
+        if id.is_empty() {
+            return Err("请输入提供方 ID。".to_owned());
+        }
+        if self.original_id.is_none() && store.provider(id).is_some() {
+            return Err(format!("提供方 ID “{id}” 已存在。"));
+        }
+        let base_url = self.base_url.text.trim();
+        if base_url.is_empty() {
+            return Err("请输入 API 地址。".to_owned());
+        }
+        Ok(ProviderConfigurationInput {
+            provider_id: id.to_owned(),
+            display_name: optional_text(&self.display_name),
+            api_protocol: self.protocol,
+            base_url: base_url.to_owned(),
+            models: self.models.clone(),
+        })
+    }
+
     pub fn active_id(&self) -> &str {
         self.original_id.as_deref().unwrap_or_else(|| self.provider_id.text.trim())
-    }
-
-    pub fn is_fetching(&self) -> bool {
-        self.discovery.is_some()
-    }
-
-    pub fn discover_seq(&self) -> Option<u64> {
-        self.discovery.as_ref().map(|d| d.seq)
-    }
-
-    pub fn current_discover_fingerprint(&self) -> DiscoverFingerprint {
-        DiscoverFingerprint {
-            provider_id: self.provider_id.text.trim().to_owned(),
-            protocol: self.protocol,
-            base_url: self.base_url.text.trim().to_owned(),
-            api_key_hash: crate::state::content_hash(self.api_key.text.trim()),
-        }
-    }
-
-    pub fn begin_discovery(&mut self, seq: u64) {
-        self.failure = None;
-        self.discovery = Some(ActiveDiscovery {
-            seq,
-            fingerprint: self.current_discover_fingerprint(),
-        });
-    }
-
-    pub fn clear_discovery(&mut self) {
-        self.discovery = None;
-    }
-
-    pub fn invalidate_discovery_if_changed(&mut self, store: &mut AppStore) -> bool {
-        let Some(active) = self.discovery.as_ref() else {
-            return false;
-        };
-        if active.fingerprint != self.current_discover_fingerprint() {
-            self.clear_discovery();
-            store.cancel_discover_models();
-            return true;
-        }
-        false
     }
 }
 
@@ -223,6 +192,35 @@ impl ModelFormState {
             icon: m.icon.clone(),
             error: None,
         }
+    }
+
+    pub(crate) fn apply_to(&mut self, models: &mut Vec<ModelConfigurationInput>) -> Result<(), String> {
+        let id = self.model_id.text.trim();
+        if id.is_empty() {
+            return Err("请输入模型 ID。".to_owned());
+        }
+        if models.iter().enumerate().any(|(i, m)| Some(i) != self.index && m.model_id == id) {
+            return Err(format!("模型 ID “{id}” 已存在。"));
+        }
+        let max_context_tokens = parse_capacity(&self.context_text.text);
+        let max_output_tokens = parse_capacity(&self.output_text.text);
+        if let Some(error) = capacity_configuration_error(max_context_tokens, max_output_tokens) {
+            return Err(error.to_owned());
+        }
+        let model = ModelConfigurationInput {
+            model_id: id.to_owned(),
+            max_context_tokens,
+            max_output_tokens,
+            reasoning_variants: (!self.reasoning_variants.is_empty())
+                .then(|| std::mem::take(&mut self.reasoning_variants)),
+            icon: self.icon.take(),
+        };
+        if let Some(slot) = self.index.and_then(|index| models.get_mut(index)) {
+            *slot = model;
+        } else {
+            models.push(model);
+        }
+        Ok(())
     }
 }
 
@@ -284,6 +282,49 @@ impl McpFormState {
         }
         f
     }
+
+    pub(crate) fn server(&self, store: &AppStore) -> Result<McpServerInput, String> {
+        let id = self.server_id.text.trim();
+        if id.is_empty() {
+            return Err("请输入 MCP 服务 ID。".to_owned());
+        }
+        if self.is_new
+            && let Some(servers) = store.backend.mcp_servers.get(&store.active_workspace().map(workspace_key))
+            && servers.iter().any(|s| s.server.server_id == id)
+        {
+            return Err(format!("MCP 服务 ID “{id}” 已存在。"));
+        }
+
+        let timeout = |field: &TextEdit| field.text.trim().parse::<u64>().ok().filter(|&value| value > 0);
+        let startup_timeout_sec = timeout(&self.startup_timeout).ok_or("启动超时须为正整数秒。")?;
+        let tool_timeout_sec = timeout(&self.tool_timeout).ok_or("工具超时须为正整数秒。")?;
+        let transport = match self.transport_kind {
+            McpTransportKind::Stdio => McpTransportConfig::Stdio {
+                command: self.command.text.trim().to_owned(),
+                args: serde_json::from_str(&self.args_json.text)
+                    .map_err(|e| format!("参数 JSON 无效：{e}"))?,
+                cwd: optional_text(&self.cwd),
+                env: serde_json::from_str(&self.env_json.text)
+                    .map_err(|e| format!("环境变量 JSON 无效：{e}"))?,
+            },
+            McpTransportKind::Http => McpTransportConfig::Http {
+                url: self.url.text.trim().to_owned(),
+                headers: serde_json::from_str(&self.headers_json.text)
+                    .map_err(|e| format!("请求头 JSON 无效：{e}"))?,
+            },
+        };
+        Ok(McpServerInput {
+            server_id: id.to_owned(),
+            transport,
+            startup_timeout_sec,
+            tool_timeout_sec,
+        })
+    }
+}
+
+pub(crate) fn optional_text(field: &TextEdit) -> Option<String> {
+    let value = field.text.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -365,8 +406,7 @@ pub struct SettingsUi {
     pub provider_editor: Option<ProviderFormState>,
     pub provider_confirm_remove: Option<RedactedProvider>,
     pub model_editor: Option<ModelFormState>,
-    pub discovered_models: Option<Vec<String>>,
-    pub discovered_picked: BTreeSet<String>,
+    pub(crate) discovered_models: Option<DiscoveredModels>,
     pub protocol_picker_open: bool,
     pub protocol_trigger_rect: Option<[f32; 4]>,
     pub mcp_expanded_id: Option<String>,
@@ -381,7 +421,7 @@ pub struct SettingsUi {
     pub skill_spin_sec: f32,
     pub skill_error: Option<String>,
     pub instructions_target: Option<String>,
-    pub instructions_drafts: BTreeMap<String, InstructionDraft>,
+    pub instructions_drafts: BTreeMap<Option<String>, InstructionDraft>,
     pub instructions_loading: bool,
     pub instructions_error: Option<String>,
     pub skill_detail_enter: EnterAnim,
@@ -393,8 +433,8 @@ impl Default for SettingsUi {
     fn default() -> Self {
         Self {
             active_section: SettingsSection::Appearance,
-            font_size_edit: TextEdit::new("14.5"),
-            last_synced_font_size: 14.5,
+            font_size_edit: TextEdit::new(format_font_size(MESSAGE_FONT_SIZE_DEFAULT)),
+            last_synced_font_size: MESSAGE_FONT_SIZE_DEFAULT,
             web_search_url: TextEdit::new(""),
             web_search_key: TextEdit::new(""),
             web_search_clear_key: false,
@@ -402,7 +442,6 @@ impl Default for SettingsUi {
             provider_confirm_remove: None,
             model_editor: None,
             discovered_models: None,
-            discovered_picked: BTreeSet::new(),
             protocol_picker_open: false,
             protocol_trigger_rect: None,
             mcp_expanded_id: None,
@@ -471,13 +510,17 @@ impl SettingsUi {
         next_expiry_delay(&[self.mcp_poll_next_at], clock_sec)
     }
 
+    pub(crate) fn sync_font_size(&mut self, size: f32) {
+        self.last_synced_font_size = size;
+        self.font_size_edit = TextEdit::new(format_font_size(size));
+    }
+
     pub fn sync_from_store(&mut self, store: &AppStore) {
         let cur_fs = store.backend.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
-            self.last_synced_font_size = cur_fs;
-            self.font_size_edit = TextEdit::new(format_font_size(cur_fs));
+            self.sync_font_size(cur_fs);
         }
-        if let Some(catalog) = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+        if let Some(catalog) = store.model_catalog()
             && self.web_search_url.text.is_empty()
             && !catalog.web_search.base_url.is_empty()
         {
@@ -485,8 +528,21 @@ impl SettingsUi {
         }
     }
 
-    pub fn ensure_instruction_draft(&mut self, key: &str, saved_content: &str) {
-        let draft = self.instructions_drafts.entry(key.to_owned()).or_insert_with(|| InstructionDraft {
+    pub(crate) fn instructions_key(&self) -> Option<String> {
+        self.instructions_target.as_deref().map(workspace_key)
+    }
+
+    pub(crate) fn sync_instruction_draft(&mut self, store: &AppStore, key: Option<String>) -> bool {
+        let Some(doc) = store.backend.instructions.get(&key) else {
+            return false;
+        };
+        self.ensure_instruction_draft(key, &doc.content);
+        self.instructions_loading = false;
+        true
+    }
+
+    pub fn ensure_instruction_draft(&mut self, key: Option<String>, saved_content: &str) {
+        let draft = self.instructions_drafts.entry(key).or_insert_with(|| InstructionDraft {
             editor: TextEdit::new(saved_content),
             saved: saved_content.to_owned(),
         });
@@ -506,30 +562,43 @@ impl SettingsUi {
         };
     }
 
+    pub(crate) fn invalidate_discovery_if_changed(&self, store: &mut AppStore) -> bool {
+        store
+            .pending
+            .discovery
+            .take_if(|req| {
+                self.provider_editor.as_ref().is_none_or(|form| {
+                    req.provider_id != form.provider_id.text.trim()
+                        || req.protocol != form.protocol
+                        || req.base_url != form.base_url.text.trim()
+                        || req.api_key_hash != crate::state::content_hash(form.api_key.text.trim())
+                })
+            })
+            .is_some()
+    }
+
     pub fn toggle_discovered(&mut self, model_id: &str) {
-        toggle_set(&mut self.discovered_picked, model_id);
+        if let Some(models) = &mut self.discovered_models {
+            toggle_set(&mut models.picked, model_id);
+        }
     }
 
     pub fn adopt_discovered(&mut self) {
-        let Some(ref candidates) = self.discovered_models else {
+        let (Some(models), Some(form)) = (self.discovered_models.take(), self.provider_editor.as_mut())
+        else {
             return;
         };
-        if let Some(form) = self.provider_editor.as_mut() {
-            for id in candidates {
-                if self.discovered_picked.contains(id) && !form.models.iter().any(|m| m.model_id.trim() == id)
-                {
-                    form.models.push(ModelConfigurationInput {
-                        model_id: id.clone(),
-                        max_context_tokens: None,
-                        max_output_tokens: None,
-                        reasoning_variants: None,
-                        icon: None,
-                    });
-                }
+        for id in models.candidates {
+            if models.picked.contains(&id) && !form.models.iter().any(|m| m.model_id.trim() == id) {
+                form.models.push(ModelConfigurationInput {
+                    model_id: id,
+                    max_context_tokens: None,
+                    max_output_tokens: None,
+                    reasoning_variants: None,
+                    icon: None,
+                });
             }
         }
-        self.discovered_models = None;
-        self.discovered_picked.clear();
     }
 }
 

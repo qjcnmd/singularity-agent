@@ -3,7 +3,6 @@ use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::state::AppStore;
-use crate::state::workspace::workspace_key;
 use crate::theme::ThemeTokens;
 use crate::ui::primitives::{dialog_body_max_h, dialog_footer};
 
@@ -20,13 +19,8 @@ pub(crate) fn mcp_section_view<S: 'static>(
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
-    let servers = store
-        .active_workspace()
-        .and_then(|r| store.backend.mcp_servers.get(&Some(workspace_key(r))))
-        .or_else(|| store.backend.mcp_servers.get(&None))
-        .map_or(&[][..], Vec::as_slice);
     let mut rows = Vec::new();
-    for state in servers {
+    for state in store.visible_mcp_servers() {
         let srv = &state.server;
         let open = ui.mcp_expanded_id.as_deref() == Some(srv.server_id.as_str());
         let (tl, ep) = match &srv.transport {

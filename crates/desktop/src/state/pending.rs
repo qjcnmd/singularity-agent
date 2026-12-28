@@ -20,6 +20,15 @@ pub enum PendingAction {
     SaveInstructions(Option<String>),
 }
 
+pub(crate) struct ModelDiscovery {
+    pub(crate) seq: u64,
+    pub(crate) provider_id: String,
+    pub(crate) protocol: protocol::ProviderApiProtocol,
+    pub(crate) base_url: String,
+    pub(crate) api_key_hash: u64,
+    pub(crate) result: Option<Result<Vec<String>, String>>,
+}
+
 pub type DecodedImageEvent = (crate::bridge::ImageDecodeKey, Result<(u32, u32, Vec<u8>), String>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]

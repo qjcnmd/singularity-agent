@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use protocol::{ModelConfigurationInput, ProviderApiProtocol, RedactedProvider};
 use rune::{Cursor, El, ScrollSpec, col, el, row};
 use rune_kit::{Checkbox, Kit};
@@ -15,8 +13,8 @@ use crate::ui::CachedTheme;
 use crate::ui::primitives::{close_button, dialog_body_max_h, dialog_footer, icon_button};
 
 use super::{
-    ModelFormState, ProviderFormState, SettingsAction, SettingsUi, field_col, format_model_summary, hline,
-    lbl, primary_button, secondary_button, settings_card, text_btn,
+    DiscoveredModels, ModelFormState, ProviderFormState, SettingsAction, SettingsUi, field_col,
+    format_model_summary, hline, lbl, primary_button, secondary_button, settings_card, text_btn,
 };
 
 use super::widgets::{
@@ -31,7 +29,7 @@ pub(crate) fn models_section_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
-    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.model_catalog();
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && providers.is_empty());
     let busy = store.pending.provider_pending();
@@ -40,7 +38,7 @@ pub(crate) fn models_section_view<S: 'static>(
         let expanded = ui
             .provider_editor
             .as_ref()
-            .is_some_and(|e| !e.is_new && e.original_id.as_deref() == Some(p.provider_id.as_str()));
+            .is_some_and(|e| e.original_id.as_deref() == Some(p.provider_id.as_str()));
         rows.push(provider_row_view(
             p,
             expanded,
@@ -53,7 +51,7 @@ pub(crate) fn models_section_view<S: 'static>(
             on_ui.clone(),
         ));
     }
-    if let Some(form) = ui.provider_editor.as_ref().filter(|e| e.is_new) {
+    if let Some(form) = ui.provider_editor.as_ref().filter(|e| e.original_id.is_none()) {
         rows.push(provider_editor_view(form, store, tokens, kit, ui, on_action.clone(), on_ui));
     } else {
         let add = on_action.clone();
@@ -189,7 +187,7 @@ pub(super) fn provider_editor_view<S: 'static>(
     let save_err = store.pending.action_errors.get(&action);
     let (l_id, l_url, l_name, l_key) = (on_ui.clone(), on_ui.clone(), on_ui.clone(), on_ui);
     let mut box_el = col().w_full().px(18.0).pt(4.0).pb(18.0).gap(12.0);
-    if form.is_new {
+    if form.original_id.is_none() {
         box_el = box_el.child(input_field(
             "提供方 ID",
             &form.provider_id,
@@ -246,7 +244,8 @@ pub(super) fn provider_editor_view<S: 'static>(
             move |s| l_key(s).provider_editor.as_mut().map(|p| &mut p.api_key),
         ));
 
-    let can_disc = !form.is_fetching() && !form.base_url.text.trim().is_empty();
+    let fetching = store.pending.discovery.is_some();
+    let can_disc = !fetching && !form.base_url.text.trim().is_empty();
     let d_act = on_action.clone();
     let mut catalog = col().w_full().pt(12.0).gap(6.0).child(hline(tokens.line)).child(
         row()
@@ -255,11 +254,7 @@ pub(super) fn provider_editor_view<S: 'static>(
             .child(lbl("模型目录", 13.0, 600.0, 18.0, tokens.ink))
             .child(el().grow(1.0))
             .child(text_btn(
-                if form.is_fetching() {
-                    "获取中…"
-                } else {
-                    "获取模型"
-                },
+                if fetching { "获取中…" } else { "获取模型" },
                 tokens.accent_ink,
                 tokens.soft_fill,
                 !can_disc,
@@ -522,8 +517,7 @@ pub(crate) fn model_editor_dialog<S: 'static>(
 }
 
 pub(crate) fn discovered_models_dialog<S: 'static>(
-    candidates: &[String],
-    picked: &BTreeSet<String>,
+    models: &DiscoveredModels,
     existing: &[ModelConfigurationInput],
     enter_progress: f32,
     viewport_size: (f32, f32),
@@ -532,8 +526,8 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
 ) -> El {
     let (tokens, kit) = (&theme.tokens, &theme.kit);
     let mut list = col().w_full().min_w(0.0).px(24.0).py(8.0).gap(6.0);
-    for id in candidates {
-        let checked = picked.contains(id);
+    for id in &models.candidates {
+        let checked = models.picked.contains(id);
         let (val, act) = (id.clone(), on_action.clone());
         let mut r = row()
             .w_full()
@@ -558,7 +552,7 @@ pub(crate) fn discovered_models_dialog<S: 'static>(
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
     let footer = dialog_footer(
         secondary_button("取消", false, tokens, move |s| ca(s, SettingsAction::CloseDiscoveredModels)),
-        primary_button("添加模型", picked.is_empty(), tokens, move |s| {
+        primary_button("添加模型", models.picked.is_empty(), tokens, move |s| {
             ok(s, SettingsAction::AdoptDiscoveredModels);
         }),
     );

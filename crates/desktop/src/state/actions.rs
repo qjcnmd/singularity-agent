@@ -409,15 +409,26 @@ impl AppStore {
         }
     }
 
-    pub fn begin_discover_models(&mut self) -> u64 {
+    pub(crate) fn discover_models(
+        &mut self,
+        provider_id: &str,
+        protocol: protocol::ProviderApiProtocol,
+        base_url: &str,
+        api_key: Option<String>,
+        bridge: Option<&Bridge>,
+    ) {
         let seq = self.next_rpc_seq();
-        self.pending.discover_models_req_seq = seq;
-        self.pending.discovered_models_result = None;
-        seq
-    }
-
-    pub fn cancel_discover_models(&mut self) {
-        let _ = self.begin_discover_models();
+        self.pending.discovery = Some(super::pending::ModelDiscovery {
+            seq,
+            provider_id: provider_id.to_owned(),
+            protocol,
+            base_url: base_url.to_owned(),
+            api_key_hash: super::content_hash(api_key.as_deref().unwrap_or_default()),
+            result: None,
+        });
+        if let Some(bridge) = bridge {
+            bridge.discover_models(provider_id.to_owned(), protocol, base_url.to_owned(), api_key, seq);
+        }
     }
 
     pub(crate) fn sync_subagent_settings(

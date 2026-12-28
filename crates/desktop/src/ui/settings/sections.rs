@@ -202,11 +202,10 @@ pub fn settings_modal_view<S: 'static>(
             on_ui.clone(),
         ));
     }
-    if let Some(ref candidates) = ui.discovered_models {
+    if let Some(models) = &ui.discovered_models {
         let existing = ui.provider_editor.as_ref().map_or(&[][..], |p| p.models.as_slice());
         overlay = overlay.child(discovered_models_dialog(
-            candidates,
-            &ui.discovered_picked,
+            models,
             existing,
             sub_p,
             viewport_size,
@@ -398,7 +397,7 @@ fn web_search_section_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
-    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.model_catalog();
     let saved = catalog.map(|c| &c.web_search);
     let cred_ok = saved.is_some_and(|w| w.credential_configured);
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && c.providers.is_empty());

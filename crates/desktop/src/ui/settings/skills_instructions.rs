@@ -23,14 +23,11 @@ pub(crate) fn skills_section_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let (tokens, kit) = (&theme.tokens, &theme.kit);
-    let root = store
-        .active_workspace()
-        .map(str::to_owned)
-        .or_else(|| store.workspaces().first().map(|w| w.root.clone()));
+    let root = store.settings_workspace();
     if let Some(ref skill) = ui.selected_skill {
-        return skill_detail_view(skill, root.as_deref(), store, theme, ui, on_action);
+        return skill_detail_view(skill, root, store, theme, ui, on_action);
     }
-    let catalog = root.as_deref().and_then(|r| store.backend.skills.get(r, skills_cache_read_instant()));
+    let catalog = root.and_then(|r| store.backend.skills.get(r, skills_cache_read_instant()));
     let skill_loading = ui.skill_loading;
     let r_act = on_action.clone();
     let refresh_btn = el()
@@ -271,22 +268,25 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .child(tab_pill("全局".into(), ui.instructions_target.is_none(), tokens, move |s| {
             g_act(s, SettingsAction::SelectInstructionsTarget(None));
         }));
+    let lookup = ui.instructions_key();
     for ws in store.workspaces() {
         let key = workspace_key(&ws.root);
         let raw_root = ws.root.clone();
-        let active = ui.instructions_target.as_deref().map(workspace_key).as_deref() == Some(key.as_str());
+        let active = lookup.as_ref() == Some(&key);
         let act = on_action.clone();
         tabs = tabs.child(tab_pill(workspace_name(ws), active, tokens, move |s| {
             act(s, SettingsAction::SelectInstructionsTarget(Some(raw_root.clone())));
         }));
     }
-    let lookup = ui.instructions_target.as_deref().map(workspace_key);
-    let dkey = lookup.clone().unwrap_or_else(|| "global".into());
     let saved = store.backend.instructions.get(&lookup);
-    let fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
-    let draft = ui.instructions_drafts.get(&dkey).map_or(&fallback, |d| &d.editor);
+    let fallback;
+    let draft = if let Some(draft) = ui.instructions_drafts.get(&lookup) {
+        &draft.editor
+    } else {
+        fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
+        &fallback
+    };
     let dirty = saved.is_some_and(|d| draft.text != d.content);
-    let dkey_e = dkey;
     let saving = store.pending.instructions_save_seq.is_some();
     let editor = TextArea::new(draft)
         .label("自定义指令内容")
@@ -296,7 +296,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .rows(20)
         .max_height(340.0)
         .scroll_bar(true)
-        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&dkey_e).map(|d| &mut d.editor))
+        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&lookup).map(|d| &mut d.editor))
         .build(kit)
         .w_full();
 

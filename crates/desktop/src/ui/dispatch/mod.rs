@@ -27,7 +27,7 @@ use super::file_panel::FilePanelAction;
 use super::header::HeaderAction;
 use super::model_picker::ModelPickerAction;
 use super::right_rail::RightRailAction;
-use super::settings::{McpTransportKind, SettingsAction, SettingsSection};
+use super::settings::{SettingsAction, SettingsSection};
 use super::sidebar::{SidebarAction, SidebarContextMenu};
 use super::{DesktopApp, ImageLightboxState, RemovalDialog, RemovalTarget};
 
@@ -41,6 +41,7 @@ pub(crate) use composer::{rect_close, sync_picker_effort};
 pub use panels::{handle_file_panel, handle_right_rail};
 pub(crate) use panels::{open_subagent_tab, sync_right_rail_open};
 pub use settings::handle_settings;
+use settings::open_settings_section;
 pub(super) use sidebar::submit_removal;
 pub use sidebar::{handle_header, handle_sidebar};
 
@@ -192,13 +193,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     }
 }
 
-pub(super) fn settings_workspace(app: &DesktopApp) -> Option<String> {
-    app.store
-        .active_workspace()
-        .map(str::to_owned)
-        .or_else(|| app.store.workspaces().first().map(|w| w.root.clone()))
-}
-
 pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
     app.store.refresh_context_preview(app.bridge.as_ref());
 }
@@ -327,56 +321,5 @@ pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {
             app.composer.file_candidates =
                 filter_file_candidates(&changed, &trig.query).into_iter().map(str::to_owned).collect();
         }
-    }
-}
-
-pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
-    app.store.ui.settings_modal_open = true;
-    app.settings.active_section = section;
-    app.settings.sync_from_store(&app.store);
-    fetch_settings_section(app, section);
-}
-
-pub(super) fn sync_instruction_draft(app: &mut DesktopApp) {
-    let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-    if let Some(doc) = app.store.backend.instructions.get(&inst_key) {
-        let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
-        app.settings.ensure_instruction_draft(&target_key, &doc.content);
-        app.settings.instructions_loading = false;
-    }
-}
-
-pub(super) fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
-    if section == SettingsSection::Instructions {
-        sync_instruction_draft(app);
-    }
-    let Some(bridge) = app.bridge.as_ref() else {
-        return;
-    };
-    match section {
-        SettingsSection::Subagents => {
-            app.store.sync_subagent_settings(bridge, None);
-        }
-        SettingsSection::Models => bridge.read_models(),
-        SettingsSection::Mcp => {
-            let ws = app.store.active_workspace().map(str::to_owned);
-            bridge.mcp_list(ws);
-        }
-        SettingsSection::Skills => {
-            if let Some(ws) = settings_workspace(app) {
-                app.settings.skill_loading = true;
-                app.settings.skill_error = None;
-                bridge.list_skills(ws, false);
-            }
-        }
-        SettingsSection::Instructions => {
-            let target = app.settings.instructions_target.clone();
-            let inst_key = target.as_deref().map(workspace_key);
-            if !app.store.backend.instructions.contains_key(&inst_key) {
-                app.settings.instructions_loading = true;
-            }
-            bridge.read_instructions(target);
-        }
-        SettingsSection::Appearance | SettingsSection::WebSearch => {}
     }
 }
