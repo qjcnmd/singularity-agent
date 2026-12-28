@@ -4,7 +4,7 @@ use crate::session::{BackgroundTask, BashStatus, CommandOutputSnapshot};
 use protocol::BackgroundTaskState;
 
 use crate::tools::output::format_spill_note;
-use crate::tools::registry::{ToolDisplay, ToolExecution};
+use crate::tools::registry::ToolExecution;
 
 pub(super) fn output_text(output: &CommandOutputSnapshot) -> String {
     let mut result = if output.text.is_empty() {
@@ -50,10 +50,10 @@ pub(super) fn task_result(
         .with_bash_status(bash_status(&task.state))
         .with_task_header(header)
         .with_spill_path(spill_path)
-        .with_display(ToolDisplay {
-            output: serde_json::to_string(&summary).expect("task result serializes"),
-            background_task_id: track_live_task.then(|| task.task_id.clone()),
-        })
+        .with_display(
+            serde_json::to_string(&summary).expect("task result serializes"),
+            track_live_task.then(|| task.task_id.clone()),
+        )
 }
 
 fn bash_status(state: &BackgroundTaskState) -> BashStatus {

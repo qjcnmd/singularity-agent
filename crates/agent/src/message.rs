@@ -116,65 +116,36 @@ pub fn attach_usage(items: &mut [protocol::HistoryItem], usage: &protocol::Sessi
 
 pub(crate) fn tool_result_message(
     tool_call_id: String,
-    mut execution: ToolExecution,
+    execution: ToolExecution,
 ) -> (Message, Option<MessageDisplay>, Vec<crate::image::InputImage>) {
-    let images = execution.take_images();
+    let is_error = execution.is_error();
+    let (block, display, images) = execution.into_message_parts();
     let mut content = Vec::with_capacity(1 + images.len());
-    let mut block = ContentBlock::text(execution.take_content());
-    if let Some(injected) = execution.take_injected() {
-        block = block.with_injection(*injected);
-    }
     content.push(block);
     content.extend(images.iter().map(|image| ContentBlock::Image(image.attachment.clone())));
-    let (output, background_task_id) = execution
-        .take_display()
-        .map_or((None, None), |display| (Some(display.output), display.background_task_id));
-    let record = crate::session::ToolDisplayRecord {
-        output,
-        background_task_id,
-        duration_ms: execution.duration_ms(),
-        read_source: execution.read_source(),
-        file_created: execution.file_created(),
-        diff_stats: execution.diff_stats(),
-        spill_path: execution.spill_path().map(str::to_owned),
-        bash_status: execution.bash_status(),
-        task_header: execution.task_header().map(str::to_owned),
-    };
-    let display = (!record.is_empty()).then_some(MessageDisplay::Tool(record));
-    let message = Message::ToolResult {
-        content,
-        tool_call_id,
-        is_error: execution.is_error(),
-    };
-    (message, display, images)
+    let message = Message::ToolResult { content, tool_call_id, is_error };
+    (message, display.map(MessageDisplay::Tool), images)
 }
 
 pub fn public_tool_result(
     message: &Message,
     display: Option<&MessageDisplay>,
 ) -> Option<protocol::ToolResult> {
-    let Message::ToolResult { content: _, tool_call_id: _, is_error } = message else {
+    let Message::ToolResult { is_error, .. } = message else {
         return None;
     };
-    let (output, background_task_id, duration_ms, read_source, file_created, diff_stats) = match display {
-        Some(MessageDisplay::Tool(record)) => (
-            record.output.clone().unwrap_or_else(|| message.content_text()),
-            record.background_task_id.clone(),
-            record.duration_ms,
-            record.read_source,
-            record.file_created,
-            record.diff_stats,
-        ),
-        _ => (message.content_text(), None, None, None, None, None),
+    let record = match display {
+        Some(MessageDisplay::Tool(record)) => record,
+        _ => &crate::session::ToolDisplayRecord::default(),
     };
     Some(protocol::ToolResult {
-        output,
-        background_task_id,
+        output: record.output.clone().unwrap_or_else(|| message.content_text()),
+        background_task_id: record.background_task_id.clone(),
         images: message.images().cloned().collect(),
         is_error: *is_error,
-        duration_ms,
-        read_source,
-        file_created,
-        diff_stats,
+        duration_ms: record.duration_ms,
+        read_source: record.read_source,
+        file_created: record.file_created,
+        diff_stats: record.diff_stats,
     })
 }

@@ -3,125 +3,107 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::bash;
+use crate::image::InputImage;
+use crate::session::ToolDisplayRecord;
+use model::ContentBlock;
 
 #[derive(Debug, Default)]
-pub(crate) enum ToolOutcomeMeta {
+enum ToolOutcome {
     #[default]
     Plain,
+    Error,
     Read(protocol::ReadSource),
-    Edited(protocol::DiffStats),
-    Written {
-        file_created: bool,
+    FileChange {
+        file_created: Option<bool>,
         diff_stats: protocol::DiffStats,
     },
     Background,
 }
 
-#[derive(Debug)]
-enum ToolOutcome {
-    Ok(ToolOutcomeMeta),
-    Error,
-}
-
 #[derive(Debug, Default)]
-struct ToolClearingMeta {
-    spill_path: Option<String>,
-    bash_status: Option<crate::session::BashStatus>,
-    task_header: Option<String>,
-}
-
-#[derive(Debug)]
 pub(crate) struct ToolExecution {
     content: String,
     injected: Option<Box<model::InjectedBlock>>,
-    display: Option<Box<ToolDisplay>>,
-    clearing: Option<Box<ToolClearingMeta>>,
-    images: Vec<crate::image::InputImage>,
+    display: Option<Box<ToolDisplayRecord>>,
+    images: Vec<InputImage>,
     outcome: ToolOutcome,
-    duration_ms: Option<u64>,
     invalidate_prefix: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct ToolDisplay {
-    pub output: String,
-    pub background_task_id: Option<String>,
 }
 
 impl ToolExecution {
     pub(crate) fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            injected: None,
-            display: None,
-            clearing: None,
-            images: Vec::new(),
-            outcome: ToolOutcome::Ok(ToolOutcomeMeta::Plain),
-            duration_ms: None,
-            invalidate_prefix: false,
+            ..Self::default()
         }
     }
 
     pub(crate) fn error(content: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
-            injected: None,
-            display: None,
-            clearing: None,
-            images: Vec::new(),
             outcome: ToolOutcome::Error,
-            duration_ms: None,
-            invalidate_prefix: false,
+            ..Self::text(content)
         }
     }
 
-    pub(crate) fn with_display(mut self, display: ToolDisplay) -> Self {
-        self.display = Some(Box::new(display));
+    pub(super) fn read(content: String, source: protocol::ReadSource) -> Self {
+        Self {
+            content,
+            outcome: ToolOutcome::Read(source),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn file_change(
+        content: String,
+        output: String,
+        file_created: Option<bool>,
+        diff_stats: protocol::DiffStats,
+    ) -> Self {
+        Self {
+            content,
+            outcome: ToolOutcome::FileChange { file_created, diff_stats },
+            ..Self::default()
+        }
+        .with_display(output, None)
+    }
+
+    fn display_mut(&mut self) -> &mut ToolDisplayRecord {
+        self.display.get_or_insert_default()
+    }
+
+    pub(super) fn with_display(mut self, output: String, background_task_id: Option<String>) -> Self {
+        let record = self.display_mut();
+        record.output = Some(output);
+        record.background_task_id = background_task_id;
         self
     }
 
-    pub(crate) fn with_spill_path(mut self, spill_path: Option<String>) -> Self {
+    pub(super) fn with_spill_path(mut self, spill_path: Option<String>) -> Self {
         self.set_spill_path(spill_path);
         self
     }
 
-    pub(crate) fn set_spill_path(&mut self, spill_path: Option<String>) {
+    pub(super) fn set_spill_path(&mut self, spill_path: Option<String>) {
         if let Some(path) = spill_path {
-            self.clearing.get_or_insert_with(Default::default).spill_path = Some(path);
+            self.display_mut().spill_path = Some(path);
         }
     }
 
-    pub(crate) fn with_bash_status(mut self, status: crate::session::BashStatus) -> Self {
-        self.clearing.get_or_insert_with(Default::default).bash_status = Some(status);
+    pub(super) fn with_bash_status(mut self, status: crate::session::BashStatus) -> Self {
+        self.display_mut().bash_status = Some(status);
         self
     }
 
-    pub(crate) fn with_task_header(mut self, header: String) -> Self {
-        self.clearing.get_or_insert_with(Default::default).task_header = Some(header);
+    pub(super) fn with_task_header(mut self, header: String) -> Self {
+        self.display_mut().task_header = Some(header);
         self
     }
 
-    fn with_outcome_meta(mut self, meta: ToolOutcomeMeta) -> Self {
+    pub(super) fn with_background_yield(mut self) -> Self {
         if !self.is_error() {
-            self.outcome = ToolOutcome::Ok(meta);
+            self.outcome = ToolOutcome::Background;
         }
         self
-    }
-
-    pub(crate) fn with_read_source(self, source: protocol::ReadSource) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Read(source))
-    }
-
-    pub(crate) fn with_diff_stats(self, diff_stats: protocol::DiffStats) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Edited(diff_stats))
-    }
-
-    pub(crate) fn with_write_outcome(self, file_created: bool, diff_stats: protocol::DiffStats) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Written { file_created, diff_stats })
-    }
-
-    pub(crate) fn with_background_yield(self) -> Self {
-        self.with_outcome_meta(ToolOutcomeMeta::Background)
     }
 
     pub(crate) fn mark_error(&mut self) {
@@ -137,10 +119,10 @@ impl ToolExecution {
     }
 
     pub(crate) fn set_duration_ms(&mut self, duration_ms: u64) {
-        self.duration_ms = Some(duration_ms);
+        self.display_mut().duration_ms = Some(duration_ms);
     }
 
-    pub(crate) fn push_image(&mut self, image: crate::image::InputImage) {
+    pub(crate) fn push_image(&mut self, image: InputImage) {
         self.images.push(image);
     }
 
@@ -157,16 +139,12 @@ impl ToolExecution {
     }
 
     #[cfg(test)]
-    pub(crate) fn display(&self) -> Option<&ToolDisplay> {
+    pub(super) fn display(&self) -> Option<&ToolDisplayRecord> {
         self.display.as_deref()
     }
 
-    pub(crate) fn into_display_or_content(self) -> String {
-        self.display.map_or(self.content, |display| display.output)
-    }
-
-    pub(crate) fn take_content(&mut self) -> String {
-        std::mem::take(&mut self.content)
+    pub(super) fn into_display_or_content(self) -> String {
+        self.display.and_then(|record| record.output).unwrap_or(self.content)
     }
 
     pub(crate) fn with_injected(mut self, injected: model::InjectedBlock) -> Self {
@@ -174,15 +152,7 @@ impl ToolExecution {
         self
     }
 
-    pub(crate) fn take_injected(&mut self) -> Option<Box<model::InjectedBlock>> {
-        self.injected.take()
-    }
-
-    pub(crate) fn take_display(&mut self) -> Option<ToolDisplay> {
-        self.display.take().map(|display| *display)
-    }
-
-    pub(crate) fn take_images(&mut self) -> Vec<crate::image::InputImage> {
+    pub(super) fn take_images(&mut self) -> Vec<InputImage> {
         std::mem::take(&mut self.images)
     }
 
@@ -190,47 +160,35 @@ impl ToolExecution {
         matches!(self.outcome, ToolOutcome::Error)
     }
 
-    pub(crate) fn duration_ms(&self) -> Option<u64> {
-        self.duration_ms
+    pub(super) fn duration_ms(&self) -> Option<u64> {
+        self.display.as_ref().and_then(|record| record.duration_ms)
     }
 
-    pub(crate) fn spill_path(&self) -> Option<&str> {
-        self.clearing.as_deref().and_then(|meta| meta.spill_path.as_deref())
-    }
-
-    pub(crate) fn bash_status(&self) -> Option<crate::session::BashStatus> {
-        self.clearing.as_deref().and_then(|meta| meta.bash_status)
-    }
-
-    pub(crate) fn task_header(&self) -> Option<&str> {
-        self.clearing.as_deref().and_then(|meta| meta.task_header.as_deref())
-    }
-
-    pub(crate) fn read_source(&self) -> Option<protocol::ReadSource> {
-        match self.outcome {
-            ToolOutcome::Ok(ToolOutcomeMeta::Read(source)) => Some(source),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn file_created(&self) -> Option<bool> {
-        match self.outcome {
-            ToolOutcome::Ok(ToolOutcomeMeta::Written { file_created, .. }) => Some(file_created),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn diff_stats(&self) -> Option<protocol::DiffStats> {
-        match self.outcome {
-            ToolOutcome::Ok(
-                ToolOutcomeMeta::Edited(diff_stats) | ToolOutcomeMeta::Written { diff_stats, .. },
-            ) => Some(diff_stats),
-            _ => None,
-        }
+    #[cfg(test)]
+    pub(super) fn spill_path(&self) -> Option<&str> {
+        self.display()?.spill_path.as_deref()
     }
 
     pub(crate) fn yielded_to_background(&self) -> bool {
-        matches!(self.outcome, ToolOutcome::Ok(ToolOutcomeMeta::Background))
+        matches!(self.outcome, ToolOutcome::Background)
+    }
+
+    pub(crate) fn into_message_parts(self) -> (ContentBlock, Option<ToolDisplayRecord>, Vec<InputImage>) {
+        let mut block = ContentBlock::text(self.content);
+        if let Some(injected) = self.injected {
+            block = block.with_injection(*injected);
+        }
+        let mut display = self.display.map(|record| *record);
+        match self.outcome {
+            ToolOutcome::Read(source) => display.get_or_insert_default().read_source = Some(source),
+            ToolOutcome::FileChange { file_created, diff_stats } => {
+                let record = display.get_or_insert_default();
+                record.file_created = file_created;
+                record.diff_stats = Some(diff_stats);
+            }
+            ToolOutcome::Plain | ToolOutcome::Error | ToolOutcome::Background => {}
+        }
+        (block, display, self.images)
     }
 }
 

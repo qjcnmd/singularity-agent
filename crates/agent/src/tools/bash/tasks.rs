@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::session::{
     BackgroundTask, LedgerRecord, MessageDisplay, SessionData, SessionEntry, SessionError, new_entry_id,
 };
-use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolDisplay, ToolExecution, error_result};
+use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolExecution, error_result};
 use model::{ContentBlock, Message};
 
 use super::exec::{Outcome, Process, ProcessEvent};
@@ -248,11 +248,11 @@ impl BashTasks {
         } else {
             tasks.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n\n")
         })
-        .with_display(ToolDisplay {
-            output: serde_json::to_string(&tasks.into_iter().map(|(_, summary)| summary).collect::<Vec<_>>())
+        .with_display(
+            serde_json::to_string(&tasks.into_iter().map(|(_, summary)| summary).collect::<Vec<_>>())
                 .expect("task summaries serialize"),
-            background_task_id: None,
-        })
+            None,
+        )
     }
 
     pub(crate) fn output(&self, task_id: &str, signal: &CancellationToken) -> ToolExecution {

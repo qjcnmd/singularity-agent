@@ -14,7 +14,7 @@ use tokio::task::spawn_blocking;
 use super::bash;
 use super::code_exec;
 use super::edit;
-pub(crate) use super::execution::{OutputBudget, ToolConcurrency, ToolContext, ToolDisplay, ToolExecution};
+pub(crate) use super::execution::{OutputBudget, ToolConcurrency, ToolContext, ToolExecution};
 use super::glob;
 use super::grep;
 use super::mcp;

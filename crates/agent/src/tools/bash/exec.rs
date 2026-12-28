@@ -17,7 +17,7 @@ use tokio::time::{Instant, Interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::output::{CaptureState, SandboxCapture, SizeDisplay};
-use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolDisplay, ToolExecution};
+use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolExecution};
 
 use super::pump::OutputStreams;
 #[cfg(windows)]
@@ -358,10 +358,7 @@ fn build_finished_execution(
     }
     .with_bash_status(bash_status)
     .with_spill_path(finished.model_snapshot.full_output.clone())
-    .with_display(ToolDisplay {
-        output: ui_display,
-        background_task_id: None,
-    });
+    .with_display(ui_display, None);
     execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
     (execution, finished.model_snapshot)
 }

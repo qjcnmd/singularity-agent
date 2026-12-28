@@ -6,7 +6,7 @@ use model::WebSearchAccess;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::registry::{OutputBudget, ToolDisplay};
+use super::registry::OutputBudget;
 use super::{ToolContext, ToolExecution, error_result};
 use protocol::BuiltinToolName;
 
@@ -267,10 +267,9 @@ async fn bound_output(
     })
     .await
     .expect("web output formatting completes while the runtime is running");
-    ToolExecution::text(model_text).with_spill_path(spill_path).with_display(ToolDisplay {
-        output: bounded_display,
-        background_task_id: None,
-    })
+    ToolExecution::text(model_text)
+        .with_spill_path(spill_path)
+        .with_display(bounded_display, None)
 }
 
 fn format_search_results(query: &str, results: &[SearchResultItem]) -> String {

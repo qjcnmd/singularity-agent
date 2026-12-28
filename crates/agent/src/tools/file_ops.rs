@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use super::registry::{
-    ABORTED_MESSAGE, COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolDisplay, ToolExecution, error_result,
+    ABORTED_MESSAGE, COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolExecution, error_result,
     normalized_joined_path_key,
 };
 use crate::session::{SessionData, SessionEntry};
@@ -644,14 +644,7 @@ fn build_diff_execution(message: String, report: DiffReport, file_created: Optio
         deleted: u32::try_from(report.deleted).unwrap_or(u32::MAX),
         truncated: report.truncated,
     };
-    let exec = ToolExecution::text(message).with_display(ToolDisplay {
-        output: report.display_output,
-        background_task_id: None,
-    });
-    match file_created {
-        Some(created) => exec.with_write_outcome(created, stats),
-        None => exec.with_diff_stats(stats),
-    }
+    ToolExecution::file_change(message, report.display_output, file_created, stats)
 }
 
 fn format_edit_result(path: &str, before: &str, after: &str, used_fuzzy: bool) -> ToolExecution {

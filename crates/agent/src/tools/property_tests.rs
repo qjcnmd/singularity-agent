@@ -74,15 +74,23 @@ async fn write_and_tool_validation_contracts() {
         };
         write::execute(args, tmp.0.clone(), Arc::clone(&reads), sig.clone())
     };
-    let created = run_write("alpha\nbeta\n").await;
-    assert!(!created.is_error() && created.file_created() == Some(true));
-    assert_eq!(created.diff_stats(), Some(protocol::DiffStats { added: 2, deleted: 0, truncated: false }));
-    assert!(created.display().expect("ui").output.contains("+alpha"));
+    let write_display = |execution: super::ToolExecution| {
+        let (message, display, _) = crate::message::tool_result_message("write".to_owned(), execution);
+        assert!(matches!(message, model::Message::ToolResult { is_error: false, .. }));
+        let Some(crate::session::MessageDisplay::Tool(record)) = display else {
+            panic!("write result must include a display record");
+        };
+        record
+    };
+    let created = write_display(run_write("alpha\nbeta\n").await);
+    assert_eq!(created.file_created, Some(true));
+    assert_eq!(created.diff_stats, Some(protocol::DiffStats { added: 2, deleted: 0, truncated: false }));
+    assert!(created.output.expect("ui").contains("+alpha"));
 
-    let updated = run_write("alpha\ngamma\ndelta\n").await;
-    assert!(!updated.is_error() && updated.file_created() == Some(false));
-    assert_eq!(updated.diff_stats(), Some(protocol::DiffStats { added: 2, deleted: 1, truncated: false }));
-    let ui = &updated.display().expect("ui").output;
+    let updated = write_display(run_write("alpha\ngamma\ndelta\n").await);
+    assert_eq!(updated.file_created, Some(false));
+    assert_eq!(updated.diff_stats, Some(protocol::DiffStats { added: 2, deleted: 1, truncated: false }));
+    let ui = updated.output.expect("ui");
     assert!(ui.contains("-beta") && ui.contains("+gamma"));
 
     std::fs::write(tmp.0.join("bin.dat"), b"abc\0def").expect("write bin");
