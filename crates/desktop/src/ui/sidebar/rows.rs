@@ -386,11 +386,7 @@ pub(super) fn sidebar_footer<S: 'static>(
     } else {
         "切换到深色外观"
     };
-    let ic = if tokens.dark {
-        icons::sun(15.0, tokens.ink_soft, 1.65)
-    } else {
-        icons::moon(15.0, tokens.ink_soft, 1.65)
-    };
+    let ic = icons::current_theme(tokens.dark, 15.0, tokens.ink_soft);
     let theme_btn = icon_btn("sidebar-theme-toggle", 32.0, 9.0, theme_lbl, tokens, ic, move |s| {
         on_action(s, SidebarAction::ToggleTheme);
     });

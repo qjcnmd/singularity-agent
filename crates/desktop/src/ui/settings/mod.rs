@@ -440,17 +440,14 @@ impl SettingsUi {
         &self,
         row: El,
         key: String,
-        icon: Option<super::activity_icons::ActivityIcon>,
-        color: Color,
+        icon: super::activity_icons::ActivityIcon,
+        tokens: &ThemeTokens,
         action: impl Fn(&mut S, SettingsAction) + 'static,
     ) -> El {
         let row = row.key(key.clone()).gap(9.0);
-        let Some(icon) = icon else {
-            return row.child(el().size(16.0, 16.0));
-        };
         let active = self.hovered_icon.as_ref() == Some(&key) && self.icon_motion.is_active();
         let progress = if active { self.icon_motion.progress() } else { 1.0 };
-        let glyph = super::activity_icons::hover_icon(icon, 16.0, color, progress);
+        let glyph = super::activity_icons::hover_icon(icon, 16.0, tokens.ink_soft, progress);
         row.on_hover_change(move |s: &mut S, over, _| action(s, SettingsAction::HoverIcon(key.clone(), over)))
             .child(glyph)
     }

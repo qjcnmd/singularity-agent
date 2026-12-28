@@ -40,7 +40,7 @@ pub fn settings_modal_view<S: 'static>(
     let modal_w = SETTINGS_MODAL_WIDTH.min((viewport_size.0 - 48.0).max(360.0));
     let modal_h = SETTINGS_MODAL_HEIGHT.min((viewport_size.1 - 48.0).max(320.0));
     let busy = has_pending_model_mutation(store);
-    let mut nav = col().w_full().gap(4.0);
+    let mut nav = col().w_full();
     for section in SettingsSection::ALL {
         let selected = ui.active_section == section;
         let act = on_action.clone();
@@ -50,21 +50,21 @@ pub fn settings_modal_view<S: 'static>(
             SettingsSection::Mcp => Some(ActivityIcon::Mcp),
             SettingsSection::Subagents => Some(ActivityIcon::Subagent),
             SettingsSection::WebSearch => Some(ActivityIcon::WebSearch),
-            SettingsSection::Models | SettingsSection::Instructions | SettingsSection::Appearance => None,
+            SettingsSection::Models => Some(ActivityIcon::Model),
+            SettingsSection::Instructions => Some(ActivityIcon::Instructions),
+            SettingsSection::Appearance => None,
         };
-        let item_el = if section == SettingsSection::Appearance {
-            let glyph = if tokens.dark {
-                crate::icons::sun
-            } else {
-                crate::icons::moon
-            };
-            row().key(key).gap(9.0).child(glyph(16.0, tokens.ink_soft, 1.65))
+        let item_el = if let Some(icon) = icon {
+            ui.icon_row(row(), key, icon, tokens, on_action.clone())
         } else {
-            ui.icon_row(row(), key, icon, tokens.ink_soft, on_action.clone())
+            row()
+                .key(key)
+                .gap(9.0)
+                .child(crate::icons::current_theme(tokens.dark, 16.0, tokens.ink_soft))
         }
         .role("button")
         .w_full()
-        .h(32.0)
+        .h(36.0)
         .px(11.0)
         .radius(RADIUS_MD)
         .center_y()

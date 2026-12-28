@@ -6,6 +6,8 @@ use rune::{Color, El, Path, Shape, el};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActivityIcon {
+    Model,
+    Instructions,
     PanelP13,
     StepsSummary,
     Thinking,
@@ -177,6 +179,14 @@ pub(super) fn hover_icon(kind: ActivityIcon, size: f32, color: Color, progress: 
 pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running: bool, time_sec: f32) -> El {
     let w = stroke_w(size, 1.85);
     let shape = match kind {
+        ActivityIcon::Model | ActivityIcon::Instructions => {
+            let progress = if running {
+                ease_in_out(time_sec / CYCLE_SEC)
+            } else {
+                1.0
+            };
+            build_setting_icon(kind, w, color, progress)
+        }
         ActivityIcon::PanelP13 => build_panel_p13(w, color, time_sec),
         ActivityIcon::StepsSummary => build_steps_summary(w, color, running, time_sec),
         ActivityIcon::Thinking => build_thinking(w, color, running, time_sec),
@@ -195,6 +205,32 @@ pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running
         ActivityIcon::OtherTool => build_other_tool(w, color, running, time_sec),
     };
     el().size(size, size).shape(shape.view_box(24.0, 24.0))
+}
+
+fn build_setting_icon(kind: ActivityIcon, w: f32, color: Color, progress: f32) -> Shape {
+    static CUBE: OnceLock<Path> = OnceLock::new();
+    static PAGE: OnceLock<Path> = OnceLock::new();
+    let (outline, lines): (_, &[[[f32; 2]; 2]]) = if kind == ActivityIcon::Model {
+        (
+            cached_path(&CUBE, "M12 2L21 7V17L12 22L3 17V7Z"),
+            &[
+                [[12.0, 12.0], [3.0, 7.0]],
+                [[12.0, 12.0], [21.0, 7.0]],
+                [[12.0, 12.0], [12.0, 22.0]],
+            ],
+        )
+    } else {
+        (
+            cached_path(&PAGE, "M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11ZM14 2.5v6h6"),
+            &[[[8.0, 12.0], [16.0, 12.0]], [[8.0, 16.0], [13.0, 16.0]]],
+        )
+    };
+    let mut shape = push_path(Shape::new(), outline, w, color);
+    for &[start, end] in lines {
+        let tip = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * progress);
+        shape = shape.segment(start, tip, w, LineCap::Round, color);
+    }
+    shape
 }
 
 fn build_panel_p13(w: f32, color: Color, progress: f32) -> Shape {

@@ -260,11 +260,12 @@ pub(super) fn view<S: 'static>(
                 .on_press(move |s: &mut S| lock(s, SettingsAction::EditSubagents(Box::new(next.clone()))))
         };
         let icon = match field {
-            Field::Skills => Some(ActivityIcon::ReadSkill),
-            Field::Mcp => Some(ActivityIcon::Mcp),
-            Field::ReasoningEffort => Some(ActivityIcon::Thinking),
-            Field::Tools => Some(ActivityIcon::OtherTool),
-            Field::Model | Field::Instructions => None,
+            Field::Skills => ActivityIcon::ReadSkill,
+            Field::Mcp => ActivityIcon::Mcp,
+            Field::ReasoningEffort => ActivityIcon::Thinking,
+            Field::Tools => ActivityIcon::OtherTool,
+            Field::Model => ActivityIcon::Model,
+            Field::Instructions => ActivityIcon::Instructions,
         };
         let head = row()
             .w_full()
@@ -273,31 +274,27 @@ pub(super) fn view<S: 'static>(
             .px(8.0)
             .py(5.0)
             .child(
-                ui.icon_row(
-                    row(),
-                    format!("subagent-setting-{field:?}"),
-                    icon,
-                    tokens.ink_soft,
-                    on_action.clone(),
-                )
-                .role("button")
-                .label(label)
-                .expanded(expanded)
-                .grow(1.0)
-                .min_w(0.0)
-                .px(8.0)
-                .h(38.0)
-                .center_y()
-                .radius(9.0)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                    tx.instant();
-                    act(s, SettingsAction::ToggleSubagentField(field));
-                })
-                .child(lbl(label, 13.5, 500.0, 18.0, tokens.ink).shrink_by(0.0))
-                .child(el().grow(1.0))
-                .child(lbl(summary(field, draft), 12.5, 400.0, 16.0, tokens.ink_soft).min_w(0.0).truncate())
-                .child(chevron(expanded, 15.0, tokens.ink_faint)),
+                ui.icon_row(row(), format!("subagent-setting-{field:?}"), icon, tokens, on_action.clone())
+                    .role("button")
+                    .label(label)
+                    .expanded(expanded)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .h(38.0)
+                    .center_y()
+                    .radius(9.0)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+                        tx.instant();
+                        act(s, SettingsAction::ToggleSubagentField(field));
+                    })
+                    .child(lbl(label, 13.5, 500.0, 18.0, tokens.ink).shrink_by(0.0))
+                    .child(el().grow(1.0))
+                    .child(
+                        lbl(summary(field, draft), 12.5, 400.0, 16.0, tokens.ink_soft).min_w(0.0).truncate(),
+                    )
+                    .child(chevron(expanded, 15.0, tokens.ink_faint)),
             )
             .child(permission);
         let mut block = col().w_full().child(head);
