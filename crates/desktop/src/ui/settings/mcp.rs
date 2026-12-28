@@ -22,8 +22,8 @@ pub(crate) fn mcp_section_view<S: 'static>(
 ) -> El {
     let servers = store
         .active_workspace()
-        .and_then(|r| store.mcp_servers.get(&Some(workspace_key(r))))
-        .or_else(|| store.mcp_servers.get(&None))
+        .and_then(|r| store.backend.mcp_servers.get(&Some(workspace_key(r))))
+        .or_else(|| store.backend.mcp_servers.get(&None))
         .map_or(&[][..], Vec::as_slice);
     let mut rows = Vec::new();
     for state in servers {
@@ -284,7 +284,7 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
     let (cl, ca, ok) = (on_action.clone(), on_action.clone(), on_action);
     let footer = dialog_footer(
         secondary_button("取消", busy, tokens, move |s| ca(s, SettingsAction::CloseMcpEditor)),
-        primary_button(if busy { "保存中…" } else { "保存" }, busy, tokens, move |s| {
+        primary_button("保存", busy, tokens, move |s| {
             ok(s, SettingsAction::SaveMcp);
         }),
     );

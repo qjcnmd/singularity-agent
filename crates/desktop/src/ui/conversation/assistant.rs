@@ -300,7 +300,7 @@ pub(super) fn render_assistant_message<S: 'static>(
             .w_full()
             .min_w(0.0)
             .selection_group(!streaming);
-        if !streaming {
+        if !streaming && ctx.inline_lens.is_some() {
             wrap = wrap.on_selection_change(move |s: &mut S, change, _| {
                 let text = change.selection().map(|sel| sel.text().to_owned());
                 cb_sel(

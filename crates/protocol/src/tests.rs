@@ -2,7 +2,11 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::{MessageInput, RpcRequest, SessionRewindParams, SessionTextParams, UserQuestion};
+use crate::{
+    HistoryItem, MessageInput, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog,
+    RedactedProvider, RedactedWebSearchConfig, RpcRequest, SessionRewindParams, SessionStartParams,
+    SessionTextParams, TodoItem, TodoStatus, ToolStatus, UserQuestion,
+};
 
 fn rpc_method_samples() -> Vec<(&'static str, Value)> {
     vec![
@@ -16,6 +20,8 @@ fn rpc_method_samples() -> Vec<(&'static str, Value)> {
         ("instructions.save", json!({ "workspaceRoot": null, "content": "rule" })),
         ("workspace.add", json!({ "root": "/repo" })),
         ("workspace.remove", json!({ "workspaceRoot": "/repo" })),
+        ("subagent.settingsRead", json!({})),
+        ("subagent.settingsSave", json!({"tools":["read"], "skills": false})),
         ("model.read", json!({})),
         (
             "model.saveProvider",
@@ -102,6 +108,8 @@ fn rpc_method_samples() -> Vec<(&'static str, Value)> {
         ("session.abort", json!({ "sessionId": "s1" })),
         ("session.compact", json!({ "sessionId": "s1" })),
         ("session.context", json!({ "sessionId": "s1" })),
+        ("session.readSubagent", json!({ "sessionId": "s1", "agentId": "a1" })),
+        ("session.stopSubagent", json!({ "sessionId": "s1", "agentId": "a1" })),
         ("session.stopBackgroundTask", json!({ "sessionId": "s1", "taskId": "t1" })),
         (
             "session.updateSettings",
@@ -161,6 +169,28 @@ fn all_rpc_methods_deserialize_valid_params_and_reject_unknown_fields() {
 
 #[test]
 fn flattened_message_input_enforces_contract() {
+    let start: SessionStartParams = serde_json::from_value(json!({
+        "workspaceRoot": "/ws",
+        "selection": { "provider": "p", "model": "m", "reasoning": null },
+        "text": "start",
+        "files": ["src/main.rs"],
+        "disabledModules": []
+    }))
+    .expect("flattened start input");
+    assert_eq!(start.input.text, "start");
+    assert_eq!(start.input.files, vec!["src/main.rs"]);
+    assert!(
+        serde_json::from_value::<SessionStartParams>(json!({
+            "workspaceRoot": "/ws",
+            "selection": { "provider": "p", "model": "m", "reasoning": null },
+            "text": "start",
+            "disabledModules": [],
+            "extraOuter": 1
+        }))
+        .is_err(),
+        "start params must reject unknown outer fields"
+    );
+
     let minimal_text: SessionTextParams =
         serde_json::from_value(json!({ "sessionId": "s1", "text": "hello" })).expect("minimal submit");
     assert_eq!(minimal_text.session_id, "s1");
@@ -310,4 +340,118 @@ fn session_metrics_keep_timing_without_token_usage() {
     usage.ttft_requests = 1;
     usage.ttft_ms = 120;
     assert!(usage.has_metrics());
+}
+
+#[test]
+fn todo_projection_accepts_only_complete_item_payloads() {
+    let parsed = TodoItem::parse_list(&json!({
+        "todos": [
+            { "content": "  verify tools  ", "status": "in_progress" },
+            { "content": "wrap up", "status": "pending" },
+            { "content": "done", "status": "completed" },
+            { "content": "   ", "status": "pending" }
+        ]
+    }))
+    .expect("valid todo list");
+    assert_eq!(
+        parsed,
+        vec![
+            TodoItem {
+                content: "verify tools".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                content: "wrap up".into(),
+                status: TodoStatus::Pending,
+            },
+            TodoItem {
+                content: "done".into(),
+                status: TodoStatus::Completed,
+            },
+        ]
+    );
+    assert_eq!(TodoItem::parse_list(&json!({ "todos": [] })), Some(Vec::new()));
+
+    for malformed in [
+        json!(null),
+        json!({ "todos": "not-a-list" }),
+        json!({}),
+        json!({ "todos": [{ "content": "missing status" }] }),
+        json!({ "todos": [{ "content": "bad status", "status": "blocked" }] }),
+        json!({ "todos": [{ "content": 7, "status": "pending" }] }),
+    ] {
+        assert!(TodoItem::parse_list(&malformed).is_none(), "must reject {malformed}");
+    }
+
+    let item = HistoryItem::Tool {
+        id: "tool-1".into(),
+        name: "todo".into(),
+        args: json!({ "todos": [] }),
+        result: None,
+        status: ToolStatus::Completed,
+        todos: Some(parsed),
+    };
+    let serialized = serde_json::to_value(&item).expect("serialize projected tool");
+    assert_eq!(serialized.pointer("/todos/0/content").and_then(Value::as_str), Some("verify tools"));
+    assert_eq!(serialized.pointer("/todos/0/status").and_then(Value::as_str), Some("in_progress"));
+    let without_todos = HistoryItem::Tool {
+        id: "tool-2".into(),
+        name: "bash".into(),
+        args: json!({}),
+        result: None,
+        status: ToolStatus::Completed,
+        todos: None,
+    };
+    assert!(
+        serde_json::to_value(&without_todos).expect("serialize tool").get("todos").is_none(),
+        "non-todo tools omit projected todos"
+    );
+}
+
+#[test]
+fn model_catalog_resolution_validates_reasoning_and_context_window() {
+    let catalog = RedactedModelCatalog {
+        error: None,
+        default_selection: None,
+        providers: vec![RedactedProvider {
+            api_protocol: ProviderApiProtocol::Messages,
+            provider_id: "demo".into(),
+            display_name: None,
+            base_url: "http://127.0.0.1".into(),
+            credential_configured: false,
+            models: vec![
+                RedactedModel {
+                    model_id: "m1".into(),
+                    max_context_tokens: 64_000,
+                    max_output_tokens: 4_096,
+                    reasoning_variants: Some(vec!["low".into(), "high".into()]),
+                    icon: None,
+                },
+                RedactedModel {
+                    model_id: "zero".into(),
+                    max_context_tokens: 0,
+                    max_output_tokens: 4_096,
+                    reasoning_variants: None,
+                    icon: None,
+                },
+            ],
+        }],
+        web_search: RedactedWebSearchConfig {
+            base_url: String::new(),
+            credential_configured: false,
+        },
+    };
+    let selection = |model: &str, reasoning: Option<&str>| ModelSelection {
+        provider: "demo".into(),
+        model: model.into(),
+        reasoning: reasoning.map(str::to_owned),
+    };
+    assert!(catalog.resolve_selection(&selection("m1", Some("high"))).is_some());
+    assert_eq!(catalog.context_window(&selection("m1", Some("high"))), Some(64_000));
+    assert!(catalog.resolve_selection(&selection("m1", Some("unknown"))).is_none());
+    assert_eq!(catalog.context_window(&selection("m1", Some("unknown"))), None);
+    assert!(catalog.resolve_selection(&selection("missing", None)).is_none());
+    assert_eq!(catalog.context_window(&selection("zero", None)), None);
+    assert!(catalog.resolve_selection(&selection("zero", Some("low"))).is_none());
+    assert!(catalog.resolve_selection(&selection("zero", None)).is_some());
 }

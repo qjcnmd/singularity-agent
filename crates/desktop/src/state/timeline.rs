@@ -1,21 +1,24 @@
+mod grouping;
+
+use grouping::group_activity_runs;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use protocol::{
     HistoryItem, HistoryMessageRole, SessionModelUsage, SessionOperation, SessionRuntime, ThreadTurn,
-    ToolStatus, TurnEvent, TurnStatus,
+    TodoItem, ToolStatus, TurnEvent, TurnStatus,
 };
 
 use crate::state::copy::{
-    COMPACTION_FAILED, COMPACTION_RUNNING, COMPACTION_UNCHANGED, COMPACTION_UNFINISHED, INTERRUPTED_LABEL,
-    SESSION_FAILED_LABEL, format_token_count,
+    COMPACTION_FAILED, COMPACTION_RUNNING, COMPACTION_UNCHANGED, COMPACTION_UNFINISHED, SESSION_FAILED_LABEL,
+    format_token_count,
 };
 use crate::state::execution::has_error_item;
 use crate::state::tool_catalog::get_tool_spec;
 
 #[derive(Debug, Default)]
 pub struct TimelineSummary {
-    pub todos: Vec<super::todos::TodoItem>,
+    pub todos: Vec<TodoItem>,
     pub completed_mutations: usize,
     pub has_message_images: bool,
     pub has_math: bool,
@@ -23,21 +26,19 @@ pub struct TimelineSummary {
 
 impl super::AppStore {
     pub fn timeline_summary(&self) -> &TimelineSummary {
-        self.timeline_summary.get_or_init(|| {
-            self.sync
+        self.ui.timeline_summary.get_or_init(|| {
+            self.backend
+                .sync
                 .session
                 .as_ref()
-                .map_or_else(Default::default, |s| TimelineSummary::from_facts(&s.facts))
+                .map_or_else(Default::default, |s| TimelineSummary::from_facts(&s.facts, &s.runtime.todos))
         })
     }
 }
 
 impl TimelineSummary {
-    fn from_facts(facts: &[Arc<ThreadTurn>]) -> Self {
-        let mut summary = Self {
-            todos: super::todos::latest_todos(facts),
-            ..Self::default()
-        };
+    fn from_facts(facts: &[Arc<ThreadTurn>], todos: &[TodoItem]) -> Self {
+        let mut summary = Self { todos: todos.to_vec(), ..Self::default() };
         for item in facts.iter().flat_map(|turn| &turn.items) {
             match item {
                 HistoryItem::Tool { name, status: ToolStatus::Completed, .. }
@@ -62,8 +63,7 @@ impl TimelineSummary {
 }
 
 pub use crate::state::activity::{
-    ActivityIconKind, ActivitySummary, ToolDisplayView, plain_command_output, summarize_activity,
-    tool_display,
+    ActivityIconKind, ActivitySummary, ToolDisplayView, summarize_activity, tool_display,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,12 +72,6 @@ pub struct TurnFileEdit {
     pub added: u32,
     pub deleted: u32,
     pub created: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalStatus {
-    Failed,
-    Interrupted,
 }
 
 #[derive(Debug, Clone)]
@@ -165,11 +159,7 @@ impl PartialEq for SharedHistoryItem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityRowItem {
     History(SharedHistoryItem),
-    Terminal {
-        status: TerminalStatus,
-        text: String,
-        at: Option<String>,
-    },
+    Failure(String),
     Typing(Option<protocol::ToolPreparation>),
 }
 
@@ -196,18 +186,10 @@ pub struct TimelineRow {
 
 enum RawContent {
     History(SharedHistoryItem),
-    Terminal {
-        status: TerminalStatus,
-        text: String,
-        at: Option<String>,
-    },
+    Failure(String),
     Typing(Option<protocol::ToolPreparation>),
-    TurnChanges {
-        edits: Vec<TurnFileEdit>,
-    },
-    Stats {
-        at: String,
-    },
+    TurnChanges { edits: Vec<TurnFileEdit> },
+    Stats { at: String },
 }
 
 struct RawTimelineRow {
@@ -226,7 +208,7 @@ impl RawContent {
                     | HistoryItem::Compaction { .. }
                     | HistoryItem::CompactionResult { .. }
             ),
-            Self::Terminal { .. } | Self::Typing(_) => true,
+            Self::Failure(_) | Self::Typing(_) => true,
             _ => false,
         }
     }
@@ -234,7 +216,7 @@ impl RawContent {
     fn into_activity(self) -> Option<ActivityRowItem> {
         match self {
             Self::History(item) => Some(ActivityRowItem::History(item)),
-            Self::Terminal { status, text, at } => Some(ActivityRowItem::Terminal { status, text, at }),
+            Self::Failure(text) => Some(ActivityRowItem::Failure(text)),
             Self::Typing(progress) => Some(ActivityRowItem::Typing(progress)),
             _ => None,
         }
@@ -245,10 +227,10 @@ impl RawContent {
             Self::History(item) => TimelineItem::History(item),
             Self::TurnChanges { edits } => TimelineItem::TurnChanges { edits },
             Self::Stats { at } => TimelineItem::Stats { at },
-            Self::Terminal { status, text, at } => TimelineItem::ActivityGroup {
+            Self::Failure(text) => TimelineItem::ActivityGroup {
                 rows: vec![ActivityRow {
                     key: "terminal".to_owned(),
-                    item: ActivityRowItem::Terminal { status, text, at },
+                    item: ActivityRowItem::Failure(text),
                 }],
             },
             Self::Typing(progress) => TimelineItem::ActivityGroup {
@@ -303,7 +285,7 @@ pub(super) fn rebuild_tail(
         .filter(|(_, row)| matches!(&row.item, TimelineItem::History(item) if is_user(item)))
         .nth(user_count - 1)?;
     rows.truncate(start);
-    rows.extend(group_activity_runs(turn_rows(turn, false, session.preparing.as_ref())));
+    rows.extend(group_activity_runs(turn_rows(turn, false, session.preparing.as_ref()), true));
     Some(start)
 }
 
@@ -381,6 +363,22 @@ pub fn build_timeline(
     runtime: Option<&SessionRuntime>,
     preparing: Option<&protocol::ToolPreparation>,
 ) -> Vec<TimelineRow> {
+    timeline_for_session(turns, runtime, preparing, true)
+}
+
+pub fn build_subagent_timeline(
+    turns: &[Arc<ThreadTurn>],
+    preparing: Option<&protocol::ToolPreparation>,
+) -> Vec<TimelineRow> {
+    timeline_for_session(turns, None, preparing, false)
+}
+
+fn timeline_for_session(
+    turns: &[Arc<ThreadTurn>],
+    runtime: Option<&SessionRuntime>,
+    preparing: Option<&protocol::ToolPreparation>,
+    main_chat: bool,
+) -> Vec<TimelineRow> {
     let failure_from_runtime = runtime.is_some_and(|r| r.failure.is_some());
     let mut raw = Vec::new();
     for (idx, turn) in turns.iter().enumerate() {
@@ -388,7 +386,7 @@ pub fn build_timeline(
         raw.extend(turn_rows(turn, failure_from_runtime && last, preparing.filter(|_| last)));
     }
     let Some(runtime) = runtime else {
-        return group_activity_runs(raw);
+        return group_activity_runs(raw, main_chat);
     };
 
     if let Some(failure) = runtime.failure.as_ref()
@@ -401,11 +399,7 @@ pub fn build_timeline(
         raw.push(RawTimelineRow {
             key: "terminal:failed".to_owned(),
             stable: false,
-            item: RawContent::Terminal {
-                status: TerminalStatus::Failed,
-                text,
-                at: None,
-            },
+            item: RawContent::Failure(text),
         });
     }
 
@@ -444,7 +438,15 @@ pub fn build_timeline(
         }
     }
 
-    group_activity_runs(raw)
+    group_activity_runs(raw, main_chat)
+}
+
+fn bash_aborted(output: &str) -> bool {
+    output.rsplit("\n\n").find(|part| {
+        !part.starts_with("Full output: ")
+            && !part.starts_with("Full output could not be saved: ")
+            && !part.starts_with("[output truncated:")
+    }) == Some("Operation aborted")
 }
 
 fn turn_rows(
@@ -457,6 +459,24 @@ fn turn_rows(
     let mut prev_was_thinking = false;
 
     for (idx, item) in turn.items.iter().enumerate() {
+        if matches!(turn.status, TurnStatus::Stopped | TurnStatus::Interrupted)
+            && let HistoryItem::Tool { name, result: Some(result), .. } = item
+            && result.is_error
+        {
+            if name == protocol::BuiltinToolName::WaitAgent.as_str() && result.output == "Cancelled" {
+                continue;
+            }
+            // Public tool results retain Bash's abort marker but omit the private execution status.
+            if name == protocol::BuiltinToolName::Bash.as_str() && bash_aborted(&result.output) {
+                let mut stopped = SharedHistoryItem::borrowed(turn, idx);
+                if let HistoryItem::Tool { status, .. } = stopped.make_mut() {
+                    *status = ToolStatus::Interrupted;
+                }
+                items.push(stopped);
+                prev_was_thinking = false;
+                continue;
+            }
+        }
         if turn.status != TurnStatus::Running
             && let Some(edit) = extract_tool_edit(item)
         {
@@ -521,12 +541,6 @@ fn turn_rows(
         && !keep_inline
         && trailing_at.is_some()
         && (has_turn_stats || has_turn_changes || last_assistant.is_some());
-    let terminal_at = if keep_inline || has_trailing_end_time {
-        None
-    } else {
-        turn.finished_at.clone()
-    };
-
     let working = items.iter().any(|item| {
         matches!(
             item.as_ref(),
@@ -589,17 +603,6 @@ fn turn_rows(
             item: RawContent::Typing(preparing.cloned()),
         });
     }
-    if turn.status == TurnStatus::Interrupted {
-        result.push(RawTimelineRow {
-            key: format!("content:{}:terminal", turn.turn_id),
-            stable: true,
-            item: RawContent::Terminal {
-                status: TerminalStatus::Interrupted,
-                text: INTERRUPTED_LABEL.to_owned(),
-                at: terminal_at.clone(),
-            },
-        });
-    }
     if turn.status == TurnStatus::Failed
         && !has_error_item(turn, turn.error.as_ref())
         && (turn.error.is_some() || !failure_from_runtime)
@@ -607,14 +610,9 @@ fn turn_rows(
         result.push(RawTimelineRow {
             key: format!("content:{}:terminal", turn.turn_id),
             stable: true,
-            item: RawContent::Terminal {
-                status: TerminalStatus::Failed,
-                text: turn
-                    .error
-                    .as_ref()
-                    .map_or_else(|| SESSION_FAILED_LABEL.to_owned(), |e| e.message.clone()),
-                at: terminal_at,
-            },
+            item: RawContent::Failure(
+                turn.error.as_ref().map_or_else(|| SESSION_FAILED_LABEL.to_owned(), |e| e.message.clone()),
+            ),
         });
     }
     if has_turn_changes {
@@ -633,42 +631,6 @@ fn turn_rows(
     }
     result.extend(trailing_compactions);
     result
-}
-
-fn group_activity_runs(raw: Vec<RawTimelineRow>) -> Vec<TimelineRow> {
-    let mut grouped = Vec::new();
-    let mut iter = raw.into_iter().peekable();
-    while let Some(first) = iter.next() {
-        if !first.item.is_activity() {
-            grouped.push(TimelineRow {
-                key: first.key,
-                stable: first.stable,
-                item: first.item.into_timeline_item(),
-            });
-            continue;
-        }
-        let group_key = format!("activity:{}", first.key);
-        let mut stable = first.stable;
-        let mut rows = Vec::new();
-        if let Some(item) = first.item.into_activity() {
-            rows.push(ActivityRow { key: first.key, item });
-        }
-        while iter.peek().is_some_and(|next| next.item.is_activity()) {
-            let Some(next) = iter.next() else {
-                break;
-            };
-            stable &= next.stable;
-            if let Some(item) = next.item.into_activity() {
-                rows.push(ActivityRow { key: next.key, item });
-            }
-        }
-        grouped.push(TimelineRow {
-            key: group_key,
-            stable,
-            item: TimelineItem::ActivityGroup { rows },
-        });
-    }
-    grouped
 }
 
 fn extract_tool_edit(item: &HistoryItem) -> Option<TurnFileEdit> {

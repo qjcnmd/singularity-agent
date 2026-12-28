@@ -1,9 +1,8 @@
-use protocol::VisibleBackgroundTask;
+use protocol::{TodoItem, TodoStatus, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, ScrollSpec, Shadow, TextStyle, col, el, row, text};
 
 use crate::icons::stop_square_icon;
-use crate::state::timeline::plain_command_output;
-use crate::state::todos::{TodoItem, TodoStatus, todo_progress};
+use crate::state::todo_view::todo_progress;
 use crate::state::{AppStore, PendingAction, origin_control};
 use crate::theme::{RADIUS_PILL, ThemeTokens, color_mix_srgb};
 
@@ -233,12 +232,14 @@ pub(super) fn background_tasks_section<S: 'static>(
         } else {
             task.description.as_str()
         };
+        let (entry, label) =
+            super::row_and_title(title, &task.command, lbl(title, 12.0, 460.0, 16.0, tokens.ink));
         let origin = origin_control(Some(session_id), &task.task_id);
         let pending = store.is_pending(&PendingAction::StopBackgroundTask {
             session_id: session_id.to_owned(),
             task_id: task.task_id.clone(),
         });
-        let err = store.action_errors.get(&origin);
+        let err = store.pending.action_errors.get(&origin);
         let (tid_t, tid_s, tid_h, act_t, act_s, act_h) = (
             task.task_id.clone(),
             task.task_id.clone(),
@@ -301,7 +302,7 @@ pub(super) fn background_tasks_section<S: 'static>(
                     act_h(s, RightRailAction::HoverBackgroundTask(inside.then(|| tid_h.clone())));
                 })
                 .child(
-                    row()
+                    entry
                         .role("button")
                         .expanded(expanded)
                         .grow(1.0)
@@ -311,11 +312,10 @@ pub(super) fn background_tasks_section<S: 'static>(
                         .gap(6.0)
                         .center_y()
                         .cursor(Cursor::Pointer)
-                        .help(task.command.as_str())
                         .on_press(move |s: &mut S| {
                             act_t(s, RightRailAction::ToggleBackgroundTask(tid_t.clone()));
                         })
-                        .child(lbl(title, 12.0, 460.0, 16.0, tokens.ink).grow(1.0).min_w(0.0).truncate())
+                        .child(label)
                         .child(chevron_glyph(expanded, 11.5, tokens.ink_faint)),
                 )
                 .child(stop_btn),
@@ -346,7 +346,7 @@ pub(super) fn background_tasks_section<S: 'static>(
             );
         }
         let expanded_body = if expanded {
-            let plain = plain_command_output(&task.output);
+            let plain = &task.output;
             let (out_text, out_copy) = if plain.is_empty() {
                 (format!("$ {}", task.command), task.command.clone())
             } else {

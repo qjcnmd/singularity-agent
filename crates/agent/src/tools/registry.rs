@@ -45,7 +45,7 @@ pub(crate) fn command_cap_summary() -> String {
     format!("{COMMAND_MODEL_MAX_LINES} lines or {}KB", COMMAND_MODEL_MAX_BYTES / 1024)
 }
 
-fn normalized_joined_path_key(joined: &Path) -> String {
+pub(super) fn normalized_joined_path_key(joined: &Path) -> String {
     if let Ok(canonical) = joined.canonicalize() {
         return app_core::workspace_key(&canonical);
     }
@@ -85,6 +85,7 @@ fn normalized_path_key(cwd: &Path, raw: &str) -> String {
 
 pub(crate) enum DispatchedTool {
     Control(super::question::QuestionArgs),
+    Collaboration(BuiltinToolName, Value),
     Worker(WorkerTool),
 }
 
@@ -115,7 +116,7 @@ enum BlockingTool {
 impl DispatchedTool {
     pub(crate) fn concurrency(&self, cwd: &Path) -> ToolConcurrency {
         match self {
-            Self::Control(_) => ToolConcurrency::GlobalBarrier,
+            Self::Control(_) | Self::Collaboration(..) => ToolConcurrency::GlobalBarrier,
             Self::Worker(worker) => worker.concurrency(cwd),
         }
     }
@@ -227,6 +228,7 @@ pub(crate) struct StaticToolMeta {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinToolGroup {
+    Collaboration,
     Static(StaticToolMeta),
     Web,
     Skills,
@@ -234,19 +236,28 @@ pub(crate) enum BuiltinToolGroup {
 }
 
 pub(crate) struct BuiltinToolPolicy {
-    schema: fn() -> ToolDefinition,
+    schema: Option<fn() -> ToolDefinition>,
     pub group: BuiltinToolGroup,
     pub scriptable: bool,
 }
 
 pub(crate) fn tool_schema(tool: BuiltinToolName) -> ToolDefinition {
-    (tool_policy(tool).schema)()
+    tool_policy(tool).schema.expect("static tool schema")()
 }
 
 pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
     match tool {
+        BuiltinToolName::Subagent
+        | BuiltinToolName::ListAgents
+        | BuiltinToolName::WaitAgent
+        | BuiltinToolName::SendMessage
+        | BuiltinToolName::StopAgent => BuiltinToolPolicy {
+            schema: None,
+            group: BuiltinToolGroup::Collaboration,
+            scriptable: false,
+        },
         BuiltinToolName::Bash => BuiltinToolPolicy {
-            schema: bash::spec,
+            schema: Some(bash::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "bash",
                 detail: "在工作目录执行命令与管理后台任务",
@@ -256,7 +267,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::CodeExec => BuiltinToolPolicy {
-            schema: code_exec::spec,
+            schema: Some(code_exec::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "code-exec",
                 detail: "在 QuickJS 沙箱中自由编排多工具串并行调用",
@@ -266,7 +277,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: false,
         },
         BuiltinToolName::Read => BuiltinToolPolicy {
-            schema: read::spec,
+            schema: Some(read::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "read",
                 detail: "读取文本、图片或目录",
@@ -276,7 +287,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Grep => BuiltinToolPolicy {
-            schema: grep::spec,
+            schema: Some(grep::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "grep",
                 detail: "在工作区搜索文件内容",
@@ -286,7 +297,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Glob => BuiltinToolPolicy {
-            schema: glob::spec,
+            schema: Some(glob::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "glob",
                 detail: "按通配符查找工作区文件",
@@ -296,7 +307,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Edit => BuiltinToolPolicy {
-            schema: edit::spec,
+            schema: Some(edit::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "edit",
                 detail: "精确替换文本文件内容",
@@ -306,7 +317,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Write => BuiltinToolPolicy {
-            schema: write::spec,
+            schema: Some(write::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "write",
                 detail: "创建或覆盖写入文本文件",
@@ -316,7 +327,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: true,
         },
         BuiltinToolName::Todo => BuiltinToolPolicy {
-            schema: todo::spec,
+            schema: Some(todo::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "todo",
                 detail: "管理多步骤任务待办清单",
@@ -326,7 +337,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: false,
         },
         BuiltinToolName::AskUserQuestion => BuiltinToolPolicy {
-            schema: super::question::spec,
+            schema: Some(super::question::spec),
             group: BuiltinToolGroup::Static(StaticToolMeta {
                 module_id: "ask-user-question",
                 detail: "向用户提问",
@@ -336,27 +347,27 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
             scriptable: false,
         },
         BuiltinToolName::WebSearch => BuiltinToolPolicy {
-            schema: web::search_spec,
+            schema: Some(web::search_spec),
             group: BuiltinToolGroup::Web,
             scriptable: true,
         },
         BuiltinToolName::WebFetch => BuiltinToolPolicy {
-            schema: web::fetch_spec,
+            schema: Some(web::fetch_spec),
             group: BuiltinToolGroup::Web,
             scriptable: true,
         },
         BuiltinToolName::Skill => BuiltinToolPolicy {
-            schema: skill::spec,
+            schema: Some(skill::spec),
             group: BuiltinToolGroup::Skills,
             scriptable: false,
         },
         BuiltinToolName::McpSchema => BuiltinToolPolicy {
-            schema: mcp::schema_spec,
+            schema: Some(mcp::schema_spec),
             group: BuiltinToolGroup::Mcp,
             scriptable: true,
         },
         BuiltinToolName::McpCall => BuiltinToolPolicy {
-            schema: mcp::call_spec,
+            schema: Some(mcp::call_spec),
             group: BuiltinToolGroup::Mcp,
             scriptable: true,
         },
@@ -365,6 +376,7 @@ pub(crate) const fn tool_policy(tool: BuiltinToolName) -> BuiltinToolPolicy {
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolRegistrySnapshot {
+    pub(crate) collaboration: crate::agent::collaboration::Capabilities,
     enabled_static: BTreeSet<BuiltinToolName>,
     mcp_servers: BTreeMap<String, Arc<[McpTool]>>,
     skills: Option<Arc<SkillCatalog>>,
@@ -407,6 +419,7 @@ impl ToolRegistrySnapshot {
             return false;
         }
         match policy.group {
+            BuiltinToolGroup::Collaboration => self.collaboration.enabled(tool),
             BuiltinToolGroup::Static(_) => self.enabled_static.contains(&tool),
             BuiltinToolGroup::Skills => self.skills.is_some(),
             BuiltinToolGroup::Web => self.web.is_some(),
@@ -419,7 +432,9 @@ impl ToolRegistrySnapshot {
     }
 
     pub(crate) fn provider_schemas(&self) -> Vec<ToolDefinition> {
-        self.enabled_tools().map(tool_schema).collect()
+        self.enabled_tools()
+            .map(|tool| self.collaboration.schema(tool).unwrap_or_else(|| tool_schema(tool)))
+            .collect()
     }
 
     pub(super) fn enabled_tool_names(&self) -> Vec<&'static str> {
@@ -437,6 +452,11 @@ impl ToolRegistrySnapshot {
             return Err(unknown());
         }
         match tool_name {
+            BuiltinToolName::Subagent
+            | BuiltinToolName::ListAgents
+            | BuiltinToolName::WaitAgent
+            | BuiltinToolName::SendMessage
+            | BuiltinToolName::StopAgent => Ok(DispatchedTool::Collaboration(tool_name, args.clone())),
             BuiltinToolName::Bash => deserialize_args_or_error::<bash::BashArgs>(args)?
                 .validate()
                 .map(|args| DispatchedTool::Worker(WorkerTool::Bash(args))),

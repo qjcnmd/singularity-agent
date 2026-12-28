@@ -40,6 +40,7 @@ pub enum PendingAction {
     RenameSession(String),
     DeleteSession(String),
     AnswerQuestion { session_id: String, item_id: String },
+    StopSubagent { session_id: String, agent_id: String },
     StopBackgroundTask { session_id: String, task_id: String },
     AddWorkspace,
     RemoveWorkspace(String),
@@ -47,6 +48,8 @@ pub enum PendingAction {
     RemoveProvider(String),
     SaveWebSearch,
     SaveMcp(String),
+    RemoveMcp(String),
+    SaveInstructions(Option<String>),
 }
 
 impl PendingAction {
@@ -61,6 +64,7 @@ impl PendingAction {
             Self::RenameSession(sid) => origin_rename_session(sid),
             Self::DeleteSession(sid) => origin_delete_session(sid),
             Self::AnswerQuestion { session_id, item_id } => origin_control(Some(session_id), item_id),
+            Self::StopSubagent { session_id, agent_id } => origin_control(Some(session_id), agent_id),
             Self::StopBackgroundTask { session_id, task_id } => origin_control(Some(session_id), task_id),
             Self::AddWorkspace => ORIGIN_DIRECTORY_PICKER.to_owned(),
             Self::RemoveWorkspace(root) => origin_remove_workspace(root),
@@ -68,6 +72,10 @@ impl PendingAction {
             Self::RemoveProvider(pid) => origin_remove_provider(pid),
             Self::SaveWebSearch => ORIGIN_WEB_SEARCH.to_owned(),
             Self::SaveMcp(sid) => origin_save_mcp(sid),
+            Self::RemoveMcp(sid) => format!("inline:mcp.remove:{sid}"),
+            Self::SaveInstructions(key) => {
+                format!("inline:instructions.save:{}", key.as_deref().unwrap_or("global"))
+            }
         }
     }
 }
@@ -87,7 +95,7 @@ pub enum SettingsCompletion {
     ProviderSaved(String),
     ProviderRemoved(String),
     WebSearchSaved {
-        seq: u64,
+        key_hash: u64,
     },
     McpSaved {
         server_id: String,

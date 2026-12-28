@@ -32,3 +32,42 @@ pub struct BackgroundTaskUpdate {
     pub phase: crate::SessionPhase,
     pub task: VisibleBackgroundTask,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Interrupted,
+    Stopped,
+}
+
+impl SubagentState {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentActivity {
+    Thinking,
+    Responding,
+    Compacting,
+    Tool { name: String, args: serde_json::Value },
+    Background,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleSubagent {
+    pub agent_id: String,
+    pub description: String,
+    pub selection: crate::ModelSelection,
+    pub state: SubagentState,
+    #[serde(skip)]
+    pub activity: Option<SubagentActivity>,
+    pub error: Option<String>,
+    pub usage: Option<crate::SessionModelUsage>,
+}

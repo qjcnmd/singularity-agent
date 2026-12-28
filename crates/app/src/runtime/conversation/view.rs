@@ -86,9 +86,9 @@ impl ConversationView {
         Ok(self.projector.snapshot(&self.summary))
     }
 
-    pub(super) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
+    pub(super) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<bool, SessionError> {
         if self.projector_error.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         self.projector.apply_committed_entry(entry)
     }
@@ -121,6 +121,7 @@ impl SessionActor {
             pending_question: self.state.turn.pending_question(),
             pending_messages: self.resources.steering_inbox.pending_messages(),
             failure: self.view.failure.clone(),
+            todos: self.view.projector.todos().to_vec(),
         }
     }
 
@@ -156,6 +157,7 @@ impl SessionActor {
             history,
             runtime,
             background_tasks,
+            subagents: self.resources.handles.collaboration.list(),
             context: self.view.context.clone(),
         }
     }
@@ -168,13 +170,17 @@ impl SessionActor {
         if let Some(summary) = summary {
             self.view.sync_summary(summary);
         }
-        if let Err(error) = self.view.apply_committed_entry(entry) {
-            tracing::error!(
-                thread_id = %self.thread_id,
-                %error,
-                "failed to project committed ledger entry"
-            );
-            self.view.set_projector_error(error.to_string());
+        match self.view.apply_committed_entry(entry) {
+            Ok(true) => self.publish_changed(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(
+                    thread_id = %self.thread_id,
+                    %error,
+                    "failed to project committed ledger entry"
+                );
+                self.view.set_projector_error(error.to_string());
+            }
         }
     }
 
@@ -232,6 +238,7 @@ impl SessionActor {
                     self.publish_event(TurnEvent::ContextLoaded { context });
                 }
             }
+            AgentEvent::ContextInvalidated => self.invalidate_context_view(),
             AgentEvent::TurnCommitted { entry, summary, event } => {
                 self.apply_committed_entry(&entry, summary);
                 self.publish_event(event);

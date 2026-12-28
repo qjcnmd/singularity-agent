@@ -27,6 +27,7 @@ fn dummy_runtime(phase: SessionPhase) -> SessionRuntime {
         pending_question: None,
         pending_messages: Vec::new(),
         failure: None,
+        todos: Vec::new(),
     }
 }
 
@@ -59,11 +60,22 @@ fn dummy_bg_update(session_id: &str, state: BackgroundTaskState) -> StreamEvent 
 
 #[test]
 fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
-    let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 4);
-    let hub = StreamHub::new(tx.clone());
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(4096);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_count = Arc::clone(&wakes);
+    let hub = StreamHub::new(
+        tx.clone(),
+        Some(Arc::new(move || {
+            wake_count.fetch_add(1, Ordering::Relaxed);
+        })),
+    );
     hub.set_focused_session(Some("s1".into()), Some(1));
 
-    for i in 0..4u64 {
+    for i in 0..3072u64 {
         let rev = hub.emit(StreamEvent::TurnEvent {
             session_id: "s1".into(),
             payload: Box::new(TurnEventEnvelope {
@@ -79,6 +91,7 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
         assert_eq!(rev, i + 1);
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3072);
 
     let baseline_rev = hub.revision();
     for i in 0..20 {
@@ -111,6 +124,7 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
         assert_eq!(hub.emit(event), baseline_rev, "telemetry frame #{i} must drop inside reserve");
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3072);
 
     let critical = vec![
         StreamEvent::SessionChanged {
@@ -195,17 +209,21 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
             },
         },
     ];
-    let expected_count = 4 + critical.len();
+    let expected_count = 3072 + critical.len();
     for (idx, event) in critical.into_iter().enumerate() {
         let rev = hub.emit(event);
         assert_eq!(rev, baseline_rev + idx as u64 + 1, "critical frame #{idx} must not be dropped");
     }
 
-    let mut received = Vec::new();
-    while let Ok(frame) = rx.try_recv() {
-        received.push(frame);
+    for _ in expected_count..4096 {
+        hub.emit(StreamEvent::Ready);
     }
-    assert_eq!(received.len(), expected_count);
+    assert_eq!(hub.emit(StreamEvent::Ready), 4096);
+    assert_eq!(wakes.load(Ordering::Relaxed), 4096);
+    for revision in 1..=4096 {
+        assert_eq!(rx.try_recv().expect("accepted frame").revision, revision);
+    }
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -257,7 +275,7 @@ fn format_git_diff_handles_multi_section_typechange_and_trailing_empty_section()
 #[test]
 fn stream_hub_focus_seq_ordering_and_reset_focus() {
     let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 8);
-    let hub = StreamHub::new(tx);
+    let hub = StreamHub::new(tx, None);
     let emit_delta = |sid: &str| {
         hub.emit(StreamEvent::TurnEvent {
             session_id: sid.into(),
@@ -363,4 +381,59 @@ fn resolve_safe_path_blocks_unsafe_windows_prefixes_and_resolves_valid_paths() {
         assert_eq!(resolve_safe_path("/repo", "src/lib.rs").expect("rel"), Path::new("/repo/src/lib.rs"));
         assert_eq!(resolve_safe_path("/repo", "/other/a.txt").expect("abs"), Path::new("/other/a.txt"));
     }
+}
+
+#[tokio::test]
+async fn desktop_bootstrap_loads_preferences_and_leaves_drafts_to_headless_clients() {
+    use agent::session::SessionStore;
+    use serde_json::json;
+
+    use super::app_server::AppServer;
+
+    let root = std::env::temp_dir().join(format!("singularity-bootstrap-{}", uuid::Uuid::now_v7()));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    let store = SessionStore::open(&home).expect("open session store");
+    let draft = |text: &str| json!({ "text": text, "images": [], "files": [], "annotations": [] });
+    store.save_draft("new-task", &draft("unsent new task")).expect("save new-task draft");
+    store
+        .save_draft("session-selected", &draft("unsent selected task"))
+        .expect("save session draft");
+    store
+        .save_prefs(&json!({
+            "theme": "dark",
+            "selectedSessionId": "session-selected",
+            "selectedWorkspaceRoot": "C:/demo"
+        }))
+        .expect("save prefs");
+
+    let models = std::sync::Arc::new(model::ModelConfigManager::open(home.clone()));
+    let mcp = std::sync::Arc::new(mcp::McpManager::open(home.clone()));
+    let (stream_tx, _stream_rx) = mpsc::channel(8);
+    let server = AppServer::new(
+        store,
+        models,
+        mcp,
+        home,
+        app_core::ConfigEpoch::default(),
+        StreamHub::new(stream_tx, None),
+        true,
+    );
+    let bootstrap = server.bootstrap_desktop().await.expect("desktop bootstrap");
+    assert!(bootstrap.drafts.is_none());
+    assert_eq!(
+        bootstrap
+            .ui_prefs
+            .as_ref()
+            .and_then(|p| p.get("selectedSessionId"))
+            .and_then(serde_json::Value::as_str),
+        Some("session-selected"),
+        "preferences are passed through as UI state, not interpreted by the backend"
+    );
+    let drafts = server.bootstrap().await.expect("full bootstrap").drafts.unwrap();
+    assert_eq!(drafts["session-selected"], draft("unsent selected task"));
+    assert_eq!(drafts["new-task"], draft("unsent new task"));
+    server.shutdown().await;
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use app_core::identity::APP_NAME;
 use desktop::state::prefs::ThemeMode;
 use desktop::ui::{
-    DEFAULT_WIN_HEIGHT, DEFAULT_WIN_WIDTH, DesktopApp, MIN_WIN_HEIGHT, MIN_WIN_WIDTH, on_active_trim, on_key,
+    DEFAULT_WIN_HEIGHT, DEFAULT_WIN_WIDTH, DesktopApp, MIN_WIN_HEIGHT, MIN_WIN_WIDTH, on_key,
     on_memory_warning, on_rest, on_window_event, poll, root_view, setup,
 };
 use rune::{App, AppHandle, AppSpec, PrewarmEffects, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
@@ -99,7 +99,7 @@ fn main() {
             ("idle", |_| {}),
             ("dark", |s: &mut DesktopApp| {
                 s.pending_scene_dark = Some(true);
-                s.store.prefs.theme = ThemeMode::Dark;
+                s.store.set_theme(ThemeMode::Dark, None);
             }),
             ("picker", |s: &mut DesktopApp| {
                 s.pending_scene_picker_open = true;
@@ -107,17 +107,16 @@ fn main() {
             }),
             ("picker-dark", |s: &mut DesktopApp| {
                 s.pending_scene_dark = Some(true);
-                s.store.prefs.theme = ThemeMode::Dark;
+                s.store.set_theme(ThemeMode::Dark, None);
                 s.pending_scene_picker_open = true;
                 s.model_picker.set_open(true, false);
             }),
             ("rail", |s: &mut DesktopApp| {
                 s.pending_scene_rail_open = Some(true);
-                s.store.prefs.background_open = true;
             }),
             ("settings", |s: &mut DesktopApp| {
                 s.pending_scene_settings_open = true;
-                s.store.settings_modal_open = true;
+                s.store.open_settings();
             }),
         ],
         setup: Some(setup),
@@ -129,7 +128,6 @@ fn main() {
     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION)
     .release_gpu_when_minimized(std::time::Duration::from_secs(60))
     .on_window_event(on_window_event)
-    .on_active_trim(on_active_trim)
     .on_rest(on_rest)
     .on_memory_warning(on_memory_warning)
     .on_close(on_close)

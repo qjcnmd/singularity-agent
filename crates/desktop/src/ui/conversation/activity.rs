@@ -3,145 +3,21 @@ use rune::{Color, Cursor, El, Shadow, TextStyle, Tx, col, el, row, text};
 use rune_kit::Markdown;
 
 use crate::icons;
-use crate::state::activity::{summarize_activity, tool_state};
-use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED, COMPACTION_RUNNING};
-use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus, compaction_result_text};
-use crate::state::tool_catalog::{first_line, get_tool_spec, tool_argument, tool_summary};
-use crate::state::workspace::display_path;
+use crate::state::activity::summarize_activity;
+use crate::state::copy::{COMPACTION_COMPLETED, COMPACTION_FAILED};
+use crate::state::timeline::{ActivityRow, ActivityRowItem, compaction_result_text};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens};
 use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 
 use super::cards::{
-    activity_group_icon, expand_chevron, render_step_texts, step_visual_colors, tool_step_icon, txt,
-    typing_indicator,
+    activity_group_icon, expand_chevron, render_step_texts, step_visual_colors, txt, typing_indicator,
 };
-use super::tool_cards::{attached_images_view, read_line_range_suffix, tool_card_view};
+use super::tool_cards::{attached_images_view, tool_card_view};
 
-use super::thinking::{render_thinking_row, thinking_tail_preview};
+use super::thinking::render_thinking_row;
 use super::{ConvCb, ConvCtx, ConversationAction};
 
-struct LiveHeaderMirror {
-    source_key: String,
-    icon_el: El,
-    title: String,
-    preview: Option<String>,
-    ticker: Option<f32>,
-}
-
-fn latest_running_header_mirror<S: 'static>(
-    rows: &[ActivityRow],
-    icon_color: Color,
-    ctx: &ConvCtx<'_, S>,
-) -> Option<LiveHeaderMirror> {
-    let time_sec = ctx.ui.anim_time_sec;
-    let anim_running = !ctx.reduced_motion;
-    if let Some(row) = rows.last()
-        && let ActivityRowItem::Typing(Some(progress)) = &row.item
-    {
-        let spec = get_tool_spec(&progress.name);
-        let title = spec
-            .and_then(|s| s.title)
-            .map_or_else(|| "正在生成工具参数".to_owned(), |title| format!("准备{title}"));
-        return Some(LiveHeaderMirror {
-            source_key: row.key.clone(),
-            icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
-            title,
-            preview: Some(super::tool_cards::preparation_preview(
-                progress,
-                spec.is_some_and(|s| s.file_arg),
-                ctx,
-            )),
-            ticker: None,
-        });
-    }
-    let is_item_running = |h: &HistoryItem| -> bool {
-        match h {
-            HistoryItem::Thinking { status, .. } | HistoryItem::CompactionResult { status, .. } => {
-                *status == TurnStatus::Running
-            }
-            HistoryItem::Tool { name, status, args, result, .. } => {
-                tool_state(name, *status, args, result.as_ref(), ctx.tasks).0 == protocol::ToolStatus::Running
-            }
-            HistoryItem::Compaction { .. } | HistoryItem::Message { .. } => false,
-        }
-    };
-
-    let (source_key, target) = rows
-        .iter()
-        .rev()
-        .filter_map(|r| match &r.item {
-            ActivityRowItem::History(h) => Some((r.key.as_str(), h.as_ref())),
-            _ => None,
-        })
-        .find(|(_, h)| is_item_running(h))
-        .or_else(|| {
-            rows.iter().rev().find_map(|r| match &r.item {
-                ActivityRowItem::History(h) => Some((r.key.as_str(), h.as_ref())),
-                _ => None,
-            })
-        })?;
-
-    match target {
-        HistoryItem::Thinking { text: raw, .. } => {
-            let trimmed = raw.trim();
-            let preview = (!trimmed.is_empty()).then(|| thinking_tail_preview(trimmed, 400));
-            Some(LiveHeaderMirror {
-                source_key: source_key.to_owned(),
-                icon_el: render_activity_icon(
-                    ActivityIcon::Thinking,
-                    14.5,
-                    icon_color,
-                    anim_running,
-                    time_sec,
-                ),
-                title: "思考中".to_owned(),
-                preview,
-                ticker: Some(ctx.ui.thinking_flow.offset(source_key)),
-            })
-        }
-        HistoryItem::CompactionResult { .. } | HistoryItem::Compaction { .. } => Some(LiveHeaderMirror {
-            source_key: source_key.to_owned(),
-            icon_el: render_activity_icon(ActivityIcon::Compaction, 14.5, icon_color, anim_running, time_sec),
-            title: COMPACTION_RUNNING.to_owned(),
-            preview: None,
-            ticker: None,
-        }),
-        HistoryItem::Tool { name, args, result, .. } => {
-            let spec = get_tool_spec(name);
-            let argument = tool_argument(name, args);
-            let file_path = spec
-                .is_some_and(|s| s.file_arg)
-                .then_some(argument.as_deref())
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let title = spec.and_then(|s| s.title).unwrap_or(name).to_owned();
-            let mut summary = file_path.map_or_else(
-                || {
-                    tool_summary(name, args)
-                        .or_else(|| argument.as_deref().map(first_line))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            result.as_ref().map_or_else(String::new, |r| first_line(&r.output))
-                        })
-                },
-                |fp| display_path(fp, ctx.cwd, ctx.user_home),
-            );
-            if spec.is_some_and(|s| s.openable_file)
-                && let Some(range) = read_line_range_suffix(args, result.as_ref())
-            {
-                summary.push_str(&range);
-            }
-            Some(LiveHeaderMirror {
-                source_key: source_key.to_owned(),
-                icon_el: tool_step_icon(spec.map(|s| s.icon), 14.5, icon_color, anim_running, time_sec),
-                title,
-                preview: (!summary.is_empty()).then_some(summary),
-                ticker: None,
-            })
-        }
-        HistoryItem::Message { .. } => None,
-    }
-}
+use super::live_step::latest_running_header_mirror;
 
 fn is_direct_image_read_tool(name: &str) -> bool {
     BuiltinToolName::from_name(name) == Some(BuiltinToolName::Read) || name == "view_image"
@@ -297,7 +173,12 @@ pub(super) fn render_activity_group<S: 'static>(
         )) => history,
         _ => rows,
     };
-    if rows.len() == 1 && !body_rows.is_empty() {
+    let agents = if ctx.inline_lens.is_some() {
+        super::subagents::delegated(rows, ctx.store)
+    } else {
+        Vec::new()
+    };
+    if agents.is_empty() && rows.len() == 1 && !body_rows.is_empty() {
         return col()
             .key(group_key.to_owned())
             .w_full()
@@ -308,7 +189,8 @@ pub(super) fn render_activity_group<S: 'static>(
     let collapsible = summary.step_count > 0;
     let is_running = summary.status == protocol::ToolStatus::Running;
     let is_failed = summary.status == protocol::ToolStatus::Failed;
-    let expanded = ctx.store.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
+    let expanded =
+        ctx.store.backend.prefs.steps_default_expanded ^ ui.toggled_activity_groups.contains(group_key);
 
     let hover_key = format!("group:{group_key}");
     let head_hovered = ui.hovered_step_key.as_deref() == Some(hover_key.as_str());
@@ -317,7 +199,36 @@ pub(super) fn render_activity_group<S: 'static>(
 
     let live_mirror = is_running.then(|| latest_running_header_mirror(rows, h_icon_c, ctx)).flatten();
 
-    let (head_icon, head_label, rendered) = if let Some(m) = live_mirror {
+    const AVATAR_LIMIT: usize = 3;
+    let show_agents = !agents.is_empty() && body_rows.len() == rows.len();
+    let (head_icon, head_label, rendered) = if show_agents {
+        let active = agents.iter().any(|a| super::subagents::animates(a));
+        let title = format!("{}个子代理", agents.len());
+        let r = render_step_texts(
+            &title,
+            None,
+            None,
+            None,
+            active,
+            h_verb_c,
+            h_gleam_c,
+            h_arg_c,
+            tokens.block_font_size,
+            ui.anim_time_sec,
+            ctx.reduced_motion,
+        );
+        (
+            Some(render_activity_icon(
+                ActivityIcon::Subagent,
+                14.5,
+                h_icon_c,
+                active && !ctx.reduced_motion,
+                ui.anim_time_sec,
+            )),
+            title,
+            r,
+        )
+    } else if let Some(m) = live_mirror {
         let age = ui.step_decode_age(&m.source_key);
         let r = render_step_texts(
             &m.title,
@@ -393,6 +304,10 @@ pub(super) fn render_activity_group<S: 'static>(
             cb_h(s, ConversationAction::HoverStep { key: hk.clone(), over });
         })
         .children(head_icon.map(|ic| el().shrink_by(0.0).opacity(rendered.icon_opacity).child(ic)))
+        .children(agents.iter().take(AVATAR_LIMIT).map(|a| super::subagents::avatar(a, 14.5, ctx)))
+        .children((agents.len() > AVATAR_LIMIT).then(|| {
+            txt(format!("+{}", agents.len() - AVATAR_LIMIT), 12.0, 500.0, tokens.ink_soft).shrink_by(0.0)
+        }))
         .child(rendered.title_el)
         .children(rendered.preview_el)
         .children(collapsible.then(|| {
@@ -426,7 +341,12 @@ pub(super) fn render_activity_group<S: 'static>(
                 ActivityGroupSegment::Images { run_key, images } => {
                     inner.child(render_viewed_images_block(&run_key, &images, true, ctx))
                 }
-                ActivityGroupSegment::Row(row) => inner.child(render_activity_row(row, true, ctx)),
+                ActivityGroupSegment::Row(row) => {
+                    match row.delegated_id().and_then(|id| agents.iter().find(|a| a.agent_id == id)) {
+                        Some(agent) => inner.child(super::subagents::agent_row(agent, ctx)),
+                        None => inner.child(render_activity_row(row, true, ctx)),
+                    }
+                }
             };
         }
         inner
@@ -455,42 +375,28 @@ pub(super) fn render_activity_row<S: 'static>(
     let step_hovered = ui.hovered_step_key.as_deref() == Some(row_item.key.as_str());
     match &row_item.item {
         ActivityRowItem::Typing(_) => typing_indicator(tokens, ui.anim_time_sec, ctx.reduced_motion),
-        ActivityRowItem::Terminal { status, text: msg, .. } => {
-            let is_failed = *status == TerminalStatus::Failed;
-            row()
-                .key(row_item.key.clone())
-                .w_full()
-                .min_w(0.0)
-                .px(8.0)
-                .py(4.0)
-                .gap(7.0)
-                .radius(RADIUS_MD)
-                .fill(if is_failed {
-                    tokens.danger_soft.alpha(0.75)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .center_y()
-                .children(
-                    is_failed
-                        .then(|| el().shrink_by(0.0).child(icons::circle_alert(14.0, tokens.danger, 1.8))),
-                )
-                .child(
-                    col().grow(1.0).min_w(0.0).child(
-                        text(msg.clone())
-                            .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
-                            .color(if is_failed {
-                                tokens.danger_ink
-                            } else {
-                                tokens.step_faint
-                            })
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap_anywhere()
-                            .selectable(true),
-                    ),
-                )
-        }
+        ActivityRowItem::Failure(msg) => row()
+            .key(row_item.key.clone())
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(7.0)
+            .radius(RADIUS_MD)
+            .fill(tokens.danger_soft.alpha(0.75))
+            .center_y()
+            .child(el().shrink_by(0.0).child(icons::circle_alert(14.0, tokens.danger, 1.8)))
+            .child(
+                col().grow(1.0).min_w(0.0).child(
+                    text(msg.clone())
+                        .font(TextStyle::new(tokens.block_font_size, 400.0).lh(19.5))
+                        .color(tokens.danger_ink)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+            ),
         ActivityRowItem::History(history) => match history.as_ref() {
             HistoryItem::Thinking { status, text: t, .. } => {
                 render_thinking_row(&row_item.key, *status, t, in_group, step_hovered, ctx)

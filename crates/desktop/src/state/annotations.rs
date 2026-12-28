@@ -1,11 +1,9 @@
 use protocol::MessageAnnotation;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const ANNOTATION_CONTEXT_RADIUS: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftAnnotation {
     pub id: String,
     pub message_id: String,
@@ -15,7 +13,6 @@ pub struct DraftAnnotation {
     pub end_offset: usize,
     pub prefix: String,
     pub suffix: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resolved: bool,
 }
 

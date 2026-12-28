@@ -22,6 +22,10 @@ pub(super) async fn handle(app: &AppServer, id: u64, request: RpcRequest) -> Res
 )]
 async fn dispatch(app: &AppServer, id: u64, request: TypedRpcRequest) -> Result<Vec<u8>, RpcError> {
     match request {
+        TypedRpcRequest::SubagentSettingsRead(_, reply) => ok(id, reply, app.subagent_settings(None).await?),
+        TypedRpcRequest::SubagentSettingsSave(settings, reply) => {
+            ok(id, reply, app.subagent_settings(Some(settings)).await?)
+        }
         TypedRpcRequest::McpReconnect(p, reply) => {
             ok(id, reply, app.mcp_reconnect(p.workspace_root, &p.server_id).await?)
         }
@@ -31,6 +35,13 @@ async fn dispatch(app: &AppServer, id: u64, request: TypedRpcRequest) -> Result<
             app.discover_models(&p.provider_id, p.api_protocol, &p.base_url, p.api_key.as_deref())
                 .await?,
         ),
+        TypedRpcRequest::SubagentRead(p, reply) => {
+            ok(id, reply, app.read_subagent(&p.session_id, &p.agent_id).await?)
+        }
+        TypedRpcRequest::SubagentStop(p, reply) => {
+            app.stop_subagent(&p.session_id, &p.agent_id).await?;
+            ok(id, reply, ())
+        }
         TypedRpcRequest::BackgroundTaskStop(p, reply) => {
             app.stop_background_task(&p.session_id, &p.task_id).await?;
             ok(id, reply, ())

@@ -13,7 +13,7 @@ pub fn run_headless() -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let (_data_lock, app, events) = {
         let _enter = runtime.enter();
-        startup::init(interactive_ui, "backend starting")?
+        startup::init(None, interactive_ui, "backend starting", None)?
     };
     let result = runtime.block_on(desktop::run(app, events));
     runtime.shutdown_background();

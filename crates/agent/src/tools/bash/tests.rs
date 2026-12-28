@@ -135,6 +135,7 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
     assert!(matches!(state, BackgroundTaskState::Stopped { .. }), "got {state:?}");
     assert!(!busy);
 
+    assert_eq!(tasks.completion_error(), None);
     let drop_id = uuid::Uuid::now_v7().to_string();
     tasks.simulate_guard_drop(BackgroundTask {
         task_id: drop_id.clone(),
@@ -155,6 +156,8 @@ async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
         .expect("drop update timeout")
         .expect("drop update");
     assert_eq!(id, drop_id);
+    assert_eq!(tasks.completion_error().as_deref(), Some("后台任务监控异常中断"));
+    assert_eq!(tasks.cleanup_error(), tasks.completion_error());
     assert!(matches!(state, BackgroundTaskState::Failed { .. }), "got {state:?}");
     assert!(!busy);
     assert!(!tasks.is_busy());

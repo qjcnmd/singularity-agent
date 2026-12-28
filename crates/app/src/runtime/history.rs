@@ -8,7 +8,7 @@ use agent::session::{
 use model::Message;
 use protocol::{
     BranchInfo, ContextUsage, HistoryItem, ModelSelection, SessionModelUsage, ThreadHistory, ThreadSummary,
-    ThreadTurn, TokenUsageSummary, ToolStatus, TurnStatus,
+    ThreadTurn, TodoItem, ToolStatus, TurnStatus,
 };
 
 #[derive(Default)]
@@ -18,6 +18,7 @@ pub(crate) struct HistoryProjector {
     last_observed_entry_id: Option<String>,
     turns: Vec<Arc<ThreadTurn>>,
     last_turn_tools: HashMap<String, usize>,
+    todos: Vec<TodoItem>,
 }
 
 impl HistoryProjector {
@@ -29,7 +30,7 @@ impl HistoryProjector {
         Ok(projector)
     }
 
-    pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<(), SessionError> {
+    pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<bool, SessionError> {
         self.apply_entry(entry, None)
     }
 
@@ -40,7 +41,7 @@ impl HistoryProjector {
         let id = self.last_observed_entry_id.get_or_insert_with(String::new);
         id.clear();
         id.push_str(entry_id);
-        accumulate_request_usage(&mut self.usage, observation);
+        observation.accumulate_into(&mut self.usage);
         if let Some(turn) = self.turns.last_mut().map(Arc::make_mut) {
             turn.stats = Some(self.usage.clone());
         }
@@ -83,6 +84,10 @@ impl HistoryProjector {
         &self.usage
     }
 
+    pub(crate) fn todos(&self) -> &[TodoItem] {
+        &self.todos
+    }
+
     pub(crate) fn context_usage(
         &self,
         selected: &ModelSelection,
@@ -98,7 +103,11 @@ impl HistoryProjector {
         }
     }
 
-    fn apply_entry(&mut self, entry: &SessionEntry, branch: Option<&BranchInfo>) -> Result<(), SessionError> {
+    fn apply_entry(
+        &mut self,
+        entry: &SessionEntry,
+        branch: Option<&BranchInfo>,
+    ) -> Result<bool, SessionError> {
         if entry.resets_context_usage() {
             self.latest_context = None;
         }
@@ -112,7 +121,7 @@ impl HistoryProjector {
         &mut self,
         entry: &SessionEntry,
         branch: Option<&BranchInfo>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         if let SessionEntry::Record {
             id: turn_id,
             timestamp,
@@ -130,11 +139,12 @@ impl HistoryProjector {
                 items: Vec::new(),
                 stats: Some(self.usage.clone()),
             }));
-            return Ok(());
+            return Ok(false);
         }
         let Some(turn) = self.turns.last_mut().map(Arc::make_mut) else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut todos_changed = false;
         match entry {
             SessionEntry::Message {
                 message,
@@ -179,16 +189,27 @@ impl HistoryProjector {
                             "tool result {id} refers to missing tool call {tool_call_id}"
                         ))
                     })?;
-                    let HistoryItem::Tool { result, status, .. } = &mut turn.items[position] else {
+                    let HistoryItem::Tool { result, status, name, args, todos, .. } =
+                        &mut turn.items[position]
+                    else {
                         unreachable!("tool positions contain calls");
                     };
                     let displayed = agent::message::public_tool_result(message, display.as_ref())
                         .expect("matched a tool result message");
+                    let succeeded = !displayed.is_error;
                     *status = if displayed.is_error {
                         ToolStatus::Failed
                     } else {
                         ToolStatus::Completed
                     };
+                    if succeeded
+                        && protocol::BuiltinToolName::from_name(name) == Some(protocol::BuiltinToolName::Todo)
+                        && let Some(parsed) = TodoItem::parse_list(args)
+                    {
+                        *todos = Some(parsed.clone());
+                        todos_changed = self.todos != parsed;
+                        self.todos = parsed;
+                    }
                     *result = Some(displayed);
                 }
             },
@@ -211,7 +232,7 @@ impl HistoryProjector {
             }
             SessionEntry::Record { .. } => {}
         }
-        Ok(())
+        Ok(todos_changed)
     }
 }
 
@@ -227,39 +248,5 @@ impl LatestContextUsage {
         let capacity = capacity.filter(|capacity| *capacity > 0)?;
         (self.provider == selected.provider && self.model == selected.model)
             .then_some(ContextUsage { used: self.used, capacity })
-    }
-}
-
-fn accumulate_request_usage(usage: &mut SessionModelUsage, observation: &RequestObservation) {
-    if let Some(ttft_ms) = observation.ttft_ms {
-        usage.ttft_ms = usage.ttft_ms.saturating_add(ttft_ms);
-        usage.ttft_requests = usage.ttft_requests.saturating_add(1);
-    }
-    let Some(request_usage) = &observation.usage else {
-        return;
-    };
-    match &mut usage.tokens {
-        Some(tokens) => {
-            tokens.input_tokens = tokens.input_tokens.saturating_add(request_usage.input_tokens);
-            tokens.cached_input_tokens = match (tokens.cached_input_tokens, request_usage.cached_input_tokens)
-            {
-                (Some(acc), Some(cached)) => Some(acc.saturating_add(cached)),
-                _ => None,
-            };
-            tokens.total_tokens = tokens.total_tokens.saturating_add(request_usage.total_tokens);
-        }
-        None => {
-            usage.tokens = Some(TokenUsageSummary {
-                input_tokens: request_usage.input_tokens,
-                cached_input_tokens: request_usage.cached_input_tokens,
-                total_tokens: request_usage.total_tokens,
-            });
-        }
-    }
-    if let Some(ms) = observation.decode_ms
-        && ms > 0
-    {
-        usage.decode_ms = usage.decode_ms.saturating_add(ms);
-        usage.decode_tokens = usage.decode_tokens.saturating_add(request_usage.output_tokens);
     }
 }

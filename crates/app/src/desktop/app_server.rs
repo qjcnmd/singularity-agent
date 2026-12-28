@@ -16,7 +16,7 @@ use agent::{
     session::{SessionError, SessionManager, SessionStore},
 };
 use model::{ModelConfigManager, ProviderError};
-use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEnvelope, StreamEvent};
+use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult, StreamEvent};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +38,7 @@ struct AppServerInner {
     store: SessionStore,
     models: Arc<ModelConfigManager>,
     mcp: Arc<mcp::McpManager>,
+    config_epoch: app_core::ConfigEpoch,
     home: PathBuf,
     interactive_ui: bool,
     registry: mpsc::UnboundedSender<Command>,
@@ -51,7 +52,8 @@ impl AppServer {
         models: Arc<ModelConfigManager>,
         mcp: Arc<mcp::McpManager>,
         home: PathBuf,
-        stream: mpsc::Sender<StreamEnvelope>,
+        config_epoch: app_core::ConfigEpoch,
+        hub: Arc<StreamHub>,
         interactive_ui: bool,
     ) -> Self {
         let (registry, inbox) = mpsc::unbounded_channel();
@@ -59,10 +61,11 @@ impl AppServer {
         tokio::spawn(RegistryActor::run(inbox, registry_stopped.clone()));
         Self {
             inner: Arc::new(AppServerInner {
-                hub: StreamHub::new(stream),
+                hub,
                 store,
                 models,
                 mcp,
+                config_epoch,
                 home,
                 interactive_ui,
                 registry,
@@ -175,6 +178,7 @@ impl AppServer {
         &self,
         catalog: Option<Arc<protocol::RedactedModelCatalog>>,
     ) -> Result<(), RpcError> {
+        self.inner.config_epoch.bump();
         self.request(move |actor, reply| {
             for conversation in actor.sessions() {
                 conversation.invalidate_prefix(catalog.clone());
@@ -194,6 +198,24 @@ impl AppServer {
             .await?;
         self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
         Ok(result)
+    }
+
+    pub async fn subagent_settings(
+        &self,
+        change: Option<protocol::SubagentSettings>,
+    ) -> Result<protocol::SubagentOptions, RpcError> {
+        let home = self.inner.home.clone();
+        let models = Arc::clone(&self.inner.models);
+        let servers = self.mcp_list(None).await?.into_iter().map(|s| s.server.server_id).collect();
+        let saving = change.is_some();
+        let options =
+            blocking(move || agent::agent::subagent_config::settings(&home, &models, servers, change))
+                .await
+                .map_err(RpcError::new)?;
+        if saving {
+            self.invalidate_session_prefixes(None).await?;
+        }
+        Ok(options)
     }
 
     pub async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
@@ -277,10 +299,10 @@ impl AppServer {
         let (root, params, input) = blocking(move || {
             let workspace = app.workspace(&params.workspace_root)?;
             let input = UserInput::from_uploads(
-                std::mem::take(&mut params.text),
-                std::mem::take(&mut params.images),
-                std::mem::take(&mut params.files),
-                Vec::new(),
+                std::mem::take(&mut params.input.text),
+                std::mem::take(&mut params.input.images),
+                std::mem::take(&mut params.input.files),
+                std::mem::take(&mut params.input.annotations),
                 Path::new(&workspace.root),
                 &app.inner.home,
             )
@@ -332,6 +354,7 @@ impl AppServer {
                 home: self.inner.home.clone(),
                 models: Arc::clone(&self.inner.models),
                 mcp: Arc::clone(&self.inner.mcp),
+                config_epoch: self.inner.config_epoch.clone(),
                 hub: Arc::clone(&self.inner.hub),
                 interactive_ui: self.inner.interactive_ui,
             },
@@ -339,7 +362,7 @@ impl AppServer {
     }
 
     async fn publish_app_snapshot(&self, sessions: Vec<Arc<Conversation>>) {
-        match self.bootstrap_snapshot(sessions, false).await {
+        match self.bootstrap_snapshot(sessions, workspace::SnapshotKind::Update).await {
             Ok(payload) => self.inner.hub.emit(StreamEvent::AppChanged { payload }),
             Err(error) => self.inner.hub.emit(StreamEvent::AppReadFailed { error }),
         };

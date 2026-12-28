@@ -1,9 +1,14 @@
+pub mod activity;
+pub mod child_session;
+pub(crate) mod collaboration;
+pub use collaboration::Collaboration;
 mod compaction;
 mod dispatch;
 mod inbox;
 pub mod modules;
 mod questions;
 pub(crate) mod request;
+pub mod subagent_config;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +31,7 @@ pub enum AgentEvent {
         generation: u64,
         context: Vec<protocol::ContextModule>,
     },
+    ContextInvalidated,
     TurnCommitted {
         entry: Box<crate::session::SessionEntry>,
         summary: Option<(u64, protocol::ThreadSummary)>,
@@ -99,6 +105,7 @@ pub(crate) type Result<T> = std::result::Result<T, AgentError>;
 
 #[derive(Clone)]
 pub struct SessionHandles {
+    pub collaboration: Collaboration,
     pub session: SessionWriter,
     pub models: Arc<model::ModelConfigManager>,
     pub mcp: Arc<mcp::McpManager>,
@@ -109,11 +116,45 @@ pub struct SessionHandles {
 }
 
 impl SessionHandles {
-    pub fn sync_after_branch_change(&self, data: &crate::session::SessionData) {
+    pub fn new(
+        session: SessionWriter,
+        models: Arc<model::ModelConfigManager>,
+        mcp: Arc<mcp::McpManager>,
+        epoch: app_core::ConfigEpoch,
+        steering_inbox: SteeringInboxHandle,
+        collaboration: Collaboration,
+        on_background: impl Fn(crate::tools::BashTaskUpdate) + Send + Sync + 'static,
+    ) -> Self {
+        let inbox = steering_inbox.clone();
+        let bash_tasks = crate::tools::BashTasks::new(
+            session.clone(),
+            Arc::new(move |id| inbox.enqueue(QueuedInput::background(id))),
+            Arc::new(on_background),
+        );
+        let file_reads = Arc::new(crate::tools::FileReadTracker::default());
+        session.with_sync(|writer| {
+            let data = writer.data();
+            file_reads.rehydrate_from_session(data);
+            collaboration.restore(writer);
+        });
+        Self {
+            session,
+            models,
+            mcp,
+            prefix_cache: Arc::new(PrefixCache::new(epoch)),
+            file_reads,
+            steering_inbox,
+            collaboration,
+            bash_tasks,
+        }
+    }
+
+    pub fn sync_after_branch_change(&self, session: &crate::session::SessionManager) {
+        let data = session.data();
         self.file_reads.rehydrate_from_session(data);
         self.bash_tasks.reload_recorded(data);
+        self.steering_inbox.on_branch_change();
         self.prefix_cache.invalidate();
-        self.steering_inbox.clear();
     }
 }
 
@@ -160,10 +201,17 @@ pub struct Agent {
     requests: RequestContext,
     questions: Arc<UserQuestions>,
     inbox: SteeringInboxHandle,
+    final_answer: String,
 }
 impl Agent {
-    pub fn new(requests: RequestContext, inbox: SteeringInboxHandle, questions: Arc<UserQuestions>) -> Self {
-        Self { requests, questions, inbox }
+    pub fn new(requests: RequestContext, questions: Arc<UserQuestions>) -> Self {
+        let inbox = requests.handles.steering_inbox.clone();
+        Self {
+            requests,
+            questions,
+            inbox,
+            final_answer: String::new(),
+        }
     }
 
     pub async fn run(
@@ -171,6 +219,7 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<()> {
+        self.inbox.restore_deferred();
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
         self.drain_inputs(on_event, cancellation).await?;
 
@@ -210,6 +259,14 @@ impl Agent {
                 },
             });
             let has_tool_calls = !tool_calls.is_empty();
+            if self.requests.handles.collaboration.is_child() {
+                if has_tool_calls || consecutive_length_truncations == 0 {
+                    self.final_answer.clear();
+                }
+                if !has_tool_calls {
+                    self.final_answer.push_str(&assistant.content_text());
+                }
+            }
             if has_tool_calls {
                 self.dispatch_tools(
                     &loaded,
@@ -235,7 +292,7 @@ impl Agent {
                             "Output token limit reached before finishing the previous response. Continue directly from where you stopped.",
                         )],
                     };
-                    self.append_message(&uuid::Uuid::now_v7().to_string(), message, None, &[], false).await?;
+                    self.append_message(&uuid::Uuid::now_v7().to_string(), message, None, &[], None).await?;
                 }
                 continue;
             }
@@ -272,6 +329,13 @@ impl Agent {
     ) -> Result<()> {
         let input = match &request.input {
             QueuedInputKind::User(input) => input,
+            QueuedInputKind::Agent { text, .. } => {
+                let message = Message::Notification {
+                    content: vec![model::ContentBlock::text(text.clone())],
+                };
+                self.append_message(&request.message_id, message, None, &[], Some(&request.input)).await?;
+                return Ok(());
+            }
             QueuedInputKind::Background { task_id } => {
                 let tasks = Arc::clone(&self.requests.handles.bash_tasks);
                 let id = task_id.clone();
@@ -282,7 +346,8 @@ impl Agent {
                 let message = Message::Notification {
                     content: vec![model::ContentBlock::text(text)],
                 };
-                self.append_message(&request.message_id, message, Some(display), &[], true).await?;
+                self.append_message(&request.message_id, message, Some(display), &[], Some(&request.input))
+                    .await?;
                 return Ok(());
             }
         };
@@ -298,8 +363,9 @@ impl Agent {
         .into_iter()
         .next()
         .expect("user input produces a history item");
-        let (saved_at, version, summary, entry) =
-            self.append_message(&request.message_id, message, display, &input.images, true).await?;
+        let (saved_at, version, summary, entry) = self
+            .append_message(&request.message_id, message, display, &input.images, Some(&request.input))
+            .await?;
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
             *at = Some(saved_at);
         }
@@ -318,15 +384,23 @@ impl Agent {
         message: Message,
         display: Option<MessageDisplay>,
         images: &[crate::image::InputImage],
-        confirm_inbox: bool,
+        source: Option<&QueuedInputKind>,
     ) -> Result<(String, u64, protocol::ThreadSummary, crate::session::SessionEntry)> {
         let session = self.requests.handles.session.clone();
-        let inbox = confirm_inbox.then(|| self.inbox.clone());
+        let collaboration = self.requests.handles.collaboration.clone();
+        let inbox = source.map(|_| self.inbox.clone());
+        let sender = match source {
+            Some(QueuedInputKind::Agent { sender, .. }) => Some(sender.clone()),
+            _ => None,
+        };
         let id = id.to_string();
         let images = images.to_vec();
         Ok(tokio::task::spawn_blocking(move || {
             session.with_sync(|writer| {
                 let entry = writer.append_message_with_images(&id, message, None, display, &images)?.clone();
+                if let Some(sender) = sender {
+                    collaboration.mark_delivered(writer, &sender, &id);
+                }
                 if let Some(inbox) = &inbox {
                     inbox.confirm_saved(&id);
                 }

@@ -141,7 +141,7 @@ impl RequestContext {
             })
             .await?;
         if let Some(summary) = idle_cleared {
-            self.invalidate_context();
+            self.invalidate_context(on_event);
             on_event(AgentEvent::ContextUsageReset { summary });
         }
         if !has_prefix {
@@ -209,7 +209,6 @@ impl RequestContext {
                 if let Some(skills_snapshot) = step.skills_snapshot {
                     snapshots.push_str(&skills_snapshot);
                 }
-                let snapshots = (!snapshots.is_empty()).then_some(snapshots);
                 let mut messages = Vec::with_capacity(definitions.messages.len() + step.messages.len() + 1);
                 messages.extend(definitions.messages);
                 messages.extend(step.messages);
@@ -272,7 +271,7 @@ impl RequestContext {
                 crate::session::RequestPurpose::Compaction,
             )
             .await?;
-            let summary = validate_summary(&executed.turn, raw_prefix_tokens, snapshots.as_deref())?;
+            let summary = validate_summary(&executed.turn, raw_prefix_tokens, &snapshots)?;
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
@@ -295,7 +294,7 @@ impl RequestContext {
 
         let outcome = match step_result {
             Ok((summary, committed_entry, summary_snapshot)) => {
-                self.invalidate_context();
+                self.invalidate_context(on_event);
                 on_event(AgentEvent::TurnCommitted {
                     entry: Box::new(committed_entry),
                     summary: Some(summary_snapshot),
@@ -369,11 +368,7 @@ fn compaction_unneeded(on_event: &mut (dyn FnMut(AgentEvent) + Send), cancellati
     }
 }
 
-fn validate_summary(
-    turn: &CompletedTurn,
-    prefix_estimated_tokens: u64,
-    todo_snapshot: Option<&str>,
-) -> Result<String> {
+fn validate_summary(turn: &CompletedTurn, prefix_estimated_tokens: u64, snapshots: &str) -> Result<String> {
     match turn.stop {
         ModelStopKind::Stop => {}
         ModelStopKind::Length => {
@@ -387,9 +382,7 @@ fn validate_summary(
     if text.trim().is_empty() {
         return Err(AgentError::InvalidCompaction("上下文压缩没有返回摘要正文。".into()));
     }
-    if let Some(snapshot) = todo_snapshot {
-        text.push_str(snapshot);
-    }
+    text.push_str(snapshots);
     let framed = context::message_token_estimate(&context::frame_compacted_summary(&text));
     if framed >= prefix_estimated_tokens {
         return Err(AgentError::InvalidCompaction(format!(

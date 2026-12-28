@@ -4,6 +4,19 @@ use std::path::{Path, PathBuf};
 pub const PROJECT_INSTRUCTIONS_FILE_NAME: &str = "AGENTS.md";
 
 pub fn load_agent_instructions(cwd: &Path, home: &Path) -> Result<Vec<InstructionFile>, String> {
+    load_agent_instructions_selected(cwd, home, true, true)
+}
+
+/// Loads only the requested instruction scopes so disabled modules never touch unreadable files.
+pub fn load_agent_instructions_selected(
+    cwd: &Path,
+    home: &Path,
+    include_global: bool,
+    include_project: bool,
+) -> Result<Vec<InstructionFile>, String> {
+    if !include_global && !include_project {
+        return Ok(Vec::new());
+    }
     let cwd = crate::canonicalize_workspace(cwd)?;
     let root = crate::workspace::project_root(&cwd)?;
     let (global_dir, home_key) = match std::fs::canonicalize(home) {
@@ -29,6 +42,9 @@ pub fn load_agent_instructions(cwd: &Path, home: &Path) -> Result<Vec<Instructio
     );
     let mut files = Vec::new();
     for (directory, global) in directories {
+        if (global && !include_global) || (!global && !include_project) {
+            continue;
+        }
         let path = directory.join(PROJECT_INSTRUCTIONS_FILE_NAME);
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,

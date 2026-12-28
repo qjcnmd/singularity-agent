@@ -39,7 +39,10 @@ pub(crate) struct ActiveTranscript<'a> {
 
 impl<'a> ActiveTranscript<'a> {
     pub(crate) fn from_session(session: &'a SessionData) -> Self {
-        let entries = session.entries();
+        Self::from_entries(session.entries())
+    }
+
+    fn from_entries(entries: &'a [SessionEntry]) -> Self {
         let latest_compact =
             entries.iter().rposition(|entry| matches!(entry, SessionEntry::Compaction { .. }));
         let mut active = Vec::new();

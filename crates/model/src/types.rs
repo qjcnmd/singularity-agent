@@ -88,6 +88,28 @@ pub struct ModelToolCall {
     pub metadata: Option<ProviderBlockMetadata>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InjectedBlock {
+    Skill {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+impl InjectedBlock {
+    pub fn skill(name: impl Into<String>, path: Option<String>) -> Self {
+        Self::Skill { name: name.into(), path }
+    }
+
+    pub fn skill_meta(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Skill { name, path } => (name, path.as_deref()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContentBlock {
@@ -97,6 +119,9 @@ pub enum ContentBlock {
         metadata: Option<ProviderBlockMetadata>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cache_breakpoint: bool,
+        /// Harness-injected text carried alongside user turns or tool results.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        injected: Option<InjectedBlock>,
     },
     Image(protocol::ImageAttachment),
     Thinking {
@@ -113,6 +138,7 @@ impl ContentBlock {
             text: text.into(),
             metadata: None,
             cache_breakpoint: false,
+            injected: None,
         }
     }
 
@@ -121,6 +147,31 @@ impl ContentBlock {
             text: text.into(),
             metadata: None,
             cache_breakpoint: true,
+            injected: None,
+        }
+    }
+
+    pub fn injected_skill(text: impl Into<String>, name: impl Into<String>, path: Option<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            metadata: None,
+            cache_breakpoint: false,
+            injected: Some(InjectedBlock::skill(name, path)),
+        }
+    }
+
+    #[must_use]
+    pub fn with_injection(mut self, injected: InjectedBlock) -> Self {
+        if let Self::Text { injected: slot, .. } = &mut self {
+            *slot = Some(injected);
+        }
+        self
+    }
+
+    pub fn injection(&self) -> Option<&InjectedBlock> {
+        match self {
+            Self::Text { injected, .. } => injected.as_ref(),
+            _ => None,
         }
     }
 }

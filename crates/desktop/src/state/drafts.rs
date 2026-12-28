@@ -1,19 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use protocol::{ImageUpload, SkillCatalog, SkillMetadata, SkillReference};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::state::annotations::DraftAnnotation;
 use crate::state::workspace::workspace_key;
 
-pub const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub const SKILL_CACHE_TTL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub text: String,
     pub images: Vec<ImageUpload>,
@@ -29,200 +25,42 @@ impl Draft {
     pub fn has_content(&self) -> bool {
         !self.text.trim().is_empty() || self.has_attachments()
     }
-
-    pub fn is_non_empty(&self) -> bool {
-        !self.text.is_empty() || self.has_attachments()
-    }
-
-    pub fn to_json(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-
-    pub fn from_json(value: Value) -> Option<Self> {
-        let draft: Self = serde_json::from_value(value).ok()?;
-        for img in &draft.images {
-            if !is_valid_base64_data_url(&img.data_url) {
-                return None;
-            }
-        }
-        draft.is_non_empty().then_some(draft)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftWrite {
-    Save {
-        session_key: String,
-        seq: u64,
-        draft_json: Value,
-    },
-    Remove {
-        session_keys: Vec<String>,
-    },
 }
 
 #[derive(Debug, Default)]
 pub struct DraftStore {
-    hydrated: bool,
-    entries: BTreeMap<String, Draft>,
-    persisted_keys: BTreeSet<String>,
-    loading_keys: BTreeSet<String>,
-    attachment_targets: BTreeSet<Arc<str>>,
-    pending_saves: BTreeMap<String, Instant>,
-    next_save_seq: u64,
-    unconfirmed_saves: BTreeMap<String, u64>,
+    entries: BTreeMap<Arc<str>, Draft>,
     empty_fallback: Draft,
 }
 
 impl DraftStore {
-    pub fn is_hydrated(&self) -> bool {
-        self.hydrated
-    }
-
-    pub fn hydrate_lazy(&mut self, saved: BTreeMap<String, Value>, persisted_keys: Vec<String>) {
-        self.entries.clear();
-        self.persisted_keys.clear();
-        self.loading_keys.clear();
-        self.attachment_targets.clear();
-        self.pending_saves.clear();
-        self.unconfirmed_saves.clear();
-        for key in persisted_keys {
-            self.persisted_keys.insert(key);
-        }
-        for (key, value) in saved {
-            self.persisted_keys.remove(&key);
-            if let Some(draft) = Draft::from_json(value) {
-                self.entries.insert(key, draft);
-            }
-        }
-        self.hydrated = true;
-    }
-
-    pub(super) fn is_ready(&self, session_key: &str) -> bool {
-        self.hydrated && !self.persisted_keys.contains(session_key)
-    }
-
-    pub fn needs_load(&self, session_key: &str) -> bool {
-        self.persisted_keys.contains(session_key) && !self.loading_keys.contains(session_key)
-    }
-
-    pub fn mark_loading(&mut self, session_key: String) {
-        self.loading_keys.insert(session_key);
-    }
-
-    pub fn apply_loaded(&mut self, session_key: &str, value: Option<Value>) -> bool {
-        if !self.loading_keys.remove(session_key) || !self.persisted_keys.remove(session_key) {
-            return false;
-        }
-        let Some(draft) = value.and_then(Draft::from_json) else {
-            return false;
-        };
-        self.entries.insert(session_key.to_owned(), draft);
-        true
-    }
-
-    /// A picker and all its file reads share a handle. Removing the draft invalidates
-    /// that handle even if a new draft starts under the same session key.
+    // A picker and its file reads keep this exact key alive. Sending or deleting the
+    // draft invalidates them even when a new draft reuses the same session ID.
     pub(crate) fn attachment_target(&mut self, key: &str) -> Arc<str> {
-        if let Some(target) = self.attachment_targets.get(key) {
+        if let Some((target, _)) = self.entries.get_key_value(key) {
             return Arc::clone(target);
         }
         let target = Arc::from(key);
-        self.attachment_targets.insert(Arc::clone(&target));
+        self.entries.insert(Arc::clone(&target), Draft::default());
         target
     }
 
     pub(super) fn accepts_attachment(&self, target: &Arc<str>) -> bool {
-        self.attachment_targets.get(target.as_ref()).is_some_and(|key| Arc::ptr_eq(key, target))
-    }
-
-    pub fn mark_saved(&mut self, session_key: &str, seq: u64, ok: bool) {
-        if ok && self.unconfirmed_saves.get(session_key) == Some(&seq) {
-            self.unconfirmed_saves.remove(session_key);
-        }
-    }
-
-    pub fn evict_clean_inactive(&mut self, active_key: Option<&str>) -> usize {
-        self.attachment_targets.retain(|key| Arc::strong_count(key) > 1);
-        let before = self.entries.len();
-        self.entries.retain(|key, _| {
-            if active_key == Some(key.as_str())
-                || self.attachment_targets.contains(key.as_str())
-                || self.pending_saves.contains_key(key)
-                || self.unconfirmed_saves.contains_key(key)
-            {
-                return true;
-            }
-            self.persisted_keys.insert(key.clone());
-            false
-        });
-        before - self.entries.len()
+        self.entries
+            .get_key_value(target.as_ref())
+            .is_some_and(|(key, _)| Arc::ptr_eq(key, target))
     }
 
     pub fn get(&self, session_key: &str) -> &Draft {
         self.entries.get(session_key).unwrap_or(&self.empty_fallback)
     }
 
-    pub fn set(&mut self, session_key: &str, draft: Draft, now: Instant) {
-        self.edit(session_key, now, |current| {
-            *current = draft;
-            true
-        });
+    pub(super) fn edit(&mut self, session_key: &str, edit: impl FnOnce(&mut Draft)) {
+        edit(self.entries.entry(Arc::from(session_key)).or_default());
     }
 
-    pub(super) fn edit(&mut self, session_key: &str, now: Instant, edit: impl FnOnce(&mut Draft) -> bool) {
-        let draft = self.entries.entry(session_key.to_owned()).or_default();
-        let changed = edit(draft);
-        if !draft.is_non_empty() {
-            self.entries.remove(session_key);
-        }
-        if changed {
-            self.persisted_keys.remove(session_key);
-            self.unconfirmed_saves.remove(session_key);
-            self.pending_saves.insert(session_key.to_owned(), now + DRAFT_SAVE_DEBOUNCE);
-        }
-    }
-
-    pub fn remove(&mut self, session_keys: Vec<String>) -> DraftWrite {
-        for key in &session_keys {
-            self.pending_saves.remove(key);
-            self.entries.remove(key);
-            self.persisted_keys.remove(key);
-            self.loading_keys.remove(key);
-            self.attachment_targets.remove(key.as_str());
-            self.unconfirmed_saves.remove(key);
-        }
-        DraftWrite::Remove { session_keys }
-    }
-
-    pub(super) fn next_save(&self) -> Option<Instant> {
-        self.pending_saves.values().copied().min()
-    }
-
-    pub fn take_due(&mut self, now: Instant) -> Vec<DraftWrite> {
-        let due: Vec<_> =
-            self.pending_saves.extract_if(.., |_, due| now >= *due).map(|(key, _)| key).collect();
-        due.into_iter().map(|key| self.build_write(key)).collect()
-    }
-
-    pub fn flush_all(&mut self) -> Vec<DraftWrite> {
-        std::mem::take(&mut self.pending_saves)
-            .into_keys()
-            .map(|key| self.build_write(key))
-            .collect()
-    }
-
-    fn build_write(&mut self, session_key: String) -> DraftWrite {
-        let Some(draft) = self.entries.get(&session_key) else {
-            return DraftWrite::Remove { session_keys: vec![session_key] };
-        };
-        self.next_save_seq += 1;
-        self.unconfirmed_saves.insert(session_key.clone(), self.next_save_seq);
-        DraftWrite::Save {
-            session_key,
-            seq: self.next_save_seq,
-            draft_json: draft.to_json(),
-        }
+    pub fn remove(&mut self, session_key: &str) -> Option<Draft> {
+        self.entries.remove(session_key)
     }
 }
 
@@ -309,37 +147,6 @@ fn push_text_segment(out: &mut Vec<SkillTextSegment>, full: &str, start: usize, 
         start,
         end,
     });
-}
-
-fn is_valid_base64_data_url(url: &str) -> bool {
-    let Some((header, b64)) = url.split_once(',') else {
-        return false;
-    };
-    let Some(mime) = header.strip_prefix("data:").and_then(|rest| rest.strip_suffix(";base64")) else {
-        return false;
-    };
-    if mime.trim().is_empty() {
-        return false;
-    }
-    let mut non_ws = 0usize;
-    let mut pad = 0usize;
-    for b in b64.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            pad += 1;
-            if pad > 2 {
-                return false;
-            }
-            non_ws += 1;
-        } else if pad == 0 && (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')) {
-            non_ws += 1;
-        } else {
-            return false;
-        }
-    }
-    non_ws > 0 && non_ws.is_multiple_of(4)
 }
 
 fn count_leading_char(text: &str, ch: char) -> usize {

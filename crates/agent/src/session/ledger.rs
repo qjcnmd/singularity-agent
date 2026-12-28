@@ -79,3 +79,39 @@ impl From<BackgroundTask> for protocol::VisibleBackgroundTask {
         }
     }
 }
+
+impl RequestObservation {
+    pub fn accumulate_into(&self, usage: &mut protocol::SessionModelUsage) {
+        if let Some(ttft_ms) = self.ttft_ms {
+            usage.ttft_ms = usage.ttft_ms.saturating_add(ttft_ms);
+            usage.ttft_requests = usage.ttft_requests.saturating_add(1);
+        }
+        let Some(request_usage) = &self.usage else {
+            return;
+        };
+        match &mut usage.tokens {
+            Some(tokens) => {
+                tokens.input_tokens = tokens.input_tokens.saturating_add(request_usage.input_tokens);
+                tokens.cached_input_tokens =
+                    match (tokens.cached_input_tokens, request_usage.cached_input_tokens) {
+                        (Some(acc), Some(cached)) => Some(acc.saturating_add(cached)),
+                        _ => None,
+                    };
+                tokens.total_tokens = tokens.total_tokens.saturating_add(request_usage.total_tokens);
+            }
+            None => {
+                usage.tokens = Some(protocol::TokenUsageSummary {
+                    input_tokens: request_usage.input_tokens,
+                    cached_input_tokens: request_usage.cached_input_tokens,
+                    total_tokens: request_usage.total_tokens,
+                });
+            }
+        }
+        if let Some(ms) = self.decode_ms
+            && ms > 0
+        {
+            usage.decode_ms = usage.decode_ms.saturating_add(ms);
+            usage.decode_tokens = usage.decode_tokens.saturating_add(request_usage.output_tokens);
+        }
+    }
+}

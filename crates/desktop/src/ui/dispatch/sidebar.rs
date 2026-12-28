@@ -5,7 +5,7 @@ use rune::TextEdit;
 use crate::state::prefs::clamp_sidebar_width;
 use crate::state::workspace::workspace_key;
 
-use super::{DeleteDialogState, DesktopApp, RemoveWorkspaceDialogState, RenameDialogState};
+use super::{DeleteDialogState, DesktopApp, RemoveWorkspaceDialogState};
 
 use super::{
     HeaderAction, SettingsSection, SidebarAction, SidebarContextMenu, ensure_data_loaded,
@@ -25,9 +25,9 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
                 app.sidebar.search = TextEdit::new("");
             }
             let query = app.sidebar.search.text.trim();
-            if query != app.store.search_query {
-                app.store.search_query = query.to_owned();
-                app.store.search_results = None;
+            if query != app.store.backend.search_query {
+                app.store.backend.search_query = query.to_owned();
+                app.store.backend.search_results = None;
                 app.search_due = (!query.is_empty()).then_some(app.last_clock.unwrap_or(0.0) + 0.15);
             }
         }
@@ -41,7 +41,7 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
                     selection_request: app.store.selection_request(),
                     session_id,
                     entry_id,
-                    query: app.store.search_query.clone(),
+                    query: app.store.backend.search_query.clone(),
                     branch_requested: false,
                 });
             }
@@ -68,7 +68,7 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             if app.store.sessions_for_workspace(&root).is_empty() {
                 return;
             }
-            let collapsed = &mut app.store.prefs.sidebar_view.collapsed;
+            let collapsed = &mut app.store.backend.prefs.sidebar_view.collapsed;
             if let Some(pos) = collapsed.iter().position(|w| w == &root) {
                 collapsed.remove(pos);
                 app.sidebar.expanded_workspaces.remove(&root);
@@ -90,13 +90,30 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             ensure_data_loaded(app);
         }
         SidebarAction::RenameSession { session_id, current_title } => {
-            app.dialog_enter.restart();
-            app.rename_dialog = Some(RenameDialogState {
+            let mut input = TextEdit::new(&current_title);
+            input.set_selection(0, current_title.len());
+            app.sidebar.rename = Some(crate::ui::sidebar::SessionRename {
                 session_id,
-                input: TextEdit::new(current_title),
-                pending: false,
-                error: None,
+                input,
+                original: current_title,
+                focus_requested: true,
             });
+        }
+        SidebarAction::CancelRename => app.sidebar.rename = None,
+        SidebarAction::SubmitRename => {
+            let Some(edit) = app.sidebar.rename.take() else {
+                return;
+            };
+            let name = edit.input.text.trim();
+            if !name.is_empty()
+                && name != edit.original
+                && let Some(bridge) = &app.bridge
+                && app
+                    .store
+                    .begin_pending(crate::state::PendingAction::RenameSession(edit.session_id.clone()))
+            {
+                bridge.rename_session(edit.session_id, name.to_owned());
+            }
         }
         SidebarAction::DeleteSession { session_id, title } => {
             app.dialog_enter.restart();
@@ -108,31 +125,47 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             });
         }
         SidebarAction::ToggleCollapse => {
+            if app.sidebar_displaced() {
+                app.store.backend.file_panel_hidden = true;
+                if !app.store.backend.prefs.sidebar_collapsed {
+                    return;
+                }
+            }
             app.store.toggle_sidebar(app.bridge.as_ref());
             app.sidebar.tick(
                 0.0,
-                app.store.prefs.sidebar_collapsed,
-                app.store.prefs.sidebar_width,
+                app.store.backend.prefs.sidebar_collapsed,
+                app.store.backend.prefs.sidebar_width,
                 app.reduced_motion.get(),
             );
         }
         SidebarAction::ResizeWidth(w) => {
+            let w = if app.file_panel_open() {
+                w.min(app.sidebar_limit())
+            } else {
+                w
+            };
             app.store.set_sidebar_width(clamp_sidebar_width(w), now);
         }
         SidebarAction::SetResizing(resizing) => {
             app.sidebar.resizing = resizing;
             if resizing {
-                app.sidebar.resize_start_width = app.store.prefs.sidebar_width;
+                app.sidebar.resize_start_width = app.store.backend.prefs.sidebar_width;
+            }
+        }
+        SidebarAction::HoverSearch(over) => {
+            if over && !app.reduced_motion.get() {
+                app.sidebar.search_motion.restart();
+            } else {
+                app.sidebar.search_motion.snap_settled();
             }
         }
         SidebarAction::HoverWorkspace(ws) => app.sidebar.hovered_workspace = ws,
         SidebarAction::HoverSession(sid) => app.sidebar.hovered_session = sid,
         SidebarAction::OpenWorkspaceMenu { workspace_root, x, y } => {
-            app.sidebar.menu_enter.restart();
             app.sidebar.context_menu = Some(SidebarContextMenu::Workspace { workspace_root, x, y });
         }
         SidebarAction::OpenSessionMenu { session_id, title, x, y } => {
-            app.sidebar.menu_enter.restart();
             app.sidebar.context_menu = Some(SidebarContextMenu::Session { session_id, title, x, y });
         }
         SidebarAction::CloseContextMenu => app.sidebar.context_menu = None,
@@ -148,6 +181,47 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
     }
 }
 
+pub fn submit_delete_session(app: &mut DesktopApp) {
+    let Some(dialog) = app.delete_dialog.as_mut() else {
+        return;
+    };
+    if dialog.pending {
+        return;
+    }
+    let session_id = dialog.session_id.clone();
+    if let Some(bridge) = app.bridge.as_ref()
+        && app.store.begin_pending(crate::state::PendingAction::DeleteSession(session_id.clone()))
+    {
+        let Some(dialog) = app.delete_dialog.as_mut() else {
+            return;
+        };
+        dialog.pending = true;
+        dialog.error = None;
+        bridge.delete_session(session_id);
+    }
+}
+
+pub fn submit_remove_workspace(app: &mut DesktopApp) {
+    let Some(dialog) = app.remove_workspace_dialog.as_mut() else {
+        return;
+    };
+    if dialog.pending {
+        return;
+    }
+    let root = dialog.workspace.root.clone();
+    if let Some(bridge) = app.bridge.as_ref()
+        && app.store.begin_pending(crate::state::PendingAction::RemoveWorkspace(root.clone()))
+    {
+        let Some(dialog) = app.remove_workspace_dialog.as_mut() else {
+            return;
+        };
+        dialog.pending = true;
+        dialog.error = None;
+        app.store.record_workspace_removal(&root);
+        bridge.remove_workspace(root);
+    }
+}
+
 pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
     if matches!(action, HeaderAction::ToggleStatusPanel | HeaderAction::HoverStatusPill(true)) {
         app.header.status_motion.restart();
@@ -158,15 +232,8 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
                 app.right_rail.compact_confirming = false;
                 return;
             }
-            let file_panel_visible = !app.store.file_tabs.tabs.is_empty() && !app.store.file_panel_hidden;
-            if file_panel_visible {
-                app.store.file_panel_hidden = true;
-                app.store.prefs.background_open = true;
-            } else {
-                app.store.prefs.background_open = !app.store.prefs.background_open;
-            }
+            app.store.toggle_status_panel();
             sync_right_rail_open(app);
-            app.store.schedule_prefs_save(Instant::now());
             ensure_data_loaded(app);
         }
         HeaderAction::OpenRightRailFiles => {

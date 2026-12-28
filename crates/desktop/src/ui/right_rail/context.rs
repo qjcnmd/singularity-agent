@@ -386,12 +386,15 @@ pub(super) fn changes_section<S: 'static>(
     } else if open {
         for tab in file_tabs {
             let (tid, act) = (tab.id().to_owned(), on_action.clone());
-            let ic = match tab {
+            let title = tab.title();
+            let path = match tab {
                 FileTab::File { path, .. } => path.as_str(),
-                FileTab::Changes { title, .. } => title.as_str(),
+                _ => title,
             };
+            let (entry, title) =
+                super::row_and_title(title, path, lbl(title, 11.5, 400.0, 15.0, tokens.ink_soft));
             list = list.child(
-                row()
+                entry
                     .role("button")
                     .w_full()
                     .min_h(23.0)
@@ -401,12 +404,9 @@ pub(super) fn changes_section<S: 'static>(
                     .center_y()
                     .cursor(Cursor::Pointer)
                     .hover_fill(hover)
-                    .help(ic)
                     .on_press(move |s: &mut S| act(s, RightRailAction::OpenFileTab(tid.clone())))
-                    .child(file_type_icon_with_deleted(ic, 14.0, tokens.dark, false))
-                    .child(
-                        lbl(tab.title(), 11.5, 400.0, 15.0, tokens.ink_soft).grow(1.0).min_w(0.0).truncate(),
-                    ),
+                    .child(file_type_icon_with_deleted(path, 14.0, tokens.dark, false))
+                    .child(title),
             );
         }
     }

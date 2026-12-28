@@ -320,6 +320,7 @@ pub(crate) fn parse_openai_responses_response(
                     text,
                     metadata: Some(ProviderBlockMetadata(item)),
                     cache_breakpoint: false,
+                    injected: None,
                 }
             }
             "function_call" => {

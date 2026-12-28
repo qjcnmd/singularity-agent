@@ -6,6 +6,8 @@ use rune::{Color, El, Path, Shape, el};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActivityIcon {
+    Model,
+    Instructions,
     PanelP13,
     StepsSummary,
     Thinking,
@@ -16,12 +18,17 @@ pub enum ActivityIcon {
     AskUser,
     LocalSearch,
     ReadSkill,
+    Subagent,
     Todo,
     Mcp,
     Compaction,
     OtherTool,
 }
 
+const BLINK_SEC: f32 = 1.68;
+const THINK_SEC: f32 = 0.72;
+const MCP_SEC: f32 = 0.96;
+const TOOL_SEC: f32 = 0.48;
 const CYCLE_SEC: f32 = 1.44;
 
 fn ease_in_out(t: f32) -> f32 {
@@ -155,9 +162,34 @@ fn push_dot(shape: Shape, c: [f32; 2], r: f32, color: Color) -> Shape {
     shape.segment([c[0] - 0.01, c[1]], [c[0] + 0.01, c[1]], r * 2.0, LineCap::Round, color)
 }
 
+pub(super) const HOVER_SEC: f32 = 0.85;
+
+pub(super) fn hover_icon(kind: ActivityIcon, size: f32, color: Color, progress: f32) -> El {
+    let period = match kind {
+        ActivityIcon::WebSearch | ActivityIcon::LocalSearch => {
+            return search_hover_icon(size, color, progress);
+        }
+        ActivityIcon::Model | ActivityIcon::Instructions => HOVER_SEC,
+        ActivityIcon::Thinking => THINK_SEC,
+        ActivityIcon::Subagent => BLINK_SEC,
+        ActivityIcon::Mcp => MCP_SEC,
+        ActivityIcon::OtherTool => TOOL_SEC,
+        _ => CYCLE_SEC,
+    };
+    render_activity_icon(kind, size, color, progress < 1.0, progress * period)
+}
+
 pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running: bool, time_sec: f32) -> El {
     let w = stroke_w(size, 1.85);
     let shape = match kind {
+        ActivityIcon::Model | ActivityIcon::Instructions => {
+            let progress = if running {
+                super::motion::ease_css_in_out(f64::from(time_sec) / (0.78 * 0.9))
+            } else {
+                1.0
+            };
+            build_setting_icon(kind, stroke_w(size, 1.65), color, progress)
+        }
         ActivityIcon::PanelP13 => build_panel_p13(w, color, time_sec),
         ActivityIcon::StepsSummary => build_steps_summary(w, color, running, time_sec),
         ActivityIcon::Thinking => build_thinking(w, color, running, time_sec),
@@ -169,12 +201,47 @@ pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running
         }
         ActivityIcon::AskUser => build_ask_user(w, color, running, time_sec),
         ActivityIcon::ReadSkill => build_read_skill(w, color, running, time_sec),
+        ActivityIcon::Subagent => build_subagent(w, color, running, time_sec),
         ActivityIcon::Todo => build_todo(w, color, running, time_sec),
         ActivityIcon::Mcp => build_mcp(w, color, running, time_sec),
         ActivityIcon::Compaction => build_compaction(w, color, running, time_sec),
         ActivityIcon::OtherTool => build_other_tool(w, color, running, time_sec),
     };
     el().size(size, size).shape(shape.view_box(24.0, 24.0))
+}
+
+fn build_setting_icon(kind: ActivityIcon, w: f32, color: Color, progress: f32) -> Shape {
+    static CUBE: OnceLock<Path> = OnceLock::new();
+    static PAGE: OnceLock<Path> = OnceLock::new();
+    static EDGES: OnceLock<Path> = OnceLock::new();
+    static LINES: OnceLock<Path> = OnceLock::new();
+    let (outline, detail) = if kind == ActivityIcon::Model {
+        (
+            cached_path(&CUBE, "M12 2L21 7V17L12 22L3 17V7Z"),
+            cached_path(&EDGES, "M3 7l9 5 9-5M12 12v10"),
+        )
+    } else {
+        (
+            cached_path(&PAGE, "M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11ZM14 2.5v6h6"),
+            cached_path(&LINES, "M8 12h8m-8 4h5"),
+        )
+    };
+    let mut shape = push_path(Shape::new(), outline, w, color);
+    if progress >= 1.0 {
+        return push_path(shape, detail, w, color);
+    }
+    // SVG dash offsets use the whole path length and restart at each move.
+    let length = |points: &[[f32; 2]]| {
+        points.windows(2).map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1])).sum::<f32>()
+    };
+    let drawn = progress * detail.subpaths.iter().map(|sub| length(&sub.points)).sum::<f32>();
+    for sub in &detail.subpaths {
+        let segment = slice_polyline(&sub.points, false, 0.0, drawn / length(&sub.points));
+        if segment.len() >= 2 {
+            shape = shape.stroke_with(segment, false, w, LineCap::Round, color);
+        }
+    }
+    shape
 }
 
 fn build_panel_p13(w: f32, color: Color, progress: f32) -> Shape {
@@ -262,7 +329,7 @@ fn build_thinking(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
         return push_path(Shape::new(), path, w, color);
     }
     let mut s = push_path(Shape::new(), path, w * 0.92, color.alpha(0.28));
-    let head = (time_sec / 0.72).fract();
+    let head = (time_sec / THINK_SEC).fract();
     let tail_len = 0.34;
     if let Some(sub) = path.subpaths.first() {
         let seg_tail = slice_polyline(&sub.points, true, head, head + tail_len);
@@ -403,9 +470,22 @@ fn build_ask_user(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     push_dot(s, dot_pos, w * 0.52 * dot_pop, color)
 }
 
-fn build_local_search(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
+fn search_lens() -> &'static Path {
     static LENS: OnceLock<Path> = OnceLock::new();
-    let lens = cached_path(&LENS, "M10 3a7 7 0 1 1 0 14a7 7 0 1 1 0-14M15 15l6 6");
+    cached_path(&LENS, "M10 3a7 7 0 1 1 0 14a7 7 0 1 1 0-14M15 15l6 6")
+}
+
+pub(super) fn search_hover_icon(size: f32, color: Color, progress: f32) -> El {
+    let angle = progress * TAU * 1.5;
+    let radius = 2.2 * (progress * std::f32::consts::PI).sin();
+    let shape = push_path_transformed(Shape::new(), search_lens(), stroke_w(size, 1.85), color, |p| {
+        [p[0] + angle.cos() * radius, p[1] + angle.sin() * radius]
+    });
+    el().size(size, size).shape(shape.view_box(24.0, 24.0))
+}
+
+fn build_local_search(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
+    let lens = search_lens();
     if !running {
         return push_path(Shape::new(), lens, w, color);
     }
@@ -471,6 +551,22 @@ fn build_read_skill(w: f32, color: Color, running: bool, time_sec: f32) -> Shape
     draw_star(s, [18.0, 17.0], 2.1, 0.38)
 }
 
+fn build_subagent(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
+    static HEAD: OnceLock<Path> = OnceLock::new();
+    let head = cached_path(&HEAD, "M9 3H12V6 M7 6H17Q21 6 21 10V17Q21 21 17 21H7Q3 21 3 17V10Q3 6 7 6Z");
+    let blink = if running {
+        (0.5 - 0.5 * (TAU * time_sec / BLINK_SEC).cos()).powi(10)
+    } else {
+        0.0
+    };
+    let half = (1.75 * (1.0 - blink)).max(0.08);
+    let mut shape = push_path(Shape::new(), head, w, color);
+    for x in [9.0, 15.0] {
+        shape = shape.segment([x, 13.5 - half], [x, 13.5 + half], w * 1.2, LineCap::Round, color);
+    }
+    shape
+}
+
 #[expect(clippy::cast_precision_loss, reason = "small loop indices fit exactly in f32")]
 fn build_todo(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     let mut s = Shape::new()
@@ -524,7 +620,7 @@ fn build_mcp(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     if !running {
         return s;
     }
-    let t = (time_sec / 0.96).fract();
+    let t = (time_sec / MCP_SEC).fract();
     let p1 = ease_in_out(t);
     let x1 = 7.6 + (16.4 - 7.6) * p1;
     let y1 = 10.6 + (6.2 - 10.6) * p1;
@@ -579,7 +675,7 @@ fn build_other_tool(w: f32, color: Color, running: bool, time_sec: f32) -> Shape
     let angle = if !running {
         0.0
     } else {
-        let step_f = (time_sec / 0.48) % 6.0;
+        let step_f = (time_sec / TOOL_SEC) % 6.0;
         let idx = step_f.floor();
         let frac = step_f - idx;
         let click = if frac < 0.46 {

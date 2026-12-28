@@ -420,16 +420,17 @@ pub(super) fn sync_active_draft_thumbnails(app: &mut DesktopApp) {
 }
 
 pub(super) fn sync_decoded_images(app: &mut DesktopApp) {
-    let reload_keys = std::mem::take(&mut app.store.reload_image_queue);
+    let reload_keys = std::mem::take(&mut app.store.ui.reload_image_queue);
     if !reload_keys.is_empty() {
         handle_image_reloads(app, reload_keys);
     }
-    if app.store.decoded_image_queue.is_empty() {
+    if app.store.ui.decoded_image_queue.is_empty() {
         sync_active_draft_thumbnails(app);
         return;
     }
     let valid_sessions: Option<BTreeSet<&str>> = app
         .store
+        .backend
         .sync
         .bootstrap
         .as_ref()
@@ -443,7 +444,7 @@ pub(super) fn sync_decoded_images(app: &mut DesktopApp) {
         .collect();
     let bridge_queue = app.bridge.as_ref().map(|b| b.queue().clone());
 
-    for (key, result) in std::mem::take(&mut app.store.decoded_image_queue) {
+    for (key, result) in std::mem::take(&mut app.store.ui.decoded_image_queue) {
         app.images.pending_decode_keys.remove(&key);
         let (w, h, rgba) = match result {
             Ok(decoded) => {
@@ -632,7 +633,7 @@ fn handle_image_reloads(app: &mut DesktopApp, keys: Vec<ImageDecodeKey>) {
 }
 
 fn collect_demanded_session_images(app: &DesktopApp, sid: &str) -> Vec<String> {
-    let Some(session) = app.store.sync.session.as_ref() else {
+    let Some(session) = app.store.backend.sync.session.as_ref() else {
         return Vec::new();
     };
     if !app.images.intersection_seen && !app.store.timeline_summary().has_message_images {
@@ -705,7 +706,7 @@ pub(super) fn ensure_images_loaded(app: &mut DesktopApp) {
         );
     }
 
-    let active_sid = app.store.sync.session.as_ref().map(|s| s.summary.thread_id.clone());
+    let active_sid = app.store.backend.sync.session.as_ref().map(|s| s.summary.thread_id.clone());
     if let Some(sid) = active_sid {
         let demanded_ids = collect_demanded_session_images(app, &sid);
         for img_id in &demanded_ids {

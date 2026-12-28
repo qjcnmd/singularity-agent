@@ -9,7 +9,7 @@ use crate::state::copy::{CONTEXT_GROUP_ORDER, context_group_label, workspace_nam
 use crate::state::workspace::workspace_key;
 use crate::theme::{ThemeTokens, apply_shadows};
 
-use crate::ui::primitives::lbl;
+use crate::ui::primitives::{lbl, switch};
 
 use super::{CapsulePopover, ComposerAction, ComposerUi, chevron};
 
@@ -44,11 +44,12 @@ fn capsule_pill(key: &str, label: &str) -> El {
         .center_y()
 }
 
+const POPOVER_ROW_HEIGHT: f32 = 25.0;
 fn popover_row(key: &str, label: &str, locked: bool) -> El {
     row()
         .key(key)
         .w_full()
-        .h(25.0)
+        .h(POPOVER_ROW_HEIGHT)
         .shrink_by(0.0)
         .px(2.0)
         .gap(3.0)
@@ -58,6 +59,29 @@ fn popover_row(key: &str, label: &str, locked: bool) -> El {
         .focusable(!locked)
         .label(label)
         .center_y()
+}
+
+pub(crate) fn module_switch(
+    item: El,
+    label: &str,
+    on: bool,
+    locked: bool,
+    color: Color,
+    tokens: &ThemeTokens,
+) -> El {
+    let toggle = switch(on, tokens).shrink_by(0.0);
+    item.child(
+        lbl(label, 12.0, 400.0, 17.0, color)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(label),
+    )
+    .child(if locked {
+        toggle.fill(tokens.ink_faint)
+    } else {
+        toggle
+    })
 }
 
 pub(super) fn context_capsules_bar<S: 'static>(
@@ -100,11 +124,11 @@ pub(super) fn context_capsules_bar<S: 'static>(
         )
         .child(chevron(proj_open, 11.0, tokens.ink_soft));
 
-    let disabled: BTreeSet<&str> = store.prefs.disabled_modules.iter().map(String::as_str).collect();
+    let disabled: BTreeSet<&str> = store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
     let mods = store.active_context_modules();
     let ctx_error = store
         .active_workspace()
-        .and_then(|ws| store.context_preview_errors.get(&workspace_key(ws)))
+        .and_then(|ws| store.pending.context_preview_errors.get(&workspace_key(ws)))
         .map(String::as_str);
     let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
         .into_iter()
@@ -197,20 +221,6 @@ pub(super) fn context_capsules_bar<S: 'static>(
     bar
 }
 
-fn switch(on: bool, tokens: &ThemeTokens) -> El {
-    let track = row().w(23.0).h(13.0).px(2.0).center_y().radius(6.5).fill(if on {
-        tokens.accent
-    } else {
-        tokens.line_strong
-    });
-    let track = if on { track.justify_end() } else { track };
-    track.child(
-        el().size(9.0, 9.0)
-            .radius(4.5)
-            .fill(if on { tokens.ink_on_accent } else { tokens.canvas }),
-    )
-}
-
 pub fn capsule_popover_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
@@ -275,7 +285,8 @@ pub fn capsule_popover_view<S: 'static>(
             );
         }
         CapsulePopover::Group(g) => {
-            let disabled: BTreeSet<&str> = store.prefs.disabled_modules.iter().map(String::as_str).collect();
+            let disabled: BTreeSet<&str> =
+                store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
             for m in store.active_context_modules().iter().filter(|m| m.group == g) {
                 let (on, locked, id, tg) = (
                     m.locked || !disabled.contains(m.id.as_str()),
@@ -309,20 +320,7 @@ pub fn capsule_popover_view<S: 'static>(
                             );
                         }
                     });
-                let toggle = switch(on, tokens).shrink_by(0.0);
-                let item = item
-                    .child(
-                        lbl(&m.label, 12.0, 400.0, 17.0, color)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .help_when_truncated(&m.label),
-                    )
-                    .child(if locked {
-                        toggle.fill(tokens.ink_faint)
-                    } else {
-                        toggle
-                    });
+                let item = module_switch(item, &m.label, on, locked, color, tokens);
                 rows.push(item);
             }
             if g == ContextGroup::Mcp {

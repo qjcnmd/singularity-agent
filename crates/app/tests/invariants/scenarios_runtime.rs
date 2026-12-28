@@ -706,3 +706,127 @@ async fn mcp_remove_live_connection_invariants() {
     assert!(mcp_server_ids(&final_list).is_empty());
     restarted.shutdown().await;
 }
+
+#[tokio::test]
+async fn bad_mcp_entry_does_not_break_preview_or_subagent_settings() {
+    let env = TestEnv::new("mcp-bad-entry");
+    let ws = env.workspace_str();
+    let raw = json!({
+        "mcpServers": {
+            "remote": {
+                "type": "http",
+                "url": "https://user:url-secret@mcp.example.com/rpc?api_key=query-secret",
+                "headers": { "Authorization": "Bearer header-secret" }
+            },
+            "broken": { "type": "stdio", "command": 123 }
+        }
+    });
+    std::fs::write(env.home.join("mcp.json"), raw.to_string()).expect("write mcp.json");
+    let mut client = BackendClient::spawn(&env.home).await;
+    client.rpc_ok("workspace.add", json!({ "root": ws })).await;
+    let listed = client.rpc_ok("mcp.list", json!({ "workspaceRoot": ws })).await;
+    assert_eq!(mcp_server_ids(&listed), vec!["broken", "remote"]);
+    let serialized = listed.to_string();
+    for leaked in ["url-secret", "query-secret", "header-secret"] {
+        assert!(!serialized.contains(leaked), "mcp.list leaked `{leaked}`: {serialized}");
+    }
+    let broken = listed
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|state| state.pointer("/server/serverId").and_then(Value::as_str) == Some("broken"))
+        .expect("broken state");
+    assert_eq!(broken.pointer("/connection/status").and_then(Value::as_str), Some("failed"));
+    assert!(
+        broken
+            .pointer("/connection/error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("配置无效"))
+    );
+
+    let preview = client.rpc_ok("context.preview", json!({ "workspaceRoot": ws })).await;
+    let preview_ids: Vec<&str> = preview
+        .as_array()
+        .expect("preview array")
+        .iter()
+        .filter_map(|module| module.get("id").and_then(Value::as_str))
+        .filter(|id| id.starts_with("mcp:"))
+        .collect();
+    assert_eq!(preview_ids, vec!["mcp:broken", "mcp:remote"]);
+    let options = client.rpc_ok("subagent.settingsRead", json!({})).await;
+    let mcp_options: Vec<&str> = options
+        .get("mcp")
+        .and_then(Value::as_array)
+        .expect("subagent mcp options")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(mcp_options, vec!["broken", "remote"]);
+
+    let repaired = client
+        .rpc_ok(
+            "mcp.save",
+            json!({
+                "workspaceRoot": ws,
+                "server": {
+                    "serverId": "broken",
+                    "startupTimeoutSec": 20,
+                    "toolTimeoutSec": 20,
+                    "transport": { "type": "stdio", "command": "node", "args": [], "env": {} }
+                }
+            }),
+        )
+        .await;
+    let broken = repaired
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|state| state.pointer("/server/serverId").and_then(Value::as_str) == Some("broken"))
+        .expect("repaired state");
+    assert_eq!(broken.pointer("/connection/status").and_then(Value::as_str), Some("not_connected"));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_instruction_modules_tolerate_corrupt_agents_md_in_session() {
+    let env = TestEnv::new("corrupt-agents-disabled");
+    let server = MockModelServer::start().await;
+    let ws = env.workspace_str();
+    std::fs::write(env.workspace.join("AGENTS.md"), [0xff, 0xfe, 0xfd]).expect("write corrupt AGENTS.md");
+    server.enqueue(ScriptedResponse::sse(messages_text_sse(
+        None,
+        "SESSION_OK_WITH_DISABLED_INSTRUCTIONS",
+        100,
+        0,
+        20,
+        "end_turn",
+    )));
+    let mut client = BackendClient::spawn(&env.home).await;
+    client
+        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
+        .await;
+    let sid = client
+        .start_session(
+            &ws,
+            "local",
+            "demo",
+            None,
+            "corrupt AGENTS.md is disabled",
+            vec![],
+            vec!["global-instructions", "project-instructions"],
+        )
+        .await;
+    let settled = client.wait_settled(&sid).await;
+    assert_eq!(
+        settled.pointer("/summary/status").and_then(Value::as_str),
+        Some("completed"),
+        "disabled instruction modules must not block the session: {settled}"
+    );
+    let text = server.model_requests().last().expect("request").body.to_string();
+    assert!(
+        !text.contains("<file-instructions>"),
+        "disabled modules must not inject file instructions"
+    );
+    server.assert_no_protocol_violations();
+    client.shutdown().await;
+}

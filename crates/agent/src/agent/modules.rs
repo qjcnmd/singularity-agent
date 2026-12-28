@@ -9,17 +9,54 @@ use model::{ContentBlock, Message, estimate_tool_tokens};
 use protocol::{BuiltinToolName, ContextGroup, ContextModule};
 use tokio_util::sync::CancellationToken;
 
+use super::collaboration::Capabilities;
 use super::{AgentConfig, AgentError};
 use crate::tools::{self, ToolRegistrySnapshot};
 
-const SYSTEM_PROMPT: &str = "system";
-const GLOBAL_INSTRUCTIONS: &str = "global-instructions";
-const PROJECT_INSTRUCTIONS: &str = "project-instructions";
-const WEB_MODULE_ID: &str = "web";
-const SKILLS_MODULE_ID: &str = "skills";
-const MCP_PREFIX: &str = "mcp:";
+#[derive(Clone, Debug)]
+pub enum CollaborationHint {
+    None,
+    Child,
+    Root {
+        parent: protocol::ModelSelection,
+        active_agents: Vec<(String, String)>,
+    },
+}
 
-const MCP_SUMMARY_MAX_CHARS: usize = 120;
+#[derive(Clone)]
+pub enum SubagentInput {
+    None,
+    Child,
+    RootDisabled,
+    Root {
+        policy: Result<Arc<super::subagent_config::Delegation>, String>,
+        active_agents: Vec<(String, String)>,
+    },
+}
+
+impl std::fmt::Debug for SubagentInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Child => f.write_str("Child"),
+            Self::RootDisabled => f.write_str("RootDisabled"),
+            Self::Root { policy, active_agents } => f
+                .debug_struct("Root")
+                .field("policy", &policy.as_ref().map(|_| "loaded").map_err(String::as_str))
+                .field("active_agents", active_agents)
+                .finish(),
+        }
+    }
+}
+
+const SYSTEM_PROMPT: &str = "system";
+pub(super) const GLOBAL_INSTRUCTIONS: &str = "global-instructions";
+pub(super) const PROJECT_INSTRUCTIONS: &str = "project-instructions";
+pub(super) const WEB_MODULE_ID: &str = "web";
+pub(super) const SKILLS_MODULE_ID: &str = "skills";
+pub(super) const MCP_PREFIX: &str = "mcp:";
+
+const SUMMARY_MAX_CHARS: usize = 120;
 
 fn mcp_proxy_tokens() -> u64 {
     let schema = tools::tool_schema(BuiltinToolName::McpSchema);
@@ -59,7 +96,7 @@ fn format_mcp_prompt<'a>(
 fn brief_summary(description: &str) -> String {
     let line = description.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
     let mut chars = line.chars();
-    let prefix: String = chars.by_ref().take(MCP_SUMMARY_MAX_CHARS).collect();
+    let prefix: String = chars.by_ref().take(SUMMARY_MAX_CHARS).collect();
     if chars.next().is_some() {
         format!("{prefix}…")
     } else {
@@ -80,6 +117,7 @@ pub(super) struct ModuleInputs<'a> {
     pub(super) context_window: Option<u64>,
     pub(super) interactive_ui: bool,
     pub(super) disabled: &'a [String],
+    pub(super) subagent: SubagentInput,
 }
 
 pub(crate) struct Assembly {
@@ -128,6 +166,7 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         context_window,
         interactive_ui,
         disabled,
+        subagent,
     } = inputs;
     let mut collector = Collector {
         disabled,
@@ -253,9 +292,54 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
         }
     }
 
+    const SUBAGENT_DETAIL: &str = "委派任务、收发消息与停止子代理";
     let today_utc = app_core::today_utc();
+    let mut environment = assemble_environment_section(cwd, &today_utc);
+    if let SubagentInput::Root { active_agents, .. } = &subagent
+        && !active_agents.is_empty()
+    {
+        environment.push_str("\n<subagents>");
+        for (id, description) in active_agents {
+            let title = brief_summary(description)
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            let _ = write!(environment, "\n  <agent id=\"{id}\" description=\"{title}\" />");
+        }
+        environment.push_str("\n</subagents>");
+    }
+    let (caps, detail) = match subagent {
+        SubagentInput::None => (Capabilities::None, None),
+        SubagentInput::Child => (Capabilities::Child, None),
+        SubagentInput::RootDisabled => (Capabilities::None, Some(SUBAGENT_DETAIL.to_owned())),
+        SubagentInput::Root { policy: Ok(policy), .. } => {
+            (Capabilities::Root(Some(policy)), Some(SUBAGENT_DETAIL.to_owned()))
+        }
+        SubagentInput::Root { policy: Err(error), active_agents } => {
+            let caps = if !active_agents.is_empty() {
+                Capabilities::Root(None)
+            } else {
+                Capabilities::None
+            };
+            (caps, Some(error))
+        }
+    };
+    let defs = BuiltinToolName::ALL.iter().filter_map(|name| caps.schema(*name)).collect::<Vec<_>>();
+    let collaboration_tokens = estimate_tool_tokens(&defs);
+    if let Some(detail) = detail {
+        collector.modules.push(ContextModule {
+            id: "subagent".into(),
+            group: ContextGroup::Tools,
+            label: "subagent".into(),
+            detail,
+            tokens: collaboration_tokens,
+            locked: false,
+            enabled: !matches!(caps, Capabilities::None),
+        });
+    }
+    registry.collaboration = caps;
     let core_system = assemble_developer_instructions(&registry);
-    let environment = assemble_environment_section(cwd, &today_utc);
     collector.modules[system_index].tokens =
         estimate_tokens_of(&core_system) + estimate_tokens_of(&environment);
     let mut messages = vec![Message::developer(
@@ -269,6 +353,11 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     if !file_messages.is_empty() {
         messages.push(file_instruction_message(&file_messages.join("\n\n")));
     }
+    if matches!(registry.collaboration, Capabilities::Child) {
+        let role = "You are a subagent. Your final response is sent to your parent agent automatically.";
+        messages.insert(0, Message::developer(role));
+        collector.modules[system_index].tokens += collaboration_tokens + estimate_tokens_of(role);
+    }
     Assembly {
         messages,
         registry,
@@ -276,12 +365,17 @@ pub(super) fn assemble(inputs: ModuleInputs<'_>) -> Assembly {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single assembly loader takes explicit request inputs without wrapper boilerplate"
+)]
 pub(crate) async fn load(
     cwd: &Path,
     config: &AgentConfig,
     preloaded_instructions: Option<Vec<InstructionFile>>,
     models: Arc<model::ModelConfigManager>,
-    mcp: &mcp::McpManager,
+    (mcp, allowed): (&mcp::McpManager, Option<&[String]>),
+    collaboration: CollaborationHint,
     context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> super::Result<Assembly> {
@@ -290,16 +384,25 @@ pub(crate) async fn load(
     }
     let discover_cwd = cwd.to_path_buf();
     let home = config.instruction_home.clone();
+    let models_for_web = Arc::clone(&models);
+    let include_global = !config.disabled_modules.iter().any(|id| id == GLOBAL_INSTRUCTIONS);
+    let include_project = !config.disabled_modules.iter().any(|id| id == PROJECT_INSTRUCTIONS);
     let (instructions, skills, web) = tokio::task::spawn_blocking(move || {
         let instructions = match preloaded_instructions {
             Some(files) => files,
-            None => app_core::load_agent_instructions(&discover_cwd, &home).map_err(std::io::Error::other)?,
+            None => app_core::load_agent_instructions_selected(
+                &discover_cwd,
+                &home,
+                include_global,
+                include_project,
+            )
+            .map_err(std::io::Error::other)?,
         };
         let skills = SkillCatalog::discover(&discover_cwd, &home);
         for diagnostic in &skills.diagnostics {
             tracing::warn!(%diagnostic, "skill discovery diagnostic");
         }
-        let web = models.web_search_access().map(Arc::new);
+        let web = models_for_web.web_search_access().map(Arc::new);
         Ok::<_, std::io::Error>((instructions, skills, web))
     })
     .await
@@ -307,16 +410,47 @@ pub(crate) async fn load(
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
-    let skipped_servers: Vec<String> = config
-        .disabled_modules
-        .iter()
-        .filter_map(|id| id.strip_prefix(MCP_PREFIX))
-        .map(str::to_owned)
-        .collect();
-    let discovered = mcp.discover(cwd, cancellation, &skipped_servers).await;
+    let discovered = if let Some(ids) = allowed {
+        mcp.discover_only(cwd, cancellation, ids).await
+    } else {
+        let skipped_servers: Vec<String> = config
+            .disabled_modules
+            .iter()
+            .filter_map(|id| id.strip_prefix(MCP_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        mcp.discover(cwd, cancellation, &skipped_servers).await
+    };
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
+    let subagent = match collaboration {
+        CollaborationHint::Child => SubagentInput::Child,
+        CollaborationHint::None => SubagentInput::None,
+        CollaborationHint::Root { .. } if config.disabled_modules.iter().any(|id| id == "subagent") => {
+            SubagentInput::RootDisabled
+        }
+        CollaborationHint::Root { parent, active_agents } => {
+            let servers = discovered.configured.clone();
+            let disabled = config.disabled_modules.clone();
+            let home = config.instruction_home.clone();
+            let interactive_ui = config.interactive_ui;
+            let models = Arc::clone(&models);
+            let policy = tokio::task::spawn_blocking(move || {
+                super::subagent_config::SubagentConfig::open(&home).load_delegation(
+                    &parent,
+                    &disabled,
+                    &models,
+                    servers,
+                    interactive_ui,
+                )
+            })
+            .await
+            .expect("subagent configuration worker completes")
+            .map(Arc::new);
+            SubagentInput::Root { policy, active_agents }
+        }
+    };
     Ok(assemble(ModuleInputs {
         cwd: &app_core::display_path(cwd),
         instructions,
@@ -326,6 +460,7 @@ pub(crate) async fn load(
         context_window,
         interactive_ui: config.interactive_ui,
         disabled: &config.disabled_modules,
+        subagent,
     }))
 }
 
@@ -334,10 +469,13 @@ pub async fn inspect(
     config: &AgentConfig,
     models: Arc<model::ModelConfigManager>,
     mcp: &mcp::McpManager,
+    collaboration: CollaborationHint,
     context_window: Option<u64>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<Vec<ContextModule>, AgentError> {
-    Ok(load(cwd, config, None, models, mcp, context_window, cancellation).await?.modules)
+    Ok(load(cwd, config, None, models, (mcp, None), collaboration, context_window, cancellation)
+        .await?
+        .modules)
 }
 
 pub fn preview(
@@ -347,6 +485,7 @@ pub fn preview(
     servers: Vec<protocol::McpServerState>,
     web: Option<Arc<model::WebSearchAccess>>,
     interactive_ui: bool,
+    subagent: SubagentInput,
 ) -> Vec<ContextModule> {
     let mcp = McpDiscovery::default();
     let mut modules = assemble(ModuleInputs {
@@ -358,6 +497,7 @@ pub fn preview(
         context_window: None,
         interactive_ui,
         disabled: &[],
+        subagent,
     })
     .modules;
     modules.extend(servers.into_iter().map(|server| {

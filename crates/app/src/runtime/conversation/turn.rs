@@ -187,7 +187,7 @@ impl ConversationResources {
         }
         let context = self.prepare_request_context(selection)?;
         let context_window = context.context_window();
-        let agent = Agent::new(context, self.steering_inbox.clone(), Arc::clone(questions));
+        let agent = Agent::new(context, Arc::clone(questions));
         if token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }
@@ -243,6 +243,8 @@ impl Conversation {
         };
 
         let config = self.resources.agent_config();
+        let parent = self.resources.handles.session.read_async(|data| data.latest_selection().clone()).await;
+        let collaboration = self.resources.handles.collaboration.assembly_hint(parent);
         let result = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Ok(()),
@@ -252,6 +254,7 @@ impl Conversation {
                 &config,
                 Arc::clone(&self.resources.handles.models),
                 &self.resources.handles.mcp,
+                collaboration,
                 context_window,
                 &cancel,
             ) => result.map_err(ConversationError::from),

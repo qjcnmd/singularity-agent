@@ -711,6 +711,16 @@ async fn model_remove_provider_invariants() {
     assert!(disk.pointer("/providers/secondary").is_some());
     assert_eq!(disk.pointer("/web_search/api_key").and_then(Value::as_str), Some("sk-web-secret"));
 
+    let path = env.home.join("config.json");
+    let mut damaged = disk.clone();
+    damaged["web_search"]["api_key"] = json!(42);
+    std::fs::write(&path, damaged.to_string()).unwrap();
+    let catalog = client.rpc_ok("model.read", json!({})).await;
+    assert_eq!(provider_ids(&catalog), vec!["secondary"]);
+    assert_eq!(catalog["catalog"]["webSearch"]["credentialConfigured"], false);
+    client.rpc_err("model.removeProvider", json!({"providerId":"secondary"})).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged.to_string());
+
     let sid = client
         .start_session(&ws, "secondary", "m-secondary", None, "use remaining", vec![], vec![])
         .await;
@@ -718,6 +728,7 @@ async fn model_remove_provider_invariants() {
         client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
     );
+    std::fs::write(&path, disk.to_string()).unwrap();
     let sel_err = client
         .rpc_err(
             "session.updateSettings",

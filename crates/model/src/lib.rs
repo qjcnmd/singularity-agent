@@ -19,8 +19,8 @@ pub use config::{ModelConfigManager, ModelConfigurationSnapshot};
 pub use error::{ModelErrorKind, ProviderError};
 pub use provider::ProviderStreamEvent;
 pub use types::{
-    CompletedTurn, ContentBlock, FailedTurn, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome,
-    ModelTurnRequest, ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata, ToolDefinition,
-    estimate_tool_tokens,
+    CompletedTurn, ContentBlock, FailedTurn, InjectedBlock, Message, ModelStopKind, ModelToolCall,
+    ModelTurnOutcome, ModelTurnRequest, ModelUsage, ProviderBlockMetadata, ProviderMessageMetadata,
+    ToolDefinition, estimate_tool_tokens,
 };
 pub use web::{WebSearchAccess, validate_fetch_url};

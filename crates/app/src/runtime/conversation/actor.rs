@@ -64,7 +64,7 @@ enum BackgroundShutdown {
 pub(super) enum WorkerKind {
     Write,
     Operation(protocol::SessionOperation),
-    BackgroundStop,
+    Auxiliary,
     BackgroundShutdown,
 }
 
@@ -128,6 +128,11 @@ impl SessionActor {
                     match worker {
                         Ok((id, ())) => {
                             self.worker_kinds.remove(&id);
+                            if self.advance_shutdown() {
+                                break;
+                            }
+                            self.advance_idle_work();
+                            self.refresh_evictable();
                         }
                         Err(error) => {
                             let kind = self.worker_kinds.remove(&error.id());
@@ -186,6 +191,7 @@ impl SessionActor {
         let defer = self.writing
             && match &command {
                 SessionCommand::Read { .. }
+                | SessionCommand::ReadSubagent { .. }
                 | SessionCommand::Compact { .. }
                 | SessionCommand::Rename { .. }
                 | SessionCommand::Rewind { .. }
@@ -203,6 +209,7 @@ impl SessionActor {
                 | SessionCommand::StartInitial { .. }
                 | SessionCommand::AnswerQuestion { .. }
                 | SessionCommand::Abort { .. }
+                | SessionCommand::StopSubagent { .. }
                 | SessionCommand::StopBackgroundTask { .. }
                 | SessionCommand::BeginInspect { .. }
                 | SessionCommand::TryMarkClosingIfIdle { .. }
@@ -236,7 +243,7 @@ impl SessionActor {
                 self.invalidate_context_view();
                 if let Some(catalog) = catalog {
                     let mut changed = false;
-                    let next_window = catalog_model(&catalog, &self.state.model).and_then(context_window);
+                    let next_window = catalog.context_window(&self.state.model);
                     if self.state.last_context_window != next_window {
                         let old_usage =
                             self.view.context_usage(&self.state.model, self.state.last_context_window);
@@ -245,7 +252,7 @@ impl SessionActor {
                         changed |= old_usage != next_usage;
                     }
                     if let Some(pending) = self.state.pending_model.as_mut() {
-                        if let Some(window) = catalog_pending_context_window(&catalog, &pending.selection) {
+                        if let Some(window) = catalog.context_window(&pending.selection) {
                             pending.context_window = window;
                         } else {
                             self.state.pending_model = None;
@@ -301,6 +308,7 @@ impl SessionActor {
             | SessionCommand::Compact { reply }
             | SessionCommand::Rename { reply, .. }
             | SessionCommand::UpdateSettings { reply, .. }
+            | SessionCommand::StopSubagent { reply, .. }
             | SessionCommand::StopBackgroundTask { reply, .. }
                 if !self.lifecycle.is_active() =>
             {
@@ -336,6 +344,16 @@ impl SessionActor {
                 self.rewind(message_id, message, keep_image_ids, reply);
             }
             SessionCommand::SwitchBranch { entry_id, reply } => self.switch_branch(entry_id, reply),
+            SessionCommand::ReadSubagent { agent_id, reply } => self.read_subagent(&agent_id, reply),
+            SessionCommand::StopSubagent { agent_id, reply } => {
+                let result = self
+                    .resources
+                    .handles
+                    .collaboration
+                    .stop_by_user(&agent_id)
+                    .map_err(ConversationError::Message);
+                let _ = reply.send(result);
+            }
             SessionCommand::StopBackgroundTask { task_id, reply } => {
                 self.stop_background_task(task_id, reply);
             }
@@ -377,7 +395,7 @@ impl SessionActor {
                         BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
                 }
             }
-            Some(WorkerKind::BackgroundStop) | None => {}
+            Some(WorkerKind::Auxiliary) | None => {}
         }
     }
 
@@ -527,8 +545,14 @@ impl SessionActor {
 
     fn has_work(&self) -> bool {
         self.writing
+            || self.has_auxiliary_workers()
+            || self.resources.handles.collaboration.busy()
             || self.state.pending_model.is_some()
             || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
+    }
+
+    fn has_auxiliary_workers(&self) -> bool {
+        self.worker_kinds.values().any(|kind| matches!(kind, WorkerKind::Auxiliary))
     }
 
     pub(super) fn is_writing(&self) -> bool {
@@ -562,7 +586,7 @@ impl SessionActor {
     }
 
     fn advance_shutdown(&mut self) -> bool {
-        if self.state.turn.is_busy() || self.writing {
+        if self.state.turn.is_busy() || self.writing || self.has_auxiliary_workers() {
             return false;
         }
         let Some(state) = self.lifecycle.shutdown_state_mut() else {
@@ -571,10 +595,15 @@ impl SessionActor {
         match &state.background {
             BackgroundShutdown::Pending => {
                 state.background = BackgroundShutdown::Waiting;
+                let children = self.resources.handles.collaboration.clone();
                 let tasks = Arc::clone(&self.resources.handles.bash_tasks);
                 let mailbox = self.mailbox.clone();
                 self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
-                    let result = tasks.shutdown().await;
+                    let child_result = children.shutdown().await;
+                    let result = match (child_result, tasks.shutdown().await) {
+                        (Err(child), Err(parent)) => Err(format!("{child}; {parent}")),
+                        (children, parent) => children.and(parent),
+                    };
                     let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
                         if let Some(state) = actor.lifecycle.shutdown_state_mut() {
                             state.background = BackgroundShutdown::Finished(result);
@@ -609,34 +638,4 @@ impl SessionActor {
             }
         }
     }
-}
-
-fn catalog_model<'a>(
-    catalog: &'a protocol::RedactedModelCatalog,
-    selection: &protocol::ModelSelection,
-) -> Option<&'a protocol::RedactedModel> {
-    catalog
-        .providers
-        .iter()
-        .find(|p| p.provider_id == selection.provider)?
-        .models
-        .iter()
-        .find(|m| m.model_id == selection.model)
-}
-
-fn context_window(model: &protocol::RedactedModel) -> Option<u64> {
-    (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
-}
-
-fn catalog_pending_context_window(
-    catalog: &protocol::RedactedModelCatalog,
-    selection: &protocol::ModelSelection,
-) -> Option<u64> {
-    let model = catalog_model(catalog, selection)?;
-    if let Some(requested) = &selection.reasoning
-        && !model.reasoning_variants.as_ref().is_some_and(|variants| variants.contains(requested))
-    {
-        return None;
-    }
-    context_window(model)
 }

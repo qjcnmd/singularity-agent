@@ -8,6 +8,7 @@ mod manager;
 mod property_tests;
 mod search;
 mod store;
+mod subagents;
 
 use format::Result;
 
@@ -21,6 +22,7 @@ pub(crate) use ledger::CommandOutputSnapshot;
 pub use ledger::{BackgroundTask, ProviderAttemptStatus, RequestObservation, RequestPurpose};
 pub use manager::{RewindMessage, SessionData, SessionManager};
 pub use store::SessionStore;
+pub(crate) use subagents::{SubagentDelivery, SubagentMeta};
 
 pub(super) const ATTACHMENT_CATEGORIES: [&str; 2] = ["images", "outputs"];
 

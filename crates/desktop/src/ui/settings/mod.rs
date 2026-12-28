@@ -2,6 +2,7 @@ mod mcp;
 mod models;
 mod sections;
 mod skills_instructions;
+mod subagents;
 #[cfg(test)]
 mod tests;
 mod widgets;
@@ -18,17 +19,14 @@ use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
 use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
 use crate::state::{AppStore, PendingAction};
-use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
-use super::motion::{
-    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, apply_modal_enter, apply_slide_y_enter,
-    clamp_dt, fast_anim, next_expiry_delay,
-};
+use super::motion::{DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, clamp_dt, fast_anim, next_expiry_delay};
 use super::primitives::toggle_set;
 pub(crate) use super::primitives::{hline, lbl};
 
 pub use sections::settings_modal_view;
-pub use widgets::{confirm_dialog_view, dialog_shell, protocol_picker_view};
+pub use widgets::{confirm_dialog_view, protocol_picker_view};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
@@ -39,16 +37,18 @@ pub enum SettingsSection {
     Instructions,
     Skills,
     Mcp,
+    Subagents,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Models,
         Self::WebSearch,
         Self::Instructions,
         Self::Skills,
         Self::Mcp,
+        Self::Subagents,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -59,17 +59,7 @@ impl SettingsSection {
             Self::Instructions => "自定义指令",
             Self::Skills => "Skills",
             Self::Mcp => "MCP",
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Appearance => 0,
-            Self::Models => 1,
-            Self::WebSearch => 2,
-            Self::Instructions => 3,
-            Self::Skills => 4,
-            Self::Mcp => 5,
+            Self::Subagents => "子代理",
         }
     }
 }
@@ -298,6 +288,7 @@ impl McpFormState {
 
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
+    HoverIcon(String, bool),
     Close,
     SelectSection(SettingsSection),
     SetTheme(ThemeMode),
@@ -329,6 +320,7 @@ pub enum SettingsAction {
     ConfirmRemoveProvider,
     CancelRemoveProvider,
     ToggleClearWebSearchKey,
+    EditSubagents(Box<protocol::SubagentSettings>),
     SaveWebSearch,
     ToggleMcpServer(String),
     OpenNewMcp,
@@ -351,11 +343,19 @@ pub enum SettingsAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct InstructionDraft {
+    pub editor: TextEdit,
+    saved: String,
+}
+
+#[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat independent UI/persisted flags; nesting adds indirection"
 )]
 pub struct SettingsUi {
+    pub hovered_icon: Option<String>,
+    pub icon_motion: EnterAnim,
     pub active_section: SettingsSection,
     pub font_size_edit: TextEdit,
     pub last_synced_font_size: f32,
@@ -375,7 +375,6 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
-    pub web_search_saving: Option<(u64, u64)>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
     pub skill_show_source: bool,
@@ -383,13 +382,9 @@ pub struct SettingsUi {
     pub skill_spin_sec: f32,
     pub skill_error: Option<String>,
     pub instructions_target: Option<String>,
-    pub instructions_drafts: BTreeMap<String, TextEdit>,
+    pub instructions_drafts: BTreeMap<String, InstructionDraft>,
     pub instructions_loading: bool,
-    pub instructions_save_seq: Option<u64>,
     pub instructions_error: Option<String>,
-    pub nav_slider: SlidingPill,
-    pub modal_enter: EnterAnim,
-    pub pane_enter: EnterAnim,
     pub skill_detail_enter: EnterAnim,
     pub instructions_enter: EnterAnim,
     pub sub_dialog_enter: EnterAnim,
@@ -417,7 +412,6 @@ impl Default for SettingsUi {
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
-            web_search_saving: None,
             skill_search: TextEdit::new(""),
             selected_skill: None,
             skill_show_source: false,
@@ -427,21 +421,31 @@ impl Default for SettingsUi {
             instructions_target: None,
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
-            instructions_save_seq: None,
             instructions_error: None,
-            nav_slider: SlidingPill::new(DUR_SMOOTH),
-            modal_enter: EnterAnim::settled(DUR_SPRING),
-            pane_enter: EnterAnim::settled(DUR_SMOOTH),
             skill_detail_enter: EnterAnim::settled(DUR_SMOOTH),
             instructions_enter: EnterAnim::settled(DUR_FADE),
+            hovered_icon: None,
+            icon_motion: EnterAnim::settled(f64::from(super::activity_icons::HOVER_SEC)),
             sub_dialog_enter: EnterAnim::settled(DUR_SPRING),
         }
     }
 }
 
 impl SettingsUi {
-    pub fn is_instructions_saving(&self) -> bool {
-        self.instructions_save_seq.is_some()
+    fn icon_row<S: 'static>(
+        &self,
+        row: El,
+        key: String,
+        icon: super::activity_icons::ActivityIcon,
+        tokens: &ThemeTokens,
+        action: impl Fn(&mut S, SettingsAction) + 'static,
+    ) -> El {
+        let row = row.key(key.clone()).gap(9.0);
+        let active = self.hovered_icon.as_ref() == Some(&key) && self.icon_motion.is_active();
+        let progress = if active { self.icon_motion.progress() } else { 1.0 };
+        let glyph = super::activity_icons::hover_icon(icon, 16.0, tokens.ink_soft, progress);
+        row.on_hover_change(move |s: &mut S, over, _| action(s, SettingsAction::HoverIcon(key.clone(), over)))
+            .child(glyph)
     }
 
     #[expect(
@@ -452,11 +456,9 @@ impl SettingsUi {
         if !open {
             return false;
         }
-        let mut active = self.nav_slider.tick_with_reduced(dt, rm);
-        active |= self.modal_enter.tick_with_reduced(dt, rm);
-        active |= self.pane_enter.tick_with_reduced(dt, rm);
-        active |= self.skill_detail_enter.tick_with_reduced(dt, rm);
+        let mut active = self.skill_detail_enter.tick_with_reduced(dt, rm);
         active |= self.instructions_enter.tick_with_reduced(dt, rm);
+        active |= self.icon_motion.tick_with_reduced(dt, rm);
         active |= self.sub_dialog_enter.tick_with_reduced(dt, rm);
         if self.skill_loading && !rm {
             self.skill_spin_sec = (self.skill_spin_sec + clamp_dt(dt) as f32) % 0.8;
@@ -472,14 +474,17 @@ impl SettingsUi {
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
-        self.mcp_busy =
-            store.pending_actions.iter().any(|action| matches!(action, PendingAction::SaveMcp(_)));
-        let cur_fs = store.prefs.message_font_size;
+        self.mcp_busy = store
+            .pending
+            .pending_actions
+            .iter()
+            .any(|action| matches!(action, PendingAction::SaveMcp(_) | PendingAction::RemoveMcp(_)));
+        let cur_fs = store.backend.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
             self.last_synced_font_size = cur_fs;
             self.font_size_edit = TextEdit::new(format_font_size(cur_fs));
         }
-        if let Some(catalog) = store.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
+        if let Some(catalog) = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
             && self.web_search_url.text.is_empty()
             && !catalog.web_search.base_url.is_empty()
         {
@@ -488,9 +493,16 @@ impl SettingsUi {
     }
 
     pub fn ensure_instruction_draft(&mut self, key: &str, saved_content: &str) {
-        self.instructions_drafts
-            .entry(key.to_owned())
-            .or_insert_with(|| TextEdit::new(saved_content));
+        let draft = self.instructions_drafts.entry(key.to_owned()).or_insert_with(|| InstructionDraft {
+            editor: TextEdit::new(saved_content),
+            saved: saved_content.to_owned(),
+        });
+        if draft.saved != saved_content {
+            if draft.editor.text == draft.saved {
+                draft.editor = TextEdit::new(saved_content);
+            }
+            saved_content.clone_into(&mut draft.saved);
+        }
     }
 
     pub fn toggle_mcp_expanded(&mut self, server_id: &str) {
@@ -595,10 +607,7 @@ pub(crate) fn settings_card(rows: Vec<El>, tokens: &ThemeTokens) -> El {
         }
         card = card.child(r);
     }
-    apply_shadows(
-        card.radius(16.0).continuous_corners().clip_rounded(16.0).fill(tokens.card),
-        &tokens.shadows.card,
-    )
+    card
 }
 pub(crate) fn action_btn<S: 'static>(
     label: &'static str,
@@ -682,7 +691,7 @@ pub(crate) fn provider_is_busy(store: &AppStore, provider_id: &str) -> bool {
     store.is_pending(&PendingAction::SaveProvider(provider_id.trim().to_owned()))
 }
 pub(super) fn has_pending_model_mutation(store: &AppStore) -> bool {
-    store.pending_actions.iter().any(|action| {
+    store.pending.pending_actions.iter().any(|action| {
         matches!(
             action,
             PendingAction::SaveProvider(_) | PendingAction::RemoveProvider(_) | PendingAction::SaveWebSearch

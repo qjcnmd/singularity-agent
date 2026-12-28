@@ -44,14 +44,26 @@ struct LockedPrefix {
     context: Vec<protocol::ContextModule>,
 }
 
-#[derive(Default)]
 pub struct PrefixCache {
-    locked: Mutex<(u64, Option<LockedPrefix>)>,
+    config_epoch: app_core::ConfigEpoch,
+    state: Mutex<CacheState>,
+}
+
+struct CacheState {
+    generation: u64,
+    epoch: u64,
+    locked: Option<LockedPrefix>,
+}
+
+impl Default for PrefixCache {
+    fn default() -> Self {
+        Self::new(app_core::ConfigEpoch::default())
+    }
 }
 
 impl std::fmt::Debug for PrefixCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let locked = self.locked.lock().ok().is_some_and(|guard| guard.1.is_some());
+        let locked = self.state.lock().ok().is_some_and(|guard| guard.locked.is_some());
         f.debug_struct("PrefixCache").field("locked", &locked).finish()
     }
 }
@@ -62,57 +74,96 @@ struct CachedPrefix {
 }
 
 impl PrefixCache {
+    pub fn new(config_epoch: app_core::ConfigEpoch) -> Self {
+        let epoch = config_epoch.current();
+        Self {
+            config_epoch,
+            state: Mutex::new(CacheState { generation: 0, epoch, locked: None }),
+        }
+    }
+
+    pub fn config_epoch(&self) -> app_core::ConfigEpoch {
+        self.config_epoch.clone()
+    }
+
+    fn sync_epoch(&self, state: &mut CacheState) -> bool {
+        let current = self.config_epoch.current();
+        if state.epoch == current {
+            return false;
+        }
+        state.epoch = current;
+        state.generation = state.generation.wrapping_add(1);
+        state.locked = None;
+        true
+    }
+
     pub fn generation(&self) -> u64 {
-        self.locked.lock().expect("prefix cache lock poisoned").0
+        let state = self.state.lock().expect("prefix cache lock poisoned");
+        let pending_epoch_bump = u64::from(self.config_epoch.current() != state.epoch);
+        state.generation.wrapping_add(pending_epoch_bump)
     }
 
     pub fn invalidate(&self) {
-        let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
-        guard.0 = guard.0.wrapping_add(1);
-        guard.1 = None;
+        let mut state = self.state.lock().expect("prefix cache lock poisoned");
+        state.epoch = self.config_epoch.current();
+        state.generation = state.generation.wrapping_add(1);
+        state.locked = None;
     }
 
-    fn clear_if_locked(&self) -> bool {
-        let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
-        if guard.1.take().is_some() {
-            guard.0 = guard.0.wrapping_add(1);
+    fn invalidate_if_locked_or_stale(&self) -> bool {
+        let mut state = self.state.lock().expect("prefix cache lock poisoned");
+        if self.sync_epoch(&mut state) {
+            true
+        } else if state.locked.take().is_some() {
+            state.generation = state.generation.wrapping_add(1);
             true
         } else {
             false
         }
     }
 
-    fn get_for_report(&self, last_reported: Option<u64>) -> (u64, Option<CachedPrefix>) {
-        let guard = self.locked.lock().expect("prefix cache lock poisoned");
-        let cached = guard.1.as_ref().map(|locked| CachedPrefix {
+    fn get_for_report(&self, last_reported: Option<u64>) -> (u64, Option<CachedPrefix>, bool) {
+        let mut state = self.state.lock().expect("prefix cache lock poisoned");
+        let epoch_invalidated = self.sync_epoch(&mut state);
+        let cached = state.locked.as_ref().map(|locked| CachedPrefix {
             prefix: std::sync::Arc::clone(&locked.prefix),
-            context: (last_reported != Some(guard.0)).then(|| locked.context.clone()),
+            context: (last_reported != Some(state.generation)).then(|| locked.context.clone()),
         });
-        (guard.0, cached)
+        (state.generation, cached, epoch_invalidated)
     }
 
     fn set(&self, expected_generation: u64, prefix: LockedPrefix) -> bool {
-        let mut guard = self.locked.lock().expect("prefix cache lock poisoned");
-        if guard.0 == expected_generation {
-            guard.1 = Some(prefix);
-            true
-        } else {
+        let mut state = self.state.lock().expect("prefix cache lock poisoned");
+        if self.sync_epoch(&mut state) || state.generation != expected_generation {
             false
+        } else {
+            state.locked = Some(prefix);
+            true
         }
     }
 }
 
 impl RequestContext {
     pub fn preload_instructions(&mut self) -> std::result::Result<(), String> {
-        let (generation, locked) = {
-            let guard = self.handles.prefix_cache.locked.lock().expect("prefix cache lock poisoned");
-            (guard.0, guard.1.is_some())
+        let cache = &self.handles.prefix_cache;
+        let generation = {
+            let state = cache.state.lock().expect("prefix cache lock poisoned");
+            if state.locked.is_some() || state.epoch != cache.config_epoch.current() {
+                return Ok(());
+            }
+            state.generation
         };
-        if locked {
-            return Ok(());
-        }
         let cwd = self.handles.session.with_sync(|writer| writer.data().cwd().to_path_buf());
-        let files = app_core::load_agent_instructions(&cwd, &self.config.instruction_home)?;
+        let include_global =
+            !self.config.disabled_modules.iter().any(|id| id == modules::GLOBAL_INSTRUCTIONS);
+        let include_project =
+            !self.config.disabled_modules.iter().any(|id| id == modules::PROJECT_INSTRUCTIONS);
+        let files = app_core::load_agent_instructions_selected(
+            &cwd,
+            &self.config.instruction_home,
+            include_global,
+            include_project,
+        )?;
         self.preloaded_instructions = Some((generation, files));
         Ok(())
     }
@@ -122,9 +173,18 @@ impl RequestContext {
         self.last_reported_generation = None;
     }
 
-    pub(super) fn invalidate_context(&mut self) {
+    pub(super) fn invalidate_context(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
         self.handles.prefix_cache.invalidate();
         self.clear_local_prefix_state();
+        on_event(AgentEvent::ContextInvalidated);
+    }
+
+    async fn refresh_limits(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<bool> {
+        let changed = self.provider.refresh_limits().await?;
+        if changed {
+            self.invalidate_context(on_event);
+        }
+        Ok(changed)
     }
 
     async fn check_idle_cold(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<()> {
@@ -144,8 +204,9 @@ impl RequestContext {
         if let Some(summary) = idle_cleared {
             on_event(AgentEvent::ContextUsageReset { summary });
         }
-        if idle_cold && self.handles.prefix_cache.clear_if_locked() {
+        if idle_cold && self.handles.prefix_cache.invalidate_if_locked_or_stale() {
             self.clear_local_prefix_state();
+            on_event(AgentEvent::ContextInvalidated);
         }
         Ok(())
     }
@@ -161,22 +222,21 @@ impl RequestContext {
         let min_out = min_compaction_output_tokens(model);
         let base_limit = window.saturating_sub(min_out);
         let margin = input_safety_margin(window, base_limit);
-        let message_window = base_limit.saturating_sub(margin).saturating_sub(definition_tokens);
-        if message_window == 0 {
-            return Ok(false);
-        }
-        let shrink = min_out.max(overflow_input_tokens / 5).max(1);
-        let target_limit = message_window
-            .min(overflow_input_tokens.saturating_sub(shrink).saturating_sub(definition_tokens));
         let identity = self.model_identity();
         let cleared_summary = self
             .handles
             .session
             .write_async(move |writer| {
+                let message_window = base_limit.saturating_sub(margin).saturating_sub(definition_tokens);
+                if message_window == 0 {
+                    return Ok(None);
+                }
+                let shrink = min_out.max(overflow_input_tokens / 5).max(1);
+                let target_limit = message_window
+                    .min(overflow_input_tokens.saturating_sub(shrink).saturating_sub(definition_tokens));
                 let entry_ids = context::select_overflow_tail_clearable_entry_ids(
                     writer.data(),
                     (&identity.0, &identity.1),
-                    message_window,
                     target_limit,
                 );
                 if entry_ids.is_empty() {
@@ -207,14 +267,25 @@ impl RequestContext {
         cancellation: &CancellationToken,
         mut after_load: impl FnMut(u64),
     ) -> Result<std::sync::Arc<LoadedPrefix>> {
+        self.refresh_limits(on_event).await?;
         self.check_idle_cold(on_event).await?;
         loop {
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
-            let (generation, cached) =
+            let (generation, cached, epoch_invalidated) =
                 self.handles.prefix_cache.get_for_report(self.last_reported_generation);
+            if epoch_invalidated {
+                self.clear_local_prefix_state();
+                on_event(AgentEvent::ContextInvalidated);
+            }
             if let Some(CachedPrefix { prefix, context }) = cached {
+                if matches!(prefix.registry.collaboration, super::collaboration::Capabilities::Root(None))
+                    && !self.handles.collaboration.busy()
+                {
+                    self.invalidate_context(on_event);
+                    continue;
+                }
                 if let Some(context) = context {
                     on_event(AgentEvent::ContextLoaded { generation, context });
                     self.last_reported_generation = Some(generation);
@@ -236,6 +307,7 @@ impl RequestContext {
                 },
             ) {
                 self.clear_local_prefix_state();
+                on_event(AgentEvent::ContextInvalidated);
                 continue;
             }
             on_event(AgentEvent::ContextLoaded { generation, context });
@@ -250,12 +322,15 @@ impl RequestContext {
         cancellation: &CancellationToken,
     ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
         let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
+        let parent = self.handles.session.read_async(|data| data.latest_selection().clone()).await;
+        let collaboration = self.handles.collaboration.assembly_hint(parent);
         let assembly = modules::load(
             &cwd,
             &self.config,
             preloaded_instructions,
             std::sync::Arc::clone(&self.handles.models),
-            &self.handles.mcp,
+            (&self.handles.mcp, self.handles.collaboration.allowed_mcp.as_deref()),
+            collaboration,
             Some(self.context_window()),
             cancellation,
         )
@@ -266,6 +341,49 @@ impl RequestContext {
         Ok((prefix, assembly.modules))
     }
 
+    // A changed budget needs normal preparation again, not cleanup based on the old overflow.
+    async fn recover_overflow(
+        &mut self,
+        overflow: model::ProviderError,
+        overflow_input_tokens: u64,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
+        let previous = self.provider.model_configuration();
+        let loaded = self.ensure_prefix(on_event, cancellation).await?;
+        if self.provider.model_configuration() != previous {
+            return Ok(false);
+        }
+        let definition_tokens = loaded.definitions.estimated_tokens;
+        let compacted = match self
+            .compact_now(&loaded, on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
+            .await
+        {
+            Ok(compacted) => compacted,
+            Err(AgentError::Aborted) => return Err(AgentError::Aborted),
+            Err(error) if error.is_session_failure() => return Err(error),
+            Err(error) => {
+                tracing::warn!(error = %error, "overflow compaction failed; attempting tail tool-result fallback");
+                false
+            }
+        };
+        if self.refresh_limits(on_event).await? {
+            return Ok(false);
+        }
+        // Compaction already reduced the prefix when it succeeded; clearing the tail is the
+        // fallback only when the prefix could not be compacted or no earlier unit remains.
+        let tail_cleared = if compacted {
+            false
+        } else {
+            self.clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event).await?
+        };
+        if !compacted && !tail_cleared {
+            return Err(AgentError::Provider(overflow));
+        }
+        Ok(true)
+    }
+
     async fn request_response(
         &mut self,
         loaded: &LoadedPrefix,
@@ -273,11 +391,11 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> std::result::Result<ExecutedRequest, (AgentError, u64)> {
+        let definition_tokens = loaded.definitions.estimated_tokens;
         let (request, input_tokens) =
             build_turn_request(loaded, prepared, self.provider.model_configuration(), &mut self.image_cache)
                 .await
                 .map_err(|error| (AgentError::from(error), 0))?;
-        let definition_tokens = loaded.definitions.estimated_tokens;
         execute_request(
             &self.provider,
             &self.handles.session,
@@ -393,29 +511,10 @@ impl Agent {
                 }
                 Err((error, _)) => return Err(error),
             };
-        tracing::warn!(error = %overflow, "provider reported context overflow; triggering forced compaction");
-        let definition_tokens = loaded.definitions.estimated_tokens;
-        let compacted = match self
+        auto_attempted = self
             .requests
-            .compact_now(&loaded, on_event, cancellation, CompactionMode::Overflow { overflow_input_tokens })
-            .await
-        {
-            Ok(compacted) => compacted,
-            Err(AgentError::Aborted) => return Err(AgentError::Aborted),
-            Err(error) if error.is_session_failure() => return Err(error),
-            Err(error) => {
-                tracing::warn!(error = %error, "overflow compaction failed; attempting tail tool-result fallback");
-                false
-            }
-        };
-        let tail_cleared = self
-            .requests
-            .clear_overflow_tail(overflow_input_tokens, definition_tokens, on_event)
+            .recover_overflow(overflow, overflow_input_tokens, on_event, cancellation)
             .await?;
-        if !compacted && !tail_cleared {
-            return Err(AgentError::Provider(overflow));
-        }
-        auto_attempted = true;
         let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
         let executed = self
             .requests

@@ -328,7 +328,7 @@ async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: Str
     };
     let worker = match state.registry.preflight(&name, &args_value) {
         Ok(DispatchedTool::Worker(worker)) => worker,
-        Ok(DispatchedTool::Control(_)) => {
+        Ok(DispatchedTool::Control(_) | DispatchedTool::Collaboration(..)) => {
             return encode_tool_reply(false, &format!("tool '{name}' cannot be called inside code_exec"));
         }
         Err(error) => return encode_tool_reply(false, error.content()),

@@ -30,7 +30,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
     match action {
         ComposerAction::DraftChanged => {
             let text = app.composer.input.text.clone();
-            app.store.set_draft_text(text, now);
+            app.store.set_draft_text(text);
             app.composer.suggestions_open = active_composer_trigger(&app.composer).is_some();
             app.composer.suggestion_index = 0;
             refresh_composer_candidates(app);
@@ -39,14 +39,14 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 && trig.kind == InputTriggerKind::Skill
                 && let (Some(ws), Some(bridge)) =
                     (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
-                && app.store.skills.get(&ws, now).is_none()
+                && app.store.backend.skills.get(&ws, now).is_none()
             {
                 bridge.list_skills(ws, false);
             }
         }
         ComposerAction::Submit => {
             let text = app.composer.input.text.clone();
-            app.store.set_draft_text(text, now);
+            app.store.set_draft_text(text);
             if let Some(bridge) = app.bridge.as_ref()
                 && app.store.submit_draft(bridge, now)
             {
@@ -65,12 +65,11 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::Attach | ComposerAction::DropFiles(_) => {
-            let (Some(key), Some(bridge)) =
-                (app.store.ready_draft_key().map(str::to_owned), app.bridge.as_ref())
+            let (Some(key), Some(bridge)) = (app.store.draft_key().map(str::to_owned), app.bridge.as_ref())
             else {
                 return;
             };
-            let target = app.store.drafts.attachment_target(&key);
+            let target = app.store.ui.drafts.attachment_target(&key);
             if let ComposerAction::DropFiles(paths) = action {
                 for path in paths {
                     bridge.read_attachment_image_async(&target, path);
@@ -80,7 +79,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             }
         }
         ComposerAction::PasteImagePng { png, width: _, height: _ } => {
-            if app.store.ready_draft_key().is_none() {
+            if app.store.draft_key().is_none() {
                 return;
             }
             if png.len() > MAX_IMAGE_BYTES {
@@ -100,9 +99,8 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url,
             };
-            app.store.edit_draft(now, |draft| {
+            app.store.edit_draft(|draft| {
                 draft.images.push(upload);
-                true
             });
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
@@ -136,13 +134,13 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             if let (Some(ws), Some(bridge)) =
                 (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
             {
-                app.store.skills_errors.remove(&workspace_key(&ws));
+                app.store.pending.skills_errors.remove(&workspace_key(&ws));
                 bridge.list_skills(ws, true);
             }
         }
         ComposerAction::RetryContextPreview => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-                app.store.context_preview_errors.remove(&workspace_key(&ws));
+                app.store.pending.context_preview_errors.remove(&workspace_key(&ws));
                 let seq = app.store.begin_context_preview(&ws);
                 if let Some(bridge) = app.bridge.as_ref() {
                     bridge.context_preview(ws, seq);
@@ -151,18 +149,16 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::RemoveImage(idx) => {
             if idx < app.store.input_draft().images.len() {
-                app.store.edit_draft(now, |draft| {
+                app.store.edit_draft(|draft| {
                     draft.images.remove(idx);
-                    true
                 });
                 sync_active_draft_thumbnails(app);
             }
         }
         ComposerAction::RemoveFile(idx) => {
             if idx < app.store.input_draft().files.len() {
-                app.store.edit_draft(now, |draft| {
+                app.store.edit_draft(|draft| {
                     draft.files.remove(idx);
-                    true
                 });
             }
         }
@@ -170,9 +166,8 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             app.composer.annotations_expanded = !app.composer.annotations_expanded;
         }
         ComposerAction::ClearAnnotations => {
-            app.store.edit_draft(now, |draft| {
+            app.store.edit_draft(|draft| {
                 draft.annotations.clear();
-                true
             });
         }
         ComposerAction::JumpToAnnotation(id) => {
@@ -182,16 +177,16 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             );
         }
         ComposerAction::RemoveAnnotation(id) => {
-            app.store.remove_annotation(&id, now);
+            app.store.remove_annotation(&id);
         }
         ComposerAction::SelectSkillCandidate { name, start, end } => {
             insert_trigger_candidate(&mut app.composer.input, start, end, &format!("/{name} "));
-            app.store.set_draft_text(app.composer.input.text.clone(), now);
+            app.store.set_draft_text(app.composer.input.text.clone());
             app.composer.suggestions_open = false;
         }
         ComposerAction::SelectFileCandidate { path, start, end } => {
             insert_trigger_candidate(&mut app.composer.input, start, end, &format!("@{path} "));
-            app.store.set_draft_text(app.composer.input.text.clone(), now);
+            app.store.set_draft_text(app.composer.input.text.clone());
             app.composer.suggestions_open = false;
         }
         ComposerAction::MoveSuggestion(delta) => {
@@ -262,7 +257,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 .find(|m| m.group == ContextGroup::Skills && !m.locked)
             {
                 let module_id = module.id.clone();
-                let enabled = app.store.prefs.disabled_modules.contains(&module_id);
+                let enabled = app.store.backend.prefs.disabled_modules.contains(&module_id);
                 handle_composer(app, ComposerAction::ToggleContextModule { module_id, enabled });
             }
         }
@@ -299,7 +294,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             handle_sidebar(app, SidebarAction::AddWorkspace);
         }
         ComposerAction::ToggleContextModule { module_id, enabled } => {
-            let disabled = &mut app.store.prefs.disabled_modules;
+            let disabled = &mut app.store.backend.prefs.disabled_modules;
             if enabled {
                 disabled.retain(|id| id != &module_id);
             } else if !disabled.contains(&module_id) {
@@ -339,8 +334,8 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
 }
 
 pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
-    let now = Instant::now();
     match action {
+        ConversationAction::OpenSubagent(id) => super::open_subagent_tab(app, id),
         ConversationAction::OpenDiagram { source } => {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
         }
@@ -400,20 +395,29 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             {
                 let (orig_files, orig_anns, keep_ids) = app
                     .store
+                    .backend
                     .sync
                     .session
                     .as_ref()
                     .and_then(|s| {
                         s.facts.iter().flat_map(|t| t.items.iter()).find_map(|item| match item {
-                            HistoryItem::Message { id, files, annotations, images, .. }
-                                if id == &message_id =>
-                            {
-                                Some((
-                                    files.clone(),
-                                    annotations.clone(),
-                                    images.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
-                                ))
-                            }
+                            HistoryItem::Message {
+                                id,
+                                files,
+                                annotations,
+                                images,
+                                status: _,
+                                role: _,
+                                text: _,
+                                branch: _,
+                                at: _,
+                                stats: _,
+                                skills: _,
+                            } if id == &message_id => Some((
+                                files.clone(),
+                                annotations.clone(),
+                                images.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+                            )),
                             _ => None,
                         })
                     })
@@ -459,20 +463,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             handle_annotations(app, ann);
         }
         other => {
-            apply_conversation_action(
-                &mut app.store,
-                &mut app.conversation,
-                &mut app.annotations,
-                other,
-                now,
-            );
+            apply_conversation_action(&mut app.store, &mut app.conversation, &mut app.annotations, other);
             ensure_data_loaded(app);
         }
     }
 }
 
 pub fn handle_annotations(app: &mut DesktopApp, action: AnnotationsAction) {
-    let now = Instant::now();
     match &action {
         AnnotationsAction::OpenCreate | AnnotationsAction::OpenEdit { .. } => {
             if let Some(rect) = app.last_selection_rect.get() {
@@ -486,7 +483,7 @@ pub fn handle_annotations(app: &mut DesktopApp, action: AnnotationsAction) {
         }
         _ => {}
     }
-    apply_annotations_action(&mut app.store, &mut app.annotations, action, now);
+    apply_annotations_action(&mut app.store, &mut app.annotations, action);
 }
 
 pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {
@@ -495,39 +492,11 @@ pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {
 
 pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
     match action {
-        ModelPickerAction::SelectModel { provider_id, model_id } => {
-            let effort = app
-                .model_catalog()
-                .and_then(|c| c.providers.iter().find(|p| p.provider_id == provider_id))
-                .and_then(|p| p.models.iter().find(|m| m.model_id == model_id))
-                .and_then(|m| m.reasoning_variants.as_ref())
-                .and_then(|vs| {
-                    let prev = app.current_selection().and_then(|s| s.reasoning);
-                    prev.filter(|p| vs.contains(p))
-                        .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
-                        .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
-                        .or_else(|| vs.first().cloned())
-                });
-            let next = ModelSelection {
-                provider: provider_id,
-                model: model_id,
-                reasoning: effort,
-            };
-            apply_model_selection(app, next);
-        }
-        ModelPickerAction::SetEffort(effort) => {
-            if let Some(mut sel) = app.current_selection() {
-                sel.reasoning = Some(effort);
-                apply_model_selection(app, sel);
-            }
-        }
-        ModelPickerAction::ToggleEffort => {
-            if let Some(mut sel) = app.current_selection() {
-                sel.reasoning = Some(match sel.reasoning.as_deref() {
-                    Some("off") => "on".to_owned(),
-                    _ => "off".to_owned(),
-                });
-                apply_model_selection(app, sel);
+        ModelPickerAction::SelectModel { .. }
+        | ModelPickerAction::SetEffort(_)
+        | ModelPickerAction::ToggleEffort => {
+            if let Some(next) = action.selection(app.model_catalog(), app.current_selection()) {
+                apply_model_selection(app, next);
             }
         }
         ModelPickerAction::Close => {
@@ -564,7 +533,7 @@ fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
             app.store.update_session_settings(sid, selection, bridge);
         }
     } else {
-        app.store.prefs.last_model_selection = Some(selection);
+        app.store.backend.prefs.last_model_selection = Some(selection);
         if let Some(bridge) = app.bridge.as_ref() {
             app.store.save_prefs_now(bridge);
         }

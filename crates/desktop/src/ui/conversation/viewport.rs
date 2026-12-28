@@ -12,11 +12,16 @@ use std::time::Instant;
 
 const ROW_ESTIMATE: f32 = 112.0;
 
-pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_reader: bool) -> El {
+pub(in crate::ui) fn desktop_view(
+    app: &DesktopApp,
+    theme: &CachedTheme,
+    screen_reader: bool,
+    rail_space: f32,
+) -> El {
     let store = &app.store;
     let cb: ConvCb<DesktopApp> = Rc::new(dispatch::handle_conversation);
     let lens: EditLens<DesktopApp> = Rc::new(|app| &mut app.conversation.inline_edit);
-    if store.sync.session.is_none() {
+    if store.backend.sync.session.is_none() {
         return render_no_session(store, &theme.tokens, &cb);
     }
     let ctx = desktop_context(app, theme, &cb, &lens);
@@ -65,7 +70,7 @@ pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_
         }
     };
     let sid = ctx.session_id.to_owned();
-    surface(doc, &ctx, move |app, pos, tx| save_position(app, &sid, windowed, pos, tx))
+    surface(doc, &ctx, rail_space, move |app, pos, tx| save_position(app, &sid, windowed, pos, tx))
 }
 
 fn save_position(app: &mut DesktopApp, sid: &str, windowed: bool, pos: ScrollPos, tx: &mut Tx) {
@@ -137,13 +142,13 @@ pub fn conversation_view<S: 'static>(
     let tokens = &theme.tokens;
     let cb: ConvCb<S> = Rc::new(on_action);
     let inline_lens: EditLens<S> = Rc::new(on_inline_edit);
-    if store.sync.session.is_none() {
+    if store.backend.sync.session.is_none() {
         return render_no_session(store, tokens, &cb);
     }
     let ctx = context(store, theme, reduced_motion, ui, annotations_ui, session_images, &cb, &inline_lens);
     let sid = ctx.session_id.to_owned();
     let cb_scr = Rc::clone(&cb);
-    surface(all_rows(document(&ctx), &ctx), &ctx, move |s, pos, _| {
+    surface(all_rows(document(&ctx), &ctx), &ctx, 0.0, move |s, pos, _| {
         let y = if at_bottom(pos) { 0.0 } else { pos.offset[1] };
         cb_scr(s, ConversationAction::ScrollOffsetChanged { session_id: sid.clone(), y });
     })
@@ -160,11 +165,12 @@ fn context<'a, S: 'static>(
     cb: &'a ConvCb<S>,
     inline_lens: &'a EditLens<S>,
 ) -> ConvCtx<'a, S> {
-    let session = store.sync.session.as_ref().expect("loaded conversation");
+    let session = store.backend.sync.session.as_ref().expect("loaded conversation");
     let (session_id, cwd) = (session.summary.thread_id.as_str(), session.summary.cwd.as_str());
-    let user_home = store.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+    let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
     let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
     let can_edit = session.runtime.phase == SessionPhase::Idle
+        && !session.subagents.iter().any(|agent| agent.state.is_active())
         && !tasks.iter().any(|t| matches!(t.state, BackgroundTaskState::Running));
     ConvCtx {
         store,
@@ -179,9 +185,11 @@ fn context<'a, S: 'static>(
         can_edit,
         ui,
         annotations_ui,
-        session_images,
+        session_images: Some(session_images),
         cb,
-        inline_lens,
+        inline_lens: Some(inline_lens),
+        timeline: store.active_timeline(),
+        revision: store.timeline_revision(),
     }
 }
 
@@ -210,13 +218,13 @@ fn document<S: 'static>(ctx: &ConvCtx<'_, S>) -> El {
 }
 
 fn render_row<S: 'static>(ctx: &ConvCtx<'_, S>, idx: usize) -> El {
-    let timeline = ctx.store.active_timeline();
+    let timeline = ctx.timeline;
     let prev_key = idx.checked_sub(1).map(|i| timeline[i].key.as_str());
     render_timeline_row(&timeline[idx], prev_key, idx == 0, ctx)
 }
 
-fn all_rows<S: 'static>(doc: El, ctx: &ConvCtx<'_, S>) -> El {
-    doc.children((0..ctx.store.active_timeline().len()).map(|idx| render_row(ctx, idx)))
+pub(in crate::ui) fn all_rows<S: 'static>(doc: El, ctx: &ConvCtx<'_, S>) -> El {
+    doc.children((0..ctx.timeline.len()).map(|idx| render_row(ctx, idx)))
 }
 
 fn at_bottom(pos: ScrollPos) -> bool {
@@ -226,6 +234,7 @@ fn at_bottom(pos: ScrollPos) -> bool {
 fn surface<S: 'static>(
     doc: El,
     ctx: &ConvCtx<'_, S>,
+    rail_space: f32,
     on_scroll: impl Fn(&mut S, ScrollPos, &mut Tx) + 'static,
 ) -> El {
     let (ui, tokens, cb) = (ctx.ui, &ctx.theme.tokens, ctx.cb);
@@ -242,6 +251,7 @@ fn surface<S: 'static>(
     // Pin before the asynchronous submit acknowledgement. Rune detaches on user scroll.
     let scroll = col()
         .key("conversation-scroll")
+        .pr(rail_space)
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -275,7 +285,7 @@ fn surface<S: 'static>(
                 .child(icons::arrow_down(16.0, tokens.ink_soft, 1.8)),
             &tokens.shadows.soft,
         );
-        surface = surface.child(row().pin(Some(0.0), None, Some(0.0), Some(12.0)).center().child(btn));
+        surface = surface.child(row().pin(Some(0.0), None, Some(rail_space), Some(12.0)).center().child(btn));
     }
     surface
 }

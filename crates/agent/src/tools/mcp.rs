@@ -326,7 +326,7 @@ pub(super) async fn execute(
                 execution
             }
             Err(error) => {
-                let invalidate = error.is_contract_changed();
+                let invalidate = error.should_invalidate_prefix();
                 let mut execution = error_result(error.to_string());
                 if invalidate {
                     execution.mark_invalidate_prefix();

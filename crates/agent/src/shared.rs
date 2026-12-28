@@ -1,5 +1,6 @@
 use model::ModelConfigurationSnapshot;
 use protocol::BuiltinToolName;
+pub(crate) use protocol::{TodoItem, TodoStatus};
 use serde::Deserialize;
 
 pub(crate) const FULL_OUTPUT_PREFIX: &str = "Full output: ";
@@ -25,25 +26,19 @@ pub(crate) fn is_clearable_tool(name: &str) -> bool {
             | BuiltinToolName::Grep
             | BuiltinToolName::Glob,
         ) => true,
-        Some(BuiltinToolName::Write | BuiltinToolName::Todo | BuiltinToolName::AskUserQuestion) => false,
+        Some(
+            BuiltinToolName::Write
+            | BuiltinToolName::Todo
+            | BuiltinToolName::AskUserQuestion
+            | BuiltinToolName::Subagent
+            | BuiltinToolName::SendMessage
+            | BuiltinToolName::ListAgents
+            | BuiltinToolName::WaitAgent
+            | BuiltinToolName::StopAgent,
+        ) => false,
         // Legacy tool names retained for SQLite v1 historical session micro-clearing.
         None => matches!(name, "view_image" | "task_output"),
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TodoStatus {
-    Pending,
-    InProgress,
-    Completed,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TodoItem {
-    pub(crate) content: String,
-    pub(crate) status: TodoStatus,
 }
 
 #[derive(Debug, Deserialize)]

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC, id);
+CREATE INDEX IF NOT EXISTS sessions_root_updated ON sessions(root_key, updated_at DESC, id);
 
 CREATE TABLE IF NOT EXISTS entries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,4 +89,11 @@ CREATE TABLE IF NOT EXISTS drafts (
 CREATE TABLE IF NOT EXISTS ui_prefs (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subagents (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id)
 );

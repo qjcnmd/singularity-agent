@@ -9,6 +9,7 @@ mod inspection;
 mod mcp;
 mod question;
 mod rpc;
+mod subagents;
 #[cfg(test)]
 mod tests;
 mod tool;
@@ -22,4 +23,5 @@ pub use inspection::*;
 pub use mcp::*;
 pub use question::*;
 pub use rpc::*;
+pub use subagents::*;
 pub use tool::*;

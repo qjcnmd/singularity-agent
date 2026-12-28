@@ -2,6 +2,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TodoItem {
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+impl TodoItem {
+    /// Projects a `todo` tool argument payload; invalid payloads yield `None`.
+    #[must_use]
+    pub fn parse_list(args: &Value) -> Option<Vec<Self>> {
+        let raw = args.as_object()?.get("todos")?.as_array()?;
+        let mut items = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let obj = entry.as_object()?;
+            let content = obj.get("content")?.as_str()?.trim();
+            let status = obj.get("status")?.as_str()?;
+            let status = match status {
+                "pending" => TodoStatus::Pending,
+                "in_progress" => TodoStatus::InProgress,
+                "completed" => TodoStatus::Completed,
+                _ => return None,
+            };
+            if !content.is_empty() {
+                items.push(Self { content: content.to_owned(), status });
+            }
+        }
+        Some(items)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadSource {
     pub start_line: u64,
@@ -92,6 +131,8 @@ pub enum HistoryItem {
         name: String,
         args: Value,
         result: Option<ToolResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        todos: Option<Vec<TodoItem>>,
     },
     Compaction {
         id: String,
@@ -105,6 +146,41 @@ pub enum HistoryItem {
 }
 
 impl HistoryItem {
+    fn blocks_message_edit(&self) -> bool {
+        use crate::BuiltinToolName as Tool;
+        let Self::Tool { name, args, .. } = self else {
+            return false;
+        };
+        match Tool::from_name(name) {
+            Some(
+                Tool::Read
+                | Tool::Grep
+                | Tool::Glob
+                | Tool::Todo
+                | Tool::AskUserQuestion
+                | Tool::Skill
+                | Tool::WebSearch
+                | Tool::WebFetch
+                | Tool::ListAgents
+                | Tool::WaitAgent,
+            ) => false,
+            Some(Tool::Bash) => {
+                !matches!(args.get("task_action").and_then(Value::as_str), Some("list" | "output"))
+            }
+            Some(
+                Tool::Edit
+                | Tool::Write
+                | Tool::McpSchema
+                | Tool::McpCall
+                | Tool::CodeExec
+                | Tool::Subagent
+                | Tool::SendMessage
+                | Tool::StopAgent,
+            )
+            | None => true,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Message { id, .. }
@@ -139,7 +215,20 @@ pub struct ThreadTurn {
     pub stats: Option<SessionModelUsage>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+// Rewinding changes only the transcript. Stop at the last action it cannot undo.
+pub fn editable_message_ids(turns: &[std::sync::Arc<ThreadTurn>]) -> impl Iterator<Item = &str> {
+    turns
+        .iter()
+        .rev()
+        .flat_map(|turn| turn.items.iter().rev())
+        .take_while(|item| !item.blocks_message_edit())
+        .filter_map(|item| match item {
+            HistoryItem::Message { role: HistoryMessageRole::User, id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageSummary {
     pub input_tokens: u64,
@@ -148,7 +237,7 @@ pub struct TokenUsageSummary {
     pub total_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionModelUsage {
     pub ttft_ms: u64,

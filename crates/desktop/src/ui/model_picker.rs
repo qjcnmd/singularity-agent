@@ -52,6 +52,49 @@ pub enum ModelPickerAction {
     OpenSettingsModels,
 }
 
+impl ModelPickerAction {
+    pub(super) fn selection(
+        self,
+        catalog: Option<&RedactedModelCatalog>,
+        current: Option<ModelSelection>,
+    ) -> Option<ModelSelection> {
+        match self {
+            Self::SelectModel { provider_id, model_id } => {
+                let effort = catalog
+                    .and_then(|c| c.providers.iter().find(|p| p.provider_id == provider_id))
+                    .and_then(|p| p.models.iter().find(|m| m.model_id == model_id))
+                    .and_then(|m| m.reasoning_variants.as_ref())
+                    .and_then(|vs| {
+                        let prev = current.and_then(|s| s.reasoning);
+                        prev.filter(|p| vs.contains(p))
+                            .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
+                            .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
+                            .or_else(|| vs.first().cloned())
+                    });
+                let next = ModelSelection {
+                    provider: provider_id,
+                    model: model_id,
+                    reasoning: effort,
+                };
+                Some(next)
+            }
+            Self::SetEffort(effort) => {
+                let mut sel = current?;
+                sel.reasoning = Some(effort);
+                Some(sel)
+            }
+            Self::ToggleEffort => {
+                let mut sel = current?;
+                sel.reasoning = Some(match sel.reasoning.as_deref() {
+                    Some("off") => "on".to_owned(),
+                    _ => "off".to_owned(),
+                });
+                Some(sel)
+            }
+            Self::Close | Self::OpenSettingsModels => None,
+        }
+    }
+}
 #[derive(Clone, Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -495,10 +538,8 @@ pub fn model_picker_popover<S: 'static>(
         viewport.child(stack.child(rows_col))
     };
 
-    let mut menu = col()
-        .key("sg-menu")
-        .w_full()
-        .child(col().w_full().pt(LIST_PAD_TOP).px(LIST_PAD_X).pb(LIST_PAD_BOTTOM).child(list_body));
+    let mut menu = col().key("sg-menu").w_full();
+    menu = menu.child(col().w_full().pt(LIST_PAD_TOP).px(LIST_PAD_X).pb(LIST_PAD_BOTTOM).child(list_body));
 
     if current.is_some() {
         let ui_effort = ui_mut.clone();

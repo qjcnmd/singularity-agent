@@ -1,22 +1,22 @@
 mod context;
+mod subagents;
 mod tasks;
 
 use std::collections::BTreeSet;
 
 use protocol::{ContextGroup, SessionPhase, VisibleBackgroundTask};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::Kit;
 
 use crate::icons::loader_circle;
 use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::sync::selected_session_phase;
 use crate::state::timeline::session_metrics_items;
-use crate::state::todos::TodoStatus;
 use crate::state::workspace::{FileTab, workspace_key};
 use crate::theme::{
     INSPECTOR_WIDTH, RADIUS_PILL, RADIUS_PORCELAIN, ThemeTokens, color_mix_srgb, porcelain_card,
 };
+use protocol::TodoStatus;
 
 use super::motion::{
     EnterAnim, PopoverAnim, PopoverSpec, TimedFlag, clamp_dt_f32, next_expiry_delay, panel_chevron_anim,
@@ -61,6 +61,9 @@ pub enum RightRailAction {
     OpenChangedFile(String),
     OpenFileTab(String),
     ToggleTodoFold,
+    ToggleSubagents,
+    OpenSubagent(String),
+    StopSubagent(String),
     ToggleBackgroundTask(String),
     HoverBackgroundTask(Option<String>),
     StopBackgroundTask(String),
@@ -83,9 +86,12 @@ pub struct RightRailUi {
     pub last_todos_all_done: bool,
     todo_checks: Vec<Option<EnterAnim>>,
     pub copied_key: TimedFlag<String>,
+    pub subagents_open: bool,
+    had_active_subagents: bool,
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub time_sec: f32,
+    pub dock_top: f32,
     panel_anim: PopoverAnim,
 }
 
@@ -102,9 +108,12 @@ impl Default for RightRailUi {
             last_todos_all_done: false,
             todo_checks: Vec::new(),
             copied_key: TimedFlag::default(),
+            subagents_open: false,
+            had_active_subagents: false,
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             time_sec: 0.0,
+            dock_top: 0.0,
             panel_anim: PopoverAnim::default(),
         }
     }
@@ -146,13 +155,20 @@ impl RightRailUi {
     pub fn tick_for_store(&mut self, store: &AppStore, dt_sec: f32, rm: bool) -> bool {
         let dt = clamp_dt_f32(dt_sec);
         let mut active = false;
+        if let Some(session) = &store.backend.sync.session {
+            let running = session.subagents.iter().any(|agent| agent.state.is_active());
+            if running != self.had_active_subagents {
+                self.had_active_subagents = running;
+                self.subagents_open = running;
+            }
+        }
         if !self.is_visible() {
             self.todo_checks.clear();
             return active;
         }
         let open_anim = self.panel_anim.is_animating();
         let running_bg = store.active_background_tasks().iter().any(|t| t.state.is_running());
-        let phase = selected_session_phase(&store.sync, store.active_session_id());
+        let phase = selected_session_phase(&store.backend.sync, store.active_session_id());
         let compacting =
             phase == SessionPhase::Compacting || store.is_compacting_session(store.active_session_id());
         if self.compact_confirming && (phase != SessionPhase::Idle || compacting || !store.model_available())
@@ -224,6 +240,8 @@ impl RightRailUi {
     }
 
     pub fn reset_for_session(&mut self) {
+        self.subagents_open = false;
+        self.had_active_subagents = false;
         self.todo_checks.clear();
         self.todo_auto_fold_at = None;
         self.last_todos_all_done = false;
@@ -254,6 +272,16 @@ pub(super) fn trough_color(tokens: &ThemeTokens) -> Color {
 pub(super) fn hover_tint(tokens: &ThemeTokens) -> Color {
     color_mix_srgb(tokens.ink, Color::TRANSPARENT, 0.055)
 }
+
+fn row_and_title(title: &str, detail: &str, label: El) -> (El, El) {
+    let label = label.grow(1.0).min_w(0.0).truncate();
+    if title == detail {
+        (row(), label.help_when_truncated(title))
+    } else {
+        (row().help(detail), label)
+    }
+}
+
 pub(super) fn accent_grad(tokens: &ThemeTokens) -> (Color, Color) {
     if tokens.dark {
         (tokens.accent, color_mix_srgb(tokens.accent, Color::WHITE, 0.76))
@@ -290,7 +318,7 @@ pub(super) fn format_approx_tokens(n: u64) -> String {
     }
 }
 pub(super) fn resolve_inspector_cwd(store: &AppStore) -> Option<&str> {
-    if let Some(s) = store.sync.session.as_ref()
+    if let Some(s) = store.backend.sync.session.as_ref()
         && !s.summary.cwd.is_empty()
     {
         return Some(&s.summary.cwd);
@@ -312,16 +340,17 @@ pub fn has_right_rail_content(store: &AppStore) -> bool {
     let Some(cwd) = resolve_inspector_cwd(store) else {
         return false;
     };
-    let has_changes = store.workspace_changes.latest_changed_files(cwd).is_some_and(|f| !f.is_empty());
+    let has_changes =
+        store.backend.workspace_changes.latest_changed_files(cwd).is_some_and(|f| !f.is_empty());
     let ws_key = workspace_key(cwd);
-    let has_tabs = store.file_tabs.tabs.iter().any(|t| workspace_key(t.cwd()) == ws_key);
+    let has_tabs = store.backend.file_tabs.tabs.iter().any(|t| t.belongs_to_workspace(&ws_key));
     has_changes || has_tabs
 }
 
 pub fn right_rail_view<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
-    _kit: &Kit,
+    agent_time: Option<f32>,
     ui: &RightRailUi,
     max_width: f32,
     max_height: f32,
@@ -329,18 +358,20 @@ pub fn right_rail_view<S: 'static>(
 ) -> El {
     let cwd = resolve_inspector_cwd(store);
     let session_id = store.active_session_id();
-    let changed_files = cwd.and_then(|r| store.workspace_changes.latest_changed_files(r)).unwrap_or(&[]);
+    let changed_files =
+        cwd.and_then(|r| store.backend.workspace_changes.latest_changed_files(r)).unwrap_or(&[]);
     let ws_tabs: Vec<&FileTab> = cwd
         .map(|root| {
             let k = workspace_key(root);
-            store.file_tabs.tabs.iter().filter(|t| workspace_key(t.cwd()) == k).collect()
+            store.backend.file_tabs.tabs.iter().filter(|t| t.belongs_to_workspace(&k)).collect()
         })
         .unwrap_or_default();
     let todos = &store.timeline_summary().todos;
-    let phase = selected_session_phase(&store.sync, session_id);
+    let phase = selected_session_phase(&store.backend.sync, session_id);
     let running_tasks: Vec<&VisibleBackgroundTask> =
         store.active_background_tasks().iter().filter(|t| t.state.is_running()).collect();
     let metrics = store
+        .backend
         .sync
         .session
         .as_ref()
@@ -349,13 +380,26 @@ pub fn right_rail_view<S: 'static>(
 
     let mut sections = Vec::new();
     if session_id.is_some() {
-        sections.push(run_section(store, store.sync.session.as_ref(), phase, tokens, ui, on_action.clone()));
+        sections.push(run_section(
+            store,
+            store.backend.sync.session.as_ref(),
+            phase,
+            tokens,
+            ui,
+            on_action.clone(),
+        ));
     }
     if !changed_files.is_empty() || !ws_tabs.is_empty() {
         sections.push(changes_section(changed_files, &ws_tabs, tokens, ui.changes_open, on_action.clone()));
     }
     if session_id.is_some() && !todos.is_empty() {
         sections.push(todo_section(todos, phase == SessionPhase::Running, tokens, ui, on_action.clone()));
+    }
+    if let Some(session) = store.backend.sync.session.as_ref()
+        && session_id == Some(session.summary.thread_id.as_str())
+        && !session.subagents.is_empty()
+    {
+        sections.push(subagents::section(store, session, tokens, ui, agent_time, on_action.clone()));
     }
     if session_id.is_some() && !running_tasks.is_empty() {
         sections.push(background_tasks_section(
@@ -379,7 +423,7 @@ pub fn right_rail_view<S: 'static>(
     let scroll_max_h = if metrics.is_empty() {
         max_height
     } else {
-        (max_height - 52.0).max(120.0)
+        (max_height - 52.0).max(0.0)
     };
     let mut inner = col()
         .w_full()

@@ -20,7 +20,20 @@ use super::{
 )]
 pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
     match action {
+        SettingsAction::HoverIcon(key, over) => {
+            if over && !app.reduced_motion.get() {
+                app.settings.hovered_icon = Some(key);
+                app.settings.icon_motion.restart();
+            } else if app.settings.hovered_icon.as_ref() == Some(&key) {
+                app.settings.hovered_icon = None;
+                app.settings.icon_motion.snap_settled();
+            }
+        }
         SettingsAction::Close => {
+            if app.store.pending.has_pending_settings_save() {
+                app.store.push_toast("请等待当前设置保存完成后再关闭。".to_owned());
+                return;
+            }
             app.store.cancel_discover_models();
             if let Some(form) = app.settings.provider_editor.as_mut() {
                 form.clear_discovery();
@@ -28,15 +41,13 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.discovered_models = None;
             app.settings.discovered_picked.clear();
             app.settings.protocol_picker_open = false;
-            app.store.settings_modal_open = false;
+            app.store.ui.settings_modal_open = false;
             refresh_context_preview(app);
             ensure_data_loaded(app);
         }
         SettingsAction::SelectSection(section) => {
             if app.settings.active_section != section {
                 app.settings.active_section = section;
-                app.settings.nav_slider.move_to(section.index() as f32 * 34.0);
-                app.settings.pane_enter.restart();
             }
             fetch_settings_section(app, section);
         }
@@ -58,7 +69,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SetStepsDefaultExpanded(expanded) => {
-            app.store.prefs.steps_default_expanded = expanded;
+            app.store.backend.prefs.steps_default_expanded = expanded;
             app.store.schedule_prefs_save(Instant::now());
         }
         SettingsAction::RefreshModels => {
@@ -272,13 +283,18 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::ToggleClearWebSearchKey => {
             app.settings.web_search_clear_key = !app.settings.web_search_clear_key;
         }
+        SettingsAction::EditSubagents(draft) => {
+            if let Some(bridge) = app.bridge.as_ref() {
+                app.store.sync_subagent_settings(bridge, Some(*draft));
+            }
+        }
         SettingsAction::SaveWebSearch => {
             if let Some(bridge) = app.bridge.as_ref() {
                 if !app.store.begin_pending(PendingAction::SaveWebSearch) {
                     return;
                 }
                 let seq = app.store.begin_save_web_search();
-                app.settings.web_search_saving =
+                app.store.pending.web_search_saving =
                     Some((seq, super::image_content_hash(&app.settings.web_search_key.text)));
                 let key = if app.settings.web_search_clear_key {
                     Some(String::new())
@@ -307,6 +323,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             let ws_key = app.store.active_workspace().map(workspace_key);
             let existing_ids: Vec<String> = app
                 .store
+                .backend
                 .mcp_servers
                 .get(&ws_key)
                 .map(|list| list.iter().map(|s| s.server.server_id.clone()).collect())
@@ -398,7 +415,9 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.mcp_confirm_remove = Some(s);
         }
         SettingsAction::ConfirmRemoveMcp => {
-            if let (Some(s), Some(bridge)) = (app.settings.mcp_confirm_remove.take(), app.bridge.as_ref()) {
+            if let (Some(s), Some(bridge)) = (app.settings.mcp_confirm_remove.take(), app.bridge.as_ref())
+                && app.store.begin_pending(PendingAction::RemoveMcp(s.server_id.clone()))
+            {
                 bridge.mcp_remove(app.store.active_workspace().map(str::to_owned), s.server_id);
             }
         }
@@ -432,19 +451,19 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
             {
                 let key = workspace_doc_key(&ws, &skill.path);
-                app.store.failed_file_tabs.remove(&key);
+                app.store.pending.failed_file_tabs.remove(&key);
                 bridge.read_text_file(ws, normalize_path(&skill.path));
             }
         }
         SettingsAction::SelectInstructionsTarget(target) => {
-            app.settings.instructions_save_seq = None;
+            app.store.pending.instructions_save_seq = None;
             app.settings.instructions_error = None;
             app.settings.instructions_target = target.clone();
             app.settings.instructions_enter.restart();
             sync_instruction_draft(app);
             if let Some(bridge) = app.bridge.as_ref() {
                 let inst_key = target.as_deref().map(workspace_key);
-                if !app.store.instructions.contains_key(&inst_key) {
+                if !app.store.backend.instructions.contains_key(&inst_key) {
                     app.settings.instructions_loading = true;
                 }
                 bridge.read_instructions(target);
@@ -453,11 +472,14 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::SaveInstructions => {
             let target = app.settings.instructions_target.clone();
             let key = target.as_deref().map(workspace_key).unwrap_or_else(|| "global".to_owned());
-            if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.text.clone())
+            if let Some(content) = app.settings.instructions_drafts.get(&key).map(|d| d.editor.text.clone())
                 && app.bridge.is_some()
+                && app
+                    .store
+                    .begin_pending(PendingAction::SaveInstructions(target.as_deref().map(workspace_key)))
             {
                 let seq = app.store.begin_save_instructions(target.as_deref());
-                app.settings.instructions_save_seq = Some(seq);
+                app.store.pending.instructions_save_seq = Some(seq);
                 if let Some(bridge) = app.bridge.as_ref() {
                     bridge.save_instructions(target, content, seq);
                 }
@@ -471,27 +493,27 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
         form.invalidate_discovery_if_changed(&mut app.store);
     }
 
-    if app.store.settings_modal_open {
+    if app.store.ui.settings_modal_open {
         app.settings.sync_from_store(&app.store);
         sync_instruction_draft(app);
         if let Some(ws) = settings_workspace(app) {
             let ws_key = workspace_key(&ws);
-            if app.store.skills.get(&ws, Instant::now()).is_some() {
+            if app.store.backend.skills.get(&ws, Instant::now()).is_some() {
                 app.settings.skill_loading = false;
                 app.settings.skill_error = None;
-            } else if let Some(err) = app.store.skills_errors.get(&ws_key) {
+            } else if let Some(err) = app.store.pending.skills_errors.get(&ws_key) {
                 app.settings.skill_loading = false;
                 app.settings.skill_error = Some(err.clone());
             }
         }
         let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-        if let Some(err) = app.store.instructions_errors.get(&inst_key) {
+        if let Some(err) = app.store.pending.instructions_errors.get(&inst_key) {
             app.settings.instructions_loading = false;
             app.settings.instructions_error = Some(err.clone());
         }
     }
-    if let Some((seq, result)) = app.store.discovered_models_result.take()
-        && app.store.settings_modal_open
+    if let Some((seq, result)) = app.store.pending.discovered_models_result.take()
+        && app.store.ui.settings_modal_open
         && let Some(p) = app.settings.provider_editor.as_mut()
         && p.discover_seq() == Some(seq)
     {
@@ -514,7 +536,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
     }
     let mut needs_context_refresh = false;
     let current_inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-    for comp in std::mem::take(&mut app.store.settings_completions) {
+    for comp in std::mem::take(&mut app.store.pending.settings_completions) {
         match comp {
             crate::state::SettingsCompletion::ProviderSaved(saved_pid) => {
                 if app.settings.provider_editor.as_ref().is_some_and(|e| e.active_id() == saved_pid) {
@@ -538,15 +560,10 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 }
                 needs_context_refresh = true;
             }
-            crate::state::SettingsCompletion::WebSearchSaved { seq } => {
-                if let Some((pending_seq, key_hash)) = app.settings.web_search_saving
-                    && pending_seq == seq
-                {
-                    app.settings.web_search_saving = None;
-                    if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
-                        app.settings.web_search_key = TextEdit::new("");
-                        app.settings.web_search_clear_key = false;
-                    }
+            crate::state::SettingsCompletion::WebSearchSaved { key_hash } => {
+                if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
+                    app.settings.web_search_key = TextEdit::new("");
+                    app.settings.web_search_clear_key = false;
                 }
                 needs_context_refresh = true;
             }
@@ -565,8 +582,8 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
             }
             crate::state::SettingsCompletion::InstructionsSaved { seq, target_key, error } => {
                 let succeeded = error.is_none();
-                if app.settings.instructions_save_seq == Some(seq) && target_key == current_inst_key {
-                    app.settings.instructions_save_seq = None;
+                if app.store.pending.instructions_save_seq == Some(seq) && target_key == current_inst_key {
+                    app.store.pending.instructions_save_seq = None;
                     app.settings.instructions_error = error;
                 }
                 if succeeded {

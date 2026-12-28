@@ -9,8 +9,8 @@ use protocol::{
 
 use super::selection::{ProviderConfig, SelectedModel, resolve_model_definition, resolve_model_selection};
 use super::user::{
-    UserConfigFile, UserConfigModel, UserConfigProvider, UserConfigWebSearch, read_user_config_file,
-    write_user_config_file,
+    UserConfigFile, UserConfigModel, UserConfigProvider, UserConfigWebSearch, read_model_config,
+    read_user_config_file, write_user_config_file,
 };
 use super::{configuration_error, validate_api_key, validate_base_url, validate_identifier};
 use crate::error::ProviderError;
@@ -28,10 +28,10 @@ impl ModelConfigurationSnapshot {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ModelConfigManager {
     directory: PathBuf,
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl ModelConfigManager {
@@ -39,7 +39,7 @@ impl ModelConfigManager {
         &self,
         selection: &ModelSelection,
     ) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
-        let config = read_user_config_file(&self.directory)?.ok_or_else(|| {
+        let config = read_model_config(&self.directory)?.ok_or_else(|| {
             configuration_error(format!("缺少提供方配置：{}", crate::USER_CONFIG_FILE_NAME))
         })?;
         resolve_model_selection(&config, selection)
@@ -50,7 +50,7 @@ impl ModelConfigManager {
     }
 
     pub fn context_window(&self, selection: &ModelSelection) -> Option<u64> {
-        let config = read_user_config_file(&self.directory).ok()??;
+        let config = read_model_config(&self.directory).ok()??;
         let model = config.providers.get(&selection.provider)?.models.get(&selection.model)?;
         (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
     }
@@ -85,7 +85,7 @@ impl ModelConfigManager {
                 let manager = Arc::clone(self);
                 let provider_id = provider_id.to_owned();
                 tokio::task::spawn_blocking(move || {
-                    let existing = read_user_config_file(&manager.directory)?
+                    let existing = read_model_config(&manager.directory)?
                         .and_then(|mut config| config.providers.remove(&provider_id));
                     resolve_api_key(
                         None,
@@ -102,11 +102,11 @@ impl ModelConfigManager {
     }
 
     pub fn open(directory: PathBuf) -> Self {
-        Self { directory, write_lock: Mutex::new(()) }
+        Self { directory, write_lock: Arc::default() }
     }
 
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {
-        match read_user_config_file(&self.directory) {
+        match read_model_config(&self.directory) {
             Ok(Some(data)) => {
                 warn_if_malformed_web_search(data.web_search.as_ref());
                 catalog_from_data(&data)

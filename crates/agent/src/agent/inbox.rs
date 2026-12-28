@@ -127,7 +127,13 @@ impl UserInput {
             skills,
         });
         let mut content = vec![model::ContentBlock::text(model_text)];
-        content.extend(self.skills.iter().map(|skill| model::ContentBlock::text(skill.content.clone())));
+        content.extend(self.skills.iter().map(|skill| {
+            model::ContentBlock::injected_skill(
+                skill.content.clone(),
+                skill.name.clone(),
+                Some(skill.path.clone()),
+            )
+        }));
         content.extend(self.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
         (model::Message::User { content }, display)
     }
@@ -339,6 +345,7 @@ pub struct QueuedInput {
 
 #[derive(Debug, Clone)]
 pub(super) enum QueuedInputKind {
+    Agent { sender: String, text: String },
     User(UserInput),
     Background { task_id: String },
 }
@@ -361,7 +368,7 @@ impl QueuedInput {
     fn user_input(&self) -> Option<&UserInput> {
         match &self.input {
             QueuedInputKind::User(input) => Some(input),
-            QueuedInputKind::Background { .. } => None,
+            QueuedInputKind::Agent { .. } | QueuedInputKind::Background { .. } => None,
         }
     }
 
@@ -373,26 +380,90 @@ impl QueuedInput {
 #[derive(Debug, Default)]
 struct SteeringInbox {
     entries: VecDeque<QueuedInput>,
+    deferred: VecDeque<QueuedInput>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>);
+pub struct SteeringInboxHandle(Arc<Mutex<SteeringInbox>>, Arc<tokio::sync::Notify>);
 
 impl SteeringInboxHandle {
+    pub(super) fn delegate(&self, text: String) {
+        let input = UserInput {
+            text,
+            images: Vec::new(),
+            files: Vec::new(),
+            annotations: Vec::new(),
+            skills: Vec::new(),
+        };
+        self.enqueue(QueuedInput::new(input));
+    }
+
     pub fn enqueue(&self, request: QueuedInput) {
         self.lock().entries.push_back(request);
+        self.1.notify_one();
+    }
+
+    pub(super) async fn wait(&self, from_parent: bool) {
+        while if from_parent {
+            !self.has_user_input()
+        } else {
+            self.is_empty()
+        } {
+            self.1.notified().await;
+        }
+    }
+
+    pub(super) fn agent_message(&self, sender: &str, id: String, text: String, deferred: bool) {
+        let request = QueuedInput {
+            input: QueuedInputKind::Agent { sender: sender.to_owned(), text },
+            message_id: id,
+        };
+        if deferred {
+            self.lock().deferred.push_back(request);
+        } else {
+            self.enqueue(request);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_message(&self, id: &str) -> bool {
+        let inbox = self.lock();
+        inbox.entries.iter().chain(&inbox.deferred).any(|entry| entry.message_id == id)
+    }
+
+    // Opening history must never start a provider request.
+    pub(super) fn restore_deferred(&self) {
+        let mut inbox = self.lock();
+        let SteeringInbox { entries, deferred } = &mut *inbox;
+        deferred.append(entries);
+        std::mem::swap(entries, deferred);
     }
 
     pub fn cancel(&self) {
         self.lock().entries.retain(|entry| entry.user_input().is_none());
     }
 
+    pub(super) fn on_branch_change(&self) {
+        let mut inbox = self.lock();
+        let SteeringInbox { entries, deferred } = &mut *inbox;
+        deferred.extend(entries.drain(..).filter(|msg| matches!(msg.input, QueuedInputKind::Agent { .. })));
+    }
+
+    #[cfg(test)]
     pub(crate) fn clear(&self) {
-        self.lock().entries.clear();
+        *self.lock() = SteeringInbox::default();
     }
 
     pub fn is_empty(&self) -> bool {
         self.lock().entries.is_empty()
+    }
+
+    pub(super) fn first_user_id(&self) -> Option<String> {
+        self.lock()
+            .entries
+            .iter()
+            .find(|entry| entry.user_input().is_some())
+            .map(|entry| entry.message_id.clone())
     }
 
     pub fn has_user_input(&self) -> bool {

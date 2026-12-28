@@ -3,6 +3,7 @@ use super::{Agent, AgentEvent, Result, TurnEvent};
 use crate::message::tool_result_message;
 use crate::tools::{DispatchedTool, ToolConcurrency, ToolExecution, error_result};
 use model::ModelToolCall;
+use protocol::BuiltinToolName;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -14,12 +15,15 @@ use tokio_util::sync::CancellationToken;
 const MAX_PARALLEL_TOOLS: usize = 8;
 const QUESTION_SKIP_MESSAGE: &str =
     "Skipped because ask_user_question was just answered; inspect the user's answer before continuing.";
+const INPUT_SKIP_MESSAGE: &str =
+    "Skipped. Review the preceding tool result and any new input before continuing.";
 const BASH_YIELD_SKIP_MESSAGE: &str = "Skipped because an earlier bash command yielded to the background; wait for it to finish or inspect its status before continuing.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchBarrier {
     None,
     BashYielded,
+    AwaitingModel,
     QuestionAnswered,
 }
 
@@ -60,6 +64,7 @@ fn skip_reason(
     }
     match barrier {
         BatchBarrier::QuestionAnswered => Some(QUESTION_SKIP_MESSAGE),
+        BatchBarrier::AwaitingModel => Some(INPUT_SKIP_MESSAGE),
         BatchBarrier::BashYielded if !concurrency.is_read_only() => Some(BASH_YIELD_SKIP_MESSAGE),
         _ => None,
     }
@@ -139,7 +144,7 @@ fn resolve_completed_worker(
 
 impl Agent {
     pub(super) async fn dispatch_tools(
-        &self,
+        &mut self,
         loaded: &LoadedPrefix,
         tool_calls: Vec<ModelToolCall>,
         assistant_result_entry_id: &str,
@@ -190,6 +195,9 @@ impl Agent {
                 };
                 let PendingTool { item_id, call, tool, concurrency } =
                     pending.remove(index).expect("chosen pending tool exists");
+                let todos = (BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo))
+                    .then(|| protocol::TodoItem::parse_list(&call.arguments))
+                    .flatten();
                 on_event(AgentEvent::Turn(TurnEvent::ItemUpdated {
                     item: protocol::HistoryItem::Tool {
                         id: item_id.clone(),
@@ -197,6 +205,7 @@ impl Agent {
                         args: call.arguments,
                         result: None,
                         status: protocol::ToolStatus::Running,
+                        todos,
                     },
                 }));
                 let (next_concurrency, tool) = match skip_reason(&concurrency, cancelled, barrier) {
@@ -205,6 +214,22 @@ impl Agent {
                 };
                 let worker = match tool {
                     Err(execution) if workers.is_empty() => {
+                        if let Err(error) = self
+                            .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)
+                            .await
+                        {
+                            save_error = Some(error);
+                            signal.cancel();
+                        }
+                        continue;
+                    }
+                    Ok(DispatchedTool::Collaboration(name, args)) => {
+                        let started = Instant::now();
+                        let mut execution = self.collaborate(name, args, loaded, &signal).await;
+                        if name == BuiltinToolName::WaitAgent {
+                            barrier = BatchBarrier::AwaitingModel;
+                        }
+                        execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
                         if let Err(error) = self
                             .finish_tools_batch(vec![(item_id, call.tool_call_id, execution)], on_event)
                             .await
@@ -315,7 +340,7 @@ impl Agent {
     }
 
     async fn finish_tools_batch(
-        &self,
+        &mut self,
         batch: Vec<WorkerOutput>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
@@ -324,9 +349,10 @@ impl Agent {
         }
         let mut prepared = Vec::with_capacity(batch.len());
         let mut all_images = Vec::new();
+        let mut invalidate_prefix = false;
         for (item_id, call_id, execution) in batch {
             if execution.should_invalidate_prefix() {
-                self.requests.handles.prefix_cache.invalidate();
+                invalidate_prefix = true;
             }
             let (message, display, images) = tool_result_message(call_id, execution);
             let result = crate::message::public_tool_result(&message, display.as_ref())
@@ -340,6 +366,9 @@ impl Agent {
                 display,
             };
             prepared.push((item_id, result, entry));
+        }
+        if invalidate_prefix {
+            self.requests.invalidate_context(on_event);
         }
         let entries_to_save: Vec<_> = prepared.iter().map(|(_, _, e)| e.clone()).collect();
         let (version, summary) = self

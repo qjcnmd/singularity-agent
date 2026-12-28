@@ -8,16 +8,15 @@ use rune::{
 };
 use rune_kit::Kit;
 
-use super::motion::{
-    DUR_MENU, DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, apply_menu_enter, clamp_dt, smooth_anim,
-};
+use super::activity_icons::search_hover_icon;
+use super::motion::{DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, clamp_dt, smooth_anim};
 use super::primitives::{ResizeHandleSpec, dispatch_resize_drag, icon_button, lbl, menu_item, resize_handle};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
 use crate::state::prefs::{SIDEBAR_WIDTH_MIN, clamp_sidebar_width};
 use crate::state::workspace::{resolve_session_title, workspace_key};
-use crate::theme::{HEADER_HEIGHT, RADIUS_LG, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb, shadow};
 
 pub(super) use rows::current_epoch_secs;
 use rows::{sidebar_footer, workspace_section};
@@ -42,8 +41,17 @@ pub enum SidebarContextMenu {
     },
 }
 
+pub struct SessionRename {
+    pub session_id: String,
+    pub original: String,
+    pub input: TextEdit,
+    pub focus_requested: bool,
+}
+
 pub struct SidebarUi {
+    pub rename: Option<SessionRename>,
     pub search: TextEdit,
+    pub search_motion: EnterAnim,
     pub hovered_workspace: Option<String>,
     pub hovered_session: Option<String>,
     pub expanded_workspaces: BTreeSet<String>,
@@ -54,7 +62,6 @@ pub struct SidebarUi {
     drawer: DrawerTween,
     pub session_slider_ws: Option<String>,
     pub session_slider: SlidingPill,
-    pub menu_enter: EnterAnim,
     pub breathe_time_sec: f32,
 }
 
@@ -62,9 +69,11 @@ impl Default for SidebarUi {
     fn default() -> Self {
         Self {
             search: TextEdit::default(),
+            search_motion: EnterAnim::settled(0.85),
             hovered_workspace: None,
             hovered_session: None,
             expanded_workspaces: BTreeSet::new(),
+            rename: None,
             context_menu: None,
             resizing: false,
             resize_start_width: 0.0,
@@ -72,7 +81,6 @@ impl Default for SidebarUi {
             drawer: DrawerTween::new(DUR_SIDEBAR_COLLAPSE, 0.5),
             session_slider_ws: None,
             session_slider: SlidingPill::new(DUR_SMOOTH),
-            menu_enter: EnterAnim::settled(DUR_MENU),
             breathe_time_sec: 0.0,
         }
     }
@@ -127,7 +135,7 @@ impl SidebarUi {
     )]
     pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool, rm: bool) -> bool {
         let mut active = self.session_slider.tick_with_reduced(dt_sec, rm);
-        active |= self.menu_enter.tick_with_reduced(dt_sec, rm);
+        active |= self.search_motion.tick_with_reduced(dt_sec, rm);
         if has_running_session && !rm {
             self.breathe_time_sec = (self.breathe_time_sec + clamp_dt(dt_sec) as f32) % 1.6;
             active = true;
@@ -165,6 +173,8 @@ pub enum SidebarAction {
     ToggleWorkspace(String),
     ToggleShowAllSessions(String),
     SelectSession(String),
+    SubmitRename,
+    CancelRename,
     RenameSession {
         session_id: String,
         current_title: String,
@@ -178,6 +188,7 @@ pub enum SidebarAction {
     SetResizing(bool),
     HoverWorkspace(Option<String>),
     HoverSession(Option<String>),
+    HoverSearch(bool),
     OpenWorkspaceMenu {
         workspace_root: String,
         x: f32,
@@ -195,7 +206,7 @@ pub enum SidebarAction {
 }
 
 pub(super) fn nav_row(key: &str, h: f32, label: &str, hover_bg: Color, press_bg: Color) -> El {
-    let base = row().key(key).w_full().h(h).px(10.0).gap(9.0).radius(RADIUS_LG);
+    let base = row().key(key).w_full().h(h).px(10.0).gap(9.0).radius(RADIUS_MD);
     base.center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(hover_bg)
@@ -238,11 +249,11 @@ pub fn sidebar_view<S: 'static>(
     _kit: &Kit,
     ui: &SidebarUi,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
-    on_search_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    on_ui: impl Fn(&mut S) -> &mut SidebarUi + Copy + 'static,
 ) -> El {
-    let full_width = clamp_sidebar_width(store.prefs.sidebar_width);
+    let full_width = clamp_sidebar_width(store.backend.prefs.sidebar_width);
     let animating = ui.drawer.is_active();
-    let fallback_w = if store.prefs.sidebar_collapsed {
+    let fallback_w = if store.backend.prefs.sidebar_collapsed {
         0.0
     } else {
         full_width
@@ -252,7 +263,7 @@ pub fn sidebar_view<S: 'static>(
     } else {
         fallback_w
     };
-    if store.prefs.sidebar_collapsed && !animating {
+    if store.backend.prefs.sidebar_collapsed && !animating {
         return el().key("sidebar-shell-collapsed").w(0.0).h_full();
     }
     let width = full_width;
@@ -260,19 +271,19 @@ pub fn sidebar_view<S: 'static>(
     let wordmark = text(SIDEBAR_WORDMARK)
         .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.3))
         .color(tokens.ink);
-    let topbar = row().w_full().h(HEADER_HEIGHT).pl(18.0).pr(10.0).gap(8.0).center_y().child(wordmark);
+    let topbar = row().w_full().h(HEADER_HEIGHT).pl(20.0).pr(10.0).gap(8.0).center_y().child(wordmark);
 
     let new_act = on_action.clone();
     let new_btn = nav_row("sidebar-new-task", 32.0, "新建任务", tokens.soft_fill, tokens.soft_fill_hover)
         .on_press(move |s: &mut S| new_act(s, SidebarAction::NewTask { workspace_root: None }))
         .child(icons::square_pen(15.0, tokens.ink_soft, 1.65))
-        .child(lbl("新建任务", 13.0, 400.0, 18.0, tokens.ink));
+        .child(lbl("新建任务", 13.0, 500.0, 18.0, tokens.ink));
 
-    let search = search_input_row(tokens, ui, on_action.clone(), on_search_edit);
-    let middle = if !store.search_query.is_empty() {
+    let search = search_input_row(tokens, ui, on_action.clone(), move |s| &mut on_ui(s).search);
+    let middle = if !store.backend.search_query.is_empty() {
         search_results_section(store, tokens, on_action.clone())
     } else {
-        workspace_section(store, tokens, ui, now_secs, on_action.clone())
+        workspace_section(store, tokens, ui, now_secs, on_ui, on_action.clone())
     };
     let body = col()
         .w_full()
@@ -282,7 +293,7 @@ pub fn sidebar_view<S: 'static>(
         .px(10.0)
         .pb(10.0)
         .child(col().w_full().mb(6.0).child(new_btn))
-        .child(col().w_full().mb(8.0).child(search))
+        .child(col().w_full().mb(12.0).child(search))
         .child(middle)
         .child(sidebar_footer(tokens, on_action));
     let shell = col().key("sidebar-shell").w(width).min_w(SIDEBAR_WIDTH_MIN).h_full();
@@ -312,13 +323,13 @@ pub fn sidebar_resize_handle<S: 'static>(
     ui: &SidebarUi,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    if store.prefs.sidebar_collapsed || ui.drawer.is_active() {
+    if store.backend.prefs.sidebar_collapsed || ui.drawer.is_active() {
         return el().key("sidebar-resize-collapsed").w(0.0).h_full();
     }
     let start_w = if ui.resizing {
         ui.resize_start_width
     } else {
-        clamp_sidebar_width(store.prefs.sidebar_width)
+        clamp_sidebar_width(store.backend.prefs.sidebar_width)
     };
     let key_act = on_action.clone();
     let handle = resize_handle(
@@ -364,14 +375,14 @@ pub fn sidebar_context_menu<S: 'static>(
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> Option<El> {
     let menu = ui.context_menu.as_ref()?;
-    let (pad, menu_w) = (8.0, 152.0);
-    let (est_h, entries, raw_x, raw_y) = match menu {
+    let (pad, menu_w) = (8.0, 180.0);
+    let (entries, raw_x, raw_y) = match menu {
         SidebarContextMenu::Workspace { workspace_root, x, y } => {
             let (root, act, close) = (workspace_root.clone(), on_action.clone(), on_action.clone());
             let rm = menu_item(
                 "sidebar-menu-remove-workspace",
                 "移除项目",
-                Some(icons::trash_2(13.0, tokens.danger, 1.7)),
+                Some(icons::trash_2(15.0, tokens.danger, 1.6)),
                 true,
                 tokens,
                 move |s| {
@@ -379,14 +390,14 @@ pub fn sidebar_context_menu<S: 'static>(
                     act(s, SidebarAction::RemoveWorkspace(root.clone()));
                 },
             );
-            (40.0, vec![rm], *x, *y)
+            (vec![rm], *x, *y)
         }
         SidebarContextMenu::Session { session_id, title, x, y } => {
             let (sr, tr, ar, cr) = (session_id.clone(), title.clone(), on_action.clone(), on_action.clone());
             let rename = menu_item(
                 "sidebar-menu-rename-session",
                 "重命名",
-                Some(icons::pencil(13.0, tokens.ink_soft, 1.7)),
+                Some(icons::pencil(15.0, tokens.ink, 1.6)),
                 false,
                 tokens,
                 move |s| {
@@ -404,7 +415,7 @@ pub fn sidebar_context_menu<S: 'static>(
             let delete = menu_item(
                 "sidebar-menu-delete-session",
                 "删除任务",
-                Some(icons::trash_2(13.0, tokens.danger, 1.7)),
+                Some(icons::trash_2(15.0, tokens.danger, 1.6)),
                 true,
                 tokens,
                 move |s| {
@@ -418,17 +429,24 @@ pub fn sidebar_context_menu<S: 'static>(
                     );
                 },
             );
-            (72.0, vec![rename, delete], *x, *y)
+            (vec![rename, delete], *x, *y)
         }
     };
+    let row_h = 32.0;
+    let inset = 6.0;
+    let menu_h = 2.0 * inset + entries.iter().map(|_| row_h).sum::<f32>();
     let left = (raw_x + 4.0).clamp(pad, (viewport_size.0 - menu_w - pad).max(pad));
-    let top = (raw_y + 2.0).clamp(pad, (viewport_size.1 - est_h - pad).max(pad));
-    let box_el = col().key("sidebar-context-menu").w(menu_w).padding(4.0).gap(2.0).radius(12.0);
-    let panel = apply_menu_enter(
-        apply_shadows(box_el.continuous_corners().fill(tokens.raised), &tokens.shadows.floating)
-            .children(entries),
-        ui.menu_enter.progress(),
-    );
+    let top = (raw_y + 2.0).clamp(pad, (viewport_size.1 - menu_h - pad).max(pad));
+    let shade = Color::BLACK.alpha(if tokens.dark { 0.42 } else { 0.13 });
+    let panel = col()
+        .key("sidebar-context-menu")
+        .w(menu_w)
+        .padding(inset)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(tokens.raised)
+        .box_shadow(shadow(3.0, 12.0, -2.0, shade, false))
+        .children(entries.into_iter().map(|item| item.h(row_h).px(8.0).gap(7.0).radius(10.0)));
     let bd = el().key("sidebar-context-menu-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     Some(
         bd.on_press(move |s: &mut S| on_action(s, SidebarAction::CloseContextMenu))
@@ -464,6 +482,7 @@ pub(super) fn search_input_row<S: 'static>(
             }
             false
         });
+    let hover = on_action.clone();
     let clear_btn = has_query.then(|| {
         icon_button(
             20.0,
@@ -476,14 +495,14 @@ pub(super) fn search_input_row<S: 'static>(
         .key("sidebar-search-clear")
     });
     let ring = color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.65);
-    let box_el = row().key("sidebar-search").w_full().h(32.0).pl(10.0).pr(7.0).gap(7.0).radius(9.0);
+    let box_el = row().key("sidebar-search").w_full().h(32.0).pl(10.0).pr(7.0).gap(10.0).radius(RADIUS_MD);
     box_el
-        .fill(tokens.soft_fill)
-        .hover_fill(tokens.soft_fill_hover)
+        .border(1.0, tokens.line)
+        .on_hover_change(move |s: &mut S, over, _tx| hover(s, SidebarAction::HoverSearch(over)))
         .focus_within_ring(1.0, -1.0, ring)
-        .focus_ring_radius(9.0)
+        .focus_ring_radius(RADIUS_MD)
         .center_y()
-        .child(icons::search(14.0, tokens.ink_soft, 1.75))
+        .child(search_hover_icon(14.0, tokens.ink_soft, ui.search_motion.progress()))
         .child(input)
         .children(clear_btn)
 }
@@ -501,7 +520,7 @@ pub(super) fn search_results_section<S: 'static>(
         .gap(4.0)
         .pb(14.0)
         .scroll(ScrollSpec { stick_bottom: false });
-    let Some(hits) = store.search_results.as_ref() else {
+    let Some(hits) = store.backend.search_results.as_ref() else {
         return list;
     };
     if hits.is_empty() {
@@ -535,14 +554,18 @@ pub(super) fn search_results_section<S: 'static>(
             .px(10.0)
             .py(8.0)
             .gap(4.0)
-            .radius(9.0);
+            .radius(RADIUS_MD);
         let item = card
             .fill(if active {
-                tokens.soft_fill
+                tokens.soft_fill_hover
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(tokens.soft_fill)
+            .hover_fill(if active {
+                tokens.soft_fill_hover
+            } else {
+                tokens.soft_fill
+            })
             .cursor(Cursor::Pointer)
             .focusable(true)
             .role("button")

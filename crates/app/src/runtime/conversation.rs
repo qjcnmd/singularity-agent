@@ -1,4 +1,4 @@
-mod activity;
+use agent::agent::activity;
 mod actor;
 mod background;
 mod lifecycle;
@@ -27,6 +27,11 @@ struct InspectPermit {
     cancel: CancellationToken,
     context_window: Option<u64>,
 }
+
+pub(crate) type SubagentSnapshot = (
+    protocol::ThreadHistory,
+    Option<(String, tokio::sync::broadcast::Receiver<protocol::TurnEvent>)>,
+);
 
 enum SessionCommand {
     Status {
@@ -75,6 +80,14 @@ enum SessionCommand {
     SwitchBranch {
         entry_id: String,
         reply: oneshot::Sender<Result<protocol::SessionReadResult, ConversationError>>,
+    },
+    ReadSubagent {
+        agent_id: String,
+        reply: oneshot::Sender<Result<SubagentSnapshot, ConversationError>>,
+    },
+    StopSubagent {
+        agent_id: String,
+        reply: oneshot::Sender<Result<(), ConversationError>>,
     },
     StopBackgroundTask {
         task_id: String,
@@ -144,6 +157,7 @@ pub(crate) struct ConversationContext {
     pub(crate) home: PathBuf,
     pub(crate) models: Arc<model::ModelConfigManager>,
     pub(crate) mcp: Arc<mcp::McpManager>,
+    pub(crate) config_epoch: app_core::ConfigEpoch,
     pub(crate) hub: Arc<StreamHub>,
     pub(crate) interactive_ui: bool,
 }
@@ -162,30 +176,31 @@ impl Conversation {
         let steering_inbox = SteeringInboxHandle::default();
         let (mailbox, receiver) = mpsc::unbounded_channel();
         let updates = mailbox.downgrade();
-        let completion_inbox = steering_inbox.clone();
-        let bash_tasks = agent::tools::BashTasks::new(
-            writer.clone(),
-            Arc::new(move |task_id| {
-                completion_inbox.enqueue(agent::agent::QueuedInput::background(task_id));
-            }),
-            Arc::new(move |update| {
+        let changes = mailbox.downgrade();
+        let collaboration =
+            agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
+                if let Some(mailbox) = changes.upgrade() {
+                    let _ = mailbox.send(Command::Internal(Box::new(|actor| {
+                        actor.on_subagents_updated();
+                        actor.begin_pending_operation();
+                    })));
+                }
+            });
+        let handles = SessionHandles::new(
+            writer,
+            context.models,
+            context.mcp,
+            context.config_epoch,
+            steering_inbox.clone(),
+            collaboration,
+            move |update| {
                 if let Some(mailbox) = updates.upgrade() {
                     let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
                         actor.on_background_update(update);
                     })));
                 }
-            }),
+            },
         );
-        let handles = SessionHandles {
-            session: writer,
-            models: context.models,
-            mcp: context.mcp,
-            prefix_cache: Arc::new(agent::agent::PrefixCache::default()),
-            bash_tasks,
-            file_reads: Arc::new(agent::tools::FileReadTracker::default()),
-            steering_inbox: steering_inbox.clone(),
-        };
-        handles.session.with_sync(|writer| handles.sync_after_branch_change(writer.data()));
         let resources = Arc::new(ConversationResources {
             cwd: cwd.clone(),
             disabled_modules,
@@ -330,6 +345,16 @@ impl Conversation {
     ) -> Result<protocol::SessionReadResult, ConversationError> {
         let entry_id = entry_id.to_owned();
         self.request(|reply| SessionCommand::SwitchBranch { entry_id, reply }).await?
+    }
+
+    pub(crate) async fn read_subagent(&self, agent_id: &str) -> Result<SubagentSnapshot, ConversationError> {
+        let agent_id = agent_id.to_owned();
+        self.request(|reply| SessionCommand::ReadSubagent { agent_id, reply }).await?
+    }
+
+    pub(crate) async fn stop_subagent(&self, agent_id: &str) -> Result<(), ConversationError> {
+        let agent_id = agent_id.to_owned();
+        self.request(|reply| SessionCommand::StopSubagent { agent_id, reply }).await?
     }
 
     pub(crate) async fn stop_background_task(&self, task_id: &str) -> Result<(), ConversationError> {

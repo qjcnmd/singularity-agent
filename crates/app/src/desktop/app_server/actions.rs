@@ -96,6 +96,34 @@ impl AppServer {
         Ok(SessionFileDiffResult { path: rel_path, output })
     }
 
+    pub async fn read_subagent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<protocol::ThreadHistory, RpcError> {
+        Ok(self.watch_subagent(session_id, agent_id).await?.0)
+    }
+
+    pub async fn watch_subagent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<crate::runtime::SubagentSnapshot, RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .read_subagent(agent_id)
+            .await
+            .map_err(conversation_error)
+    }
+
+    pub async fn stop_subagent(&self, session_id: &str, agent_id: &str) -> Result<(), RpcError> {
+        self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
+            .await?
+            .stop_subagent(agent_id)
+            .await
+            .map_err(conversation_error)
+    }
+
     pub async fn stop_background_task(&self, session_id: &str, task_id: &str) -> Result<(), RpcError> {
         self.open_conversation(session_id, WorkspaceAccess::AllowDetached)
             .await?
@@ -196,11 +224,6 @@ impl AppServer {
     ) -> Result<Vec<protocol::SessionSearchHit>, RpcError> {
         let store = self.inner.store.clone();
         blocking(move || store.search(&query, workspace_root.as_deref()).map_err(storage_error)).await
-    }
-
-    pub async fn read_draft(&self, session_key: String) -> Result<Option<serde_json::Value>, RpcError> {
-        let store = self.inner.store.clone();
-        blocking(move || store.read_draft(&session_key).map_err(storage_error)).await
     }
 
     pub async fn save_draft(

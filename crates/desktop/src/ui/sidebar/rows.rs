@@ -8,16 +8,60 @@ use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{LiveSessionState, session_state_badge};
 use crate::state::workspace::workspace_key;
-use crate::theme::{RADIUS_LG, RADIUS_MD, ThemeTokens, apply_shadows};
+use crate::theme::{RADIUS_MD, ThemeTokens};
 use crate::ui::primitives::lbl;
 
 use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row, smooth_anim};
+
+fn rename_row<S: 'static>(
+    edit: &super::SessionRename,
+    tokens: &ThemeTokens,
+    on_ui: impl Fn(&mut S) -> &mut SidebarUi + Copy + 'static,
+    action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
+) -> El {
+    let blur = action.clone();
+    let input = rune::text_input(&edit.input, rune::TextStyle::new(13.0, 400.0).lh(18.0))
+        .key("rename-session-input")
+        .label("重命名")
+        .w_full()
+        .min_w(0.0)
+        .h(18.0)
+        .single_line()
+        .color(tokens.ink)
+        .on_edit_opt(move |s: &mut S| on_ui(s).rename.as_mut().map(|r| &mut r.input))
+        .on_focus_change(move |s: &mut S, focused, _| {
+            if !focused {
+                blur(s, SidebarAction::SubmitRename);
+            }
+        })
+        .on_input_key(move |s: &mut S, ev, _| {
+            if on_ui(s).rename.as_ref().is_some_and(|r| r.input.preedit().is_some()) {
+                return false;
+            }
+            match ev.key {
+                rune::Key::Enter => action(s, SidebarAction::SubmitRename),
+                rune::Key::Escape => action(s, SidebarAction::CancelRename),
+                _ => return false,
+            }
+            true
+        });
+    row()
+        .w_full()
+        .h(32.0)
+        .pl(34.0)
+        .pr(10.0)
+        .radius(RADIUS_MD)
+        .fill(tokens.soft_fill)
+        .center_y()
+        .child(input)
+}
 
 pub(super) fn workspace_section<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     ui: &SidebarUi,
     now_secs: i64,
+    on_ui: impl Fn(&mut S) -> &mut SidebarUi + Copy + 'static,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
     let add_ws = on_action.clone();
@@ -38,7 +82,7 @@ pub(super) fn workspace_section<S: 'static>(
         .pr(2.0)
         .py(6.0)
         .center_y()
-        .child(lbl("项目", 12.0, 400.0, 16.0, tokens.ink_faint))
+        .child(lbl("项目", 12.0, 500.0, 16.0, tokens.ink_faint))
         .child(el().grow(1.0))
         .child(add_btn);
     let mut list = col()
@@ -52,8 +96,8 @@ pub(super) fn workspace_section<S: 'static>(
     for (ws_idx, workspace) in store.workspaces().iter().enumerate() {
         let root = workspace_key(&workspace.root);
         let sessions = store.sessions_for_workspace(&root);
-        let expanded = !store.prefs.sidebar_view.collapsed.iter().any(|k| k == &root);
-        let ws_selected = store.prefs.selected_workspace_root.as_deref() == Some(root.as_str())
+        let expanded = !store.backend.prefs.sidebar_view.collapsed.iter().any(|k| k == &root);
+        let ws_selected = store.backend.prefs.selected_workspace_root.as_deref() == Some(root.as_str())
             && store.active_session_id().is_none();
         let mut group = col().w_full().gap(2.0).child(workspace_row(
             workspace,
@@ -89,6 +133,10 @@ pub(super) fn workspace_section<S: 'static>(
             let untitled_total = untitled_order.len();
             let mut sc = col().w_full().py(2.0).gap(2.0);
             for session in visible {
+                if let Some(edit) = ui.rename.as_ref().filter(|r| r.session_id == session.thread_id) {
+                    sc = sc.child(rename_row(edit, tokens, on_ui, on_action.clone()));
+                    continue;
+                }
                 let title = if let Some(trimmed) =
                     session.title.as_deref().map(str::trim).filter(|t| !t.is_empty())
                 {
@@ -102,8 +150,8 @@ pub(super) fn workspace_section<S: 'static>(
                 };
                 let sel = store.active_session_id() == Some(session.thread_id.as_str());
                 let (live, unread) = (
-                    store.sync.live_sessions.get(&session.thread_id),
-                    store.unread_sessions.contains(&session.thread_id),
+                    store.backend.sync.live_sessions.get(&session.thread_id),
+                    store.ui.unread_sessions.contains(&session.thread_id),
                 );
                 sc = sc.child(session_row(
                     session,
@@ -128,7 +176,7 @@ pub(super) fn workspace_section<S: 'static>(
                 let more_btn = el()
                     .key(format!("sidebar-more-{ws_idx}"))
                     .self_start()
-                    .ml(17.0)
+                    .ml(25.0)
                     .h(28.0)
                     .px(9.0)
                     .radius(RADIUS_MD)
@@ -146,16 +194,13 @@ pub(super) fn workspace_section<S: 'static>(
                 sc = sc.child(more_btn);
             }
             let session_stack = if slider_active {
-                let pill = apply_shadows(
-                    el().key(format!("sidebar-session-slider-{ws_idx}"))
-                        .absolute(0.0, ui.session_slider.current_y())
-                        .w_full()
-                        .h(32.0)
-                        .radius(RADIUS_LG)
-                        .continuous_corners()
-                        .fill(tokens.selected),
-                    &tokens.shadows.selected,
-                );
+                let pill = el()
+                    .key(format!("sidebar-session-slider-{ws_idx}"))
+                    .absolute(0.0, ui.session_slider.current_y())
+                    .w_full()
+                    .h(32.0)
+                    .radius(RADIUS_MD)
+                    .fill(tokens.soft_fill_hover);
                 el().w_full().child(pill).child(sc)
             } else {
                 sc
@@ -195,9 +240,9 @@ pub(super) fn workspace_row<S: 'static>(
         tokens.ink_faint.alpha(0.68)
     };
     let folder = if has_sessions && expanded {
-        icons::folder_open(13.5, fc, 1.65)
+        icons::folder_open(15.0, fc, 1.65)
     } else {
-        icons::folder(13.5, fc, 1.65)
+        icons::folder(15.0, fc, 1.65)
     };
     let (rt, ta, rm, ma) = (root.to_owned(), on_action.clone(), root.to_owned(), on_action.clone());
     let main = row()
@@ -207,8 +252,8 @@ pub(super) fn workspace_row<S: 'static>(
         .h(32.0)
         .pl(10.0)
         .pr(4.0)
-        .gap(8.0)
-        .radius(RADIUS_LG)
+        .gap(9.0)
+        .radius(RADIUS_MD)
         .center_y()
         .cursor(Cursor::Pointer)
         .focusable(true)
@@ -226,7 +271,7 @@ pub(super) fn workspace_row<S: 'static>(
             );
         })
         .child(folder)
-        .child(lbl(&name, 13.0, 400.0, 20.0, tokens.ink).truncate().grow(1.0).min_w(0.0));
+        .child(lbl(&name, 13.0, 550.0, 20.0, tokens.ink).truncate().grow(1.0).min_w(0.0));
     let (rn, na) = (root.to_owned(), on_action.clone());
     let ic = icons::plus(14.0, tokens.ink_soft, 1.7);
     let new_btn = el().shrink_by(0.0).opacity(if hovered { 1.0 } else { 0.0 }).child(icon_btn(
@@ -258,7 +303,7 @@ pub(super) fn workspace_row<S: 'static>(
         .h(32.0)
         .pr(2.0)
         .gap(2.0)
-        .radius(RADIUS_LG)
+        .radius(RADIUS_MD)
         .fill(bg)
         .hover_fill(hover)
         .center_y()
@@ -310,27 +355,19 @@ pub(super) fn session_row<S: 'static>(
     let (sm, tm, ma) = (session.thread_id.clone(), title.to_owned(), on_action.clone());
     let (sh, ha) = (session.thread_id.clone(), on_action);
     let bg = if selected && !slider_active {
-        tokens.selected
+        tokens.soft_fill_hover
     } else {
         Color::TRANSPARENT
     };
-    let hover = if selected {
-        if slider_active {
-            Color::TRANSPARENT
-        } else {
-            tokens.selected
-        }
-    } else {
-        tokens.soft_fill
-    };
+    let hover = if selected { bg } else { tokens.soft_fill };
     let mut item = row()
         .key(format!("sidebar-session-{}", session.thread_id))
         .w_full()
         .h(32.0)
-        .pl(26.0)
+        .pl(34.0)
         .pr(10.0)
         .gap(6.0)
-        .radius(RADIUS_LG)
+        .radius(RADIUS_MD)
         .fill(bg)
         .hover_fill(hover)
         .center_y()
@@ -368,7 +405,7 @@ pub(super) fn session_row<S: 'static>(
             1.0
         };
         item =
-            item.child(el().absolute(11.0, 13.0).size(6.0, 6.0).radius(3.0).fill(color).opacity(dot_opacity));
+            item.child(el().absolute(14.0, 13.0).size(6.0, 6.0).radius(3.0).fill(color).opacity(dot_opacity));
     }
     if !rel.is_empty() {
         item =
@@ -378,11 +415,7 @@ pub(super) fn session_row<S: 'static>(
                 0.0
             }));
     }
-    if selected && !slider_active {
-        apply_shadows(item.continuous_corners(), &tokens.shadows.selected)
-    } else {
-        item
-    }
+    item
 }
 
 pub(super) fn sidebar_footer<S: 'static>(
@@ -401,11 +434,7 @@ pub(super) fn sidebar_footer<S: 'static>(
     } else {
         "切换到深色外观"
     };
-    let ic = if tokens.dark {
-        icons::sun(15.0, tokens.ink_soft, 1.65)
-    } else {
-        icons::moon(15.0, tokens.ink_soft, 1.65)
-    };
+    let ic = icons::current_theme(tokens.dark, 15.0, tokens.ink_soft);
     let theme_btn = icon_btn("sidebar-theme-toggle", 32.0, 9.0, theme_lbl, tokens, ic, move |s| {
         on_action(s, SidebarAction::ToggleTheme);
     });

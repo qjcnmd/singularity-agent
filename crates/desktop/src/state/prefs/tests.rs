@@ -45,12 +45,14 @@ fn persisted_view_round_trips_and_clamps_invalid_values() {
     assert_eq!(loaded.accent_color, AccentId::Teal);
     assert_eq!(loaded.disabled_modules, vec!["a", "b"]);
     assert_eq!(loaded.sidebar_width, SIDEBAR_WIDTH_MIN);
-    assert_eq!(loaded.file_panel_width, 640.0);
-    assert!(loaded.right_rail_open);
-    assert_eq!(loaded.right_rail_tab, RightRailTab::Files);
+    assert_eq!(loaded.file_panel_width, 860.0);
+    assert_eq!(clamp_file_panel_width(480.0, 820.0), 400.0);
+    assert_eq!(clamp_file_panel_width(360.0, 820.0), 360.0);
     assert_eq!(loaded.sidebar_view.collapsed, vec!["ws1"]);
     assert_eq!(loaded.viewport_anchors.len(), 1);
     let serialized = loaded.to_json();
+    assert!(serialized.get("rightRailOpen").is_none(), "dead right-rail fields must not be written");
+    assert!(serialized.get("rightRailTab").is_none(), "dead right-rail fields must not be written");
     let reloaded = PersistedView::load(Some(&serialized), false, 1280.0);
     assert_eq!(reloaded, loaded);
 }

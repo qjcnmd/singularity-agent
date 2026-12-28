@@ -206,8 +206,7 @@ const fn inset_sh(y: f32, spread: f32, color: Color) -> Shadow {
     shadow(y, 0.0, spread, color, true)
 }
 
-/// Applies CSS-ordered box-shadow layers (first layer paints on top, reversing for Rune's
-/// back-to-front draw order).
+/// CSS lists the top shadow first. Rune paints back to front.
 pub fn apply_shadows(mut el: El, shadows: &[Shadow]) -> El {
     for &shadow in shadows.iter().rev() {
         el = el.box_shadow(shadow);
@@ -220,7 +219,6 @@ pub struct ThemeShadows {
     pub card: Vec<Shadow>,
     pub soft: Vec<Shadow>,
     pub floating: Vec<Shadow>,
-    pub selected: Vec<Shadow>,
     pub glass_drop: Vec<Shadow>,
     pub glass_card_outer: Vec<Shadow>,
     pub glass_card_inset: Vec<Shadow>,
@@ -232,7 +230,6 @@ impl ThemeShadows {
     fn light() -> Self {
         let blk = |a: f32| Color::BLACK.alpha(a);
         let slate = |a: u8| Color::srgba_u8(15, 23, 42, a);
-        let obsidian = |a: u8| Color::srgba_u8(15, 16, 18, a);
         Self {
             card: vec![sh(1.0, 2.0, 0.0, blk(0.03)), sh(0.0, 0.0, 1.0, blk(0.065))],
             soft: vec![sh(2.0, 10.0, -3.0, blk(0.08)), sh(0.0, 0.0, 1.0, blk(0.07))],
@@ -241,7 +238,6 @@ impl ThemeShadows {
                 sh(2.0, 6.0, -1.0, blk(0.05)),
                 sh(0.0, 0.0, 1.0, blk(0.075)),
             ],
-            selected: vec![sh(1.0, 2.0, 0.0, blk(0.055)), sh(0.0, 0.0, 1.0, blk(0.055))],
             glass_drop: vec![
                 sh(3.0, 12.0, -4.0, blk(0.07)),
                 sh(1.0, 2.0, 0.0, blk(0.03)),
@@ -256,11 +252,7 @@ impl ThemeShadows {
                 inset_sh(1.0, 0.0, Color::WHITE.alpha(0.90)),
                 inset_sh(0.0, 1.0, Color::WHITE.alpha(0.48)),
             ],
-            porcelain_outer: vec![
-                sh(18.0, 42.0, -14.0, obsidian(36)),
-                sh(3.0, 10.0, -2.0, obsidian(13)),
-                sh(0.0, 0.0, 0.5, obsidian(22)),
-            ],
+            porcelain_outer: vec![],
             porcelain_inset: vec![inset_sh(1.0, 0.0, Color::WHITE.alpha(0.92))],
         }
     }
@@ -275,11 +267,6 @@ impl ThemeShadows {
                 sh(16.0, 40.0, -10.0, blk(0.60)),
                 inset_sh(1.0, 0.0, wht(0.05)),
                 sh(0.0, 0.0, 1.0, wht(0.09)),
-            ],
-            selected: vec![
-                inset_sh(1.0, 0.0, wht(0.05)),
-                sh(0.0, 0.0, 1.0, wht(0.08)),
-                sh(1.0, 3.0, 0.0, blk(0.28)),
             ],
             glass_drop: vec![
                 sh(6.0, 18.0, -6.0, blk(0.42)),
@@ -309,7 +296,6 @@ pub struct ThemeTokens {
     pub fill_hover: Color,
     pub button_hover: Color,
     pub surface_hover: Color,
-    pub selected: Color,
     pub porcelain_bg: Color,
 
     pub ink: Color,
@@ -362,7 +348,6 @@ pub struct ThemeTokens {
     pub glass_hover: Color,
     pub mermaid_line: Color,
     pub backdrop_scrim: Color,
-    pub sidebar_scrim: Color,
 
     pub shadows: ThemeShadows,
 
@@ -394,7 +379,7 @@ impl ThemeTokens {
             dark,
             accent_id: accent,
             canvas,
-            sidebar: pick("#f9f9f9", "#111113"),
+            sidebar: pick_a(canvas, hex("#111113")),
             surface_muted: pick("#f1f1f3", "#25252b"),
             card: pick("#ffffff", "#202024"),
             raised: pick("#ffffff", "#242429"),
@@ -403,8 +388,7 @@ impl ThemeTokens {
             fill_hover: pick("#e4e4e8", "#303038"),
             button_hover: pick("#dfdfe4", "#35353e"),
             surface_hover: pick_a(Color::BLACK.alpha(0.04), Color::WHITE.alpha(0.048)),
-            selected: pick("#ffffff", "#232328"),
-            porcelain_bg: pick_a(Color::srgba_u8(252, 252, 253, 230), Color::srgba_u8(26, 27, 30, 224)),
+            porcelain_bg: pick_a(Color::srgba_u8(255, 255, 255, 201), Color::srgba_u8(26, 27, 30, 184)),
             ink: pick("#0d0d0d", "#f1f1f4"),
             message_ink,
             ink_soft: pick("#4c4e56", "#a1a1aa"),
@@ -449,7 +433,6 @@ impl ThemeTokens {
             glass_hover: pick_a(Color::srgba_u8(15, 23, 42, 11), Color::WHITE.alpha(0.065)),
             mermaid_line: pick("#8e8e93", "#98989d"),
             backdrop_scrim: Color::srgba_u8(20, 20, 30, 71),
-            sidebar_scrim: pick_a(Color::BLACK.alpha(0.16), Color::BLACK.alpha(0.48)),
             shadows: if dark {
                 ThemeShadows::dark()
             } else {
@@ -499,9 +482,7 @@ impl ThemeTokens {
     }
 }
 
-/// Separates outer `box_shadow` + `backdrop_blur` from inner `clip_rounded` + `fill` + inset
-/// highlights + `border`, matching Rune's `glass-panel` layering so shadows and clips never
-/// interfere with backdrop sampling or child rendering.
+// Clipping the outer layer would interfere with shadow rendering and backdrop sampling.
 fn frosted_shell(
     radius: f32,
     blur: BackdropBlur,
@@ -541,7 +522,7 @@ pub fn glass_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -
 pub fn porcelain_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -> El {
     frosted_shell(
         radius,
-        BackdropBlur::new(22.0).saturate(1.35),
+        BackdropBlur::new(5.0),
         tokens.porcelain_bg,
         tokens.line,
         &tokens.shadows.porcelain_outer,

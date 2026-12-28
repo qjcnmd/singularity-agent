@@ -63,7 +63,9 @@ impl SessionActor {
         }
         let failed = matches!(&settlement.result, Err(_) | Ok(TurnStatus::Failed));
         let failure = settlement.result.err().map(|error| SessionFailure { source, error });
-        if failed {
+        // Input queued while a manual compaction runs belongs to the next turn. Only a failed
+        // turn discards it; a failed compaction leaves the queue intact.
+        if failed && source != SessionOperation::Compaction {
             self.state.pause_background_resume(&self.resources.steering_inbox);
         }
         if failure.is_some() {
@@ -118,8 +120,10 @@ impl SessionActor {
         if !self.state.turn.abort() {
             return Err(ConversationError::Busy);
         }
-        self.resources.steering_inbox.cancel();
-        self.state.auto_resume = false;
+        if matches!(self.state.turn, TurnLifecycle::Turn { .. }) {
+            self.resources.steering_inbox.cancel();
+            self.state.auto_resume = false;
+        }
         self.publish_changed();
         Ok(())
     }
@@ -171,7 +175,16 @@ impl SessionActor {
         keep_image_ids: Vec<String>,
         reply: oneshot::Sender<Result<Box<protocol::SessionReadResult>, ConversationError>>,
     ) {
-        if let Err(error) = self.check_branch_idle("编辑") {
+        if let Err(error) = self.check_branch_idle("编辑").and_then(|()| {
+            let history = self.view.snapshot_history()?;
+            if protocol::editable_message_ids(&history.turns)
+                .any(|id| agent::session::is_streaming_item_of(id, &message_id))
+            {
+                Ok(())
+            } else {
+                Err(ConversationError::Message("无法编辑该消息，编辑不能撤销后续操作。".into()))
+            }
+        }) {
             let _ = reply.send(Err(error));
             return;
         }
@@ -209,8 +222,14 @@ impl SessionActor {
                     &resources.home,
                 )
                 .map_err(ConversationError::Message)?;
-                app_core::load_agent_instructions(std::path::Path::new(&resources.cwd), &resources.home)
-                    .map_err(ConversationError::Message)?;
+                let disabled = &resources.disabled_modules;
+                app_core::load_agent_instructions_selected(
+                    std::path::Path::new(&resources.cwd),
+                    &resources.home,
+                    !disabled.iter().any(|id| id == "global-instructions"),
+                    !disabled.iter().any(|id| id == "project-instructions"),
+                )
+                .map_err(ConversationError::Message)?;
                 let (summary_snapshot, projector) =
                     resources.handles.session.with_sync(|writer| -> Result<_, ConversationError> {
                         operation.started_at = Some(writer.rewind_before_message(
@@ -221,7 +240,7 @@ impl SessionActor {
                         let data = writer.data();
                         let summary_snapshot = data.summary_snapshot();
                         let projector = HistoryProjector::from_session(data);
-                        resources.handles.sync_after_branch_change(data);
+                        resources.handles.sync_after_branch_change(writer);
                         Ok((summary_snapshot, projector))
                     })?;
                 Ok((operation, summary_snapshot, projector))
@@ -266,7 +285,7 @@ impl SessionActor {
                     let summary_snapshot = data.summary_snapshot();
                     let context_window = resources.handles.models.context_window(&selection);
                     let projector = HistoryProjector::from_session(data);
-                    resources.handles.sync_after_branch_change(data);
+                    resources.handles.sync_after_branch_change(writer);
                     Ok(Some((selection, summary_snapshot, context_window, projector)))
                 })
             },
@@ -312,6 +331,9 @@ impl SessionActor {
     fn check_branch_idle(&self, operation: &str) -> Result<(), ConversationError> {
         if self.state.turn.is_busy() {
             return Err(ConversationError::Message(format!("当前任务正在运行，请先停止后再{operation}。")));
+        }
+        if self.resources.handles.collaboration.busy() {
+            return Err(ConversationError::Message(format!("子代理仍在运行，请先停止后再{operation}。")));
         }
         if self.resources.handles.bash_tasks.is_busy() {
             return Err(ConversationError::Message(format!(

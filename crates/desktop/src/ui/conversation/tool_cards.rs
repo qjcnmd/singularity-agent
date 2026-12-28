@@ -8,10 +8,10 @@ use serde_json::Value;
 use crate::icons;
 use crate::state::activity::{has_task_action, tool_display};
 use crate::state::copy::{format_turn_duration, tool_status_text};
-use crate::state::todos::parse_todos;
+use crate::state::todo_view::todo_summary;
 use crate::state::tool_catalog::{
-    QuestionPromptItem, SpecialToolOutput, ToolSpec, first_line, get_tool_spec, parse_question_answers,
-    parse_question_args, tool_argument, tool_summary,
+    QuestionPromptItem, SpecialToolOutput, ToolSpec, get_tool_spec, parse_question_answers,
+    parse_question_args, tool_argument, tool_step_summary,
 };
 use crate::state::workspace::display_path;
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_LG, RADIUS_SM, ThemeTokens};
@@ -75,7 +75,7 @@ pub(super) fn tool_card_view<S: 'static>(
     hovered: bool,
     ctx: &ConvCtx<'_, S>,
 ) -> El {
-    let HistoryItem::Tool { name, status, args, result, .. } = item else {
+    let HistoryItem::Tool { name, status, args, result, todos, .. } = item else {
         return el();
     };
     let (status, result) = (*status, result.as_ref());
@@ -100,8 +100,7 @@ pub(super) fn tool_card_view<S: 'static>(
     let spec = get_tool_spec(name);
     let tracks_live = spec.is_some_and(|s| s.tracks_live_tasks);
     let is_task_action = tracks_live && has_task_action(args);
-    // Only live background tasks can override a saved result. Borrow ordinary tool
-    // output, including images and file contents, even when the card is expanded.
+    // tool_display clones saved output, which can include entire files and images.
     let has_background_id = result.is_some_and(|r| r.background_task_id.is_some());
     let live = (has_background_id && tracks_live && !is_task_action && !tasks.is_empty())
         .then(|| tool_display(name, status, args, result, tasks));
@@ -114,15 +113,16 @@ pub(super) fn tool_card_view<S: 'static>(
         .flatten()
         .filter(|s| !s.trim().is_empty());
     let title = spec.and_then(|s| s.title).unwrap_or(name);
-    let mut summary = file_path.map_or_else(
-        || {
-            tool_summary(name, args)
-                .or_else(|| argument.as_deref().map(first_line))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| result.map_or_else(String::new, |r| first_line(&r.output)))
-        },
-        |fp| display_path(fp, cwd, user_home),
-    );
+    let mut summary = if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Todo))
+        && let Some(list) = todos.as_ref()
+    {
+        todo_summary(list)
+    } else {
+        file_path.map_or_else(
+            || tool_step_summary(name, args, argument.as_deref(), result),
+            |fp| display_path(fp, cwd, user_home),
+        )
+    };
     if spec.is_some_and(|s| s.openable_file)
         && let Some(range) = read_line_range_suffix(args, shown)
     {
@@ -174,6 +174,8 @@ pub(super) fn tool_card_view<S: 'static>(
         time_sec,
         ctx.reduced_motion,
     );
+    let is_diff =
+        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && status == ToolStatus::Completed;
     let mut toggle = row()
         .key(format!("tool-toggle-{item_key}"))
         .w_fit()
@@ -209,6 +211,12 @@ pub(super) fn tool_card_view<S: 'static>(
             inline_diff
                 .and_then(|d| diff_counts(d.added, d.deleted, false, tokens).map(|c| c.shrink_by(0.0))),
         )
+        .children(
+            duration
+                .as_deref()
+                .filter(|_| expanded && !is_bash && !is_diff)
+                .map(|dur| txt(format!("耗时 {dur}"), 11.5, 400.0, tokens.ink_faint).shrink_by(0.0)),
+        )
         .children(can_expand.then(|| {
             el().shrink_by(0.0)
                 .opacity(if hovered {
@@ -234,8 +242,6 @@ pub(super) fn tool_card_view<S: 'static>(
         return col().key(item_key.to_owned()).w_full().min_w(0.0).child(toggle);
     }
 
-    let is_diff =
-        spec.is_some_and(|s| s.diff_output) && file_path.is_some() && status == ToolStatus::Completed;
     let body_el = if expanded {
         let images = result.map(|r| r.images.as_slice()).filter(|i| !i.is_empty());
         let mut body = col()
@@ -246,20 +252,13 @@ pub(super) fn tool_card_view<S: 'static>(
             .fill(tokens.card)
             .border(0.75, tokens.line_strong)
             .clip_rounded(RADIUS_LG);
-        if let Some(dur) = duration.as_deref().filter(|_| !is_bash && !is_diff) {
-            body = body.child(row().w_full().px(14.0).pt(6.0).child(el().grow(1.0)).child(txt(
-                format!("耗时 {dur}"),
-                11.5,
-                400.0,
-                tokens.ink_faint,
-            )));
-        }
         let output_el = render_tool_output(
             item_key,
             spec,
             status,
             args,
             shown,
+            todos.as_deref(),
             file_path,
             is_bash.then_some(argument.as_deref()).flatten(),
             duration.as_deref(),
@@ -310,6 +309,7 @@ pub(super) fn render_tool_output<S: 'static>(
     status: ToolStatus,
     args: &Value,
     result: Option<&ToolResult>,
+    todos: Option<&[protocol::TodoItem]>,
     file_path: Option<&str>,
     command: Option<&str>,
     duration: Option<&str>,
@@ -326,9 +326,9 @@ pub(super) fn render_tool_output<S: 'static>(
     }
     if spec.is_some_and(|s| s.special_output == Some(SpecialToolOutput::Todo))
         && status != ToolStatus::Failed
-        && let Some(todos) = parse_todos(args)
+        && let Some(todos) = todos
     {
-        return todo_list_view(&todos, tokens);
+        return todo_list_view(todos, tokens);
     }
     let raw_output = result.map_or("", |r| r.output.as_str());
     if let Some(cmd) = command {
@@ -493,7 +493,7 @@ pub(super) fn attached_images_view<S: 'static>(
     images: &[ImageAttachment],
     session_id: &str,
     slot_prefix: &str,
-    decoded: &BTreeMap<(String, String), Pixels>,
+    decoded: Option<&BTreeMap<(String, String), Pixels>>,
     tokens: &ThemeTokens,
     cb: &ConvCb<S>,
 ) -> El {
@@ -515,7 +515,7 @@ pub(super) fn attached_images_view<S: 'static>(
             .clip_rounded(14.0)
             .fill(tokens.card)
             .border(0.75, tokens.line_strong);
-        let card = if let Some(px) = decoded.get(&key) {
+        let card = if let Some(px) = decoded.and_then(|map| map.get(&key)) {
             box_el.pixels_fit(px, SurfaceFit::Fit)
         } else {
             box_el
@@ -526,6 +526,10 @@ pub(super) fn attached_images_view<S: 'static>(
                 .child(txt(&img.name, 11.5, 400.0, tokens.ink_faint).truncate())
                 .child(txt(format!("{}×{}", img.width, img.height), 10.5, 400.0, tokens.ink_faint))
         };
+        if decoded.is_none() {
+            strip = strip.child(card);
+            continue;
+        }
         let (sid_open, img_open, cb_open) = (session_id.to_owned(), img.clone(), std::rc::Rc::clone(cb));
         let (sid_vis, iid_vis, slot_vis, cb_vis) =
             (session_id.to_owned(), img.id.clone(), slot_key, std::rc::Rc::clone(cb));

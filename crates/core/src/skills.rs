@@ -19,25 +19,6 @@ pub fn skill_catalog_budget_tokens(context_window: Option<u64>) -> u64 {
     })
 }
 
-pub fn parse_injected_skill_meta(text: &str) -> Option<(&str, Option<&str>)> {
-    let rest = text.trim_start().strip_prefix("<skill>\n")?;
-    let mut lines = rest.lines();
-    let name = lines.next()?.trim_end_matches('\r').strip_prefix("Name: ")?.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let path = lines
-        .next()
-        .and_then(|line| line.trim_end_matches('\r').strip_prefix("Path: "))
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    Some((name, path))
-}
-
-pub fn parse_injected_skill_name(text: &str) -> Option<&str> {
-    parse_injected_skill_meta(text).map(|(name, _)| name)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,

@@ -2,49 +2,8 @@ use protocol::{BackgroundTaskState, HistoryItem, ToolResult, ToolStatus, TurnSta
 use serde_json::Value;
 
 use crate::state::copy::{COMPACTION_RUNNING, COMPACTION_UNFINISHED, SESSION_FAILED_LABEL};
-use crate::state::timeline::{ActivityRow, ActivityRowItem, TerminalStatus};
+use crate::state::timeline::{ActivityRow, ActivityRowItem};
 use crate::state::tool_catalog::{ToolActivityCategory, get_tool_spec, tool_tracks_live_tasks};
-
-pub fn plain_command_output(raw: &str) -> String {
-    if !raw.contains('\x1b') {
-        return raw.to_owned();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
-        }
-    }
-    out
-}
 
 pub struct ToolDisplayView {
     pub status: ToolStatus,
@@ -115,7 +74,7 @@ pub fn tool_display(
     ToolDisplayView {
         status: live_status,
         result: Some(ToolResult {
-            output: plain_command_output(&output),
+            output,
             background_task_id: None,
             images: Vec::new(),
             read_source: None,
@@ -173,21 +132,13 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
     let mut has_running = false;
     let mut has_typing = false;
     let mut turn_failed = false;
-    let mut has_interrupted = false;
+    let mut interrupted = None;
     let mut has_completed = false;
-    let mut terminal_text: Option<&str> = None;
 
     for row in rows {
         match &row.item {
             ActivityRowItem::Typing(_) => has_typing = true,
-            ActivityRowItem::Terminal { status, text, .. } => {
-                if *status == TerminalStatus::Failed {
-                    turn_failed = true;
-                } else {
-                    has_interrupted = true;
-                    terminal_text = Some(text.as_str());
-                }
-            }
+            ActivityRowItem::Failure(_) => turn_failed = true,
             ActivityRowItem::History(history_item) => {
                 step_count += 1;
                 match history_status(history_item, tasks) {
@@ -204,7 +155,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
                             turn_failed = true;
                         }
                     }
-                    ToolStatus::Interrupted => has_interrupted = true,
+                    ToolStatus::Interrupted => interrupted = Some(history_item.as_ref()),
                     ToolStatus::Completed => {
                         has_completed = true;
                         match history_item.as_ref() {
@@ -230,7 +181,7 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
         ToolStatus::Running
     } else if turn_failed || (has_failed_tool && completed.is_empty()) {
         ToolStatus::Failed
-    } else if terminal_text.is_some() || has_interrupted {
+    } else if interrupted.is_some() {
         ToolStatus::Interrupted
     } else if has_completed {
         ToolStatus::Completed
@@ -238,10 +189,6 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
         ToolStatus::Pending
     };
 
-    let first_history = rows.first().and_then(|r| match &r.item {
-        ActivityRowItem::History(h) => Some(h.as_ref()),
-        _ => None,
-    });
     let mut icon = ActivityIconKind::Steps;
     let label = if has_running {
         if running_is_thinking {
@@ -260,28 +207,10 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
         }
     } else if status == ToolStatus::Failed {
         SESSION_FAILED_LABEL.to_owned()
-    } else if status == ToolStatus::Interrupted {
-        if let Some(text) = terminal_text {
-            text.to_owned()
-        } else if !multi && matches!(first_history, Some(HistoryItem::Thinking { .. })) {
-            icon = ActivityIconKind::Thinking;
-            "已思考".to_owned()
-        } else if !multi && matches!(first_history, Some(HistoryItem::CompactionResult { .. })) {
-            COMPACTION_UNFINISHED.to_owned()
-        } else {
-            let (lbl, ic) = summarize_completed_actions(&completed, thinking, step_count);
-            icon = ic;
-            lbl
-        }
-    } else if status == ToolStatus::Completed {
-        if !multi && matches!(first_history, Some(HistoryItem::Thinking { .. })) {
-            icon = ActivityIconKind::Thinking;
-            "已思考".to_owned()
-        } else {
-            let (lbl, ic) = summarize_completed_actions(&completed, thinking, step_count);
-            icon = ic;
-            lbl
-        }
+    } else if matches!(status, ToolStatus::Completed | ToolStatus::Interrupted) {
+        let (label, kind) = summarize_actions(&completed, thinking, step_count, interrupted);
+        icon = kind;
+        label
     } else {
         "等待执行".to_owned()
     };
@@ -289,10 +218,11 @@ pub fn summarize_activity(rows: &[ActivityRow], tasks: &[VisibleBackgroundTask])
     ActivitySummary { status, label, step_count, icon }
 }
 
-fn summarize_completed_actions(
+fn summarize_actions(
     completed: &[ToolActivityCategory],
     thinking: usize,
     step_count: usize,
+    interrupted: Option<&HistoryItem>,
 ) -> (String, ActivityIconKind) {
     let rules = [
         (ToolActivityCategory::Ask, "已询问问题", "已询问问题", ActivityIconKind::Question),
@@ -315,6 +245,21 @@ fn summarize_completed_actions(
     }
     if !parts.is_empty() {
         return (parts.get(..parts.len().min(3)).unwrap_or(&[]).join("、"), icon);
+    }
+    if let Some(item) = interrupted {
+        match item {
+            HistoryItem::Tool { name, .. } => {
+                let spec = get_tool_spec(name);
+                let title = spec.and_then(|s| s.title).unwrap_or(name);
+                let icon = rules
+                    .iter()
+                    .find(|r| Some(r.0) == spec.map(|s| s.activity_category))
+                    .map_or(ActivityIconKind::Steps, |r| r.3);
+                return (title.to_owned(), icon);
+            }
+            HistoryItem::CompactionResult { .. } => return (COMPACTION_UNFINISHED.to_owned(), icon),
+            _ => return ("思考".to_owned(), ActivityIconKind::Thinking),
+        }
     }
     if thinking > 0 && step_count == thinking {
         return ("已思考".to_owned(), ActivityIconKind::Thinking);

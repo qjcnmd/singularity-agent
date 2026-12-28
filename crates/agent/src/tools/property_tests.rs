@@ -207,6 +207,29 @@ async fn write_and_tool_validation_contracts() {
     let edit_conflict = edit_execute(stale_edit, tmp.0.clone(), Arc::clone(&reads), sig.clone()).await;
     assert!(edit_conflict.is_error() && edit_conflict.content().contains("changed on disk"));
 
+    let shared = tmp.0.join("shared.txt");
+    std::fs::write(&shared, format!("alpha\n{}omega\n", "a filler line\n".repeat(70_000))).unwrap();
+    let change = |word: &str| {
+        let tracker = Arc::new(FileReadTracker::default());
+        let args = serde_json::from_value(json!({"path": "shared.txt", "limit": 2})).unwrap();
+        assert!(!read::execute(&args, &tmp.0, &tracker, super::OutputBudget::Model, &sig).is_error());
+        let edit = serde_json::from_value(json!({
+            "path": "shared.txt", "old_text": word, "new_text": word.to_uppercase()
+        }))
+        .unwrap();
+        edit_execute(edit, tmp.0.clone(), tracker, sig.clone())
+    };
+    let (first, last) = tokio::join!(change("alpha"), change("omega"));
+    let disk = std::fs::read_to_string(&shared).unwrap();
+    assert!(!first.is_error() || !last.is_error());
+    for (result, applied) in [
+        (first, disk.starts_with("ALPHA")),
+        (last, disk.ends_with("OMEGA\n")),
+    ] {
+        assert_eq!(applied, !result.is_error(), "{}", result.content());
+        assert!(applied || result.content().contains("changed on disk"));
+    }
+
     let mut todo_reg = registry();
     todo_reg.enable_static(BuiltinToolName::Todo);
     assert!(

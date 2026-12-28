@@ -32,3 +32,7 @@ pub(crate) use registry::{
 pub(crate) use registry::{
     COMMAND_MAX_BYTES, COMMAND_MAX_LINES, SANDBOX_INNER_MAX_BYTES, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool,
 };
+
+pub(crate) fn bound_agent_result(text: &str, directory: &std::path::Path) -> String {
+    output::format_head_tail_bounded(text, directory).content
+}

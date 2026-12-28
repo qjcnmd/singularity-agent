@@ -5,32 +5,28 @@ use protocol::{AppBootstrap, RpcError, ThreadSummary, Workspace};
 use super::{AppServer, blocking, storage_error};
 use crate::runtime::Conversation;
 
-enum DraftLoadMode {
-    None,
-    All,
-    ActiveOnly,
+pub(super) enum SnapshotKind {
+    Update,
+    Desktop,
+    Full,
 }
 
 impl AppServer {
     pub async fn bootstrap(&self) -> Result<AppBootstrap, RpcError> {
-        self.reset_focus();
-        let app = self.clone_handle();
-        self.request(move |actor, reply| {
-            let sessions = actor.sessions();
-            actor.publish(async move {
-                let _ = reply.send(app.bootstrap_snapshot(sessions, true).await);
-            });
-        })
-        .await
+        self.request_bootstrap(SnapshotKind::Full).await
     }
 
-    pub async fn bootstrap_desktop(&self) -> Result<(AppBootstrap, Vec<String>), RpcError> {
+    pub async fn bootstrap_desktop(&self) -> Result<AppBootstrap, RpcError> {
+        self.request_bootstrap(SnapshotKind::Desktop).await
+    }
+
+    async fn request_bootstrap(&self, kind: SnapshotKind) -> Result<AppBootstrap, RpcError> {
         self.reset_focus();
         let app = self.clone_handle();
         self.request(move |actor, reply| {
             let sessions = actor.sessions();
             actor.publish(async move {
-                let _ = reply.send(app.bootstrap_snapshot_inner(sessions, DraftLoadMode::ActiveOnly).await);
+                let _ = reply.send(app.bootstrap_snapshot(sessions, kind).await);
             });
         })
         .await
@@ -39,24 +35,10 @@ impl AppServer {
     pub(super) async fn bootstrap_snapshot(
         &self,
         sessions: Vec<Arc<Conversation>>,
-        include_preferences: bool,
+        kind: SnapshotKind,
     ) -> Result<AppBootstrap, RpcError> {
-        let mode = if include_preferences {
-            DraftLoadMode::All
-        } else {
-            DraftLoadMode::None
-        };
-        let (snapshot, _) = self.bootstrap_snapshot_inner(sessions, mode).await?;
-        Ok(snapshot)
-    }
-
-    async fn bootstrap_snapshot_inner(
-        &self,
-        sessions: Vec<Arc<Conversation>>,
-        mode: DraftLoadMode,
-    ) -> Result<(AppBootstrap, Vec<String>), RpcError> {
         let app = self.clone_handle();
-        let (mut snapshot, draft_keys) = blocking(move || {
+        let mut snapshot = blocking(move || {
             let revision = app.revision();
             let model_catalog = app.inner.models.redacted_catalog();
             let workspaces = app.inner.store.list_workspaces().map_err(storage_error)?;
@@ -77,51 +59,19 @@ impl AppServer {
                 sessions_by_workspace,
                 model_catalog,
             };
-            let mut draft_keys = Vec::new();
-            match mode {
-                DraftLoadMode::None => {}
-                DraftLoadMode::All => {
-                    snapshot.drafts = Some(app.inner.store.list_drafts().unwrap_or_else(|error| {
-                        tracing::warn!(%error, "failed to read drafts");
-                        BTreeMap::new()
-                    }));
-                    snapshot.ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
-                        tracing::warn!(%error, "failed to read preferences");
-                        None
-                    });
-                }
-                DraftLoadMode::ActiveOnly => {
-                    let ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
-                        tracing::warn!(%error, "failed to read preferences");
-                        None
-                    });
-                    draft_keys = app.inner.store.list_draft_keys().unwrap_or_else(|error| {
-                        tracing::warn!(%error, "failed to read draft keys");
-                        Vec::new()
-                    });
-                    let active_draft_key = ui_prefs
-                        .as_ref()
-                        .and_then(|v| v.get("selectedSessionId"))
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("new-task");
-                    let mut drafts = BTreeMap::new();
-                    if draft_keys.iter().any(|k| k == active_draft_key) {
-                        match app.inner.store.read_draft(active_draft_key) {
-                            Ok(Some(value)) => {
-                                drafts.insert(active_draft_key.to_owned(), value);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, key = active_draft_key, "failed to read active draft");
-                            }
-                        }
-                    }
-                    snapshot.drafts = Some(drafts);
-                    snapshot.ui_prefs = ui_prefs;
-                }
+            if matches!(kind, SnapshotKind::Full) {
+                snapshot.drafts = Some(app.inner.store.list_drafts().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "failed to read drafts");
+                    BTreeMap::new()
+                }));
             }
-            Ok::<_, RpcError>((snapshot, draft_keys))
+            if !matches!(kind, SnapshotKind::Update) {
+                snapshot.ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "failed to read preferences");
+                    None
+                });
+            }
+            Ok::<_, RpcError>(snapshot)
         })
         .await?;
         for session in sessions {
@@ -129,7 +79,7 @@ impl AppServer {
                 snapshot.session_states.insert(session.thread_id.clone(), status);
             }
         }
-        Ok((snapshot, draft_keys))
+        Ok(snapshot)
     }
 
     pub async fn add_workspace(&self, root: String) -> Result<Workspace, RpcError> {
@@ -193,24 +143,55 @@ impl AppServer {
         workspace_root: String,
     ) -> Result<Vec<protocol::ContextModule>, RpcError> {
         let app = self.clone_handle();
-        let (root, instructions, skills, web) = blocking(move || {
+        let (root, instructions, skills, web, catalog) = blocking(move || {
             let root = app.workspace(&workspace_root)?.root;
             let cwd = Path::new(&root);
             let instructions =
                 app_core::load_agent_instructions(cwd, &app.inner.home).map_err(RpcError::new)?;
             let skills = app_core::skills::SkillCatalog::discover(cwd, &app.inner.home);
             let web = app.inner.models.web_search_access().map(Arc::new);
-            Ok::<_, RpcError>((root, instructions, skills, web))
+            let catalog = app.inner.models.redacted_catalog();
+            Ok::<_, RpcError>((root, instructions, skills, web, catalog))
         })
         .await?;
         let servers = self.inner.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
+        let parent = catalog.default_selection.clone().or_else(|| {
+            catalog.providers.first().and_then(|provider| {
+                provider.models.first().map(|model| protocol::ModelSelection {
+                    provider: provider.provider_id.clone(),
+                    model: model.model_id.clone(),
+                    reasoning: None,
+                })
+            })
+        });
+        let parent = parent.unwrap_or(protocol::ModelSelection {
+            provider: String::new(),
+            model: String::new(),
+            reasoning: None,
+        });
+        let server_ids = servers.iter().map(|state| state.server.server_id.clone()).collect();
+        let home = self.inner.home.clone();
+        let models = Arc::clone(&self.inner.models);
+        let interactive_ui = self.inner.interactive_ui;
+        let policy = blocking(move || {
+            agent::agent::subagent_config::SubagentConfig::open(&home).load_delegation(
+                &parent,
+                &[],
+                &models,
+                server_ids,
+                interactive_ui,
+            )
+        })
+        .await
+        .map(Arc::new);
         Ok(agent::agent::modules::preview(
             &root,
             instructions,
             skills,
             servers,
             web,
-            self.inner.interactive_ui,
+            interactive_ui,
+            agent::agent::modules::SubagentInput::Root { policy, active_agents: Vec::new() },
         ))
     }
 

@@ -302,7 +302,7 @@ pub fn accept_session_start(state: &mut SyncState, started: SessionStartResult) 
 pub fn accept_session_read(state: &mut SyncState, source: SessionReadResult) -> bool {
     let id = source.history.summary.thread_id.clone();
     let prev_rev = state.live_sessions.get(&id).map_or(0, |l| l.revision);
-    if state.session.is_some() && source.revision < prev_rev {
+    if source.revision < prev_rev {
         return false;
     }
     accept_summary(state, source.history.summary.clone(), source.revision);
@@ -386,6 +386,33 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                         outcome.timeline_dirty = true;
                     }
                 }
+            }
+        }
+        StreamEvent::SubagentsUpdated { session_id, phase, subagents } => {
+            let prev = state.live_sessions.get(&session_id).map(|l| l.phase);
+            let Some((_, selected)) = advance_session(state, &session_id, frame.revision, phase) else {
+                return outcome;
+            };
+            outcome.live_phase_change = Some((session_id, prev, phase));
+            if let Some(view) = selected {
+                if let Some(detail) = &mut view.subagent_detail {
+                    let same = |s: &&protocol::VisibleSubagent| s.agent_id == detail.agent_id;
+                    match subagents.iter().find(same) {
+                        None => view.subagent_detail = None,
+                        Some(next)
+                            if view
+                                .subagents
+                                .iter()
+                                .find(same)
+                                .is_none_or(|prev| prev.state != next.state)
+                                || detail.history.as_ref().is_some_and(Result::is_err) =>
+                        {
+                            detail.seq = None;
+                        }
+                        _ => {}
+                    }
+                }
+                view.subagents = subagents;
             }
         }
         StreamEvent::BackgroundTaskUpdated { session_id, payload } => {

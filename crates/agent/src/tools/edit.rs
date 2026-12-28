@@ -1,16 +1,12 @@
 use std::collections::HashSet;
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::file_ops::{
-    FileReadTracker, FileTrackStatus, format_diff_result, normalize_crlf, read_opened_text_file,
-    resolve_tool_path,
-};
+use super::file_ops::{FileChange, FileReadTracker, normalize_crlf};
 use super::registry::{ABORTED_MESSAGE, ToolExecution, error_result};
 use protocol::BuiltinToolName;
 
@@ -119,46 +115,7 @@ pub(crate) async fn execute(
     if args.edits.is_empty() {
         return error_result("edits must contain at least one replacement");
     }
-    let target = resolve_tool_path(&cwd, &args.path);
-    tokio::task::spawn_blocking(move || {
-        execute_locked(&args, &target, &file_reads, &signal).unwrap_or_else(error_result)
-    })
-    .await
-    .expect("tool worker completes while the runtime is running")
-}
-
-fn execute_locked(
-    args: &EditArgs,
-    raw_target: &Path,
-    file_reads: &FileReadTracker,
-    signal: &CancellationToken,
-) -> Result<ToolExecution, String> {
-    if signal.is_cancelled() {
-        return Err(ABORTED_MESSAGE.into());
-    }
-    let target = raw_target
-        .canonicalize()
-        .map_err(|error| format!("Could not edit {}: {error}", args.path))?;
-    let key = app_core::workspace_key(&target);
-    let file = File::open(&target).map_err(|error| format!("Could not read {}: {error}", args.path))?;
-    let metadata = file.metadata().map_err(|error| format!("Could not inspect {}: {error}", args.path))?;
-    if file_reads.check_status(&key, &metadata) == FileTrackStatus::ChangedOnDisk {
-        return Err(format!(
-            "Cannot edit {}: file changed on disk since last read; read it again.",
-            args.path
-        ));
-    }
-    let content = read_opened_text_file(file, &args.path)?;
-    let (view, updated, used_fuzzy) = apply_edits(&content, &args.path, &args.edits)?;
-    if signal.is_cancelled() {
-        return Err(ABORTED_MESSAGE.into());
-    }
-    app_core::write_bytes_atomic(&target, updated.as_bytes())
-        .map_err(|error| format!("Could not write {}: {error}", args.path))?;
-    if let Ok(updated_meta) = std::fs::metadata(&target) {
-        file_reads.record_metadata(key, &updated_meta);
-    }
-    Ok(format_diff_result("Edited", &args.path, &view, &updated, used_fuzzy))
+    FileChange::Edit(args.edits).execute(cwd, args.path, file_reads, signal).await
 }
 
 fn push_replacement(
@@ -195,7 +152,7 @@ fn push_replacement(
     }
 }
 
-fn apply_edits<'a>(
+pub(super) fn apply_edits<'a>(
     content: &'a str,
     display_path: &str,
     edits: &[Replacement],

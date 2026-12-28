@@ -4,15 +4,15 @@ use std::rc::Rc;
 use rune::{Color, Cursor, El, Gradient, TextEdit, TextStyle, Tx, col, el, row, text};
 
 use crate::icons;
-use crate::state::activity::{ActivityIconKind, plain_command_output};
+use crate::state::activity::ActivityIconKind;
 use crate::state::timeline::TurnFileEdit;
-use crate::state::todos::{TodoItem, TodoStatus};
 use crate::state::tool_catalog::ToolIconKind;
 use crate::state::workspace::{normalize_path, split_path_name_dir, workspace_relative_path};
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_PILL, RADIUS_SM, ThemeTokens};
 use crate::ui::activity_icons::{ActivityIcon, render_activity_icon};
 pub(super) use crate::ui::primitives::txt;
 use crate::ui::primitives::{diff_counts_row, rotating_chevron};
+use protocol::{TodoItem, TodoStatus};
 
 pub(super) type StrCb<S> = Rc<dyn Fn(&mut S, String)>;
 pub(super) type OptStrCb<S> = Rc<dyn Fn(&mut S, Option<String>)>;
@@ -315,6 +315,7 @@ pub(super) fn tool_step_icon(
         Some(ToolIconKind::Search) => ActivityIcon::LocalSearch,
         Some(ToolIconKind::Web) => ActivityIcon::WebSearch,
         Some(ToolIconKind::Skill) => ActivityIcon::ReadSkill,
+        Some(ToolIconKind::Subagent) => ActivityIcon::Subagent,
         Some(ToolIconKind::Todo) => ActivityIcon::Todo,
         Some(ToolIconKind::Mcp) => ActivityIcon::Mcp,
         Some(ToolIconKind::Question) => ActivityIcon::AskUser,
@@ -324,6 +325,15 @@ pub(super) fn tool_step_icon(
 }
 
 pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_motion: bool) -> El {
+    row()
+        .w_full()
+        .h(28.0)
+        .px(6.0)
+        .center_y()
+        .child(typing_dots(tokens, time_sec, reduced_motion))
+}
+
+pub(super) fn typing_dots(tokens: &ThemeTokens, time_sec: f32, reduced_motion: bool) -> El {
     let dot = |delay: f32| {
         let (opacity, scale) = if reduced_motion {
             (0.55, 1.0)
@@ -336,7 +346,7 @@ pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_moti
             .scale(scale)
             .opacity(opacity)
     };
-    let dots = row()
+    row()
         .key("typing-indicator")
         .role("status")
         .label("正在等待回复")
@@ -346,8 +356,7 @@ pub(super) fn typing_indicator(tokens: &ThemeTokens, time_sec: f32, reduced_moti
         .center_y()
         .child(dot(0.0))
         .child(dot(0.18))
-        .child(dot(0.36));
-    row().w_full().h(28.0).px(6.0).center_y().child(dots)
+        .child(dot(0.36))
 }
 
 pub(super) fn copy_button<S: 'static>(
@@ -394,7 +403,7 @@ pub(super) fn command_output_view<S: 'static>(
     tokens: &ThemeTokens,
     on_copied: &StrCb<S>,
 ) -> El {
-    let plain = plain_command_output(output);
+    let plain = output;
     let payload = if plain.is_empty() {
         command.to_owned()
     } else {
