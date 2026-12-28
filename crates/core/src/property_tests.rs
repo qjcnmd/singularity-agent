@@ -77,6 +77,9 @@ fn skill_catalog_discover_isolates_temp_home_and_preserves_precedence() {
         rules.iter().map(|rule| (rule.content.as_str(), rule.global)).collect::<Vec<_>>(),
         [("global", true), ("project", false), ("local", false)]
     );
+    let nested_home = crate::load_agent_instructions_selected(&task, &ws, false, true)
+        .expect("the global directory is excluded even when nested in the project");
+    assert_eq!(nested_home, rules[2..]);
 
     // The first 4 KiB end in "---", but the metadata key continues on the same line.
     let header = "---\nname: home-only\ndescription: From isolated home\n#";
@@ -199,5 +202,7 @@ proptest! {
             prop_assert_eq!(prefix, text.as_str());
             prop_assert_eq!(suffix, text.as_str());
         }
+        prop_assert_eq!(take_prefix_for_tokens(&text, u64::MAX), text.as_str());
+        prop_assert_eq!(take_suffix_for_tokens(&text, u64::MAX), text.as_str());
     }
 }
