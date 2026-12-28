@@ -236,12 +236,18 @@ impl RegistryActor {
         }
     }
 
-    pub(super) fn publish(&self, future: impl Future<Output = ()> + Send + 'static) {
-        let _ = self.publisher.send(Box::pin(future));
+    pub(super) fn publish<T: Send + 'static>(
+        &self,
+        reply: Reply<T>,
+        work: impl Future<Output = Result<T, RpcError>> + Send + 'static,
+    ) {
+        let _ = self.publisher.send(Box::pin(async move {
+            let _ = reply.send(work.await);
+        }));
     }
 
-    pub(super) fn sessions(&self) -> Vec<Arc<Conversation>> {
-        self.slots.values().filter_map(SessionSlot::session).cloned().collect()
+    pub(super) fn sessions(&self) -> impl Iterator<Item = &Arc<Conversation>> {
+        self.slots.values().filter_map(SessionSlot::session)
     }
 
     fn oldest_evictable(&self, exclude_session: Option<&str>) -> Option<String> {
@@ -291,7 +297,7 @@ impl RegistryActor {
     fn trim_cache(&mut self, protected: Option<&str>, over_budget: impl Fn(usize, usize) -> bool) {
         let mut count = 0;
         let mut bytes = 0_usize;
-        for session in self.slots.values().filter_map(SessionSlot::session) {
+        for session in self.sessions() {
             count += 1;
             bytes = bytes.saturating_add(session.retained_bytes());
         }
@@ -636,10 +642,10 @@ impl RegistryActor {
             return;
         }
         let app = Arc::clone(&self.services);
-        let sessions = self.sessions();
-        self.publish(async move {
+        let sessions = self.sessions().cloned().collect();
+        self.publish(reply, async move {
             app.publish_app_snapshot(sessions).await;
-            let _ = reply.send(Ok(value));
+            Ok(value)
         });
     }
 }

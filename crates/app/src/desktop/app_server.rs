@@ -26,6 +26,12 @@ enum WorkspaceAccess {
     AllowDetached,
 }
 
+#[derive(Clone, Copy)]
+enum CatalogChange {
+    Providers,
+    WebSearch,
+}
+
 pub struct AppServer {
     services: Arc<AppServices>,
     registry: mpsc::UnboundedSender<Command>,
@@ -83,23 +89,6 @@ impl AppServer {
         blocking(move || app.scope_directory(workspace.as_deref())).await
     }
 
-    async fn mcp_mutate<T, F>(
-        &self,
-        workspace_root: Option<String>,
-        invalidate_on_error: bool,
-        op: impl FnOnce(Arc<mcp::McpManager>, PathBuf) -> F,
-    ) -> Result<T, RpcError>
-    where
-        F: std::future::Future<Output = Result<T, mcp::McpError>>,
-    {
-        let cwd = self.mcp_directory(workspace_root).await?;
-        let result = op(Arc::clone(&self.services.mcp), cwd).await.map_err(RpcError::new);
-        if result.is_ok() || invalidate_on_error {
-            self.invalidate_session_prefixes(None).await?;
-        }
-        result
-    }
-
     pub async fn mcp_list(
         &self,
         workspace_root: Option<String>,
@@ -113,8 +102,10 @@ impl AppServer {
         workspace_root: Option<String>,
         server: protocol::McpServerInput,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
-        self.mcp_mutate(workspace_root, false, |mcp, cwd| async move { mcp.save(server, &cwd).await })
-            .await
+        let cwd = self.mcp_directory(workspace_root).await?;
+        let servers = self.services.mcp.save(server, &cwd).await.map_err(RpcError::new)?;
+        self.invalidate_session_prefixes(None).await?;
+        Ok(servers)
     }
 
     pub async fn mcp_remove(
@@ -122,8 +113,10 @@ impl AppServer {
         workspace_root: Option<String>,
         server_id: &str,
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
-        self.mcp_mutate(workspace_root, false, |mcp, cwd| async move { mcp.remove(server_id, &cwd).await })
-            .await
+        let cwd = self.mcp_directory(workspace_root).await?;
+        let servers = self.services.mcp.remove(server_id, &cwd).await.map_err(RpcError::new)?;
+        self.invalidate_session_prefixes(None).await?;
+        Ok(servers)
     }
 
     pub async fn mcp_reconnect(
@@ -131,17 +124,18 @@ impl AppServer {
         workspace_root: Option<String>,
         server_id: &str,
     ) -> Result<protocol::McpServerState, RpcError> {
-        let shutdown = &self.shutdown;
-        self.mcp_mutate(workspace_root, true, |mcp, cwd| async move {
-            mcp.reconnect(server_id, &cwd, shutdown).await
-        })
-        .await
+        let cwd = self.mcp_directory(workspace_root).await?;
+        let result = self.services.mcp.reconnect(server_id, &cwd, &self.shutdown).await;
+        // A failed reconnect may already have retired the old tool set.
+        self.invalidate_session_prefixes(None).await?;
+        result.map_err(RpcError::new)
     }
 
     async fn invalidate_session_prefixes(
         &self,
-        catalog: Option<Arc<protocol::RedactedModelCatalog>>,
+        catalog: Option<&protocol::RedactedModelCatalog>,
     ) -> Result<(), RpcError> {
+        let catalog = catalog.cloned().map(Arc::new);
         self.services.config_epoch.bump();
         self.request(move |actor, reply| {
             for conversation in actor.sessions() {
@@ -150,18 +144,6 @@ impl AppServer {
             let _ = reply.send(Ok(()));
         })
         .await
-    }
-
-    pub async fn save_provider(
-        &self,
-        provider: ProviderConfigurationInput,
-        api_key: Option<String>,
-    ) -> Result<protocol::ModelCatalogResult, RpcError> {
-        let result = self
-            .update_models(move |models| models.save_provider(provider, api_key.as_deref()))
-            .await?;
-        self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
-        Ok(result)
     }
 
     pub async fn subagent_settings(
@@ -183,13 +165,16 @@ impl AppServer {
     }
 
     pub async fn read_models(&self) -> Result<protocol::ModelCatalogResult, RpcError> {
-        let models = Arc::clone(&self.services.models);
-        let hub = Arc::clone(&self.services.hub);
-        self.request(move |actor, reply| {
-            actor.publish(async move {
-                let catalog = blocking(move || models.redacted_catalog()).await;
-                let _ = reply.send(Ok(protocol::ModelCatalogResult { catalog, revision: hub.revision() }));
-            });
+        self.catalog(None, |models| Ok(models.redacted_catalog())).await
+    }
+
+    pub async fn save_provider(
+        &self,
+        provider: ProviderConfigurationInput,
+        api_key: Option<String>,
+    ) -> Result<protocol::ModelCatalogResult, RpcError> {
+        self.catalog(Some(CatalogChange::Providers), move |models| {
+            models.save_provider(provider, api_key.as_deref())
         })
         .await
     }
@@ -198,9 +183,8 @@ impl AppServer {
         &self,
         provider_id: String,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
-        let result = self.update_models(move |models| models.remove_provider(&provider_id)).await?;
-        self.invalidate_session_prefixes(Some(Arc::new(result.catalog.clone()))).await?;
-        Ok(result)
+        self.catalog(Some(CatalogChange::Providers), move |models| models.remove_provider(&provider_id))
+            .await
     }
 
     pub async fn save_web_search(
@@ -208,31 +192,42 @@ impl AppServer {
         base_url: String,
         api_key: Option<String>,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
-        let result = self
-            .update_models(move |models| models.save_web_search(&base_url, api_key.as_deref()))
-            .await?;
-        self.invalidate_session_prefixes(None).await?;
-        Ok(result)
+        self.catalog(Some(CatalogChange::WebSearch), move |models| {
+            models.save_web_search(&base_url, api_key.as_deref())
+        })
+        .await
     }
 
-    async fn update_models(
+    async fn catalog(
         &self,
-        update: impl FnOnce(&ModelConfigManager) -> Result<protocol::RedactedModelCatalog, ProviderError>
+        change: Option<CatalogChange>,
+        operation: impl FnOnce(&ModelConfigManager) -> Result<protocol::RedactedModelCatalog, ProviderError>
         + Send
         + 'static,
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
         let models = Arc::clone(&self.services.models);
         let hub = Arc::clone(&self.services.hub);
-        self.request(move |actor, reply| {
-            actor.publish(async move {
-                let result = blocking(move || update(&models))
-                    .await
-                    .map(|catalog| protocol::ModelCatalogResult { catalog, revision: hub.next_revision() })
-                    .map_err(RpcError::new);
-                let _ = reply.send(result);
-            });
-        })
-        .await
+        let result = self
+            .request(move |actor, reply| {
+                actor.publish(reply, async move {
+                    let catalog = blocking(move || operation(&models)).await.map_err(RpcError::new)?;
+                    let revision = if change.is_some() {
+                        hub.next_revision()
+                    } else {
+                        hub.revision()
+                    };
+                    Ok(protocol::ModelCatalogResult { catalog, revision })
+                });
+            })
+            .await?;
+        if let Some(change) = change {
+            let catalog = match change {
+                CatalogChange::Providers => Some(&result.catalog),
+                CatalogChange::WebSearch => None,
+            };
+            self.invalidate_session_prefixes(catalog).await?;
+        }
+        Ok(result)
     }
 
     pub async fn discover_models(

@@ -28,10 +28,8 @@ impl AppServer {
         self.services.hub.reset_focus();
         let app = Arc::clone(&self.services);
         self.request(move |actor, reply| {
-            let sessions = actor.sessions();
-            actor.publish(async move {
-                let _ = reply.send(app.bootstrap_snapshot(sessions, kind).await);
-            });
+            let sessions = actor.sessions().cloned().collect();
+            actor.publish(reply, async move { app.bootstrap_snapshot(sessions, kind).await });
         })
         .await
     }
@@ -122,21 +120,7 @@ impl AppServer {
         &self,
         workspace_root: Option<String>,
     ) -> Result<protocol::TextDocument, RpcError> {
-        let app = Arc::clone(&self.services);
-        blocking(move || {
-            let dir = app.scope_directory(workspace_root.as_deref())?;
-            let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
-            let content = match std::fs::read_to_string(&path) {
-                Ok(content) => app_core::strip_utf8_bom(&content).to_owned(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(error) => return Err(RpcError::new(format!("{}: {error}", path.display()))),
-            };
-            Ok(protocol::TextDocument {
-                path: app_core::display_path(&path),
-                content,
-            })
-        })
-        .await
+        self.instructions(workspace_root, None).await
     }
 
     pub async fn save_instructions(
@@ -144,20 +128,37 @@ impl AppServer {
         workspace_root: Option<String>,
         content: String,
     ) -> Result<protocol::TextDocument, RpcError> {
+        let doc = self.instructions(workspace_root, Some(content)).await?;
+        self.invalidate_session_prefixes(None).await?;
+        Ok(doc)
+    }
+
+    async fn instructions(
+        &self,
+        workspace_root: Option<String>,
+        update: Option<String>,
+    ) -> Result<protocol::TextDocument, RpcError> {
         let app = Arc::clone(&self.services);
-        let doc = blocking(move || {
+        blocking(move || {
             let dir = app.scope_directory(workspace_root.as_deref())?;
             let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
-            app_core::write_bytes_atomic(&path, content.as_bytes())
-                .map_err(|error| RpcError::new(format!("{}: {error}", path.display())))?;
-            Ok::<_, RpcError>(protocol::TextDocument {
+            let io_error = |error| RpcError::new(format!("{}: {error}", path.display()));
+            let content = if let Some(content) = update {
+                app_core::write_bytes_atomic(&path, content.as_bytes()).map_err(io_error)?;
+                content
+            } else {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => app_core::strip_utf8_bom(&content).to_owned(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(error) => return Err(io_error(error)),
+                }
+            };
+            Ok(protocol::TextDocument {
                 path: app_core::display_path(&path),
                 content,
             })
         })
-        .await?;
-        self.invalidate_session_prefixes(None).await?;
-        Ok(doc)
+        .await
     }
 
     pub async fn read_text_file(

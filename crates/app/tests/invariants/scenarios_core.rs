@@ -673,9 +673,10 @@ async fn model_remove_provider_invariants() {
         client.rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": key })).await;
     }
     let web_cfg = json!({ "baseUrl": "https://search.example.com/v1", "apiKey": "sk-web-secret" });
-    client.rpc_ok("model.saveWebSearch", web_cfg).await;
+    let saved = client.rpc_ok("model.saveWebSearch", web_cfg).await;
 
     let before = client.rpc_ok("model.read", json!({})).await;
+    assert_eq!(before["revision"], saved["revision"], "reading the catalog preserves its revision");
     assert_eq!(provider_ids(&before), vec!["primary", "secondary"]);
     assert_eq!(
         before.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
@@ -686,6 +687,11 @@ async fn model_remove_provider_invariants() {
     assert!(!missing.is_empty(), "removing nonexistent provider must fail explicitly");
 
     let after = client.rpc_ok("model.removeProvider", json!({ "providerId": "primary" })).await;
+    assert_eq!(
+        after["revision"].as_u64(),
+        Some(before["revision"].as_u64().expect("catalog revision") + 1),
+        "only the successful removal advances the revision"
+    );
     let after_text = after.to_string();
     assert!(
         !after_text.contains("sk-primary-secret")
