@@ -128,7 +128,7 @@ pub(super) async fn run(
     let outcome = tokio::spawn(async move {
         let result = run_turn(&mut agent, &cancel, turn_id, continuing, &mut on_event).await?;
         if let RunResult::Completed(answer) = result {
-            if agent.requests.handles.bash_tasks.is_busy() || !agent.inbox.is_empty() {
+            if agent.requests.handles.bash_tasks.is_busy() || !agent.inbox().is_empty() {
                 return Ok((RunResult::Background(answer), Some(agent)));
             }
             return Ok((RunResult::Completed(answer), None));
@@ -167,7 +167,7 @@ async fn run_turn(
     if continuing {
         tokio::select! {
             () = cancel.cancelled() => return Ok(RunResult::Stopped),
-            () = agent.inbox.wait(false) => {}
+            () = agent.inbox().wait(false) => {}
         }
         if let Some(error) = handles.bash_tasks.completion_error() {
             return Err(error);

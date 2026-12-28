@@ -195,9 +195,9 @@ impl SessionManager {
             observation,
             display,
         };
-        self.append_entry(entry)?;
+        let saved = self.append_entry(entry)?;
         staged.commit();
-        Ok(self.data.entries.last().expect("entry was just pushed"))
+        Ok(saved)
     }
 
     pub(crate) fn append_entries(&mut self, entries: Vec<SessionEntry>) -> Result<()> {

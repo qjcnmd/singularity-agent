@@ -254,7 +254,7 @@ impl Agent {
                     {
                         let mut slots = g.lock();
                         let slot = slots.get_mut(id).ok_or("Unknown sender")?;
-                        if self.inbox.has_user_input() {
+                        if self.inbox().has_user_input() {
                             return Ok("Input available".into());
                         }
                         if slot.active.as_ref().is_none_or(|active| active.last_message.is_none()) {
@@ -267,14 +267,14 @@ impl Agent {
                     (g.changed)();
                     tokio::select! {
                         () = cancel.cancelled() => Err("Cancelled".into()),
-                        () = self.inbox.wait(true) => Ok("Input available".into()),
+                        () = self.inbox().wait(true) => Ok("Input available".into()),
                     }
                 } else {
                     loop {
                         // A child can start waiting after the parent consumed its question.
                         let changed = g.settled.notified();
                         if !g.lock().values().any(|s| s.record.visible.state == State::Running)
-                            && self.inbox.is_empty()
+                            && self.inbox().is_empty()
                         {
                             return Err(
                                 "No subagent can proceed. Check list_agents for pending questions.".into()
@@ -282,7 +282,7 @@ impl Agent {
                         }
                         tokio::select! {
                             () = cancel.cancelled() => return Err("Cancelled".into()),
-                            () = self.inbox.wait(false) => return Ok("Input available".into()),
+                            () = self.inbox().wait(false) => return Ok("Input available".into()),
                             () = changed => {}
                         }
                     }

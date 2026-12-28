@@ -18,8 +18,6 @@ const TEXT_DELTA_COALESCE_MAX_BYTES: usize = 4096;
 
 pub(crate) struct ExecutedRequest {
     pub(crate) turn: CompletedTurn,
-    pub(crate) entry_id: String,
-    pub(crate) saved_at: String,
     pub(crate) entry: SessionEntry,
 }
 
@@ -109,7 +107,6 @@ pub(crate) async fn execute_request(
         };
         let persisted = observation.clone();
         let entry_id = id.clone();
-        let has_message = message.is_some();
         let saved = session
             .write_async(move |writer| {
                 let entry = match message {
@@ -122,11 +119,10 @@ pub(crate) async fn execute_request(
                     )?,
                 }
                 .clone();
-                let timestamp = entry.timestamp().to_owned();
-                Ok((timestamp, entry, writer.data().summary_snapshot()))
+                Ok((entry, writer.data().summary_snapshot()))
             })
             .await;
-        let (saved_at, entry, summary) = match saved {
+        let (entry, summary) = match saved {
             Ok(saved) => saved,
             Err(storage) => {
                 return Err(AgentError::Session(match turn_result {
@@ -144,7 +140,7 @@ pub(crate) async fn execute_request(
             summary,
         });
         let error = match turn_result {
-            Ok(turn) => return Ok(ExecutedRequest { turn, entry_id: id, saved_at, entry }),
+            Ok(turn) => return Ok(ExecutedRequest { turn, entry }),
             Err(error) => error,
         };
         if retry {
@@ -178,11 +174,11 @@ pub(crate) async fn execute_request(
         if purpose == RequestPurpose::Generation {
             for item in &mut items {
                 if let protocol::HistoryItem::Message { at, .. } = item {
-                    *at = Some(saved_at.clone());
+                    *at = Some(entry.timestamp().to_owned());
                 }
             }
             let event = TurnEvent::MessageFinished { message_id: id, items };
-            if has_message {
+            if matches!(entry, SessionEntry::Message { .. }) {
                 on_event(AgentEvent::TurnCommitted {
                     entry: Box::new(entry),
                     summary: None,

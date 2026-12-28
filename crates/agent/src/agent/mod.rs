@@ -55,7 +55,7 @@ pub enum AgentEvent {
 
 use self::inbox::QueuedInputKind;
 use crate::message::public_items;
-use crate::session::{MessageDisplay, SessionError, SessionWriter};
+use crate::session::{SessionError, SessionWriter};
 use model::Message;
 
 #[derive(Debug, Clone)]
@@ -200,16 +200,13 @@ impl RequestContext {
 pub struct Agent {
     requests: RequestContext,
     questions: Arc<UserQuestions>,
-    inbox: SteeringInboxHandle,
     final_answer: String,
 }
 impl Agent {
     pub fn new(requests: RequestContext, questions: Arc<UserQuestions>) -> Self {
-        let inbox = requests.handles.steering_inbox.clone();
         Self {
             requests,
             questions,
-            inbox,
             final_answer: String::new(),
         }
     }
@@ -219,27 +216,20 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        self.inbox.restore_deferred();
+        self.inbox().restore_deferred();
         self.requests.handles.bash_tasks.reconcile_interrupted().await?;
-        self.drain_inputs(on_event, cancellation).await?;
 
         const MAX_LENGTH_CONTINUATIONS: usize = 3;
         let mut consecutive_length_truncations = 0usize;
 
         loop {
-            self.drain_inputs(on_event, cancellation).await?;
             let request::GeneratedResponse {
-                executed:
-                    crate::request_execution::ExecutedRequest {
-                        turn,
-                        entry_id: assistant_result_entry_id,
-                        saved_at,
-                        entry: assistant_entry,
-                    },
+                executed: crate::request_execution::ExecutedRequest { turn, entry },
                 loaded,
             } = self.generate_response(on_event, cancellation).await?;
             let length_truncated = turn.stop == model::ModelStopKind::Length;
             let assistant = turn.assistant_message;
+            let assistant_result_entry_id = entry.id().to_owned();
 
             let tool_calls = assistant.tool_calls().cloned().collect::<Vec<_>>();
             let public_items = public_items(
@@ -248,10 +238,10 @@ impl Agent {
                 &assistant_result_entry_id,
                 protocol::TurnStatus::Completed,
                 protocol::ToolStatus::Pending,
-                &saved_at,
+                entry.timestamp(),
             );
             on_event(AgentEvent::TurnCommitted {
-                entry: Box::new(assistant_entry),
+                entry: Box::new(entry),
                 summary: None,
                 event: TurnEvent::MessageFinished {
                     message_id: assistant_result_entry_id.clone(),
@@ -286,25 +276,37 @@ impl Agent {
                 if consecutive_length_truncations > MAX_LENGTH_CONTINUATIONS {
                     return Err(AgentError::OutputTruncated);
                 }
-                if !has_tool_calls && self.inbox.is_empty() {
+                if !has_tool_calls && self.inbox().is_empty() {
                     let message = Message::Notification {
                         content: vec![model::ContentBlock::text(
                             "Output token limit reached before finishing the previous response. Continue directly from where you stopped.",
                         )],
                     };
-                    self.append_message(&uuid::Uuid::now_v7().to_string(), message, None, &[], None).await?;
+                    self.requests
+                        .handles
+                        .session
+                        .write_async(move |writer| {
+                            writer.append_message_with_id(
+                                &crate::session::new_entry_id(),
+                                message,
+                                None,
+                                None,
+                            )?;
+                            Ok(())
+                        })
+                        .await?;
                 }
                 continue;
             }
             consecutive_length_truncations = 0;
-            if !has_tool_calls && self.inbox.is_empty() {
+            if !has_tool_calls && self.inbox().is_empty() {
                 return Ok(());
             }
         }
     }
 
-    pub(super) fn has_pending_inputs(&self) -> bool {
-        !self.inbox.is_empty()
+    fn inbox(&self) -> &SteeringInboxHandle {
+        &self.requests.handles.steering_inbox
     }
 
     async fn drain_inputs(
@@ -316,58 +318,81 @@ impl Agent {
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
-            let Some(request) = self.inbox.next() else { break };
-            self.append_user_input(&request, on_event).await?;
+            let Some(request) = self.inbox().next() else { break };
+            self.append_user_input(request, on_event).await?;
         }
         Ok(())
     }
 
     async fn append_user_input(
         &mut self,
-        request: &QueuedInput,
+        request: QueuedInput,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<()> {
-        let input = match &request.input {
-            QueuedInputKind::User(input) => input,
-            QueuedInputKind::Agent { text, .. } => {
-                let message = Message::Notification {
-                    content: vec![model::ContentBlock::text(text.clone())],
-                };
-                self.append_message(&request.message_id, message, None, &[], Some(&request.input)).await?;
-                return Ok(());
+        let QueuedInput { message_id, input } = request;
+        let notification = |text: String| Message::Notification {
+            content: vec![model::ContentBlock::text(text)],
+        };
+        let (message, display, images, delivery) = match input {
+            QueuedInputKind::User(input) => {
+                let (message, display, images) = input.message();
+                (message, display, images, None)
             }
+            QueuedInputKind::Agent { sender, text } => (
+                notification(text),
+                None,
+                Vec::new(),
+                Some((self.requests.handles.collaboration.clone(), sender)),
+            ),
             QueuedInputKind::Background { task_id } => {
                 let tasks = Arc::clone(&self.requests.handles.bash_tasks);
-                let id = task_id.clone();
-                let (text, display) = tokio::task::spawn_blocking(move || tasks.completion_notification(&id))
-                    .await
-                    .expect("bash completion lookup completes while the runtime is running")
-                    .map_err(std::io::Error::other)?;
-                let message = Message::Notification {
-                    content: vec![model::ContentBlock::text(text)],
-                };
-                self.append_message(&request.message_id, message, Some(display), &[], Some(&request.input))
-                    .await?;
-                return Ok(());
+                let (text, display) =
+                    tokio::task::spawn_blocking(move || tasks.completion_notification(&task_id))
+                        .await
+                        .expect("bash completion lookup completes while the runtime is running")
+                        .map_err(std::io::Error::other)?;
+                (notification(text), Some(display), Vec::new(), None)
             }
         };
-        let (message, display) = input.message();
-        let mut item = public_items(
-            &message,
-            display.as_ref(),
-            &request.message_id,
-            protocol::TurnStatus::Completed,
-            protocol::ToolStatus::Completed,
-            "",
-        )
-        .into_iter()
-        .next()
-        .expect("user input produces a history item");
-        let (saved_at, version, summary, entry) = self
-            .append_message(&request.message_id, message, display, &input.images, Some(&request.input))
+        let item = matches!(message, Message::User { .. }).then(|| {
+            public_items(
+                &message,
+                display.as_ref(),
+                &message_id,
+                protocol::TurnStatus::Completed,
+                protocol::ToolStatus::Completed,
+                "",
+            )
+            .into_iter()
+            .next()
+            .expect("user input produces a history item")
+        });
+        let inbox = self.inbox().clone();
+        let saved = self
+            .requests
+            .handles
+            .session
+            .write_async(move |writer| {
+                let entry =
+                    writer.append_message_with_images(&message_id, message, None, display, &images)?;
+                let committed = if let Some(item) = item {
+                    let entry = entry.clone();
+                    Some((entry, item, writer.data().summary_snapshot()))
+                } else {
+                    if let Some((collaboration, sender)) = delivery {
+                        collaboration.mark_delivered(writer, &sender, &message_id);
+                    }
+                    None
+                };
+                inbox.confirm_saved(&message_id);
+                Ok(committed)
+            })
             .await?;
+        let Some((entry, mut item, (version, summary))) = saved else {
+            return Ok(());
+        };
         if let protocol::HistoryItem::Message { at, .. } = &mut item {
-            *at = Some(saved_at);
+            *at = Some(entry.timestamp().to_owned());
         }
         on_event(AgentEvent::SessionSummaryChanged { version, summary });
         on_event(AgentEvent::TurnCommitted {
@@ -376,40 +401,5 @@ impl Agent {
             event: TurnEvent::ItemUpdated { item },
         });
         Ok(())
-    }
-
-    async fn append_message(
-        &self,
-        id: &str,
-        message: Message,
-        display: Option<MessageDisplay>,
-        images: &[crate::image::InputImage],
-        source: Option<&QueuedInputKind>,
-    ) -> Result<(String, u64, protocol::ThreadSummary, crate::session::SessionEntry)> {
-        let session = self.requests.handles.session.clone();
-        let collaboration = self.requests.handles.collaboration.clone();
-        let inbox = source.map(|_| self.inbox.clone());
-        let sender = match source {
-            Some(QueuedInputKind::Agent { sender, .. }) => Some(sender.clone()),
-            _ => None,
-        };
-        let id = id.to_string();
-        let images = images.to_vec();
-        Ok(tokio::task::spawn_blocking(move || {
-            session.with_sync(|writer| {
-                let entry = writer.append_message_with_images(&id, message, None, display, &images)?.clone();
-                if let Some(sender) = sender {
-                    collaboration.mark_delivered(writer, &sender, &id);
-                }
-                if let Some(inbox) = &inbox {
-                    inbox.confirm_saved(&id);
-                }
-                let saved_at = entry.timestamp().to_owned();
-                let (version, summary) = writer.data().summary_snapshot();
-                Ok::<_, SessionError>((saved_at, version, summary, entry))
-            })
-        })
-        .await
-        .expect("message writer completes while the runtime is running")?)
     }
 }

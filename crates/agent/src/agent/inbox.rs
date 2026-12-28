@@ -108,34 +108,40 @@ impl UserInput {
     }
 
     pub fn into_rewind_message(self) -> crate::session::RewindMessage {
-        let (message, display) = self.message();
-        crate::session::RewindMessage { message, display, images: self.images }
+        let (message, display, images) = self.message();
+        crate::session::RewindMessage { message, display, images }
     }
 
-    pub(crate) fn message(&self) -> (model::Message, Option<crate::session::MessageDisplay>) {
-        let model_text = self.model_text();
-        let display_text = (model_text != self.text).then(|| self.text.clone());
+    pub(super) fn message(
+        self,
+    ) -> (model::Message, Option<crate::session::MessageDisplay>, Vec<crate::image::InputImage>) {
         let skills = self.skill_references();
+        let (model_text, display_text) = if self.annotations.is_empty() && self.files.is_empty() {
+            (self.text, None)
+        } else {
+            let text = self.model_text();
+            let display = (text != self.text).then_some(self.text);
+            (text, display)
+        };
         let display = (display_text.is_some()
             || !self.files.is_empty()
             || !self.annotations.is_empty()
             || !skills.is_empty())
-        .then(|| crate::session::MessageDisplay::User {
+        .then_some(crate::session::MessageDisplay::User {
             display_text,
-            files: self.files.clone(),
-            annotations: self.annotations.clone(),
+            files: self.files,
+            annotations: self.annotations,
             skills,
         });
-        let mut content = vec![model::ContentBlock::text(model_text)];
-        content.extend(self.skills.iter().map(|skill| {
-            model::ContentBlock::injected_skill(
-                skill.content.clone(),
-                skill.name.clone(),
-                Some(skill.path.clone()),
-            )
-        }));
+        let mut content = Vec::with_capacity(1 + self.skills.len() + self.images.len());
+        content.push(model::ContentBlock::text(model_text));
+        content.extend(
+            self.skills.into_iter().map(|skill| {
+                model::ContentBlock::injected_skill(skill.content, skill.name, Some(skill.path))
+            }),
+        );
         content.extend(self.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
-        (model::Message::User { content }, display)
+        (model::Message::User { content }, display, self.images)
     }
 
     fn model_text(&self) -> String {

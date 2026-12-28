@@ -321,8 +321,11 @@ impl RequestContext {
         preloaded_instructions: Option<Vec<app_core::InstructionFile>>,
         cancellation: &CancellationToken,
     ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
-        let cwd = self.handles.session.read_async(|data| data.cwd().to_path_buf()).await;
-        let parent = self.handles.session.read_async(|data| data.latest_selection().clone()).await;
+        let (cwd, parent) = self
+            .handles
+            .session
+            .read_async(|data| (data.cwd().to_path_buf(), data.latest_selection().clone()))
+            .await;
         let collaboration = self.handles.collaboration.assembly_hint(parent);
         let assembly = modules::load(
             &cwd,
@@ -474,22 +477,18 @@ async fn build_turn_request(
 impl Agent {
     async fn drain_and_prepare(
         &mut self,
-        auto_attempted: &mut bool,
+        mut auto_attempted: bool,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<(std::sync::Arc<LoadedPrefix>, PreparedContext)> {
         loop {
             self.drain_inputs(on_event, cancellation).await?;
-            let (loaded, prepared) =
-                match self.requests.prepare_before_request(!*auto_attempted, on_event, cancellation).await? {
-                    PreRequestOutcome::Ready { loaded, context } => (loaded, context),
-                    PreRequestOutcome::AutoAttempted => {
-                        *auto_attempted = true;
-                        continue;
-                    }
-                };
-            if !self.has_pending_inputs() {
-                return Ok((loaded, prepared));
+            match self.requests.prepare_before_request(!auto_attempted, on_event, cancellation).await? {
+                PreRequestOutcome::Ready { loaded, context } if self.inbox().is_empty() => {
+                    return Ok((loaded, context));
+                }
+                PreRequestOutcome::Ready { .. } => {}
+                PreRequestOutcome::AutoAttempted => auto_attempted = true,
             }
         }
     }
@@ -499,8 +498,7 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
     ) -> Result<GeneratedResponse> {
-        let mut auto_attempted = false;
-        let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
+        let (loaded, prepared) = self.drain_and_prepare(false, on_event, cancellation).await?;
         let (overflow, overflow_input_tokens) =
             match self.requests.request_response(&loaded, prepared, on_event, cancellation).await {
                 Err((AgentError::Provider(error), input_tokens)) if error.is_context_overflow() => {
@@ -511,11 +509,11 @@ impl Agent {
                 }
                 Err((error, _)) => return Err(error),
             };
-        auto_attempted = self
+        let auto_attempted = self
             .requests
             .recover_overflow(overflow, overflow_input_tokens, on_event, cancellation)
             .await?;
-        let (loaded, prepared) = self.drain_and_prepare(&mut auto_attempted, on_event, cancellation).await?;
+        let (loaded, prepared) = self.drain_and_prepare(auto_attempted, on_event, cancellation).await?;
         let executed = self
             .requests
             .request_response(&loaded, prepared, on_event, cancellation)
