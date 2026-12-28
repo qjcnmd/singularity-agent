@@ -12,7 +12,7 @@ use super::user::{
     UserConfigFile, UserConfigModel, UserConfigProvider, UserConfigWebSearch, read_model_config,
     read_user_config_file, write_user_config_file,
 };
-use super::{configuration_error, validate_api_key, validate_base_url, validate_identifier};
+use super::{api_key_header, configuration_error, validate_base_url, validate_identifier};
 use crate::error::ProviderError;
 use crate::web::{DEFAULT_WEB_SEARCH_BASE_URL, WebSearchAccess};
 
@@ -246,7 +246,7 @@ fn resolve_api_key(
             None => String::new(),
         },
     };
-    validate_api_key(&key)?;
+    api_key_header(&key)?;
     Ok(key)
 }
 
@@ -267,7 +267,7 @@ fn warn_if_malformed_web_search(web: Option<&UserConfigWebSearch>) {
     let Some(web) = web else {
         return;
     };
-    if let Err(error) = validate_api_key(&web.api_key) {
+    if let Err(error) = api_key_header(&web.api_key) {
         tracing::warn!(reason = %error, "ignoring malformed web_search api_key in config");
     }
     let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
@@ -277,7 +277,7 @@ fn warn_if_malformed_web_search(web: Option<&UserConfigWebSearch>) {
 }
 
 fn validate_web_search(web: &UserConfigWebSearch) -> Option<&str> {
-    if web.api_key.is_empty() || validate_api_key(&web.api_key).is_err() {
+    if web.api_key.is_empty() || api_key_header(&web.api_key).is_err() {
         return None;
     }
     let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));

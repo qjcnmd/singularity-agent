@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{parse_openai_responses_response, summary_part_separator};
 use crate::config::selection::{ProviderConfig, SelectedModel};
-use crate::error::{ProviderError, provider_embedded_error, provider_error_fields};
+use crate::error::{ProviderError, provider_embedded_error};
 use crate::provider::ProviderStreamEvent;
 use crate::transport::stream::{
     SseStreamDecoder, embedded_stream_error_raw, is_json_object_bytes, json_parse_malformed_error,
@@ -178,7 +178,6 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 let fields = raw_obj::<FailedResponse>(event.response)
                     .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
                     .and_then(|resp| resp.error)
-                    .map(|error| provider_error_fields(&error))
                     .unwrap_or_default();
                 return Err(provider_embedded_error(
                     &fields,

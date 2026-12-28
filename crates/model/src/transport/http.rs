@@ -34,10 +34,6 @@ fn parse_retry_after_value(value: &str) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining)
 }
 
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    app_core::http::secure_client_builder()
-}
-
 const PROVIDER_CONNECT_TIMEOUT_SECONDS: u64 = 30;
 
 pub(crate) fn cached_client(
@@ -48,7 +44,7 @@ pub(crate) fn cached_client(
     if let Some(client) = slot.get() {
         return Ok(client.clone());
     }
-    let client = configure(client_builder()).build().map_err(map_error)?;
+    let client = configure(app_core::http::secure_client_builder()).build().map_err(map_error)?;
     Ok(slot.get_or_init(|| client).clone())
 }
 
@@ -71,18 +67,18 @@ pub(crate) async fn read_http_error(
     response: reqwest::Response,
     api_key: &str,
     cancellation: &CancellationToken,
-    format_read_error: impl FnOnce(reqwest::Error) -> String,
+    format_read_error: impl Fn(reqwest::Error) -> String,
 ) -> ProviderError {
-    match read_bounded_body(response, MAX_HTTP_ERROR_BODY_BYTES, Some(cancellation)).await {
+    let read_failure = |cause| ProviderError {
+        message: format!("{}{}", error.message, format_read_error(cause)),
+        ..error
+    };
+    match read_bounded_body(response, MAX_HTTP_ERROR_BODY_BYTES, cancellation, read_failure).await {
         Ok(body) => {
             crate::error::apply_provider_error_body(&mut error, &body, api_key);
             error
         }
-        Err(BoundedBodyReadError::Cancelled) => provider_cancelled_error(),
-        Err(BoundedBodyReadError::Transport(read_error)) => {
-            error.message.push_str(&format_read_error(read_error));
-            error
-        }
+        Err(read_error) => read_error,
     }
 }
 
@@ -95,7 +91,7 @@ pub(crate) fn apply_provider_auth(
         protocol::ProviderApiProtocol::Messages => {
             request = request.header("anthropic-version", crate::ANTHROPIC_VERSION);
             if !api_key.is_empty() {
-                request = request.header("x-api-key", sensitive_header_value(api_key)?);
+                request = request.header("x-api-key", crate::config::api_key_header(api_key)?);
             }
         }
         protocol::ProviderApiProtocol::Responses => {
@@ -105,13 +101,6 @@ pub(crate) fn apply_provider_auth(
         }
     }
     Ok(request)
-}
-
-fn sensitive_header_value(value: &str) -> Result<reqwest::header::HeaderValue, ProviderError> {
-    let mut header = reqwest::header::HeaderValue::from_str(value)
-        .map_err(|_| crate::config::configuration_error("模型配置无效：api_key 只能包含可见 ASCII 字符"))?;
-    header.set_sensitive(true);
-    Ok(header)
 }
 
 pub(crate) fn transport_error_source(error: reqwest::Error) -> String {
@@ -125,32 +114,15 @@ pub(crate) fn transport_error_source(error: reqwest::Error) -> String {
 
 pub(crate) const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-pub(crate) enum BoundedBodyReadError {
-    Cancelled,
-    Transport(reqwest::Error),
-}
-
 pub(crate) async fn read_bounded_body(
     mut response: reqwest::Response,
     max_bytes: usize,
-    cancellation: Option<&CancellationToken>,
-) -> Result<Vec<u8>, BoundedBodyReadError> {
+    cancellation: &CancellationToken,
+    map_error: impl Fn(reqwest::Error) -> ProviderError,
+) -> Result<Vec<u8>, ProviderError> {
     let mut body = Vec::new();
     while body.len() < max_bytes {
-        let chunk = match cancellation {
-            Some(token) => {
-                if token.is_cancelled() {
-                    return Err(BoundedBodyReadError::Cancelled);
-                }
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => return Err(BoundedBodyReadError::Cancelled),
-                    result = response.chunk() => result.map_err(BoundedBodyReadError::Transport)?,
-                }
-            }
-            None => response.chunk().await.map_err(BoundedBodyReadError::Transport)?,
-        };
-        let Some(chunk) = chunk else {
+        let Some(chunk) = provider_future_with(cancellation, response.chunk(), &map_error).await? else {
             break;
         };
         let remaining = max_bytes - body.len();

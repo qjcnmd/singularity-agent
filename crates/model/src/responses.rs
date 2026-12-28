@@ -13,7 +13,6 @@ use serde_json::{Map, Value};
 use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::error::{
     ModelErrorKind, ProviderError, bounded_provider_error_diagnostic, provider_embedded_error,
-    provider_error_fields,
 };
 use crate::provider::{
     finalize_provider_response, image_data_url, message_metadata_for, parse_tool_call_arguments,
@@ -256,7 +255,7 @@ pub(crate) fn parse_openai_responses_response(
 ) -> Result<ModelTurnOutcome, ProviderError> {
     if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
         return Err(provider_embedded_error(
-            &provider_error_fields(error),
+            error,
             "provider Responses payload contained an error",
             &config.api_key,
         ));

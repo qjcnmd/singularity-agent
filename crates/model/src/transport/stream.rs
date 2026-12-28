@@ -9,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{
     ModelErrorKind, ProviderError, bounded_provider_error_diagnostic, provider_embedded_error,
-    provider_error_fields,
 };
 use crate::transport::http::{provider_cancelled_error, provider_future};
 
@@ -258,7 +257,7 @@ pub(crate) fn embedded_stream_error_raw(
 ) -> ProviderError {
     if let Some(raw) = error_field.filter(|r| r.get().starts_with('{')) {
         return match serde_json::from_str::<Value>(raw.get()) {
-            Ok(error) => provider_embedded_error(&provider_error_fields(&error), fallback_message, api_key),
+            Ok(error) => provider_embedded_error(&error, fallback_message, api_key),
             Err(error) => json_parse_malformed_error(malformed_message, &error),
         };
     }
@@ -266,9 +265,8 @@ pub(crate) fn embedded_stream_error_raw(
         Ok(payload) => payload,
         Err(error) => return error,
     };
-    let fields =
-        provider_error_fields(payload.get("error").filter(|error| error.is_object()).unwrap_or(&payload));
-    provider_embedded_error(&fields, fallback_message, api_key)
+    let fields = payload.get("error").filter(|error| error.is_object()).unwrap_or(&payload);
+    provider_embedded_error(fields, fallback_message, api_key)
 }
 
 fn premature_eof_kind(received_event: bool) -> ModelErrorKind {

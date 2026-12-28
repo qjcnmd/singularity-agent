@@ -41,20 +41,18 @@ pub(crate) fn validate_reasoning_variants(
 }
 
 pub(crate) fn validate_provider_value(value: &str, name: &str) -> Result<(), ProviderError> {
-    let invalid_boundary_whitespace = value.chars().next().is_some_and(char::is_whitespace)
-        || value.chars().next_back().is_some_and(char::is_whitespace);
-    if value.chars().any(|character| matches!(character, '\r' | '\n' | '\0')) || invalid_boundary_whitespace {
+    if value.trim().len() != value.len() || value.contains(['\r', '\n', '\0']) {
         return Err(configuration_error(format!("模型配置无效：{name} 不能包含换行、空字符或首尾空白")));
     }
     Ok(())
 }
 
-pub(crate) fn validate_api_key(value: &str) -> Result<(), ProviderError> {
+pub(crate) fn api_key_header(value: &str) -> Result<reqwest::header::HeaderValue, ProviderError> {
     validate_provider_value(value, "api_key")?;
-    if reqwest::header::HeaderValue::from_str(value).is_err() {
-        return Err(configuration_error("模型配置无效：api_key 只能包含可见 ASCII 字符"));
-    }
-    Ok(())
+    let mut header = reqwest::header::HeaderValue::from_str(value)
+        .map_err(|_| configuration_error("模型配置无效：api_key 只能包含可见 ASCII 字符"))?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 pub(crate) fn validate_base_url(value: &str) -> Result<reqwest::Url, ProviderError> {

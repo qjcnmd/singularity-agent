@@ -2,8 +2,7 @@ use protocol::{ModelSelection, ProviderApiProtocol};
 
 use super::user::{UserConfigFile, UserConfigModel};
 use super::{
-    configuration_error, validate_api_key, validate_base_url, validate_identifier,
-    validate_reasoning_variants,
+    api_key_header, configuration_error, validate_base_url, validate_identifier, validate_reasoning_variants,
 };
 use crate::error::ProviderError;
 
@@ -39,7 +38,7 @@ pub(super) fn resolve_model_selection(
     validate_identifier(&selected.model, "模型标识")?;
     validate_base_url(&provider.base_url)?;
     let key = provider.api_key.as_str();
-    validate_api_key(key)?;
+    api_key_header(key)?;
     let model = resolve_model_definition(
         model,
         provider.api_protocol,
