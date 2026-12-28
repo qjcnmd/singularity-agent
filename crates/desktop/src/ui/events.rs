@@ -199,34 +199,46 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     app.last_clock = Some(clock_sec);
 
     let mut animating = false;
-    if app.model_picker.is_visible() {
+    let subagent_picker = app.store.ui.settings_modal_open
+        && app.settings.expanded_subagent == Some(protocol::SubagentField::Model);
+    if subagent_picker || app.model_picker.is_visible() {
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
-        if app.model_picker.open {
-            dispatch::sync_picker_effort(app, false);
-        }
-        let sel = app.store.model_selection();
+        let (picker, sel) = if subagent_picker {
+            let draft = app
+                .store
+                .ui
+                .subagent_draft
+                .as_ref()
+                .or_else(|| app.store.backend.subagent_options.as_ref().map(|o| &o.settings));
+            (&mut app.settings.subagent_model, draft.and_then(super::settings::subagent_selection))
+        } else {
+            (&mut app.model_picker, app.store.model_selection())
+        };
         let catalog = app.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
         let cur = crate::state::models::selected_model(catalog, sel.as_ref());
         let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
-        if app.model_picker.open && std::mem::take(&mut app.model_picker.pending_scroll_selected) {
+        if picker.open && std::mem::take(&mut picker.pending_scroll_selected) {
             let index = selected_row.map_or(0, |(index, _)| index);
             let key = format!("sg-option-{index}");
             tx.focus_when_shown_in(model_picker::LIST_KEY, &key, false);
             tx.scroll_center_in_instant(model_picker::LIST_KEY, key);
         }
         let is_max = cur.as_ref().is_some_and(|c| {
-            let variants =
-                crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
+            let variants = model_picker::picker_variants(Some(c), subagent_picker);
             let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-            app.model_picker.effort.is_max(variants.len(), selected_idx)
+            if picker.open {
+                picker.effort.sync_target(variants.len(), selected_idx, rm);
+                picker.effort.sync_label(c.effort, rm);
+            }
+            picker.effort.is_max(variants.len(), selected_idx)
         });
-        app.model_picker.sync_chosen(
+        picker.sync_chosen(
             cur.as_ref().map(|c| c.provider.provider_id.as_str()),
             cur.as_ref().map(|c| c.model.model_id.as_str()),
             selected_row.map(|(_, y)| y),
             rm,
         );
-        animating |= app.model_picker.tick(dt, sky, is_max, rm);
+        animating |= picker.tick(dt, sky, is_max, rm);
     }
 
     app.conversation.copied_key.arm_if_unset(clock_sec, 1.2);
@@ -388,6 +400,9 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
         if app.image_lightbox.is_some() {
             app.close_lightbox();
+            return true;
+        }
+        if app.settings.expanded_subagent.take().is_some() {
             return true;
         }
         if app.settings.protocol_picker_open {

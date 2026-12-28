@@ -782,7 +782,7 @@ fn subagent_fallback_can_be_saved_without_edits() {
     let options = h.app.store.backend.subagent_options.as_ref().expect("loaded");
     assert!(options.notice.is_some());
     assert_eq!(options.settings.skills, Some(false));
-    assert_eq!(options.settings.locked, [protocol::SubagentField::Skills].into());
+    assert_eq!(options.settings.mcp, Some(std::collections::BTreeSet::new()));
     assert!(h.app.store.ui.subagent_draft.is_none());
     let resolved = options.settings.clone();
     handle_settings(&mut h.app, SettingsAction::SaveSubagents);

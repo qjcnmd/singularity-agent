@@ -204,7 +204,7 @@ fn modules_assemble_exposes_all_non_mcp_builtin_tools_in_canonical_order() {
 #[tokio::test]
 async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_execution() {
     use super::subagent_config::{Delegation, DelegationRequest, settings};
-    use protocol::{SubagentField, SubagentSettings};
+    use protocol::SubagentSettings;
     use serde_json::json;
 
     let tmp = TempDir::new("delegation-options");
@@ -216,42 +216,64 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         model: "demo".into(),
         reasoning: None,
     };
-    let inherited = Delegation::load(home, &parent, &["mcp:offline".into()], models, vec![], true)
-        .unwrap()
-        .resolve(&json!({"prompt":"task"}))
-        .unwrap();
+    let reasoning_parent = ModelSelection {
+        reasoning: Some("high".into()),
+        ..parent.clone()
+    };
+    let initial =
+        Delegation::load(home, &reasoning_parent, &["mcp:offline".into()], models, vec![], true).unwrap();
+    let inherited = initial.resolve(&json!({"prompt":"task"})).unwrap();
+    let schema = initial.schema();
+    let fields = &schema.parameters_schema["properties"]["overrides"]["properties"];
+    assert!(fields.get("model").is_some());
+    assert!(fields.get("reasoning_effort").is_some());
+    assert!(matches!(
+        initial.resolve(&json!({"prompt":"task","overrides":{"reasoning_effort":"high"}})).unwrap(),
+        DelegationRequest::New { selection, .. } if selection.reasoning.as_deref() == Some("high")
+    ));
+    assert!(matches!(
+        initial.resolve(&json!({"prompt":"task","overrides":{"model":"local/demo"}})).unwrap(),
+        DelegationRequest::New { selection, .. } if selection == parent
+    ));
+    for key in ["instructions", "tools", "skills", "mcp"] {
+        assert!(fields.get(key).is_none());
+        assert!(initial.resolve(&json!({"prompt":"task","overrides":{(key):"on"}})).is_err());
+    }
     assert!(matches!(
         inherited,
-        DelegationRequest::New { disabled_modules, allowed_mcp: None, .. }
-            if disabled_modules.iter().any(|id| id == "mcp:offline")
+        DelegationRequest::New { selection, disabled_modules, allowed_mcp: None, .. }
+            if selection==reasoning_parent && disabled_modules.iter().any(|id| id == "mcp:offline")
     ));
     let servers = vec!["selected".into(), "other".into()];
     let defaults = SubagentSettings {
         skills: Some(false),
         mcp: Some(["selected".to_owned()].into()),
-        locked: [SubagentField::Model, SubagentField::Mcp, SubagentField::Skills].into(),
+        model: Some(parent.clone()),
+        reasoning_effort: Some("default".into()),
         ..SubagentSettings::default()
     };
-    settings(home, models, servers.clone(), Some(defaults)).expect("save settings");
-    let policy =
-        Delegation::load(home, &parent, &["write".into()], models, servers, true).expect("load settings");
+    let saved = settings(home, models, servers.clone(), Some(defaults)).expect("save settings");
+    let policy = Delegation::load(home, &reasoning_parent, &["write".into()], models, servers, true)
+        .expect("load settings");
     let schema = policy.schema();
     assert!(schema.description.contains("local/demo") && schema.description.contains("selected"));
     assert!(!schema.description.contains("other"));
-    for key in ["model", "mcp", "skills", "fork_context"] {
-        assert!(schema.parameters_schema["properties"]["overrides"]["properties"].get(key).is_none());
+    assert!(schema.parameters_schema["properties"].get("overrides").is_none());
+    assert!(policy.resolve(&json!({"prompt":"task","overrides":{"model":"local/demo"}})).is_err());
+    for overrides in [
+        json!({"skills": true}),
+        json!({"tools": []}),
+        json!({"instructions": []}),
+        json!({"mcp": ["other"]}),
+    ] {
+        assert!(policy.resolve(&json!({"prompt":"task","overrides":overrides})).is_err());
     }
-    assert!(policy.resolve(&json!({"prompt":"task","overrides":{"skills":true}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","overrides":{"fork_context":true}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","agent_id":"a","overrides":{"tools":[]}})).is_err());
     assert!(policy.resolve(&json!({"prompt":"task","tools":["read"]})).is_err());
     assert!(schema.parameters_schema["properties"].get("agent_id").is_none());
     assert!(policy.resolve(&json!({"prompt":"continue","agent_id":"a"})).is_err());
-    assert!(
-        policy
-            .resolve(&json!({"prompt":"task","overrides":{"reasoning_effort":"unsupported"}}))
-            .is_err()
-    );
+    assert!(policy.resolve(&json!({"prompt":"task","overrides":{"reasoning_effort":"high"}})).is_err());
     let DelegationRequest::New {
         selection, disabled_modules, allowed_mcp, ..
     } = policy.resolve(&json!({"prompt":"task"})).expect("use defaults")
@@ -260,12 +282,17 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
     };
     assert_eq!(selection, parent);
     assert_eq!(allowed_mcp, Some(vec!["selected".to_owned()]));
-    let no_tools = policy
-        .resolve(&json!({"prompt":"task","overrides":{"tools":[]}}))
-        .expect("disable optional tools");
+    let mut custom = saved.settings;
+    custom.tools = Some(Default::default());
+    custom.reasoning_effort = None;
+    settings(home, models, saved.mcp, Some(custom)).expect("disable optional tools");
+    let no_tools = Delegation::load(home, &reasoning_parent, &[], models, vec!["selected".into()], true)
+        .unwrap()
+        .resolve(&json!({"prompt":"task"}))
+        .unwrap();
     assert!(matches!(
         no_tools,
-        DelegationRequest::New { disabled_modules, .. } if disabled_modules.iter().any(|id| id == "web")
+        DelegationRequest::New { disabled_modules, selection, .. } if selection.reasoning.is_none() && disabled_modules.iter().any(|id| id == "web")
     ));
     for id in ["write", "skills", "mcp:other"] {
         assert!(disabled_modules.iter().any(|item| item == id));
@@ -291,7 +318,7 @@ pub(super) fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<Prefix
                     model_id: "demo".into(),
                     max_context_tokens: Some(32_000),
                     max_output_tokens: Some(4_000),
-                    reasoning_variants: None,
+                    reasoning_variants: Some(vec!["high".into()]),
                     icon: None,
                 }],
             },
@@ -497,20 +524,22 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
         super::Collaboration::root(SteeringInboxHandle::default(), ctx.handles.session.clone(), || {});
 
     let stale = serde_json::json!({
-        "model": { "provider": "gone", "model": "old", "reasoning": null },
-        "tools": ["read", "ghost-tool"]
+        "tools": ["read", "ghost-tool"],
+        "reasoningEffort": "high",
+        "locked": ["tools", "skills", "instructions", "mcp", "reasoning_effort"]
     });
     std::fs::write(home.join("subagents.json"), stale.to_string()).expect("write stale config");
-    let options =
-        settings(&home, &models, Vec::new(), None).expect("unlocked stale settings remain readable");
-    assert_eq!(options.settings.model, None, "unlocked invalid model falls back to parent");
+    let options = settings(&home, &models, Vec::new(), None).expect("legacy settings remain readable");
+    assert_eq!(options.settings.model, None);
+    assert_eq!(options.settings.reasoning_effort, None);
+    assert_eq!(options.settings.tools, Some(["read".to_owned()].into()));
     assert!(
-        options.notice.as_deref().is_some_and(|notice| notice.contains("已回退")),
+        options.notice.as_deref().is_some_and(|notice| notice.contains("ghost-tool")),
         "settings must surface a degradation hint: {:?}",
         options.notice
     );
     let policy = Delegation::load(&home, &parent, &[], &models, Vec::new(), true)
-        .expect("unlocked invalid references degrade instead of disabling subagents");
+        .expect("missing optional modules degrade instead of disabling subagents");
     assert!(policy.schema().description.contains("local/demo"));
     assert!(!policy.schema().description.contains("gone/old"));
     let request = policy.resolve(&serde_json::json!({"prompt": "task"})).expect("resolve defaults");
@@ -557,15 +586,14 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
     assert_eq!(inspect_tokens, runtime_tokens, "inspect and runtime subagent tokens must agree");
 
     let locked = serde_json::json!({
-        "model": { "provider": "gone", "model": "old", "reasoning": null },
-        "locked": ["model"]
+        "model": { "provider": "gone", "model": "old", "reasoning": null }
     });
     std::fs::write(home.join("subagents.json"), locked.to_string()).expect("write locked config");
     let error = Delegation::load(&home, &parent, &[], &models, Vec::new(), true)
         .expect_err("locked invalid model must disable the subagent module");
-    assert!(error.contains("已锁定") && error.contains("gone/old"), "clear reason expected: {error}");
+    assert!(error.contains("gone/old"), "clear reason expected: {error}");
     let options = settings(&home, &models, Vec::new(), None).expect("settings still load for repair");
-    assert!(options.unavailable.as_deref().is_some_and(|reason| reason.contains("已锁定")));
+    assert!(options.unavailable.as_deref().is_some_and(|reason| reason.contains("gone/old")));
     for (disabled, busy) in [(false, true), (false, false), (true, false)] {
         ctx.config.disabled_modules = if disabled { vec!["subagent".into()] } else { vec![] };
         let assembly = super::modules::load(
@@ -596,7 +624,7 @@ async fn invalid_subagent_references_degrade_safely_and_tokens_match_inspect() {
             busy
         );
         let module = assembly.modules.iter().find(|m| m.id == "subagent").expect("subagent module");
-        assert_eq!(module.detail.contains("已锁定"), !disabled);
+        assert_eq!(module.detail.contains("gone/old"), !disabled);
         assert_eq!(module.enabled, busy);
         assert_eq!(module.tokens > 0, busy);
         let tools = assembly.registry.provider_schemas();

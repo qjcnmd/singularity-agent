@@ -5,52 +5,54 @@ use std::collections::BTreeSet;
 use crate::icons::{CHECK, lucide};
 use crate::state::AppStore;
 use crate::theme::ThemeTokens;
+use crate::theme::apply_shadows;
 use crate::ui::activity_icons::ActivityIcon;
-use crate::ui::primitives::switch;
+use crate::ui::composer::{POPOVER_ROW_HEIGHT, module_switch, popover_row};
+use crate::ui::primitives::up_down_chevron;
 
-use super::widgets::{chevron, page_frame};
+use super::widgets::page_frame;
 use super::{
     SettingsAction, SettingsSection, SettingsUi, lbl, primary_button, settings_card, settings_error_retry,
 };
 
 const FOLLOW: &str = "跟随主代理";
-const ROWS: [(Field, &str); 6] = [
+const ROWS: [(Field, &str); 5] = [
     (Field::Model, "模型"),
-    (Field::ReasoningEffort, "思考程度"),
     (Field::Instructions, "自定义指令"),
     (Field::Tools, "内置工具"),
     (Field::Skills, "技能"),
     (Field::Mcp, "MCP 服务"),
 ];
 
-fn empty_label(field: Field) -> &'static str {
-    match field {
-        Field::Instructions => "仅系统提示词",
-        Field::Tools => "仅 Bash",
-        _ => "关闭",
-    }
-}
-
 fn group_summary(field: Field, selection: &Option<BTreeSet<String>>) -> String {
     match selection {
         None => FOLLOW.to_owned(),
-        Some(ids) if ids.is_empty() => empty_label(field).to_owned(),
+        Some(ids) if ids.is_empty() && field != Field::Tools => "关闭".to_owned(),
+        Some(ids) if field == Field::Tools => format!("{} 个工具", ids.len() + 1),
         Some(ids) => ids.iter().map(|id| option_label(field, id)).collect::<Vec<_>>().join("、"),
     }
 }
 
-fn summary(field: Field, s: &SubagentSettings) -> String {
+fn summary(field: Field, s: &SubagentSettings, options: &SubagentOptions) -> String {
     match field {
-        Field::Model => s
-            .model
-            .as_ref()
-            .map(|selection| format!("{}/{}", selection.provider, selection.model))
+        Field::Model | Field::ReasoningEffort => super::subagent_selection(s)
+            .map(|sel| {
+                let duplicate = options
+                    .models
+                    .iter()
+                    .any(|m| m.selection.model == sel.model && m.selection.provider != sel.provider);
+                let mut name = if duplicate {
+                    format!("{}/{}", sel.provider, sel.model)
+                } else {
+                    sel.model
+                };
+                if let Some(tier) = sel.reasoning {
+                    name.push_str(" · ");
+                    name.push_str(&tier);
+                }
+                name
+            })
             .unwrap_or_else(|| FOLLOW.to_owned()),
-        Field::ReasoningEffort => match s.reasoning_effort.as_deref() {
-            Some("default") => "模型默认".to_owned(),
-            Some(tier) => tier.to_owned(),
-            None => FOLLOW.to_owned(),
-        },
         Field::Instructions => group_summary(field, &s.instructions),
         Field::Tools => group_summary(field, &s.tools),
         Field::Mcp => group_summary(field, &s.mcp),
@@ -94,56 +96,12 @@ fn choices(
     field: Field,
     options: &SubagentOptions,
     s: &SubagentSettings,
+    store: &AppStore,
 ) -> Vec<(String, bool, SubagentSettings)> {
     let mut rows = Vec::new();
     let mut push = |label: &str, next: SubagentSettings| rows.push((label.to_owned(), &next == s, next));
     match field {
-        Field::Model => {
-            push(FOLLOW, SubagentSettings { model: None, ..s.clone() });
-            for option in &options.models {
-                let name = format!("{}/{}", option.selection.provider, option.selection.model);
-                push(
-                    &name,
-                    SubagentSettings {
-                        model: Some(option.selection.clone()),
-                        ..s.clone()
-                    },
-                );
-            }
-        }
-        Field::ReasoningEffort => {
-            push(FOLLOW, SubagentSettings { reasoning_effort: None, ..s.clone() });
-            let mut tiers = options
-                .models
-                .iter()
-                .filter(|option| {
-                    s.model.as_ref().is_none_or(|selection| {
-                        selection.provider == option.selection.provider
-                            && selection.model == option.selection.model
-                    })
-                })
-                .flat_map(|option| option.reasoning_variants.iter().cloned())
-                .collect::<Vec<_>>();
-            tiers.sort();
-            tiers.dedup();
-            let tiers = crate::state::models::sort_reasoning_variants(Some(&tiers));
-            push(
-                "模型默认",
-                SubagentSettings {
-                    reasoning_effort: Some("default".into()),
-                    ..s.clone()
-                },
-            );
-            for tier in tiers {
-                push(
-                    &tier,
-                    SubagentSettings {
-                        reasoning_effort: Some(tier.clone()),
-                        ..s.clone()
-                    },
-                );
-            }
-        }
+        Field::Model | Field::ReasoningEffort => {}
         Field::Skills => {
             for (label, skills) in [(FOLLOW, None), ("开启", Some(true)), ("关闭", Some(false))] {
                 push(label, SubagentSettings { skills, ..s.clone() });
@@ -158,17 +116,24 @@ fn choices(
             let mut follow = s.clone();
             let current = selector(&mut follow).take();
             push(FOLLOW, follow);
-            let mut empty = s.clone();
-            *selector(&mut empty) = Some(BTreeSet::new());
-            push(empty_label(field), empty);
-            if !ids.is_empty() {
-                for id in ids {
-                    let mut next = s.clone();
-                    let selected = current.as_ref().is_some_and(|set| set.contains(id));
-                    toggle(selector(&mut next).get_or_insert_default(), id.clone());
-                    let label = option_label(field, id);
-                    rows.push((label.to_owned(), selected, next));
-                }
+            let prefix = if field == Field::Mcp { "mcp:" } else { "" };
+            let enabled = current.unwrap_or_else(|| {
+                ids.iter()
+                    .filter(|id| {
+                        let key = format!("{prefix}{id}");
+                        store.active_context_modules().iter().find(|m| m.id == key).map_or_else(
+                            || !store.backend.prefs.disabled_modules.contains(&key),
+                            |m| m.enabled,
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            });
+            for id in ids {
+                let mut next = s.clone();
+                let selected = enabled.contains(id);
+                toggle(selector(&mut next).get_or_insert_with(|| enabled.clone()), id.clone());
+                rows.push((option_label(field, id).to_owned(), selected, next));
             }
         }
     }
@@ -207,58 +172,11 @@ pub(super) fn view<S: 'static>(
     let button = primary_button("保存", store.subagent_settings_to_save().is_none(), tokens, move |s| {
         save(s, SettingsAction::SaveSubagents);
     });
-    const PERMISSION_WIDTH: f32 = 116.0;
-    content = content
-        .child(
-            lbl(
-                "仅对新建的子代理生效。关闭开关后，主代理创建子代理时必须使用该项默认值。",
-                13.0,
-                400.0,
-                19.0,
-                tokens.ink_soft,
-            )
-            .wrap_anywhere(),
-        )
-        .child(
-            row()
-                .w_full()
-                .pt(12.0)
-                .px(8.0)
-                .child(lbl("设置项", 12.0, 500.0, 17.0, tokens.ink_faint).pl(8.0).grow(1.0))
-                .child(lbl("默认值", 12.0, 500.0, 17.0, tokens.ink_faint).pr(36.0))
-                .child(el().w(PERMISSION_WIDTH).center().child(lbl(
-                    "允许主代理更改",
-                    12.0,
-                    500.0,
-                    17.0,
-                    tokens.ink_faint,
-                ))),
-        );
     let mut rows = Vec::new();
     for (field, label) in ROWS {
         let act = on_action.clone();
-        let locked = draft.locked.contains(&field);
+        let layout = on_action.clone();
         let expanded = ui.expanded_subagent == Some(field);
-        let mut next = draft.clone();
-        toggle(&mut next.locked, field);
-        let lock = on_action.clone();
-        let permission = row()
-            .key(format!("subagent-lock-{field:?}"))
-            .role("switch")
-            .label(format!("允许主代理更改{label}"))
-            .checked(!locked)
-            .w(PERMISSION_WIDTH)
-            .h(38.0)
-            .center()
-            .shrink_by(0.0)
-            .child(switch(!locked, tokens));
-        let permission = if store.pending.subagent_settings_busy {
-            permission.opacity(0.45)
-        } else {
-            permission
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut S| lock(s, SettingsAction::EditSubagents(Box::new(next.clone()))))
-        };
         let icon = match field {
             Field::Skills => ActivityIcon::ReadSkill,
             Field::Mcp => ActivityIcon::Mcp,
@@ -267,98 +185,182 @@ pub(super) fn view<S: 'static>(
             Field::Model => ActivityIcon::Model,
             Field::Instructions => ActivityIcon::Instructions,
         };
-        let head = row()
-            .w_full()
-            .center_y()
-            .gap(6.0)
-            .px(8.0)
-            .py(5.0)
-            .child(
-                ui.icon_row(row(), format!("subagent-setting-{field:?}"), icon, tokens, on_action.clone())
-                    .role("button")
-                    .label(label)
-                    .expanded(expanded)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .px(8.0)
-                    .h(38.0)
-                    .center_y()
-                    .radius(9.0)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                        tx.instant();
-                        act(s, SettingsAction::ToggleSubagentField(field));
-                    })
-                    .child(lbl(label, 13.5, 500.0, 18.0, tokens.ink).shrink_by(0.0))
-                    .child(el().grow(1.0))
-                    .child(
-                        lbl(summary(field, draft), 12.5, 400.0, 16.0, tokens.ink_soft).min_w(0.0).truncate(),
-                    )
-                    .child(chevron(expanded, 15.0, tokens.ink_faint)),
-            )
-            .child(permission);
-        let mut block = col().w_full().child(head);
-        if expanded {
-            let mut list = col().w_full().px(16.0).pb(10.0);
-            if field == Field::Tools {
-                list = list.child(
-                    el().px(10.0).py(6.0).child(
-                        lbl("Bash 始终可用。以下工具可多选。", 12.0, 400.0, 17.0, tokens.ink_soft)
-                            .wrap_anywhere(),
-                    ),
-                );
-            }
-            if field == Field::Mcp && options.mcp.is_empty() {
-                list = list.child(el().px(8.0).py(5.0).child(lbl(
-                    "尚未配置 MCP 服务器",
-                    12.0,
-                    400.0,
-                    16.0,
-                    tokens.ink_faint,
-                )));
-            }
-            for (name, selected, next) in choices(field, options, draft) {
-                let choose = on_action.clone();
-                let mut option = row()
-                    .w_full()
-                    .h(32.0)
-                    .px(10.0)
-                    .center_y()
-                    .gap(10.0)
-                    .radius(8.0)
-                    .role("checkbox")
-                    .checked(selected)
-                    .label(name.clone())
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(tokens.surface_hover)
-                    .on_press(move |s: &mut S| {
-                        choose(s, SettingsAction::EditSubagents(Box::new(next.clone())));
-                    })
-                    .child(
-                        lbl(
-                            &name,
-                            13.0,
-                            400.0,
-                            16.0,
-                            if selected {
-                                tokens.accent_ink
-                            } else {
-                                tokens.ink_soft
-                            },
-                        )
-                        .grow(1.0)
+        let value = summary(field, draft, options);
+        rows.push(
+            ui.icon_row(row(), format!("subagent-setting-{field:?}"), icon, tokens, on_action.clone())
+                .w_full()
+                .px(8.0)
+                .h(50.0)
+                .center_y()
+                .role("button")
+                .label(label)
+                .expanded(expanded)
+                .cursor(Cursor::Pointer)
+                .on_layout(move |s: &mut S, rect| layout(s, SettingsAction::SubagentAnchor(field, rect)))
+                .on_press(move |s: &mut S| act(s, SettingsAction::ToggleSubagentField(field)))
+                .child(lbl(label, 13.5, 500.0, 18.0, tokens.ink).shrink_by(0.0))
+                .child(el().grow(1.0))
+                .child(
+                    lbl(&value, 12.5, 400.0, 16.0, tokens.ink_soft)
                         .min_w(0.0)
-                        .truncate(),
-                    );
-                if selected {
-                    option = option.child(lucide(&CHECK, 15.0, tokens.accent));
-                }
-                list = list.child(option);
-            }
-            block = block.child(list);
-        }
-        rows.push(block);
+                        .truncate()
+                        .help_when_truncated(&value),
+                )
+                .child(up_down_chevron(
+                    expanded,
+                    14.0,
+                    tokens.ink_faint,
+                    1.75,
+                    crate::ui::motion::smooth_anim(),
+                )),
+        );
     }
     content = content.child(settings_card(rows, tokens));
     page_frame(title, Some(button), content, tokens)
+}
+
+pub(super) fn picker<S: 'static>(
+    store: &AppStore,
+    tokens: &ThemeTokens,
+    ui: &SettingsUi,
+    viewport: (f32, f32),
+    on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
+    on_ui: impl Fn(&mut S) -> &mut SettingsUi + Clone + 'static,
+) -> Option<El> {
+    let field = ui.expanded_subagent?;
+    let [x, y, w, h] = *ui.subagent_anchors.get(&field)?;
+    let options = store.backend.subagent_options.as_ref()?;
+    let draft = store.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
+    let close = on_action.clone();
+    let dismiss = close.clone();
+    let backdrop = el()
+        .key("subagent-picker-backdrop")
+        .modal(false, move |s: &mut S| dismiss(s, SettingsAction::ToggleSubagentField(field)))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(rune::Transition::none())
+        .on_press(move |s: &mut S| close(s, SettingsAction::ToggleSubagentField(field)));
+    if field == Field::Model {
+        let width = crate::theme::MODEL_PICKER_WIDTH;
+        let left = (x + w - width).clamp(8.0, (viewport.0 - width - 8.0).max(8.0));
+        let selection = super::subagent_selection(draft);
+        let follow = on_action.clone();
+        let reset = SubagentSettings {
+            model: None,
+            reasoning_effort: None,
+            ..draft.clone()
+        };
+        let mut header = row()
+            .w_full()
+            .h(30.0)
+            .px(12.0)
+            .center_y()
+            .role("option")
+            .label(FOLLOW)
+            .cursor(Cursor::Pointer)
+            .hover_fill(tokens.surface_hover)
+            .on_press(move |s: &mut S| {
+                follow(s, SettingsAction::EditSubagents(Box::new(reset.clone())));
+                follow(s, SettingsAction::ToggleSubagentField(field));
+            })
+            .child(lbl(FOLLOW, 13.0, 400.0, 17.0, tokens.ink).grow(1.0));
+        if selection.is_none() {
+            header = header.child(lucide(&CHECK, 15.0, tokens.accent));
+        }
+        let menu = crate::ui::model_picker::model_picker_popover(
+            store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog),
+            selection.as_ref(),
+            store.backend.prefs.model_picker_style.resolve_sky(tokens.dark),
+            tokens,
+            &ui.subagent_model,
+            Some(header),
+            false,
+            move |s: &mut S| &mut on_ui(s).subagent_model,
+            move |s: &mut S, a| on_action(s, SettingsAction::PickSubagentModel(a)),
+        );
+        let panel = col().w(width).child(menu);
+        let needed = crate::ui::model_picker::popover_list_height(
+            store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog),
+        ) + 116.0;
+        return Some(backdrop.child(if y >= needed {
+            panel.pin(Some(left), None, None, Some(viewport.1 - y + 5.0))
+        } else {
+            panel.absolute(left, (y + h + 5.0).min((viewport.1 - needed).max(8.0)))
+        }));
+    }
+    let multi = matches!(field, Field::Instructions | Field::Tools | Field::Mcp);
+    let mut rows = Vec::new();
+    for (index, (name, selected, next)) in choices(field, options, draft, store).into_iter().enumerate() {
+        let is_toggle = multi && index > 0;
+
+        let choose = on_action.clone();
+        let mut option = popover_row(&format!("subagent-option-{field:?}-{index}"), &name, false)
+            .px(8.0)
+            .role(if is_toggle { "switch" } else { "option" })
+            .checked(selected)
+            .hover_fill(tokens.surface_hover)
+            .on_press(move |s: &mut S| {
+                choose(s, SettingsAction::EditSubagents(Box::new(next.clone())));
+                if !is_toggle {
+                    choose(s, SettingsAction::ToggleSubagentField(field));
+                }
+            });
+        if is_toggle {
+            option = module_switch(
+                option,
+                &name,
+                selected,
+                false,
+                if selected {
+                    tokens.ink_soft
+                } else {
+                    tokens.ink_faint
+                },
+                tokens,
+            );
+        } else {
+            option = option.child(
+                lbl(&name, 13.0, 400.0, 17.0, tokens.ink)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .truncate()
+                    .help_when_truncated(&name),
+            );
+            if selected {
+                option = option.child(lucide(&CHECK, 15.0, tokens.accent));
+            }
+        }
+        rows.push(option);
+        if index == 0 && field == Field::Tools {
+            let bash = popover_row("subagent-bash", "Bash", true).px(8.0).role("switch").checked(true);
+            rows.push(module_switch(bash, "Bash", true, true, tokens.ink_soft, tokens));
+        }
+    }
+    if field == Field::Mcp && options.mcp.is_empty() {
+        rows.push(row().h(POPOVER_ROW_HEIGHT).px(8.0).center_y().child(lbl(
+            "尚未配置 MCP 服务器",
+            12.0,
+            400.0,
+            16.0,
+            tokens.ink_faint,
+        )));
+    }
+    let width = 224.0_f32.min(viewport.0 - 16.0);
+    let wanted = rows.iter().fold(10.0_f32, |height, _| height + POPOVER_ROW_HEIGHT).min(330.0);
+    let above = y - 14.0;
+    let below = viewport.1 - y - h - 14.0;
+    let up = above >= wanted || above >= below;
+    let height = wanted.min(if up { above } else { below });
+    let top = if up { y - height - 5.0 } else { y + h + 5.0 };
+    let left = (x + w - width).clamp(8.0, (viewport.0 - width - 8.0).max(8.0));
+    let menu = col()
+        .key(format!("subagent-menu-{field:?}"))
+        .w(width)
+        .h(height)
+        .padding(5.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(tokens.raised)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .children(rows);
+    Some(backdrop.child(apply_shadows(menu, &tokens.shadows.floating).absolute(left, top)))
 }

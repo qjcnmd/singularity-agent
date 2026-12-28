@@ -52,6 +52,49 @@ pub enum ModelPickerAction {
     OpenSettingsModels,
 }
 
+impl ModelPickerAction {
+    pub(super) fn selection(
+        self,
+        catalog: Option<&RedactedModelCatalog>,
+        current: Option<ModelSelection>,
+    ) -> Option<ModelSelection> {
+        match self {
+            Self::SelectModel { provider_id, model_id } => {
+                let effort = catalog
+                    .and_then(|c| c.providers.iter().find(|p| p.provider_id == provider_id))
+                    .and_then(|p| p.models.iter().find(|m| m.model_id == model_id))
+                    .and_then(|m| m.reasoning_variants.as_ref())
+                    .and_then(|vs| {
+                        let prev = current.and_then(|s| s.reasoning);
+                        prev.filter(|p| vs.contains(p))
+                            .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
+                            .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
+                            .or_else(|| vs.first().cloned())
+                    });
+                let next = ModelSelection {
+                    provider: provider_id,
+                    model: model_id,
+                    reasoning: effort,
+                };
+                Some(next)
+            }
+            Self::SetEffort(effort) => {
+                let mut sel = current?;
+                sel.reasoning = Some(effort);
+                Some(sel)
+            }
+            Self::ToggleEffort => {
+                let mut sel = current?;
+                sel.reasoning = Some(match sel.reasoning.as_deref() {
+                    Some("off") => "on".to_owned(),
+                    _ => "off".to_owned(),
+                });
+                Some(sel)
+            }
+            Self::Close | Self::OpenSettingsModels => None,
+        }
+    }
+}
 #[derive(Clone, Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -236,6 +279,10 @@ fn flatten_model_rows(catalog: Option<&RedactedModelCatalog>) -> (Vec<FlatModelR
     (rows, y)
 }
 
+pub(super) fn popover_list_height(catalog: Option<&RedactedModelCatalog>) -> f32 {
+    flatten_model_rows(catalog).1.min(LIST_MAX_HEIGHT)
+}
+
 fn chosen_pill_el(sky: ModelPickerSky, dark: bool, y: f32) -> El {
     let (angle_deg, stops, inset_alpha, drop_blur, drop_color) = match (dark, sky) {
         (false, ModelPickerSky::Day) => (
@@ -296,6 +343,17 @@ fn chosen_pill_el(sky: ModelPickerSky, dark: bool, y: f32) -> El {
     )
 }
 
+pub(super) fn picker_variants(
+    current: Option<&crate::state::models::SelectedModel<'_>>,
+    include_default: bool,
+) -> Vec<String> {
+    let mut variants = sort_reasoning_variants(current.and_then(|c| c.model.reasoning_variants.as_deref()));
+    if include_default && current.is_some_and(|c| c.effort.is_none()) && !variants.is_empty() {
+        variants.insert(0, "模型默认".to_owned());
+    }
+    variants
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
@@ -310,6 +368,7 @@ pub fn model_picker_popover<S: 'static>(
     sky: ModelPickerSky,
     tokens: &ThemeTokens,
     ui: &ModelPickerUi,
+    header: Option<El>,
     reduced_motion: bool,
     ui_mut: impl Fn(&mut S) -> &mut ModelPickerUi + Clone + 'static,
     on_action: impl Fn(&mut S, ModelPickerAction) + Clone + 'static,
@@ -317,8 +376,8 @@ pub fn model_picker_popover<S: 'static>(
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let multiple_providers = providers.len() > 1;
     let current = selected_model(catalog, selection);
-    let variants =
-        sort_reasoning_variants(current.as_ref().and_then(|c| c.model.reasoning_variants.as_deref()));
+    let has_header = header.is_some();
+    let variants = picker_variants(current.as_ref(), has_header);
     let resolved_index = current
         .as_ref()
         .and_then(|c| c.effort)
@@ -495,12 +554,13 @@ pub fn model_picker_popover<S: 'static>(
         viewport.child(stack.child(rows_col))
     };
 
-    let mut menu = col()
-        .key("sg-menu")
-        .w_full()
-        .child(col().w_full().pt(LIST_PAD_TOP).px(LIST_PAD_X).pb(LIST_PAD_BOTTOM).child(list_body));
+    let mut menu = col().key("sg-menu").w_full();
+    if let Some(header) = header {
+        menu = menu.child(header);
+    }
+    menu = menu.child(col().w_full().pt(LIST_PAD_TOP).px(LIST_PAD_X).pb(LIST_PAD_BOTTOM).child(list_body));
 
-    if current.is_some() {
+    if current.is_some() && (!variants.is_empty() || !has_header) {
         let ui_effort = ui_mut.clone();
         let on_commit_variants = variants.clone();
         let (act_effort, act_toggle) = (on_action.clone(), on_action.clone());

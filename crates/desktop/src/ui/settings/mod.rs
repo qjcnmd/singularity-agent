@@ -28,6 +28,12 @@ pub(crate) use super::primitives::{hline, lbl};
 pub use sections::settings_modal_view;
 pub use widgets::{confirm_dialog_view, dialog_shell, protocol_picker_view};
 
+pub(super) fn subagent_selection(draft: &protocol::SubagentSettings) -> Option<protocol::ModelSelection> {
+    let mut sel = draft.model.clone()?;
+    sel.reasoning = draft.reasoning_effort.clone().filter(|v| v != "default");
+    Some(sel)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]
@@ -321,7 +327,9 @@ pub enum SettingsAction {
     CancelRemoveProvider,
     ToggleClearWebSearchKey,
     EditSubagents(Box<protocol::SubagentSettings>),
+    PickSubagentModel(super::model_picker::ModelPickerAction),
     ToggleSubagentField(protocol::SubagentField),
+    SubagentAnchor(protocol::SubagentField, [f32; 4]),
     SaveSubagents,
     SaveWebSearch,
     ToggleMcpServer(String),
@@ -377,6 +385,8 @@ pub struct SettingsUi {
     pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
+    pub subagent_anchors: BTreeMap<protocol::SubagentField, [f32; 4]>,
+    pub subagent_model: super::ModelPickerUi,
     pub expanded_subagent: Option<protocol::SubagentField>,
     pub skill_search: TextEdit,
     pub selected_skill: Option<SkillMetadata>,
@@ -415,6 +425,8 @@ impl Default for SettingsUi {
             mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
+            subagent_anchors: BTreeMap::new(),
+            subagent_model: Default::default(),
             expanded_subagent: None,
             skill_search: TextEdit::new(""),
             selected_skill: None,

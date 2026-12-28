@@ -380,7 +380,7 @@ impl ThemeTokens {
             dark,
             accent_id: accent,
             canvas,
-            sidebar: pick("#f9f9f9", "#111113"),
+            sidebar: pick_a(canvas, hex("#111113")),
             surface_muted: pick("#f1f1f3", "#25252b"),
             card: pick("#ffffff", "#202024"),
             raised: pick("#ffffff", "#242429"),

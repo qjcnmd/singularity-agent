@@ -518,7 +518,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .fill(tokens.sidebar)
         .child(titlebar)
         .child(workspace);
-    let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
+    let mut root = el().key("workspace-layer").w_full().h_full().child(shell);
     if app.right_rail.is_visible() {
         let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
         let rail_max_w =
@@ -604,6 +604,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             sky,
             tokens,
             &app.model_picker,
+            None,
             reduced_motion,
             |s: &mut DesktopApp| &mut s.model_picker,
             dispatch::handle_model_picker,
@@ -674,6 +675,13 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(lightbox);
     }
 
+    // Rune suppresses backdrop blur when Windows transparency effects are off.
+    let workspace_layer = if app.store.ui.settings_modal_open {
+        root.blur(8.0)
+    } else {
+        root
+    };
+    let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(workspace_layer);
     if app.store.ui.settings_modal_open {
         let modal = settings_modal_view(
             &app.store,

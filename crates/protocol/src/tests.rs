@@ -21,7 +21,7 @@ fn rpc_method_samples() -> Vec<(&'static str, Value)> {
         ("workspace.add", json!({ "root": "/repo" })),
         ("workspace.remove", json!({ "workspaceRoot": "/repo" })),
         ("subagent.settingsRead", json!({})),
-        ("subagent.settingsSave", json!({"locked": ["skills"], "skills": false})),
+        ("subagent.settingsSave", json!({"tools":["read"], "skills": false})),
         ("model.read", json!({})),
         (
             "model.saveProvider",

@@ -154,6 +154,16 @@ pub fn settings_modal_view<S: 'static>(
                 .child(col().w_full().min_w(0.0).pt(22.0).px(28.0).pb(28.0).child(pane_body)),
         )
         .child(close_btn);
+    let panel = row()
+        .w_full()
+        .h_full()
+        .radius(RADIUS_MODAL)
+        .continuous_corners()
+        .clip_rounded(RADIUS_MODAL)
+        .fill(tokens.canvas)
+        .child(sidebar)
+        .child(vline(tokens.line))
+        .child(main);
     let card = apply_shadows(
         row()
             .key("settings-modal")
@@ -161,12 +171,7 @@ pub fn settings_modal_view<S: 'static>(
             .h(modal_h)
             .radius(RADIUS_MODAL)
             .continuous_corners()
-            .clip_rounded(RADIUS_MODAL)
-            .fill(tokens.canvas)
-            .border(1.0, tokens.line)
-            .child(sidebar)
-            .child(vline(tokens.line))
-            .child(main),
+            .child(panel),
         &tokens.shadows.floating,
     );
 
@@ -180,8 +185,7 @@ pub fn settings_modal_view<S: 'static>(
         .key("settings-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(tokens.canvas.alpha(0.58))
-        .backdrop_blur(rune::BackdropBlur::new(3.0))
+        .fill(tokens.canvas.alpha(0.32))
         .child(card)
         .transition(rune::Transition::opacity())
         .transition_motion(
@@ -189,6 +193,11 @@ pub fn settings_modal_view<S: 'static>(
             rune::Curve::tween(crate::ui::motion::DUR_MENU as f32, rune::Easing::EASE_IN),
         );
 
+    if let Some(menu) =
+        super::subagents::picker(store, tokens, ui, viewport_size, on_action.clone(), on_ui.clone())
+    {
+        overlay = overlay.child(menu);
+    }
     let sub_p = ui.sub_dialog_enter.progress();
     if let Some(ref mf) = ui.model_editor {
         let proto = ui.provider_editor.as_ref().map_or(ProviderApiProtocol::Messages, |p| p.protocol);

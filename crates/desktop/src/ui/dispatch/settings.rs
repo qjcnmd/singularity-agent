@@ -41,12 +41,14 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             app.settings.discovered_models = None;
             app.settings.discovered_picked.clear();
             app.settings.protocol_picker_open = false;
+            app.settings.expanded_subagent = None;
             app.store.ui.settings_modal_open = false;
             refresh_context_preview(app);
             ensure_data_loaded(app);
         }
         SettingsAction::SelectSection(section) => {
             if app.settings.active_section != section {
+                app.settings.expanded_subagent = None;
                 app.settings.active_section = section;
             }
             fetch_settings_section(app, section);
@@ -289,7 +291,38 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 app.store.pending.subagent_settings_error = None;
             }
         }
+        SettingsAction::SubagentAnchor(field, rect) => {
+            if !rect_close(app.settings.subagent_anchors.get(&field).copied(), rect) {
+                app.settings.subagent_anchors.insert(field, rect);
+            }
+        }
+        SettingsAction::PickSubagentModel(action) => {
+            use crate::ui::model_picker::ModelPickerAction;
+            match action {
+                ModelPickerAction::Close => app.settings.expanded_subagent = None,
+                ModelPickerAction::OpenSettingsModels => {
+                    handle_settings(app, SettingsAction::SelectSection(SettingsSection::Models));
+                }
+                _ => {
+                    if let Some(options) = &app.store.backend.subagent_options {
+                        let mut next =
+                            app.store.ui.subagent_draft.clone().unwrap_or_else(|| options.settings.clone());
+                        if let Some(mut model) = action
+                            .selection(app.model_catalog(), super::super::settings::subagent_selection(&next))
+                        {
+                            next.reasoning_effort = model.reasoning.take();
+                            next.model = Some(model);
+                            handle_settings(app, SettingsAction::EditSubagents(Box::new(next)));
+                        }
+                    }
+                }
+            }
+        }
         SettingsAction::ToggleSubagentField(field) => {
+            if field == protocol::SubagentField::Model {
+                app.settings.subagent_model = Default::default();
+                app.settings.subagent_model.snap_open();
+            }
             let expanded = &mut app.settings.expanded_subagent;
             *expanded = (*expanded != Some(field)).then_some(field);
         }

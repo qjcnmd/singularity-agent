@@ -492,39 +492,11 @@ pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {
 
 pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
     match action {
-        ModelPickerAction::SelectModel { provider_id, model_id } => {
-            let effort = app
-                .model_catalog()
-                .and_then(|c| c.providers.iter().find(|p| p.provider_id == provider_id))
-                .and_then(|p| p.models.iter().find(|m| m.model_id == model_id))
-                .and_then(|m| m.reasoning_variants.as_ref())
-                .and_then(|vs| {
-                    let prev = app.current_selection().and_then(|s| s.reasoning);
-                    prev.filter(|p| vs.contains(p))
-                        .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
-                        .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
-                        .or_else(|| vs.first().cloned())
-                });
-            let next = ModelSelection {
-                provider: provider_id,
-                model: model_id,
-                reasoning: effort,
-            };
-            apply_model_selection(app, next);
-        }
-        ModelPickerAction::SetEffort(effort) => {
-            if let Some(mut sel) = app.current_selection() {
-                sel.reasoning = Some(effort);
-                apply_model_selection(app, sel);
-            }
-        }
-        ModelPickerAction::ToggleEffort => {
-            if let Some(mut sel) = app.current_selection() {
-                sel.reasoning = Some(match sel.reasoning.as_deref() {
-                    Some("off") => "on".to_owned(),
-                    _ => "off".to_owned(),
-                });
-                apply_model_selection(app, sel);
+        ModelPickerAction::SelectModel { .. }
+        | ModelPickerAction::SetEffort(_)
+        | ModelPickerAction::ToggleEffort => {
+            if let Some(next) = action.selection(app.model_catalog(), app.current_selection()) {
+                apply_model_selection(app, next);
             }
         }
         ModelPickerAction::Close => {

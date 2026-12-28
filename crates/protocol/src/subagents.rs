@@ -24,7 +24,6 @@ pub struct SubagentSettings {
     pub tools: Option<BTreeSet<String>>,
     pub skills: Option<bool>,
     pub mcp: Option<BTreeSet<String>>,
-    pub locked: BTreeSet<SubagentField>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,10 +41,10 @@ pub struct SubagentOptions {
     pub tools: Vec<String>,
     pub instructions: Vec<String>,
     pub mcp: Vec<String>,
-    /// Hint shown when an unlocked saved reference became invalid and fell back.
+    /// Hint shown when a saved module reference became invalid and fell back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
-    /// Reason the subagent module is unavailable because a locked reference is invalid.
+    /// Reason the subagent module is unavailable because a fixed model or reasoning effort is invalid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
 }
