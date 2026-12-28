@@ -162,11 +162,14 @@ fn push_dot(shape: Shape, c: [f32; 2], r: f32, color: Color) -> Shape {
     shape.segment([c[0] - 0.01, c[1]], [c[0] + 0.01, c[1]], r * 2.0, LineCap::Round, color)
 }
 
+pub(super) const HOVER_SEC: f32 = 0.85;
+
 pub(super) fn hover_icon(kind: ActivityIcon, size: f32, color: Color, progress: f32) -> El {
     let period = match kind {
         ActivityIcon::WebSearch | ActivityIcon::LocalSearch => {
             return search_hover_icon(size, color, progress);
         }
+        ActivityIcon::Model | ActivityIcon::Instructions => HOVER_SEC,
         ActivityIcon::Thinking => THINK_SEC,
         ActivityIcon::Subagent => BLINK_SEC,
         ActivityIcon::Mcp => MCP_SEC,
@@ -181,11 +184,11 @@ pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running
     let shape = match kind {
         ActivityIcon::Model | ActivityIcon::Instructions => {
             let progress = if running {
-                ease_in_out(time_sec / CYCLE_SEC)
+                super::motion::ease_css_in_out(f64::from(time_sec) / (0.78 * 0.9))
             } else {
                 1.0
             };
-            build_setting_icon(kind, w, color, progress)
+            build_setting_icon(kind, stroke_w(size, 1.65), color, progress)
         }
         ActivityIcon::PanelP13 => build_panel_p13(w, color, time_sec),
         ActivityIcon::StepsSummary => build_steps_summary(w, color, running, time_sec),
@@ -210,25 +213,33 @@ pub fn render_activity_icon(kind: ActivityIcon, size: f32, color: Color, running
 fn build_setting_icon(kind: ActivityIcon, w: f32, color: Color, progress: f32) -> Shape {
     static CUBE: OnceLock<Path> = OnceLock::new();
     static PAGE: OnceLock<Path> = OnceLock::new();
-    let (outline, lines): (_, &[[[f32; 2]; 2]]) = if kind == ActivityIcon::Model {
+    static EDGES: OnceLock<Path> = OnceLock::new();
+    static LINES: OnceLock<Path> = OnceLock::new();
+    let (outline, detail) = if kind == ActivityIcon::Model {
         (
             cached_path(&CUBE, "M12 2L21 7V17L12 22L3 17V7Z"),
-            &[
-                [[12.0, 12.0], [3.0, 7.0]],
-                [[12.0, 12.0], [21.0, 7.0]],
-                [[12.0, 12.0], [12.0, 22.0]],
-            ],
+            cached_path(&EDGES, "M3 7l9 5 9-5M12 12v10"),
         )
     } else {
         (
             cached_path(&PAGE, "M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11ZM14 2.5v6h6"),
-            &[[[8.0, 12.0], [16.0, 12.0]], [[8.0, 16.0], [13.0, 16.0]]],
+            cached_path(&LINES, "M8 12h8m-8 4h5"),
         )
     };
     let mut shape = push_path(Shape::new(), outline, w, color);
-    for &[start, end] in lines {
-        let tip = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * progress);
-        shape = shape.segment(start, tip, w, LineCap::Round, color);
+    if progress >= 1.0 {
+        return push_path(shape, detail, w, color);
+    }
+    // SVG dash offsets use the whole path length and restart at each move.
+    let length = |points: &[[f32; 2]]| {
+        points.windows(2).map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1])).sum::<f32>()
+    };
+    let drawn = progress * detail.subpaths.iter().map(|sub| length(&sub.points)).sum::<f32>();
+    for sub in &detail.subpaths {
+        let segment = slice_polyline(&sub.points, false, 0.0, drawn / length(&sub.points));
+        if segment.len() >= 2 {
+            shape = shape.stroke_with(segment, false, w, LineCap::Round, color);
+        }
     }
     shape
 }

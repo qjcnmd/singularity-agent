@@ -429,7 +429,7 @@ impl Default for SettingsUi {
             skill_detail_enter: EnterAnim::settled(DUR_SMOOTH),
             instructions_enter: EnterAnim::settled(DUR_FADE),
             hovered_icon: None,
-            icon_motion: EnterAnim::settled(0.85),
+            icon_motion: EnterAnim::settled(f64::from(super::activity_icons::HOVER_SEC)),
             sub_dialog_enter: EnterAnim::settled(DUR_SPRING),
         }
     }
