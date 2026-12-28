@@ -44,7 +44,6 @@ impl SessionStore {
         let version: u32 = txn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                txn.execute_batch(include_str!("schema.sql"))?;
                 txn.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             DATABASE_VERSION => {}
@@ -54,9 +53,7 @@ impl SessionStore {
                 )));
             }
         }
-        txn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS sessions_root_updated ON sessions(root_key, updated_at DESC, id);",
-        )?;
+        txn.execute_batch(include_str!("schema.sql"))?;
         txn.commit()?;
         let read_db = Connection::open_with_flags(
             &path,

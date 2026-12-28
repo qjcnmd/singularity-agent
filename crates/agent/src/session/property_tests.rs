@@ -767,8 +767,11 @@ proptest! {
             serde_json::to_vec(mgr.data().entries()).expect("ser"),
             snapshot_branches(&mgr),
         );
+        conn.execute_batch("DROP TABLE subagents").expect("v1 database without subagents");
         drop((mgr, store, conn));
-        let reopened = SessionStore::open(&home).expect("final reopen").open_session(&sid).expect("final open");
+        let store = SessionStore::open(&home).expect("final reopen");
+        prop_assert!(store.list_subagents(&sid).expect("list subagents").is_empty());
+        let reopened = store.open_session(&sid).expect("final open");
         prop_assert_eq!(serde_json::to_vec(reopened.data().entries()).expect("ser"), final_bytes);
         prop_assert_eq!(snapshot_branches(&reopened), final_branches);
     }

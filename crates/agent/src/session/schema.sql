@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at DESC, id);
+CREATE INDEX IF NOT EXISTS sessions_root_updated ON sessions(root_key, updated_at DESC, id);
 
 CREATE TABLE IF NOT EXISTS entries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
