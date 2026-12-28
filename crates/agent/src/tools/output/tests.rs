@@ -1,28 +1,9 @@
-use std::path::PathBuf;
-
-use uuid::Uuid;
-
 use super::{COMMAND_MAX_BYTES, COMMAND_MODEL_MAX_BYTES, CaptureState, WEB_MAX_BYTES};
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(prefix: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&path).expect("create test temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::test_support::TempDir;
 
 #[test]
 fn capture_state_short_header_oversized_line_preserves_head_tail_and_spill() {
-    let dir = TestDir::new("p17-capture-20k");
+    let dir = TempDir::new("p17-capture-20k");
     let huge_body = format!("HEAD_20K_{}_TAIL_20K", "中".repeat(9_000));
     let raw = format!("{{\n  \"docid\": \"d1\",\n  \"text\": \"{huge_body}\"\n}}\n");
 
@@ -51,7 +32,7 @@ fn capture_state_drained_tail_above_96kb_preserves_both_head_and_tail_of_oversiz
     let full = super::truncate_folded_lines(&repeated, true, 3, COMMAND_MODEL_MAX_BYTES);
     assert_eq!(full.content, "warn\n... (repeated 3 times)\nend");
 
-    let dir = TestDir::new("p17-capture-120k");
+    let dir = TempDir::new("p17-capture-120k");
     let mut bounded = CaptureState::new(dir.0.clone());
     bounded.ingest(&"line\n".repeat(super::COMMAND_HEAD_LINES + 1));
     assert_eq!(bounded.head.lines().count(), super::COMMAND_HEAD_LINES);
@@ -88,7 +69,7 @@ fn capture_state_drained_tail_above_96kb_preserves_both_head_and_tail_of_oversiz
 
 #[test]
 fn format_head_tail_and_head_bounded_fill_remaining_budget_after_short_header() {
-    let dir = TestDir::new("p17-unfolded-60k");
+    let dir = TempDir::new("p17-unfolded-60k");
     let huge_body = format!("HEAD_UNFOLDED_{}_TAIL_UNFOLDED", "字".repeat(20_000));
     let raw = format!("header1\nheader2\n{huge_body}\nfooter\n");
 

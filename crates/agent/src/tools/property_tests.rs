@@ -13,6 +13,7 @@ use super::{
     ToolRegistrySnapshot, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool, bash, edit, edit_execute,
     format_head_bounded, glob, grep, mcp, read, write,
 };
+use crate::test_support::{TempDir, unicode_seed_strategy};
 
 fn test_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -22,26 +23,6 @@ fn test_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("create tool property test tokio runtime")
     })
-}
-
-fn unicode_seed_strategy(min_len: usize, max_len: usize) -> impl Strategy<Value = String> {
-    const CHARS: &[char] = &['a', 'Z', '0', ' ', '\n', '中', '文', '测', '试', '🚀', 'é'];
-    prop::collection::vec(proptest::sample::select(CHARS), min_len..max_len)
-        .prop_map(|chars| chars.into_iter().collect())
-}
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("singularity-tools-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn registry() -> ToolRegistrySnapshot {

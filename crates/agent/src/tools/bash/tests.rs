@@ -1,49 +1,24 @@
 use super::exec::{INLINE_COMMAND_MAX_BYTES, Outcome, Process, ProcessEvent};
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use protocol::{BackgroundTaskState, ModelSelection};
+use protocol::BackgroundTaskState;
 use tokio_util::sync::CancellationToken;
 
 use super::spec::RunCommand;
 use super::{BashCommand, BashTaskUpdate, BashTasks};
-use crate::session::{BackgroundTask, CommandOutputSnapshot, SessionStore, SessionWriter};
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("singularity-bash-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::session::{BackgroundTask, CommandOutputSnapshot, SessionWriter};
+use crate::test_support::{TempDir, new_test_session};
 
 #[tokio::test]
 async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
-    let tmp = TempDir::new("terminal-busy");
-    let home = tmp.0.join("home");
-    let ws = tmp.0.join("ws");
+    let (tmp, _store, _id, mgr) = new_test_session("terminal-busy", "p", "m");
+    let ws = mgr.data().cwd().to_owned();
     let out_dir = tmp.0.join("out");
-    std::fs::create_dir_all(&ws).expect("ws");
     std::fs::create_dir_all(&out_dir).expect("out");
-
-    let store = SessionStore::open(&home).expect("open store");
-    let sel = ModelSelection {
-        provider: "p".into(),
-        model: "m".into(),
-        reasoning: None,
-    };
-    let mgr = store.create(&ws, uuid::Uuid::now_v7(), sel, Vec::new()).expect("create session");
     let writer = SessionWriter::new(mgr);
 
     let tasks_ref: Arc<OnceLock<Weak<BashTasks>>> = Arc::new(OnceLock::new());
@@ -343,21 +318,7 @@ fn reconcile_counts(data: &crate::session::SessionData, tid: &str) -> (usize, Ve
 
 #[tokio::test]
 async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_failure() {
-    let tmp = TempDir::new("reconcile-atomic");
-    let home = tmp.0.join("home");
-    let ws = tmp.0.join("ws");
-    std::fs::create_dir_all(&ws).expect("ws");
-
-    let store = SessionStore::open(&home).expect("open store");
-    let sel = ModelSelection {
-        provider: "p".into(),
-        model: "m".into(),
-        reasoning: None,
-    };
-    let sid = uuid::Uuid::now_v7();
-    let sid_str = sid.to_string();
-    let mut mgr = store.create(&ws, sid, sel, Vec::new()).expect("create session");
-
+    let (tmp, store, sid_str, mut mgr) = new_test_session("reconcile-atomic", "p", "m");
     mgr.append_record(crate::session::LedgerRecord::BackgroundTaskUpdated {
         task: orphan_task("task-1", "sleep 10"),
     })
@@ -380,7 +341,7 @@ async fn reconcile_interrupted_is_atomic_per_task_and_observable_on_mid_batch_fa
         }),
     );
 
-    let conn = rusqlite::Connection::open(home.join("singularity.db")).expect("open raw db");
+    let conn = rusqlite::Connection::open(tmp.0.join("home").join("singularity.db")).expect("open raw db");
     conn.execute_batch(
         "CREATE TRIGGER reject_task2_notif BEFORE INSERT ON entries \
          WHEN instr(NEW.payload_json, 'Task task-2: interrupted') > 0 \

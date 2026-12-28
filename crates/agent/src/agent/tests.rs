@@ -15,7 +15,8 @@ use super::{
     AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
 };
 use crate::session::{SessionStore, SessionWriter};
-use crate::tools::{BashTasks, FileReadTracker, ToolConcurrency};
+use crate::test_support::TempDir;
+use crate::tools::ToolConcurrency;
 
 #[test]
 fn can_start_tool_pairwise_compatibility_is_symmetric() {
@@ -71,20 +72,6 @@ fn out_of_order_scheduler_avoids_hol_blocking_while_preserving_causality() {
     assert_eq!(select_next_ready_index([&ws_read, &read_b], &[&write_a]), Some(1));
     assert_eq!(select_next_ready_index([&ws_read, &write_b], &[&write_a]), None);
     assert_eq!(select_next_ready_index([&barrier, &parallel], &[&read_a]), None);
-}
-
-pub(super) struct TempDir(PathBuf);
-impl TempDir {
-    pub(super) fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("singularity-agent-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -321,18 +308,16 @@ pub(super) fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<Prefix
     let provider = ModelClient::new(&models, &selection).expect("build model client");
     let store = SessionStore::open(&home).expect("open session store");
     let session = store.create(&cwd, uuid::Uuid::now_v7(), selection, Vec::new()).expect("create session");
-    let writer = SessionWriter::new(session);
-    let prefix_cache = Arc::new(PrefixCache::default());
-    let handles = SessionHandles {
-        collaboration: Default::default(),
-        bash_tasks: BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
-        session: writer,
+    let handles = SessionHandles::new(
+        SessionWriter::new(session),
         models,
-        mcp: Arc::new(McpManager::open(home.clone())),
-        prefix_cache: Arc::clone(&prefix_cache),
-        file_reads: Arc::new(FileReadTracker::default()),
-        steering_inbox: SteeringInboxHandle::default(),
-    };
+        Arc::new(McpManager::open(home.clone())),
+        app_core::ConfigEpoch::default(),
+        SteeringInboxHandle::default(),
+        super::Collaboration::default(),
+        |_| {},
+    );
+    let prefix_cache = Arc::clone(&handles.prefix_cache);
     let config = AgentConfig {
         instruction_home: home,
         disabled_modules: Vec::new(),

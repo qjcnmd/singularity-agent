@@ -1,7 +1,8 @@
 use super::*;
 use crate::agent::Agent;
-use crate::agent::tests::{TempDir, make_request_context};
+use crate::agent::tests::make_request_context;
 use crate::session::SessionStore;
+use crate::test_support::TempDir;
 use model::Message;
 use protocol::ModelSelection;
 
