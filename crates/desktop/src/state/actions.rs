@@ -188,31 +188,26 @@ impl AppStore {
     }
 
     pub(crate) fn sync_subagent_detail(&mut self, bridge: &Bridge) {
-        let target = self.backend.file_tabs.active_tab().and_then(|tab| match tab {
-            FileTab::Subagent { agent_id, .. } if !self.backend.file_panel_hidden => Some(agent_id),
-            _ => None,
-        });
         let Some(view) = self.backend.sync.session.as_mut() else {
             bridge.stop_subagent_reader();
             return;
         };
-        let Some(id) = target.filter(|id| view.subagents.iter().any(|a| &a.agent_id == *id)) else {
+        let target = match self.backend.file_tabs.active_tab() {
+            Some(FileTab::Subagent { agent_id, .. }) if !self.backend.file_panel_hidden => Some(agent_id),
+            _ => None,
+        };
+        let Some(agent_id) = target.filter(|id| view.subagents.iter().any(|a| &a.agent_id == *id)) else {
             view.subagent_detail = None;
             bridge.stop_subagent_reader();
             return;
         };
-        if view.subagent_detail.as_ref().is_none_or(|d| &d.agent_id != id) {
-            view.subagent_detail = Some(super::execution::SubagentDetail {
-                agent_id: id.clone(),
-                ..Default::default()
-            });
-        }
-        if let Some(detail) = &mut view.subagent_detail
-            && detail.seq.is_none()
-        {
+        let detail = &mut view.subagent_detail;
+        detail.take_if(|d| &d.agent_id != agent_id);
+        let detail = detail.get_or_insert_with(|| super::execution::SubagentDetail::new(agent_id.clone()));
+        if detail.seq.is_none() {
             let seq = bridge.next_request_id();
             detail.seq = Some(seq);
-            bridge.read_subagent(view.summary.thread_id.clone(), detail.agent_id.clone(), seq);
+            bridge.read_subagent(view.summary.thread_id.clone(), agent_id.clone(), seq);
         }
     }
 

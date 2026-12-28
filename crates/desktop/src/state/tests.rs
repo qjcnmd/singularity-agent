@@ -919,11 +919,9 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Running);
     let session = store.backend.sync.session.as_mut().unwrap();
     assert_eq!(session.subagents.len(), 1);
-    session.subagent_detail = Some(super::execution::SubagentDetail {
-        agent_id: "child".into(),
-        seq: Some(7),
-        ..Default::default()
-    });
+    let mut detail = super::execution::SubagentDetail::new("child".into());
+    detail.seq = Some(7);
+    session.subagent_detail = Some(detail);
     update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Completed);
     assert!(!store.apply_bridge_event(
         BridgeEvent::SubagentRead {
@@ -933,8 +931,25 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         None,
         Instant::now(),
     ));
-    let detail = store.backend.sync.session.as_ref().unwrap().subagent_detail.as_ref().unwrap();
-    assert!(detail.seq.is_none() && detail.history.is_none());
+    let session = store.backend.sync.session.as_mut().unwrap();
+    let detail = session.subagent_detail.as_mut().unwrap();
+    assert!(detail.seq.is_none() && detail.history().is_none());
+
+    let mut history = test_session_read().history;
+    history.turns.clone_from(&session.facts);
+    detail.replace_history(Ok(history));
+    assert!(!detail.timeline().is_empty());
+    detail.update(Some(TurnEvent::TextDelta {
+        item_id: "child-delta".into(),
+        thinking: false,
+        delta: "新进度".into(),
+    }));
+    assert!(
+        detail
+            .timeline()
+            .iter()
+            .any(|r| matches!(&r.item, TimelineItem::History(item) if item.id() == "child-delta"))
+    );
     assert_eq!(store.timeline_revision(), revision);
 
     let update = |store: &mut AppStore, id: &str, phase, state| {

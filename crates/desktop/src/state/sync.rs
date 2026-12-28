@@ -330,7 +330,7 @@ pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamRedu
                                 .iter()
                                 .find(same)
                                 .is_none_or(|prev| prev.state != next.state)
-                                || detail.history.as_ref().is_some_and(Result::is_err) =>
+                                || detail.history().is_some_and(Result::is_err) =>
                         {
                             detail.seq = None;
                         }

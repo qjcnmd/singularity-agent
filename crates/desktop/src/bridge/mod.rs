@@ -388,8 +388,14 @@ impl Bridge {
     }
 
     pub fn read_subagent(&self, session_id: String, agent_id: String, seq: u64) {
-        self.stop_subagent_reader();
         let Some(runtime) = &self.runtime else { return };
+        let mut active_reader = self.subagent_reader.lock().expect("subagent reader poisoned");
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(previous) = active_reader.take() {
+            previous.abort();
+        }
         let server = Arc::clone(&self.server);
         let queue = self.queue.clone();
         let reader = runtime.spawn(async move {
@@ -398,11 +404,16 @@ impl Bridge {
                 Err(error) => (Err(error), None),
             };
             // A background command can keep the child alive before its next turn starts.
-            let current = result.as_ref().ok().and_then(|h| h.turns.last()).map(|turn| turn.turn_id.clone());
+            let same_turn = result
+                .as_ref()
+                .ok()
+                .and_then(|history| history.turns.last())
+                .zip(events.as_ref())
+                .is_some_and(|(turn, (id, _))| &turn.turn_id == id);
             queue.push_event(BridgeEvent::SubagentRead { seq, result });
-            if let Some((turn_id, mut events)) = events {
+            if let Some((_, mut events)) = events {
                 while let Ok(event) = events.recv().await {
-                    if current.as_ref() != Some(&turn_id) {
+                    if !same_turn {
                         break;
                     }
                     queue.push_event(BridgeEvent::SubagentUpdate { seq, event: Some(event) });
@@ -411,7 +422,7 @@ impl Bridge {
                 queue.push_event(BridgeEvent::SubagentUpdate { seq, event: None });
             }
         });
-        *self.subagent_reader.lock().expect("subagent reader poisoned") = Some(reader.abort_handle());
+        *active_reader = Some(reader.abort_handle());
     }
 
     fn spawn_rpc<F, Fut>(&self, map_event: F)

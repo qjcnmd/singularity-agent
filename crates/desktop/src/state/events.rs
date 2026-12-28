@@ -226,41 +226,17 @@ impl AppStore {
                 true
             }
             BridgeEvent::SubagentRead { seq, result } => {
-                if let Some(detail) =
-                    self.backend.sync.session.as_mut().and_then(|s| s.subagent_detail.as_mut())
-                    && detail.seq == Some(seq)
-                {
-                    detail.history = Some(result);
-                    detail.preparing = None;
-                    return true;
-                }
-                false
-            }
-            BridgeEvent::SubagentUpdate { seq, event } => {
-                let Some(detail) = self
-                    .backend
-                    .sync
-                    .session
-                    .as_mut()
-                    .and_then(|s| s.subagent_detail.as_mut())
-                    .filter(|d| d.seq == Some(seq))
-                else {
+                let Some(detail) = self.active_subagent(seq) else {
                     return false;
                 };
-                if let (Some(event), Some(Ok(history))) = (event, &mut detail.history) {
-                    detail.timeline.clear();
-                    super::execution::apply_turn_event(
-                        &mut history.turns,
-                        &mut detail.preparing,
-                        protocol::TurnEventEnvelope {
-                            turn_id: None,
-                            phase: protocol::SessionPhase::Running,
-                            event,
-                        },
-                    );
-                } else {
-                    detail.seq = None;
-                }
+                detail.replace_history(result);
+                true
+            }
+            BridgeEvent::SubagentUpdate { seq, event } => {
+                let Some(detail) = self.active_subagent(seq) else {
+                    return false;
+                };
+                detail.update(event);
                 true
             }
             BridgeEvent::SubagentStopped { session_id, agent_id, result } => {
@@ -503,6 +479,16 @@ impl AppStore {
                 true
             }
         }
+    }
+
+    fn active_subagent(&mut self, seq: u64) -> Option<&mut super::execution::SubagentDetail> {
+        self.backend
+            .sync
+            .session
+            .as_mut()?
+            .subagent_detail
+            .as_mut()
+            .filter(|d| d.seq == Some(seq))
     }
 
     pub(super) fn apply_rewound_session(
