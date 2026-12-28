@@ -416,15 +416,15 @@ impl SessionActor {
             }
             Some(WorkerKind::Operation(source)) => {
                 self.state.cancel_operation();
-                let summary = self.view.summary.clone();
-                let summary_version = self.view.summary_version;
                 self.settle(
                     source,
-                    OperationSettlement::without_terminal(Err(protocol::TurnErrorDetail {
-                        message: "内部工作任务异常中断，请重试。".into(),
-                        item_id: None,
-                    })),
-                    (summary_version, summary),
+                    OperationSettlement {
+                        summary_snapshot: (self.view.summary_version, self.view.summary.clone()),
+                        terminal: Err(protocol::TurnErrorDetail {
+                            message: "内部工作任务异常中断，请重试。".into(),
+                            item_id: None,
+                        }),
+                    },
                 );
             }
             Some(WorkerKind::BackgroundShutdown) => {

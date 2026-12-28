@@ -6,7 +6,6 @@ use agent::session::{SessionStore, SessionWriter};
 use protocol::{
     ContextGroup, ContextModule, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog,
     RedactedProvider, RedactedWebSearchConfig, SessionOperation, StreamEnvelope, StreamEvent, TurnEvent,
-    TurnStatus,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -108,11 +107,13 @@ async fn failed_manual_compaction_keeps_queued_user_input() {
     let summary_snapshot = writer.read_async(agent::session::SessionData::summary_snapshot).await;
     actor.settle(
         SessionOperation::Compaction,
-        OperationSettlement::without_terminal(Err(protocol::TurnErrorDetail {
-            message: "manual compaction failed".into(),
-            item_id: None,
-        })),
-        summary_snapshot,
+        OperationSettlement {
+            summary_snapshot,
+            terminal: Err(protocol::TurnErrorDetail {
+                message: "manual compaction failed".into(),
+                item_id: None,
+            }),
+        },
     );
     assert!(
         actor.resources.handles.steering_inbox.has_user_input(),
@@ -387,11 +388,8 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
                 context_window: 128_000,
                 reply: update_tx,
             });
-            actor.settle(
-                SessionOperation::Turn,
-                OperationSettlement::without_terminal(Ok(TurnStatus::Stopped)),
-                summary_snapshot,
-            );
+            actor
+                .settle(SessionOperation::Turn, OperationSettlement { summary_snapshot, terminal: Ok(None) });
         })))
         .expect("overlap rename and settle");
     update_rx.await.expect("update recv").expect("update ok");

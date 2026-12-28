@@ -6,7 +6,7 @@ use super::turn::OperationSettlement;
 use super::{Command, ConversationError, Operation};
 use crate::runtime::history::HistoryProjector;
 use agent::agent::{QueuedInput, UserInput};
-use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnStatus};
+use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnEvent};
 use tokio::sync::oneshot;
 
 impl SessionActor {
@@ -22,31 +22,30 @@ impl SessionActor {
         operation
     }
 
-    pub(super) fn settle(
-        &mut self,
-        source: SessionOperation,
-        settlement: OperationSettlement,
-        summary_snapshot: (u64, protocol::ThreadSummary),
-    ) {
-        if let Some(terminal) = settlement.terminal {
-            self.apply_committed_entry(&terminal.entry, Some(terminal.summary_snapshot));
-            self.publish_event(terminal.event);
-        }
-        let failed = matches!(&settlement.result, Err(_) | Ok(TurnStatus::Failed));
-        let failure = settlement.result.err().map(|error| SessionFailure { source, error });
+    pub(super) fn settle(&mut self, source: SessionOperation, settlement: OperationSettlement) {
+        self.view.sync_summary(settlement.summary_snapshot);
+        let failed = match settlement.terminal {
+            Ok(Some((entry, event))) => {
+                let failed = matches!(event, TurnEvent::TurnFailed { .. });
+                self.apply_committed_entry(&entry, None);
+                self.publish_event(event);
+                failed
+            }
+            Ok(None) => false,
+            Err(error) => {
+                self.view.failure = Some(SessionFailure { source, error });
+                true
+            }
+        };
         // Input queued while a manual compaction runs belongs to the next turn. Only a failed
         // turn discards it; a failed compaction leaves the queue intact.
         if failed && source != SessionOperation::Compaction {
             self.state.pause_background_resume(&self.resources.handles.steering_inbox);
         }
-        if failure.is_some() {
-            self.view.failure = failure;
-        }
         if !self.lifecycle.is_active() {
             self.state.pending_model = None;
         }
         self.state.turn = None;
-        self.view.sync_summary(summary_snapshot);
         let summary = self.view.summary.clone();
         let payload = self.runtime();
         self.publish(StreamEvent::SessionSettled {
@@ -115,14 +114,8 @@ impl SessionActor {
                 SessionOperation::Turn => resources.run_single_turn(&operation, &mailbox, &mut emit).await,
                 SessionOperation::Compaction => resources.compact_thread(&operation, &mut emit).await,
             };
-            let summary_snapshot = match &settlement.terminal {
-                Some(terminal) => terminal.summary_snapshot.clone(),
-                None => {
-                    resources.handles.session.read_async(agent::session::SessionData::summary_snapshot).await
-                }
-            };
             let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
-                actor.settle(source, settlement, summary_snapshot);
+                actor.settle(source, settlement);
             })));
         });
     }

@@ -10,24 +10,21 @@ use tokio_util::sync::CancellationToken;
 use super::actor::ConversationResources;
 use super::{Command, Conversation, ConversationError, InspectPermit, Mailbox, Operation, SessionCommand};
 
-pub(super) struct TerminalTurn {
-    pub(super) entry: SessionEntry,
-    pub(super) summary_snapshot: (u64, ThreadSummary),
-    pub(super) event: TurnEvent,
-}
-
 pub(super) struct OperationSettlement {
-    pub(super) result: Result<TurnStatus, TurnErrorDetail>,
-    pub(super) terminal: Option<TerminalTurn>,
-}
-
-impl OperationSettlement {
-    pub(super) fn without_terminal(result: Result<TurnStatus, TurnErrorDetail>) -> Self {
-        Self { result, terminal: None }
-    }
+    pub(super) summary_snapshot: (u64, ThreadSummary),
+    pub(super) terminal: Result<Option<(SessionEntry, TurnEvent)>, TurnErrorDetail>,
 }
 
 impl ConversationResources {
+    async fn without_terminal(&self, result: Result<(), TurnErrorDetail>) -> OperationSettlement {
+        let summary_snapshot =
+            self.handles.session.read_async(agent::session::SessionData::summary_snapshot).await;
+        OperationSettlement {
+            summary_snapshot,
+            terminal: result.map(|()| None),
+        }
+    }
+
     pub(super) async fn run_single_turn(
         self: &Arc<Self>,
         operation: &Arc<Operation>,
@@ -42,20 +39,15 @@ impl ConversationResources {
         let ready = match prepared {
             Ok(PreparedTurn::Ready(ready)) => *ready,
             result => {
-                let error = result.err();
-                let user_stopped = operation.user_stopped();
-                let outcome = match error {
-                    Some(error) if !user_stopped => TurnOutcome::Failed(error),
-                    _ if user_stopped => TurnOutcome::Completed(TurnCompletionStatus::Stopped),
-                    _ => TurnOutcome::Completed(TurnCompletionStatus::Interrupted),
+                let outcome = match result {
+                    _ if operation.user_stopped() => Ok(TurnCompletionStatus::Stopped),
+                    Err(error) => Err(error),
+                    Ok(_) => Ok(TurnCompletionStatus::Interrupted),
                 };
                 if operation.started_at.is_some() {
                     return self.finish_turn(&operation.turn_id, outcome).await;
                 }
-                return OperationSettlement::without_terminal(match outcome {
-                    TurnOutcome::Completed(status) => Ok(status.into_turn_status()),
-                    TurnOutcome::Failed(error) => Err(error),
-                });
+                return self.without_terminal(outcome.map(|_| ())).await;
             }
         };
         let ReadyTurn {
@@ -75,34 +67,29 @@ impl ConversationResources {
             actor.publish_event(TurnEvent::TurnStarted { started_at });
         })));
 
-        let run_result = agent.run(sink, &operation.token).await;
-        let cancel_accepted = operation.user_stopped();
-        let outcome = match run_result {
-            Ok(()) if cancel_accepted => TurnOutcome::Completed(TurnCompletionStatus::Stopped),
-            Ok(()) => TurnOutcome::Completed(TurnCompletionStatus::Completed),
-            Err(AgentError::Aborted) if cancel_accepted => {
-                TurnOutcome::Completed(TurnCompletionStatus::Stopped)
+        let outcome = match agent.run(sink, &operation.token).await {
+            Ok(()) | Err(AgentError::Aborted) if operation.user_stopped() => {
+                Ok(TurnCompletionStatus::Stopped)
             }
-            Err(AgentError::Aborted) => TurnOutcome::Completed(TurnCompletionStatus::Interrupted),
-            Err(error) => {
-                if error.is_session_failure() {
-                    return OperationSettlement::without_terminal(Err(error.detail()));
-                }
-                TurnOutcome::Failed(error.detail())
+            Ok(()) => Ok(TurnCompletionStatus::Completed),
+            Err(AgentError::Aborted) => Ok(TurnCompletionStatus::Interrupted),
+            Err(error) if error.is_session_failure() => {
+                return self.without_terminal(Err(error.detail())).await;
             }
+            Err(error) => Err(error.detail()),
         };
         self.finish_turn(&operation.turn_id, outcome).await
     }
 
-    async fn finish_turn(&self, turn_id: &str, outcome: TurnOutcome) -> OperationSettlement {
-        let (turn_status, error) = match &outcome {
-            TurnOutcome::Completed(status) => (status.into_turn_status(), None),
-            TurnOutcome::Failed(error) => (TurnStatus::Failed, Some(error.clone())),
-        };
+    async fn finish_turn(
+        &self,
+        turn_id: &str,
+        outcome: Result<TurnCompletionStatus, TurnErrorDetail>,
+    ) -> OperationSettlement {
         let record = LedgerRecord::OperationFinished {
             turn_id: turn_id.to_owned(),
-            outcome: turn_status,
-            error: error.clone(),
+            outcome: outcome.as_ref().map_or(TurnStatus::Failed, |status| status.into_turn_status()),
+            error: outcome.as_ref().err().cloned(),
         };
         let saved = self
             .handles
@@ -116,23 +103,20 @@ impl ConversationResources {
         let (finished_at, entry, summary_snapshot) = match saved {
             Ok(saved) => saved,
             Err(storage_error) => {
-                let message = match error {
-                    Some(error) => format!("{}; 保存执行结果失败：{storage_error}", error.message),
-                    None => format!("保存执行结果失败：{storage_error}"),
+                let message = match outcome {
+                    Err(error) => format!("{}; 保存执行结果失败：{storage_error}", error.message),
+                    Ok(_) => format!("保存执行结果失败：{storage_error}"),
                 };
-                return OperationSettlement::without_terminal(Err(TurnErrorDetail {
-                    message,
-                    item_id: None,
-                }));
+                return self.without_terminal(Err(TurnErrorDetail { message, item_id: None })).await;
             }
         };
         let event = match outcome {
-            TurnOutcome::Failed(error) => TurnEvent::TurnFailed { error, finished_at, stats: None },
-            TurnOutcome::Completed(status) => TurnEvent::TurnCompleted { status, finished_at, stats: None },
+            Err(error) => TurnEvent::TurnFailed { error, finished_at, stats: None },
+            Ok(status) => TurnEvent::TurnCompleted { status, finished_at, stats: None },
         };
         OperationSettlement {
-            result: Ok(turn_status),
-            terminal: Some(TerminalTurn { entry, summary_snapshot, event }),
+            summary_snapshot,
+            terminal: Ok(Some((entry, event))),
         }
     }
 
@@ -146,25 +130,16 @@ impl ConversationResources {
         let prepared = tokio::task::spawn_blocking(move || resources.prepare_request_context(&selection))
             .await
             .expect("compaction preparation completes while the runtime is running");
-        let mut requests = match prepared {
-            Ok(requests) => requests,
-            Err(_) if operation.user_stopped() => {
-                return OperationSettlement::without_terminal(Ok(TurnStatus::Stopped));
-            }
-            Err(error) => return OperationSettlement::without_terminal(Err(error)),
+        let result = match prepared {
+            Ok(mut requests) => match requests.compact_manual(sink, &operation.token).await {
+                Ok(()) | Err(AgentError::Aborted) => Ok(()),
+                Err(error) if !error.is_session_failure() && operation.user_stopped() => Ok(()),
+                Err(error) => Err(error.detail()),
+            },
+            Err(_) if operation.user_stopped() => Ok(()),
+            Err(error) => Err(error),
         };
-        let result = requests.compact_manual(sink, &operation.token).await;
-        let cancelled = operation.user_stopped();
-        let outcome = match result {
-            Ok(()) if cancelled => Ok(TurnStatus::Stopped),
-            Ok(()) => Ok(TurnStatus::Completed),
-            Err(AgentError::Aborted) if cancelled => Ok(TurnStatus::Stopped),
-            Err(AgentError::Aborted) => Ok(TurnStatus::Interrupted),
-            Err(error) if error.is_session_failure() => Err(error.detail()),
-            Err(_) if cancelled => Ok(TurnStatus::Stopped),
-            Err(error) => Err(error.detail()),
-        };
-        OperationSettlement::without_terminal(outcome)
+        self.without_terminal(result).await
     }
 
     fn prepare_turn(&self, operation: &Operation) -> Result<PreparedTurn, TurnErrorDetail> {
@@ -256,11 +231,6 @@ struct ReadyTurn {
 enum PreparedTurn {
     Ready(Box<ReadyTurn>),
     Cancelled,
-}
-
-enum TurnOutcome {
-    Completed(TurnCompletionStatus),
-    Failed(TurnErrorDetail),
 }
 
 fn preparation_error(error: impl std::fmt::Display) -> TurnErrorDetail {
