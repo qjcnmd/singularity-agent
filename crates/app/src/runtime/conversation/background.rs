@@ -24,7 +24,7 @@ impl SessionActor {
             return;
         }
         let target = self.resources.handles.collaboration.history_target(agent_id);
-        self.spawn_worker(WorkerKind::Auxiliary, async move {
+        self.workers.spawn(WorkerKind::Auxiliary, async move {
             let result = tokio::task::spawn_blocking(move || {
                 let (dir, live) = target.map_err(ConversationError::Message)?;
                 let session =
@@ -50,7 +50,7 @@ impl SessionActor {
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
         let tasks = Arc::clone(&self.resources.handles.bash_tasks);
-        self.spawn_worker(WorkerKind::Auxiliary, async move {
+        self.workers.spawn(WorkerKind::Auxiliary, async move {
             let result = tasks.stop(&task_id).await.map_err(ConversationError::Message);
             let _ = reply.send(result);
         });

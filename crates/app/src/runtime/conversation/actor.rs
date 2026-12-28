@@ -1,12 +1,10 @@
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agent::agent::{AgentConfig, SessionHandles, SteeringInboxHandle};
 use agent::session::{SessionManager, SessionMetadata, SessionWriter};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{ConversationState, PendingModelSelection};
@@ -14,6 +12,7 @@ use super::turn::OperationSettlement;
 use super::view::ConversationView;
 use super::{AppServices, Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
 use crate::desktop::stream_hub::StreamHub;
+use crate::runtime::TrackedTasks;
 
 pub(super) struct ConversationResources {
     pub(super) thread_id: String,
@@ -72,8 +71,7 @@ pub(super) struct SessionActor {
     pub(super) resources: Arc<ConversationResources>,
     pub(super) hub: Arc<StreamHub>,
     pub(super) mailbox: Mailbox,
-    workers: JoinSet<()>,
-    worker_kinds: HashMap<tokio::task::Id, WorkerKind>,
+    pub(super) workers: TrackedTasks<WorkerKind, ()>,
     writing: bool,
     deferred: VecDeque<SessionCommand>,
     pub(super) lifecycle: LifecyclePhase,
@@ -139,8 +137,7 @@ impl SessionActor {
             resources,
             hub: Arc::clone(&services.hub),
             mailbox,
-            workers: JoinSet::new(),
-            worker_kinds: HashMap::new(),
+            workers: TrackedTasks::new(),
             writing: false,
             deferred: VecDeque::new(),
             lifecycle: LifecyclePhase::Active,
@@ -156,25 +153,17 @@ impl SessionActor {
                     let Some(command) = command else { break };
                     command
                 }
-                Some(worker) = self.workers.join_next_with_id() => {
-                    match worker {
-                        Ok((id, ())) => {
-                            self.worker_kinds.remove(&id);
-                            if self.advance_shutdown() {
-                                break;
-                            }
-                            self.advance_idle_work();
-                            self.refresh_evictable();
-                        }
-                        Err(error) => {
-                            let kind = self.worker_kinds.remove(&error.id());
-                            self.recover_worker_failure(kind, &error);
-                            if self.advance_shutdown() {
-                                break;
-                            }
-                            self.refresh_evictable();
-                        }
+                Some((kind, result)) = self.workers.join_next() => {
+                    if let Err(error) = &result {
+                        self.recover_worker_failure(kind, error);
                     }
+                    if self.advance_shutdown() {
+                        break;
+                    }
+                    if result.is_ok() {
+                        self.advance_idle_work();
+                    }
+                    self.refresh_evictable();
                     continue;
                 }
             };
@@ -189,7 +178,7 @@ impl SessionActor {
             }
             self.refresh_evictable();
         }
-        while let Some(worker) = self.workers.join_next().await {
+        while let Some((_, worker)) = self.workers.join_next().await {
             if let Err(error) = worker {
                 tracing::error!(thread_id = %self.resources.thread_id, %error, "session worker failed during shutdown");
             }
@@ -397,23 +386,14 @@ impl SessionActor {
         }
     }
 
-    pub(super) fn spawn_worker(
-        &mut self,
-        kind: WorkerKind,
-        future: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let handle = self.workers.spawn(future);
-        self.worker_kinds.insert(handle.id(), kind);
-    }
-
-    fn recover_worker_failure(&mut self, kind: Option<WorkerKind>, error: &tokio::task::JoinError) {
+    fn recover_worker_failure(&mut self, kind: WorkerKind, error: &tokio::task::JoinError) {
         tracing::error!(thread_id = %self.resources.thread_id, %error, "session worker failed");
         match kind {
-            Some(WorkerKind::Write) => {
+            WorkerKind::Write => {
                 self.writing = false;
                 self.advance_idle_work();
             }
-            Some(WorkerKind::Operation(source)) => {
+            WorkerKind::Operation(source) => {
                 self.state.cancel_operation();
                 self.settle(
                     source,
@@ -426,10 +406,10 @@ impl SessionActor {
                     },
                 );
             }
-            Some(WorkerKind::BackgroundShutdown) => {
+            WorkerKind::BackgroundShutdown => {
                 self.lifecycle.finish_background(Err(format!("后台任务清理异常中断：{error}")));
             }
-            Some(WorkerKind::Auxiliary) | None => {}
+            WorkerKind::Auxiliary => {}
         }
     }
 
@@ -442,7 +422,7 @@ impl SessionActor {
         self.writing = true;
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
-        self.spawn_worker(WorkerKind::Write, async move {
+        self.workers.spawn(WorkerKind::Write, async move {
             let result = tokio::task::spawn_blocking(move || work(&resources))
                 .await
                 .expect("session write completes while the runtime is running");
@@ -586,7 +566,7 @@ impl SessionActor {
     }
 
     fn has_auxiliary_workers(&self) -> bool {
-        self.worker_kinds.values().any(|kind| matches!(kind, WorkerKind::Auxiliary))
+        self.workers.pending().any(|kind| matches!(kind, WorkerKind::Auxiliary))
     }
 
     pub(super) fn is_writing(&self) -> bool {
@@ -624,7 +604,7 @@ impl SessionActor {
                 let children = self.resources.handles.collaboration.clone();
                 let tasks = Arc::clone(&self.resources.handles.bash_tasks);
                 let mailbox = self.mailbox.clone();
-                self.spawn_worker(WorkerKind::BackgroundShutdown, async move {
+                self.workers.spawn(WorkerKind::BackgroundShutdown, async move {
                     let child_result = children.shutdown().await;
                     let result = match (child_result, tasks.shutdown().await) {
                         (Err(child), Err(parent)) => Err(format!("{child}; {parent}")),

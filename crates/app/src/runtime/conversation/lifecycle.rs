@@ -106,7 +106,7 @@ impl SessionActor {
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
         let source = operation.source;
-        self.spawn_worker(WorkerKind::Operation(source), async move {
+        self.workers.spawn(WorkerKind::Operation(source), async move {
             let mut emit = |event| {
                 let _ = mailbox.send(Command::Internal(Box::new(move |actor| actor.on_event(event))));
             };

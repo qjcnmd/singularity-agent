@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,10 +6,10 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
 use super::app_server::AppServer;
 use super::rpc::{self, encode_error, encode_line};
+use crate::runtime::TrackedTasks;
 
 #[derive(Deserialize)]
 struct Request {
@@ -50,8 +49,7 @@ pub(crate) async fn run(
         }
         Ok::<(), String>(())
     });
-    let mut requests = JoinSet::new();
-    let mut pending_requests: HashMap<tokio::task::Id, u64> = HashMap::new();
+    let mut requests = TrackedTasks::new();
     let result = async {
         let ready = encode_line(&protocol::StreamEnvelope {
             revision: app.revision(),
@@ -93,29 +91,22 @@ pub(crate) async fn run(
                     };
                     let app = Arc::clone(&app);
                     let call_id = call.id;
-                    let handle = requests.spawn(async move {
+                    requests.spawn(call_id, async move {
                         let result = match serde_json::from_str::<RpcRequest>(call.request.get()) {
                             Ok(request) => rpc::handle(&app, call_id, request).await,
                             Err(error) => Err(RpcError::new(error)),
                         };
                         result.or_else(|error| encode_error(call_id, error))
                     });
-                    pending_requests.insert(handle.id(), call_id);
                 }
-                result = requests.join_next_with_id(), if !requests.is_empty() && pending_write.is_none() => {
-                    pending_write = match result.expect("nonempty RPC task set") {
-                        Ok((id, line)) => {
-                            pending_requests.remove(&id);
-                            Some(line?)
+                Some((call_id, result)) = requests.join_next(), if pending_write.is_none() => {
+                    pending_write = Some(match result {
+                        Ok(line) => line?,
+                        Err(error) => {
+                            tracing::error!(%error, "RPC task failed");
+                            encode_error(call_id, RpcError::new("internal RPC task failed"))?
                         }
-                        Err(join_error) => {
-                            tracing::error!(error = %join_error, "RPC task failed");
-                            pending_requests
-                                .remove(&join_error.id())
-                                .map(|id| encode_error(id, RpcError::new("internal RPC task failed")))
-                                .transpose()?
-                        }
-                    };
+                    });
                 }
                 event = events.recv(), if pending_write.is_none() => {
                     let Some(frame) = event else { break };
@@ -131,7 +122,7 @@ pub(crate) async fn run(
     .await;
     app.cancel_requests();
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-        while let Some(joined) = requests.join_next().await {
+        while let Some((_, joined)) = requests.join_next().await {
             if let Err(error) = joined {
                 tracing::error!(%error, "accepted RPC task failed during shutdown");
             }
@@ -141,7 +132,7 @@ pub(crate) async fn run(
     .is_err()
     {
         tracing::warn!(
-            remaining = requests.len(),
+            remaining = requests.pending().len(),
             timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
             "timed out waiting for in-flight RPC tasks to drain during shutdown"
         );

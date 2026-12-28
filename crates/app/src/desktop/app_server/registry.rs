@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AppServices, WorkspaceAccess, blocking, conversation_error, session_busy, stopping, storage_error,
 };
-use crate::runtime::{Conversation, ConversationError};
+use crate::runtime::{Conversation, ConversationError, TrackedTasks};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WorkspaceCheck {
@@ -111,8 +111,7 @@ pub(super) struct RegistryActor {
     removing_workspaces: HashSet<WorkspaceKey>,
     workspace_removals: HashMap<WorkspaceKey, u64>,
     sequence: u64,
-    work: JoinSet<Action>,
-    job_kinds: HashMap<tokio::task::Id, JobKind>,
+    work: TrackedTasks<JobKind, Action>,
     publisher: mpsc::UnboundedSender<Publication>,
     shutting_down: bool,
 }
@@ -138,8 +137,7 @@ impl RegistryActor {
             removing_workspaces: HashSet::new(),
             workspace_removals: HashMap::new(),
             sequence: 0,
-            work: JoinSet::new(),
-            job_kinds: HashMap::new(),
+            work: TrackedTasks::new(),
             publisher,
             shutting_down: false,
         };
@@ -158,18 +156,10 @@ impl RegistryActor {
                     }
                     None => receiving = false,
                 },
-                result = actor.work.join_next_with_id(), if !actor.work.is_empty() => {
-                    match result.expect("registry has pending work") {
-                        Ok((id, action)) => {
-                            actor.job_kinds.remove(&id);
-                            action(&mut actor);
-                        }
-                        Err(error) => {
-                            let kind = actor.job_kinds.remove(&error.id());
-                            actor.recover_job_failure(kind, &error);
-                        }
-                    }
-                }
+                Some((kind, result)) = actor.work.join_next() => match result {
+                    Ok(action) => action(&mut actor),
+                    Err(error) => actor.recover_job_failure(kind, &error),
+                },
             }
         }
         drop(actor.publisher);
@@ -189,51 +179,46 @@ impl RegistryActor {
         job: impl Future<Output = T> + Send + 'static,
         complete: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
-        let handle = self.work.spawn(async move {
+        self.work.spawn(kind, async move {
             let result = job.await;
             Box::new(move |actor: &mut Self| complete(actor, result)) as Action
         });
-        self.job_kinds.insert(handle.id(), kind);
     }
 
-    fn worker_failure_error(&self) -> fn() -> RpcError {
-        if self.shutting_down {
+    fn recover_job_failure(&mut self, kind: JobKind, error: &tokio::task::JoinError) {
+        tracing::error!(%error, "registry worker task failed");
+        let make_error: fn() -> RpcError = if self.shutting_down {
             stopping
         } else {
             worker_failed
-        }
-    }
-
-    fn recover_job_failure(&mut self, kind: Option<JobKind>, error: &tokio::task::JoinError) {
-        tracing::error!(%error, "registry worker task failed");
-        let make_error = self.worker_failure_error();
+        };
         match kind {
-            Some(JobKind::Evict { session_id }) => {
+            JobKind::Evict { session_id } => {
                 if let Some(SessionSlot::Evicting(evicted)) = self.slots.remove(&session_id) {
                     reject_waiters(evicted.waiters, make_error);
                 }
             }
-            Some(JobKind::Open { session_id, sequence }) => {
+            JobKind::Open { session_id, sequence } => {
                 if let Some((_, open)) = self.take_opening(session_id, sequence) {
                     reject_waiters(open.waiters, make_error);
                 }
             }
-            Some(JobKind::Create { session_id }) => {
+            JobKind::Create { session_id } => {
                 if let hash_map::Entry::Occupied(entry) = self.slots.entry(session_id)
                     && matches!(entry.get(), SessionSlot::Creating { .. })
                 {
                     entry.remove();
                 }
             }
-            Some(JobKind::Delete { session_id }) => {
+            JobKind::Delete { session_id } => {
                 if let Some(SessionSlot::Deleting { prior: Some(entry) }) = self.slots.remove(&session_id) {
                     self.slots.insert(session_id, SessionSlot::Cached(entry));
                 }
             }
-            Some(JobKind::RemoveWorkspace { workspace_key }) => {
+            JobKind::RemoveWorkspace { workspace_key } => {
                 self.removing_workspaces.remove(&workspace_key);
             }
-            Some(JobKind::Stop) | None => {}
+            JobKind::Stop => {}
         }
     }
 

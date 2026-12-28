@@ -166,7 +166,7 @@ async fn shutdown_waits_for_auxiliary_workers_to_finish() {
     let (release_tx, release_rx) = oneshot::channel();
     mailbox
         .send(Command::Internal(Box::new(move |actor| {
-            actor.spawn_worker(WorkerKind::Auxiliary, async move {
+            actor.workers.spawn(WorkerKind::Auxiliary, async move {
                 let _ = started_tx.send(());
                 let _ = release_rx.await;
             });
