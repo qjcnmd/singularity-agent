@@ -14,7 +14,7 @@ pub(crate) fn configuration_error(message: impl Into<String>) -> ProviderError {
     ProviderError::new(ModelErrorKind::Other, message)
 }
 
-pub(crate) fn validate_identifier(value: &str, label: &str) -> Result<(), ProviderError> {
+fn validate_identifier(value: &str, label: &str) -> Result<(), ProviderError> {
     if value.is_empty() || value.chars().any(|character| character.is_whitespace() || character.is_control())
     {
         return Err(configuration_error(format!("模型配置无效：{label} 不能为空，也不能包含空白或控制字符")));
@@ -22,7 +22,7 @@ pub(crate) fn validate_identifier(value: &str, label: &str) -> Result<(), Provid
     Ok(())
 }
 
-pub(crate) fn validate_reasoning_variants(
+fn validate_reasoning_variants(
     protocol: ProviderApiProtocol,
     variants: &[String],
 ) -> Result<(), ProviderError> {
@@ -31,17 +31,14 @@ pub(crate) fn validate_reasoning_variants(
         if variants[..index].contains(variant) {
             return Err(configuration_error(format!("推理档位不能重复：{variant}")));
         }
-        match protocol {
-            ProviderApiProtocol::Responses if variant == "on" => {
-                return Err(configuration_error("Responses 须选择具体思考档位，不支持 on 开关"));
-            }
-            ProviderApiProtocol::Messages | ProviderApiProtocol::Responses => {}
+        if protocol == ProviderApiProtocol::Responses && variant == "on" {
+            return Err(configuration_error("Responses 须选择具体思考档位，不支持 on 开关"));
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_provider_value(value: &str, name: &str) -> Result<(), ProviderError> {
+fn validate_provider_value(value: &str, name: &str) -> Result<(), ProviderError> {
     if value.trim().len() != value.len() || value.contains(['\r', '\n', '\0']) {
         return Err(configuration_error(format!("模型配置无效：{name} 不能包含换行、空字符或首尾空白")));
     }
@@ -56,7 +53,7 @@ pub(crate) fn api_key_header(value: &str) -> Result<reqwest::header::HeaderValue
     Ok(header)
 }
 
-pub(crate) fn validate_base_url(value: &str) -> Result<reqwest::Url, ProviderError> {
+fn validate_base_url(value: &str) -> Result<reqwest::Url, ProviderError> {
     validate_provider_value(value, "base_url")?;
     if value.is_empty() {
         return Err(configuration_error("模型配置无效：base_url 不能为空"));

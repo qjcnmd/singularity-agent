@@ -7,7 +7,7 @@ use super::configuration_error;
 use crate::USER_CONFIG_FILE_NAME;
 use crate::error::ProviderError;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UserConfigFile<Web = UserConfigWebSearch> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -18,7 +18,7 @@ pub(super) struct UserConfigFile<Web = UserConfigWebSearch> {
     pub(super) web_search: Option<Web>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UserConfigWebSearch {
     #[serde(default)]
@@ -27,7 +27,7 @@ pub(super) struct UserConfigWebSearch {
     pub(super) api_key: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UserConfigProvider {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -40,7 +40,7 @@ pub(super) struct UserConfigProvider {
     pub(super) models: BTreeMap<String, UserConfigModel>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UserConfigModel {
     pub(super) max_context_tokens: u32,
