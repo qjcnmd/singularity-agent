@@ -4,15 +4,13 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use protocol::ChangedFileStatus;
-use rune::{
-    Anim, BackdropBlur, Color, Cursor, Drag, El, IntoTextStr, Key, Phase, TextStyle, col, el, row, text,
-};
+use rune::{Anim, Color, Cursor, Drag, El, IntoTextStr, Key, Phase, TextStyle, col, el, row, text};
 
 use crate::icons;
 use crate::state::workspace::{MarkdownLinkTarget, classify_markdown_href, path_base_name};
 use crate::theme::{FONT_SIZE_BLOCK, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
-use super::motion::{backdrop_alpha, fast_anim};
+use super::motion::fast_anim;
 
 pub(crate) fn lbl(content: impl IntoTextStr, size: f32, weight: f32, lh: f32, color: Color) -> El {
     text(content).font(TextStyle::new(size, weight).lh(lh)).color(color)
@@ -157,20 +155,11 @@ pub(crate) fn dialog_footer(cancel_btn: El, confirm_btn: El) -> El {
     r.child(el().grow(1.0)).child(cancel_btn).child(confirm_btn)
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "bounded alpha narrows to u8")]
-pub(crate) fn blurred_scrim<S: 'static>(
-    key: &'static str,
-    enter_progress: f32,
-    blur_radius: f32,
-    child: El,
-    on_dismiss: impl Fn(&mut S) + 'static,
-) -> El {
-    let scrim_alpha = (71.0 * backdrop_alpha(enter_progress)).round() as u8;
-    let base = el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    let base = base
-        .fill(Color::srgba_u8(20, 20, 30, scrim_alpha))
-        .backdrop_blur(BackdropBlur::new(blur_radius));
-    base.center().modal(true, on_dismiss).child(child)
+pub(crate) fn dialog_overlay(key: &'static str, tokens: &ThemeTokens) -> El {
+    el().key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(tokens.canvas.alpha(0.32))
 }
 
 pub(crate) fn changed_status_color(status: ChangedFileStatus, tokens: &ThemeTokens) -> Color {

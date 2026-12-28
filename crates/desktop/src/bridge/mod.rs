@@ -155,6 +155,7 @@ pub enum BridgeEvent {
         result: Result<ModelCatalogResult, RpcError>,
     },
     SubagentSettings {
+        seq: u64,
         result: Result<protocol::SubagentOptions, RpcError>,
     },
     ModelsDiscovered {
@@ -464,6 +465,13 @@ impl Bridge {
         });
     }
 
+    pub fn subagent_settings(&self, change: Option<protocol::SubagentSettings>, seq: u64) {
+        self.persist_in_order(move |s, queue| async move {
+            let result = s.subagent_settings(change).await;
+            queue.push_event(BridgeEvent::SubagentSettings { seq, result });
+        });
+    }
+
     pub fn save_prefs(&self, prefs_json: Value) {
         self.persist_in_order(move |s, _| async move {
             let _ = s.save_prefs(prefs_json).await;
@@ -500,7 +508,6 @@ impl Bridge {
         context_preview(workspace_root: String, seq: u64) -> ContextPreviewLoaded { workspace_root, seq } => |s| s.context_preview(workspace_root.clone());
         stop_subagent(session_id: String, agent_id: String) -> SubagentStopped { session_id, agent_id } => |s| s.stop_subagent(&session_id, &agent_id);
         stop_background_task(session_id: String, task_id: String) -> BackgroundTaskStopped { session_id, task_id } => |s| s.stop_background_task(&session_id, &task_id);
-        subagent_settings(change: Option<protocol::SubagentSettings>) -> SubagentSettings {} => |s| s.subagent_settings(change);
         read_models() -> ModelsRead {} => |s| s.read_models();
         remove_provider(provider_id: String) -> ProviderRemoved { provider_id } => |s| s.remove_provider(provider_id.clone());
         save_web_search(base_url: String, api_key: Option<String>, seq: u64) -> WebSearchSaved { seq } => |s| s.save_web_search(base_url, api_key);
@@ -628,18 +635,17 @@ impl Bridge {
             let server = Arc::clone(&self.server);
             let persistence = self.persistence.lock().expect("persistence lock poisoned").take();
             let result = runtime.block_on(async move {
-                let finish = async {
-                    if let Some(tail) = persistence {
-                        let _ = tail.await;
-                    }
-                };
-                tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    tokio::join!(finish, server.shutdown())
-                })
-                .await
+                // Saving subagent settings still needs the MCP catalog and session registry.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                if let Some(tail) = persistence
+                    && tokio::time::timeout_at(deadline, tail).await.is_err()
+                {
+                    tracing::warn!("timed out waiting for desktop persistence");
+                }
+                tokio::time::timeout_at(deadline, server.shutdown()).await
             });
             if result.is_err() {
-                tracing::warn!("timed out waiting for desktop persistence and shutdown");
+                tracing::warn!("timed out waiting for desktop shutdown");
             }
         }
     }

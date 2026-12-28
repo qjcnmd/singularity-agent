@@ -9,16 +9,14 @@ use rune::{
 use rune_kit::Kit;
 
 use super::activity_icons::search_hover_icon;
-use super::motion::{
-    DUR_MENU, DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, apply_menu_enter, clamp_dt, smooth_anim,
-};
+use super::motion::{DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, clamp_dt, smooth_anim};
 use super::primitives::{ResizeHandleSpec, dispatch_resize_drag, icon_button, lbl, menu_item, resize_handle};
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
 use crate::state::prefs::{SIDEBAR_WIDTH_MIN, clamp_sidebar_width};
 use crate::state::workspace::{resolve_session_title, workspace_key};
-use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb, shadow};
 
 pub(super) use rows::current_epoch_secs;
 use rows::{sidebar_footer, workspace_section};
@@ -43,7 +41,15 @@ pub enum SidebarContextMenu {
     },
 }
 
+pub struct SessionRename {
+    pub session_id: String,
+    pub original: String,
+    pub input: TextEdit,
+    pub focus_requested: bool,
+}
+
 pub struct SidebarUi {
+    pub rename: Option<SessionRename>,
     pub search: TextEdit,
     pub search_motion: EnterAnim,
     pub hovered_workspace: Option<String>,
@@ -56,7 +62,6 @@ pub struct SidebarUi {
     drawer: DrawerTween,
     pub session_slider_ws: Option<String>,
     pub session_slider: SlidingPill,
-    pub menu_enter: EnterAnim,
     pub breathe_time_sec: f32,
 }
 
@@ -68,6 +73,7 @@ impl Default for SidebarUi {
             hovered_workspace: None,
             hovered_session: None,
             expanded_workspaces: BTreeSet::new(),
+            rename: None,
             context_menu: None,
             resizing: false,
             resize_start_width: 0.0,
@@ -75,7 +81,6 @@ impl Default for SidebarUi {
             drawer: DrawerTween::new(DUR_SIDEBAR_COLLAPSE, 0.5),
             session_slider_ws: None,
             session_slider: SlidingPill::new(DUR_SMOOTH),
-            menu_enter: EnterAnim::settled(DUR_MENU),
             breathe_time_sec: 0.0,
         }
     }
@@ -130,7 +135,6 @@ impl SidebarUi {
     )]
     pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool, rm: bool) -> bool {
         let mut active = self.session_slider.tick_with_reduced(dt_sec, rm);
-        active |= self.menu_enter.tick_with_reduced(dt_sec, rm);
         active |= self.search_motion.tick_with_reduced(dt_sec, rm);
         if has_running_session && !rm {
             self.breathe_time_sec = (self.breathe_time_sec + clamp_dt(dt_sec) as f32) % 1.6;
@@ -169,6 +173,8 @@ pub enum SidebarAction {
     ToggleWorkspace(String),
     ToggleShowAllSessions(String),
     SelectSession(String),
+    SubmitRename,
+    CancelRename,
     RenameSession {
         session_id: String,
         current_title: String,
@@ -243,7 +249,7 @@ pub fn sidebar_view<S: 'static>(
     _kit: &Kit,
     ui: &SidebarUi,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
-    on_search_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    on_ui: impl Fn(&mut S) -> &mut SidebarUi + Copy + 'static,
 ) -> El {
     let full_width = clamp_sidebar_width(store.backend.prefs.sidebar_width);
     let animating = ui.drawer.is_active();
@@ -273,11 +279,11 @@ pub fn sidebar_view<S: 'static>(
         .child(icons::square_pen(15.0, tokens.ink_soft, 1.65))
         .child(lbl("新建任务", 13.0, 500.0, 18.0, tokens.ink));
 
-    let search = search_input_row(tokens, ui, on_action.clone(), on_search_edit);
+    let search = search_input_row(tokens, ui, on_action.clone(), move |s| &mut on_ui(s).search);
     let middle = if !store.backend.search_query.is_empty() {
         search_results_section(store, tokens, on_action.clone())
     } else {
-        workspace_section(store, tokens, ui, now_secs, on_action.clone())
+        workspace_section(store, tokens, ui, now_secs, on_ui, on_action.clone())
     };
     let body = col()
         .w_full()
@@ -369,14 +375,14 @@ pub fn sidebar_context_menu<S: 'static>(
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> Option<El> {
     let menu = ui.context_menu.as_ref()?;
-    let (pad, menu_w) = (8.0, 152.0);
-    let (est_h, entries, raw_x, raw_y) = match menu {
+    let (pad, menu_w) = (8.0, 180.0);
+    let (entries, raw_x, raw_y) = match menu {
         SidebarContextMenu::Workspace { workspace_root, x, y } => {
             let (root, act, close) = (workspace_root.clone(), on_action.clone(), on_action.clone());
             let rm = menu_item(
                 "sidebar-menu-remove-workspace",
                 "移除项目",
-                Some(icons::trash_2(13.0, tokens.danger, 1.7)),
+                Some(icons::trash_2(15.0, tokens.danger, 1.6)),
                 true,
                 tokens,
                 move |s| {
@@ -384,14 +390,14 @@ pub fn sidebar_context_menu<S: 'static>(
                     act(s, SidebarAction::RemoveWorkspace(root.clone()));
                 },
             );
-            (40.0, vec![rm], *x, *y)
+            (vec![rm], *x, *y)
         }
         SidebarContextMenu::Session { session_id, title, x, y } => {
             let (sr, tr, ar, cr) = (session_id.clone(), title.clone(), on_action.clone(), on_action.clone());
             let rename = menu_item(
                 "sidebar-menu-rename-session",
                 "重命名",
-                Some(icons::pencil(13.0, tokens.ink_soft, 1.7)),
+                Some(icons::pencil(15.0, tokens.ink, 1.6)),
                 false,
                 tokens,
                 move |s| {
@@ -409,7 +415,7 @@ pub fn sidebar_context_menu<S: 'static>(
             let delete = menu_item(
                 "sidebar-menu-delete-session",
                 "删除任务",
-                Some(icons::trash_2(13.0, tokens.danger, 1.7)),
+                Some(icons::trash_2(15.0, tokens.danger, 1.6)),
                 true,
                 tokens,
                 move |s| {
@@ -423,17 +429,24 @@ pub fn sidebar_context_menu<S: 'static>(
                     );
                 },
             );
-            (72.0, vec![rename, delete], *x, *y)
+            (vec![rename, delete], *x, *y)
         }
     };
+    let row_h = 32.0;
+    let inset = 6.0;
+    let menu_h = 2.0 * inset + entries.iter().map(|_| row_h).sum::<f32>();
     let left = (raw_x + 4.0).clamp(pad, (viewport_size.0 - menu_w - pad).max(pad));
-    let top = (raw_y + 2.0).clamp(pad, (viewport_size.1 - est_h - pad).max(pad));
-    let box_el = col().key("sidebar-context-menu").w(menu_w).padding(4.0).gap(2.0).radius(12.0);
-    let panel = apply_menu_enter(
-        apply_shadows(box_el.continuous_corners().fill(tokens.raised), &tokens.shadows.floating)
-            .children(entries),
-        ui.menu_enter.progress(),
-    );
+    let top = (raw_y + 2.0).clamp(pad, (viewport_size.1 - menu_h - pad).max(pad));
+    let shade = Color::BLACK.alpha(if tokens.dark { 0.42 } else { 0.13 });
+    let panel = col()
+        .key("sidebar-context-menu")
+        .w(menu_w)
+        .padding(inset)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(tokens.raised)
+        .box_shadow(shadow(3.0, 12.0, -2.0, shade, false))
+        .children(entries.into_iter().map(|item| item.h(row_h).px(8.0).gap(7.0).radius(10.0)));
     let bd = el().key("sidebar-context-menu-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     Some(
         bd.on_press(move |s: &mut S| on_action(s, SidebarAction::CloseContextMenu))

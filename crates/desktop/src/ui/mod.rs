@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use protocol::{ModelSelection, RedactedModelCatalog};
-use rune::{Cx, El, Pixels, TextEdit, Tx, col, el, row};
+use rune::{Cx, El, Pixels, Tx, col, el, row};
 use rune_kit::{Kit, math};
 
 use crate::bridge::Bridge;
@@ -50,13 +50,6 @@ pub const DEFAULT_WIN_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WIN_HEIGHT: f32 = 820.0;
 pub const MIN_WIN_WIDTH: f32 = 820.0;
 pub const MIN_WIN_HEIGHT: f32 = 540.0;
-
-pub struct RenameDialogState {
-    pub session_id: String,
-    pub input: TextEdit,
-    pub pending: bool,
-    pub error: Option<String>,
-}
 
 pub struct DeleteDialogState {
     pub session_id: String,
@@ -137,7 +130,6 @@ pub struct DesktopApp {
     pub right_rail: RightRailUi,
     pub file_panel: file_panel::FilePanelUi,
     pub settings: SettingsUi,
-    pub rename_dialog: Option<RenameDialogState>,
     pub delete_dialog: Option<DeleteDialogState>,
     pub remove_workspace_dialog: Option<RemoveWorkspaceDialogState>,
     pub image_lightbox: Option<ImageLightboxState>,
@@ -227,7 +219,6 @@ impl DesktopApp {
             right_rail: RightRailUi::default(),
             file_panel: file_panel::FilePanelUi::default(),
             settings: SettingsUi::default(),
-            rename_dialog: None,
             delete_dialog: None,
             remove_workspace_dialog: None,
             image_lightbox: None,
@@ -344,7 +335,7 @@ impl DesktopApp {
 }
 
 pub use events::{on_key, on_memory_warning, on_rest, on_window_event, poll, setup};
-use overlays::{image_lightbox_view, rename_session_dialog, status_banner_and_toasts};
+use overlays::{image_lightbox_view, status_banner_and_toasts};
 
 pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let reduced_motion = cx.system_reduced_motion();
@@ -364,7 +355,12 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     let header_el = header_view(&app.store, tokens, kit, &app.header, dispatch::handle_header);
-    let conv_el = conversation::desktop_view(app, &theme, cx.system_screen_reader());
+    let panel_width = app.file_panel_width();
+    let panel_space = panel_width * app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
+    // Only use spare width so opening the inspector never reflows messages.
+    let spare = (app.stage_width() - panel_space - crate::theme::CONVERSATION_MAX_WIDTH).max(0.0);
+    let rail_space = 0.5 * spare.min(crate::theme::INSPECTOR_WIDTH + 32.0) * app.right_rail.panel_motion().0;
+    let conv_el = conversation::desktop_view(app, &theme, cx.system_screen_reader(), rail_space);
     let bottom_dock_el = if let Some(session) = app.store.backend.sync.session.as_ref()
         && let Some(req) = session.runtime.pending_question.as_ref()
     {
@@ -434,7 +430,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if is_empty_task {
         center_col = center_col.child(el().grow(1.0)).child(bottom_dock_el).child(el().grow(1.25));
     } else {
-        center_col = center_col.child(conv_el).child(bottom_dock_el);
+        center_col = center_col.child(conv_el).child(col().w_full().pr(rail_space).child(bottom_dock_el));
     }
 
     let main_stage = if sidebar_open {
@@ -485,15 +481,12 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 kit,
                 &app.sidebar,
                 dispatch::handle_sidebar,
-                |s: &mut DesktopApp| &mut s.sidebar.search,
+                |s: &mut DesktopApp| &mut s.sidebar,
             ))
             .child(sidebar_resize_handle(&app.store, tokens, &app.sidebar, dispatch::handle_sidebar));
     }
     workspace = workspace.child(main_stage);
-    let mut panel_space = 0.0;
     if app.file_panel.is_visible(file_panel_visible) {
-        let panel_width = app.file_panel_width();
-        panel_space = panel_width * app.file_panel.slide_factor(file_panel_visible).clamp(0.0, 1.0);
         let panel = file_panel_view(
             &app.store,
             &theme,
@@ -675,7 +668,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     // Rune suppresses backdrop blur when Windows transparency effects are off.
-    let workspace_layer = if app.store.ui.settings_modal_open {
+    let workspace_layer = if app.store.ui.settings_modal_open
+        || app.delete_dialog.is_some()
+        || app.remove_workspace_dialog.is_some()
+    {
         root.blur(8.0)
     } else {
         root
@@ -697,9 +693,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(image_lightbox_view(lb, app.dialog_enter.progress(), win_size, tokens));
     }
 
-    if let Some(dlg) = app.rename_dialog.as_ref() {
-        root = root.child(rename_session_dialog(dlg, app.dialog_enter.progress(), win_size, tokens));
-    }
     if let Some(dlg) = app.delete_dialog.as_ref() {
         let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
         root = root.child(confirm_dialog_view(

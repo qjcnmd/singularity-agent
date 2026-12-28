@@ -450,11 +450,29 @@ impl AppStore {
         let _ = self.begin_discover_models();
     }
 
-    pub(crate) fn subagent_settings_to_save(&self) -> Option<&protocol::SubagentSettings> {
-        let options = self.backend.subagent_options.as_ref()?;
-        let draft = self.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
-        (!self.pending.subagent_settings_busy && (options.notice.is_some() || draft != &options.settings))
-            .then_some(draft)
+    pub(crate) fn sync_subagent_settings(
+        &mut self,
+        bridge: &Bridge,
+        change: Option<protocol::SubagentSettings>,
+    ) {
+        if change.is_none()
+            && (self.pending.subagent_settings_seq.is_some() || self.ui.subagent_draft.is_some())
+        {
+            return;
+        }
+        if let Some(draft) = &change
+            && self.pending.subagent_settings_error.is_none()
+            && self.backend.subagent_options.as_ref().is_some_and(|o| {
+                o.notice.is_none() && self.ui.subagent_draft.as_ref().unwrap_or(&o.settings) == draft
+            })
+        {
+            return;
+        }
+        let seq = self.next_rpc_seq();
+        self.pending.subagent_settings_seq = Some(seq);
+        self.pending.subagent_settings_error = None;
+        self.ui.subagent_draft = change.clone();
+        bridge.subagent_settings(change, seq);
     }
 
     pub fn begin_save_web_search(&mut self) -> u64 {

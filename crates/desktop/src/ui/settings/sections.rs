@@ -181,11 +181,7 @@ pub fn settings_modal_view<S: 'static>(
             scrim_act(s, SettingsAction::Close);
         }
     });
-    let mut overlay = el()
-        .key("settings-overlay")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(tokens.canvas.alpha(0.32))
+    let mut overlay = crate::ui::primitives::dialog_overlay("settings-overlay", tokens)
         .child(card)
         .transition(rune::Transition::opacity())
         .transition_motion(
@@ -433,7 +429,7 @@ fn web_search_section_view<S: 'static>(
             .placeholder(if cred_ok && !ui.web_search_clear_key {
                 "已配置，留空保持不变"
             } else {
-                "输入 DeepSeek API Key"
+                ""
             })
             .on_edit_opt(move |s: &mut S| Some(&mut l_key(s).web_search_key))
             .build(kit)
@@ -465,7 +461,7 @@ fn web_search_section_view<S: 'static>(
     }
     let save_act = on_action.clone();
     form = form.child(row().w_full().center_y().child(el().grow(1.0)).child(primary_button(
-        if busy { "保存中…" } else { "保存配置" },
+        "保存配置",
         busy || unreadable,
         tokens,
         move |s: &mut S| save_act(s, SettingsAction::SaveWebSearch),

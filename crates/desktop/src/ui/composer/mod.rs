@@ -21,6 +21,7 @@ use super::primitives::{icon_button, up_down_chevron};
 
 use capsules::context_capsules_bar;
 
+pub(crate) use capsules::module_switch;
 pub use capsules::{capsule_popover_view, capsule_visible};
 use popups::{
     SendMode, build_candidate_popup, clamp_char_boundary, composer_toolbar, draft_annotations_tray,

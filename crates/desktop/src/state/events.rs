@@ -129,9 +129,9 @@ impl AppStore {
                 true
             }
             BridgeEvent::SessionRenamed { session_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::RenameSession(session_id));
+                self.finish_pending_origin(&PendingAction::RenameSession(session_id));
                 if let Err(err) = result {
-                    self.report_error(err.message, origin);
+                    self.push_toast(err.message);
                 }
                 true
             }
@@ -424,16 +424,20 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::SubagentSettings { result } => {
-                self.finish_pending(&PendingAction::SaveSubagents);
-                self.pending.subagent_settings_busy = false;
+            BridgeEvent::SubagentSettings { seq, result } => {
+                if self.pending.subagent_settings_seq != Some(seq) {
+                    return false;
+                }
+                self.pending.subagent_settings_seq = None;
                 match result {
                     Ok(options) => {
                         self.backend.subagent_options = Some(options);
                         self.ui.subagent_draft = None;
-                        self.pending.subagent_settings_error = None;
                     }
-                    Err(error) => self.pending.subagent_settings_error = Some(error.message),
+                    Err(error) => {
+                        self.push_toast(error.message.clone());
+                        self.pending.subagent_settings_error = Some(error.message);
+                    }
                 }
                 true
             }

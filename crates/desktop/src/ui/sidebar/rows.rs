@@ -13,11 +13,55 @@ use crate::ui::primitives::lbl;
 
 use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row, smooth_anim};
 
+fn rename_row<S: 'static>(
+    edit: &super::SessionRename,
+    tokens: &ThemeTokens,
+    on_ui: impl Fn(&mut S) -> &mut SidebarUi + Copy + 'static,
+    action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
+) -> El {
+    let blur = action.clone();
+    let input = rune::text_input(&edit.input, rune::TextStyle::new(13.0, 400.0).lh(18.0))
+        .key("rename-session-input")
+        .label("重命名")
+        .w_full()
+        .min_w(0.0)
+        .h(18.0)
+        .single_line()
+        .color(tokens.ink)
+        .on_edit_opt(move |s: &mut S| on_ui(s).rename.as_mut().map(|r| &mut r.input))
+        .on_focus_change(move |s: &mut S, focused, _| {
+            if !focused {
+                blur(s, SidebarAction::SubmitRename);
+            }
+        })
+        .on_input_key(move |s: &mut S, ev, _| {
+            if on_ui(s).rename.as_ref().is_some_and(|r| r.input.preedit().is_some()) {
+                return false;
+            }
+            match ev.key {
+                rune::Key::Enter => action(s, SidebarAction::SubmitRename),
+                rune::Key::Escape => action(s, SidebarAction::CancelRename),
+                _ => return false,
+            }
+            true
+        });
+    row()
+        .w_full()
+        .h(32.0)
+        .pl(34.0)
+        .pr(10.0)
+        .radius(RADIUS_MD)
+        .fill(tokens.soft_fill)
+        .center_y()
+        .child(input)
+}
+
 pub(super) fn workspace_section<S: 'static>(
     store: &AppStore,
     tokens: &ThemeTokens,
     ui: &SidebarUi,
     now_secs: i64,
+    on_ui: impl Fn(&mut S) -> &mut SidebarUi + Copy + 'static,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
     let add_ws = on_action.clone();
@@ -89,6 +133,10 @@ pub(super) fn workspace_section<S: 'static>(
             let untitled_total = untitled_order.len();
             let mut sc = col().w_full().py(2.0).gap(2.0);
             for session in visible {
+                if let Some(edit) = ui.rename.as_ref().filter(|r| r.session_id == session.thread_id) {
+                    sc = sc.child(rename_row(edit, tokens, on_ui, on_action.clone()));
+                    continue;
+                }
                 let title = if let Some(trimmed) =
                     session.title.as_deref().map(str::trim).filter(|t| !t.is_empty())
                 {

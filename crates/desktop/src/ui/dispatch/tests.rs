@@ -716,9 +716,6 @@ fn settings_close_waits_for_every_save_item() {
     assert_blocked("save instructions", |app| {
         assert!(app.store.begin_pending(PendingAction::SaveInstructions(None)));
     });
-    assert_blocked("save subagents", |app| {
-        assert!(app.store.begin_pending(PendingAction::SaveSubagents));
-    });
     assert_blocked("web search reply", |app| {
         app.store.pending.web_search_saving = Some((1, 0));
     });
@@ -744,7 +741,7 @@ fn settings_close_waits_for_every_save_item() {
     assert!(!app.store.ui.settings_modal_open, "settled saves allow closing Settings");
 
     app.store.open_settings();
-    app.store.pending.subagent_settings_busy = true;
+    app.store.pending.subagent_settings_seq = Some(1);
     handle_settings(&mut app, SettingsAction::Close);
     assert!(!app.store.ui.settings_modal_open, "reading subagent settings allows closing Settings");
 
@@ -778,20 +775,33 @@ fn subagent_fallback_can_be_saved_without_edits() {
         &mut h.app,
         SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Subagents),
     );
-    h.drive_until(Duration::from_secs(5), |app| !app.store.pending.subagent_settings_busy);
+    h.drive_until(Duration::from_secs(5), |app| app.store.pending.subagent_settings_seq.is_none());
     let options = h.app.store.backend.subagent_options.as_ref().expect("loaded");
     assert!(options.notice.is_some());
     assert_eq!(options.settings.skills, Some(false));
     assert_eq!(options.settings.mcp, Some(std::collections::BTreeSet::new()));
     assert!(h.app.store.ui.subagent_draft.is_none());
     let resolved = options.settings.clone();
-    handle_settings(&mut h.app, SettingsAction::SaveSubagents);
-    assert!(h.app.store.pending.has_pending_settings_save());
-    h.drive_until(Duration::from_secs(5), |app| !app.store.pending.subagent_settings_busy);
+    handle_settings(&mut h.app, SettingsAction::EditSubagents(Box::new(resolved.clone())));
+    assert!(h.app.store.pending.subagent_settings_seq.is_some());
+    h.drive_until(Duration::from_secs(5), |app| app.store.pending.subagent_settings_seq.is_none());
     assert!(h.app.store.backend.subagent_options.as_ref().unwrap().notice.is_none());
-    assert!(h.app.store.subagent_settings_to_save().is_none());
+    assert!(h.app.store.ui.subagent_draft.is_none());
     let saved: protocol::SubagentSettings = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
     assert_eq!(saved, resolved);
+    let mut latest = resolved;
+    latest.skills = Some(true);
+    handle_settings(&mut h.app, SettingsAction::EditSubagents(Box::new(latest.clone())));
+    latest.skills = Some(false);
+    handle_settings(&mut h.app, SettingsAction::EditSubagents(Box::new(latest.clone())));
+    h.app.store.open_settings();
+    handle_settings(&mut h.app, SettingsAction::Close);
+    assert!(!h.app.store.ui.settings_modal_open);
+    h.drive_until(Duration::from_secs(5), |app| app.store.pending.subagent_settings_seq.is_none());
+    assert!(h.app.store.ui.subagent_draft.is_none());
+    let persisted: protocol::SubagentSettings =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(persisted, latest);
 }
 
 #[test]

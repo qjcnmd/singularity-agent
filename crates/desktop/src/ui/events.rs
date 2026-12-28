@@ -144,6 +144,11 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    if let Some(edit) = &mut app.sidebar.rename
+        && std::mem::take(&mut edit.focus_requested)
+    {
+        tx.focus_when_shown("rename-session-input", false);
+    }
     if let Some(key) = app.conversation.pending_focus_key.take() {
         tx.focus_when_shown(key, false);
     }
@@ -396,7 +401,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.settings.protocol_picker_open = false;
             return true;
         }
-        if app.rename_dialog.take().is_some()
+        if app.sidebar.rename.take().is_some()
             || app.delete_dialog.take().is_some()
             || app.remove_workspace_dialog.take().is_some()
         {

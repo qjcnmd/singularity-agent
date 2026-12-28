@@ -227,6 +227,45 @@ fn draft_attachments_stay_with_their_session_until_removal() {
     assert!(store.accepts_attachment(&next));
 }
 
+fn assert_cancelled_tools(turn: &ThreadTurn) {
+    let mut interrupted = turn.clone();
+    interrupted.status = TurnStatus::Interrupted;
+    for (output, expected) in [("Cancelled", 2), ("No subagent can proceed.", 3)] {
+        let Some(HistoryItem::Tool { status, result: Some(result), .. }) = interrupted.items.last_mut()
+        else {
+            unreachable!()
+        };
+        *status = ToolStatus::Failed;
+        result.is_error = true;
+        result.output = output.into();
+        let history = build_timeline(&[Arc::new(interrupted.clone())], None, None);
+        assert!(matches!(&history[1].item, TimelineItem::ActivityGroup { rows } if rows.len() == expected));
+    }
+    interrupted.status = TurnStatus::Stopped;
+    for (output, expected) in [
+        ("partial\n\nOperation aborted", ToolStatus::Interrupted),
+        ("Operation aborted\n\nFull output: /tmp/log", ToolStatus::Interrupted),
+        (
+            "Operation aborted\n\n[output truncated: ...]\n\nFull output could not be saved: io",
+            ToolStatus::Interrupted,
+        ),
+        ("Operation aborted\n\nCommand exited with code 1", ToolStatus::Failed),
+    ] {
+        let Some(HistoryItem::Tool { name, result: Some(result), .. }) = interrupted.items.last_mut() else {
+            unreachable!()
+        };
+        *name = "bash".into();
+        result.output = output.into();
+        let history = build_timeline(&[Arc::new(interrupted.clone())], None, None);
+        let TimelineItem::ActivityGroup { rows } = &history[1].item else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&rows.last().unwrap().item, timeline::ActivityRowItem::History(item) if matches!(item.as_ref(), HistoryItem::Tool {status, ..} if *status == expected))
+        );
+    }
+}
+
 #[test]
 fn timeline_grouping_ansi_strip_and_todo_progress() {
     let todos = vec![
@@ -367,19 +406,7 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
     assert_eq!(main.len(), 2);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].delegated_id(), Some("a1"));
-    let mut interrupted = (*mixed[0]).clone();
-    interrupted.status = TurnStatus::Interrupted;
-    for (output, expected) in [("Cancelled", 2), ("No subagent can proceed.", 3)] {
-        let Some(HistoryItem::Tool { status, result: Some(result), .. }) = interrupted.items.last_mut()
-        else {
-            unreachable!()
-        };
-        *status = ToolStatus::Failed;
-        result.is_error = true;
-        result.output = output.into();
-        let history = build_timeline(&[Arc::new(interrupted.clone())], None, None);
-        assert!(matches!(&history[1].item, TimelineItem::ActivityGroup { rows } if rows.len() == expected));
-    }
+    assert_cancelled_tools(&mixed[0]);
     let child = timeline::build_subagent_timeline(&mixed, Some(&preparing));
     assert!(matches!(&child[1].item, TimelineItem::ActivityGroup { rows } if rows.len() == 4));
     let mut store = AppStore::new(false, 1280.0);

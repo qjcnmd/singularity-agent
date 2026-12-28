@@ -36,7 +36,7 @@ impl ThinkingFlow {
                 return None;
             };
             let step = rows.last()?;
-            // A single expanded thinking row hides its header ticker, so skip measuring deltas.
+            // A single expanded thinking row hides its header ticker.
             if rows.len() == 1 && expanded_keys.contains(&step.key) {
                 return None;
             }
@@ -67,11 +67,9 @@ impl ThinkingFlow {
             return;
         }
         if text.len() > self.seen_bytes {
-            // Measure only the new suffix, including the collapsed space between chunks.
             let suffix = thinking_tail_preview(&text[self.seen_bytes..], 400);
             let width = rune::text::measure(&suffix, &[], TextStyle::new(size, 400.0), None).0;
-            // Allow several chunks to queue without snapping. Bound catch-up for bulk
-            // snapshots so the 400-character tail still has visible text.
+            // Keep part of the preview visible even after a large snapshot.
             self.pending = (self.pending + width).min(size * 96.0);
             self.seen_bytes = text.len();
         }
@@ -138,9 +136,7 @@ pub(super) fn render_thinking_row<S: 'static>(
         .filter(|s| !s.is_empty());
     let body = (!trimmed.is_empty()).then(|| {
         if expanded {
-            // Memoize across animation-only frames (in-place streaming only appends, so
-            // `(timeline_revision, trimmed.len())` uniquely identifies the text) and lay out
-            // by line so appends splice only the dirty trailing line.
+            // Within a revision, streaming only appends, so length identifies the text for this row.
             let body_key = format!("thinking-body-{item_key}");
             let text_key = format!("thinking-text-{item_key}");
             let inputs = (

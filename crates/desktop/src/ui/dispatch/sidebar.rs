@@ -5,7 +5,7 @@ use rune::TextEdit;
 use crate::state::prefs::clamp_sidebar_width;
 use crate::state::workspace::workspace_key;
 
-use super::{DeleteDialogState, DesktopApp, RemoveWorkspaceDialogState, RenameDialogState};
+use super::{DeleteDialogState, DesktopApp, RemoveWorkspaceDialogState};
 
 use super::{
     HeaderAction, SettingsSection, SidebarAction, SidebarContextMenu, ensure_data_loaded,
@@ -90,13 +90,30 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             ensure_data_loaded(app);
         }
         SidebarAction::RenameSession { session_id, current_title } => {
-            app.dialog_enter.restart();
-            app.rename_dialog = Some(RenameDialogState {
+            let mut input = TextEdit::new(&current_title);
+            input.set_selection(0, current_title.len());
+            app.sidebar.rename = Some(crate::ui::sidebar::SessionRename {
                 session_id,
-                input: TextEdit::new(current_title),
-                pending: false,
-                error: None,
+                input,
+                original: current_title,
+                focus_requested: true,
             });
+        }
+        SidebarAction::CancelRename => app.sidebar.rename = None,
+        SidebarAction::SubmitRename => {
+            let Some(edit) = app.sidebar.rename.take() else {
+                return;
+            };
+            let name = edit.input.text.trim();
+            if !name.is_empty()
+                && name != edit.original
+                && let Some(bridge) = &app.bridge
+                && app
+                    .store
+                    .begin_pending(crate::state::PendingAction::RenameSession(edit.session_id.clone()))
+            {
+                bridge.rename_session(edit.session_id, name.to_owned());
+            }
         }
         SidebarAction::DeleteSession { session_id, title } => {
             app.dialog_enter.restart();
@@ -146,11 +163,9 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
         SidebarAction::HoverWorkspace(ws) => app.sidebar.hovered_workspace = ws,
         SidebarAction::HoverSession(sid) => app.sidebar.hovered_session = sid,
         SidebarAction::OpenWorkspaceMenu { workspace_root, x, y } => {
-            app.sidebar.menu_enter.restart();
             app.sidebar.context_menu = Some(SidebarContextMenu::Workspace { workspace_root, x, y });
         }
         SidebarAction::OpenSessionMenu { session_id, title, x, y } => {
-            app.sidebar.menu_enter.restart();
             app.sidebar.context_menu = Some(SidebarContextMenu::Session { session_id, title, x, y });
         }
         SidebarAction::CloseContextMenu => app.sidebar.context_menu = None,
@@ -163,31 +178,6 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             };
             app.store.set_theme(next, app.bridge.as_ref());
         }
-    }
-}
-
-pub fn submit_rename_dialog(app: &mut DesktopApp) {
-    let Some(dialog) = app.rename_dialog.as_mut() else {
-        return;
-    };
-    if dialog.pending {
-        return;
-    }
-    let name = dialog.input.text.trim().to_owned();
-    if name.is_empty() {
-        dialog.error = Some("标题不能为空。".to_owned());
-        return;
-    }
-    let session_id = dialog.session_id.clone();
-    if let Some(bridge) = app.bridge.as_ref()
-        && app.store.begin_pending(crate::state::PendingAction::RenameSession(session_id.clone()))
-    {
-        let Some(dialog) = app.rename_dialog.as_mut() else {
-            return;
-        };
-        dialog.pending = true;
-        dialog.error = None;
-        bridge.rename_session(session_id, name);
     }
 }
 

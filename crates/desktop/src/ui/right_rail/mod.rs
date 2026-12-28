@@ -272,6 +272,16 @@ pub(super) fn trough_color(tokens: &ThemeTokens) -> Color {
 pub(super) fn hover_tint(tokens: &ThemeTokens) -> Color {
     color_mix_srgb(tokens.ink, Color::TRANSPARENT, 0.055)
 }
+
+fn row_and_title(title: &str, detail: &str, label: El) -> (El, El) {
+    let label = label.grow(1.0).min_w(0.0).truncate();
+    if title == detail {
+        (row(), label.help_when_truncated(title))
+    } else {
+        (row().help(detail), label)
+    }
+}
+
 pub(super) fn accent_grad(tokens: &ThemeTokens) -> (Color, Color) {
     if tokens.dark {
         (tokens.accent, color_mix_srgb(tokens.accent, Color::WHITE, 0.76))

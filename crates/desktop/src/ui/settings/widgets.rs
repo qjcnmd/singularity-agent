@@ -5,7 +5,7 @@ use rune_kit::{Kit, TextArea, TextInput};
 use crate::icons::{CHECK, lucide};
 use crate::state::models::{PROVIDER_PROTOCOL_LIST, provider_protocol_label};
 use crate::theme::{RADIUS_MD, RADIUS_MODAL, ThemeTokens, apply_shadows};
-use crate::ui::primitives::{blurred_scrim, close_button, dialog_footer, rotating_chevron, up_down_chevron};
+use crate::ui::primitives::{close_button, dialog_footer, dialog_overlay, rotating_chevron, up_down_chevron};
 
 use super::{SettingsAction, danger_button, field_col, lbl, primary_button, secondary_button};
 
@@ -137,15 +137,17 @@ pub(super) fn dialog_shell_inner<S: 'static>(
             .border(1.0, tokens.line),
         &tokens.shadows.floating,
     );
-    let modal = crate::ui::motion::apply_modal_enter(modal, cfg.enter_progress);
-    blurred_scrim(cfg.key, cfg.enter_progress, 3.0, modal, on_close)
+    dialog_overlay(cfg.key, tokens)
+        .modal(true, on_close)
+        .child(modal)
+        .opacity(crate::ui::motion::backdrop_alpha(cfg.enter_progress))
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
 )]
-pub fn dialog_shell<S: 'static>(
+pub(super) fn dialog_shell<S: 'static>(
     key: &'static str,
     width: f32,
     header_title: &str,

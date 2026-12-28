@@ -232,6 +232,8 @@ pub(super) fn background_tasks_section<S: 'static>(
         } else {
             task.description.as_str()
         };
+        let (entry, label) =
+            super::row_and_title(title, &task.command, lbl(title, 12.0, 460.0, 16.0, tokens.ink));
         let origin = origin_control(Some(session_id), &task.task_id);
         let pending = store.is_pending(&PendingAction::StopBackgroundTask {
             session_id: session_id.to_owned(),
@@ -300,7 +302,7 @@ pub(super) fn background_tasks_section<S: 'static>(
                     act_h(s, RightRailAction::HoverBackgroundTask(inside.then(|| tid_h.clone())));
                 })
                 .child(
-                    row()
+                    entry
                         .role("button")
                         .expanded(expanded)
                         .grow(1.0)
@@ -310,11 +312,10 @@ pub(super) fn background_tasks_section<S: 'static>(
                         .gap(6.0)
                         .center_y()
                         .cursor(Cursor::Pointer)
-                        .help(task.command.as_str())
                         .on_press(move |s: &mut S| {
                             act_t(s, RightRailAction::ToggleBackgroundTask(tid_t.clone()));
                         })
-                        .child(lbl(title, 12.0, 460.0, 16.0, tokens.ink).grow(1.0).min_w(0.0).truncate())
+                        .child(label)
                         .child(chevron_glyph(expanded, 11.5, tokens.ink_faint)),
                 )
                 .child(stop_btn),

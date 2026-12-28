@@ -206,8 +206,7 @@ const fn inset_sh(y: f32, spread: f32, color: Color) -> Shadow {
     shadow(y, 0.0, spread, color, true)
 }
 
-/// Applies CSS-ordered box-shadow layers (first layer paints on top, reversing for Rune's
-/// back-to-front draw order).
+/// CSS lists the top shadow first. Rune paints back to front.
 pub fn apply_shadows(mut el: El, shadows: &[Shadow]) -> El {
     for &shadow in shadows.iter().rev() {
         el = el.box_shadow(shadow);
@@ -483,9 +482,7 @@ impl ThemeTokens {
     }
 }
 
-/// Separates outer `box_shadow` + `backdrop_blur` from inner `clip_rounded` + `fill` + inset
-/// highlights + `border`, matching Rune's `glass-panel` layering so shadows and clips never
-/// interfere with backdrop sampling or child rendering.
+// Clipping the outer layer would interfere with shadow rendering and backdrop sampling.
 fn frosted_shell(
     radius: f32,
     blur: BackdropBlur,

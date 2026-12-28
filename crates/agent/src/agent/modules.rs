@@ -13,7 +13,6 @@ use super::collaboration::Capabilities;
 use super::{AgentConfig, AgentError};
 use crate::tools::{self, ToolRegistrySnapshot};
 
-/// How the surrounding session participates in subagent collaboration.
 #[derive(Clone, Debug)]
 pub enum CollaborationHint {
     None,

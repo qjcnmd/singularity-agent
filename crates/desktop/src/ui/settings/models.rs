@@ -241,7 +241,7 @@ pub(super) fn provider_editor_view<S: 'static>(
             if form.credential_configured {
                 "已配置，留空保持不变"
             } else {
-                "输入 API Key"
+                ""
             },
             true,
             busy,
@@ -377,12 +377,9 @@ pub(super) fn provider_editor_view<S: 'static>(
             .child(secondary_button("取消", busy, tokens, move |s| {
                 c_act(s, SettingsAction::CloseProviderEditor);
             }))
-            .child(primary_button(
-                if busy { "保存中…" } else { "保存配置" },
-                busy,
-                tokens,
-                move |s| s_act(s, SettingsAction::SaveProvider),
-            )),
+            .child(primary_button("保存配置", busy, tokens, move |s| {
+                s_act(s, SettingsAction::SaveProvider);
+            })),
     )
 }
 

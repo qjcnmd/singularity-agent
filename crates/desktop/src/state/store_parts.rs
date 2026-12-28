@@ -92,7 +92,7 @@ pub(crate) struct PendingRequests {
     pub(crate) action_errors: BTreeMap<String, String>,
     pub(crate) settings_completions: Vec<SettingsCompletion>,
     pub(crate) rewind_completions: Vec<RewindCompletion>,
-    pub(crate) subagent_settings_busy: bool,
+    pub(crate) subagent_settings_seq: Option<u64>,
     pub(crate) subagent_settings_error: Option<String>,
     pub(crate) discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
     pub(crate) failed_file_tabs: BTreeMap<(String, String), String>,
@@ -120,7 +120,7 @@ impl PendingRequests {
             action_errors: BTreeMap::new(),
             settings_completions: Vec::new(),
             rewind_completions: Vec::new(),
-            subagent_settings_busy: false,
+            subagent_settings_seq: None,
             subagent_settings_error: None,
             discovered_models_result: None,
             failed_file_tabs: BTreeMap::new(),
@@ -177,7 +177,6 @@ impl PendingRequests {
                     | PendingAction::SaveMcp(_)
                     | PendingAction::RemoveMcp(_)
                     | PendingAction::SaveInstructions(_)
-                    | PendingAction::SaveSubagents
             )
         });
         action_pending

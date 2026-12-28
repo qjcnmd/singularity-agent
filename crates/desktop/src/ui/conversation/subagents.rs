@@ -99,7 +99,7 @@ pub(in crate::ui) fn identity_row(
             })
             .min_w(0.0)
             .truncate()
-            .help(agent.description.clone()),
+            .help_when_truncated(&agent.description),
         );
     let running = animates(agent);
     let key = &agent.agent_id;

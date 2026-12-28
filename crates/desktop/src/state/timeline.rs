@@ -441,6 +441,14 @@ fn timeline_for_session(
     group_activity_runs(raw, main_chat)
 }
 
+fn bash_aborted(output: &str) -> bool {
+    output.rsplit("\n\n").find(|part| {
+        !part.starts_with("Full output: ")
+            && !part.starts_with("Full output could not be saved: ")
+            && !part.starts_with("[output truncated:")
+    }) == Some("Operation aborted")
+}
+
 fn turn_rows(
     turn: &Arc<ThreadTurn>,
     failure_from_runtime: bool,
@@ -451,14 +459,23 @@ fn turn_rows(
     let mut prev_was_thinking = false;
 
     for (idx, item) in turn.items.iter().enumerate() {
-        // A cancelled wait belongs to the turn interruption, not a separate tool failure.
         if matches!(turn.status, TurnStatus::Stopped | TurnStatus::Interrupted)
             && let HistoryItem::Tool { name, result: Some(result), .. } = item
-            && name == protocol::BuiltinToolName::WaitAgent.as_str()
             && result.is_error
-            && result.output == "Cancelled"
         {
-            continue;
+            if name == protocol::BuiltinToolName::WaitAgent.as_str() && result.output == "Cancelled" {
+                continue;
+            }
+            // Public tool results retain Bash's abort marker but omit the private execution status.
+            if name == protocol::BuiltinToolName::Bash.as_str() && bash_aborted(&result.output) {
+                let mut stopped = SharedHistoryItem::borrowed(turn, idx);
+                if let HistoryItem::Tool { status, .. } = stopped.make_mut() {
+                    *status = ToolStatus::Interrupted;
+                }
+                items.push(stopped);
+                prev_was_thinking = false;
+                continue;
+            }
         }
         if turn.status != TurnStatus::Running
             && let Some(edit) = extract_tool_edit(item)

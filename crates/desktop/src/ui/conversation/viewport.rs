@@ -12,7 +12,12 @@ use std::time::Instant;
 
 const ROW_ESTIMATE: f32 = 112.0;
 
-pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_reader: bool) -> El {
+pub(in crate::ui) fn desktop_view(
+    app: &DesktopApp,
+    theme: &CachedTheme,
+    screen_reader: bool,
+    rail_space: f32,
+) -> El {
     let store = &app.store;
     let cb: ConvCb<DesktopApp> = Rc::new(dispatch::handle_conversation);
     let lens: EditLens<DesktopApp> = Rc::new(|app| &mut app.conversation.inline_edit);
@@ -65,7 +70,7 @@ pub(in crate::ui) fn desktop_view(app: &DesktopApp, theme: &CachedTheme, screen_
         }
     };
     let sid = ctx.session_id.to_owned();
-    surface(doc, &ctx, move |app, pos, tx| save_position(app, &sid, windowed, pos, tx))
+    surface(doc, &ctx, rail_space, move |app, pos, tx| save_position(app, &sid, windowed, pos, tx))
 }
 
 fn save_position(app: &mut DesktopApp, sid: &str, windowed: bool, pos: ScrollPos, tx: &mut Tx) {
@@ -143,7 +148,7 @@ pub fn conversation_view<S: 'static>(
     let ctx = context(store, theme, reduced_motion, ui, annotations_ui, session_images, &cb, &inline_lens);
     let sid = ctx.session_id.to_owned();
     let cb_scr = Rc::clone(&cb);
-    surface(all_rows(document(&ctx), &ctx), &ctx, move |s, pos, _| {
+    surface(all_rows(document(&ctx), &ctx), &ctx, 0.0, move |s, pos, _| {
         let y = if at_bottom(pos) { 0.0 } else { pos.offset[1] };
         cb_scr(s, ConversationAction::ScrollOffsetChanged { session_id: sid.clone(), y });
     })
@@ -229,6 +234,7 @@ fn at_bottom(pos: ScrollPos) -> bool {
 fn surface<S: 'static>(
     doc: El,
     ctx: &ConvCtx<'_, S>,
+    rail_space: f32,
     on_scroll: impl Fn(&mut S, ScrollPos, &mut Tx) + 'static,
 ) -> El {
     let (ui, tokens, cb) = (ctx.ui, &ctx.theme.tokens, ctx.cb);
@@ -245,6 +251,7 @@ fn surface<S: 'static>(
     // Pin before the asynchronous submit acknowledgement. Rune detaches on user scroll.
     let scroll = col()
         .key("conversation-scroll")
+        .pr(rail_space)
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -278,7 +285,7 @@ fn surface<S: 'static>(
                 .child(icons::arrow_down(16.0, tokens.ink_soft, 1.8)),
             &tokens.shadows.soft,
         );
-        surface = surface.child(row().pin(Some(0.0), None, Some(0.0), Some(12.0)).center().child(btn));
+        surface = surface.child(row().pin(Some(0.0), None, Some(rail_space), Some(12.0)).center().child(btn));
     }
     surface
 }

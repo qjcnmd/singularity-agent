@@ -30,8 +30,7 @@ use super::right_rail::RightRailAction;
 use super::settings::{McpTransportKind, SettingsAction, SettingsSection};
 use super::sidebar::{SidebarAction, SidebarContextMenu};
 use super::{
-    DeleteDialogState, DesktopApp, ImageLightboxState, RemoveWorkspaceDialogState, RenameDialogState,
-    image_content_hash,
+    DeleteDialogState, DesktopApp, ImageLightboxState, RemoveWorkspaceDialogState, image_content_hash,
 };
 
 pub use images::ImageCacheUi;
@@ -44,9 +43,7 @@ pub(crate) use composer::{rect_close, sync_picker_effort};
 pub use panels::{handle_file_panel, handle_right_rail};
 pub(crate) use panels::{open_subagent_tab, sync_right_rail_open};
 pub use settings::handle_settings;
-pub use sidebar::{
-    handle_header, handle_sidebar, submit_delete_session, submit_remove_workspace, submit_rename_dialog,
-};
+pub use sidebar::{handle_header, handle_sidebar, submit_delete_session, submit_remove_workspace};
 
 fn sync_dialog<T>(
     slot: &mut Option<T>,
@@ -212,13 +209,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     {
         app.right_rail.compact_confirming = false;
     }
-    sync_dialog(
-        &mut app.rename_dialog,
-        &app.store,
-        |d| crate::state::PendingAction::RenameSession(d.session_id.clone()),
-        |d| &mut d.pending,
-        |d| &mut d.error,
-    );
     sync_dialog(
         &mut app.delete_dialog,
         &app.store,
@@ -462,10 +452,7 @@ pub(super) fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSect
     };
     match section {
         SettingsSection::Subagents => {
-            if !app.store.pending.subagent_settings_busy {
-                app.store.pending.subagent_settings_busy = true;
-                bridge.subagent_settings(None);
-            }
+            app.store.sync_subagent_settings(bridge, None);
         }
         SettingsSection::Models => bridge.read_models(),
         SettingsSection::Mcp => {

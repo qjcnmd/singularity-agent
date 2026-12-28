@@ -9,7 +9,7 @@ pub const CONTEXT_GROUP_ORDER: [ContextGroup; 4] = [
     ContextGroup::Mcp,
 ];
 
-pub fn context_group_label(group: ContextGroup) -> &'static str {
+pub const fn context_group_label(group: ContextGroup) -> &'static str {
     match group {
         ContextGroup::Instructions => "指令",
         ContextGroup::Tools => "工具",

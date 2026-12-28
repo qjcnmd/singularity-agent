@@ -1,43 +1,38 @@
-use protocol::{SubagentField as Field, SubagentSettings};
+use protocol::{BuiltinToolName, ContextGroup, SubagentField as Field, SubagentSettings};
 use rune::{Cursor, El, col, el, row};
 use std::collections::BTreeSet;
 
 use crate::icons::{CHECK, lucide};
 use crate::state::AppStore;
+use crate::state::copy::context_group_label;
 use crate::theme::ThemeTokens;
 
 use super::sections::segmented;
 use crate::ui::activity_icons::ActivityIcon;
 
 use super::widgets::page_frame;
-use super::{
-    SettingsAction, SettingsSection, SettingsUi, lbl, primary_button, settings_card, settings_error_retry,
-};
+use super::{SettingsAction, SettingsSection, SettingsUi, lbl, settings_card, settings_error_retry};
 
 const FOLLOW: &str = "跟随主代理";
 const ROWS: [(Field, &str); 5] = [
     (Field::Model, "模型"),
-    (Field::Instructions, "自定义指令"),
-    (Field::Tools, "内置工具"),
-    (Field::Skills, "技能"),
-    (Field::Mcp, "MCP 服务"),
+    (Field::Instructions, context_group_label(ContextGroup::Instructions)),
+    (Field::Tools, context_group_label(ContextGroup::Tools)),
+    (Field::Skills, context_group_label(ContextGroup::Skills)),
+    (Field::Mcp, context_group_label(ContextGroup::Mcp)),
 ];
 
-fn option_label(field: Field, id: &str) -> &str {
-    if field == Field::Mcp {
-        return id;
+fn option_label<'a>(store: &'a AppStore, field: Field, id: &'a str) -> &'a str {
+    if field == Field::Tools
+        && let Some(module) = store.active_context_modules().iter().find(|m| m.id == id)
+    {
+        return &module.label;
     }
-    match id {
-        "code-exec" => "执行代码",
-        "read" => "读取文件",
-        "edit" => "编辑文件",
-        "write" => "写入文件",
-        "grep" => "搜索内容",
-        "glob" => "查找文件",
-        "todo" => "任务清单",
-        "web" => "联网搜索与网页读取",
-        "global-instructions" => "全局指令",
-        "project-instructions" => "项目指令",
+    match (field, id) {
+        (Field::Tools, "code-exec") => BuiltinToolName::CodeExec.as_str(),
+        (Field::Tools, "web") => "web_*",
+        (Field::Instructions, "global-instructions") => "全局指令",
+        (Field::Instructions, "project-instructions") => "项目指令",
         _ => id,
     }
 }
@@ -238,14 +233,17 @@ pub(super) fn view<S: 'static>(
 ) -> El {
     let mut content = col().w_full().gap(12.0);
     if let Some(error) = &store.pending.subagent_settings_error {
-        if store.ui.subagent_draft.is_none() {
-            let retry = on_action.clone();
-            content = content.child(settings_error_retry(error, "重试", tokens, move |s| {
-                retry(s, SettingsAction::SelectSection(SettingsSection::Subagents));
-            }));
-        } else {
-            content = content.child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
-        }
+        let retry = on_action.clone();
+        let draft = store.ui.subagent_draft.clone();
+        content = content.child(settings_error_retry(error, "重试", tokens, move |s| {
+            retry(
+                s,
+                match &draft {
+                    Some(value) => SettingsAction::EditSubagents(Box::new(value.clone())),
+                    None => SettingsAction::SelectSection(SettingsSection::Subagents),
+                },
+            );
+        }));
     }
     let title = "子代理";
     let Some(options) = &store.backend.subagent_options else {
@@ -255,13 +253,30 @@ pub(super) fn view<S: 'static>(
         content = content.child(lbl(unavailable, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     if let Some(notice) = &options.notice {
-        content = content.child(lbl(notice, 12.5, 400.0, 17.0, tokens.warning).wrap_anywhere());
+        let clean = on_action.clone();
+        let resolved = options.settings.clone();
+        if store.ui.subagent_draft.is_none() {
+            content = content.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        lbl(notice, 12.5, 400.0, 17.0, tokens.warning).grow(1.0).min_w(0.0).wrap_anywhere(),
+                    )
+                    .child(super::text_btn(
+                        "移除无效项",
+                        tokens.accent_ink,
+                        tokens.soft_fill,
+                        false,
+                        move |s| {
+                            clean(s, SettingsAction::EditSubagents(Box::new(resolved.clone())));
+                        },
+                    )),
+            );
+        }
     }
     let draft = store.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
-    let save = on_action.clone();
-    let button = primary_button("保存", store.subagent_settings_to_save().is_none(), tokens, move |s| {
-        save(s, SettingsAction::SaveSubagents);
-    });
     let mut rows = Vec::new();
     for (field, label) in ROWS {
         let act = on_action.clone();
@@ -333,7 +348,7 @@ pub(super) fn view<S: 'static>(
                     if let Some(selected) = current {
                         let mut items = Vec::new();
                         if field == Field::Tools {
-                            items.push(item("Bash", true, true, tokens));
+                            items.push(item(field, BuiltinToolName::Bash.as_str(), true, true, tokens));
                         }
                         for id in ids {
                             let mut changed = draft.clone();
@@ -342,36 +357,68 @@ pub(super) fn view<S: 'static>(
                             *group(field, &mut changed) = Some(updated);
                             let edit = on_action.clone();
                             items.push(
-                                item(option_label(field, id), selected.contains(id), false, tokens)
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |s: &mut S| {
-                                        edit(s, SettingsAction::EditSubagents(Box::new(changed.clone())));
-                                    }),
+                                item(
+                                    field,
+                                    option_label(store, field, id),
+                                    selected.contains(id),
+                                    false,
+                                    tokens,
+                                )
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut S| {
+                                    edit(s, SettingsAction::EditSubagents(Box::new(changed.clone())));
+                                }),
                             );
                         }
                         let mut grid = col().w_full().pl(33.0).pr(8.0).pb(12.0);
-                        let mut items = items.into_iter();
-                        while let Some(first) = items.next() {
-                            grid = grid.child(
-                                row()
-                                    .w_full()
-                                    .gap(12.0)
-                                    .child(first)
-                                    .child(items.next().unwrap_or_else(|| el().w(0.0).grow(1.0))),
-                            );
+                        if field == Field::Tools {
+                            grid = grid.children(items);
+                        } else {
+                            let mut items = items.into_iter();
+                            while let Some(first) = items.next() {
+                                grid = grid.child(
+                                    row()
+                                        .w_full()
+                                        .gap(12.0)
+                                        .child(first)
+                                        .child(items.next().unwrap_or_else(|| el().w(0.0).grow(1.0))),
+                                );
+                            }
                         }
                         section = section.child(grid);
                     }
                 }
             }
         }
-        rows.push(section);
+        rows.push(section.clip_rounded(0.0));
     }
     content = content.child(settings_card(rows, tokens));
-    page_frame(title, Some(button), content, tokens)
+    page_frame(title, None, content, tokens)
 }
 
-fn item(label: &str, checked: bool, locked: bool, tokens: &ThemeTokens) -> El {
+fn item(field: Field, label: &str, checked: bool, locked: bool, tokens: &ThemeTokens) -> El {
+    if field == Field::Tools {
+        let line = row()
+            .w_full()
+            .h(30.0)
+            .center_y()
+            .role("switch")
+            .checked(checked)
+            .focusable(!locked)
+            .label(label);
+        return crate::ui::composer::module_switch(
+            line,
+            label,
+            checked,
+            locked,
+            if checked {
+                tokens.ink_soft
+            } else {
+                tokens.ink_faint
+            },
+            tokens,
+        );
+    }
     row()
         .w(0.0)
         .grow(1.0)
@@ -381,25 +428,15 @@ fn item(label: &str, checked: bool, locked: bool, tokens: &ThemeTokens) -> El {
         .role("checkbox")
         .checked(checked)
         .label(label)
-        .child(checkbox(checked, locked, tokens))
-        .child(
-            lbl(label, 13.0, 400.0, 17.0, if locked { tokens.ink_faint } else { tokens.ink })
-                .min_w(0.0)
-                .truncate()
-                .help_when_truncated(label),
-        )
+        .child(checkbox(checked, tokens))
+        .child(lbl(label, 13.0, 400.0, 17.0, tokens.ink).min_w(0.0).truncate().help_when_truncated(label))
 }
 
-fn checkbox(checked: bool, muted: bool, tokens: &ThemeTokens) -> El {
+fn checkbox(checked: bool, tokens: &ThemeTokens) -> El {
     let mark = el().w(14.0).h(14.0).shrink_by(0.0).radius(4.0).center();
-    if !checked || muted {
-        let outline = mark.border(1.0, tokens.ink_faint);
-        if checked {
-            outline.child(lucide(&CHECK, 11.0, tokens.ink_soft))
-        } else {
-            outline
-        }
-    } else {
+    if checked {
         mark.fill(tokens.accent).child(lucide(&CHECK, 12.0, tokens.ink_on_accent))
+    } else {
+        mark.border(1.0, tokens.ink_faint)
     }
 }

@@ -26,7 +26,7 @@ use super::primitives::toggle_set;
 pub(crate) use super::primitives::{hline, lbl};
 
 pub use sections::settings_modal_view;
-pub use widgets::{confirm_dialog_view, dialog_shell, protocol_picker_view};
+pub use widgets::{confirm_dialog_view, protocol_picker_view};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
@@ -321,7 +321,6 @@ pub enum SettingsAction {
     CancelRemoveProvider,
     ToggleClearWebSearchKey,
     EditSubagents(Box<protocol::SubagentSettings>),
-    SaveSubagents,
     SaveWebSearch,
     ToggleMcpServer(String),
     OpenNewMcp,

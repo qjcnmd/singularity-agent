@@ -100,8 +100,7 @@ pub(super) fn tool_card_view<S: 'static>(
     let spec = get_tool_spec(name);
     let tracks_live = spec.is_some_and(|s| s.tracks_live_tasks);
     let is_task_action = tracks_live && has_task_action(args);
-    // Only live background tasks can override a saved result. Borrow ordinary tool
-    // output, including images and file contents, even when the card is expanded.
+    // tool_display clones saved output, which can include entire files and images.
     let has_background_id = result.is_some_and(|r| r.background_task_id.is_some());
     let live = (has_background_id && tracks_live && !is_task_action && !tasks.is_empty())
         .then(|| tool_display(name, status, args, result, tasks));

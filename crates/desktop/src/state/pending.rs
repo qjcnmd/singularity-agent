@@ -50,7 +50,6 @@ pub enum PendingAction {
     SaveMcp(String),
     RemoveMcp(String),
     SaveInstructions(Option<String>),
-    SaveSubagents,
 }
 
 impl PendingAction {
@@ -77,7 +76,6 @@ impl PendingAction {
             Self::SaveInstructions(key) => {
                 format!("inline:instructions.save:{}", key.as_deref().unwrap_or("global"))
             }
-            Self::SaveSubagents => "inline:subagents.save".to_owned(),
         }
     }
 }
