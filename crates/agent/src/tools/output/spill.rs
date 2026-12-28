@@ -22,13 +22,6 @@ pub(in crate::tools) struct SpillOutcome {
     pub(in crate::tools) path: Option<String>,
 }
 
-pub(super) fn spill_outcome(result: Result<&SpillWriter, &io::Error>) -> SpillOutcome {
-    SpillOutcome {
-        note: spill_note_from_result(result),
-        path: result.ok().map(|spill| spill.path.to_string_lossy().into_owned()),
-    }
-}
-
 pub(super) fn spill_note_from_result(result: Result<&SpillWriter, &io::Error>) -> String {
     match result {
         Ok(spill) if spill.truncated => format!(
@@ -85,7 +78,11 @@ impl SpillWriter {
 }
 
 pub(in crate::tools) fn spill_to_disk(content: &str, output_directory: &Path) -> SpillOutcome {
-    spill_outcome(SpillWriter::create(output_directory, content).as_ref())
+    let result = SpillWriter::create(output_directory, content);
+    SpillOutcome {
+        note: spill_note_from_result(result.as_ref()),
+        path: result.ok().map(|spill| spill.path.to_string_lossy().into_owned()),
+    }
 }
 
 pub(super) fn exceeds_spill_limit(written: usize, incoming: usize) -> bool {

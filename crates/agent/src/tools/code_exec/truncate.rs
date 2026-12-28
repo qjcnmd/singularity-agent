@@ -1,11 +1,11 @@
-use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde_json::{Map, Value};
 
-use crate::tools::output::{BoundedOutput, format_head_tail_bounded, spill_to_disk};
+use crate::tools::output::{BoundedJsonWriter, BoundedOutput, bound_with_preview, count_lines};
 use crate::tools::registry::{COMMAND_MAX_BYTES, COMMAND_MAX_LINES};
 
 const PRESERVE_SHORT_STRING_CHARS: usize = 120;
@@ -20,91 +20,35 @@ pub(super) enum JsReturn {
     Json(String),
 }
 
-impl JsReturn {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Text(text) | Self::Json(text) => text,
-        }
-    }
-}
-
-fn assemble_output(console: &str, returned: Option<&str>) -> String {
-    match (console.is_empty(), returned) {
-        (true, None) => "(no output)".to_string(),
-        (false, None) => console.to_string(),
-        (true, Some(ret)) => ret.to_string(),
-        (false, Some(ret)) => format!("{console}\n\n{ret}"),
-    }
-}
-
-fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    memchr::memchr_iter(b'\n', text.as_bytes()).count() + usize::from(!text.ends_with('\n'))
-}
-
 pub(super) fn bound_code_exec_output(
-    console: &str,
+    console: String,
     returned: Option<JsReturn>,
     output_directory: &Path,
 ) -> BoundedOutput {
-    let full = assemble_output(console, returned.as_ref().map(JsReturn::as_str));
-    if full.len() <= COMMAND_MAX_BYTES && count_lines(&full) <= COMMAND_MAX_LINES {
-        return BoundedOutput { content: full, spill_path: None };
-    }
-    let Some(JsReturn::Json(raw_json)) = returned else {
-        return format_head_tail_bounded(&full, output_directory);
+    let json_len = match &returned {
+        Some(JsReturn::Json(json)) => Some(json.len()),
+        _ => None,
     };
-    let console_overhead = if console.is_empty() { 0 } else { console.len() + 2 };
-    let json_budget = COMMAND_MAX_BYTES.saturating_sub(console_overhead);
-    let console_lines = count_lines(console);
-    let extra_lines = if console.is_empty() {
-        1
-    } else {
-        2 + usize::from(console.ends_with('\n'))
+    let full = match returned {
+        None if console.is_empty() => "(no output)".to_owned(),
+        None => console,
+        Some(JsReturn::Json(text) | JsReturn::Text(text)) if console.is_empty() => text,
+        Some(JsReturn::Json(text) | JsReturn::Text(text)) => format!("{console}\n\n{text}"),
     };
-    if json_budget < MIN_JSON_BUDGET_BYTES || console_lines + extra_lines > COMMAND_MAX_LINES {
-        return format_head_tail_bounded(&full, output_directory);
-    }
-    let Ok(value) = serde_json::from_str::<Value>(&raw_json) else {
-        return format_head_tail_bounded(&full, output_directory);
-    };
-    if let Some(compacted) = compact_json_value(&value, json_budget) {
-        let body = assemble_output(console, Some(&compacted));
-        if body.len() <= COMMAND_MAX_BYTES && count_lines(&body) <= COMMAND_MAX_LINES {
-            let spill = spill_to_disk(&full, output_directory);
-            return BoundedOutput {
-                content: format!("{body}\n\n{}", spill.note),
-                spill_path: spill.path,
-            };
+    bound_with_preview(full.into(), output_directory, |full| {
+        let (prefix, json) = full.split_at(full.len() - json_len?);
+        let budget = COMMAND_MAX_BYTES.saturating_sub(prefix.len());
+        // The console prefix ends at a line boundary and compact JSON occupies one line.
+        if budget < MIN_JSON_BUDGET_BYTES || count_lines(prefix) >= COMMAND_MAX_LINES {
+            return None;
         }
-    }
-    format_head_tail_bounded(&full, output_directory)
+        let value = serde_json::from_str(json).ok()?;
+        let compacted = compact_json_value(&value, budget)?;
+        Some(format!("{prefix}{compacted}"))
+    })
 }
 
-struct BoundedJsonWriter {
-    buf: Vec<u8>,
-    limit: usize,
-    overflowed: bool,
-}
-
-impl io::Write for BoundedJsonWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
-            self.overflowed = true;
-            return Err(io::Error::other("budget exceeded"));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CompactConfig {
     max_string_chars: Option<usize>,
     array_keep_ends: Option<usize>,
@@ -158,113 +102,59 @@ fn unique_omitted_key(map: &Map<String, Value>) -> String {
     }
 }
 
+// The omission marker occupies one visible slot, including in depth summaries.
+fn compact_shape(len: usize, keep_ends: Option<usize>) -> (usize, Range<usize>) {
+    match keep_ends {
+        Some(keep) if len > 2 * keep => (2 * keep + 1, keep..len - keep),
+        _ => (len, len..len),
+    }
+}
+
 impl Serialize for CompactView<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let child = |value| CompactView {
+            value,
+            depth: self.depth + 1,
+            cfg: self.cfg,
+        };
+        let at_limit = self.cfg.max_depth.is_some_and(|max| self.depth >= max);
         match self.value {
             Value::String(s) => {
-                if let Some(max_chars) = self.cfg.max_string_chars
-                    && let Some(shortened) = shorten_string_if_smaller(s, max_chars)
-                {
-                    return serializer.serialize_str(&shortened);
-                }
-                serializer.serialize_str(s)
+                let shortened = self.cfg.max_string_chars.and_then(|cap| shorten_string_if_smaller(s, cap));
+                serializer.serialize_str(shortened.as_deref().unwrap_or(s))
             }
             Value::Array(items) => {
-                if let Some(max_depth) = self.cfg.max_depth
-                    && self.depth >= max_depth
-                {
-                    let shown_len = self.cfg.array_keep_ends.map_or(items.len(), |keep| {
-                        let threshold = keep.saturating_mul(2);
-                        if items.len() > threshold {
-                            threshold + 1
-                        } else {
-                            items.len()
-                        }
-                    });
-                    return serializer.serialize_str(&format!("[array: {shown_len} items]"));
+                let (shown, gap) = compact_shape(items.len(), self.cfg.array_keep_ends);
+                if at_limit {
+                    return serializer.serialize_str(&format!("[array: {shown} items]"));
                 }
-                if let Some(keep) = self.cfg.array_keep_ends {
-                    let threshold = keep.saturating_mul(2);
-                    if items.len() > threshold {
-                        let omitted = items.len() - threshold;
-                        let mut seq = serializer.serialize_seq(Some(threshold + 1))?;
-                        for item in &items[..keep] {
-                            seq.serialize_element(&CompactView {
-                                value: item,
-                                depth: self.depth + 1,
-                                cfg: self.cfg,
-                            })?;
-                        }
-                        seq.serialize_element(&format!("…[{omitted} items omitted]…"))?;
-                        for item in &items[items.len() - keep..] {
-                            seq.serialize_element(&CompactView {
-                                value: item,
-                                depth: self.depth + 1,
-                                cfg: self.cfg,
-                            })?;
-                        }
-                        return seq.end();
+                let mut seq = serializer.serialize_seq(Some(shown))?;
+                for item in &items[..gap.start] {
+                    seq.serialize_element(&child(item))?;
+                }
+                if !gap.is_empty() {
+                    seq.serialize_element(&format!("…[{} items omitted]…", gap.len()))?;
+                    for item in &items[gap.end..] {
+                        seq.serialize_element(&child(item))?;
                     }
-                }
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(&CompactView {
-                        value: item,
-                        depth: self.depth + 1,
-                        cfg: self.cfg,
-                    })?;
                 }
                 seq.end()
             }
             Value::Object(map) => {
-                if let Some(max_depth) = self.cfg.max_depth
-                    && self.depth >= max_depth
-                {
-                    let shown_len = self.cfg.object_keep_ends.map_or(map.len(), |keep| {
-                        let threshold = keep.saturating_mul(2);
-                        if map.len() > threshold {
-                            threshold + 1
-                        } else {
-                            map.len()
-                        }
-                    });
-                    return serializer.serialize_str(&format!("[object: {shown_len} keys]"));
+                let (shown, gap) = compact_shape(map.len(), self.cfg.object_keep_ends);
+                if at_limit {
+                    return serializer.serialize_str(&format!("[object: {shown} keys]"));
                 }
-                if let Some(keep) = self.cfg.object_keep_ends {
-                    let threshold = keep.saturating_mul(2);
-                    if map.len() > threshold {
-                        let total = map.len();
-                        let omitted = total - threshold;
-                        let marker_key = unique_omitted_key(map);
-                        let mut out = serializer.serialize_map(Some(threshold + 1))?;
-                        for (idx, (k, v)) in map.iter().enumerate() {
-                            if idx == keep {
-                                out.serialize_entry(&marker_key, &format!("{omitted} keys omitted"))?;
-                            }
-                            if idx < keep || idx >= total - keep {
-                                out.serialize_entry(
-                                    k,
-                                    &CompactView {
-                                        value: v,
-                                        depth: self.depth + 1,
-                                        cfg: self.cfg,
-                                    },
-                                )?;
-                            }
-                        }
-                        return out.end();
+                let mut out = serializer.serialize_map(Some(shown))?;
+                let mut entries = map.iter();
+                for (key, value) in entries.by_ref().take(gap.start) {
+                    out.serialize_entry(key, &child(value))?;
+                }
+                if !gap.is_empty() {
+                    out.serialize_entry(&unique_omitted_key(map), &format!("{} keys omitted", gap.len()))?;
+                    for (key, value) in entries.skip(gap.len()) {
+                        out.serialize_entry(key, &child(value))?;
                     }
-                }
-                let mut out = serializer.serialize_map(Some(map.len()))?;
-                for (k, v) in map {
-                    out.serialize_entry(
-                        k,
-                        &CompactView {
-                            value: v,
-                            depth: self.depth + 1,
-                            cfg: self.cfg,
-                        },
-                    )?;
                 }
                 out.end()
             }
@@ -273,47 +163,31 @@ impl Serialize for CompactView<'_> {
     }
 }
 
-fn encode_compact_if_fits(value: &Value, cfg: CompactConfig, budget: usize) -> Option<String> {
-    let mut writer = BoundedJsonWriter {
-        buf: Vec::with_capacity(budget.min(4096)),
-        limit: budget,
-        overflowed: false,
-    };
-    let view = CompactView { value, depth: 0, cfg };
-    match serde_json::to_writer(&mut writer, &view) {
-        Ok(()) if !writer.overflowed => Some(String::from_utf8(writer.buf).expect("serde_json emits UTF-8")),
-        _ => None,
-    }
-}
-
 fn compact_json_value(original: &Value, budget: usize) -> Option<String> {
-    let mut cfg = CompactConfig {
-        max_string_chars: None,
-        array_keep_ends: None,
-        object_keep_ends: None,
-        max_depth: None,
-    };
+    let mut writer = BoundedJsonWriter::new(budget);
+    let mut encode = |cfg| writer.encode_if_fits(&CompactView { value: original, depth: 0, cfg });
+    let mut cfg = CompactConfig::default();
     for max_chars in STRING_CAPS {
         cfg.max_string_chars = Some(max_chars);
-        if let Some(encoded) = encode_compact_if_fits(original, cfg, budget) {
+        if let Some(encoded) = encode(cfg) {
             return Some(encoded);
         }
     }
     for keep_ends in ARRAY_KEEP_ENDS {
         cfg.array_keep_ends = Some(keep_ends);
-        if let Some(encoded) = encode_compact_if_fits(original, cfg, budget) {
+        if let Some(encoded) = encode(cfg) {
             return Some(encoded);
         }
     }
     for keep_ends in OBJECT_KEEP_ENDS {
         cfg.object_keep_ends = Some(keep_ends);
-        if let Some(encoded) = encode_compact_if_fits(original, cfg, budget) {
+        if let Some(encoded) = encode(cfg) {
             return Some(encoded);
         }
     }
     for max_depth in MAX_DEPTHS {
         cfg.max_depth = Some(max_depth);
-        if let Some(encoded) = encode_compact_if_fits(original, cfg, budget) {
+        if let Some(encoded) = encode(cfg) {
             return Some(encoded);
         }
     }

@@ -743,7 +743,7 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
     };
 
     let bounded =
-        tokio::task::spawn_blocking(move || bound_code_exec_output(&console, returned, &output_directory))
+        tokio::task::spawn_blocking(move || bound_code_exec_output(console, returned, &output_directory))
             .await
             .expect("code_exec output bounding completes while the runtime is running");
 

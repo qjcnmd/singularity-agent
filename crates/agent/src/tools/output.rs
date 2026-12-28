@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use memchr::{memchr, memchr_iter, memrchr};
 
-use self::spill::{SpillWriter, exceeds_spill_limit, spill_note_from_result, spill_outcome};
+use self::spill::{SpillWriter, exceeds_spill_limit, spill_note_from_result};
 pub(super) use self::spill::{format_spill_note, spill_to_disk};
 use crate::tools::registry::{
     COMMAND_MAX_BYTES, COMMAND_MAX_LINES, COMMAND_MODEL_MAX_BYTES, COMMAND_MODEL_MAX_LINES, OutputBudget,
@@ -488,21 +488,63 @@ fn format_head_tail_parts(
     out
 }
 
+pub(super) struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedJsonWriter {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(1024)),
+            limit,
+        }
+    }
+
+    pub(super) fn encode_if_fits(&mut self, value: &impl serde::Serialize) -> Option<String> {
+        self.buf.clear();
+        serde_json::to_writer(&mut *self, value).ok()?;
+        Some(String::from_utf8(std::mem::take(&mut self.buf)).expect("serde_json emits valid UTF-8"))
+    }
+}
+
+impl io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.limit - self.buf.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) struct BoundedOutput {
     pub(super) content: String,
     pub(super) spill_path: Option<String>,
 }
 
 pub(super) fn format_head_tail_bounded(content: &str, output_directory: &Path) -> BoundedOutput {
-    let total_lines = count_lines(content);
+    bound_with_preview(Cow::Borrowed(content), output_directory, |_| None)
+}
+
+pub(super) fn bound_with_preview(
+    content: Cow<'_, str>,
+    output_directory: &Path,
+    preview: impl FnOnce(&str) -> Option<String>,
+) -> BoundedOutput {
+    let total_lines = count_lines(&content);
     if content.len() <= COMMAND_MAX_BYTES && total_lines <= COMMAND_MAX_LINES {
         return BoundedOutput {
-            content: content.to_string(),
+            content: content.into_owned(),
             spill_path: None,
         };
     }
-    let body = format_head_tail_truncated(content, total_lines);
-    let spill = spill_outcome(SpillWriter::create(output_directory, content).as_ref());
+    let body = preview(&content).unwrap_or_else(|| format_head_tail_truncated(&content, total_lines));
+    let spill = spill_to_disk(&content, output_directory);
     BoundedOutput {
         content: format!("{body}\n\n{}", spill.note),
         spill_path: spill.path,
@@ -519,7 +561,7 @@ fn count_newlines(content: &str) -> usize {
     memchr_iter(b'\n', content.as_bytes()).count()
 }
 
-fn count_lines(content: &str) -> usize {
+pub(super) fn count_lines(content: &str) -> usize {
     if content.is_empty() {
         return 0;
     }
@@ -721,7 +763,7 @@ pub(super) fn format_head_bounded_with_spill(content: &str, output_directory: &P
             spill_path: None,
         };
     }
-    let spill = spill_outcome(SpillWriter::create(output_directory, content).as_ref());
+    let spill = spill_to_disk(content, output_directory);
     let mut display = String::with_capacity(head.content.len() + spill.note.len() + 144);
     let _ = match (head.partial_line, head.output_lines <= 1, head.truncated_by) {
         (true, true, _) => write!(
