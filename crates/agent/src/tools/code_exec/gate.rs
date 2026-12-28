@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -11,24 +10,35 @@ pub(super) const MAX_INNER_PARALLEL_TOOLS: usize = 8;
 
 #[derive(Default)]
 struct GateState {
+    next_id: usize,
     in_flight: Vec<(usize, ToolConcurrency)>,
     waiters: VecDeque<(usize, ToolConcurrency)>,
 }
 
-pub(super) struct InnerConcurrencyGate {
-    state: Mutex<GateState>,
-    next_id: AtomicUsize,
-    notify: Notify,
+impl GateState {
+    fn try_start(&mut self, id: usize) -> bool {
+        if self.in_flight.len() >= MAX_INNER_PARALLEL_TOOLS {
+            return false;
+        }
+        let pos = self
+            .waiters
+            .iter()
+            .position(|(waiter_id, _)| *waiter_id == id)
+            .expect("pending permit owns a queued waiter");
+        let candidate = &self.waiters[pos].1;
+        let mut blockers = self.in_flight.iter().chain(self.waiters.iter().take(pos));
+        if blockers.any(|(_, other)| !other.is_compatible_with(candidate)) {
+            return false;
+        }
+        self.in_flight.push(self.waiters.remove(pos).expect("queued waiter exists at position"));
+        true
+    }
 }
 
-impl Default for InnerConcurrencyGate {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(GateState::default()),
-            next_id: AtomicUsize::new(1),
-            notify: Notify::new(),
-        }
-    }
+#[derive(Default)]
+pub(super) struct InnerConcurrencyGate {
+    state: Mutex<GateState>,
+    notify: Notify,
 }
 
 pub(super) struct InnerPermit {
@@ -40,26 +50,11 @@ impl Drop for InnerPermit {
     fn drop(&mut self) {
         {
             let mut state = self.gate.state.lock().expect("inner concurrency gate lock poisoned");
-            state.in_flight.retain(|(entry_id, _)| *entry_id != self.id);
-        }
-        self.gate.notify.notify_waiters();
-    }
-}
-
-struct WaiterGuard<'a> {
-    gate: &'a InnerConcurrencyGate,
-    id: usize,
-    acquired: bool,
-}
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        if self.acquired {
-            return;
-        }
-        {
-            let mut state = self.gate.state.lock().expect("inner concurrency gate lock poisoned");
-            state.waiters.retain(|(waiter_id, _)| *waiter_id != self.id);
+            if let Some(pos) = state.in_flight.iter().position(|(id, _)| *id == self.id) {
+                state.in_flight.swap_remove(pos);
+            } else {
+                state.waiters.retain(|(id, _)| *id != self.id);
+            }
         }
         self.gate.notify.notify_waiters();
     }
@@ -74,12 +69,13 @@ impl InnerConcurrencyGate {
         if signal.is_cancelled() {
             return None;
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        {
+        let permit = {
             let mut state = self.state.lock().expect("inner concurrency gate lock poisoned");
+            state.next_id = state.next_id.wrapping_add(1);
+            let id = state.next_id;
             state.waiters.push_back((id, concurrency));
-        }
-        let mut guard = WaiterGuard { gate: self, id, acquired: false };
+            InnerPermit { gate: Arc::clone(self), id }
+        };
         loop {
             if signal.is_cancelled() {
                 return None;
@@ -87,25 +83,8 @@ impl InnerConcurrencyGate {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let mut state = self.state.lock().expect("inner concurrency gate lock poisoned");
-                if let Some(pos) = state.waiters.iter().position(|(waiter_id, _)| *waiter_id == id)
-                    && state.in_flight.len() < MAX_INNER_PARALLEL_TOOLS
-                {
-                    let candidate = &state.waiters[pos].1;
-                    let compatible_with_active =
-                        state.in_flight.iter().all(|(_, active)| active.is_compatible_with(candidate));
-                    let compatible_with_earlier = state.waiters.iter().take(pos).all(|(_, prev)| {
-                        !matches!(prev, ToolConcurrency::GlobalBarrier) && prev.is_compatible_with(candidate)
-                    });
-                    if compatible_with_active && compatible_with_earlier {
-                        let (_, acquired_concurrency) =
-                            state.waiters.remove(pos).expect("queued waiter exists at position");
-                        state.in_flight.push((id, acquired_concurrency));
-                        guard.acquired = true;
-                        return Some(InnerPermit { gate: Arc::clone(self), id });
-                    }
-                }
+            if self.state.lock().expect("inner concurrency gate lock poisoned").try_start(permit.id) {
+                return Some(permit);
             }
             tokio::select! {
                 biased;

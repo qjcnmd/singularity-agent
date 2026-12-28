@@ -12,22 +12,17 @@ pub fn public_items(
 ) -> Vec<protocol::HistoryItem> {
     use protocol::HistoryItem;
     let role = match message {
-        Message::User { content: _ } => protocol::HistoryMessageRole::User,
-        Message::Assistant { content: _, provider_metadata: _ } => protocol::HistoryMessageRole::Assistant,
-        Message::Developer { content: _ }
-        | Message::ToolResult { content: _, tool_call_id: _, is_error: _ }
-        | Message::Notification { content: _ } => {
+        Message::User { .. } => protocol::HistoryMessageRole::User,
+        Message::Assistant { .. } => protocol::HistoryMessageRole::Assistant,
+        Message::Developer { .. } | Message::ToolResult { .. } | Message::Notification { .. } => {
             return Vec::new();
         }
     };
     let mut images = message.images().cloned().collect::<Vec<_>>();
     let (mut files, mut annotations, mut skills) = match display {
-        Some(MessageDisplay::User {
-            display_text: _,
-            files,
-            annotations,
-            skills,
-        }) => (files.clone(), annotations.clone(), skills.clone()),
+        Some(MessageDisplay::User { files, annotations, skills, .. }) => {
+            (files.clone(), annotations.clone(), skills.clone())
+        }
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
     let (mut text_index, mut thinking_index, mut call_index) = (0, 0, 0);
@@ -37,12 +32,7 @@ pub fn public_items(
         .enumerate()
         .filter_map(|(index, block)| {
             Some(match block {
-                ContentBlock::Text {
-                    text,
-                    metadata: _,
-                    cache_breakpoint: _,
-                    injected: _,
-                } => {
+                ContentBlock::Text { text, .. } => {
                     let text = if role == protocol::HistoryMessageRole::User {
                         user_visible_text(display, index, block)?
                     } else {
@@ -74,7 +64,7 @@ pub fn public_items(
                         skills: std::mem::take(&mut skills),
                     }
                 }
-                ContentBlock::Thinking { thinking, metadata: _ } => {
+                ContentBlock::Thinking { thinking, .. } => {
                     if thinking.is_empty() {
                         return None;
                     }
@@ -85,17 +75,7 @@ pub fn public_items(
                 ContentBlock::ToolCall(call) => {
                     let id = crate::session::tool_item_id(entry_id, call_index);
                     call_index += 1;
-                    HistoryItem::Tool {
-                        status: tool_status,
-                        id,
-                        name: call.tool_name.clone(),
-                        args: call.arguments.clone(),
-                        result: None,
-                        todos: (protocol::BuiltinToolName::from_name(&call.tool_name)
-                            == Some(protocol::BuiltinToolName::Todo))
-                        .then(|| protocol::TodoItem::parse_list(&call.arguments))
-                        .flatten(),
-                    }
+                    tool_item(id, call.tool_name.clone(), call.arguments.clone(), tool_status)
                 }
                 ContentBlock::Image(_) => return None,
             })
@@ -103,37 +83,33 @@ pub fn public_items(
         .collect()
 }
 
+pub(crate) fn tool_item(
+    id: String,
+    name: String,
+    args: serde_json::Value,
+    status: protocol::ToolStatus,
+) -> protocol::HistoryItem {
+    let todos = (protocol::BuiltinToolName::from_name(&name) == Some(protocol::BuiltinToolName::Todo))
+        .then(|| protocol::TodoItem::parse_list(&args))
+        .flatten();
+    protocol::HistoryItem::Tool {
+        id,
+        name,
+        args,
+        result: None,
+        status,
+        todos,
+    }
+}
+
 pub fn attach_usage(items: &mut [protocol::HistoryItem], usage: &protocol::SessionModelUsage) {
-    if let Some(protocol::HistoryItem::Message {
-        id: _,
-        status: _,
+    use protocol::HistoryItem;
+    if let Some(HistoryItem::Message {
         role: protocol::HistoryMessageRole::Assistant,
-        text: _,
-        branch: _,
-        at: _,
         stats,
-        images: _,
-        files: _,
-        annotations: _,
-        skills: _,
-    }) = items.iter_mut().rev().find(|item| {
-        matches!(
-            item,
-            protocol::HistoryItem::Message {
-                id: _,
-                status: _,
-                role: _,
-                text: _,
-                branch: _,
-                at: _,
-                stats: _,
-                images: _,
-                files: _,
-                annotations: _,
-                skills: _,
-            }
-        )
-    }) {
+        ..
+    }) = items.iter_mut().rfind(|item| matches!(item, HistoryItem::Message { .. }))
+    {
         *stats = Some(usage.clone());
     }
 }

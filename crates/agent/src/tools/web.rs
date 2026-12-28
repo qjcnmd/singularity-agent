@@ -5,10 +5,9 @@ use std::sync::Arc;
 use model::WebSearchAccess;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 
 use super::registry::{OutputBudget, ToolDisplay};
-use super::{ToolExecution, error_result};
+use super::{ToolContext, ToolExecution, error_result};
 use protocol::BuiltinToolName;
 
 const MAX_QUERY_CHARS: usize = 512;
@@ -166,9 +165,9 @@ pub(crate) fn fetch_spec() -> model::ToolDefinition {
 pub(super) async fn execute_search(
     args: WebSearchArgs,
     access: Arc<WebSearchAccess>,
-    output_directory: PathBuf,
-    output_budget: OutputBudget,
-    signal: &CancellationToken,
+    ToolContext {
+        output_directory, output_budget, signal, ..
+    }: ToolContext,
 ) -> ToolExecution {
     if signal.is_cancelled() {
         return error_result(super::ABORTED_MESSAGE);
@@ -179,7 +178,7 @@ pub(super) async fn execute_search(
         ori_question: args.original_question.as_deref(),
         need_content: false,
     };
-    let response: SearchResponse = match access.post_json("/v1/tools/search", &request, signal).await {
+    let response: SearchResponse = match access.post_json("/v1/tools/search", &request, &signal).await {
         Ok(response) => response,
         Err(error) if error.is_cancelled() => return error_result(super::ABORTED_MESSAGE),
         Err(error) => return error_result(error.to_string()),
@@ -191,15 +190,15 @@ pub(super) async fn execute_search(
 pub(super) async fn execute_fetch(
     args: WebFetchArgs,
     access: Arc<WebSearchAccess>,
-    output_directory: PathBuf,
-    output_budget: OutputBudget,
-    signal: &CancellationToken,
+    ToolContext {
+        output_directory, output_budget, signal, ..
+    }: ToolContext,
 ) -> ToolExecution {
     if signal.is_cancelled() {
         return error_result(super::ABORTED_MESSAGE);
     }
     let request = FetchRequest { url: &args.url };
-    let response: FetchResponse = match access.post_json("/v1/tools/fetch", &request, signal).await {
+    let response: FetchResponse = match access.post_json("/v1/tools/fetch", &request, &signal).await {
         Ok(response) => response,
         Err(error) if error.is_cancelled() => return error_result(super::ABORTED_MESSAGE),
         Err(error) => return error_result(error.to_string()),

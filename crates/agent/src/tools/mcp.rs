@@ -4,10 +4,9 @@ use std::sync::Arc;
 use mcp::McpTool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio_util::sync::CancellationToken;
 
 use super::registry::OutputBudget;
-use super::{ToolExecution, error_result};
+use super::{ToolContext, ToolExecution, error_result};
 use crate::image::InputImage;
 use protocol::BuiltinToolName;
 
@@ -298,14 +297,14 @@ pub(crate) fn execute_schema(
 pub(super) async fn execute(
     tool: McpTool,
     args: Map<String, Value>,
-    output_directory: std::path::PathBuf,
-    output_budget: OutputBudget,
-    signal: &CancellationToken,
+    ToolContext {
+        output_directory, output_budget, signal, ..
+    }: ToolContext,
 ) -> ToolExecution {
     if signal.is_cancelled() {
         return error_result(super::ABORTED_MESSAGE);
     }
-    let result = tool.call(args, signal).await;
+    let result = tool.call(args, &signal).await;
     tokio::task::spawn_blocking(move || {
         let mut execution = match result {
             Ok(result) => {

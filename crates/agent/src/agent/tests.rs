@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,7 +9,7 @@ use protocol::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::dispatch::{can_start_tool, select_next_ready_index};
+use super::dispatch::select_next_ready_index;
 use super::modules::{ModuleInputs, SubagentInput, assemble};
 use super::{
     AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
@@ -18,51 +17,40 @@ use super::{
 use crate::session::{SessionStore, SessionWriter};
 use crate::tools::{BashTasks, FileReadTracker, ToolConcurrency};
 
-fn sample_classes() -> Vec<(&'static str, ToolConcurrency)> {
-    vec![
-        ("Parallel", ToolConcurrency::Parallel),
-        ("PathRead(a)", ToolConcurrency::PathRead("a".into())),
-        ("PathRead(b)", ToolConcurrency::PathRead("b".into())),
-        ("WorkspaceRead", ToolConcurrency::WorkspaceRead),
-        ("PathWrite(a)", ToolConcurrency::PathWrite("a".into())),
-        ("PathWrite(b)", ToolConcurrency::PathWrite("b".into())),
-        ("Serial", ToolConcurrency::Serial),
-        ("GlobalBarrier", ToolConcurrency::GlobalBarrier),
-    ]
-}
+#[test]
+fn can_start_tool_pairwise_compatibility_is_symmetric() {
+    use ToolConcurrency::{GlobalBarrier, Parallel, PathRead, PathWrite, Serial, WorkspaceRead};
 
-fn pairwise_compatible(a: &ToolConcurrency, b: &ToolConcurrency) -> bool {
-    match (a, b) {
-        (ToolConcurrency::GlobalBarrier, _) | (_, ToolConcurrency::GlobalBarrier) => false,
-        (ToolConcurrency::Parallel, _) | (_, ToolConcurrency::Parallel) => true,
-        (ToolConcurrency::Serial, ToolConcurrency::Serial) => false,
-        (ToolConcurrency::Serial, _) | (_, ToolConcurrency::Serial) => true,
-        (ToolConcurrency::PathWrite(pa), ToolConcurrency::PathWrite(pb)) => pa != pb,
-        (ToolConcurrency::PathWrite(pw), ToolConcurrency::PathRead(pr))
-        | (ToolConcurrency::PathRead(pr), ToolConcurrency::PathWrite(pw)) => pw != pr,
-        (ToolConcurrency::PathWrite(_), ToolConcurrency::WorkspaceRead)
-        | (ToolConcurrency::WorkspaceRead, ToolConcurrency::PathWrite(_)) => false,
-        (
-            ToolConcurrency::PathRead(_) | ToolConcurrency::WorkspaceRead,
-            ToolConcurrency::PathRead(_) | ToolConcurrency::WorkspaceRead,
-        ) => true,
-    }
-}
-
-#[tokio::test]
-async fn can_start_tool_pairwise_compatibility_is_symmetric() {
-    let dummy_id = tokio::spawn(async {}).id();
-    let classes = sample_classes();
-    for (name_a, class_a) in &classes {
-        for (name_b, class_b) in &classes {
-            let mut only_a = HashMap::new();
-            only_a.insert(dummy_id, ("i".into(), "c".into(), class_a.clone()));
-            let mut only_b = HashMap::new();
-            only_b.insert(dummy_id, ("i".into(), "c".into(), class_b.clone()));
-            let ab = can_start_tool(class_b, &only_a);
-            let ba = can_start_tool(class_a, &only_b);
-            assert_eq!(ab, ba, "can_start_tool must be symmetric for ({name_a}, {name_b}): {ab} != {ba}");
-            assert_eq!(ab, pairwise_compatible(class_a, class_b));
+    let read_a = PathRead("a".into());
+    let read_b = PathRead("b".into());
+    let write_a = PathWrite("a".into());
+    let write_b = PathWrite("b".into());
+    let classes = [
+        &Parallel,
+        &read_a,
+        &read_b,
+        &WorkspaceRead,
+        &write_a,
+        &write_b,
+        &Serial,
+        &GlobalBarrier,
+    ];
+    let conflicts: &[(&ToolConcurrency, &[&ToolConcurrency])] = &[
+        (&Parallel, &[&GlobalBarrier]),
+        (&read_a, &[&write_a, &GlobalBarrier]),
+        (&read_b, &[&write_b, &GlobalBarrier]),
+        (&WorkspaceRead, &[&write_a, &write_b, &GlobalBarrier]),
+        (&write_a, &[&read_a, &WorkspaceRead, &write_a, &GlobalBarrier]),
+        (&write_b, &[&read_b, &WorkspaceRead, &write_b, &GlobalBarrier]),
+        (&Serial, &[&Serial, &GlobalBarrier]),
+        (&GlobalBarrier, &classes),
+    ];
+    for &(active, blocked) in conflicts {
+        for candidate in classes {
+            let forward = select_next_ready_index([candidate], &[active]);
+            let reverse = select_next_ready_index([active], &[candidate]);
+            assert_eq!(forward, reverse, "asymmetric scheduling for {active:?} and {candidate:?}");
+            assert_eq!(forward, (!blocked.contains(&candidate)).then_some(0), "{active:?} vs {candidate:?}");
         }
     }
 }
