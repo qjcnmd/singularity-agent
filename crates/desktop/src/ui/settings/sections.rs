@@ -12,7 +12,7 @@ use crate::theme::{
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
 };
 use crate::ui::CachedTheme;
-use crate::ui::primitives::{blurred_scrim, close_button, icon_button, vline};
+use crate::ui::primitives::{close_button, icon_button, vline};
 
 use super::mcp::{mcp_editor_dialog, mcp_section_view};
 use super::models::{discovered_models_dialog, model_editor_dialog, models_section_view};
@@ -139,6 +139,7 @@ pub fn settings_modal_view<S: 'static>(
             .continuous_corners()
             .clip_rounded(RADIUS_MODAL)
             .fill(tokens.canvas)
+            .border(1.0, tokens.line)
             .child(sidebar)
             .child(vline(tokens.line))
             .child(main),
@@ -146,16 +147,23 @@ pub fn settings_modal_view<S: 'static>(
     );
 
     let scrim_act = on_action.clone();
-    let mut overlay = blurred_scrim("settings-overlay", 1.0, 3.0, card, move |s: &mut S| {
+    let card = card.role("dialog").label("设置").modal(true, move |s: &mut S| {
         if !busy {
             scrim_act(s, SettingsAction::Close);
         }
-    })
-    .transition(rune::Transition::opacity())
-    .transition_motion(
-        rune::Curve::tween(crate::ui::motion::DUR_FADE as f32, rune::Easing::EASE_OUT),
-        rune::Curve::tween(crate::ui::motion::DUR_MENU as f32, rune::Easing::EASE_IN),
-    );
+    });
+    let mut overlay = el()
+        .key("settings-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(tokens.canvas.alpha(0.58))
+        .backdrop_blur(rune::BackdropBlur::new(3.0))
+        .child(card)
+        .transition(rune::Transition::opacity())
+        .transition_motion(
+            rune::Curve::tween(crate::ui::motion::DUR_FADE as f32, rune::Easing::EASE_OUT),
+            rune::Curve::tween(crate::ui::motion::DUR_MENU as f32, rune::Easing::EASE_IN),
+        );
 
     let sub_p = ui.sub_dialog_enter.progress();
     if let Some(ref mf) = ui.model_editor {

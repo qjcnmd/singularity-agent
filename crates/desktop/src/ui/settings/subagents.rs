@@ -278,7 +278,6 @@ pub(super) fn view<S: 'static>(
                     .gap(14.0)
                     .radius(9.0)
                     .cursor(Cursor::Pointer)
-                    .hover_fill(tokens.surface_hover)
                     .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                         tx.instant();
                         act(s, SettingsAction::ToggleSubagentField(field));
