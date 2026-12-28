@@ -295,7 +295,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 }
                 let seq = app.store.begin_save_web_search();
                 app.store.pending.web_search_saving =
-                    Some((seq, super::image_content_hash(&app.settings.web_search_key.text)));
+                    Some((seq, crate::state::content_hash(&app.settings.web_search_key.text)));
                 let key = if app.settings.web_search_clear_key {
                     Some(String::new())
                 } else {
@@ -561,7 +561,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 needs_context_refresh = true;
             }
             crate::state::SettingsCompletion::WebSearchSaved { key_hash } => {
-                if key_hash == super::image_content_hash(&app.settings.web_search_key.text) {
+                if key_hash == crate::state::content_hash(&app.settings.web_search_key.text) {
                     app.settings.web_search_key = TextEdit::new("");
                     app.settings.web_search_clear_key = false;
                 }

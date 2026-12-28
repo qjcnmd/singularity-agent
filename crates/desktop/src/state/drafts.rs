@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,15 +9,44 @@ use crate::state::workspace::workspace_key;
 
 pub const SKILL_CACHE_TTL: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftImage {
+    upload: Arc<ImageUpload>,
+    hash: u64,
+}
+
+impl From<ImageUpload> for DraftImage {
+    fn from(image: ImageUpload) -> Self {
+        Self {
+            hash: super::content_hash(&image.data_url),
+            upload: Arc::new(image),
+        }
+    }
+}
+
+impl DraftImage {
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    pub fn upload(&self) -> &Arc<ImageUpload> {
+        &self.upload
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub text: String,
-    pub images: Vec<ImageUpload>,
+    pub images: Vec<DraftImage>,
     pub files: Vec<String>,
     pub annotations: Vec<DraftAnnotation>,
 }
 
 impl Draft {
+    pub(crate) fn image_hashes(&self) -> BTreeSet<u64> {
+        self.images.iter().map(DraftImage::hash).collect()
+    }
+
     pub fn has_attachments(&self) -> bool {
         !self.images.is_empty() || !self.files.is_empty() || !self.annotations.is_empty()
     }

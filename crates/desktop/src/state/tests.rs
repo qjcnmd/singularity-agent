@@ -188,7 +188,7 @@ fn draft_attachments_stay_with_their_session_until_removal() {
 
     let draft = Draft {
         text: "修复渲染".into(),
-        images: vec![img],
+        images: vec![img.into()],
         files: vec!["src/main.rs".into()],
         annotations: vec![DraftAnnotation::new("m1", "正文", "批注", 0, 2, "", "")],
     };
@@ -197,6 +197,9 @@ fn draft_attachments_stay_with_their_session_until_removal() {
     store.edit("s2", |other| other.text = "second".into());
     assert!(store.accepts_attachment(&target));
     assert_eq!(store.get("s1"), &draft);
+    let stored = &store.get("s1").images[0];
+    assert_eq!(stored.hash(), super::content_hash(&stored.upload().data_url));
+    assert!(Arc::ptr_eq(stored.upload(), draft.images[0].upload()));
     assert_eq!(store.remove("s1"), Some(draft));
     assert!(!store.get("s1").has_content());
     assert_eq!(store.get("s2").text, "second");

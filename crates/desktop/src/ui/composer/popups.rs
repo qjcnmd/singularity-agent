@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use protocol::{ImageUpload, SkillCatalog, SkillMetadata};
+use crate::state::drafts::DraftImage;
+use protocol::{SkillCatalog, SkillMetadata};
 use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
 
 use crate::icons;
@@ -320,7 +321,7 @@ pub(super) fn draft_annotations_tray<S: 'static>(
 }
 
 pub(super) fn draft_images_row<S: 'static>(
-    images: &[ImageUpload],
+    images: &[DraftImage],
     decoded: &BTreeMap<u64, Pixels>,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
@@ -333,17 +334,18 @@ pub(super) fn draft_images_row<S: 'static>(
             .clip_rounded(14.0)
             .fill(tokens.canvas)
             .border(1.0, tokens.line);
-        let hash = crate::ui::image_content_hash(&img.data_url);
-        let preview = match decoded.get(&hash) {
+        let preview = match decoded.get(&img.hash()) {
             Some(px) => base.pixels_fit(px, SurfaceFit::Fill),
             None => base.center().child(
-                lbl(path_base_name(&img.name), 10.0, 400.0, 13.0, tokens.ink_faint).truncate().max_w(54.0),
+                lbl(path_base_name(&img.upload().name), 10.0, 400.0, 13.0, tokens.ink_faint)
+                    .truncate()
+                    .max_w(54.0),
             ),
         };
         let open_act = on_action.clone();
         let preview = preview
             .role("button")
-            .label(format!("预览图片：{}", img.name))
+            .label(format!("预览图片：{}", img.upload().name))
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| {
                 open_act(s, ComposerAction::OpenImage(idx));

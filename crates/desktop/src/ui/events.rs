@@ -482,19 +482,10 @@ fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
             | crate::state::workspace::FileTab::Subagent { .. } => None,
         });
     app.store.trim_cold_caches(active_changes_cwd.as_deref(), aggressive);
-    let active_draft_hashes: std::collections::BTreeSet<u64> = app
-        .store
-        .input_draft()
-        .images
-        .iter()
-        .map(|img| super::image_content_hash(&img.data_url))
-        .collect();
-    let active_session = app.store.active_session_id().map(str::to_owned);
-    let active_lightbox = app.image_lightbox.as_ref().map(|lb| lb.key.clone());
     app.images.trim_cold(
-        active_session.as_deref(),
-        &active_draft_hashes,
-        active_lightbox.as_ref(),
+        app.store.active_session_id(),
+        &app.store.input_draft().image_hashes(),
+        app.image_lightbox.as_ref().map(|lb| &lb.key),
         aggressive,
     );
     if app.is_window_minimized() {

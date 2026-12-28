@@ -29,7 +29,7 @@ use super::model_picker::ModelPickerAction;
 use super::right_rail::RightRailAction;
 use super::settings::{McpTransportKind, SettingsAction, SettingsSection};
 use super::sidebar::{SidebarAction, SidebarContextMenu};
-use super::{DesktopApp, ImageLightboxState, RemovalDialog, RemovalTarget, image_content_hash};
+use super::{DesktopApp, ImageLightboxState, RemovalDialog, RemovalTarget};
 
 pub use images::ImageCacheUi;
 use images::{ensure_images_loaded, sync_active_draft_thumbnails, sync_decoded_images};

@@ -1033,20 +1033,23 @@ fn image_cache_budget_protects_visible_and_close_lightbox_clears_pixels() {
         session_id: sid,
         image_id: "img-vis".into(),
     };
-    app.images.lightbox_pixels.insert_with_budget(
-        &lb_key,
-        rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
-        1024,
-        1,
-        16 * 1024 * 1024,
-        |_| false,
-    );
     app.image_lightbox = Some(crate::ui::ImageLightboxState {
         key: lb_key.clone(),
         name: "v.png".into(),
         dimensions: Some((1, 1)),
         pixels: None,
     });
+    app.store.apply_bridge_event(
+        BridgeEvent::ImageDecoded {
+            key: lb_key.clone(),
+            result: Ok((1, 1, vec![0, 0, 0, 255])),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert!(app.images.lightbox_pixels(&lb_key).is_some());
+    assert!(app.image_lightbox.as_ref().unwrap().pixels.is_some());
     app.close_lightbox();
     assert!(app.image_lightbox.is_none());
     assert!(app.images.lightbox_pixels(&lb_key).is_none());

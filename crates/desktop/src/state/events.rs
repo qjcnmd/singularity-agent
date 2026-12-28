@@ -487,7 +487,7 @@ impl AppStore {
             }
             BridgeEvent::AttachmentRead { draft_key, path, result } => match result {
                 Ok(Some(image)) => {
-                    self.ui.drafts.edit(&draft_key, |draft| draft.images.push(image));
+                    self.ui.drafts.edit(&draft_key, |draft| draft.images.push(image.into()));
                     true
                 }
                 Ok(None) => {

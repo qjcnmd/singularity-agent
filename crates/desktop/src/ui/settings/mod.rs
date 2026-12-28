@@ -160,7 +160,7 @@ impl ProviderFormState {
             provider_id: self.provider_id.text.trim().to_owned(),
             protocol: self.protocol,
             base_url: self.base_url.text.trim().to_owned(),
-            api_key_hash: super::image_content_hash(self.api_key.text.trim()),
+            api_key_hash: crate::state::content_hash(self.api_key.text.trim()),
         }
     }
 

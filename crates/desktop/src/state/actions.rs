@@ -127,7 +127,7 @@ impl AppStore {
         let draft = self.ui.drafts.remove(key).expect("submittable draft");
         let message = MessageInput {
             text: draft.text.clone(),
-            images: draft.images.clone(),
+            images: draft.images.iter().map(|image| image.upload().as_ref().clone()).collect(),
             files: draft.files.clone(),
             annotations: active_message_annotations(&draft.annotations),
         };

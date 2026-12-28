@@ -62,6 +62,15 @@ pub fn local_utc_offset() -> time::UtcOffset {
     *LOCAL_UTC_OFFSET.get_or_init(|| time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC))
 }
 
+pub(crate) fn content_hash(value: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (value.len() as u64);
+    for &b in value.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LoadStatus {
     #[default]

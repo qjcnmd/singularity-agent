@@ -3,13 +3,14 @@ use std::time::Instant;
 use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
 use rune::TextEdit;
 
+use crate::bridge::ImageDecodeKey;
 use crate::state::annotations::AnnotationJumpTarget;
-use crate::state::drafts::{InputTriggerKind, input_trigger};
+use crate::state::drafts::{DraftImage, InputTriggerKind, input_trigger};
 use crate::state::models::selected_model;
 use crate::state::workspace::workspace_key;
 use crate::ui::composer::CapsulePopover;
 
-use super::{DesktopApp, image_content_hash};
+use super::DesktopApp;
 
 use super::{
     AnnotationsAction, ComposerAction, ConversationAction, DiagramViewerAction, ModelPickerAction,
@@ -87,48 +88,22 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 return;
             }
             let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));
-            let dk = crate::bridge::ImageDecodeKey::DraftThumb(image_content_hash(&data_url));
-            app.images.queue_decode(
-                app.bridge.as_ref(),
-                dk,
-                &data_url,
-                super::images::DRAFT_THUMB_MAX_SIDE,
-                true,
-            );
-            let upload = ImageUpload {
+            let image = DraftImage::from(ImageUpload {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url,
-            };
-            app.store.edit_draft(|draft| {
-                draft.images.push(upload);
             });
+            let key = ImageDecodeKey::DraftThumb(image.hash());
+            app.store.edit_draft(|draft| draft.images.push(image));
+            app.images.clear_failure(&key);
+            app.images.queue_decode(app.bridge.as_ref(), &key, app.store.input_draft());
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
         ComposerAction::OpenImage(index) => {
-            let Some(ImageUpload { name, data_url }) = app.store.input_draft().images.get(index) else {
-                return;
-            };
-            let hash = image_content_hash(data_url);
-            let full_key = crate::bridge::ImageDecodeKey::DraftLightbox(hash);
-            app.images.clear_failure(&full_key);
-            let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
-            if full_pixels.is_none() {
-                app.images.queue_decode(
-                    app.bridge.as_ref(),
-                    full_key.clone(),
-                    data_url,
-                    super::images::LIGHTBOX_IMAGE_MAX_SIDE,
-                    true,
-                );
+            if let Some(image) = app.store.input_draft().images.get(index) {
+                let key = ImageDecodeKey::DraftLightbox(image.hash());
+                let preview = app.composer.decoded_images.get(&image.hash()).cloned();
+                super::images::open_lightbox(app, key, image.upload().name.clone(), None, preview);
             }
-            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(&hash).cloned());
-            app.dialog_enter.restart();
-            app.image_lightbox = Some(super::ImageLightboxState {
-                key: full_key,
-                name: name.clone(),
-                dimensions: None,
-                pixels,
-            });
         }
         ComposerAction::RetrySkills => {
             if let (Some(ws), Some(bridge)) =
@@ -340,36 +315,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
         }
         ConversationAction::OpenImage { session_id, image } => {
-            let img_key = (session_id.clone(), image.id.clone());
-            let full_key = crate::bridge::ImageDecodeKey::SessionLightbox {
+            let preview = app.images.session_pixels(&(session_id.clone(), image.id.clone())).cloned();
+            app.images.clear_failure(&ImageDecodeKey::SessionInline {
                 session_id: session_id.clone(),
                 image_id: image.id.clone(),
-            };
-            let inline_key = crate::bridge::ImageDecodeKey::SessionInline {
-                session_id: session_id.clone(),
-                image_id: image.id.clone(),
-            };
-            app.images.clear_failure(&full_key);
-            app.images.clear_failure(&inline_key);
-            let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
-            if full_pixels.is_none() {
-                app.images.queue_session_decode(
-                    app.bridge.as_ref(),
-                    full_key.clone(),
-                    session_id,
-                    image.id,
-                    super::images::LIGHTBOX_IMAGE_MAX_SIDE,
-                    true,
-                );
-            }
-            let pixels = full_pixels.or_else(|| app.images.session_pixels(&img_key).cloned());
-            app.dialog_enter.restart();
-            app.image_lightbox = Some(super::ImageLightboxState {
-                key: full_key,
-                name: image.name,
-                dimensions: Some((image.width, image.height)),
-                pixels,
             });
+            let key = ImageDecodeKey::SessionLightbox { session_id, image_id: image.id };
+            super::images::open_lightbox(app, key, image.name, Some((image.width, image.height)), preview);
         }
         ConversationAction::ImageVisibilityChanged { session_id, slot_key, image_id, visible } => {
             if app.store.active_session_id() == Some(session_id.as_str())
