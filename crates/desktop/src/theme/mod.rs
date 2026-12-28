@@ -232,7 +232,6 @@ impl ThemeShadows {
     fn light() -> Self {
         let blk = |a: f32| Color::BLACK.alpha(a);
         let slate = |a: u8| Color::srgba_u8(15, 23, 42, a);
-        let obsidian = |a: u8| Color::srgba_u8(15, 16, 18, a);
         Self {
             card: vec![sh(1.0, 2.0, 0.0, blk(0.03)), sh(0.0, 0.0, 1.0, blk(0.065))],
             soft: vec![sh(2.0, 10.0, -3.0, blk(0.08)), sh(0.0, 0.0, 1.0, blk(0.07))],
@@ -256,11 +255,7 @@ impl ThemeShadows {
                 inset_sh(1.0, 0.0, Color::WHITE.alpha(0.90)),
                 inset_sh(0.0, 1.0, Color::WHITE.alpha(0.48)),
             ],
-            porcelain_outer: vec![
-                sh(18.0, 42.0, -14.0, obsidian(36)),
-                sh(3.0, 10.0, -2.0, obsidian(13)),
-                sh(0.0, 0.0, 0.5, obsidian(22)),
-            ],
+            porcelain_outer: vec![sh(4.0, 16.0, -4.0, blk(0.065))],
             porcelain_inset: vec![inset_sh(1.0, 0.0, Color::WHITE.alpha(0.92))],
         }
     }
@@ -403,7 +398,7 @@ impl ThemeTokens {
             button_hover: pick("#dfdfe4", "#35353e"),
             surface_hover: pick_a(Color::BLACK.alpha(0.04), Color::WHITE.alpha(0.048)),
             selected: pick("#ffffff", "#232328"),
-            porcelain_bg: pick_a(Color::srgba_u8(252, 252, 253, 230), Color::srgba_u8(26, 27, 30, 224)),
+            porcelain_bg: pick_a(Color::srgba_u8(255, 255, 255, 201), Color::srgba_u8(26, 27, 30, 184)),
             ink: pick("#0d0d0d", "#f1f1f4"),
             message_ink,
             ink_soft: pick("#4c4e56", "#a1a1aa"),
@@ -539,7 +534,7 @@ pub fn glass_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -
 pub fn porcelain_card(radius: f32, _dark: bool, tokens: &ThemeTokens, content: El) -> El {
     frosted_shell(
         radius,
-        BackdropBlur::new(22.0).saturate(1.35),
+        BackdropBlur::new(5.0),
         tokens.porcelain_bg,
         tokens.line,
         &tokens.shadows.porcelain_outer,

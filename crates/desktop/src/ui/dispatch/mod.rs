@@ -337,9 +337,9 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
 }
 
 fn ensure_session_context_loaded(app: &mut DesktopApp) {
-    if let Some(session) = app.store.backend.sync.session.as_mut()
-        && app.store.backend.prefs.background_open
+    if app.store.status_panel_open()
         && app.right_rail.context_open
+        && let Some(session) = app.store.backend.sync.session.as_mut()
         && session.runtime.phase == protocol::SessionPhase::Idle
         && session.context == SessionContext::Missing
         && let Some(bridge) = app.bridge.as_ref()
@@ -389,7 +389,7 @@ fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
         return;
     };
     let ws_key = workspace_key(&ws);
-    if (app.store.backend.prefs.background_open || app.store.active_session_id().is_none())
+    if (app.store.status_panel_open() || app.store.active_session_id().is_none())
         && !app.store.pending.context_preview_req_seq.contains_key(&ws_key)
         && !app.store.backend.context_preview.contains_key(&ws_key)
         && !app.store.pending.context_preview_errors.contains_key(&ws_key)

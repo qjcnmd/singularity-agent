@@ -12,9 +12,8 @@ use super::{
 };
 
 pub(crate) fn sync_right_rail_open(app: &mut DesktopApp) {
-    let should_open = app.store.backend.prefs.background_open
-        && !app.file_panel_open()
-        && crate::ui::right_rail::has_right_rail_content(&app.store);
+    let should_open =
+        app.store.status_panel_open() && crate::ui::right_rail::has_right_rail_content(&app.store);
     if !should_open {
         app.right_rail.compact_confirming = false;
     }
@@ -33,8 +32,6 @@ pub(crate) fn open_subagent_tab(app: &mut DesktopApp, agent_id: String) {
         .file_tabs
         .open_subagent(&view.summary.thread_id, agent_id, agent.description.clone());
     app.store.backend.file_panel_hidden = false;
-    app.store.backend.prefs.background_open = false;
-    sync_right_rail_open(app);
     ensure_data_loaded(app);
 }
 
@@ -91,24 +88,18 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
                 } else {
                     app.store.open_changed_files_tab(&ws, None);
                 }
-                app.store.backend.prefs.background_open = false;
-                sync_right_rail_open(app);
                 ensure_data_loaded(app);
             }
         }
         RightRailAction::OpenChangedFile(path) => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
                 app.store.open_changed_files_tab(&ws, Some(path));
-                app.store.backend.prefs.background_open = false;
-                sync_right_rail_open(app);
                 ensure_data_loaded(app);
             }
         }
         RightRailAction::OpenFileTab(id) => {
             app.store.backend.file_tabs.select(&id);
             app.store.backend.file_panel_hidden = false;
-            app.store.backend.prefs.background_open = false;
-            sync_right_rail_open(app);
             ensure_data_loaded(app);
         }
         RightRailAction::ToggleTodoFold => {

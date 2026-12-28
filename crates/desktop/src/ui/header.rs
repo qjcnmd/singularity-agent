@@ -97,8 +97,7 @@ pub fn header_view<S: 'static>(
 
     let has_status_content = crate::ui::right_rail::has_right_rail_content(store);
     let actions = has_status_content.then(|| {
-        let file_panel_visible = !store.backend.file_tabs.tabs.is_empty() && !store.backend.file_panel_hidden;
-        let inspector_open = !file_panel_visible && store.backend.prefs.background_open;
+        let inspector_open = store.status_panel_open();
         status_panel_button(store, tokens, ui, inspector_open, on_action).shrink_by(0.0)
     });
 
@@ -132,7 +131,7 @@ pub fn header_actions_menu<S: 'static>(
 
     let close_a = on_action.clone();
     let act_a = on_action.clone();
-    let status_label = if store.backend.prefs.background_open {
+    let status_label = if store.status_panel_open() {
         "收起状态面板"
     } else {
         "展开状态面板"

@@ -404,12 +404,21 @@ fn timeline_grouping_ansi_strip_and_todo_progress() {
             assert_eq!(summary.label, "已运行命令");
             let mut interrupted = (*turn).clone();
             interrupted.status = TurnStatus::Interrupted;
+            interrupted.items.push(HistoryItem::Thinking {
+                id: "th3".into(),
+                status: TurnStatus::Interrupted,
+                text: "review".into(),
+            });
             let interrupted_rows = build_timeline(&[Arc::new(interrupted)], None, None);
             let TimelineItem::ActivityGroup { rows: steps } = &interrupted_rows[1].item else {
                 unreachable!()
             };
             assert_eq!(interrupted_rows.len(), rows.len());
-            assert_eq!(steps.len(), act.len());
+            assert_eq!(steps.len(), act.len() + 1);
+            let stopped = summarize_activity(steps, &[]);
+            assert_eq!(stopped.status, ToolStatus::Interrupted);
+            assert_eq!(stopped.label, summary.label);
+            assert_eq!(stopped.icon, summary.icon);
             // Only thinking precedes the rejected write. The successful todo is a separate action.
             let mut failed = (*turn).clone();
             failed

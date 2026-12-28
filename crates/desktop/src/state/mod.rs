@@ -132,8 +132,13 @@ impl AppStore {
         }
     }
 
-    pub fn set_background_open(&mut self, open: bool) {
-        self.backend.prefs.background_open = open;
+    pub fn status_panel_open(&self) -> bool {
+        self.backend.prefs.background_open
+    }
+
+    pub fn toggle_status_panel(&mut self) {
+        self.backend.prefs.background_open = !self.status_panel_open();
+        self.schedule_prefs_save(Instant::now());
     }
 
     pub fn open_settings(&mut self) {

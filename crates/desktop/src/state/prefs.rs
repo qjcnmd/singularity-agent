@@ -113,7 +113,7 @@ pub struct PersistedView {
     pub file_panel_width: f32,
     pub sidebar_collapsed: bool,
     pub sidebar_view: SidebarView,
-    pub background_open: bool,
+    pub(super) background_open: bool,
     pub steps_default_expanded: bool,
     pub viewport_anchors: BTreeMap<String, ViewportAnchor>,
 }

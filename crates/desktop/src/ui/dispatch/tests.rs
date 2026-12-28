@@ -240,6 +240,18 @@ fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
     let sid = uuid::Uuid::now_v7().to_string();
     h.app.store.backend.prefs.selected_session_id = Some(sid.clone());
 
+    h.app.reduced_motion.set(true);
+    h.app.store.backend.file_tabs.open_subagent(&sid, "a".into(), "审查".into());
+    let tab = h.app.store.backend.file_tabs.active_id.clone().unwrap();
+    for open in [true, false, true] {
+        handle_header(&mut h.app, HeaderAction::ToggleStatusPanel);
+        assert!(h.app.file_panel_open());
+        assert_eq!(h.app.store.backend.file_tabs.active_id.as_ref(), Some(&tab));
+        handle_right_rail(&mut h.app, RightRailAction::OpenFileTab(tab.clone()));
+        super::sync_right_rail_open(&mut h.app);
+        assert_eq!(h.app.right_rail.is_visible(), open);
+    }
+
     handle_header(&mut h.app, HeaderAction::CompactContext);
     assert!(h.app.store.is_compacting_session(Some(&sid)));
     handle_right_rail(&mut h.app, RightRailAction::ConfirmCompact);

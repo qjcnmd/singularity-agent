@@ -91,6 +91,7 @@ pub struct RightRailUi {
     pub expanded_bg_tasks: BTreeSet<String>,
     pub hovered_bg_task: Option<String>,
     pub time_sec: f32,
+    pub dock_top: f32,
     panel_anim: PopoverAnim,
 }
 
@@ -112,6 +113,7 @@ impl Default for RightRailUi {
             expanded_bg_tasks: BTreeSet::new(),
             hovered_bg_task: None,
             time_sec: 0.0,
+            dock_top: 0.0,
             panel_anim: PopoverAnim::default(),
         }
     }
@@ -411,7 +413,7 @@ pub fn right_rail_view<S: 'static>(
     let scroll_max_h = if metrics.is_empty() {
         max_height
     } else {
-        (max_height - 52.0).max(120.0)
+        (max_height - 52.0).max(0.0)
     };
     let mut inner = col()
         .w_full()

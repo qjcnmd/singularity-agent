@@ -405,9 +405,22 @@ fn build_ask_user(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
     push_dot(s, dot_pos, w * 0.52 * dot_pop, color)
 }
 
-fn build_local_search(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
+fn search_lens() -> &'static Path {
     static LENS: OnceLock<Path> = OnceLock::new();
-    let lens = cached_path(&LENS, "M10 3a7 7 0 1 1 0 14a7 7 0 1 1 0-14M15 15l6 6");
+    cached_path(&LENS, "M10 3a7 7 0 1 1 0 14a7 7 0 1 1 0-14M15 15l6 6")
+}
+
+pub(super) fn search_hover_icon(size: f32, color: Color, progress: f32) -> El {
+    let angle = progress * TAU * 1.5;
+    let radius = 2.2 * (progress * std::f32::consts::PI).sin();
+    let shape = push_path_transformed(Shape::new(), search_lens(), stroke_w(size, 1.85), color, |p| {
+        [p[0] + angle.cos() * radius, p[1] + angle.sin() * radius]
+    });
+    el().size(size, size).shape(shape.view_box(24.0, 24.0))
+}
+
+fn build_local_search(w: f32, color: Color, running: bool, time_sec: f32) -> Shape {
+    let lens = search_lens();
     if !running {
         return push_path(Shape::new(), lens, w, color);
     }

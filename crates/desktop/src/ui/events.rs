@@ -50,7 +50,9 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
         app.settings.sync_from_store(&app.store);
     }
     if let Some(open) = app.pending_scene_rail_open.take() {
-        app.store.backend.prefs.background_open = open;
+        if app.store.status_panel_open() != open {
+            app.store.toggle_status_panel();
+        }
         app.right_rail.snap_open(open);
     }
 }

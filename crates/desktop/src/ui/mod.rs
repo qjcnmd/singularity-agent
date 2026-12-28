@@ -278,7 +278,6 @@ impl DesktopApp {
                 ThemeTokens::with_font_size(key.dark, key.accent, self.store.backend.prefs.message_font_size);
             if key.reduced_transparency {
                 tokens.glass_bg = tokens.glass_bg.alpha(1.0);
-                tokens.porcelain_bg = tokens.porcelain_bg.alpha(1.0);
             }
             let kit = build_kit(key.dark, &tokens);
             let syntax_theme = crate::theme::build_syntax_theme(&kit, key.dark);
@@ -416,6 +415,13 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         )
     };
 
+    let bottom_dock_el = bottom_dock_el.on_layout_tx(|app: &mut DesktopApp, [_, top, _, _], tx| {
+        if app.right_rail.dock_top == top {
+            tx.live_only();
+        } else {
+            app.right_rail.dock_top = top;
+        }
+    });
     let is_empty_task = app.store.active_session_id().is_none() && app.store.backend.sync.session.is_none();
     let mut center_col = col()
         .key("center-column")
@@ -513,10 +519,11 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .child(titlebar)
         .child(workspace);
     let mut root = el().key("root").w_full().h_full().fill(tokens.sidebar).child(shell);
-    if panel_space == 0.0 && !file_panel_visible && app.right_rail.is_visible() {
+    if app.right_rail.is_visible() {
         let (opacity, dx, dy, scale) = app.right_rail.panel_motion();
-        let rail_max_w = crate::theme::INSPECTOR_WIDTH.min((win_size.0 - 32.0).max(200.0));
-        let rail_max_h = (win_size.1 - TITLEBAR_HEIGHT - 68.0).max(200.0);
+        let rail_max_w =
+            crate::theme::INSPECTOR_WIDTH.min((app.stage_width() - panel_space - 32.0).max(200.0));
+        let rail_max_h = (app.right_rail.dock_top - TITLEBAR_HEIGHT - HEADER_HEIGHT - 12.0).max(80.0);
         let rail = right_rail_view(
             &app.store,
             tokens,
@@ -531,7 +538,12 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .opacity(opacity);
         root = root.child(
             el().key("right-rail-anchor")
-                .pin(None, Some(TITLEBAR_HEIGHT + HEADER_HEIGHT + 4.0 + dy), Some(16.0 - dx), None)
+                .pin(
+                    None,
+                    Some(TITLEBAR_HEIGHT + HEADER_HEIGHT + 4.0 + dy),
+                    Some(panel_space + 16.0 - dx),
+                    None,
+                )
                 .child(rail),
         );
     }

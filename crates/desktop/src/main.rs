@@ -113,7 +113,6 @@ fn main() {
             }),
             ("rail", |s: &mut DesktopApp| {
                 s.pending_scene_rail_open = Some(true);
-                s.store.set_background_open(true);
             }),
             ("settings", |s: &mut DesktopApp| {
                 s.pending_scene_settings_open = true;

@@ -136,6 +136,13 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
                 app.sidebar.resize_start_width = app.store.backend.prefs.sidebar_width;
             }
         }
+        SidebarAction::HoverSearch(over) => {
+            if over && !app.reduced_motion.get() {
+                app.sidebar.search_motion.restart();
+            } else {
+                app.sidebar.search_motion.snap_settled();
+            }
+        }
         SidebarAction::HoverWorkspace(ws) => app.sidebar.hovered_workspace = ws,
         SidebarAction::HoverSession(sid) => app.sidebar.hovered_session = sid,
         SidebarAction::OpenWorkspaceMenu { workspace_root, x, y } => {
@@ -235,14 +242,8 @@ pub fn handle_header(app: &mut DesktopApp, action: HeaderAction) {
                 app.right_rail.compact_confirming = false;
                 return;
             }
-            if app.file_panel_open() {
-                app.store.backend.file_panel_hidden = true;
-                app.store.backend.prefs.background_open = true;
-            } else {
-                app.store.backend.prefs.background_open = !app.store.backend.prefs.background_open;
-            }
+            app.store.toggle_status_panel();
             sync_right_rail_open(app);
-            app.store.schedule_prefs_save(Instant::now());
             ensure_data_loaded(app);
         }
         HeaderAction::OpenRightRailFiles => {

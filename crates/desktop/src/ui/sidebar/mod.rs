@@ -8,6 +8,7 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use super::activity_icons::search_hover_icon;
 use super::motion::{
     DUR_MENU, DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, apply_menu_enter, clamp_dt, smooth_anim,
 };
@@ -44,6 +45,7 @@ pub enum SidebarContextMenu {
 
 pub struct SidebarUi {
     pub search: TextEdit,
+    pub search_motion: EnterAnim,
     pub hovered_workspace: Option<String>,
     pub hovered_session: Option<String>,
     pub expanded_workspaces: BTreeSet<String>,
@@ -62,6 +64,7 @@ impl Default for SidebarUi {
     fn default() -> Self {
         Self {
             search: TextEdit::default(),
+            search_motion: EnterAnim::settled(0.85),
             hovered_workspace: None,
             hovered_session: None,
             expanded_workspaces: BTreeSet::new(),
@@ -128,6 +131,7 @@ impl SidebarUi {
     pub fn tick_effects(&mut self, dt_sec: f64, has_running_session: bool, rm: bool) -> bool {
         let mut active = self.session_slider.tick_with_reduced(dt_sec, rm);
         active |= self.menu_enter.tick_with_reduced(dt_sec, rm);
+        active |= self.search_motion.tick_with_reduced(dt_sec, rm);
         if has_running_session && !rm {
             self.breathe_time_sec = (self.breathe_time_sec + clamp_dt(dt_sec) as f32) % 1.6;
             active = true;
@@ -178,6 +182,7 @@ pub enum SidebarAction {
     SetResizing(bool),
     HoverWorkspace(Option<String>),
     HoverSession(Option<String>),
+    HoverSearch(bool),
     OpenWorkspaceMenu {
         workspace_root: String,
         x: f32,
@@ -464,6 +469,7 @@ pub(super) fn search_input_row<S: 'static>(
             }
             false
         });
+    let hover = on_action.clone();
     let clear_btn = has_query.then(|| {
         icon_button(
             20.0,
@@ -478,12 +484,12 @@ pub(super) fn search_input_row<S: 'static>(
     let ring = color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.65);
     let box_el = row().key("sidebar-search").w_full().h(32.0).pl(10.0).pr(7.0).gap(7.0).radius(9.0);
     box_el
-        .fill(tokens.soft_fill)
-        .hover_fill(tokens.soft_fill_hover)
+        .border(1.0, tokens.line)
+        .on_hover_change(move |s: &mut S, over, _tx| hover(s, SidebarAction::HoverSearch(over)))
         .focus_within_ring(1.0, -1.0, ring)
         .focus_ring_radius(9.0)
         .center_y()
-        .child(icons::search(14.0, tokens.ink_soft, 1.75))
+        .child(search_hover_icon(14.0, tokens.ink_soft, ui.search_motion.progress()))
         .child(input)
         .children(clear_btn)
 }

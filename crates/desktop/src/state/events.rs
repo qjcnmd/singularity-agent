@@ -65,6 +65,7 @@ impl AppStore {
                         if selection_request == self.pending.selection_request
                             && let Some(b) = bridge
                         {
+                            self.backend.prefs.background_open = true;
                             self.select_session(&new_id, b);
                         }
                     }
