@@ -1,12 +1,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use protocol::{SessionPhase, ThreadSummary, Workspace};
+use protocol::{SessionOperation, SessionPhase, ThreadSummary, TurnStatus, Workspace};
 use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
 
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
-use crate::state::sync::{LiveSessionState, session_state_badge};
+use crate::state::sync::LiveSessionState;
 use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_MD, ThemeTokens};
 use crate::ui::primitives::lbl;
@@ -330,16 +330,17 @@ pub(super) fn session_row<S: 'static>(
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    let badge = session_state_badge(session, live);
-    let is_running = live.is_some_and(|l| l.phase != SessionPhase::Idle);
+    let is_running = live.is_some_and(|session| session.phase != SessionPhase::Idle);
     let dot_color = if is_running {
         Some(tokens.accent)
-    } else if unread && !selected {
-        match badge.class_name {
-            "completed" => Some(tokens.positive),
-            "failed" | "interrupted" => Some(tokens.danger),
-            _ => None,
-        }
+    } else if selected || !unread {
+        None
+    } else if live.and_then(|l| l.failure.as_ref()).is_some_and(|f| f.source == SessionOperation::Turn)
+        || matches!(session.status, Some(TurnStatus::Failed | TurnStatus::Interrupted))
+    {
+        Some(tokens.danger)
+    } else if session.status == Some(TurnStatus::Completed) {
+        Some(tokens.positive)
     } else {
         None
     };

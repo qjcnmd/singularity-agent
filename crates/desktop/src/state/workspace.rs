@@ -374,14 +374,11 @@ impl FileTabState {
         self.retain_where(|tab| !matches!(tab, FileTab::Changes { cwd, .. } if workspace_key(cwd) == key))
     }
 
-    pub fn retain_existing_workspaces(&mut self, existing: &BTreeSet<String>) -> bool {
-        if !self.tabs.iter().any(FileTab::is_changes) {
-            return false;
-        }
+    pub(super) fn retain_existing_workspaces(&mut self, bootstrap: &protocol::AppBootstrap) {
         self.retain_where(|tab| match tab {
-            FileTab::Changes { cwd, .. } => existing.contains(&workspace_key(cwd)),
+            FileTab::Changes { cwd, .. } => bootstrap.sessions_by_workspace.contains_key(&workspace_key(cwd)),
             FileTab::File { .. } | FileTab::Subagent { .. } => true,
-        })
+        });
     }
 
     pub fn active_tab(&self) -> Option<&FileTab> {

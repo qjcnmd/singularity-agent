@@ -1,11 +1,13 @@
-use protocol::{ContextModule, McpServerState, SessionSearchHit, TextDocument};
+use protocol::{
+    ContextModule, McpServerState, SessionSearchHit, StreamEnvelope, TextDocument, ThreadSummary,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use super::drafts::{Draft, DraftStore, SkillCandidateCache};
 use super::pending::{DecodedImageEvent, PendingAction, RewindCompletion, SettingsCompletion};
 use super::prefs::{PersistedView, PrefsDebouncer};
-use super::sync::{PendingTextDelta, SyncState};
+use super::sync::SyncState;
 use super::timeline::{TimelineRow, TimelineSummary};
 use super::workspace::{FileTabState, WorkspaceChangesCache};
 use super::{LoadStatus, QuestionDraft, ToastMessage};
@@ -52,15 +54,22 @@ pub(crate) struct UiViewState {
     pub(crate) timeline_summary: OnceLock<TimelineSummary>,
     pub(crate) timeline_revision: u64,
     pub(crate) timeline_changed_from: usize,
-    pub(crate) pending_delta: Option<PendingTextDelta>,
+    pub(crate) pending_delta: Option<StreamEnvelope>,
     pub(crate) prefs_debouncer: PrefsDebouncer,
     pub(crate) viewport_width: f32,
     pub(crate) system_dark: bool,
     pub(crate) focus_seq: u64,
-    pub(crate) recently_removed_ws_sessions: BTreeMap<String, Vec<String>>,
 }
 
 impl UiViewState {
+    pub(super) fn retain_question_draft(&mut self, session_id: &str, item_id: Option<&str>) {
+        if let Some(existing) = self.question_drafts.get(session_id)
+            && Some(existing.item_id.as_str()) != item_id
+        {
+            self.question_drafts.remove(session_id);
+        }
+    }
+
     pub(crate) fn new(system_dark: bool, viewport_width: f32) -> Self {
         Self {
             next_toast_id: 1,
@@ -93,12 +102,26 @@ pub(crate) struct PendingRequests {
     pub(crate) instructions_save_seq: Option<u64>,
     pub(crate) selection_request: u64,
     pub(crate) latest_read_id: Option<u64>,
+    pub(super) removed_workspace_sessions: BTreeMap<String, Vec<String>>,
     pub(crate) in_flight_submits: BTreeMap<String, Draft>,
     pub(crate) rpc_seq: u64,
     pub(crate) resyncing: bool,
 }
 
 impl PendingRequests {
+    // The stream can drop the workspace before the RPC confirms removal.
+    pub(super) fn record_workspace_removal(&mut self, key: &str, sessions: &[ThreadSummary]) {
+        const MAX_SNAPSHOTS: usize = 16;
+        if sessions.is_empty() {
+            return;
+        }
+        let saved = &mut self.removed_workspace_sessions;
+        if saved.len() >= MAX_SNAPSHOTS && !saved.contains_key(key) {
+            saved.pop_first();
+        }
+        saved.insert(key.to_owned(), sessions.iter().map(|s| s.thread_id.clone()).collect());
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             bootstrap_load: LoadStatus::Loading,

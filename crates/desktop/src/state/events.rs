@@ -123,7 +123,7 @@ impl AppStore {
             BridgeEvent::QuestionAnswered { session_id, item_id, result } => {
                 let action = PendingAction::AnswerQuestion { session_id: session_id.clone(), item_id };
                 if self.finish_inline(action, result).is_some() {
-                    self.retain_question_draft(&session_id, None);
+                    self.ui.retain_question_draft(&session_id, None);
                 }
                 true
             }
@@ -156,7 +156,7 @@ impl AppStore {
             }
             BridgeEvent::WorkspaceRemoved { root, result } => {
                 let key = workspace_key(&root);
-                let saved_ids = self.ui.recently_removed_ws_sessions.remove(&key).unwrap_or_default();
+                let saved_ids = self.pending.removed_workspace_sessions.remove(&key).unwrap_or_default();
                 if self.finish_inline(PendingAction::RemoveWorkspace(root.clone()), result).is_some() {
                     let mut removed_ids: BTreeSet<String> = saved_ids.into_iter().collect();
                     removed_ids
@@ -622,13 +622,5 @@ impl AppStore {
             self.pending.settings_completions.push(completion);
         }
         true
-    }
-
-    pub(super) fn retain_question_draft(&mut self, session_id: &str, item_id: Option<&str>) {
-        if let Some(existing) = self.ui.question_drafts.get(session_id)
-            && Some(existing.item_id.as_str()) != item_id
-        {
-            self.ui.question_drafts.remove(session_id);
-        }
     }
 }

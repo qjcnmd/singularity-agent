@@ -18,7 +18,6 @@ pub mod workspace;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -37,8 +36,8 @@ use drafts::Draft;
 use models::selected_model;
 use prefs::PersistedView;
 use sync::{
-    CoalesceAction, accept_session_read, coalesce_text_delta, prune_stale_selection, reduce_stream,
-    reduce_unread_phases, reduce_unread_single, reset_baseline, selected_session_phase,
+    accept_session_read, append_text_delta, prune_stale_selection, reduce_stream, reduce_unread_single,
+    reset_baseline, selected_session_phase,
 };
 use workspace::workspace_key;
 
@@ -49,7 +48,6 @@ pub use pending::{DecodedImageEvent, PendingAction, RewindCompletion, SettingsCo
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
 const NEW_TASK_DRAFT: &str = "new-task";
-const MAX_REMOVED_WS_SNAPSHOTS: usize = 16;
 
 static LOCAL_UTC_OFFSET: OnceLock<time::UtcOffset> = OnceLock::new();
 
@@ -376,7 +374,7 @@ impl AppStore {
         let Some(delta) = self.ui.pending_delta.take() else {
             return false;
         };
-        self.reduce_and_prune(delta.into_envelope());
+        self.reduce_and_prune(delta);
         true
     }
 
@@ -392,40 +390,26 @@ impl AppStore {
         if !self.can_consume_stream() {
             return false;
         }
-        if let StreamEnvelope {
-            revision,
-            event: StreamEvent::TurnEvent { ref session_id, ref payload },
-        } = frame
-            && let TurnEvent::TextDelta { ref item_id, thinking, ref delta } = payload.event
+        if let StreamEvent::TurnEvent { session_id, payload } = &frame.event
+            && matches!(payload.event, TurnEvent::TextDelta { .. })
         {
-            let (action, leftover) = coalesce_text_delta(
-                &self.backend.sync,
-                self.ui.pending_delta.take(),
-                revision,
-                session_id,
-                payload.turn_id.as_deref(),
-                payload.phase,
-                item_id,
-                thinking,
-                delta,
-            );
-            match action {
-                CoalesceAction::Drop => {
-                    self.ui.pending_delta = leftover;
+            let live = self.backend.sync.live_sessions.get(session_id);
+            if frame.revision <= self.backend.sync.revision
+                || live.is_some_and(|session| frame.revision <= session.revision)
+                || self.ui.pending_delta.as_ref().is_some_and(|prev| frame.revision <= prev.revision)
+            {
+                return false;
+            }
+            if live.is_some_and(|session| session.phase == payload.phase) {
+                if let Some(prev) = &mut self.ui.pending_delta
+                    && append_text_delta(prev, session_id, payload)
+                {
+                    prev.revision = frame.revision;
                     return false;
                 }
-                CoalesceAction::Merge(merged) => {
-                    self.ui.pending_delta = Some(merged);
-                    return false;
-                }
-                CoalesceAction::Replace(next) => {
-                    if let Some(prev) = leftover {
-                        self.reduce_and_prune(prev.into_envelope());
-                    }
-                    self.ui.pending_delta = Some(next);
-                    return true;
-                }
-                CoalesceAction::Passthrough => self.ui.pending_delta = leftover,
+                self.flush_pending_delta();
+                self.ui.pending_delta = Some(frame);
+                return true;
             }
         }
         self.flush_pending_delta();
@@ -439,16 +423,10 @@ impl AppStore {
         if let StreamEvent::AppChanged { ref payload } = frame.event
             && let Some(prev) = self.backend.sync.bootstrap.as_ref()
         {
-            let next_keys: BTreeSet<String> =
-                payload.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-            let dropped: Vec<(String, Vec<String>)> = prev
-                .sessions_by_workspace
-                .iter()
-                .filter(|(k, list)| !next_keys.contains(*k) && !list.is_empty())
-                .map(|(k, list)| (k.clone(), list.iter().map(|s| s.thread_id.clone()).collect()))
-                .collect();
-            for (k, ids) in dropped {
-                self.record_removed_ws_sessions(k, ids);
+            for (key, sessions) in &prev.sessions_by_workspace {
+                if !payload.sessions_by_workspace.contains_key(key) {
+                    self.pending.record_workspace_removal(key, sessions);
+                }
             }
         }
         let preparing = matches!(&frame.event, StreamEvent::TurnEvent { payload, .. }
@@ -516,7 +494,7 @@ impl AppStore {
             self.pending.bootstrap_load = LoadStatus::Error(error.message);
         }
         if let Some((session_id, item_id)) = outcome.retained_question_for {
-            self.retain_question_draft(&session_id, item_id.as_deref());
+            self.ui.retain_question_draft(&session_id, item_id.as_deref());
         }
         if outcome.accepted {
             if let Some((sid, prev_phase, next_phase)) = outcome.live_phase_change {
@@ -542,9 +520,7 @@ impl AppStore {
                 }
                 self.ui.unread_sessions.retain(|id| self.backend.sync.live_sessions.contains_key(id));
                 if let Some(bootstrap) = self.backend.sync.bootstrap.as_ref() {
-                    let ws_set: BTreeSet<String> =
-                        bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-                    self.backend.file_tabs.retain_existing_workspaces(&ws_set);
+                    self.backend.file_tabs.retain_existing_workspaces(bootstrap);
                 }
             }
         }
@@ -556,23 +532,21 @@ impl AppStore {
             self.backend.prefs =
                 PersistedView::load(bootstrap.ui_prefs.as_ref(), self.ui.system_dark, self.ui.viewport_width);
         }
-        let prev_phases: BTreeMap<String, SessionPhase> = self
-            .backend
-            .sync
-            .live_sessions
-            .iter()
-            .map(|(id, live)| (id.clone(), live.phase))
-            .collect();
-        self.backend.sync = reset_baseline(bootstrap);
+        let previous = std::mem::replace(&mut self.backend.sync, reset_baseline(bootstrap));
         self.clear_timeline_cache();
         self.backend.workspace_changes.clear(None);
         self.backend.skills.invalidate(None);
-        reduce_unread_phases(
-            &mut self.ui.unread_sessions,
-            &prev_phases,
-            &self.backend.sync.live_sessions,
-            self.backend.prefs.selected_session_id.as_deref(),
-        );
+        let live = &self.backend.sync.live_sessions;
+        self.ui.unread_sessions.retain(|id| live.contains_key(id));
+        for (id, session) in live {
+            reduce_unread_single(
+                &mut self.ui.unread_sessions,
+                id,
+                previous.live_sessions.get(id).map(|session| session.phase),
+                session.phase,
+                self.backend.prefs.selected_session_id.as_deref(),
+            );
+        }
         if prune_stale_selection(
             &mut self.backend.sync,
             &mut self.backend.prefs.selected_workspace_root,
@@ -590,14 +564,11 @@ impl AppStore {
             return false;
         }
         self.refresh_timeline_cache();
-        let pending = self.backend.sync.session.as_ref().map(|session| {
-            (
-                session.summary.thread_id.clone(),
-                session.runtime.pending_question.as_ref().map(|q| q.item_id.clone()),
-            )
-        });
-        if let Some((thread_id, item_id)) = pending {
-            self.retain_question_draft(&thread_id, item_id.as_deref());
+        if let Some(session) = &self.backend.sync.session {
+            self.ui.retain_question_draft(
+                &id,
+                session.runtime.pending_question.as_ref().map(|q| q.item_id.as_str()),
+            );
         }
         if let Some(next_phase) = self.backend.sync.live_sessions.get(&id).map(|l| l.phase) {
             reduce_unread_single(
@@ -642,7 +613,9 @@ impl AppStore {
     }
 
     pub(super) fn clear_pending_delta_for(&mut self, session_id: &str) {
-        if self.ui.pending_delta.as_ref().is_some_and(|delta| delta.session_id == session_id) {
+        if let Some(frame) = &self.ui.pending_delta
+            && matches!(&frame.event, StreamEvent::TurnEvent { session_id: id, .. } if id == session_id)
+        {
             self.ui.pending_delta = None;
         }
     }

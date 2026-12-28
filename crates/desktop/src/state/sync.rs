@@ -6,7 +6,6 @@ use protocol::{
     TurnEvent, TurnEventEnvelope, TurnStatus, VisibleBackgroundTask,
 };
 
-use crate::state::copy::{SESSION_FAILED_LABEL, SESSION_READY_LABEL, phase_text, turn_status_text};
 use crate::state::execution::{
     SessionContext, SessionView, accept_execution_event, finish_turn, read_execution,
 };
@@ -22,44 +21,6 @@ pub struct LiveSessionState {
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingTextDelta {
-    pub revision: u64,
-    pub session_id: String,
-    pub turn_id: Option<String>,
-    pub phase: SessionPhase,
-    pub item_id: String,
-    pub thinking: bool,
-    pub delta: String,
-}
-
-impl PendingTextDelta {
-    pub fn into_envelope(self) -> StreamEnvelope {
-        StreamEnvelope {
-            revision: self.revision,
-            event: StreamEvent::TurnEvent {
-                session_id: self.session_id,
-                payload: Box::new(TurnEventEnvelope {
-                    turn_id: self.turn_id,
-                    phase: self.phase,
-                    event: TurnEvent::TextDelta {
-                        item_id: self.item_id,
-                        thinking: self.thinking,
-                        delta: self.delta,
-                    },
-                }),
-            },
-        }
-    }
-}
-
-pub enum CoalesceAction {
-    Drop,
-    Merge(PendingTextDelta),
-    Replace(PendingTextDelta),
-    Passthrough,
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SyncState {
     pub revision: u64,
@@ -70,54 +31,28 @@ pub struct SyncState {
     pub summary_revisions: BTreeMap<String, u64>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat parameter list for UI/state helper; wrapper struct adds boilerplate"
-)]
-pub fn coalesce_text_delta(
-    state: &SyncState,
-    pending: Option<PendingTextDelta>,
-    revision: u64,
-    session_id: &str,
-    turn_id: Option<&str>,
-    phase: SessionPhase,
-    item_id: &str,
-    thinking: bool,
-    delta: &str,
-) -> (CoalesceAction, Option<PendingTextDelta>) {
-    let base_revision = pending
-        .as_ref()
-        .map_or(0, |p| p.revision)
-        .max(state.revision)
-        .max(state.live_sessions.get(session_id).map_or(0, |l| l.revision));
-    if revision <= base_revision {
-        return (CoalesceAction::Drop, pending);
-    }
-    if state.live_sessions.get(session_id).map(|l| l.phase) != Some(phase) {
-        return (CoalesceAction::Passthrough, pending);
-    }
-    if let Some(ref prev) = pending
-        && prev.session_id == session_id
-        && prev.turn_id.as_deref() == turn_id
-        && prev.phase == phase
-        && prev.item_id == item_id
-        && prev.thinking == thinking
-        && let Some(mut merged) = pending
+pub(super) fn append_text_delta(
+    pending: &mut StreamEnvelope,
+    next_session: &str,
+    next: &TurnEventEnvelope,
+) -> bool {
+    if let StreamEvent::TurnEvent { session_id, payload } = &mut pending.event
+        && session_id == next_session
+        && payload.turn_id == next.turn_id
+        && payload.phase == next.phase
+        && let TurnEvent::TextDelta { item_id, thinking, delta } = &mut payload.event
+        && let TurnEvent::TextDelta {
+            item_id: next_id,
+            thinking: next_thinking,
+            delta: text,
+        } = &next.event
+        && item_id == next_id
+        && thinking == next_thinking
     {
-        merged.revision = revision;
-        merged.delta.push_str(delta);
-        return (CoalesceAction::Merge(merged), None);
+        delta.push_str(text);
+        return true;
     }
-    let next = PendingTextDelta {
-        revision,
-        session_id: session_id.to_owned(),
-        turn_id: turn_id.map(str::to_owned),
-        phase,
-        item_id: item_id.to_owned(),
-        thinking,
-        delta: delta.to_owned(),
-    };
-    (CoalesceAction::Replace(next), pending)
+    false
 }
 
 pub fn reset_baseline(bootstrap: AppBootstrap) -> SyncState {
@@ -307,23 +242,20 @@ pub fn accept_session_read(state: &mut SyncState, source: SessionReadResult) -> 
     }
     accept_summary(state, source.history.summary.clone(), source.revision);
     let (view, background_tasks, revision) = read_execution(source);
-    let phase = view.runtime.phase;
-    let failure = view.runtime.failure.clone();
+    state.live_sessions.insert(
+        id,
+        LiveSessionState {
+            phase: view.runtime.phase,
+            failure: view.runtime.failure.clone(),
+            background_tasks,
+            revision,
+        },
+    );
     state.session = Some(view);
-    if revision >= prev_rev {
-        state.live_sessions.insert(
-            id,
-            LiveSessionState {
-                phase,
-                failure,
-                background_tasks,
-                revision,
-            },
-        );
-    }
     true
 }
 
+#[derive(Default)]
 pub struct StreamReduceOutcome {
     pub accepted: bool,
     pub timeline_dirty: bool,
@@ -334,14 +266,7 @@ pub struct StreamReduceOutcome {
 }
 
 pub fn reduce_stream(state: &mut SyncState, frame: StreamEnvelope) -> StreamReduceOutcome {
-    let mut outcome = StreamReduceOutcome {
-        accepted: false,
-        timeline_dirty: false,
-        bootstrap_changed: false,
-        live_phase_change: None,
-        bootstrap_failed: None,
-        retained_question_for: None,
-    };
+    let mut outcome = StreamReduceOutcome::default();
     if frame.revision <= state.revision {
         return outcome;
     }
@@ -481,17 +406,16 @@ pub fn prune_stale_selection(
     let Some(bootstrap) = state.bootstrap.as_ref() else {
         return false;
     };
-    let workspaces: BTreeSet<String> = bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-    let sessions: BTreeSet<String> =
-        bootstrap.sessions_by_workspace.values().flatten().map(|s| s.thread_id.clone()).collect();
+    let sessions: BTreeSet<&String> =
+        bootstrap.sessions_by_workspace.values().flatten().map(|s| &s.thread_id).collect();
     state.live_sessions.retain(|id, _| sessions.contains(id));
     if state.session.as_ref().is_some_and(|s| !sessions.contains(&s.summary.thread_id)) {
         state.session = None;
     }
     let workspace_removed = selected_workspace_root
         .as_deref()
-        .is_some_and(|root| !workspaces.contains(&workspace_key(root)));
-    let session_removed = selected_session_id.as_deref().is_some_and(|id| !sessions.contains(id));
+        .is_some_and(|root| !bootstrap.sessions_by_workspace.contains_key(&workspace_key(root)));
+    let session_removed = selected_session_id.as_ref().is_some_and(|id| !sessions.contains(id));
     let dropped = workspace_removed || session_removed;
     if workspace_removed {
         *selected_workspace_root = None;
@@ -515,27 +439,6 @@ pub fn reduce_unread_single(
     } else if prev_phase.is_some_and(|phase| phase != SessionPhase::Idle) && selected != Some(session_id) {
         unread.insert(session_id.to_owned());
     }
-    if let Some(sel) = selected {
-        unread.remove(sel);
-    }
-}
-
-pub fn reduce_unread_phases(
-    unread: &mut BTreeSet<String>,
-    previous: &BTreeMap<String, SessionPhase>,
-    next: &BTreeMap<String, LiveSessionState>,
-    selected: Option<&str>,
-) {
-    for (id, current) in next {
-        if current.phase != SessionPhase::Idle {
-            unread.remove(id);
-        } else if previous.get(id).is_some_and(|&phase| phase != SessionPhase::Idle)
-            && selected != Some(id.as_str())
-        {
-            unread.insert(id.clone());
-        }
-    }
-    unread.retain(|id| next.contains_key(id));
     if let Some(sel) = selected {
         unread.remove(sel);
     }
@@ -605,51 +508,4 @@ pub fn selected_session_phase(state: &SyncState, selected_session_id: Option<&st
         return live.phase;
     }
     SessionPhase::Idle
-}
-
-pub struct SessionBadge {
-    pub class_name: &'static str,
-    pub label: &'static str,
-}
-
-pub fn session_state_badge(summary: &ThreadSummary, live: Option<&LiveSessionState>) -> SessionBadge {
-    if let Some(live) = live {
-        if live.phase != SessionPhase::Idle {
-            let class_name = match live.phase {
-                SessionPhase::Idle => "idle",
-                SessionPhase::Running => "running",
-                SessionPhase::Compacting => "compacting",
-                SessionPhase::Stopping => "stopping",
-            };
-            return SessionBadge {
-                class_name,
-                label: phase_text(live.phase),
-            };
-        }
-        if live.failure.as_ref().is_some_and(|f| f.source == SessionOperation::Turn) {
-            return SessionBadge {
-                class_name: "failed",
-                label: SESSION_FAILED_LABEL,
-            };
-        }
-    }
-    match summary.status {
-        None => SessionBadge {
-            class_name: "idle",
-            label: SESSION_READY_LABEL,
-        },
-        Some(status) => {
-            let class_name = match status {
-                TurnStatus::Running => "running",
-                TurnStatus::Completed => "completed",
-                TurnStatus::Failed => "failed",
-                TurnStatus::Stopped => "stopped",
-                TurnStatus::Interrupted => "interrupted",
-            };
-            SessionBadge {
-                class_name,
-                label: turn_status_text(status),
-            }
-        }
-    }
 }

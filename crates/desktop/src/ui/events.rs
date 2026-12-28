@@ -162,14 +162,9 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     {
         changed = true;
     }
-    let bridge_changed = if let Some(bridge) = app.bridge.take() {
-        let c = app.store.poll_bridge(&bridge, now);
-        app.bridge = Some(bridge);
-        c
-    } else {
-        false
-    };
-    if bridge_changed {
+    if let Some(bridge) = &app.bridge
+        && app.store.poll_bridge(bridge, now)
+    {
         dispatch::sync_after_state_change(app);
         dispatch::ensure_data_loaded(app);
         changed = true;

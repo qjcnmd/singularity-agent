@@ -127,8 +127,8 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
             }),
         },
     }));
-    store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 2,
+    let delta = |step, thinking, text: &str| StreamEnvelope {
+        revision: start_rev + step,
         event: StreamEvent::TurnEvent {
             session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
@@ -136,28 +136,18 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
                 phase: SessionPhase::Running,
                 event: TurnEvent::TextDelta {
                     item_id: "a2".into(),
-                    thinking: false,
-                    delta: "你好".into(),
+                    thinking,
+                    delta: text.into(),
                 },
             }),
         },
-    });
-    store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 3,
-        event: StreamEvent::TurnEvent {
-            session_id: TEST_SESSION_ID.into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("turn-2".into()),
-                phase: SessionPhase::Running,
-                event: TurnEvent::TextDelta {
-                    item_id: "a2".into(),
-                    thinking: false,
-                    delta: "，世界".into(),
-                },
-            }),
-        },
-    });
+    };
+    assert!(store.apply_stream_frame(delta(2, false, "你好")));
+    assert!(!store.apply_stream_frame(delta(3, false, "，世界")));
+    assert!(!store.apply_stream_frame(delta(3, false, "重复")));
+    assert_eq!(store.backend.sync.revision, start_rev + 1);
     assert!(store.flush_pending_delta());
+    assert_eq!(store.backend.sync.revision, start_rev + 3);
     let text = store
         .backend
         .sync
@@ -171,27 +161,17 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
         });
     assert_eq!(text, Some("你好，世界"));
 
+    assert!(store.apply_stream_frame(delta(4, true, "思考")));
+    assert!(store.apply_stream_frame(delta(5, false, "正文")));
+    assert_eq!(store.backend.sync.revision, start_rev + 4);
+
     store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 4,
+        revision: start_rev + 6,
         event: StreamEvent::AppReadFailed { error: RpcError::new("disk read failed") },
     });
     assert!(store.pending.bootstrap_load.is_error());
     let rev_before_freeze = store.backend.sync.revision;
-    assert!(!store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 10,
-        event: StreamEvent::TurnEvent {
-            session_id: TEST_SESSION_ID.into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("turn-2".into()),
-                phase: SessionPhase::Running,
-                event: TurnEvent::TextDelta {
-                    item_id: "a2".into(),
-                    thinking: false,
-                    delta: "SHOULD_NOT_APPLY".into(),
-                },
-            }),
-        },
-    }));
+    assert!(!store.apply_stream_frame(delta(10, false, "SHOULD_NOT_APPLY")));
     assert_eq!(store.backend.sync.revision, rev_before_freeze);
 }
 

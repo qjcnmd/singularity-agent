@@ -458,20 +458,10 @@ impl AppStore {
 
     pub fn record_workspace_removal(&mut self, root: &str) {
         let key = workspace_key(root);
-        let ids: Vec<String> =
-            self.sessions_for_workspace(root).iter().map(|s| s.thread_id.clone()).collect();
-        if !ids.is_empty() {
-            self.record_removed_ws_sessions(key, ids);
-        }
-    }
-
-    pub(super) fn record_removed_ws_sessions(&mut self, key: String, ids: Vec<String>) {
-        if self.ui.recently_removed_ws_sessions.len() >= crate::state::MAX_REMOVED_WS_SNAPSHOTS
-            && !self.ui.recently_removed_ws_sessions.contains_key(&key)
-            && let Some(oldest) = self.ui.recently_removed_ws_sessions.keys().next().cloned()
+        if let Some(sessions) =
+            self.backend.sync.bootstrap.as_ref().and_then(|b| b.sessions_by_workspace.get(&key))
         {
-            self.ui.recently_removed_ws_sessions.remove(&oldest);
+            self.pending.record_workspace_removal(&key, sessions);
         }
-        self.ui.recently_removed_ws_sessions.insert(key, ids);
     }
 }

@@ -149,9 +149,9 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     app.sync_math_awake();
 
     if let Some(bootstrap) = app.store.backend.sync.bootstrap.as_ref() {
-        let valid_ws_keys: BTreeSet<String> =
-            bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-        app.sidebar.expanded_workspaces.retain(|r| valid_ws_keys.contains(&workspace_key(r)));
+        app.sidebar
+            .expanded_workspaces
+            .retain(|root| bootstrap.sessions_by_workspace.contains_key(&workspace_key(root)));
     }
 
     for comp in std::mem::take(&mut app.store.pending.rewind_completions) {
