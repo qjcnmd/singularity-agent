@@ -1,6 +1,7 @@
 mod tool_progress;
 pub(crate) use tool_progress::ToolProgress;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -44,10 +45,17 @@ pub(crate) fn image_data_url<'a>(
     })
 }
 
-pub(crate) fn parse_tool_call_arguments(value: Option<&Value>) -> Result<Value, ProviderError> {
+pub(crate) fn take_string(fields: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match fields.remove(key) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_tool_call_arguments(value: Option<Value>) -> Result<Value, ProviderError> {
     let reason = match value {
         Some(Value::String(raw)) => return Ok(parse_tool_arguments(raw)),
-        Some(value @ Value::Object(_)) => return Ok(value.clone()),
+        Some(value @ Value::Object(_)) => return Ok(value),
         None => "tool_call_arguments_missing",
         Some(_) => "tool_call_arguments_type_invalid",
     };
@@ -57,14 +65,14 @@ pub(crate) fn parse_tool_call_arguments(value: Option<&Value>) -> Result<Value, 
     ))
 }
 
-pub(crate) fn parse_tool_arguments(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+pub(crate) fn parse_tool_arguments(raw: String) -> Value {
+    serde_json::from_str(&raw).unwrap_or(Value::String(raw))
 }
 
-pub(crate) fn serialize_tool_call_arguments(arguments: &Value) -> String {
+pub(crate) fn serialize_tool_call_arguments(arguments: &Value) -> Cow<'_, str> {
     match arguments {
-        Value::String(raw) => raw.clone(),
-        other => other.to_string(),
+        Value::String(raw) => Cow::Borrowed(raw),
+        other => Cow::Owned(other.to_string()),
     }
 }
 

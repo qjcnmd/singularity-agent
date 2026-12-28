@@ -16,6 +16,7 @@ use crate::error::{
 use crate::provider::{
     finalize_provider_response, image_data_url, parse_tool_call_arguments,
     provider_response_validation_error, serialize_tool_call_arguments, split_leading_instructions,
+    take_string,
 };
 use crate::types::{
     CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest,
@@ -102,7 +103,7 @@ enum WireResponsesItem<'a> {
     FunctionCall {
         call_id: &'a str,
         name: &'a str,
-        arguments: String,
+        arguments: Cow<'a, str>,
         metadata: Option<&'a Map<String, Value>>,
         drop_id: bool,
     },
@@ -127,31 +128,25 @@ fn serialize_metadata_entries<S: serde::ser::SerializeMap>(
 
 impl Serialize for WireResponsesItem<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
         match self {
             Self::FunctionCallOutput { call_id, output } => {
-                let mut map = serializer.serialize_map(Some(3))?;
                 map.serialize_entry("type", "function_call_output")?;
                 map.serialize_entry("call_id", call_id)?;
                 map.serialize_entry("output", output)?;
-                map.end()
             }
             Self::InputMessage { role, content } => {
-                let mut map = serializer.serialize_map(Some(3))?;
                 map.serialize_entry("type", "message")?;
                 map.serialize_entry("role", role)?;
                 map.serialize_entry("content", content)?;
-                map.end()
             }
             Self::AssistantMessage { text, metadata, drop_id } => {
-                let mut map = serializer.serialize_map(None)?;
                 serialize_metadata_entries(&mut map, *metadata, *drop_id, &["type", "role", "content"])?;
                 map.serialize_entry("type", "message")?;
                 map.serialize_entry("role", "assistant")?;
                 map.serialize_entry("content", &[WireOutputText { kind: "output_text", text }])?;
-                map.end()
             }
             Self::Reasoning { thinking, metadata } => {
-                let mut map = serializer.serialize_map(None)?;
                 serialize_metadata_entries(&mut map, *metadata, false, &["type", "summary"])?;
                 map.serialize_entry("type", "reasoning")?;
                 if thinking.is_empty() {
@@ -162,7 +157,6 @@ impl Serialize for WireResponsesItem<'_> {
                         &[WireOutputText { kind: "summary_text", text: thinking }],
                     )?;
                 }
-                map.end()
             }
             Self::FunctionCall {
                 call_id,
@@ -171,7 +165,6 @@ impl Serialize for WireResponsesItem<'_> {
                 metadata,
                 drop_id,
             } => {
-                let mut map = serializer.serialize_map(None)?;
                 serialize_metadata_entries(
                     &mut map,
                     *metadata,
@@ -182,9 +175,9 @@ impl Serialize for WireResponsesItem<'_> {
                 map.serialize_entry("call_id", call_id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("arguments", arguments)?;
-                map.end()
             }
         }
+        map.end()
     }
 }
 
@@ -280,18 +273,16 @@ pub(crate) fn parse_openai_responses_response(
     let mut content = Vec::new();
     let mut has_refusal = false;
     for item in output {
+        let missing_type = || {
+            provider_response_validation_error(
+                "provider Responses output item type was missing",
+                &["responses_output_item_type_missing"],
+            )
+        };
         let Value::Object(mut item) = item else {
-            return Err(provider_response_validation_error(
-                "provider Responses output item type was missing",
-                &["responses_output_item_type_missing"],
-            ));
+            return Err(missing_type());
         };
-        let Some(item_type) = item.get("type").and_then(Value::as_str) else {
-            return Err(provider_response_validation_error(
-                "provider Responses output item type was missing",
-                &["responses_output_item_type_missing"],
-            ));
-        };
+        let item_type = item.get("type").and_then(Value::as_str).ok_or_else(missing_type)?;
         let block = match item_type {
             "message" => {
                 let (text, item_refusal) =
@@ -309,15 +300,12 @@ pub(crate) fn parse_openai_responses_response(
                     injected: None,
                 }
             }
-            "function_call" => {
-                let arguments = parse_tool_call_arguments(item.get("arguments"))?;
-                ContentBlock::ToolCall(ModelToolCall {
-                    tool_call_id: item.get("call_id").and_then(Value::as_str).unwrap_or_default().into(),
-                    tool_name: item.get("name").and_then(Value::as_str).unwrap_or_default().into(),
-                    arguments,
-                    metadata: Some(block_metadata(item, &["call_id", "name", "arguments"])),
-                })
-            }
+            "function_call" => ContentBlock::ToolCall(ModelToolCall {
+                tool_call_id: take_string(&mut item, "call_id").unwrap_or_default(),
+                tool_name: take_string(&mut item, "name").unwrap_or_default(),
+                arguments: parse_tool_call_arguments(item.remove("arguments"))?,
+                metadata: Some(ProviderBlockMetadata(item)),
+            }),
             "reasoning" => {
                 if item.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
                     return Err(provider_response_validation_error(
@@ -338,9 +326,10 @@ pub(crate) fn parse_openai_responses_response(
                     thinking.push_str(summary_part_separator(&thinking, text));
                     thinking.push_str(text);
                 }
+                item.remove("summary");
                 ContentBlock::Thinking {
                     thinking,
-                    metadata: Some(block_metadata(item, &["summary"])),
+                    metadata: Some(ProviderBlockMetadata(item)),
                 }
             }
             _ => continue,
@@ -436,7 +425,7 @@ fn openai_responses_input<'a>(
                         ContentBlock::Text { text, metadata, .. } => {
                             items.push(WireResponsesItem::AssistantMessage {
                                 text,
-                                metadata: same_provider.then(|| metadata.as_ref().map(|m| &m.0)).flatten(),
+                                metadata: metadata.as_ref().filter(|_| same_provider).map(|m| &m.0),
                                 drop_id: dropped_reasoning,
                             });
                         }
@@ -453,9 +442,7 @@ fn openai_responses_input<'a>(
                                 call_id: &call.tool_call_id,
                                 name: &call.tool_name,
                                 arguments: serialize_tool_call_arguments(&call.arguments),
-                                metadata: same_provider
-                                    .then(|| call.metadata.as_ref().map(|m| &m.0))
-                                    .flatten(),
+                                metadata: call.metadata.as_ref().filter(|_| same_provider).map(|m| &m.0),
                                 drop_id: dropped_reasoning,
                             });
                         }
@@ -525,14 +512,4 @@ fn summary_part_separator(existing: &str, next: &str) -> &'static str {
     } else {
         "\n\n"
     }
-}
-
-fn block_metadata(
-    mut fields: serde_json::Map<String, Value>,
-    content_fields: &[&str],
-) -> ProviderBlockMetadata {
-    for field in content_fields {
-        fields.remove(*field);
-    }
-    ProviderBlockMetadata(fields)
 }

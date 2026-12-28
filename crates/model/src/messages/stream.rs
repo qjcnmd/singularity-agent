@@ -7,12 +7,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ModelErrorKind, ProviderError, bounded_provider_error_diagnostic};
 use crate::provider::{
-    ProviderStreamEvent, finalize_provider_response, parse_tool_arguments, provider_response_validation_error,
+    ProviderStreamEvent, finalize_provider_response, parse_tool_arguments,
+    provider_response_validation_error, take_string,
 };
 use crate::transport::stream::{
-    SseStreamDecoder, embedded_stream_error_raw, is_json_object_bytes, json_parse_malformed_error,
-    parse_sse_json_value, provider_stream_malformed_error, provider_stream_unterminated_error, raw_obj,
-    raw_str, raw_u64, read_sse_stream, stream_premature_eof_error,
+    SseStreamDecoder, embedded_stream_error_raw, parse_sse_event, provider_stream_malformed_error,
+    provider_stream_unterminated_error, raw_obj, raw_str, raw_u64, read_sse_stream,
+    stream_premature_eof_error,
 };
 use crate::types::{
     CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelUsage,
@@ -52,7 +53,7 @@ enum MessagesBlock {
     },
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct UsagePatch<'a> {
     #[serde(default, borrow)]
     input_tokens: Option<&'a RawValue>,
@@ -64,7 +65,7 @@ struct UsagePatch<'a> {
     output_tokens: Option<&'a RawValue>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct MessagesDelta<'a> {
     #[serde(default, borrow, rename = "type")]
     delta_type: Option<&'a RawValue>,
@@ -108,9 +109,7 @@ struct MessagesUsageAccumulator {
 
 impl MessagesUsageAccumulator {
     fn update_raw(&mut self, raw: Option<&RawValue>) -> Result<(), ProviderError> {
-        let Some(usage) = raw_obj::<UsagePatch<'_>>(raw)
-            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
-        else {
+        let Some(usage) = raw_obj::<UsagePatch<'_>>(raw, MALFORMED_STREAM_MESSAGE)? else {
             return Ok(());
         };
         self.input_tokens = raw_u64(usage.input_tokens).or(self.input_tokens);
@@ -159,12 +158,7 @@ impl SseStreamDecoder for MessagesSseDecoder<'_> {
     }
 
     fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
-        if !is_json_object_bytes(data) {
-            let _ = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
-            return Err(provider_messages_stream_malformed_error("event_type_missing"));
-        }
-        let event: MessagesSseEvent<'_> = serde_json::from_slice(data)
-            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?;
+        let event: MessagesSseEvent<'_> = parse_sse_event(data, MALFORMED_STREAM_MESSAGE)?;
         let event_type = raw_str(event.event_type)
             .ok_or_else(|| provider_messages_stream_malformed_error("event_type_missing"))?;
         match event_type.as_ref() {
@@ -174,8 +168,7 @@ impl SseStreamDecoder for MessagesSseDecoder<'_> {
                     #[serde(default, borrow)]
                     usage: Option<&'a RawValue>,
                 }
-                let message = raw_obj::<MessageStart<'_>>(event.message)
-                    .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
+                let message = raw_obj::<MessageStart<'_>>(event.message, MALFORMED_STREAM_MESSAGE)?
                     .ok_or_else(|| provider_messages_stream_malformed_error("message_start_missing"))?;
                 self.usage.update_raw(message.usage)?;
             }
@@ -190,8 +183,7 @@ impl SseStreamDecoder for MessagesSseDecoder<'_> {
             }
             "message_delta" => {
                 self.usage.update_raw(event.usage)?;
-                let delta = raw_obj::<MessagesDelta<'_>>(event.delta)
-                    .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?;
+                let delta = raw_obj::<MessagesDelta<'_>>(event.delta, MALFORMED_STREAM_MESSAGE)?;
                 if let Some(reason) = delta.and_then(|d| raw_str(d.stop_reason)) {
                     self.stop_reason = Some(reason.into_owned());
                 }
@@ -242,28 +234,23 @@ impl<'a> MessagesSseDecoder<'a> {
         if self.blocks.contains_key(&index) {
             return Err(provider_messages_stream_malformed_error("content_block_index_duplicate"));
         }
-        let mut content_block = raw_obj::<Map<String, Value>>(content_block)
-            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
+        let mut content_block = raw_obj::<Map<String, Value>>(content_block, MALFORMED_STREAM_MESSAGE)?
             .ok_or_else(|| provider_messages_stream_malformed_error("content_block_missing"))?;
         let block_type = content_block
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| provider_messages_stream_malformed_error("content_block_type_missing"))?;
-        let take_str = |map: &mut Map<String, Value>, key: &str| match map.remove(key) {
-            Some(Value::String(s)) => Some(s),
-            _ => None,
-        };
         let block = match block_type {
             "text" => {
-                let text = take_str(&mut content_block, "text").unwrap_or_default();
+                let text = take_string(&mut content_block, "text").unwrap_or_default();
                 if !text.is_empty() {
                     (self.on_event)(ProviderStreamEvent::OutputTextDelta { delta: text.clone() });
                 }
                 MessagesBlock::Text { text }
             }
             "thinking" => {
-                let thinking = take_str(&mut content_block, "thinking").unwrap_or_default();
-                let signature = take_str(&mut content_block, "signature").unwrap_or_default();
+                let thinking = take_string(&mut content_block, "thinking").unwrap_or_default();
+                let signature = take_string(&mut content_block, "signature").unwrap_or_default();
                 if !thinking.is_empty() {
                     (self.on_event)(ProviderStreamEvent::ReasoningTextDelta { delta: thinking.clone() });
                 }
@@ -271,9 +258,9 @@ impl<'a> MessagesSseDecoder<'a> {
             }
             "redacted_thinking" => MessagesBlock::RedactedThinking { fields: content_block },
             "tool_use" => {
-                let id = take_str(&mut content_block, "id")
+                let id = take_string(&mut content_block, "id")
                     .ok_or_else(|| provider_messages_stream_malformed_error("tool_use_id_missing"))?;
-                let name = take_str(&mut content_block, "name")
+                let name = take_string(&mut content_block, "name")
                     .ok_or_else(|| provider_messages_stream_malformed_error("tool_use_name_missing"))?;
                 let initial_input = content_block.remove("input").filter(Value::is_object);
                 self.tools.start(index, name.clone());
@@ -300,8 +287,7 @@ impl<'a> MessagesSseDecoder<'a> {
     ) -> Result<(), ProviderError> {
         let index = raw_u64(index)
             .ok_or_else(|| provider_messages_stream_malformed_error("content_block_index_missing"))?;
-        let delta = raw_obj::<MessagesDelta<'_>>(delta)
-            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
+        let delta = raw_obj::<MessagesDelta<'_>>(delta, MALFORMED_STREAM_MESSAGE)?
             .ok_or_else(|| provider_messages_stream_malformed_error("content_block_delta_missing"))?;
         let delta_type = raw_str(delta.delta_type)
             .ok_or_else(|| provider_messages_stream_malformed_error("content_block_delta_type_missing"))?;
@@ -420,7 +406,7 @@ impl<'a> MessagesSseDecoder<'a> {
                     let arguments = if partial_json.trim().is_empty() {
                         initial_input.unwrap_or_else(|| json!({}))
                     } else {
-                        parse_tool_arguments(&partial_json)
+                        parse_tool_arguments(partial_json)
                     };
                     content.push(ContentBlock::ToolCall(ModelToolCall {
                         tool_call_id: id,

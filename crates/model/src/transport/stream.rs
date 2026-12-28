@@ -123,17 +123,15 @@ impl SseFrameDecoder {
     }
 
     fn finish<D: SseStreamDecoder>(&mut self, decoder: &mut D) -> Result<(), ProviderError> {
-        if self.pending.is_empty() && !self.event_data.is_empty() {
+        if !self.pending.is_empty() {
+            return Err(decoder.frame_unterminated());
+        }
+        if !self.event_data.is_empty() {
             decoder.dispatch_event(&self.event_data)?;
             self.event_data.clear();
-            return if decoder.protocol_complete() {
-                Ok(())
-            } else {
-                Err(decoder.frame_unterminated())
-            };
-        }
-        if !self.pending.is_empty() || !self.event_data.is_empty() {
-            return Err(decoder.frame_unterminated());
+            if !decoder.protocol_complete() {
+                return Err(decoder.frame_unterminated());
+            }
         }
         Ok(())
     }
@@ -198,10 +196,7 @@ fn spawn_keepalive_eof_drain(mut response: Response) {
     }
 }
 
-pub(crate) fn json_parse_malformed_error(
-    malformed_message: &'static str,
-    error: &serde_json::Error,
-) -> ProviderError {
+fn json_parse_malformed_error(malformed_message: &'static str, error: &serde_json::Error) -> ProviderError {
     let detail = bounded_provider_error_diagnostic(&error.to_string());
     ProviderError::diagnostic(
         ModelErrorKind::Other,
@@ -210,12 +205,16 @@ pub(crate) fn json_parse_malformed_error(
     )
 }
 
-pub(crate) fn parse_sse_json_value(
-    data: &[u8],
+pub(crate) fn parse_sse_event<'a, T: de::Deserialize<'a>>(
+    data: &'a [u8],
     malformed_message: &'static str,
-) -> Result<Value, ProviderError> {
-    serde_json::from_slice::<Value>(data)
-        .map_err(|error| json_parse_malformed_error(malformed_message, &error))
+) -> Result<T, ProviderError> {
+    if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        serde_json::from_slice::<Value>(data)
+            .map_err(|error| json_parse_malformed_error(malformed_message, &error))?;
+        return Err(provider_stream_malformed_error(malformed_message, "event_type_missing"));
+    }
+    serde_json::from_slice(data).map_err(|error| json_parse_malformed_error(malformed_message, &error))
 }
 
 pub(crate) fn raw_str(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
@@ -237,15 +236,12 @@ pub(crate) fn raw_u64(raw: Option<&RawValue>) -> Option<u64> {
 
 pub(crate) fn raw_obj<'a, T: de::Deserialize<'a>>(
     raw: Option<&'a RawValue>,
-) -> Result<Option<T>, serde_json::Error> {
-    match raw.filter(|r| r.get().starts_with('{')) {
-        Some(raw) => serde_json::from_str(raw.get()).map(Some),
-        None => Ok(None),
-    }
-}
-
-pub(crate) fn is_json_object_bytes(data: &[u8]) -> bool {
-    data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+    malformed_message: &'static str,
+) -> Result<Option<T>, ProviderError> {
+    raw.filter(|raw| raw.get().starts_with('{'))
+        .map(|raw| serde_json::from_str(raw.get()))
+        .transpose()
+        .map_err(|error| json_parse_malformed_error(malformed_message, &error))
 }
 
 pub(crate) fn embedded_stream_error_raw(
@@ -255,13 +251,12 @@ pub(crate) fn embedded_stream_error_raw(
     fallback_message: &str,
     api_key: &str,
 ) -> ProviderError {
-    if let Some(raw) = error_field.filter(|r| r.get().starts_with('{')) {
-        return match serde_json::from_str::<Value>(raw.get()) {
-            Ok(error) => provider_embedded_error(&error, fallback_message, api_key),
-            Err(error) => json_parse_malformed_error(malformed_message, &error),
-        };
+    match raw_obj::<Value>(error_field, malformed_message) {
+        Ok(Some(error)) => return provider_embedded_error(&error, fallback_message, api_key),
+        Err(error) => return error,
+        Ok(None) => {}
     }
-    let payload = match parse_sse_json_value(data, malformed_message) {
+    let payload = match parse_sse_event::<Value>(data, malformed_message) {
         Ok(payload) => payload,
         Err(error) => return error,
     };

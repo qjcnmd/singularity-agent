@@ -7,9 +7,9 @@ use super::{parse_openai_responses_response, summary_part_separator};
 use crate::error::{ProviderError, provider_embedded_error};
 use crate::provider::ProviderStreamEvent;
 use crate::transport::stream::{
-    SseStreamDecoder, embedded_stream_error_raw, is_json_object_bytes, json_parse_malformed_error,
-    parse_sse_json_value, provider_stream_malformed_error, provider_stream_unterminated_error, raw_obj,
-    raw_str, raw_u64, read_sse_stream, stream_premature_eof_error,
+    SseStreamDecoder, embedded_stream_error_raw, parse_sse_event, provider_stream_malformed_error,
+    provider_stream_unterminated_error, raw_obj, raw_str, raw_u64, read_sse_stream,
+    stream_premature_eof_error,
 };
 use crate::types::{Message, ModelTurnOutcome, ProviderMessageMetadata};
 
@@ -67,27 +67,22 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
     }
 
     fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
-        if !is_json_object_bytes(data) {
-            let _ = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
-            return Err(provider_responses_stream_malformed_error("event_type_missing"));
-        }
-        let event: ResponsesSseEvent<'_> = serde_json::from_slice(data)
-            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?;
+        let event: ResponsesSseEvent<'_> = parse_sse_event(data, MALFORMED_STREAM_MESSAGE)?;
         let payload_type = raw_str(event.event_type)
             .ok_or_else(|| provider_responses_stream_malformed_error("event_type_missing"))?;
-        let completed = payload_type == "response.completed";
         match payload_type.as_ref() {
             "response.output_item.added" => {
                 #[derive(Deserialize)]
                 struct AddedItem {
                     r#type: String,
-                    name: String,
+                    name: Option<String>,
                 }
                 if let Some(index) = raw_u64(event.output_index)
-                    && let Ok(Some(item)) = raw_obj::<AddedItem>(event.item)
+                    && let Ok(Some(item)) = raw_obj::<AddedItem>(event.item, MALFORMED_STREAM_MESSAGE)
                     && item.r#type == "function_call"
+                    && let Some(name) = item.name
                 {
-                    self.tools.start(index, item.name);
+                    self.tools.start(index, name);
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -147,10 +142,9 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                let response = raw_obj::<Value>(event.response)
-                    .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
-                    .ok_or_else(|| {
-                        provider_responses_stream_malformed_error(if completed {
+                let response =
+                    raw_obj::<Value>(event.response, MALFORMED_STREAM_MESSAGE)?.ok_or_else(|| {
+                        provider_responses_stream_malformed_error(if payload_type == "response.completed" {
                             "completed_response_missing"
                         } else {
                             "incomplete_response_missing"
@@ -173,8 +167,7 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                     #[serde(default)]
                     error: Option<Value>,
                 }
-                let fields = raw_obj::<FailedResponse>(event.response)
-                    .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
+                let fields = raw_obj::<FailedResponse>(event.response, MALFORMED_STREAM_MESSAGE)?
                     .and_then(|resp| resp.error)
                     .unwrap_or_default();
                 return Err(provider_embedded_error(
