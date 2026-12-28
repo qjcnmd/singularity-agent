@@ -255,7 +255,7 @@ impl ThemeShadows {
                 inset_sh(1.0, 0.0, Color::WHITE.alpha(0.90)),
                 inset_sh(0.0, 1.0, Color::WHITE.alpha(0.48)),
             ],
-            porcelain_outer: vec![sh(4.0, 16.0, -4.0, blk(0.065))],
+            porcelain_outer: vec![],
             porcelain_inset: vec![inset_sh(1.0, 0.0, Color::WHITE.alpha(0.92))],
         }
     }
