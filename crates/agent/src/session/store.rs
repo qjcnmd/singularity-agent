@@ -138,16 +138,13 @@ impl SessionStore {
                 })
                 .optional()?
                 .ok_or_else(|| SessionError::NotFound(id.into()))?;
-            let (raw_entries, branches) = load_raw_entries_and_branches(&txn, id, leaf.as_deref())?;
+            let (_, raw_entries, branches) = load_suffix_and_branches(&txn, id, leaf.as_deref(), &[])?;
             txn.commit()?;
             (summary, model_json, disabled_json, raw_entries, branches)
         };
         let model: ModelSelection = serde_json::from_str(&model_json)?;
         let disabled: Vec<String> = serde_json::from_str(&disabled_json)?;
-        let mut entries = Vec::with_capacity(raw_entries.len());
-        for raw in raw_entries {
-            entries.push(serde_json::from_str(&raw)?);
-        }
+        let entries = decode_entries(raw_entries)?;
         let data = self.data(summary, entries, model, disabled, branches);
         Ok(SessionManager::new(self.clone(), data))
     }
@@ -630,7 +627,7 @@ fn resolve_active_chain(txn: &Transaction<'_>, id: &str, leaf: &str) -> Result<A
     let mut meta_stmt = txn.prepare_cached(
         "SELECT seq, id, parent_id, edit_origin_id FROM entries WHERE session_id = ?1 ORDER BY seq",
     )?;
-    let meta_rows: Vec<(i64, String, Option<String>, Option<String>)> = meta_stmt
+    let mut meta_rows: Vec<(i64, String, Option<String>, Option<String>)> = meta_stmt
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
 
@@ -666,18 +663,13 @@ fn resolve_active_chain(txn: &Transaction<'_>, id: &str, leaf: &str) -> Result<A
     let mut branches = HashMap::new();
     if !edits_by_origin.is_empty() {
         for &idx in &active_indices {
-            let (active_seq, ref active_id, _, ref edit_origin) = meta_rows[idx];
+            let (_, ref active_id, _, ref edit_origin) = meta_rows[idx];
             let origin_id = edit_origin.as_deref().unwrap_or(active_id.as_str());
             let Some(mut family) = edits_by_origin.remove(origin_id) else {
                 continue;
             };
-            let origin_seq = if origin_id == active_id {
-                Some(active_seq)
-            } else {
-                by_id.get(origin_id).map(|&oi| meta_rows[oi].0)
-            };
-            if let Some(origin_seq) = origin_seq {
-                family.push((origin_seq, origin_id));
+            if let Some(&origin) = by_id.get(origin_id) {
+                family.push((meta_rows[origin].0, origin_id));
             }
             family.sort_unstable_by_key(|(seq, _)| *seq);
             let sibling_entry_ids: Vec<String> =
@@ -692,77 +684,57 @@ fn resolve_active_chain(txn: &Transaction<'_>, id: &str, leaf: &str) -> Result<A
     }
     let active_chain = active_indices
         .into_iter()
-        .map(|idx| (meta_rows[idx].0, meta_rows[idx].1.clone()))
+        .map(|idx| (meta_rows[idx].0, std::mem::take(&mut meta_rows[idx].1)))
         .collect();
     Ok((active_chain, branches))
 }
 
-fn load_payloads_for_seqs(txn: &Transaction<'_>, id: &str, seqs: &[i64]) -> Result<Vec<String>> {
-    if seqs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(seqs.len());
-    if seqs.len() <= 32 {
-        let mut by_seq = txn.prepare_cached("SELECT payload_json FROM entries WHERE seq = ?1")?;
-        for &seq in seqs {
-            out.push(by_seq.query_row([seq], |r| r.get::<_, String>(0))?);
-        }
-        return Ok(out);
-    }
-    let seq_set: std::collections::HashSet<i64> = seqs.iter().copied().collect();
-    let mut pay_stmt =
-        txn.prepare_cached("SELECT seq, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq")?;
-    let mut rows = pay_stmt.query([id])?;
-    while let Some(row) = rows.next()? {
-        if seq_set.contains(&row.get::<_, i64>(0)?) {
-            out.push(row.get::<_, String>(1)?);
-        }
-    }
-    Ok(out)
-}
-
-fn load_raw_entries_and_branches(
-    txn: &Transaction<'_>,
-    id: &str,
-    leaf: Option<&str>,
-) -> Result<(Vec<String>, HashMap<String, BranchInfo>)> {
-    let Some(leaf) = leaf else {
-        return Ok((Vec::new(), HashMap::new()));
-    };
-    let (active_chain, branches) = resolve_active_chain(txn, id, leaf)?;
-    let seqs: Vec<i64> = active_chain.iter().map(|(seq, _)| *seq).collect();
-    let raw_entries = load_payloads_for_seqs(txn, id, &seqs)?;
-    Ok((raw_entries, branches))
+pub(super) fn decode_entries(raw: Vec<String>) -> Result<Vec<SessionEntry>> {
+    raw.into_iter()
+        .map(|json| serde_json::from_str(&json).map_err(SessionError::from))
+        .collect()
 }
 
 pub(super) fn load_suffix_and_branches(
     txn: &Transaction<'_>,
     id: &str,
-    leaf: &str,
-    existing_ids: &HashMap<&str, usize>,
+    leaf: Option<&str>,
+    existing: &[SessionEntry],
 ) -> Result<(usize, Vec<String>, HashMap<String, BranchInfo>)> {
-    let (active_chain, branches) = resolve_active_chain(txn, id, leaf)?;
-    let mut shared_prefix = 0usize;
-    for (pos, (_, entry_id)) in active_chain.iter().enumerate() {
-        if existing_ids.get(entry_id.as_str()).copied() == Some(pos) {
-            shared_prefix = pos + 1;
-        } else {
-            break;
+    let Some(leaf) = leaf else {
+        return Ok((0, Vec::new(), HashMap::new()));
+    };
+    let (chain, branches) = resolve_active_chain(txn, id, leaf)?;
+    let shared = chain.iter().zip(existing).take_while(|((_, id), entry)| id == entry.id()).count();
+    let suffix = &chain[shared..];
+    if suffix.is_empty() {
+        return Ok((shared, Vec::new(), branches));
+    }
+    let mut payloads = Vec::with_capacity(suffix.len());
+    if suffix.len() <= 32 {
+        let mut by_seq = txn.prepare_cached("SELECT payload_json FROM entries WHERE seq = ?1")?;
+        for (seq, _) in suffix {
+            payloads.push(by_seq.query_row([seq], |row| row.get(0))?);
+        }
+    } else {
+        let seqs: std::collections::HashSet<i64> = suffix.iter().map(|(seq, _)| *seq).collect();
+        let mut stmt =
+            txn.prepare_cached("SELECT seq, payload_json FROM entries WHERE session_id = ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            if seqs.contains(&row.get::<_, i64>(0)?) {
+                payloads.push(row.get(1)?);
+            }
         }
     }
-    let suffix_seqs: Vec<i64> = active_chain[shared_prefix..].iter().map(|(seq, _)| *seq).collect();
-    let suffix_raw = load_payloads_for_seqs(txn, id, &suffix_seqs)?;
-    Ok((shared_prefix, suffix_raw, branches))
+    Ok((shared, payloads, branches))
 }
 
 pub(super) fn branch_info(
     txn: &Transaction<'_>,
     id: &str,
-    leaf: Option<&str>,
+    leaf: &str,
 ) -> Result<HashMap<String, BranchInfo>> {
-    let Some(leaf) = leaf else {
-        return Ok(HashMap::new());
-    };
     let (_, branches) = resolve_active_chain(txn, id, leaf)?;
     Ok(branches)
 }
