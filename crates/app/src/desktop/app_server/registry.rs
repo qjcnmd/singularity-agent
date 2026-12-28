@@ -8,7 +8,7 @@ use std::{
 
 use agent::agent::UserInput;
 use app_core::WorkspaceKey;
-use protocol::{RpcError, SessionStartParams};
+use protocol::{ModelSelection, RpcError};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -460,7 +460,8 @@ impl RegistryActor {
     pub(super) fn start(
         &mut self,
         root: String,
-        params: SessionStartParams,
+        selection: ModelSelection,
+        disabled_modules: Vec<String>,
         input: UserInput,
         reply: Reply<StartedSession>,
     ) {
@@ -484,12 +485,7 @@ impl RegistryActor {
                     let workspace = app.workspace(&root)?;
                     let manager = app
                         .store
-                        .create(
-                            Path::new(&workspace.root),
-                            thread_id,
-                            params.selection,
-                            params.disabled_modules,
-                        )
+                        .create(Path::new(&workspace.root), thread_id, selection, disabled_modules)
                         .map_err(storage_error)?;
                     Ok(Conversation::new(manager, &app))
                 })

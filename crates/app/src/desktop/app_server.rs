@@ -33,6 +33,14 @@ pub struct AppServer {
     shutdown: CancellationToken,
 }
 
+impl AppServices {
+    fn user_input(&self, message: protocol::MessageInput, root: &str) -> Result<UserInput, RpcError> {
+        let protocol::MessageInput { text, images, files, annotations } = message;
+        UserInput::from_uploads(text, images, files, annotations, Path::new(root), &self.home)
+            .map_err(RpcError::new)
+    }
+}
+
 impl AppServer {
     pub(crate) fn new(services: AppServices) -> Self {
         let services = Arc::new(services);
@@ -249,25 +257,26 @@ impl AppServer {
 
     pub async fn start_session(
         &self,
-        mut params: protocol::SessionStartParams,
+        params: protocol::SessionStartParams,
     ) -> Result<protocol::SessionStartResult, RpcError> {
         let app = Arc::clone(&self.services);
-        let (root, params, input) = blocking(move || {
-            let workspace = app.workspace(&params.workspace_root)?;
-            let input = UserInput::from_uploads(
-                std::mem::take(&mut params.input.text),
-                std::mem::take(&mut params.input.images),
-                std::mem::take(&mut params.input.files),
-                std::mem::take(&mut params.input.annotations),
-                Path::new(&workspace.root),
-                &app.home,
-            )
-            .map_err(RpcError::new)?;
-            Ok::<_, RpcError>((workspace.root, params, input))
+        let protocol::SessionStartParams {
+            workspace_root,
+            selection,
+            input,
+            disabled_modules,
+        } = params;
+        let (root, input) = blocking(move || {
+            let root = app.workspace(&workspace_root)?.root;
+            let input = app.user_input(input, &root)?;
+            Ok::<_, RpcError>((root, input))
         })
         .await?;
-        let (_session, started) =
-            self.request(move |actor, reply| actor.start(root, params, input, reply)).await?;
+        let (_session, started) = self
+            .request(move |actor, reply| {
+                actor.start(root, selection, disabled_modules, input, reply);
+            })
+            .await?;
         started.await.map_err(|_| stopping())?.map_err(conversation_error)
     }
 

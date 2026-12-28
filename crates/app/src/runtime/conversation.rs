@@ -185,18 +185,8 @@ impl Conversation {
             .map_err(|error| SessionError::InvalidSession(error.to_string()))?
     }
 
-    pub(crate) async fn pending_image_data(&self, image_id: &str) -> Option<String> {
-        let image = self.resources.handles.steering_inbox.pending_image(image_id)?;
-        Some(
-            tokio::task::spawn_blocking(move || image.data_url())
-                .await
-                .expect("pending image encoding completes while the runtime is running"),
-        )
-    }
-
-    pub(crate) fn pending_image_bytes(&self, image_id: &str) -> Option<Arc<[u8]>> {
-        let image = self.resources.handles.steering_inbox.pending_image(image_id)?;
-        Some(Arc::clone(image.bytes()))
+    pub(crate) fn pending_image(&self, image_id: &str) -> Option<agent::image::InputImage> {
+        self.resources.handles.steering_inbox.pending_image(image_id)
     }
 
     pub(crate) async fn answer_question(
