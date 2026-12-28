@@ -44,8 +44,8 @@ fn capsule_pill(key: &str, label: &str) -> El {
         .center_y()
 }
 
-pub(crate) const POPOVER_ROW_HEIGHT: f32 = 25.0;
-pub(crate) fn popover_row(key: &str, label: &str, locked: bool) -> El {
+const POPOVER_ROW_HEIGHT: f32 = 25.0;
+fn popover_row(key: &str, label: &str, locked: bool) -> El {
     row()
         .key(key)
         .w_full()
@@ -61,14 +61,7 @@ pub(crate) fn popover_row(key: &str, label: &str, locked: bool) -> El {
         .center_y()
 }
 
-pub(crate) fn module_switch(
-    item: El,
-    label: &str,
-    on: bool,
-    locked: bool,
-    color: Color,
-    tokens: &ThemeTokens,
-) -> El {
+fn module_switch(item: El, label: &str, on: bool, locked: bool, color: Color, tokens: &ThemeTokens) -> El {
     let toggle = switch(on, tokens).shrink_by(0.0);
     item.child(
         lbl(label, 12.0, 400.0, 17.0, color)

@@ -604,7 +604,6 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             sky,
             tokens,
             &app.model_picker,
-            None,
             reduced_motion,
             |s: &mut DesktopApp| &mut s.model_picker,
             dispatch::handle_model_picker,

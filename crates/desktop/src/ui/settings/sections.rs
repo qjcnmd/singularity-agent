@@ -193,11 +193,6 @@ pub fn settings_modal_view<S: 'static>(
             rune::Curve::tween(crate::ui::motion::DUR_MENU as f32, rune::Easing::EASE_IN),
         );
 
-    if let Some(menu) =
-        super::subagents::picker(store, tokens, ui, viewport_size, on_action.clone(), on_ui.clone())
-    {
-        overlay = overlay.child(menu);
-    }
     let sub_p = ui.sub_dialog_enter.progress();
     if let Some(ref mf) = ui.model_editor {
         let proto = ui.provider_editor.as_ref().map_or(ProviderApiProtocol::Messages, |p| p.protocol);
@@ -502,7 +497,16 @@ fn segmented_row<S: 'static, T: Copy + PartialEq + 'static>(
     tokens: &ThemeTokens,
     on_pick: impl Fn(&mut S, T) + Clone + 'static,
 ) -> El {
-    let mut group = row().px(2.0).py(2.0).radius(9.0).fill(tokens.surface_muted).gap(2.0);
+    settings_row(label, segmented(options, current, tokens, on_pick), tokens)
+}
+
+pub(super) fn segmented<S: 'static, T: Copy + PartialEq + 'static>(
+    options: &[(T, &str)],
+    current: T,
+    tokens: &ThemeTokens,
+    on_pick: impl Fn(&mut S, T) + Clone + 'static,
+) -> El {
+    let mut group = row().flex_wrap().px(2.0).py(2.0).radius(9.0).fill(tokens.surface_muted).gap(2.0);
     for &(val, t) in options {
         let active = val == current;
         let cb = on_pick.clone();
@@ -540,7 +544,7 @@ fn segmented_row<S: 'static, T: Copy + PartialEq + 'static>(
             pill
         });
     }
-    settings_row(label, group, tokens)
+    group
 }
 
 fn stepper_btn<S: 'static>(

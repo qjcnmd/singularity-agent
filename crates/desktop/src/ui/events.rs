@@ -199,21 +199,10 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
     app.last_clock = Some(clock_sec);
 
     let mut animating = false;
-    let subagent_picker = app.store.ui.settings_modal_open
-        && app.settings.expanded_subagent == Some(protocol::SubagentField::Model);
-    if subagent_picker || app.model_picker.is_visible() {
+    if app.model_picker.is_visible() {
+        let sel = app.store.model_selection();
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
-        let (picker, sel) = if subagent_picker {
-            let draft = app
-                .store
-                .ui
-                .subagent_draft
-                .as_ref()
-                .or_else(|| app.store.backend.subagent_options.as_ref().map(|o| &o.settings));
-            (&mut app.settings.subagent_model, draft.and_then(super::settings::subagent_selection))
-        } else {
-            (&mut app.model_picker, app.store.model_selection())
-        };
+        let picker = &mut app.model_picker;
         let catalog = app.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
         let cur = crate::state::models::selected_model(catalog, sel.as_ref());
         let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
@@ -224,7 +213,8 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
             tx.scroll_center_in_instant(model_picker::LIST_KEY, key);
         }
         let is_max = cur.as_ref().is_some_and(|c| {
-            let variants = model_picker::picker_variants(Some(c), subagent_picker);
+            let variants =
+                crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
             let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
             if picker.open {
                 picker.effort.sync_target(variants.len(), selected_idx, rm);
@@ -400,9 +390,6 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
         if app.image_lightbox.is_some() {
             app.close_lightbox();
-            return true;
-        }
-        if app.settings.expanded_subagent.take().is_some() {
             return true;
         }
         if app.settings.protocol_picker_open {
