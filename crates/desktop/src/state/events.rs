@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use protocol::{HistoryItem, SessionReadResult, StreamEvent};
+use protocol::{HistoryItem, ModelCatalogResult, RpcError, SessionReadResult, StreamEvent};
 
 use crate::bridge::{Bridge, BridgeEvent};
-use crate::state::copy::READ_MODELS_ERROR_MESSAGE;
+use crate::state::copy::{READ_MODELS_ERROR_MESSAGE, display_error};
 use crate::state::execution::SessionContext;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{accept_model_catalog, accept_session_start};
@@ -54,24 +54,14 @@ impl AppStore {
                 true
             }
             BridgeEvent::SessionStarted { selection_request, result } => {
-                let pending = PendingAction::SubmitSession(None);
-                let origin = pending.origin();
-                self.finish_pending(&pending);
-                match result {
-                    Ok(started) => {
-                        let new_id = started.summary.thread_id.clone();
-                        accept_session_start(&mut self.backend.sync, started);
-                        self.pending.in_flight_submits.remove(&origin);
-                        if selection_request == self.pending.selection_request
-                            && let Some(b) = bridge
-                        {
-                            self.backend.prefs.background_open = true;
-                            self.select_session(&new_id, b);
-                        }
-                    }
-                    Err(err) => {
-                        self.restore_failed_submit(&origin);
-                        self.push_toast(err.message);
+                if let Some(started) = self.finish_submission(super::NEW_TASK_DRAFT, result) {
+                    let new_id = started.summary.thread_id.clone();
+                    accept_session_start(&mut self.backend.sync, started);
+                    if selection_request == self.pending.selection_request
+                        && let Some(b) = bridge
+                    {
+                        self.backend.prefs.background_open = true;
+                        self.select_session(&new_id, b);
                     }
                 }
                 true
@@ -114,67 +104,34 @@ impl AppStore {
                 false
             }
             BridgeEvent::SessionSubmitted { session_id, result } => {
-                let pending = PendingAction::SubmitSession(session_id);
-                let origin = pending.origin();
-                self.finish_pending(&pending);
-                match result {
-                    Ok(()) => {
-                        self.pending.in_flight_submits.remove(&origin);
-                    }
-                    Err(err) => {
-                        self.restore_failed_submit(&origin);
-                        self.push_toast(err.message);
-                    }
-                }
+                self.finish_submission(session_id.as_deref().unwrap_or(super::NEW_TASK_DRAFT), result);
                 true
             }
             BridgeEvent::SessionRenamed { session_id, result } => {
-                self.finish_pending_origin(&PendingAction::RenameSession(session_id));
-                if let Err(err) = result {
-                    self.push_toast(err.message);
-                }
-                true
+                self.finish_with_toast(&PendingAction::RenameSession(session_id), result)
             }
             BridgeEvent::SessionDeleted { session_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::DeleteSession(session_id.clone()));
-                match result {
-                    Ok(()) => {
-                        self.backend.prefs.viewport_anchors.remove(&session_id);
-                        self.ui.question_drafts.remove(&session_id);
-                        self.pending.in_flight_submits.remove(&super::origin_session(Some(&session_id)));
-                        self.ui.drafts.remove(&session_id);
-                        if let Some(b) = bridge {
-                            self.save_prefs_now(b);
-                        }
+                let action = PendingAction::DeleteSession(session_id.clone());
+                if self.finish_inline(action, result).is_some() {
+                    self.discard_session_data(&session_id);
+                    if let Some(b) = bridge {
+                        self.save_prefs_now(b);
                     }
-                    Err(err) => self.report_error(err.message, origin),
                 }
                 true
             }
             BridgeEvent::QuestionAnswered { session_id, item_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::AnswerQuestion {
-                    session_id: session_id.clone(),
-                    item_id,
-                });
-                match result {
-                    Ok(()) => self.retain_question_draft(&session_id, None),
-                    Err(err) => self.report_error(err.message, origin),
+                let action = PendingAction::AnswerQuestion { session_id: session_id.clone(), item_id };
+                if self.finish_inline(action, result).is_some() {
+                    self.retain_question_draft(&session_id, None);
                 }
                 true
             }
             BridgeEvent::SessionAborted { session_id, result } => {
-                self.finish_pending(&PendingAction::AbortSession(session_id));
-                if let Err(err) = result {
-                    self.push_toast(err.message);
-                }
-                true
+                self.finish_with_toast(&PendingAction::AbortSession(session_id), result)
             }
             BridgeEvent::SessionCompacted { session_id, result } => {
-                self.finish_pending(&PendingAction::CompactSession(session_id));
-                if let Err(err) = result {
-                    self.push_toast(err.message);
-                }
-                true
+                self.finish_with_toast(&PendingAction::CompactSession(session_id), result)
             }
             BridgeEvent::SessionSettingsUpdated { session_id, selection, result } => {
                 self.finish_pending(&PendingAction::UpdateSessionSettings(session_id));
@@ -198,52 +155,31 @@ impl AppStore {
                 true
             }
             BridgeEvent::WorkspaceRemoved { root, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::RemoveWorkspace(root.clone()));
                 let key = workspace_key(&root);
-                match result {
-                    Ok(()) => {
-                        let mut removed_ids: Vec<String> = self
-                            .backend
-                            .sync
-                            .bootstrap
-                            .as_ref()
-                            .and_then(|b| b.sessions_by_workspace.get(&key))
-                            .map(|list| list.iter().map(|s| s.thread_id.clone()).collect())
-                            .unwrap_or_default();
-                        if let Some(snap) = self.ui.recently_removed_ws_sessions.remove(&key) {
-                            for id in snap {
-                                if !removed_ids.contains(&id) {
-                                    removed_ids.push(id);
-                                }
-                            }
-                        }
-                        self.backend.workspace_changes.remove_workspace(&root);
-                        self.backend.skills.invalidate(Some(&root));
-                        self.backend.file_tabs.close_workspace_changes(&root);
-                        self.backend.open_documents.retain(|(ws, _), _| ws != &key);
-                        self.pending.failed_file_tabs.retain(|(ws, _), _| ws != &key);
-                        self.backend.context_preview.remove(&key);
-                        self.pending.context_preview_errors.remove(&key);
-                        self.pending.context_preview_req_seq.remove(&key);
-                        self.backend.changes_version_by_ws.remove(&key);
-                        for id in &removed_ids {
-                            self.backend.prefs.viewport_anchors.remove(id);
-                            self.ui.question_drafts.remove(id);
-                            self.ui.drafts.remove(id);
-                            self.pending.in_flight_submits.remove(&super::origin_session(Some(id)));
-                        }
-                        self.backend
-                            .prefs
-                            .sidebar_view
-                            .collapsed
-                            .retain(|id| id != &key && workspace_key(id) != key);
-                        if let Some(b) = bridge {
-                            self.save_prefs_now(b);
-                        }
+                let saved_ids = self.ui.recently_removed_ws_sessions.remove(&key).unwrap_or_default();
+                if self.finish_inline(PendingAction::RemoveWorkspace(root.clone()), result).is_some() {
+                    let mut removed_ids: BTreeSet<String> = saved_ids.into_iter().collect();
+                    removed_ids
+                        .extend(self.sessions_for_workspace(&root).iter().map(|s| s.thread_id.clone()));
+                    self.backend.workspace_changes.remove_workspace(&root);
+                    self.backend.skills.invalidate(Some(&root));
+                    self.backend.file_tabs.close_workspace_changes(&root);
+                    self.backend.open_documents.retain(|(ws, _), _| ws != &key);
+                    self.pending.failed_file_tabs.retain(|(ws, _), _| ws != &key);
+                    self.backend.context_preview.remove(&key);
+                    self.pending.context_preview_errors.remove(&key);
+                    self.pending.context_preview_req_seq.remove(&key);
+                    self.backend.changes_version_by_ws.remove(&key);
+                    for id in &removed_ids {
+                        self.discard_session_data(id);
                     }
-                    Err(err) => {
-                        self.ui.recently_removed_ws_sessions.remove(&key);
-                        self.report_error(err.message, origin);
+                    self.backend
+                        .prefs
+                        .sidebar_view
+                        .collapsed
+                        .retain(|id| id != &key && workspace_key(id) != key);
+                    if let Some(b) = bridge {
+                        self.save_prefs_now(b);
                     }
                 }
                 true
@@ -275,25 +211,19 @@ impl AppStore {
             }
             BridgeEvent::SessionRewound { session_id, message_id, edit_seq, result } => {
                 self.finish_pending(&PendingAction::RewindSession(session_id.clone()));
-                match result {
+                let error = match result {
                     Ok(read) => {
                         self.apply_rewound_session(read, now, bridge);
-                        self.pending.rewind_completions.push(RewindCompletion {
-                            session_id,
-                            message_id,
-                            edit_seq,
-                            error: None,
-                        });
+                        None
                     }
-                    Err(err) => {
-                        self.pending.rewind_completions.push(RewindCompletion {
-                            session_id,
-                            message_id,
-                            edit_seq,
-                            error: Some(err.message),
-                        });
-                    }
-                }
+                    Err(err) => Some(err.message),
+                };
+                self.pending.rewind_completions.push(RewindCompletion {
+                    session_id,
+                    message_id,
+                    edit_seq,
+                    error,
+                });
                 true
             }
             BridgeEvent::SubagentRead { seq, result } => {
@@ -335,19 +265,11 @@ impl AppStore {
                 true
             }
             BridgeEvent::SubagentStopped { session_id, agent_id, result } => {
-                let origin =
-                    self.finish_pending_origin(&PendingAction::StopSubagent { session_id, agent_id });
-                if let Err(err) = result {
-                    self.report_error(err.message, origin);
-                }
+                self.finish_inline(PendingAction::StopSubagent { session_id, agent_id }, result);
                 true
             }
             BridgeEvent::BackgroundTaskStopped { session_id, task_id, result } => {
-                let origin =
-                    self.finish_pending_origin(&PendingAction::StopBackgroundTask { session_id, task_id });
-                if let Err(err) = result {
-                    self.report_error(err.message, origin);
-                }
+                self.finish_inline(PendingAction::StopBackgroundTask { session_id, task_id }, result);
                 true
             }
             BridgeEvent::ContextPreviewLoaded { workspace_root, seq, result } => {
@@ -380,49 +302,27 @@ impl AppStore {
                 }
                 true
             }
-            BridgeEvent::ProviderSaved { provider_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::SaveProvider(provider_id.clone()));
-                match result {
-                    Ok(catalog) => {
-                        accept_model_catalog(&mut self.backend.sync, catalog);
-                        self.pending
-                            .settings_completions
-                            .push(SettingsCompletion::ProviderSaved(provider_id));
-                    }
-                    Err(err) => self.report_error(err.message, origin),
-                }
-                true
-            }
-            BridgeEvent::ProviderRemoved { provider_id, result } => {
-                let origin = self.finish_pending_origin(&PendingAction::RemoveProvider(provider_id.clone()));
-                match result {
-                    Ok(catalog) => {
-                        accept_model_catalog(&mut self.backend.sync, catalog);
-                        self.pending
-                            .settings_completions
-                            .push(SettingsCompletion::ProviderRemoved(provider_id));
-                    }
-                    Err(err) => self.report_error(err.message, origin),
-                }
-                true
-            }
+            BridgeEvent::ProviderSaved { provider_id, result } => self.finish_model_change(
+                PendingAction::SaveProvider(provider_id.clone()),
+                SettingsCompletion::ProviderSaved(provider_id),
+                result,
+            ),
+            BridgeEvent::ProviderRemoved { provider_id, result } => self.finish_model_change(
+                PendingAction::RemoveProvider(provider_id.clone()),
+                SettingsCompletion::ProviderRemoved(provider_id),
+                result,
+            ),
             BridgeEvent::WebSearchSaved { seq, result } => {
                 let Some((_, key_hash)) =
                     self.pending.web_search_saving.take_if(|(pending_seq, _)| *pending_seq == seq)
                 else {
                     return false;
                 };
-                let origin = self.finish_pending_origin(&PendingAction::SaveWebSearch);
-                match result {
-                    Ok(catalog) => {
-                        accept_model_catalog(&mut self.backend.sync, catalog);
-                        self.pending
-                            .settings_completions
-                            .push(SettingsCompletion::WebSearchSaved { key_hash });
-                    }
-                    Err(err) => self.report_error(err.message, origin),
-                }
-                true
+                self.finish_model_change(
+                    PendingAction::SaveWebSearch,
+                    SettingsCompletion::WebSearchSaved { key_hash },
+                    result,
+                )
             }
             BridgeEvent::SubagentSettings { seq, result } => {
                 if self.pending.subagent_settings_seq != Some(seq) {
@@ -463,19 +363,14 @@ impl AppStore {
             }
             BridgeEvent::McpSaved { workspace_root, server_id, result } => {
                 self.finish_pending(&PendingAction::SaveMcp(server_id.clone()));
-                match result {
+                let error = match result {
                     Ok(servers) => {
                         self.backend.mcp_servers.insert(workspace_root.map(|r| workspace_key(&r)), servers);
-                        self.pending
-                            .settings_completions
-                            .push(SettingsCompletion::McpSaved { server_id, error: None });
+                        None
                     }
-                    Err(err) => {
-                        self.pending
-                            .settings_completions
-                            .push(SettingsCompletion::McpSaved { server_id, error: Some(err.message) });
-                    }
-                }
+                    Err(err) => Some(err.message),
+                };
+                self.pending.settings_completions.push(SettingsCompletion::McpSaved { server_id, error });
                 true
             }
             BridgeEvent::McpReconnected { workspace_root, server_id, result } => {
@@ -674,12 +569,59 @@ impl AppStore {
         });
     }
 
-    pub(super) fn restore_failed_submit(&mut self, origin: &str) {
-        if let Some((key, draft)) = self.pending.in_flight_submits.remove(origin)
-            && !self.ui.drafts.get(&key).has_content()
-        {
-            self.ui.drafts.edit(&key, |current| *current = draft);
+    fn discard_session_data(&mut self, session_id: &str) {
+        self.backend.prefs.viewport_anchors.remove(session_id);
+        self.ui.question_drafts.remove(session_id);
+        self.pending.in_flight_submits.remove(session_id);
+        self.ui.drafts.remove(session_id);
+    }
+
+    fn finish_submission<T>(&mut self, key: &str, result: Result<T, RpcError>) -> Option<T> {
+        let submitted = self.pending.in_flight_submits.remove(key);
+        match result {
+            Ok(value) => Some(value),
+            Err(err) => {
+                if let Some(draft) = submitted
+                    && !self.ui.drafts.get(key).has_content()
+                {
+                    self.ui.drafts.edit(key, |current| *current = draft);
+                }
+                self.push_toast(err.message);
+                None
+            }
         }
+    }
+
+    fn finish_with_toast(&mut self, action: &PendingAction, result: Result<(), RpcError>) -> bool {
+        self.finish_pending(action);
+        if let Err(err) = result {
+            self.push_toast(err.message);
+        }
+        true
+    }
+
+    fn finish_inline<T>(&mut self, action: PendingAction, result: Result<T, RpcError>) -> Option<T> {
+        self.finish_pending(&action);
+        match result {
+            Ok(value) => Some(value),
+            Err(err) => {
+                self.pending.action_errors.insert(action, display_error(err.message));
+                None
+            }
+        }
+    }
+
+    fn finish_model_change(
+        &mut self,
+        action: PendingAction,
+        completion: SettingsCompletion,
+        result: Result<ModelCatalogResult, RpcError>,
+    ) -> bool {
+        if let Some(catalog) = self.finish_inline(action, result) {
+            accept_model_catalog(&mut self.backend.sync, catalog);
+            self.pending.settings_completions.push(completion);
+        }
+        true
     }
 
     pub(super) fn retain_question_draft(&mut self, session_id: &str, item_id: Option<&str>) {

@@ -38,7 +38,7 @@ pub(super) fn section<S: 'static>(
             };
             let entry = agent_row(agent, store, store.is_pending(&stop), time, tokens, action.clone());
             rows = rows.child(entry);
-            if let Some(err) = store.pending.action_errors.get(&stop.origin()) {
+            if let Some(err) = store.pending.action_errors.get(&stop) {
                 rows = rows.child(paragraph(err, tokens.danger_ink));
             }
         }

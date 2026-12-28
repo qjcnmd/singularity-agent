@@ -15,10 +15,10 @@ use protocol::{
 };
 use rune::{Color, Cursor, El, TextEdit, col, el};
 
+use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
 use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
-use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
 use super::motion::{DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, clamp_dt, fast_anim, next_expiry_delay};
@@ -372,7 +372,6 @@ pub struct SettingsUi {
     pub mcp_expanded_id: Option<String>,
     pub mcp_editor: Option<McpFormState>,
     pub mcp_confirm_remove: Option<McpServerInput>,
-    pub mcp_busy: bool,
     pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
     pub skill_search: TextEdit,
@@ -409,7 +408,6 @@ impl Default for SettingsUi {
             mcp_expanded_id: None,
             mcp_editor: None,
             mcp_confirm_remove: None,
-            mcp_busy: false,
             mcp_error: None,
             mcp_poll_next_at: None,
             skill_search: TextEdit::new(""),
@@ -474,11 +472,6 @@ impl SettingsUi {
     }
 
     pub fn sync_from_store(&mut self, store: &AppStore) {
-        self.mcp_busy = store
-            .pending
-            .pending_actions
-            .iter()
-            .any(|action| matches!(action, PendingAction::SaveMcp(_) | PendingAction::RemoveMcp(_)));
         let cur_fs = store.backend.prefs.message_font_size;
         if (self.last_synced_font_size - cur_fs).abs() > 1e-3 {
             self.last_synced_font_size = cur_fs;
@@ -686,15 +679,4 @@ pub(crate) fn danger_button<S: 'static>(
         Some(color_mix_srgb(tokens.danger, Color::BLACK, 0.14)),
         on_press,
     )
-}
-pub(crate) fn provider_is_busy(store: &AppStore, provider_id: &str) -> bool {
-    store.is_pending(&PendingAction::SaveProvider(provider_id.trim().to_owned()))
-}
-pub(super) fn has_pending_model_mutation(store: &AppStore) -> bool {
-    store.pending.pending_actions.iter().any(|action| {
-        matches!(
-            action,
-            PendingAction::SaveProvider(_) | PendingAction::RemoveProvider(_) | PendingAction::SaveWebSearch
-        )
-    })
 }

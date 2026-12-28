@@ -5,7 +5,7 @@ use rune::TextEdit;
 use crate::state::prefs::clamp_sidebar_width;
 use crate::state::workspace::workspace_key;
 
-use super::{DeleteDialogState, DesktopApp, RemoveWorkspaceDialogState};
+use super::{DesktopApp, RemovalDialog, RemovalTarget};
 
 use super::{
     HeaderAction, SettingsSection, SidebarAction, SidebarContextMenu, ensure_data_loaded,
@@ -57,10 +57,9 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             let key = workspace_key(&root);
             if let Some(ws) = app.store.workspaces().iter().find(|w| workspace_key(&w.root) == key).cloned() {
                 app.dialog_enter.restart();
-                app.remove_workspace_dialog = Some(RemoveWorkspaceDialogState {
-                    workspace: ws,
-                    pending: false,
-                    error: None,
+                app.removal_dialog = Some(RemovalDialog {
+                    target: RemovalTarget::Workspace(ws),
+                    submitted: false,
                 });
             }
         }
@@ -117,11 +116,9 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
         }
         SidebarAction::DeleteSession { session_id, title } => {
             app.dialog_enter.restart();
-            app.delete_dialog = Some(DeleteDialogState {
-                session_id,
-                title,
-                pending: false,
-                error: None,
+            app.removal_dialog = Some(RemovalDialog {
+                target: RemovalTarget::Session { session_id, title },
+                submitted: false,
             });
         }
         SidebarAction::ToggleCollapse => {
@@ -181,44 +178,20 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
     }
 }
 
-pub fn submit_delete_session(app: &mut DesktopApp) {
-    let Some(dialog) = app.delete_dialog.as_mut() else {
+pub(in crate::ui) fn submit_removal(app: &mut DesktopApp) {
+    let (Some(dialog), Some(bridge)) = (app.removal_dialog.as_mut(), app.bridge.as_ref()) else {
         return;
     };
-    if dialog.pending {
+    if !app.store.begin_pending(dialog.target.action()) {
         return;
     }
-    let session_id = dialog.session_id.clone();
-    if let Some(bridge) = app.bridge.as_ref()
-        && app.store.begin_pending(crate::state::PendingAction::DeleteSession(session_id.clone()))
-    {
-        let Some(dialog) = app.delete_dialog.as_mut() else {
-            return;
-        };
-        dialog.pending = true;
-        dialog.error = None;
-        bridge.delete_session(session_id);
-    }
-}
-
-pub fn submit_remove_workspace(app: &mut DesktopApp) {
-    let Some(dialog) = app.remove_workspace_dialog.as_mut() else {
-        return;
-    };
-    if dialog.pending {
-        return;
-    }
-    let root = dialog.workspace.root.clone();
-    if let Some(bridge) = app.bridge.as_ref()
-        && app.store.begin_pending(crate::state::PendingAction::RemoveWorkspace(root.clone()))
-    {
-        let Some(dialog) = app.remove_workspace_dialog.as_mut() else {
-            return;
-        };
-        dialog.pending = true;
-        dialog.error = None;
-        app.store.record_workspace_removal(&root);
-        bridge.remove_workspace(root);
+    dialog.submitted = true;
+    match &dialog.target {
+        RemovalTarget::Session { session_id, .. } => bridge.delete_session(session_id.clone()),
+        RemovalTarget::Workspace(ws) => {
+            app.store.record_workspace_removal(&ws.root);
+            bridge.remove_workspace(ws.root.clone());
+        }
     }
 }
 

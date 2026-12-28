@@ -299,6 +299,19 @@ fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
     assert_eq!(aborted, 1, "abort must deduplicate while in flight");
     assert_eq!(answered, 1, "answer_question must deduplicate while in flight");
     assert!(!h.app.store.is_aborting_session(Some(&sid)));
+    let answer = PendingAction::AnswerQuestion {
+        session_id: sid.clone(),
+        item_id: "q-1".into(),
+    };
+    assert!(h.app.store.pending.action_errors.contains_key(&answer));
+    assert!(
+        h.app
+            .store
+            .begin_pending(PendingAction::StopBackgroundTask { session_id: sid, task_id: "q-1".into() })
+    );
+    assert!(h.app.store.pending.action_errors.contains_key(&answer));
+    assert!(h.app.store.begin_pending(answer.clone()));
+    assert!(!h.app.store.pending.action_errors.contains_key(&answer));
 }
 
 #[test]

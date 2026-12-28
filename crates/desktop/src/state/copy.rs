@@ -60,6 +60,15 @@ pub const COMPACTION_UNCHANGED: &str = "当前内容不足，无需压缩";
 pub const SESSION_READY_LABEL: &str = "就绪";
 pub const SESSION_FAILED_LABEL: &str = "执行失败";
 pub const UNKNOWN_ERROR_MESSAGE: &str = "发生了未知错误。";
+
+pub(super) fn display_error(message: String) -> String {
+    if message.is_empty() {
+        UNKNOWN_ERROR_MESSAGE.to_owned()
+    } else {
+        message
+    }
+}
+
 pub const READ_MODELS_ERROR_MESSAGE: &str = "读取模型配置失败。";
 pub const SELECT_WORKSPACE_FIRST: &str = "请先选择项目";
 pub const BOOTSTRAP_FAILED: &str = "项目读取失败";

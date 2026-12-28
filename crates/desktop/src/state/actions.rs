@@ -1,13 +1,13 @@
 use std::time::Instant;
 
 use protocol::{
-    MessageAnnotation, MessageInput, ModelSelection, SessionRewindParams, SessionStartParams,
-    SessionTextParams, UserQuestionAnswer,
+    MessageInput, ModelSelection, SessionRewindParams, SessionStartParams, SessionTextParams,
+    UserQuestionAnswer,
 };
 
 use crate::bridge::Bridge;
 use crate::state::annotations::{DraftAnnotation, active_message_annotations};
-use crate::state::copy::{SELECT_MODEL_FIRST, UNKNOWN_ERROR_MESSAGE};
+use crate::state::copy::{SELECT_MODEL_FIRST, display_error};
 use crate::state::drafts::Draft;
 use crate::state::prefs::{
     AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
@@ -98,58 +98,41 @@ impl AppStore {
         if !self.submission_state().can_submit {
             return false;
         }
-        let (Some(workspace_root), Some(key)) =
-            (self.backend.prefs.selected_workspace_root.clone(), self.draft_key().map(str::to_owned))
-        else {
-            return false;
-        };
-        let session_id = self.backend.prefs.selected_session_id.clone();
-        let selection = self.model_selection();
-        let pending = PendingAction::SubmitSession(session_id.clone());
-        let origin = pending.origin();
-        if !self.begin_pending(pending.clone()) {
-            return false;
-        }
         self.set_viewport_anchor(ViewportAnchor::Following, now);
-        let draft = self.ui.drafts.remove(&key).expect("submittable draft");
-        self.pending.in_flight_submits.insert(origin.clone(), (key, draft.clone()));
-        match session_id {
-            None => {
-                let Some(selection) = selection else {
-                    self.finish_pending(&pending);
-                    self.restore_failed_submit(&origin);
-                    self.push_toast(SELECT_MODEL_FIRST);
-                    return false;
-                };
-                bridge.start_session(
-                    SessionStartParams {
-                        workspace_root,
-                        selection,
-                        input: MessageInput {
-                            text: draft.text,
-                            images: draft.images,
-                            files: draft.files,
-                            annotations: active_message_annotations(&draft.annotations),
-                        },
-                        disabled_modules: self.backend.prefs.disabled_modules.clone(),
-                    },
-                    self.pending.selection_request,
-                );
-            }
-            Some(id) => {
-                let annotations: Vec<MessageAnnotation> = active_message_annotations(&draft.annotations);
-                bridge.submit_session(SessionTextParams {
-                    session_id: id,
-                    message: MessageInput {
-                        text: draft.text,
-                        images: draft.images,
-                        files: draft.files,
-                        annotations,
-                    },
-                });
-            }
+        if let Some(session_id) = self.backend.prefs.selected_session_id.clone() {
+            let message = self.take_submission(&session_id);
+            bridge.submit_session(SessionTextParams { session_id, message });
+        } else {
+            let Some(selection) = self.model_selection() else {
+                self.push_toast(SELECT_MODEL_FIRST);
+                return false;
+            };
+            let Some(workspace_root) = self.backend.prefs.selected_workspace_root.clone() else {
+                return false;
+            };
+            bridge.start_session(
+                SessionStartParams {
+                    workspace_root,
+                    selection,
+                    input: self.take_submission(super::NEW_TASK_DRAFT),
+                    disabled_modules: self.backend.prefs.disabled_modules.clone(),
+                },
+                self.pending.selection_request,
+            );
         }
         true
+    }
+
+    fn take_submission(&mut self, key: &str) -> MessageInput {
+        let draft = self.ui.drafts.remove(key).expect("submittable draft");
+        let message = MessageInput {
+            text: draft.text.clone(),
+            images: draft.images.clone(),
+            files: draft.files.clone(),
+            annotations: active_message_annotations(&draft.annotations),
+        };
+        self.pending.in_flight_submits.insert(key.to_owned(), draft);
+        message
     }
 
     pub(crate) fn edit_draft(&mut self, f: impl FnOnce(&mut Draft)) {
@@ -387,29 +370,16 @@ impl AppStore {
     }
 
     pub fn push_toast(&mut self, message: impl Into<String>) {
-        let msg = message.into();
-        let display = if msg.is_empty() {
-            UNKNOWN_ERROR_MESSAGE.to_owned()
-        } else {
-            msg
-        };
         let id = self.ui.next_toast_id;
         self.ui.next_toast_id += 1;
-        self.ui.toasts.push(ToastMessage { id, message: display });
+        self.ui.toasts.push(ToastMessage {
+            id,
+            message: display_error(message.into()),
+        });
     }
 
     pub fn dismiss_toast(&mut self, id: u64) {
         self.ui.toasts.retain(|t| t.id != id);
-    }
-
-    pub fn report_error(&mut self, message: impl Into<String>, origin: String) {
-        let msg = message.into();
-        let display = if msg.is_empty() {
-            UNKNOWN_ERROR_MESSAGE.to_owned()
-        } else {
-            msg
-        };
-        self.pending.action_errors.insert(origin, display);
     }
 
     fn next_rpc_seq(&mut self) -> u64 {

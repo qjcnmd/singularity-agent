@@ -21,9 +21,7 @@ use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{LiveSessionState, accept_session_read};
 use crate::state::todo_view::{TodoProgress, todo_progress, todo_summary};
 use crate::state::workspace::workspace_key;
-use crate::state::{
-    AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity, timeline,
-};
+use crate::state::{AppStore, LoadStatus, TimelineItem, build_timeline, summarize_activity, timeline};
 
 pub(crate) const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
 pub(crate) const TEST_SESSION_ID: &str = "test-session-1";
@@ -613,11 +611,8 @@ fn failed_submit_restores_only_the_originating_draft() {
 
     let draft_a = Draft { text: "msg A".into(), ..Draft::default() };
     let draft_b = Draft { text: "msg B".into(), ..Draft::default() };
-    let origin_a = origin_session(Some("s-a"));
-    let origin_b = origin_session(Some("s-b"));
-
-    store.pending.in_flight_submits.insert(origin_a, ("s-a".into(), draft_a));
-    store.pending.in_flight_submits.insert(origin_b.clone(), ("s-b".into(), draft_b));
+    store.pending.in_flight_submits.insert("s-a".into(), draft_a);
+    store.pending.in_flight_submits.insert("s-b".into(), draft_b);
 
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
@@ -627,7 +622,7 @@ fn failed_submit_restores_only_the_originating_draft() {
         None,
         now,
     );
-    assert!(store.pending.in_flight_submits.contains_key(&origin_b));
+    assert!(store.pending.in_flight_submits.contains_key("s-b"));
 
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
@@ -647,18 +642,15 @@ fn failed_submit_restores_only_the_originating_draft() {
     seed_test_store(&mut app.store);
     app.last_draft_key = app.store.draft_key().map(str::to_owned);
     app.composer.input = rune::TextEdit::new("");
-    let origin_cur = origin_session(app.store.active_session_id());
     let key_cur = app.store.draft_key().unwrap().to_owned();
     app.store.pending.in_flight_submits.insert(
-        origin_cur,
-        (
-            key_cur,
-            Draft {
-                text: "restored prompt".into(),
-                ..Draft::default()
-            },
-        ),
+        key_cur.clone(),
+        Draft {
+            text: "restored prompt".into(),
+            ..Draft::default()
+        },
     );
+    assert_eq!(app.store.submission_state().blocked_reason, Some(super::copy::SUBMITTING_LABEL));
     app.store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
             session_id: app.store.active_session_id().map(str::to_owned),
@@ -669,6 +661,25 @@ fn failed_submit_restores_only_the_originating_draft() {
     );
     crate::ui::dispatch::sync_after_state_change(&mut app);
     assert_eq!(app.composer.input.text, "restored prompt");
+
+    app.store.pending.in_flight_submits.insert(
+        key_cur.clone(),
+        Draft {
+            text: "older prompt".into(),
+            ..Draft::default()
+        },
+    );
+    app.store.set_draft_text("newer prompt".into());
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionSubmitted {
+            session_id: Some(key_cur),
+            result: Err(RpcError::new("late error")),
+        },
+        None,
+        now,
+    );
+    assert_eq!(app.store.input_draft().text, "newer prompt");
+    assert!(app.store.pending.in_flight_submits.is_empty());
 }
 
 #[test]

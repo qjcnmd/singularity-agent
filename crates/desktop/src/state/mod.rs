@@ -45,12 +45,10 @@ use workspace::workspace_key;
 use store_parts::{BackendMirror, PendingRequests, UiViewState};
 
 pub use annotations::AnnotationJumpTarget;
-pub use pending::{
-    DecodedImageEvent, ORIGIN_WEB_SEARCH, PendingAction, RewindCompletion, SettingsCompletion,
-    origin_control, origin_remove_provider, origin_save_provider, origin_session,
-};
+pub use pending::{DecodedImageEvent, PendingAction, RewindCompletion, SettingsCompletion};
 pub use timeline::{TimelineItem, TimelineRow, build_timeline, summarize_activity, tool_display};
 
+const NEW_TASK_DRAFT: &str = "new-task";
 const MAX_REMOVED_WS_SNAPSHOTS: usize = 16;
 
 static LOCAL_UTC_OFFSET: OnceLock<time::UtcOffset> = OnceLock::new();
@@ -240,7 +238,7 @@ impl AppStore {
             .prefs
             .selected_session_id
             .as_deref()
-            .or_else(|| self.backend.prefs.selected_workspace_root.as_ref().map(|_| "new-task"))
+            .or_else(|| self.backend.prefs.selected_workspace_root.as_ref().map(|_| NEW_TASK_DRAFT))
     }
 
     pub fn input_draft(&self) -> &Draft {
@@ -283,8 +281,6 @@ impl AppStore {
         let phase =
             selected_session_phase(&self.backend.sync, self.backend.prefs.selected_session_id.as_deref());
         let active = matches!(phase, SessionPhase::Running | SessionPhase::Compacting);
-        let submit_pending =
-            self.is_pending(&PendingAction::SubmitSession(self.active_session_id().map(str::to_owned)));
         let aborting = self.is_aborting_session(self.active_session_id());
 
         let blocked_reason = if self.backend.prefs.selected_workspace_root.is_none() {
@@ -307,7 +303,7 @@ impl AppStore {
             Some(STOPPING_LABEL)
         } else if self.backend.sync.session.as_ref().is_some_and(|s| s.runtime.pending_question.is_some()) {
             Some(ANSWER_QUESTION_FIRST)
-        } else if submit_pending {
+        } else if self.draft_key().is_some_and(|key| self.pending.in_flight_submits.contains_key(key)) {
             Some(SUBMITTING_LABEL)
         } else if !active && !self.model_available() {
             Some(SELECT_MODEL_FIRST)
@@ -617,19 +613,16 @@ impl AppStore {
 
     #[must_use]
     pub(crate) fn begin_pending(&mut self, action: PendingAction) -> bool {
-        self.pending.begin_action(action)
+        self.pending.action_errors.remove(&action);
+        self.pending.pending_actions.insert(action)
     }
 
     pub(super) fn finish_pending(&mut self, action: &PendingAction) {
-        self.pending.finish_action(action);
-    }
-
-    pub(super) fn finish_pending_origin(&mut self, action: &PendingAction) -> String {
-        self.pending.finish_action_origin(action)
+        self.pending.pending_actions.remove(action);
     }
 
     pub fn is_pending(&self, action: &PendingAction) -> bool {
-        self.pending.is_pending(action)
+        self.pending.pending_actions.contains(action)
     }
 
     pub fn is_aborting_session(&self, session_id: Option<&str>) -> bool {

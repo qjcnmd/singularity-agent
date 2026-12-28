@@ -9,14 +9,14 @@ use crate::model_icons::{MODEL_ICONS, find_model_icon, render_model_icon};
 use crate::state::models::{
     provider_protocol_label, provider_supports_thinking_toggle, reasoning_options_for,
 };
-use crate::state::{AppStore, origin_save_provider};
+use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_MD, RADIUS_PILL, RADIUS_SM, ThemeTokens};
 use crate::ui::CachedTheme;
 use crate::ui::primitives::{close_button, dialog_body_max_h, dialog_footer, icon_button};
 
 use super::{
     ModelFormState, ProviderFormState, SettingsAction, SettingsUi, field_col, format_model_summary, hline,
-    lbl, primary_button, provider_is_busy, secondary_button, settings_card, text_btn,
+    lbl, primary_button, secondary_button, settings_card, text_btn,
 };
 
 use super::widgets::{
@@ -34,12 +34,7 @@ pub(crate) fn models_section_view<S: 'static>(
     let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && providers.is_empty());
-    let busy = store.pending.pending_actions.iter().any(|action| {
-        matches!(
-            action,
-            crate::state::PendingAction::SaveProvider(_) | crate::state::PendingAction::RemoveProvider(_)
-        )
-    });
+    let busy = store.pending.provider_pending();
     let mut rows = Vec::new();
     for p in providers {
         let expanded = ui
@@ -189,8 +184,9 @@ pub(super) fn provider_editor_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
-    let busy = provider_is_busy(store, form.active_id());
-    let save_err = store.pending.action_errors.get(&origin_save_provider(form.active_id()));
+    let action = PendingAction::SaveProvider(form.active_id().trim().to_owned());
+    let busy = store.is_pending(&action);
+    let save_err = store.pending.action_errors.get(&action);
     let (l_id, l_url, l_name, l_key) = (on_ui.clone(), on_ui.clone(), on_ui.clone(), on_ui);
     let mut box_el = col().w_full().px(18.0).pt(4.0).pb(18.0).gap(12.0);
     if form.is_new {

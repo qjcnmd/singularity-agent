@@ -401,10 +401,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.settings.protocol_picker_open = false;
             return true;
         }
-        if app.sidebar.rename.take().is_some()
-            || app.delete_dialog.take().is_some()
-            || app.remove_workspace_dialog.take().is_some()
-        {
+        if app.sidebar.rename.take().is_some() || app.removal_dialog.take().is_some() {
             return true;
         }
         if app.diagram_viewer.open {

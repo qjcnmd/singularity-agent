@@ -101,9 +101,14 @@ pub(crate) fn mcp_section_view<S: 'static>(
                             .py(12.0)
                             .gap(10.0)
                             .child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere())
-                            .child(secondary_button("重试连接", ui.mcp_busy, tokens, move |s| {
-                                ract(s, SettingsAction::ReconnectMcp(rid.clone()));
-                            })),
+                            .child(secondary_button(
+                                "重试连接",
+                                store.pending.mcp_pending(),
+                                tokens,
+                                move |s| {
+                                    ract(s, SettingsAction::ReconnectMcp(rid.clone()));
+                                },
+                            )),
                     ),
                 )
             }

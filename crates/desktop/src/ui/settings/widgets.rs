@@ -7,7 +7,7 @@ use crate::state::models::{PROVIDER_PROTOCOL_LIST, provider_protocol_label};
 use crate::theme::{RADIUS_MD, RADIUS_MODAL, ThemeTokens, apply_shadows};
 use crate::ui::primitives::{close_button, dialog_footer, dialog_overlay, rotating_chevron, up_down_chevron};
 
-use super::{SettingsAction, danger_button, field_col, lbl, primary_button, secondary_button};
+use super::{SettingsAction, danger_button, field_col, lbl, secondary_button};
 
 pub(crate) fn page_frame(title: &'static str, action: Option<El>, body: El, tokens: &ThemeTokens) -> El {
     let mut header = row()
@@ -182,7 +182,6 @@ pub fn confirm_dialog_view<S: 'static>(
     title: &str,
     message: &str,
     confirm_label: &'static str,
-    danger: bool,
     pending: bool,
     error: Option<&str>,
     enter_progress: f32,
@@ -201,11 +200,7 @@ pub fn confirm_dialog_view<S: 'static>(
     if let Some(err) = error {
         body = body.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
-    let confirm_btn = if danger {
-        danger_button(confirm_label, pending, tokens, on_confirm)
-    } else {
-        primary_button(confirm_label, pending, tokens, on_confirm)
-    };
+    let confirm_btn = danger_button(confirm_label, pending, tokens, on_confirm);
     let cancel_btn = el()
         .role("button")
         .label("取消")

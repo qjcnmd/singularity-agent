@@ -37,6 +37,7 @@ impl BackendMirror {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct UiViewState {
     pub(crate) drafts: DraftStore,
     pub(crate) question_drafts: BTreeMap<String, QuestionDraft>,
@@ -62,34 +63,20 @@ pub(crate) struct UiViewState {
 impl UiViewState {
     pub(crate) fn new(system_dark: bool, viewport_width: f32) -> Self {
         Self {
-            drafts: DraftStore::default(),
-            question_drafts: BTreeMap::new(),
-            unread_sessions: BTreeSet::new(),
-            settings_modal_open: false,
-            subagent_draft: None,
-            decoded_image_queue: Vec::new(),
-            reload_image_queue: Vec::new(),
-            toasts: Vec::new(),
             next_toast_id: 1,
-            cached_timeline: Vec::new(),
-            timeline_summary: OnceLock::new(),
-            timeline_revision: 0,
-            timeline_changed_from: 0,
-            pending_delta: None,
-            prefs_debouncer: PrefsDebouncer::default(),
             viewport_width,
             system_dark,
-            focus_seq: 0,
-            recently_removed_ws_sessions: BTreeMap::new(),
+            ..Self::default()
         }
     }
 }
 
+#[derive(Default)]
 pub(crate) struct PendingRequests {
     pub(crate) bootstrap_load: LoadStatus,
     pub(crate) session_load: LoadStatus,
     pub(crate) pending_actions: BTreeSet<PendingAction>,
-    pub(crate) action_errors: BTreeMap<String, String>,
+    pub(crate) action_errors: BTreeMap<PendingAction, String>,
     pub(crate) settings_completions: Vec<SettingsCompletion>,
     pub(crate) rewind_completions: Vec<RewindCompletion>,
     pub(crate) subagent_settings_seq: Option<u64>,
@@ -106,7 +93,7 @@ pub(crate) struct PendingRequests {
     pub(crate) instructions_save_seq: Option<u64>,
     pub(crate) selection_request: u64,
     pub(crate) latest_read_id: Option<u64>,
-    pub(crate) in_flight_submits: BTreeMap<String, (String, Draft)>,
+    pub(crate) in_flight_submits: BTreeMap<String, Draft>,
     pub(crate) rpc_seq: u64,
     pub(crate) resyncing: bool,
 }
@@ -115,71 +102,29 @@ impl PendingRequests {
     pub(crate) fn new() -> Self {
         Self {
             bootstrap_load: LoadStatus::Loading,
-            session_load: LoadStatus::Idle,
-            pending_actions: BTreeSet::new(),
-            action_errors: BTreeMap::new(),
-            settings_completions: Vec::new(),
-            rewind_completions: Vec::new(),
-            subagent_settings_seq: None,
-            subagent_settings_error: None,
-            discovered_models_result: None,
-            failed_file_tabs: BTreeMap::new(),
-            context_preview_errors: BTreeMap::new(),
-            skills_errors: BTreeMap::new(),
-            instructions_errors: BTreeMap::new(),
-            context_preview_req_seq: BTreeMap::new(),
-            discover_models_req_seq: 0,
-            instructions_save_req_seq: BTreeMap::new(),
-            web_search_saving: None,
-            instructions_save_seq: None,
-            selection_request: 0,
-            latest_read_id: None,
-            in_flight_submits: BTreeMap::new(),
-            rpc_seq: 0,
-            resyncing: false,
+            ..Self::default()
         }
     }
 
-    #[must_use]
-    pub(crate) fn begin_action(&mut self, action: PendingAction) -> bool {
-        if self.pending_actions.contains(&action) {
-            return false;
-        }
-        let origin = action.origin();
-        self.pending_actions.insert(action);
-        self.action_errors.remove(&origin);
-        true
+    pub(crate) fn provider_pending(&self) -> bool {
+        self.pending_actions
+            .iter()
+            .any(|action| matches!(action, PendingAction::SaveProvider(_) | PendingAction::RemoveProvider(_)))
     }
 
-    pub(crate) fn finish_action(&mut self, action: &PendingAction) {
-        self.pending_actions.remove(action);
-    }
-
-    pub(crate) fn finish_action_origin(&mut self, action: &PendingAction) -> String {
-        let origin = action.origin();
-        self.finish_action(action);
-        origin
-    }
-
-    #[must_use]
-    pub(crate) fn is_pending(&self, action: &PendingAction) -> bool {
-        self.pending_actions.contains(action)
+    pub(crate) fn mcp_pending(&self) -> bool {
+        self.pending_actions
+            .iter()
+            .any(|action| matches!(action, PendingAction::SaveMcp(_) | PendingAction::RemoveMcp(_)))
     }
 
     #[must_use]
     pub(crate) fn has_pending_settings_save(&self) -> bool {
-        let action_pending = self.pending_actions.iter().any(|action| {
-            matches!(
-                action,
-                PendingAction::SaveProvider(_)
-                    | PendingAction::RemoveProvider(_)
-                    | PendingAction::SaveWebSearch
-                    | PendingAction::SaveMcp(_)
-                    | PendingAction::RemoveMcp(_)
-                    | PendingAction::SaveInstructions(_)
-            )
-        });
-        action_pending
+        self.provider_pending()
+            || self.mcp_pending()
+            || self.pending_actions.iter().any(|action| {
+                matches!(action, PendingAction::SaveWebSearch | PendingAction::SaveInstructions(_))
+            })
             || !self.settings_completions.is_empty()
             || self.web_search_saving.is_some()
             || self.instructions_save_seq.is_some()

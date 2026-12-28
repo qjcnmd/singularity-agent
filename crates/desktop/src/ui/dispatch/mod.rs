@@ -29,9 +29,7 @@ use super::model_picker::ModelPickerAction;
 use super::right_rail::RightRailAction;
 use super::settings::{McpTransportKind, SettingsAction, SettingsSection};
 use super::sidebar::{SidebarAction, SidebarContextMenu};
-use super::{
-    DeleteDialogState, DesktopApp, ImageLightboxState, RemoveWorkspaceDialogState, image_content_hash,
-};
+use super::{DesktopApp, ImageLightboxState, RemovalDialog, RemovalTarget, image_content_hash};
 
 pub use images::ImageCacheUi;
 use images::{ensure_images_loaded, sync_active_draft_thumbnails, sync_decoded_images};
@@ -43,33 +41,8 @@ pub(crate) use composer::{rect_close, sync_picker_effort};
 pub use panels::{handle_file_panel, handle_right_rail};
 pub(crate) use panels::{open_subagent_tab, sync_right_rail_open};
 pub use settings::handle_settings;
-pub use sidebar::{handle_header, handle_sidebar, submit_delete_session, submit_remove_workspace};
-
-fn sync_dialog<T>(
-    slot: &mut Option<T>,
-    store: &crate::state::AppStore,
-    action: impl FnOnce(&T) -> crate::state::PendingAction,
-    pending: impl Fn(&mut T) -> &mut bool,
-    error: impl Fn(&mut T) -> &mut Option<String>,
-) {
-    let Some(dlg) = slot.as_mut() else {
-        return;
-    };
-    if !*pending(dlg) {
-        return;
-    }
-    let pending_action = action(dlg);
-    if store.is_pending(&pending_action) {
-        return;
-    }
-    *pending(dlg) = false;
-    let orig = pending_action.origin();
-    if let Some(err) = store.pending.action_errors.get(&orig) {
-        *error(dlg) = Some(err.clone());
-    } else {
-        *slot = None;
-    }
-}
+pub(super) use sidebar::submit_removal;
+pub use sidebar::{handle_header, handle_sidebar};
 
 fn search_row<'a>(rows: &'a [TimelineRow], entry_id: &str, query: &str) -> Option<(&'a str, bool)> {
     // The search index combines text blocks. History gives each block its own row.
@@ -209,20 +182,14 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     {
         app.right_rail.compact_confirming = false;
     }
-    sync_dialog(
-        &mut app.delete_dialog,
-        &app.store,
-        |d| crate::state::PendingAction::DeleteSession(d.session_id.clone()),
-        |d| &mut d.pending,
-        |d| &mut d.error,
-    );
-    sync_dialog(
-        &mut app.remove_workspace_dialog,
-        &app.store,
-        |d| crate::state::PendingAction::RemoveWorkspace(d.workspace.root.clone()),
-        |d| &mut d.pending,
-        |d| &mut d.error,
-    );
+    if let Some(dialog) = app.removal_dialog.as_ref()
+        && dialog.submitted
+    {
+        let action = dialog.target.action();
+        if !app.store.is_pending(&action) && !app.store.pending.action_errors.contains_key(&action) {
+            app.removal_dialog = None;
+        }
+    }
 
     let open_docs = &app.store.backend.open_documents;
     let failed_docs = &app.store.pending.failed_file_tabs;
