@@ -166,7 +166,7 @@ impl SessionStore {
             model,
             disabled_modules,
             branches,
-            token_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            token_cache: Mutex::default(),
         }
     }
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Mutex;
 
 use app_core::now_iso;
 use model::Message;
@@ -40,8 +40,8 @@ pub struct SessionData {
     pub(super) model: ModelSelection,
     pub(super) disabled_modules: Vec<String>,
     pub(super) branches: HashMap<String, BranchInfo>,
-    /// Per-entry exact token estimates `(with_thinking, without_thinking)` keyed by immutable entry ID.
-    pub(super) token_cache: Arc<RwLock<HashMap<String, (u64, u64)>>>,
+    /// Cleared placeholders depend on their tool call. Only original entries have immutable estimates.
+    pub(super) token_cache: Mutex<HashMap<String, super::context::TokenEstimate>>,
 }
 
 impl SessionData {

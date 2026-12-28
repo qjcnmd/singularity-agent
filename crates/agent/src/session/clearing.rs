@@ -1,12 +1,11 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 
 use model::{ContentBlock, Message, ModelToolCall};
 use protocol::BuiltinToolName;
 
 use super::context::{
-    ActiveTranscript, PairedEntry, context_token_estimate_with_dir, entry_token_estimate_for,
-    iter_paired_entries, message_token_estimate_for,
+    ActiveTranscript, PairedEntry, context_token_estimate_with_dir, iter_paired_entries,
+    message_token_estimate_for, message_with_captions_tokens,
 };
 use super::format::{LedgerRecord, MessageDisplay, Result as SessionResult, SessionEntry};
 use super::ledger::{ProviderAttemptStatus, RequestPurpose};
@@ -87,7 +86,7 @@ fn format_cleared_size(bytes: usize) -> String {
     }
 }
 
-pub(super) fn content_text_len(message: &Message) -> usize {
+fn content_text_len(message: &Message) -> usize {
     let mut len = 0usize;
     for block in message.content() {
         if let ContentBlock::Text { text, .. } = block
@@ -100,21 +99,6 @@ pub(super) fn content_text_len(message: &Message) -> usize {
         }
     }
     len
-}
-
-pub(super) fn first_or_joined_text(message: &Message) -> Cow<'_, str> {
-    let mut single: Option<&str> = None;
-    for block in message.content() {
-        if let ContentBlock::Text { text, .. } = block
-            && !text.is_empty()
-        {
-            if single.is_some() {
-                return Cow::Owned(message.content_text());
-            }
-            single = Some(text.as_str());
-        }
-    }
-    Cow::Borrowed(single.unwrap_or(""))
 }
 
 fn compact_preview(raw: &str, max_chars: usize) -> String {
@@ -274,16 +258,12 @@ pub(super) fn cleared_entry_message(
 ) -> Option<Message> {
     match message {
         Message::ToolResult { tool_call_id, is_error, .. } => {
-            let text = first_or_joined_text(message);
-            let injected = message
-                .content()
-                .iter()
-                .find_map(super::format::injected_skill)
-                .map(|(name, path)| (name.to_owned(), path.map(str::to_owned)));
-            let placeholder = if let Some((name, path)) = injected {
-                cleared_skill_placeholder(&name, path.as_deref())
+            let placeholder = if let Some((name, path)) =
+                message.content().iter().find_map(super::format::injected_skill)
+            {
+                cleared_skill_placeholder(name, path)
             } else {
-                cleared_tool_placeholder(call, display, text.len(), *is_error)
+                cleared_tool_placeholder(call, display, content_text_len(message), *is_error)
             };
             Some(Message::ToolResult {
                 content: vec![ContentBlock::text(placeholder)],
@@ -305,12 +285,9 @@ pub(super) fn cleared_entry_message(
         Message::User { content } if user_injected_skill_bytes(message) > 0 => {
             let rewritten = content
                 .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { .. } => match super::format::injected_skill(block) {
-                        Some((name, path)) => ContentBlock::text(cleared_skill_placeholder(name, path)),
-                        None => block.clone(),
-                    },
-                    _ => block.clone(),
+                .map(|block| match super::format::injected_skill(block) {
+                    Some((name, path)) => ContentBlock::text(cleared_skill_placeholder(name, path)),
+                    None => block.clone(),
                 })
                 .collect();
             Some(Message::User { content: rewritten })
@@ -459,7 +436,6 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
             .collect();
     candidates.sort_by_key(|(_, _, _, weight)| std::cmp::Reverse(*weight));
 
-    let empty_cleared = HashSet::new();
     let mut selected = Vec::new();
     let mut reached_target = false;
     for (entry, message, call, _) in candidates {
@@ -469,8 +445,7 @@ pub(crate) fn select_overflow_tail_clearable_entry_ids(
             _ => None,
         };
         if let Some(cleared_msg) = cleared_entry_message(message, display, call) {
-            let before =
-                entry_token_estimate_for(entry, call, &image_directory, Some(identity), &empty_cleared);
+            let before = message_with_captions_tokens(message, &image_directory, Some(identity));
             let after = message_token_estimate_for(&cleared_msg, Some(identity));
             let delta = i128::from(after) - i128::from(before);
             current_tokens = u64::try_from((i128::from(current_tokens) + delta).max(0)).unwrap_or(u64::MAX);
