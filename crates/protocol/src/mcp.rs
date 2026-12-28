@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+};
 
 /// Placeholder returned over RPC for every configured secret value.
 ///
@@ -126,8 +129,12 @@ fn query_has_placeholder(query: &str) -> bool {
         .any(|pair| pair.split_once('=').is_some_and(|(_, value)| query_value_is_placeholder(value)))
 }
 
-fn query_raw_values(query: &str) -> BTreeMap<&str, &str> {
-    query.split('&').filter_map(|pair| pair.split_once('=')).collect()
+fn query_raw_values(query: &str) -> BTreeMap<&str, VecDeque<&str>> {
+    let mut values = BTreeMap::new();
+    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        values.entry(key).or_insert_with(VecDeque::new).push_back(value);
+    }
+    values
 }
 
 /// Restores stored userinfo/query values when `incoming` still carries RPC placeholders.
@@ -149,17 +156,18 @@ pub fn restore_redacted_url_credentials(stored: &str, incoming: &str) -> Option<
         restored.replace_range(start..start + at, stored_userinfo);
     }
     if let Some((start, end)) = query_bounds(&restored) {
-        let stored_query = url_query(stored).map(query_raw_values).unwrap_or_default();
+        let mut stored_query = url_query(stored).map(query_raw_values).unwrap_or_default();
         let query = restored.get(start..end).unwrap_or("").to_owned();
         let mut rebuilt = Vec::new();
         for pair in query.split('&') {
-            match pair.split_once('=') {
-                Some((key, value)) if query_value_is_placeholder(value) => {
-                    let previous = stored_query.get(key)?;
-                    rebuilt.push(format!("{key}={previous}"));
+            if let Some((key, value)) = pair.split_once('=') {
+                let previous = stored_query.get_mut(key).and_then(VecDeque::pop_front);
+                if query_value_is_placeholder(value) {
+                    rebuilt.push(format!("{key}={}", previous?));
+                    continue;
                 }
-                _ => rebuilt.push(pair.to_owned()),
             }
+            rebuilt.push(pair.to_owned());
         }
         restored.replace_range(start..end, &rebuilt.join("&"));
     }

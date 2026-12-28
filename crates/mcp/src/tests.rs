@@ -594,7 +594,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         "mcpServers": {
             "remote": {
                 "type": "http",
-                "url": "https://alice:topsecret@mcp.example.com/rpc?api_key=querysecret",
+                "url": "https://alice:topsecret@mcp.example.com/rpc?scope=read&api_key=querysecret&scope=write",
                 "headers": {
                     "Authorization": "Bearer bearer-secret",
                     "X-Trace": "trace-value"
@@ -667,7 +667,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
             .expect("parse disk");
     assert_eq!(
         disk.pointer("/mcpServers/remote/url").and_then(serde_json::Value::as_str),
-        Some("https://alice:topsecret@mcp.example.com:443/v2?api_key=querysecret")
+        Some("https://alice:topsecret@mcp.example.com:443/v2?scope=read&api_key=querysecret&scope=write")
     );
     assert_eq!(
         disk.pointer("/mcpServers/remote/headers/Authorization")
