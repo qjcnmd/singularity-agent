@@ -175,6 +175,10 @@ async fn shutdown_waits_for_auxiliary_workers_to_finish() {
     let actor_task = tokio::spawn(actor.run(mailbox_rx));
     started_rx.await.expect("auxiliary worker started");
 
+    let (quiesce_tx, quiesce_rx) = oneshot::channel();
+    mailbox
+        .send(Command::Domain(SessionCommand::Shutdown { exit: false, reply: Some(quiesce_tx) }))
+        .expect("request quiesce");
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     mailbox
         .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
@@ -188,6 +192,7 @@ async fn shutdown_waits_for_auxiliary_workers_to_finish() {
         .expect("shutdown completes once auxiliary worker drains")
         .expect("shutdown reply");
     assert!(reply.is_ok(), "shutdown failed: {reply:?}");
+    assert_eq!(quiesce_rx.await.expect("quiesce reply"), reply);
     tokio::time::timeout(std::time::Duration::from_secs(2), actor_task)
         .await
         .expect("actor exits")

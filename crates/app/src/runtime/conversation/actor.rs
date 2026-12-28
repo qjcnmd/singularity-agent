@@ -26,9 +26,8 @@ pub(super) struct ConversationResources {
 
 pub(super) enum LifecyclePhase {
     Active,
-    Quiescing(ShutdownState),
+    ShuttingDown(ShutdownState),
     Quiesced,
-    Exiting(ShutdownState),
 }
 
 impl LifecyclePhase {
@@ -37,18 +36,18 @@ impl LifecyclePhase {
     }
 
     pub(super) fn is_shutting_down(&self) -> bool {
-        matches!(self, Self::Quiescing(_) | Self::Exiting(_))
+        matches!(self, Self::ShuttingDown(_))
     }
 
-    fn shutdown_state_mut(&mut self) -> Option<&mut ShutdownState> {
-        match self {
-            Self::Quiescing(state) | Self::Exiting(state) => Some(state),
-            Self::Active | Self::Quiesced => None,
+    fn finish_background(&mut self, result: Result<(), String>) {
+        if let Self::ShuttingDown(state) = self {
+            state.background = BackgroundShutdown::Finished(result);
         }
     }
 }
 
 pub(super) struct ShutdownState {
+    exit: bool,
     background: BackgroundShutdown,
     replies: Vec<oneshot::Sender<Result<(), String>>>,
 }
@@ -428,10 +427,7 @@ impl SessionActor {
                 );
             }
             Some(WorkerKind::BackgroundShutdown) => {
-                if let Some(state) = self.lifecycle.shutdown_state_mut() {
-                    state.background =
-                        BackgroundShutdown::Finished(Err(format!("后台任务清理异常中断：{error}")));
-                }
+                self.lifecycle.finish_background(Err(format!("后台任务清理异常中断：{error}")));
             }
             Some(WorkerKind::Auxiliary) | None => {}
         }
@@ -603,31 +599,23 @@ impl SessionActor {
         {
             self.interrupt_for_shutdown();
         }
-        let (was_exiting, mut state) = match std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced)
-        {
-            LifecyclePhase::Exiting(state) => (true, state),
-            LifecyclePhase::Quiescing(state) => (false, state),
-            LifecyclePhase::Active | LifecyclePhase::Quiesced => (
-                false,
-                ShutdownState {
-                    background: BackgroundShutdown::Pending,
-                    replies: Vec::new(),
-                },
-            ),
-        };
-        state.replies.extend(reply);
-        self.lifecycle = if exit || was_exiting {
-            LifecyclePhase::Exiting(state)
+        if let LifecyclePhase::ShuttingDown(state) = &mut self.lifecycle {
+            state.exit |= exit;
+            state.replies.extend(reply);
         } else {
-            LifecyclePhase::Quiescing(state)
-        };
+            self.lifecycle = LifecyclePhase::ShuttingDown(ShutdownState {
+                exit,
+                background: BackgroundShutdown::Pending,
+                replies: reply.into_iter().collect(),
+            });
+        }
     }
 
     fn advance_shutdown(&mut self) -> bool {
         if self.state.turn.is_some() || self.writing || self.has_auxiliary_workers() {
             return false;
         }
-        let Some(state) = self.lifecycle.shutdown_state_mut() else {
+        let LifecyclePhase::ShuttingDown(state) = &mut self.lifecycle else {
             return false;
         };
         match &state.background {
@@ -643,33 +631,24 @@ impl SessionActor {
                         (children, parent) => children.and(parent),
                     };
                     let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
-                        if let Some(state) = actor.lifecycle.shutdown_state_mut() {
-                            state.background = BackgroundShutdown::Finished(result);
-                        }
+                        actor.lifecycle.finish_background(result);
                     })));
                 });
                 false
             }
             BackgroundShutdown::Waiting => false,
-            BackgroundShutdown::Finished(_) => {
-                let phase = std::mem::replace(&mut self.lifecycle, LifecyclePhase::Quiesced);
-                let (exit, state) = match phase {
-                    LifecyclePhase::Exiting(state) => (true, state),
-                    LifecyclePhase::Quiescing(state) => (false, state),
-                    LifecyclePhase::Active | LifecyclePhase::Quiesced => {
-                        unreachable!("shutdown state already checked")
-                    }
-                };
-                let BackgroundShutdown::Finished(result) = state.background else {
-                    unreachable!("background shutdown already finished")
-                };
+            BackgroundShutdown::Finished(result) => {
+                let exit = state.exit;
+                let replies = std::mem::take(&mut state.replies);
+                let result = result.clone();
+                self.lifecycle = LifecyclePhase::Quiesced;
                 if let Err(message) = &result {
                     self.background_error(message.clone());
                 }
                 if exit {
                     self.resources.handles.prefix_cache.invalidate();
                 }
-                for reply in state.replies {
+                for reply in replies {
                     let _ = reply.send(result.clone());
                 }
                 exit
