@@ -379,6 +379,15 @@ async fn ensure_prefix_reloads_when_invalidated_mid_load_and_only_emits_fresh_co
     assert!(Arc::ptr_eq(&loaded, &cached));
     assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ContextLoaded { .. })).count(), 1);
 
+    let mut ctx = RequestContext::new(ctx.provider, ctx.config, ctx.handles);
+    events.clear();
+    let next = ctx.ensure_prefix(&mut |event| events.push(event), &cancel).await.expect("next turn");
+    assert!(Arc::ptr_eq(&loaded, &next));
+    assert!(matches!(
+        events.as_slice(),
+        [AgentEvent::ContextLoaded { generation: 1, context }] if !context.is_empty()
+    ));
+
     ctx.handles.models.remove_provider("local").expect("remove selected provider");
     assert!(matches!(
         ctx.ensure_prefix(&mut |_| {}, &cancel).await,

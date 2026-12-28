@@ -58,6 +58,21 @@ pub(super) const MCP_PREFIX: &str = "mcp:";
 
 const SUMMARY_MAX_CHARS: usize = 120;
 
+impl AgentConfig {
+    fn module_enabled(&self, module: &str) -> bool {
+        !self.disabled_modules.iter().any(|id| id == module)
+    }
+
+    pub fn load_instructions(&self, cwd: &Path) -> Result<Vec<InstructionFile>, String> {
+        app_core::load_agent_instructions_selected(
+            cwd,
+            &self.instruction_home,
+            self.module_enabled(GLOBAL_INSTRUCTIONS),
+            self.module_enabled(PROJECT_INSTRUCTIONS),
+        )
+    }
+}
+
 fn mcp_proxy_tokens() -> u64 {
     let schema = tools::tool_schema(BuiltinToolName::McpSchema);
     let call = tools::tool_schema(BuiltinToolName::McpCall);
@@ -383,27 +398,19 @@ pub(crate) async fn load(
         return Err(AgentError::Aborted);
     }
     let discover_cwd = cwd.to_path_buf();
-    let home = config.instruction_home.clone();
+    let worker_config = config.clone();
     let models_for_web = Arc::clone(&models);
-    let include_global = !config.disabled_modules.iter().any(|id| id == GLOBAL_INSTRUCTIONS);
-    let include_project = !config.disabled_modules.iter().any(|id| id == PROJECT_INSTRUCTIONS);
-    let (instructions, skills, web) = tokio::task::spawn_blocking(move || {
+    let (instructions, skills, web, worker_config) = tokio::task::spawn_blocking(move || {
         let instructions = match preloaded_instructions {
             Some(files) => files,
-            None => app_core::load_agent_instructions_selected(
-                &discover_cwd,
-                &home,
-                include_global,
-                include_project,
-            )
-            .map_err(std::io::Error::other)?,
+            None => worker_config.load_instructions(&discover_cwd).map_err(std::io::Error::other)?,
         };
-        let skills = SkillCatalog::discover(&discover_cwd, &home);
+        let skills = SkillCatalog::discover(&discover_cwd, &worker_config.instruction_home);
         for diagnostic in &skills.diagnostics {
             tracing::warn!(%diagnostic, "skill discovery diagnostic");
         }
         let web = models_for_web.web_search_access().map(Arc::new);
-        Ok::<_, std::io::Error>((instructions, skills, web))
+        Ok::<_, std::io::Error>((instructions, skills, web, worker_config))
     })
     .await
     .expect("skill discovery completes while the runtime is running")?;
@@ -427,22 +434,16 @@ pub(crate) async fn load(
     let subagent = match collaboration {
         CollaborationHint::Child => SubagentInput::Child,
         CollaborationHint::None => SubagentInput::None,
-        CollaborationHint::Root { .. } if config.disabled_modules.iter().any(|id| id == "subagent") => {
-            SubagentInput::RootDisabled
-        }
+        CollaborationHint::Root { .. } if !config.module_enabled("subagent") => SubagentInput::RootDisabled,
         CollaborationHint::Root { parent, active_agents } => {
             let servers = discovered.configured.clone();
-            let disabled = config.disabled_modules.clone();
-            let home = config.instruction_home.clone();
-            let interactive_ui = config.interactive_ui;
-            let models = Arc::clone(&models);
             let policy = tokio::task::spawn_blocking(move || {
-                super::subagent_config::SubagentConfig::open(&home).load_delegation(
+                super::subagent_config::SubagentConfig::open(&worker_config.instruction_home).load_delegation(
                     &parent,
-                    &disabled,
+                    &worker_config.disabled_modules,
                     &models,
                     servers,
-                    interactive_ui,
+                    worker_config.interactive_ui,
                 )
             })
             .await

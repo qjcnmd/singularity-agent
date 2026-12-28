@@ -5,12 +5,12 @@ use crate::session::{context, context::PreparedContext};
 use crate::shared::{input_safety_margin, min_compaction_output_tokens, output_budget_tokens};
 use crate::tools::ToolRegistrySnapshot;
 use model::{Message, ModelTurnRequest};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct GeneratedResponse {
     pub(super) executed: ExecutedRequest,
-    pub(super) loaded: std::sync::Arc<LoadedPrefix>,
+    pub(super) loaded: Arc<LoadedPrefix>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,15 +32,9 @@ impl RequestDefinitions {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct LoadedPrefix {
     pub(super) definitions: RequestDefinitions,
     pub(super) registry: ToolRegistrySnapshot,
-}
-
-#[derive(Clone)]
-struct LockedPrefix {
-    prefix: std::sync::Arc<LoadedPrefix>,
     context: Vec<protocol::ContextModule>,
 }
 
@@ -52,7 +46,19 @@ pub struct PrefixCache {
 struct CacheState {
     generation: u64,
     epoch: u64,
-    locked: Option<LockedPrefix>,
+    locked: Option<Arc<LoadedPrefix>>,
+}
+
+impl CacheState {
+    fn locked_or_stale(&self, epoch: u64) -> bool {
+        self.locked.is_some() || self.epoch != epoch
+    }
+
+    fn invalidate(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.generation = self.generation.wrapping_add(1);
+        self.locked = None;
+    }
 }
 
 impl Default for PrefixCache {
@@ -68,11 +74,6 @@ impl std::fmt::Debug for PrefixCache {
     }
 }
 
-struct CachedPrefix {
-    prefix: std::sync::Arc<LoadedPrefix>,
-    context: Option<Vec<protocol::ContextModule>>,
-}
-
 impl PrefixCache {
     pub fn new(config_epoch: app_core::ConfigEpoch) -> Self {
         let epoch = config_epoch.current();
@@ -86,54 +87,52 @@ impl PrefixCache {
         self.config_epoch.clone()
     }
 
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.state.lock().expect("prefix cache lock poisoned")
+    }
+
     fn sync_epoch(&self, state: &mut CacheState) -> bool {
         let current = self.config_epoch.current();
         if state.epoch == current {
             return false;
         }
-        state.epoch = current;
-        state.generation = state.generation.wrapping_add(1);
-        state.locked = None;
+        state.invalidate(current);
         true
     }
 
     pub fn generation(&self) -> u64 {
-        let state = self.state.lock().expect("prefix cache lock poisoned");
+        let state = self.lock();
         let pending_epoch_bump = u64::from(self.config_epoch.current() != state.epoch);
         state.generation.wrapping_add(pending_epoch_bump)
     }
 
     pub fn invalidate(&self) {
-        let mut state = self.state.lock().expect("prefix cache lock poisoned");
-        state.epoch = self.config_epoch.current();
-        state.generation = state.generation.wrapping_add(1);
-        state.locked = None;
+        self.lock().invalidate(self.config_epoch.current());
     }
 
     fn invalidate_if_locked_or_stale(&self) -> bool {
-        let mut state = self.state.lock().expect("prefix cache lock poisoned");
-        if self.sync_epoch(&mut state) {
-            true
-        } else if state.locked.take().is_some() {
-            state.generation = state.generation.wrapping_add(1);
-            true
-        } else {
-            false
+        let mut state = self.lock();
+        let epoch = self.config_epoch.current();
+        if !state.locked_or_stale(epoch) {
+            return false;
         }
+        state.invalidate(epoch);
+        true
     }
 
-    fn get_for_report(&self, last_reported: Option<u64>) -> (u64, Option<CachedPrefix>, bool) {
-        let mut state = self.state.lock().expect("prefix cache lock poisoned");
+    fn preload_generation(&self) -> Option<u64> {
+        let state = self.lock();
+        (!state.locked_or_stale(self.config_epoch.current())).then_some(state.generation)
+    }
+
+    fn get(&self) -> (u64, Option<Arc<LoadedPrefix>>, bool) {
+        let mut state = self.lock();
         let epoch_invalidated = self.sync_epoch(&mut state);
-        let cached = state.locked.as_ref().map(|locked| CachedPrefix {
-            prefix: std::sync::Arc::clone(&locked.prefix),
-            context: (last_reported != Some(state.generation)).then(|| locked.context.clone()),
-        });
-        (state.generation, cached, epoch_invalidated)
+        (state.generation, state.locked.clone(), epoch_invalidated)
     }
 
-    fn set(&self, expected_generation: u64, prefix: LockedPrefix) -> bool {
-        let mut state = self.state.lock().expect("prefix cache lock poisoned");
+    fn set(&self, expected_generation: u64, prefix: Arc<LoadedPrefix>) -> bool {
+        let mut state = self.lock();
         if self.sync_epoch(&mut state) || state.generation != expected_generation {
             false
         } else {
@@ -145,38 +144,24 @@ impl PrefixCache {
 
 impl RequestContext {
     pub fn preload_instructions(&mut self) -> std::result::Result<(), String> {
-        let cache = &self.handles.prefix_cache;
-        let generation = {
-            let state = cache.state.lock().expect("prefix cache lock poisoned");
-            if state.locked.is_some() || state.epoch != cache.config_epoch.current() {
-                return Ok(());
-            }
-            state.generation
+        let Some(generation) = self.handles.prefix_cache.preload_generation() else {
+            return Ok(());
         };
         let cwd = self.handles.session.with_sync(|writer| writer.data().cwd().to_path_buf());
-        let include_global =
-            !self.config.disabled_modules.iter().any(|id| id == modules::GLOBAL_INSTRUCTIONS);
-        let include_project =
-            !self.config.disabled_modules.iter().any(|id| id == modules::PROJECT_INSTRUCTIONS);
-        let files = app_core::load_agent_instructions_selected(
-            &cwd,
-            &self.config.instruction_home,
-            include_global,
-            include_project,
-        )?;
+        let files = self.config.load_instructions(&cwd)?;
         self.preloaded_instructions = Some((generation, files));
         Ok(())
     }
 
-    fn clear_local_prefix_state(&mut self) {
+    fn report_invalidation(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
         self.preloaded_instructions = None;
         self.last_reported_generation = None;
+        on_event(AgentEvent::ContextInvalidated);
     }
 
     pub(super) fn invalidate_context(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
         self.handles.prefix_cache.invalidate();
-        self.clear_local_prefix_state();
-        on_event(AgentEvent::ContextInvalidated);
+        self.report_invalidation(on_event);
     }
 
     async fn refresh_limits(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<bool> {
@@ -205,8 +190,7 @@ impl RequestContext {
             on_event(AgentEvent::ContextUsageReset { summary });
         }
         if idle_cold && self.handles.prefix_cache.invalidate_if_locked_or_stale() {
-            self.clear_local_prefix_state();
-            on_event(AgentEvent::ContextInvalidated);
+            self.report_invalidation(on_event);
         }
         Ok(())
     }
@@ -257,7 +241,7 @@ impl RequestContext {
         &mut self,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<std::sync::Arc<LoadedPrefix>> {
+    ) -> Result<Arc<LoadedPrefix>> {
         self.ensure_prefix_loop(on_event, cancellation, |_| {}).await
     }
 
@@ -266,52 +250,46 @@ impl RequestContext {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
         mut after_load: impl FnMut(u64),
-    ) -> Result<std::sync::Arc<LoadedPrefix>> {
+    ) -> Result<Arc<LoadedPrefix>> {
         self.refresh_limits(on_event).await?;
         self.check_idle_cold(on_event).await?;
         loop {
             if cancellation.is_cancelled() {
                 return Err(AgentError::Aborted);
             }
-            let (generation, cached, epoch_invalidated) =
-                self.handles.prefix_cache.get_for_report(self.last_reported_generation);
+            let (generation, cached, epoch_invalidated) = self.handles.prefix_cache.get();
             if epoch_invalidated {
-                self.clear_local_prefix_state();
-                on_event(AgentEvent::ContextInvalidated);
+                self.report_invalidation(on_event);
             }
-            if let Some(CachedPrefix { prefix, context }) = cached {
+            let report = cached.is_none() || self.last_reported_generation != Some(generation);
+            let prefix = if let Some(prefix) = cached {
                 if matches!(prefix.registry.collaboration, super::collaboration::Capabilities::Root(None))
                     && !self.handles.collaboration.busy()
                 {
                     self.invalidate_context(on_event);
                     continue;
                 }
-                if let Some(context) = context {
-                    on_event(AgentEvent::ContextLoaded { generation, context });
-                    self.last_reported_generation = Some(generation);
+                prefix
+            } else {
+                let preloaded = self
+                    .preloaded_instructions
+                    .take()
+                    .and_then(|(pre_gen, files)| (pre_gen == generation).then_some(files));
+                let prefix = Arc::new(self.load_prefix(preloaded, cancellation).await?);
+                after_load(generation);
+                if !self.handles.prefix_cache.set(generation, Arc::clone(&prefix)) {
+                    self.report_invalidation(on_event);
+                    continue;
                 }
-                return Ok(prefix);
+                prefix
+            };
+            if report {
+                on_event(AgentEvent::ContextLoaded {
+                    generation,
+                    context: prefix.context.clone(),
+                });
+                self.last_reported_generation = Some(generation);
             }
-            let preloaded = self
-                .preloaded_instructions
-                .take()
-                .and_then(|(pre_gen, files)| (pre_gen == generation).then_some(files));
-            let (prefix, context) = self.load_prefix(preloaded, cancellation).await?;
-            after_load(generation);
-            let prefix = std::sync::Arc::new(prefix);
-            if !self.handles.prefix_cache.set(
-                generation,
-                LockedPrefix {
-                    prefix: std::sync::Arc::clone(&prefix),
-                    context: context.clone(),
-                },
-            ) {
-                self.clear_local_prefix_state();
-                on_event(AgentEvent::ContextInvalidated);
-                continue;
-            }
-            on_event(AgentEvent::ContextLoaded { generation, context });
-            self.last_reported_generation = Some(generation);
             return Ok(prefix);
         }
     }
@@ -320,7 +298,7 @@ impl RequestContext {
         &self,
         preloaded_instructions: Option<Vec<app_core::InstructionFile>>,
         cancellation: &CancellationToken,
-    ) -> Result<(LoadedPrefix, Vec<protocol::ContextModule>)> {
+    ) -> Result<LoadedPrefix> {
         let (cwd, parent) = self
             .handles
             .session
@@ -331,7 +309,7 @@ impl RequestContext {
             &cwd,
             &self.config,
             preloaded_instructions,
-            std::sync::Arc::clone(&self.handles.models),
+            Arc::clone(&self.handles.models),
             (&self.handles.mcp, self.handles.collaboration.allowed_mcp.as_deref()),
             collaboration,
             Some(self.context_window()),
@@ -340,8 +318,11 @@ impl RequestContext {
         .await?;
         let tools = assembly.registry.provider_schemas();
         let definitions = RequestDefinitions::new(assembly.messages, tools);
-        let prefix = LoadedPrefix { definitions, registry: assembly.registry };
-        Ok((prefix, assembly.modules))
+        Ok(LoadedPrefix {
+            definitions,
+            registry: assembly.registry,
+            context: assembly.modules,
+        })
     }
 
     // A changed budget needs normal preparation again, not cleanup based on the old overflow.
@@ -480,7 +461,7 @@ impl Agent {
         mut auto_attempted: bool,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancellation: &CancellationToken,
-    ) -> Result<(std::sync::Arc<LoadedPrefix>, PreparedContext)> {
+    ) -> Result<(Arc<LoadedPrefix>, PreparedContext)> {
         loop {
             self.drain_inputs(on_event, cancellation).await?;
             match self.requests.prepare_before_request(!auto_attempted, on_event, cancellation).await? {
