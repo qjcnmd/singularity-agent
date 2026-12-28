@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::{RpcError, RpcRequest, StreamEvent};
@@ -30,6 +31,7 @@ pub(crate) async fn run(
     app: AppServer,
     mut events: mpsc::Receiver<protocol::StreamEnvelope>,
 ) -> Result<(), String> {
+    let app = Arc::new(app);
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(STDOUT_WRITER_CAPACITY);
     let writer = tokio::spawn(async move {
@@ -89,7 +91,7 @@ pub(crate) async fn run(
                             continue;
                         }
                     };
-                    let app = app.clone_handle();
+                    let app = Arc::clone(&app);
                     let call_id = call.id;
                     let handle = requests.spawn(async move {
                         let result = match serde_json::from_str::<RpcRequest>(call.request.get()) {

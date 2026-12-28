@@ -16,7 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AppServer, WorkspaceAccess, blocking, conversation_error, session_busy, stopping, storage_error,
+    AppServices, WorkspaceAccess, blocking, conversation_error, session_busy, stopping, storage_error,
 };
 use crate::runtime::{Conversation, ConversationError};
 
@@ -30,7 +30,7 @@ const MAX_CACHED_SESSIONS: usize = 16;
 const MAX_CACHED_SESSION_BYTES: usize = 32 * 1024 * 1024;
 type Reply<T> = oneshot::Sender<Result<T, RpcError>>;
 type OpenReply = Reply<(Arc<Conversation>, WorkspaceCheck)>;
-type OpenWaiter = (AppServer, WorkspaceAccess, OpenReply);
+type OpenWaiter = (WorkspaceAccess, OpenReply);
 type Action = Box<dyn FnOnce(&mut RegistryActor) + Send>;
 type Publication = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) type StartedSession = (
@@ -106,6 +106,7 @@ enum JobKind {
 }
 
 pub(super) struct RegistryActor {
+    services: Arc<AppServices>,
     slots: HashMap<String, SessionSlot>,
     removing_workspaces: HashSet<WorkspaceKey>,
     workspace_removals: HashMap<WorkspaceKey, u64>,
@@ -117,7 +118,11 @@ pub(super) struct RegistryActor {
 }
 
 impl RegistryActor {
-    pub(super) async fn run(mut inbox: mpsc::UnboundedReceiver<Command>, finished: CancellationToken) {
+    pub(super) async fn run(
+        services: Arc<AppServices>,
+        mut inbox: mpsc::UnboundedReceiver<Command>,
+        finished: CancellationToken,
+    ) {
         let _finished = finished.drop_guard();
         let (publisher, mut publications) = mpsc::unbounded_channel::<Publication>();
         let publish = tokio::spawn(async move {
@@ -128,6 +133,7 @@ impl RegistryActor {
             }
         });
         let mut actor = Self {
+            services,
             slots: HashMap::new(),
             removing_workspaces: HashSet::new(),
             workspace_removals: HashMap::new(),
@@ -279,8 +285,8 @@ impl RegistryActor {
                 if actor.shutting_down {
                     reject_waiters(evicted.waiters, stopping);
                 } else {
-                    for (app, access, reply) in evicted.waiters {
-                        actor.open(app, id.clone(), access, reply);
+                    for (access, reply) in evicted.waiters {
+                        actor.open(id.clone(), access, reply);
                     }
                 }
             }
@@ -355,13 +361,7 @@ impl RegistryActor {
         }
     }
 
-    pub(super) fn open(
-        &mut self,
-        app: AppServer,
-        id: String,
-        workspace_access: WorkspaceAccess,
-        reply: OpenReply,
-    ) {
+    pub(super) fn open(&mut self, id: String, workspace_access: WorkspaceAccess, reply: OpenReply) {
         if self.shutting_down {
             let _ = reply.send(Err(stopping()));
             return;
@@ -382,11 +382,11 @@ impl RegistryActor {
                 return;
             }
             Some(SessionSlot::Evicting(evicting)) => {
-                evicting.waiters.push((app, workspace_access, reply));
+                evicting.waiters.push((workspace_access, reply));
                 return;
             }
             Some(SessionSlot::Opening(open)) => {
-                open.waiters.push((app, workspace_access, reply));
+                open.waiters.push((workspace_access, reply));
                 return;
             }
             None => {}
@@ -396,19 +396,18 @@ impl RegistryActor {
             id.clone(),
             SessionSlot::Opening(Opening {
                 sequence,
-                waiters: vec![(app.clone_handle(), workspace_access, reply)],
+                waiters: vec![(workspace_access, reply)],
             }),
         );
+        let app = Arc::clone(&self.services);
         let load_id = id.clone();
         let job_id = id.clone();
         self.run_job(
             JobKind::Open { session_id: job_id, sequence },
             async move {
-                let prepare = app.clone_handle();
                 blocking(move || {
-                    let session = prepare.inner.store.open_session(&load_id).map_err(storage_error)?;
-                    let registered = prepare
-                        .inner
+                    let session = app.store.open_session(&load_id).map_err(storage_error)?;
+                    let registered = app
                         .store
                         .find_workspace(&session.data().summary().cwd)
                         .map_err(storage_error)?
@@ -417,7 +416,7 @@ impl RegistryActor {
                         return Ok(OpenOutcome::UnregisteredWorkspace);
                     }
                     Ok(OpenOutcome::Ready {
-                        session: prepare.new_conversation(session),
+                        session: Conversation::new(session, &app),
                         registered,
                     })
                 })
@@ -456,13 +455,13 @@ impl RegistryActor {
         }
         match result {
             Ok(OpenOutcome::UnregisteredWorkspace) => {
-                for (waiter_app, waiter_access, waiter) in open.waiters {
+                for (waiter_access, waiter) in open.waiters {
                     match waiter_access {
                         WorkspaceAccess::RequireRegistered => {
                             let _ = waiter.send(Err(unregistered_workspace()));
                         }
                         WorkspaceAccess::AllowDetached => {
-                            self.open(waiter_app, id.clone(), WorkspaceAccess::AllowDetached, waiter);
+                            self.open(id.clone(), WorkspaceAccess::AllowDetached, waiter);
                         }
                     }
                 }
@@ -476,15 +475,8 @@ impl RegistryActor {
                     reject_waiters(open.waiters, session_busy);
                     return;
                 }
-                if !registered
-                    && open.waiters.iter().all(|(_, access, _)| *access == WorkspaceAccess::RequireRegistered)
-                {
-                    self.stop_detached(session);
-                    reject_waiters(open.waiters, unregistered_workspace);
-                    return;
-                }
                 let session = self.insert_with_key(session, ws_key);
-                for (_, waiter_access, waiter) in open.waiters {
+                for (waiter_access, waiter) in open.waiters {
                     if waiter_access == WorkspaceAccess::RequireRegistered && !registered {
                         let _ = waiter.send(Err(unregistered_workspace()));
                     } else {
@@ -498,7 +490,7 @@ impl RegistryActor {
                 }
             }
             Err(error) => {
-                for (_, _, waiter) in open.waiters {
+                for (_, waiter) in open.waiters {
                     let _ = waiter.send(Err(RpcError::new(&error.message)));
                 }
             }
@@ -511,7 +503,6 @@ impl RegistryActor {
 
     pub(super) fn start(
         &mut self,
-        app: AppServer,
         root: String,
         params: SessionStartParams,
         input: UserInput,
@@ -526,6 +517,7 @@ impl RegistryActor {
             let _ = reply.send(Err(workspace_busy(&root)));
             return;
         }
+        let app = Arc::clone(&self.services);
         let thread_id = uuid::Uuid::now_v7();
         let id = thread_id.to_string();
         self.slots.insert(id.clone(), SessionSlot::Creating { workspace_key: key });
@@ -533,11 +525,9 @@ impl RegistryActor {
         self.run_job(
             JobKind::Create { session_id: job_id },
             async move {
-                let prepare = app.clone_handle();
                 blocking(move || {
-                    let workspace = prepare.workspace(&root)?;
-                    let manager = prepare
-                        .inner
+                    let workspace = app.workspace(&root)?;
+                    let manager = app
                         .store
                         .create(
                             Path::new(&workspace.root),
@@ -546,7 +536,7 @@ impl RegistryActor {
                             params.disabled_modules,
                         )
                         .map_err(storage_error)?;
-                    Ok(prepare.new_conversation(manager))
+                    Ok(Conversation::new(manager, &app))
                 })
                 .await
             },
@@ -569,7 +559,7 @@ impl RegistryActor {
         );
     }
 
-    pub(super) fn delete(&mut self, app: AppServer, id: String, reply: Reply<()>) {
+    pub(super) fn delete(&mut self, id: String, reply: Reply<()>) {
         let prior = match self.slots.entry(id.clone()) {
             hash_map::Entry::Vacant(_) => None,
             hash_map::Entry::Occupied(entry) => match entry.get() {
@@ -600,7 +590,7 @@ impl RegistryActor {
         self.slots.insert(id.clone(), SessionSlot::Deleting { prior });
         let delete_id = id.clone();
         let job_id = id.clone();
-        let store = app.inner.store.clone();
+        let store = self.services.store.clone();
         self.run_job(
             JobKind::Delete { session_id: job_id },
             async move {
@@ -630,7 +620,7 @@ impl RegistryActor {
                         if actor.shutting_down {
                             let _ = reply.send(Ok(()));
                         } else {
-                            actor.publish_snapshot(app, (), reply);
+                            actor.publish_snapshot((), reply);
                         }
                     }
                     Err(error) => {
@@ -644,7 +634,7 @@ impl RegistryActor {
         );
     }
 
-    pub(super) fn remove_workspace(&mut self, app: AppServer, root: String, reply: Reply<()>) {
+    pub(super) fn remove_workspace(&mut self, root: String, reply: Reply<()>) {
         let key = WorkspaceKey::from_path(Path::new(&root));
         let busy = self.slots.values().any(|slot| {
             !matches!(
@@ -664,7 +654,7 @@ impl RegistryActor {
                 _ => None,
             })
             .collect();
-        let removal = app.clone_handle();
+        let app = Arc::clone(&self.services);
         self.run_job(
             JobKind::RemoveWorkspace { workspace_key: key.clone() },
             async move {
@@ -676,14 +666,14 @@ impl RegistryActor {
                         }
                         marked.push(Arc::clone(session));
                     }
-                    let store = removal.inner.store.clone();
+                    let store = app.store.clone();
                     let removed = root.clone();
                     blocking(move || store.remove_workspace(&removed)).await.map_err(storage_error)
                 }
                 .await;
                 if result.is_ok() {
                     stop_all(marked, "removed session stop task failed").await;
-                    removal.inner.mcp.disconnect_directory(Path::new(&root)).await;
+                    app.mcp.disconnect_directory(Path::new(&root)).await;
                 } else {
                     for session in marked {
                         session.clear_closing().await;
@@ -703,7 +693,7 @@ impl RegistryActor {
                         if actor.shutting_down {
                             let _ = reply.send(Ok(()));
                         } else {
-                            actor.publish_snapshot(app, (), reply);
+                            actor.publish_snapshot((), reply);
                         }
                     }
                     Err(error) => {
@@ -714,7 +704,8 @@ impl RegistryActor {
         );
     }
 
-    pub(super) fn publish_snapshot<T: Send + 'static>(&self, app: AppServer, value: T, reply: Reply<T>) {
+    pub(super) fn publish_snapshot<T: Send + 'static>(&self, value: T, reply: Reply<T>) {
+        let app = Arc::clone(&self.services);
         let sessions = self.sessions();
         self.publish(async move {
             app.publish_app_snapshot(sessions).await;
@@ -724,7 +715,7 @@ impl RegistryActor {
 }
 
 fn reject_waiters(waiters: Vec<OpenWaiter>, make_error: fn() -> RpcError) {
-    for (_, _, waiter) in waiters {
+    for (_, waiter) in waiters {
         let _ = waiter.send(Err(make_error()));
     }
 }

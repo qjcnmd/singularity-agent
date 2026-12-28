@@ -1,11 +1,15 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use protocol::{AppBootstrap, RpcError, ThreadSummary, Workspace};
+use protocol::{AppBootstrap, RpcError, StreamEvent, ThreadSummary, Workspace};
 
-use super::{AppServer, blocking, storage_error};
+use super::{AppServer, AppServices, blocking, storage_error};
 use crate::runtime::Conversation;
 
-pub(super) enum SnapshotKind {
+enum SnapshotKind {
     Update,
     Desktop,
     Full,
@@ -21,8 +25,8 @@ impl AppServer {
     }
 
     async fn request_bootstrap(&self, kind: SnapshotKind) -> Result<AppBootstrap, RpcError> {
-        self.reset_focus();
-        let app = self.clone_handle();
+        self.services.hub.reset_focus();
+        let app = Arc::clone(&self.services);
         self.request(move |actor, reply| {
             let sessions = actor.sessions();
             actor.publish(async move {
@@ -32,78 +36,18 @@ impl AppServer {
         .await
     }
 
-    pub(super) async fn bootstrap_snapshot(
-        &self,
-        sessions: Vec<Arc<Conversation>>,
-        kind: SnapshotKind,
-    ) -> Result<AppBootstrap, RpcError> {
-        let app = self.clone_handle();
-        let mut snapshot = blocking(move || {
-            let revision = app.revision();
-            let model_catalog = app.inner.models.redacted_catalog();
-            let workspaces = app.inner.store.list_workspaces().map_err(storage_error)?;
-            let threads = app.inner.store.list_threads().map_err(storage_error)?;
-            let sessions_by_workspace = group_threads(&workspaces, threads);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "AppBootstrap exposes the OS home path for UI ~ display shortening"
-            )]
-            let user_home = std::env::home_dir().and_then(|home| home.into_os_string().into_string().ok());
-            let mut snapshot = AppBootstrap {
-                drafts: None,
-                ui_prefs: None,
-                user_home,
-                session_states: BTreeMap::new(),
-                revision,
-                workspaces,
-                sessions_by_workspace,
-                model_catalog,
-            };
-            if matches!(kind, SnapshotKind::Full) {
-                snapshot.drafts = Some(app.inner.store.list_drafts().unwrap_or_else(|error| {
-                    tracing::warn!(%error, "failed to read drafts");
-                    BTreeMap::new()
-                }));
-            }
-            if !matches!(kind, SnapshotKind::Update) {
-                snapshot.ui_prefs = app.inner.store.read_prefs().unwrap_or_else(|error| {
-                    tracing::warn!(%error, "failed to read preferences");
-                    None
-                });
-            }
-            Ok::<_, RpcError>(snapshot)
-        })
-        .await?;
-        for session in sessions {
-            if let Ok(status) = session.status().await {
-                snapshot.session_states.insert(session.thread_id().to_owned(), status);
-            }
-        }
-        Ok(snapshot)
-    }
-
     pub async fn add_workspace(&self, root: String) -> Result<Workspace, RpcError> {
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         let workspace =
             blocking(move || store.add_workspace(Path::new(&root))).await.map_err(storage_error)?;
-        let app = self.clone_handle();
-        self.request(move |actor, reply| actor.publish_snapshot(app, workspace, reply)).await
+        self.request(move |actor, reply| actor.publish_snapshot(workspace, reply)).await
     }
 
     pub async fn remove_workspace(&self, workspace_root: &str) -> Result<(), RpcError> {
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         let root = workspace_root.to_owned();
         let workspace = blocking(move || app.workspace(&root)).await?;
-        let app = self.clone_handle();
-        self.request(move |actor, reply| actor.remove_workspace(app, workspace.root, reply)).await
-    }
-
-    pub(super) fn workspace(&self, workspace_root: &str) -> Result<Workspace, RpcError> {
-        self.inner
-            .store
-            .find_workspace(workspace_root)
-            .map_err(storage_error)?
-            .ok_or_else(|| RpcError::new("项目不存在或已移除。"))
+        self.request(move |actor, reply| actor.remove_workspace(workspace.root, reply)).await
     }
 
     pub async fn list_skills(
@@ -114,47 +58,26 @@ impl AppServer {
         if refresh {
             self.invalidate_session_prefixes(None).await?;
         }
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         blocking(move || app.skills(&workspace_root)).await
-    }
-
-    fn skills(&self, workspace_root: &str) -> Result<protocol::SkillCatalog, RpcError> {
-        let root = self.workspace(workspace_root)?.root;
-        let cwd = Path::new(&root);
-        let catalog = app_core::skills::SkillCatalog::discover(cwd, &self.inner.home);
-        Ok(protocol::SkillCatalog {
-            skills: catalog
-                .skills
-                .into_iter()
-                .map(|skill| protocol::SkillMetadata {
-                    name: skill.name,
-                    description: skill.description,
-                    path: app_core::display_path(&skill.path),
-                    user_invocable: skill.user_invocable,
-                    disable_model_invocation: skill.disable_model_invocation,
-                })
-                .collect(),
-            diagnostics: catalog.diagnostics,
-        })
     }
 
     pub async fn context_preview(
         &self,
         workspace_root: String,
     ) -> Result<Vec<protocol::ContextModule>, RpcError> {
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         let (root, instructions, skills, web, catalog) = blocking(move || {
             let root = app.workspace(&workspace_root)?.root;
             let cwd = Path::new(&root);
-            let instructions =
-                app_core::load_agent_instructions(cwd, &app.inner.home).map_err(RpcError::new)?;
-            let skills = app_core::skills::SkillCatalog::discover(cwd, &app.inner.home);
-            let web = app.inner.models.web_search_access().map(Arc::new);
-            let catalog = app.inner.models.redacted_catalog();
+            let instructions = app_core::load_agent_instructions(cwd, &app.home).map_err(RpcError::new)?;
+            let skills = app_core::skills::SkillCatalog::discover(cwd, &app.home);
+            let web = app.models.web_search_access().map(Arc::new);
+            let catalog = app.models.redacted_catalog();
             Ok::<_, RpcError>((root, instructions, skills, web, catalog))
         })
         .await?;
-        let servers = self.inner.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
+        let servers = self.services.mcp.list(Path::new(&root)).await.map_err(RpcError::new)?;
         let parent = catalog.default_selection.clone().or_else(|| {
             catalog.providers.first().and_then(|provider| {
                 provider.models.first().map(|model| protocol::ModelSelection {
@@ -170,9 +93,9 @@ impl AppServer {
             reasoning: None,
         });
         let server_ids = servers.iter().map(|state| state.server.server_id.clone()).collect();
-        let home = self.inner.home.clone();
-        let models = Arc::clone(&self.inner.models);
-        let interactive_ui = self.inner.interactive_ui;
+        let home = self.services.home.clone();
+        let models = Arc::clone(&self.services.models);
+        let interactive_ui = self.services.interactive_ui;
         let policy = blocking(move || {
             agent::agent::subagent_config::SubagentConfig::open(&home).load_delegation(
                 &parent,
@@ -199,7 +122,7 @@ impl AppServer {
         &self,
         workspace_root: Option<String>,
     ) -> Result<protocol::TextDocument, RpcError> {
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         blocking(move || {
             let dir = app.scope_directory(workspace_root.as_deref())?;
             let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
@@ -221,7 +144,7 @@ impl AppServer {
         workspace_root: Option<String>,
         content: String,
     ) -> Result<protocol::TextDocument, RpcError> {
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         let doc = blocking(move || {
             let dir = app.scope_directory(workspace_root.as_deref())?;
             let path = dir.join(app_core::PROJECT_INSTRUCTIONS_FILE_NAME);
@@ -248,6 +171,99 @@ impl AppServer {
             crate::desktop::file_view::read_text_file(&resolved)
         })
         .await
+    }
+}
+
+impl AppServices {
+    pub(super) fn scope_directory(&self, workspace: Option<&str>) -> Result<PathBuf, RpcError> {
+        workspace.map_or_else(
+            || Ok(self.home.clone()),
+            |id| self.workspace(id).map(|workspace| workspace.root.into()),
+        )
+    }
+
+    pub(super) fn workspace(&self, workspace_root: &str) -> Result<Workspace, RpcError> {
+        self.store
+            .find_workspace(workspace_root)
+            .map_err(storage_error)?
+            .ok_or_else(|| RpcError::new("项目不存在或已移除。"))
+    }
+
+    fn skills(&self, workspace_root: &str) -> Result<protocol::SkillCatalog, RpcError> {
+        let root = self.workspace(workspace_root)?.root;
+        let cwd = Path::new(&root);
+        let catalog = app_core::skills::SkillCatalog::discover(cwd, &self.home);
+        Ok(protocol::SkillCatalog {
+            skills: catalog
+                .skills
+                .into_iter()
+                .map(|skill| protocol::SkillMetadata {
+                    name: skill.name,
+                    description: skill.description,
+                    path: app_core::display_path(&skill.path),
+                    user_invocable: skill.user_invocable,
+                    disable_model_invocation: skill.disable_model_invocation,
+                })
+                .collect(),
+            diagnostics: catalog.diagnostics,
+        })
+    }
+
+    async fn bootstrap_snapshot(
+        self: &Arc<Self>,
+        sessions: Vec<Arc<Conversation>>,
+        kind: SnapshotKind,
+    ) -> Result<AppBootstrap, RpcError> {
+        let app = Arc::clone(self);
+        let mut snapshot = blocking(move || {
+            let revision = app.hub.revision();
+            let model_catalog = app.models.redacted_catalog();
+            let workspaces = app.store.list_workspaces().map_err(storage_error)?;
+            let threads = app.store.list_threads().map_err(storage_error)?;
+            let sessions_by_workspace = group_threads(&workspaces, threads);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "AppBootstrap exposes the OS home path for UI ~ display shortening"
+            )]
+            let user_home = std::env::home_dir().and_then(|home| home.into_os_string().into_string().ok());
+            let mut snapshot = AppBootstrap {
+                drafts: None,
+                ui_prefs: None,
+                user_home,
+                session_states: BTreeMap::new(),
+                revision,
+                workspaces,
+                sessions_by_workspace,
+                model_catalog,
+            };
+            if matches!(kind, SnapshotKind::Full) {
+                snapshot.drafts = Some(app.store.list_drafts().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "failed to read drafts");
+                    BTreeMap::new()
+                }));
+            }
+            if !matches!(kind, SnapshotKind::Update) {
+                snapshot.ui_prefs = app.store.read_prefs().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "failed to read preferences");
+                    None
+                });
+            }
+            Ok::<_, RpcError>(snapshot)
+        })
+        .await?;
+        for session in sessions {
+            if let Ok(status) = session.status().await {
+                snapshot.session_states.insert(session.thread_id().to_owned(), status);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) async fn publish_app_snapshot(self: &Arc<Self>, sessions: Vec<Arc<Conversation>>) {
+        match self.bootstrap_snapshot(sessions, SnapshotKind::Update).await {
+            Ok(payload) => self.hub.emit(StreamEvent::AppChanged { payload }),
+            Err(error) => self.hub.emit(StreamEvent::AppReadFailed { error }),
+        };
     }
 }
 

@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use agent::agent::UserInput;
 use protocol::{ChangedFile, RpcError, SessionFileDiffResult, SessionReadResult};
@@ -19,7 +20,7 @@ impl AppServer {
         {
             return Ok(image);
         }
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         let id = session_id.to_owned();
         let image_id = image_id.to_owned();
         blocking(move || store.image_data(&id, &image_id)).await.map_err(storage_error)
@@ -37,7 +38,7 @@ impl AppServer {
         {
             return Ok(bytes.to_vec());
         }
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         let id = session_id.to_owned();
         let image_id = image_id.to_owned();
         blocking(move || store.image_bytes(&id, &image_id)).await.map_err(storage_error)
@@ -47,7 +48,7 @@ impl AppServer {
         let conversation =
             self.open_conversation(&params.session_id, WorkspaceAccess::RequireRegistered).await?;
         let message = params.message;
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         let (conversation, input) = blocking(move || {
             let input = UserInput::from_uploads(
                 message.text,
@@ -55,7 +56,7 @@ impl AppServer {
                 message.files,
                 message.annotations,
                 Path::new(conversation.cwd()),
-                &app.inner.home,
+                &app.home,
             )
             .map_err(RpcError::new)?;
             Ok::<_, RpcError>((conversation, input))
@@ -65,15 +66,14 @@ impl AppServer {
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), RpcError> {
-        let app = self.clone_handle();
         let id = session_id.to_owned();
-        self.request(move |actor, reply| actor.delete(app, id, reply)).await
+        self.request(move |actor, reply| actor.delete(id, reply)).await
     }
 
     pub async fn changed_files(&self, workspace_root: String) -> Result<Vec<ChangedFile>, RpcError> {
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         let workspace = blocking(move || app.workspace(&workspace_root)).await?;
-        git_diff::changed_files(Path::new(&workspace.root), &self.inner.shutdown)
+        git_diff::changed_files(Path::new(&workspace.root), &self.shutdown)
             .await
             .map_err(RpcError::new)
     }
@@ -83,7 +83,7 @@ impl AppServer {
         workspace_root: String,
         path: String,
     ) -> Result<SessionFileDiffResult, RpcError> {
-        let app = self.clone_handle();
+        let app = Arc::clone(&self.services);
         let (cwd, rel_path) = blocking(move || {
             let workspace = app.workspace(&workspace_root)?;
             let cwd = PathBuf::from(workspace.root);
@@ -91,8 +91,7 @@ impl AppServer {
             Ok::<_, RpcError>((cwd, rel_path))
         })
         .await?;
-        let output =
-            git_diff::file_diff(&cwd, &rel_path, &self.inner.shutdown).await.map_err(RpcError::new)?;
+        let output = git_diff::file_diff(&cwd, &rel_path, &self.shutdown).await.map_err(RpcError::new)?;
         Ok(SessionFileDiffResult { path: rel_path, output })
     }
 
@@ -133,12 +132,12 @@ impl AppServer {
     }
 
     pub async fn inspect_session_context(&self, session_id: &str) -> Result<(), RpcError> {
-        if self.inner.shutdown.is_cancelled() {
+        if self.shutdown.is_cancelled() {
             return Ok(());
         }
         self.open_conversation(session_id, WorkspaceAccess::RequireRegistered)
             .await?
-            .inspect_context(&self.inner.shutdown)
+            .inspect_context(&self.shutdown)
             .await
             .map_err(conversation_error)
     }
@@ -222,7 +221,7 @@ impl AppServer {
         query: String,
         workspace_root: Option<String>,
     ) -> Result<Vec<protocol::SessionSearchHit>, RpcError> {
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         blocking(move || store.search(&query, workspace_root.as_deref()).map_err(storage_error)).await
     }
 
@@ -234,12 +233,12 @@ impl AppServer {
         if !draft_json.is_object() {
             return Err(RpcError::new("草稿必须是 JSON 对象。"));
         }
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         blocking(move || store.save_draft(&session_key, &draft_json).map_err(storage_error)).await
     }
 
     pub async fn remove_drafts(&self, session_keys: Vec<String>) -> Result<(), RpcError> {
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         blocking(move || store.remove_drafts(&session_keys).map_err(storage_error)).await
     }
 
@@ -247,7 +246,7 @@ impl AppServer {
         if !prefs_json.is_object() {
             return Err(RpcError::new("界面设置必须是 JSON 对象。"));
         }
-        let store = self.inner.store.clone();
+        let store = self.services.store.clone();
         blocking(move || store.save_prefs(&prefs_json).map_err(storage_error)).await
     }
 }

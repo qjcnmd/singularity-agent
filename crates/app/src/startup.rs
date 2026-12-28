@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent::session::SessionStore;
@@ -10,6 +10,31 @@ use tokio::sync::mpsc;
 use crate::desktop::{AppServer, stream_hub::StreamHub};
 
 const STREAM_CHANNEL_CAPACITY: usize = 4096;
+
+pub(crate) struct AppServices {
+    pub(crate) store: SessionStore,
+    pub(crate) home: PathBuf,
+    pub(crate) models: Arc<ModelConfigManager>,
+    pub(crate) mcp: Arc<mcp::McpManager>,
+    pub(crate) config_epoch: app_core::ConfigEpoch,
+    pub(crate) hub: Arc<StreamHub>,
+    pub(crate) interactive_ui: bool,
+}
+
+impl AppServices {
+    pub(crate) fn new(store: SessionStore, home: PathBuf, hub: Arc<StreamHub>, interactive_ui: bool) -> Self {
+        let config_epoch = app_core::ConfigEpoch::default();
+        Self {
+            store,
+            models: Arc::new(ModelConfigManager::open(home.clone())),
+            mcp: Arc::new(mcp::McpManager::open_with_epoch(home.clone(), config_epoch.clone())),
+            config_epoch,
+            home,
+            hub,
+            interactive_ui,
+        }
+    }
+}
 
 pub(crate) fn init(
     home: Option<&Path>,
@@ -22,14 +47,11 @@ pub(crate) fn init(
     let data_lock = lock(&home).map_err(|error| lock_message(&home, &error))?;
     crate::logging::init(&home);
     tracing::info!(home = %home.display(), app = app_core::identity::APP_NAME, "{startup_log}");
-    let store = open_store(&home)?;
+    let store = SessionStore::open(&home).map_err(|error| error.to_string())?;
     store.recover_staged_deletions();
-    let models = Arc::new(ModelConfigManager::open(home.clone()));
-    let config_epoch = app_core::ConfigEpoch::default();
-    let mcp = Arc::new(mcp::McpManager::open_with_epoch(home.clone(), config_epoch.clone()));
     let (stream, events) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let hub = StreamHub::new(stream, wake);
-    let server = AppServer::new(store, models, mcp, home, config_epoch, hub, interactive_ui);
+    let server = AppServer::new(AppServices::new(store, home, hub, interactive_ui));
     Ok((data_lock, server, events))
 }
 
@@ -52,8 +74,4 @@ fn lock_message(home: &Path, error: &TryLockError) -> String {
         }
         TryLockError::Error(error) => format!("cannot lock data directory {}: {error}", home.display()),
     }
-}
-
-fn open_store(home: &Path) -> Result<SessionStore, String> {
-    SessionStore::open(home).map_err(|error| error.to_string())
 }

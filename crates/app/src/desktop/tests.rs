@@ -407,18 +407,9 @@ async fn desktop_bootstrap_loads_preferences_and_leaves_drafts_to_headless_clien
         }))
         .expect("save prefs");
 
-    let models = std::sync::Arc::new(model::ModelConfigManager::open(home.clone()));
-    let mcp = std::sync::Arc::new(mcp::McpManager::open(home.clone()));
     let (stream_tx, _stream_rx) = mpsc::channel(8);
-    let server = AppServer::new(
-        store,
-        models,
-        mcp,
-        home,
-        app_core::ConfigEpoch::default(),
-        StreamHub::new(stream_tx, None),
-        true,
-    );
+    let services = crate::startup::AppServices::new(store, home, StreamHub::new(stream_tx, None), true);
+    let server = AppServer::new(services);
     let bootstrap = server.bootstrap_desktop().await.expect("desktop bootstrap");
     assert!(bootstrap.drafts.is_none());
     assert_eq!(

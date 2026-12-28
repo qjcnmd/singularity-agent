@@ -10,7 +10,6 @@ mod view;
 
 use self::actor::{ConversationResources, SessionActor};
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,7 +18,7 @@ use agent::session::SessionError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::desktop::stream_hub::StreamHub;
+use crate::startup::AppServices;
 
 type Action = Box<dyn FnOnce(&mut SessionActor) + Send>;
 
@@ -149,18 +148,9 @@ pub(crate) enum ConversationError {
     Session(#[from] SessionError),
 }
 
-pub(crate) struct ConversationContext {
-    pub(crate) home: PathBuf,
-    pub(crate) models: Arc<model::ModelConfigManager>,
-    pub(crate) mcp: Arc<mcp::McpManager>,
-    pub(crate) config_epoch: app_core::ConfigEpoch,
-    pub(crate) hub: Arc<StreamHub>,
-    pub(crate) interactive_ui: bool,
-}
-
 impl Conversation {
-    pub(crate) fn new(session: agent::session::SessionManager, context: ConversationContext) -> Arc<Self> {
-        let (actor, receiver) = SessionActor::prepare(session, context);
+    pub(crate) fn new(session: agent::session::SessionManager, services: &AppServices) -> Arc<Self> {
+        let (actor, receiver) = SessionActor::prepare(session, services);
         let handle = Arc::new(Self {
             mailbox: actor.mailbox.clone(),
             resources: Arc::clone(&actor.resources),

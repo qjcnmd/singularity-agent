@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::state::{ConversationState, PendingModelSelection};
 use super::turn::OperationSettlement;
 use super::view::ConversationView;
-use super::{Command, ConversationContext, ConversationError, InspectPermit, Mailbox, SessionCommand};
+use super::{AppServices, Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
 use crate::desktop::stream_hub::StreamHub;
 
 pub(super) struct ConversationResources {
@@ -83,15 +83,15 @@ pub(super) struct SessionActor {
 impl SessionActor {
     pub(super) fn prepare(
         session: SessionManager,
-        context: ConversationContext,
+        services: &AppServices,
     ) -> (Self, mpsc::UnboundedReceiver<Command>) {
-        let initial_revision = context.hub.revision();
+        let initial_revision = services.hub.revision();
         let data = session.data();
         let model = data.latest_selection().clone();
         let thread_id = data.session_id().to_owned();
         let cwd = data.cwd_string();
         let disabled_modules = data.disabled_modules();
-        let context_window = context.models.context_window(&model);
+        let context_window = services.models.context_window(&model);
         let view = ConversationView::from_session(data, initial_revision);
         let writer = SessionWriter::new(session);
         let steering_inbox = SteeringInboxHandle::default();
@@ -109,9 +109,9 @@ impl SessionActor {
             });
         let handles = SessionHandles::new(
             writer,
-            context.models,
-            context.mcp,
-            context.config_epoch,
+            Arc::clone(&services.models),
+            Arc::clone(&services.mcp),
+            services.config_epoch.clone(),
             steering_inbox,
             collaboration,
             move |update| {
@@ -126,9 +126,9 @@ impl SessionActor {
             thread_id,
             cwd,
             config: AgentConfig {
-                instruction_home: context.home,
+                instruction_home: services.home.clone(),
                 disabled_modules,
-                interactive_ui: context.interactive_ui,
+                interactive_ui: services.interactive_ui,
             },
             handles,
             evictable: AtomicBool::new(true),
@@ -138,7 +138,7 @@ impl SessionActor {
             state: ConversationState::new(model, context_window),
             view,
             resources,
-            hub: context.hub,
+            hub: Arc::clone(&services.hub),
             mailbox,
             workers: JoinSet::new(),
             worker_kinds: HashMap::new(),

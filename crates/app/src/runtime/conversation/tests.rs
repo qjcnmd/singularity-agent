@@ -4,8 +4,6 @@ use std::sync::atomic::AtomicBool;
 
 use agent::agent::{AgentEvent, PrefixCache, QueuedInput, UserInput};
 use agent::session::{SessionStore, SessionWriter};
-use mcp::McpManager;
-use model::ModelConfigManager;
 use protocol::{
     ContextGroup, ContextModule, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog,
     RedactedProvider, RedactedWebSearchConfig, SessionOperation, StreamEnvelope, StreamEvent, TurnEvent,
@@ -18,7 +16,7 @@ use super::activity::Activity;
 use super::actor::{LifecyclePhase, SessionActor, WorkerKind};
 use super::state::TurnLifecycle;
 use super::turn::OperationSettlement;
-use super::{Command, ConversationContext, SessionCommand};
+use super::{AppServices, Command, SessionCommand};
 use crate::desktop::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
 struct TempDir(PathBuf);
@@ -69,18 +67,8 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
     let store = SessionStore::open(&home).expect("open session store");
     let session = store.create(&cwd, uuid::Uuid::now_v7(), selection, Vec::new()).expect("create session");
     let (tx, stream_rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 32);
-    let config_epoch = app_core::ConfigEpoch::default();
-    let (mut actor, mailbox_rx) = SessionActor::prepare(
-        session,
-        ConversationContext {
-            home: home.clone(),
-            models: Arc::new(ModelConfigManager::open(home.clone())),
-            mcp: Arc::new(McpManager::open_with_epoch(home.clone(), config_epoch.clone())),
-            config_epoch,
-            hub: StreamHub::new(tx, None),
-            interactive_ui: true,
-        },
-    );
+    let services = AppServices::new(store, home.clone(), StreamHub::new(tx, None), true);
+    let (mut actor, mailbox_rx) = SessionActor::prepare(session, &services);
     actor.state.last_context_window = Some(32_000);
     TestActor {
         _tmp: tmp,
