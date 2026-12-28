@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::state::{ConversationState, PendingModelSelection};
 use super::turn::OperationSettlement;
 use super::view::ConversationView;
-use super::{AppServices, Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
+use super::{Action, AppServices, Command, Immediate, Mailbox, Reply, Timing};
 use crate::desktop::stream_hub::StreamHub;
 use crate::runtime::TrackedTasks;
 
@@ -73,7 +73,7 @@ pub(super) struct SessionActor {
     pub(super) mailbox: Mailbox,
     pub(super) workers: TrackedTasks<WorkerKind, ()>,
     writing: bool,
-    deferred: VecDeque<SessionCommand>,
+    deferred: VecDeque<Action>,
     pub(super) lifecycle: LifecyclePhase,
 }
 
@@ -98,10 +98,10 @@ impl SessionActor {
         let collaboration =
             agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
                 if let Some(mailbox) = changes.upgrade() {
-                    let _ = mailbox.send(Command::Internal(Box::new(|actor| {
+                    let _ = mailbox.send(Command::new(Immediate, |actor| {
                         actor.on_subagents_updated();
                         actor.begin_pending_operation();
-                    })));
+                    }));
                 }
             });
         let handles = SessionHandles::new(
@@ -113,9 +113,9 @@ impl SessionActor {
             collaboration,
             move |update| {
                 if let Some(mailbox) = updates.upgrade() {
-                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+                    let _ = mailbox.send(Command::new(Immediate, move |actor| {
                         actor.on_background_update(update);
-                    })));
+                    }));
                 }
             },
         );
@@ -168,10 +168,7 @@ impl SessionActor {
                 }
             };
             self.resources.evictable.store(false, Ordering::Release);
-            match command {
-                Command::Domain(command) => self.handle_command(command),
-                Command::Internal(action) => action(&mut self),
-            }
+            self.handle_command(command);
             self.advance_idle_work();
             if self.advance_shutdown() {
                 break;
@@ -202,186 +199,51 @@ impl SessionActor {
 
     fn drain_deferred(&mut self) {
         while !self.writing
-            && let Some(command) = self.deferred.pop_front()
+            && let Some(action) = self.deferred.pop_front()
         {
-            self.dispatch_command(command);
+            action(self);
         }
     }
 
-    pub(super) fn handle_command(&mut self, command: SessionCommand) {
+    pub(super) fn handle_command(&mut self, command: Command) {
         let defer = self.writing
-            && match &command {
-                SessionCommand::Read { .. }
-                | SessionCommand::ReadSubagent { .. }
-                | SessionCommand::Compact { .. }
-                | SessionCommand::Rename { .. }
-                | SessionCommand::Rewind { .. }
-                | SessionCommand::SwitchBranch { .. }
-                | SessionCommand::FinishInspect { .. } => true,
-                // Validate the queue before a concurrent rename finishes and drains it,
-                // even when the turn has already settled.
-                SessionCommand::InvalidatePrefix { .. } => {
-                    self.state.pending_model.is_none() && self.state.turn.is_none()
-                }
-                SessionCommand::UpdateSettings { .. } | SessionCommand::Submit { .. } => {
-                    self.state.turn.is_none() && self.lifecycle.is_active()
-                }
-                SessionCommand::Status { .. }
-                | SessionCommand::StartInitial { .. }
-                | SessionCommand::AnswerQuestion { .. }
-                | SessionCommand::Abort { .. }
-                | SessionCommand::StopSubagent { .. }
-                | SessionCommand::StopBackgroundTask { .. }
-                | SessionCommand::BeginInspect { .. }
-                | SessionCommand::TryMarkClosingIfIdle { .. }
-                | SessionCommand::ClearClosing { .. }
-                | SessionCommand::Shutdown { .. } => false,
+            && match command.timing {
+                Timing::Immediate => false,
+                Timing::AfterWrite => true,
+                Timing::AllowDuringTurn => self.state.turn.is_none() && self.lifecycle.is_active(),
+                // Validate queued settings before a concurrent rename can commit them.
+                Timing::InvalidatePrefix => self.state.pending_model.is_none() && self.state.turn.is_none(),
             };
         if defer {
-            self.deferred.push_back(command);
+            self.deferred.push_back(command.action);
         } else {
-            self.dispatch_command(command);
+            (command.action)(self);
         }
     }
 
-    fn dispatch_command(&mut self, command: SessionCommand) {
-        match command {
-            SessionCommand::Status { reply } => {
-                let _ = reply.send(self.status());
+    pub(super) fn invalidate_prefix(&mut self, catalog: Option<&protocol::RedactedModelCatalog>) {
+        self.resources.handles.prefix_cache.invalidate();
+        self.state.cancel_inspect();
+        self.invalidate_context_view();
+        if let Some(catalog) = catalog {
+            let mut changed = false;
+            let next_window = catalog.context_window(&self.state.model);
+            if self.state.last_context_window != next_window {
+                let old_usage = self.view.context_usage(&self.state.model, self.state.last_context_window);
+                self.state.last_context_window = next_window;
+                let next_usage = self.view.context_usage(&self.state.model, next_window);
+                changed |= old_usage != next_usage;
             }
-            SessionCommand::Read { reply } => self.read(reply),
-            SessionCommand::AnswerQuestion { item_id, answers, reply } => {
-                let result = self
-                    .state
-                    .questions()
-                    .ok_or_else(|| ConversationError::Message("该任务已停止等待回答。".into()))
-                    .and_then(|questions| {
-                        questions.answer(&item_id, answers).map_err(ConversationError::Message)
-                    });
-                let _ = reply.send(result);
-            }
-            SessionCommand::Abort { reply } => {
-                let _ = reply.send(self.abort());
-            }
-            SessionCommand::InvalidatePrefix { catalog } => {
-                self.resources.handles.prefix_cache.invalidate();
-                self.state.cancel_inspect();
-                self.invalidate_context_view();
-                if let Some(catalog) = catalog {
-                    let mut changed = false;
-                    let next_window = catalog.context_window(&self.state.model);
-                    if self.state.last_context_window != next_window {
-                        let old_usage =
-                            self.view.context_usage(&self.state.model, self.state.last_context_window);
-                        self.state.last_context_window = next_window;
-                        let next_usage = self.view.context_usage(&self.state.model, next_window);
-                        changed |= old_usage != next_usage;
-                    }
-                    if let Some(pending) = self.state.pending_model.as_mut() {
-                        if let Some(window) = catalog.context_window(&pending.selection) {
-                            pending.context_window = window;
-                        } else {
-                            self.state.pending_model = None;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        self.publish_changed();
-                    }
+            if let Some(pending) = self.state.pending_model.as_mut() {
+                if let Some(window) = catalog.context_window(&pending.selection) {
+                    pending.context_window = window;
+                } else {
+                    self.state.pending_model = None;
+                    changed = true;
                 }
             }
-            SessionCommand::BeginInspect { shutdown, reply } => {
-                let result =
-                    if shutdown.is_cancelled() || self.state.turn.is_some() || self.view.context.is_some() {
-                        Ok(None)
-                    } else if !self.lifecycle.is_active() {
-                        Err(ConversationError::Busy)
-                    } else {
-                        Ok(Some(InspectPermit {
-                            cancel: self.state.inspect_cancel.clone(),
-                            context_window: self.state.last_context_window,
-                        }))
-                    };
-                let _ = reply.send(result);
-            }
-            SessionCommand::FinishInspect { shutdown, cancel, result, reply } => {
-                let outcome =
-                    if shutdown.is_cancelled() || self.state.turn.is_some() || self.view.context.is_some() {
-                        Ok(())
-                    } else if !self.lifecycle.is_active() || cancel.is_cancelled() {
-                        Err(ConversationError::Busy)
-                    } else {
-                        result
-                            .map(|context| self.publish_event(protocol::TurnEvent::ContextLoaded { context }))
-                    };
-                let _ = reply.send(outcome);
-            }
-            SessionCommand::TryMarkClosingIfIdle { reply } => {
-                let _ = reply.send(self.try_mark_closing_if_idle());
-            }
-            SessionCommand::ClearClosing { reply } => {
-                self.clear_closing();
-                let _ = reply.send(());
-            }
-            SessionCommand::Shutdown { exit, reply } => {
-                self.request_shutdown(exit, reply);
-            }
-
-            SessionCommand::StartInitial { reply, .. } if !self.lifecycle.is_active() => {
-                let _ = reply.send(Err(ConversationError::Busy));
-            }
-            SessionCommand::Submit { reply, .. }
-            | SessionCommand::Compact { reply }
-            | SessionCommand::Rename { reply, .. }
-            | SessionCommand::UpdateSettings { reply, .. }
-            | SessionCommand::StopSubagent { reply, .. }
-            | SessionCommand::StopBackgroundTask { reply, .. }
-                if !self.lifecycle.is_active() =>
-            {
-                let _ = reply.send(Err(ConversationError::Busy));
-            }
-            SessionCommand::Rewind { reply, .. } if !self.lifecycle.is_active() => {
-                let _ = reply.send(Err(ConversationError::Busy));
-            }
-            SessionCommand::SwitchBranch { reply, .. } if !self.lifecycle.is_active() => {
-                let _ = reply.send(Err(ConversationError::Busy));
-            }
-
-            SessionCommand::StartInitial { input, reply } => {
-                let result = self.start(input).map(|()| self.start_result());
-                let _ = reply.send(result);
-            }
-            SessionCommand::Submit { input, reply } => {
-                let _ = reply.send(self.start(input));
-            }
-            SessionCommand::Compact { reply } => {
-                let _ = reply.send(self.compact());
-            }
-            SessionCommand::Rename { name, reply } => self.rename(name, reply),
-            SessionCommand::UpdateSettings { selection, context_window, reply } => {
-                self.update_settings(selection, context_window, reply);
-            }
-            SessionCommand::Rewind {
-                message_id,
-                message,
-                keep_image_ids,
-                reply,
-            } => {
-                self.rewind(message_id, message, keep_image_ids, reply);
-            }
-            SessionCommand::SwitchBranch { entry_id, reply } => self.switch_branch(entry_id, reply),
-            SessionCommand::ReadSubagent { agent_id, reply } => self.read_subagent(&agent_id, reply),
-            SessionCommand::StopSubagent { agent_id, reply } => {
-                let result = self
-                    .resources
-                    .handles
-                    .collaboration
-                    .stop_by_user(&agent_id)
-                    .map_err(ConversationError::Message);
-                let _ = reply.send(result);
-            }
-            SessionCommand::StopBackgroundTask { task_id, reply } => {
-                self.stop_background_task(task_id, reply);
+            if changed {
+                self.publish_changed();
             }
         }
     }
@@ -426,14 +288,14 @@ impl SessionActor {
             let result = tokio::task::spawn_blocking(move || work(&resources))
                 .await
                 .expect("session write completes while the runtime is running");
-            let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+            let _ = mailbox.send(Command::new(Immediate, move |actor| {
                 actor.writing = false;
                 complete(actor, result);
-            })));
+            }));
         });
     }
 
-    fn rename(&mut self, name: String, reply: oneshot::Sender<Result<(), ConversationError>>) {
+    pub(super) fn rename(&mut self, name: String, reply: Reply) {
         self.write(
             move |resources| {
                 resources.handles.session.with_sync(|writer| {
@@ -453,11 +315,11 @@ impl SessionActor {
         );
     }
 
-    fn update_settings(
+    pub(super) fn update_settings(
         &mut self,
         selection: protocol::ModelSelection,
         context_window: u64,
-        reply: oneshot::Sender<Result<(), ConversationError>>,
+        reply: Reply,
     ) {
         if self.state.turn.is_some() {
             if self.state.model == selection {
@@ -500,7 +362,7 @@ impl SessionActor {
         &mut self,
         selection: protocol::ModelSelection,
         context_window: u64,
-        reply: Option<oneshot::Sender<Result<(), ConversationError>>>,
+        reply: Option<Reply>,
     ) {
         let saved = selection.clone();
         self.write(
@@ -541,7 +403,7 @@ impl SessionActor {
         );
     }
 
-    fn try_mark_closing_if_idle(&mut self) -> bool {
+    pub(super) fn try_mark_closing_if_idle(&mut self) -> bool {
         if !self.lifecycle.is_active() || self.has_work() {
             return false;
         }
@@ -550,7 +412,7 @@ impl SessionActor {
         true
     }
 
-    fn clear_closing(&mut self) {
+    pub(super) fn clear_closing(&mut self) {
         if matches!(self.lifecycle, LifecyclePhase::Quiesced) {
             self.lifecycle = LifecyclePhase::Active;
             self.state.inspect_cancel = CancellationToken::new();
@@ -573,7 +435,11 @@ impl SessionActor {
         self.writing
     }
 
-    fn request_shutdown(&mut self, exit: bool, reply: Option<oneshot::Sender<Result<(), String>>>) {
+    pub(super) fn request_shutdown(
+        &mut self,
+        exit: bool,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
+    ) {
         self.state.inspect_cancel.cancel();
         if matches!(self.state.phase(), protocol::SessionPhase::Running | protocol::SessionPhase::Compacting)
         {
@@ -610,9 +476,9 @@ impl SessionActor {
                         (Err(child), Err(parent)) => Err(format!("{child}; {parent}")),
                         (children, parent) => children.and(parent),
                     };
-                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+                    let _ = mailbox.send(Command::new(Immediate, move |actor| {
                         actor.lifecycle.finish_background(result);
-                    })));
+                    }));
                 });
                 false
             }

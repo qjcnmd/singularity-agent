@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use super::ConversationError;
 use super::actor::{SessionActor, WorkerKind};
+use super::{ConversationError, Reply, SubagentSnapshot};
 use protocol::{SessionFailure, SessionOperation, StreamEvent};
-use tokio::sync::oneshot;
 
 impl SessionActor {
     pub(super) fn on_subagents_updated(&mut self) {
@@ -14,15 +13,7 @@ impl SessionActor {
         });
     }
 
-    pub(super) fn read_subagent(
-        &mut self,
-        agent_id: &str,
-        reply: oneshot::Sender<Result<super::SubagentSnapshot, ConversationError>>,
-    ) {
-        if !self.lifecycle.is_active() {
-            let _ = reply.send(Err(ConversationError::Busy));
-            return;
-        }
+    pub(super) fn read_subagent(&mut self, agent_id: &str, reply: Reply<SubagentSnapshot>) {
         let target = self.resources.handles.collaboration.history_target(agent_id);
         self.workers.spawn(WorkerKind::Auxiliary, async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -44,11 +35,7 @@ impl SessionActor {
         });
     }
 
-    pub(super) fn stop_background_task(
-        &mut self,
-        task_id: String,
-        reply: oneshot::Sender<Result<(), ConversationError>>,
-    ) {
+    pub(super) fn stop_background_task(&mut self, task_id: String, reply: Reply) {
         let tasks = Arc::clone(&self.resources.handles.bash_tasks);
         self.workers.spawn(WorkerKind::Auxiliary, async move {
             let result = tasks.stop(&task_id).await.map_err(ConversationError::Message);

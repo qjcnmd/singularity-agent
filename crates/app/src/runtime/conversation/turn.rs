@@ -8,7 +8,7 @@ use protocol::{ModelSelection, ThreadSummary, TurnCompletionStatus, TurnErrorDet
 use tokio_util::sync::CancellationToken;
 
 use super::actor::ConversationResources;
-use super::{Command, Conversation, ConversationError, InspectPermit, Mailbox, Operation, SessionCommand};
+use super::{AfterWrite, Command, Conversation, ConversationError, Immediate, Mailbox, Operation};
 
 pub(super) struct OperationSettlement {
     pub(super) summary_snapshot: (u64, ThreadSummary),
@@ -57,7 +57,7 @@ impl ConversationResources {
             context_window,
         } = ready;
         let started = Arc::clone(operation);
-        let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+        let _ = mailbox.send(Command::new(Immediate, move |actor| {
             if actor.state.model == started.selection {
                 actor.state.last_context_window = Some(context_window);
             }
@@ -65,7 +65,7 @@ impl ConversationResources {
                 actor.apply_committed_entry(&entry, Some(summary));
             }
             actor.publish_event(TurnEvent::TurnStarted { started_at });
-        })));
+        }));
 
         let outcome = match agent.run(sink, &operation.token).await {
             Ok(()) | Err(AgentError::Aborted) if operation.user_stopped() => {
@@ -183,13 +183,30 @@ impl ConversationResources {
     }
 }
 
+struct InspectPermit {
+    cancel: CancellationToken,
+    context_window: Option<u64>,
+}
+
 impl Conversation {
     pub(crate) async fn inspect_context(
         &self,
         shutdown: &CancellationToken,
     ) -> Result<(), ConversationError> {
+        let stopping = shutdown.clone();
         let Some(InspectPermit { cancel, context_window }) = self
-            .request(|reply| SessionCommand::BeginInspect { shutdown: shutdown.clone(), reply })
+            .call(Immediate, move |actor| {
+                if actor.skip_inspect(&stopping) {
+                    Ok(None)
+                } else if !actor.lifecycle.is_active() {
+                    Err(ConversationError::Busy)
+                } else {
+                    Ok(Some(InspectPermit {
+                        cancel: actor.state.inspect_cancel.clone(),
+                        context_window: actor.state.last_context_window,
+                    }))
+                }
+            })
             .await??
         else {
             return Ok(());
@@ -211,13 +228,23 @@ impl Conversation {
                 &cancel,
             ) => result.map_err(ConversationError::from),
         };
-        self.request(|reply| SessionCommand::FinishInspect {
-            shutdown: shutdown.clone(),
-            cancel,
-            result,
-            reply,
+        let stopping = shutdown.clone();
+        self.call(AfterWrite, move |actor| {
+            if actor.skip_inspect(&stopping) {
+                Ok(())
+            } else if !actor.lifecycle.is_active() || cancel.is_cancelled() {
+                Err(ConversationError::Busy)
+            } else {
+                result.map(|context| actor.publish_event(protocol::TurnEvent::ContextLoaded { context }))
+            }
         })
         .await?
+    }
+}
+
+impl super::SessionActor {
+    fn skip_inspect(&self, shutdown: &CancellationToken) -> bool {
+        shutdown.is_cancelled() || self.state.turn.is_some() || self.view.context.is_some()
     }
 }
 

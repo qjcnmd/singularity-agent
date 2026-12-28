@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::actor::{LifecyclePhase, SessionActor, WorkerKind};
 use super::turn::OperationSettlement;
-use super::{AppServices, Command, Operation, SessionCommand};
+use super::{AfterWrite, AppServices, Command, Immediate, Operation};
 use crate::desktop::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
 struct TempDir(PathBuf);
@@ -165,24 +165,20 @@ async fn shutdown_waits_for_auxiliary_workers_to_finish() {
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     mailbox
-        .send(Command::Internal(Box::new(move |actor| {
+        .send(Command::new(Immediate, move |actor| {
             actor.workers.spawn(WorkerKind::Auxiliary, async move {
                 let _ = started_tx.send(());
                 let _ = release_rx.await;
             });
-        })))
+        }))
         .expect("spawn auxiliary worker");
     let actor_task = tokio::spawn(actor.run(mailbox_rx));
     started_rx.await.expect("auxiliary worker started");
 
     let (quiesce_tx, quiesce_rx) = oneshot::channel();
-    mailbox
-        .send(Command::Domain(SessionCommand::Shutdown { exit: false, reply: Some(quiesce_tx) }))
-        .expect("request quiesce");
+    mailbox.send(Command::shutdown(false, Some(quiesce_tx))).expect("request quiesce");
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    mailbox
-        .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
-        .expect("request shutdown");
+    mailbox.send(Command::shutdown(true, Some(shutdown_tx))).expect("request shutdown");
     let early = tokio::time::timeout(std::time::Duration::from_millis(120), &mut shutdown_rx).await;
     assert!(early.is_err(), "quiesce must not finish while an auxiliary worker still holds files");
 
@@ -286,7 +282,7 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
         let mailbox = mailbox.clone();
         async move {
             let (tx, rx) = oneshot::channel();
-            mailbox.send(Command::Domain(SessionCommand::Read { reply: tx })).expect("read");
+            mailbox.send(Command::new(AfterWrite, move |actor| actor.read(tx))).expect("read");
             rx.await.expect("recv").expect("read ok").runtime
         }
     };
@@ -294,23 +290,17 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
         let mailbox = mailbox.clone();
         async move {
             let (tx, rx) = oneshot::channel();
-            mailbox
-                .send(Command::Domain(SessionCommand::UpdateSettings {
-                    selection,
-                    context_window,
-                    reply: tx,
-                }))
-                .expect("update");
+            mailbox.send(Command::update_settings(selection, context_window, tx)).expect("update");
             rx.await.expect("recv").expect("update ok");
         }
     };
 
     let (busy_tx, busy_rx) = oneshot::channel();
     mailbox
-        .send(Command::Internal(Box::new(move |actor| {
+        .send(Command::new(Immediate, move |actor| {
             actor.begin_operation(Operation::new(SessionOperation::Turn, actor.state.model.clone()));
             let _ = busy_tx.send(());
-        })))
+        }))
         .expect("mark busy");
     busy_rx.await.expect("busy applied");
 
@@ -364,11 +354,11 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
         })
     };
     mailbox
-        .send(Command::Domain(SessionCommand::InvalidatePrefix { catalog: Some(catalog("high")) }))
+        .send(Command::invalidate_prefix(Some(catalog("high"))))
         .expect("refresh keyless provider");
     assert_eq!(read_runtime().await.pending_selection.as_ref(), Some(&next_a));
     mailbox
-        .send(Command::Domain(SessionCommand::InvalidatePrefix { catalog: Some(catalog("low")) }))
+        .send(Command::invalidate_prefix(Some(catalog("low"))))
         .expect("invalidate catalog with dropped reasoning variant");
     assert_eq!(read_runtime().await.pending_selection, None);
 
@@ -380,22 +370,15 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     let gen_before = prefix_cache.generation();
     let (rename_tx, rename_rx) = oneshot::channel();
     mailbox
-        .send(Command::Internal(Box::new(move |actor| {
-            actor.handle_command(SessionCommand::Rename {
-                name: "Renamed while busy".into(),
-                reply: rename_tx,
-            });
+        .send(Command::new(Immediate, move |actor| {
+            actor.handle_command(Command::rename("Renamed while busy".into(), rename_tx));
             assert!(actor.is_writing());
-            actor.handle_command(SessionCommand::InvalidatePrefix { catalog: Some(invalidated) });
+            actor.handle_command(Command::invalidate_prefix(Some(invalidated)));
             assert!(actor.state.pending_model.is_none());
-            actor.handle_command(SessionCommand::UpdateSettings {
-                selection: queued,
-                context_window: 128_000,
-                reply: update_tx,
-            });
+            actor.handle_command(Command::update_settings(queued, 128_000, update_tx));
             actor
                 .settle(SessionOperation::Turn, OperationSettlement { summary_snapshot, terminal: Ok(None) });
-        })))
+        }))
         .expect("overlap rename and settle");
     update_rx.await.expect("update recv").expect("update ok");
     rename_rx.await.expect("rename recv").expect("rename ok");
@@ -406,9 +389,7 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     assert_ne!(prefix_cache.generation(), gen_before);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    mailbox
-        .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
-        .expect("shutdown");
+    mailbox.send(Command::shutdown(true, Some(shutdown_tx))).expect("shutdown");
     shutdown_rx.await.expect("shutdown recv").expect("shutdown ok");
     actor_task.await.expect("actor exits cleanly");
 

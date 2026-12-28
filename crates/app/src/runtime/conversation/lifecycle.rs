@@ -3,11 +3,10 @@ use std::sync::Arc;
 use super::actor::{SessionActor, WorkerKind};
 use super::state::TurnLifecycle;
 use super::turn::OperationSettlement;
-use super::{Command, ConversationError, Operation};
+use super::{Command, ConversationError, Immediate, Operation, Reply};
 use crate::runtime::history::HistoryProjector;
 use agent::agent::{QueuedInput, UserInput};
 use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnEvent};
-use tokio::sync::oneshot;
 
 impl SessionActor {
     pub(super) fn begin_operation(&mut self, operation: Operation) -> Arc<Operation> {
@@ -108,15 +107,15 @@ impl SessionActor {
         let source = operation.source;
         self.workers.spawn(WorkerKind::Operation(source), async move {
             let mut emit = |event| {
-                let _ = mailbox.send(Command::Internal(Box::new(move |actor| actor.on_event(event))));
+                let _ = mailbox.send(Command::new(Immediate, move |actor| actor.on_event(event)));
             };
             let settlement = match source {
                 SessionOperation::Turn => resources.run_single_turn(&operation, &mailbox, &mut emit).await,
                 SessionOperation::Compaction => resources.compact_thread(&operation, &mut emit).await,
             };
-            let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+            let _ = mailbox.send(Command::new(Immediate, move |actor| {
                 actor.settle(source, settlement);
-            })));
+            }));
         });
     }
 
@@ -135,7 +134,7 @@ impl SessionActor {
         message_id: String,
         message: protocol::MessageInput,
         keep_image_ids: Vec<String>,
-        reply: oneshot::Sender<Result<Box<protocol::SessionReadResult>, ConversationError>>,
+        reply: Reply<Box<protocol::SessionReadResult>>,
     ) {
         if let Err(error) = self.check_branch_idle("编辑").and_then(|()| {
             let history = self.view.snapshot_history()?;
@@ -226,11 +225,7 @@ impl SessionActor {
         );
     }
 
-    pub(super) fn switch_branch(
-        &mut self,
-        entry_id: String,
-        reply: oneshot::Sender<Result<protocol::SessionReadResult, ConversationError>>,
-    ) {
+    pub(super) fn switch_branch(&mut self, entry_id: String, reply: Reply<protocol::SessionReadResult>) {
         if let Err(error) = self.check_branch_idle("切换分支") {
             let _ = reply.send(Err(error));
             return;
