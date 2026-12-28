@@ -29,13 +29,11 @@ pub(super) enum RunResult {
     Interrupted,
 }
 
-#[derive(Clone)]
 pub(super) struct ChildRun {
     pub(super) dir: PathBuf,
     pub(super) parent: SessionHandles,
     pub(super) config: AgentConfig,
     pub(super) selection: ModelSelection,
-    pub(super) resume: bool,
     pub(super) inbox: SteeringInboxHandle,
     pub(super) collaboration: Collaboration,
     pub(super) cancel: CancellationToken,
@@ -58,8 +56,8 @@ pub fn history(dir: &Path) -> Result<SessionManager, String> {
         .map_err(|error| error.to_string())
 }
 
-fn open_session(input: &ChildRun) -> Result<SessionManager, String> {
-    if input.resume {
+fn open_session(input: &ChildRun, resume: bool) -> Result<SessionManager, String> {
+    if resume {
         return history(&input.dir);
     }
     let id = child_id(&input.dir)?;
@@ -71,29 +69,29 @@ fn open_session(input: &ChildRun) -> Result<SessionManager, String> {
         .map_err(|error| error.to_string())
 }
 
-fn prepare(input: ChildRun, turn_id: String) -> Result<Agent, String> {
+fn prepare(input: &ChildRun, resume: bool, turn_id: String) -> Result<Agent, String> {
     if input.cancel.is_cancelled() {
         return Err(AgentError::Aborted.to_string());
     }
-    let mut session = open_session(&input)?;
+    let mut session = open_session(input, resume)?;
     let provider =
         ModelClient::new(&input.parent.models, &input.selection).map_err(|error| error.to_string())?;
     session.append_operation_started(turn_id).map_err(|error| error.to_string())?;
     let inbox = input.inbox.clone();
     let handles = SessionHandles::new(
         SessionWriter::new(session),
-        input.parent.models,
-        input.parent.mcp,
+        Arc::clone(&input.parent.models),
+        Arc::clone(&input.parent.mcp),
         input.parent.prefix_cache.config_epoch(),
-        input.inbox,
-        input.collaboration,
+        input.inbox.clone(),
+        input.collaboration.clone(),
         move |update| {
             if let crate::tools::BashTaskUpdate::Failed { task, .. } = update {
                 inbox.enqueue(super::QueuedInput::background(task.task_id));
             }
         },
     );
-    let requests = RequestContext::new(provider, input.config, handles);
+    let requests = RequestContext::new(provider, input.config.clone(), handles);
     Ok(Agent::new(requests, Default::default()))
 }
 
@@ -108,7 +106,8 @@ fn failure(error: &AgentError) -> String {
 }
 
 pub(super) async fn run(
-    input: ChildRun,
+    input: Arc<ChildRun>,
+    resume: bool,
     turn_id: String,
     resident: Option<Agent>,
     mut on_event: impl FnMut(AgentEvent) + Send + 'static,
@@ -119,7 +118,7 @@ pub(super) async fn run(
         Some(agent) => agent,
         None => {
             let start = turn_id.clone();
-            tokio::task::spawn_blocking(move || prepare(input, start))
+            tokio::task::spawn_blocking(move || prepare(&input, resume, start))
                 .await
                 .map_err(|error| error.to_string())??
         }
@@ -163,8 +162,8 @@ async fn run_turn(
     continuing: bool,
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<RunResult, String> {
-    let handles = agent.requests.handles.clone();
     if continuing {
+        let handles = &agent.requests.handles;
         tokio::select! {
             () = cancel.cancelled() => return Ok(RunResult::Stopped),
             () = agent.inbox().wait(false) => {}
@@ -183,6 +182,7 @@ async fn run_turn(
             .map_err(|e| e.to_string())?;
     }
     let mut result = agent.run(on_event, cancel).await.map_err(|e| failure(&e));
+    let handles = &agent.requests.handles;
     if result.is_ok()
         && let Some(error) = handles.bash_tasks.completion_error()
     {

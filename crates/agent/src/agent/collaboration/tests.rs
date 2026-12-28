@@ -157,14 +157,7 @@ async fn followups_share_one_child_history_across_parent_branches() {
     let slot = || Slot {
         dir: dir.clone(),
         record: test_subagent_meta(&id, State::Running, None),
-        active: Some(Active {
-            live: Default::default(),
-            turn_id: new_entry_id(),
-            inbox: inbox.clone(),
-            cancel: CancellationToken::new(),
-            stop_source: None,
-            last_message: None,
-        }),
+        active: Some(Active::new(inbox.clone())),
     };
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -184,10 +177,10 @@ async fn followups_share_one_child_history_across_parent_branches() {
         let mut slots = group.lock();
         let slot = slots.get_mut(&id).unwrap();
         slot.record.visible.state = State::Waiting;
-        slot.active.as_mut().unwrap().last_message = Some("Which branch?".into());
+        slot.active.as_mut().unwrap().live.last_message = Some("Which branch?".into());
         slot.send("two".into()).unwrap();
         assert_eq!(slot.record.visible.state, State::Running);
-        assert!(slot.active.as_ref().unwrap().last_message.is_none());
+        assert!(slot.active.as_ref().unwrap().live.last_message.is_none());
     }
     let second = inbox.first_user_id().unwrap();
     ctx.handles.steering_inbox = inbox.clone();
@@ -243,17 +236,9 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
         Slot {
             dir: cwd,
             record: test_subagent_meta("child", State::Running, None),
-            active: Some(Active {
-                live: Default::default(),
-                turn_id: new_entry_id(),
-                inbox: child_inbox.clone(),
-                cancel: CancellationToken::new(),
-                stop_source: None,
-                last_message: None,
-            }),
+            active: Some(Active::new(child_inbox.clone())),
         },
     );
-    let mut tools = Vec::new();
     group.observe(
         "child",
         AgentEvent::Turn(TurnEvent::ItemUpdated {
@@ -266,7 +251,6 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
                 todos: None,
             },
         }),
-        &mut tools,
     );
     assert_eq!(
         c.list()[0].activity,
@@ -321,15 +305,9 @@ async fn finalizing_accepts_followups_and_honors_suppression_until_the_last_writ
             Err("[child] Failed: process still running".to_owned()),
         ),
     ] {
-        let cancel = CancellationToken::new();
-        group.lock().get_mut("child").unwrap().active = Some(Active {
-            live: Default::default(),
-            turn_id: new_entry_id(),
-            inbox: child_inbox.clone(),
-            cancel: cancel.clone(),
-            stop_source: None,
-            last_message: None,
-        });
+        let active = Active::new(child_inbox.clone());
+        let cancel = active.cancel.clone();
+        group.lock().get_mut("child").unwrap().active = Some(active);
         let (result, resumed) = tokio::join!(c.shutdown(), async {
             cancel.cancelled().await;
             group.finish_run("child", run, None)
@@ -364,14 +342,7 @@ async fn unconsumed_assignment_is_not_a_followup_and_delivery_waits_for_parent_c
         Slot {
             dir: cwd,
             record: test_subagent_meta("child", State::Running, None),
-            active: Some(Active {
-                live: Default::default(),
-                turn_id: new_entry_id(),
-                inbox: child_inbox,
-                cancel: CancellationToken::new(),
-                stop_source: None,
-                last_message: None,
-            }),
+            active: Some(Active::new(child_inbox)),
         },
     );
     assert!(!group.finish_run("child", RunResult::Failed("unavailable".into()), initial.as_deref()));
