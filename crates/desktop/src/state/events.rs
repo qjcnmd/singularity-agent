@@ -165,11 +165,10 @@ impl AppStore {
                     self.backend.skills.invalidate(Some(&root));
                     self.backend.file_tabs.close_workspace_changes(&root);
                     self.backend.open_documents.retain(|(ws, _), _| ws != &key);
-                    self.pending.failed_file_tabs.retain(|(ws, _), _| ws != &key);
+                    self.pending.file_reads.retain(|(ws, _), _| ws != &key);
                     self.backend.context_preview.remove(&key);
                     self.pending.context_preview_errors.remove(&key);
                     self.pending.context_preview_req_seq.remove(&key);
-                    self.backend.changes_version_by_ws.remove(&key);
                     for id in &removed_ids {
                         self.discard_session_data(id);
                     }
@@ -447,11 +446,11 @@ impl AppStore {
                 let key = workspace::workspace_doc_key(&cwd, &path);
                 match result {
                     Ok(doc) => {
-                        self.pending.failed_file_tabs.remove(&key);
+                        self.pending.file_reads.remove(&key);
                         self.backend.open_documents.insert(key, doc);
                     }
                     Err(err) => {
-                        self.pending.failed_file_tabs.insert(key, err.message);
+                        self.pending.file_reads.insert(key, LoadStatus::Error(err.message));
                     }
                 }
                 true

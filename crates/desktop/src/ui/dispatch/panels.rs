@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::state::execution::SessionContext;
@@ -170,27 +169,27 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             ensure_data_loaded(app);
         }
         FilePanelAction::CloseTab(id) => {
-            let closed_doc_key = app.store.backend.file_tabs.tabs.iter().find_map(|tab| match tab {
-                FileTab::File { id: tid, cwd, path, .. } if tid == &id => Some(workspace_doc_key(cwd, path)),
-                _ => None,
-            });
-            app.store.backend.file_tabs.close(&id);
-            let open_ids: BTreeSet<String> =
-                app.store.backend.file_tabs.tabs.iter().map(|t| t.id().to_owned()).collect();
-            app.file_panel.prune_tabs(&open_ids);
+            let tabs = &mut app.store.backend.file_tabs;
+            let closed_doc_key = tabs.tab(&id).and_then(FileTab::document_key);
+            tabs.close(&id);
+            app.file_panel.markdown_source_tabs.remove(&id);
             if let Some(doc_key) = closed_doc_key {
                 let skill_doc_key = app
                     .settings
                     .selected_skill
                     .as_ref()
                     .and_then(|sk| settings_workspace(app).map(|ws| workspace_doc_key(&ws, &sk.path)));
-                let still_open = app.store.backend.file_tabs.tabs.iter().any(|tab| match tab {
-                    FileTab::File { cwd, path, .. } => workspace_doc_key(cwd, path) == doc_key,
-                    FileTab::Changes { .. } | FileTab::Subagent { .. } => false,
-                });
+                let still_open = app
+                    .store
+                    .backend
+                    .file_tabs
+                    .tabs
+                    .iter()
+                    .filter_map(FileTab::document_key)
+                    .any(|key| key == doc_key);
                 if !still_open && skill_doc_key.as_ref() != Some(&doc_key) {
                     app.store.backend.open_documents.remove(&doc_key);
-                    app.store.pending.failed_file_tabs.remove(&doc_key);
+                    app.store.pending.file_reads.remove(&doc_key);
                 }
             }
             if app.store.backend.file_tabs.tabs.is_empty() {
@@ -276,12 +275,8 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             }
         }
         FilePanelAction::RetryTab(id) => {
-            if let Some(FileTab::File { cwd, path, .. }) =
-                app.store.backend.file_tabs.tabs.iter().find(|t| t.id() == id).cloned()
-            {
-                let key = workspace_doc_key(&cwd, &path);
-                app.store.pending.failed_file_tabs.remove(&key);
-                app.file_panel.tab_errors.remove(&id);
+            if let Some(key) = app.store.backend.file_tabs.tab(&id).and_then(FileTab::document_key) {
+                app.store.pending.file_reads.remove(&key);
             }
             ensure_data_loaded(app);
         }

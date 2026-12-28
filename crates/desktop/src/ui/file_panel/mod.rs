@@ -3,7 +3,7 @@ mod subagent;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::CachedTheme;
 use super::conversation::{ConversationAction, ConversationUi};
@@ -60,8 +60,6 @@ pub struct FilePanelUi {
     pub markdown_source_tabs: BTreeSet<String>,
     pub resizing: bool,
     pub resize_start_width: f32,
-    pub loading_tabs: BTreeSet<String>,
-    pub tab_errors: BTreeMap<String, String>,
     pub copied_key: TimedFlag<String>,
     pub revealed_tab: Option<String>,
     drawer: DrawerTween,
@@ -74,8 +72,6 @@ impl Default for FilePanelUi {
             markdown_source_tabs: BTreeSet::new(),
             resizing: false,
             resize_start_width: 0.0,
-            loading_tabs: BTreeSet::new(),
-            tab_errors: BTreeMap::new(),
             copied_key: TimedFlag::default(),
             revealed_tab: None,
             drawer: DrawerTween::new(DUR_DRAWER, 0.0),
@@ -98,11 +94,6 @@ impl FilePanelUi {
 
     pub fn toggle_markdown_source(&mut self, tab_id: &str) {
         toggle_set(&mut self.markdown_source_tabs, tab_id);
-    }
-    pub fn prune_tabs(&mut self, open_ids: &BTreeSet<String>) {
-        self.markdown_source_tabs.retain(|id| open_ids.contains(id));
-        self.loading_tabs.retain(|id| open_ids.contains(id));
-        self.tab_errors.retain(|id, _| open_ids.contains(id));
     }
     pub fn clear_expired(&mut self, clock_sec: f64) -> bool {
         self.copied_key.clear_expired(clock_sec)
@@ -157,10 +148,6 @@ pub(super) fn small_icon_btn<S: 'static>(
 ) -> El {
     small_icon_btn_color(label, ic, size, tokens.ink_soft, tokens, on_press)
 }
-pub(super) fn find_open_document<'a>(store: &'a AppStore, cwd: &str, path: &str) -> Option<&'a TextDocument> {
-    store.backend.open_documents.get(&crate::state::workspace::workspace_doc_key(cwd, path))
-}
-
 pub fn file_panel_view<S: 'static>(
     store: &AppStore,
     theme: &CachedTheme,
@@ -174,9 +161,11 @@ pub fn file_panel_view<S: 'static>(
         return el().key("file-panel-empty");
     };
     let mut body = col().w_full().min_w(0.0);
-    let content = if ui.loading_tabs.contains(active.id()) {
-        el()
-    } else if let Some(err) = ui.tab_errors.get(active.id()) {
+    let (doc, error) = match active {
+        FileTab::File { cwd, path, .. } => store.document_and_error(cwd, path),
+        FileTab::Changes { .. } | FileTab::Subagent { .. } => (None, None),
+    };
+    let content = if let Some(err) = error {
         let (tid, act) = (active.id().to_owned(), on_action.clone());
         inline_error_retry_row(err, 12.0, 16.0, false, "重试", tokens, move |s: &mut S| {
             act(s, FilePanelAction::RetryTab(tid.clone()));
@@ -192,7 +181,7 @@ pub fn file_panel_view<S: 'static>(
                 None => el(),
                 Some(files) => changed_files_body(cwd, files, store, tokens, syn_theme, on_action.clone()),
             },
-            FileTab::File { id, path, cwd, .. } => match find_open_document(store, cwd, path) {
+            FileTab::File { id, path, .. } => match doc {
                 Some(doc) if is_markdown(path) && !ui.markdown_source_tabs.contains(id) => {
                     el().w_full().px(20.0).pt(4.0).pb(24.0).child(markdown_document_view_interactive(
                         &doc.content,
@@ -263,7 +252,7 @@ pub fn file_panel_view<S: 'static>(
         .fill(tokens.canvas)
         .child(tab_bar_view(store, active, tokens, on_action.clone()))
         .child(hline(tokens.line))
-        .child(toolbar_view(store, active, tokens, ui, on_action))
+        .child(toolbar_view(store, active, doc, tokens, ui, on_action))
         .child(body.key(format!("file-body-{}", active.id())).grow(1.0).min_h(0.0).scroll(ScrollSpec {
             stick_bottom: matches!(active, FileTab::Subagent { .. }),
         }));
@@ -376,9 +365,10 @@ pub(super) fn tab_bar_view<S: 'static>(
         )
 }
 
-pub(super) fn toolbar_view<S: 'static>(
+fn toolbar_view<S: 'static>(
     store: &AppStore,
     active: &FileTab,
+    doc: Option<&TextDocument>,
     tokens: &ThemeTokens,
     ui: &FilePanelUi,
     on_action: impl Fn(&mut S, FilePanelAction) + Clone + 'static,
@@ -398,7 +388,6 @@ pub(super) fn toolbar_view<S: 'static>(
             )
         }
         FileTab::File { id, path, cwd, .. } => {
-            let doc = find_open_document(store, cwd, path);
             let shown_path = doc.map_or(path.as_str(), |d| d.path.as_str());
             let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
             let display_rel = display_path(shown_path, cwd, user_home);

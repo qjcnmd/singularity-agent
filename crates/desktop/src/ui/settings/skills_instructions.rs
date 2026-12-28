@@ -190,12 +190,7 @@ pub(super) fn skill_detail_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
-    let doc = root.and_then(|r| {
-        store
-            .backend
-            .open_documents
-            .get(&crate::state::workspace::workspace_doc_key(r, &skill.path))
-    });
+    let (doc, doc_err) = root.map(|root| store.document_and_error(root, &skill.path)).unwrap_or_default();
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()
@@ -240,14 +235,6 @@ pub(super) fn skill_detail_view<S: 'static>(
                     .wrap_anywhere(),
             ),
     );
-    let doc_err = root
-        .and_then(|r| {
-            store
-                .pending
-                .failed_file_tabs
-                .get(&crate::state::workspace::workspace_doc_key(r, &skill.path))
-        })
-        .or(ui.skill_error.as_ref());
     if let Some(d) = doc {
         let body = if ui.skill_show_source {
             code_view(&d.content, "markdown", tokens, syn_theme)
@@ -255,7 +242,7 @@ pub(super) fn skill_detail_view<S: 'static>(
             markdown_document_view(&d.content, true, md_style)
         };
         page = page.child(el().w_full().min_w(0.0).scroll_x().child(body));
-    } else if let Some(err) = doc_err {
+    } else if let Some(err) = doc_err.or(ui.skill_error.as_deref()) {
         page = page.child(settings_error_retry(err, "重试", tokens, move |s| {
             on_action(s, SettingsAction::RetrySkillDetail);
         }));

@@ -27,7 +27,6 @@ pub(crate) struct BackendMirror {
     pub(crate) search_results: Option<Vec<SessionSearchHit>>,
     pub(crate) search_query: String,
     pub(crate) open_documents: BTreeMap<(String, String), TextDocument>,
-    pub(crate) changes_version_by_ws: BTreeMap<String, String>,
 }
 
 impl BackendMirror {
@@ -91,7 +90,7 @@ pub(crate) struct PendingRequests {
     pub(crate) subagent_settings_seq: Option<u64>,
     pub(crate) subagent_settings_error: Option<String>,
     pub(crate) discovered_models_result: Option<(u64, Result<Vec<String>, String>)>,
-    pub(crate) failed_file_tabs: BTreeMap<(String, String), String>,
+    pub(crate) file_reads: BTreeMap<(String, String), LoadStatus>,
     pub(crate) context_preview_errors: BTreeMap<String, String>,
     pub(crate) skills_errors: BTreeMap<String, String>,
     pub(crate) instructions_errors: BTreeMap<Option<String>, String>,

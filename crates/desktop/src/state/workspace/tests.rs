@@ -5,6 +5,8 @@ use protocol::ChangedFileStatus;
 fn path_and_tab_helpers_match_expected_behavior() {
     assert_eq!(workspace_relative_path("./src/lib.rs", "C:\\Repo"), Some("src/lib.rs".into()));
     assert_eq!(workspace_relative_path("../outside.rs", "C:/Repo"), None);
+    assert_eq!(workspace_relative_path(" ././src/../main.rs ", "C:/Repo"), None);
+    assert_eq!(workspace_relative_path("././src/main.rs", "C:/Repo").as_deref(), Some("src/main.rs"));
     assert_eq!(display_path("C:/Users/me/proj/a.rs", "C:/other", Some("C:/Users/me")), "~/proj/a.rs");
     assert_eq!(
         classify_markdown_href("https://example.com/a"),
@@ -12,6 +14,11 @@ fn path_and_tab_helpers_match_expected_behavior() {
     );
     assert_eq!(classify_markdown_href("javascript:alert(1)"), MarkdownLinkTarget::None);
     assert_eq!(classify_markdown_href("main.rs:12:4"), MarkdownLinkTarget::File("main.rs".into()));
+    assert_eq!(
+        classify_markdown_href("C:/路径/a.rs:2:10#L3"),
+        MarkdownLinkTarget::File("C:/路径/a.rs".into())
+    );
+    assert_eq!(classify_markdown_href("main.rs:12:4:3"), MarkdownLinkTarget::None);
 
     let mut tabs = FileTabState::default();
     assert!(tabs.open_file("src/a.rs", "C:/repo", None, None));
@@ -28,6 +35,13 @@ fn path_and_tab_helpers_match_expected_behavior() {
     assert!(tabs.close_workspace_changes(if cfg!(windows) { "c:\\repo" } else { "C:/repo" }));
     assert_eq!(tabs.tabs.len(), 1);
     assert!(tabs.active_tab().is_some_and(|t| !t.is_changes()));
+
+    tabs.open_subagent("parent", "one".into(), "审查".into());
+    let active = tabs.active_id.clone().unwrap();
+    assert!(tabs.open_file("src/b.rs", "C:/repo", None, None));
+    tabs.select(&active);
+    tabs.close_subagents();
+    assert!(matches!(tabs.active_tab(), Some(FileTab::File { path, .. }) if path == "src/b.rs"));
 }
 
 #[test]

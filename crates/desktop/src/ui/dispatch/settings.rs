@@ -451,7 +451,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 (app.settings.selected_skill.as_ref(), settings_workspace(app), app.bridge.as_ref())
             {
                 let key = workspace_doc_key(&ws, &skill.path);
-                app.store.pending.failed_file_tabs.remove(&key);
+                app.store.pending.file_reads.remove(&key);
                 bridge.read_text_file(ws, normalize_path(&skill.path));
             }
         }

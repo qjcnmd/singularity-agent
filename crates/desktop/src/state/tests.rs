@@ -725,6 +725,16 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     seed_test_store(&mut store);
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.backend.prefs.sidebar_view.collapsed.push(ws_key.clone());
+    store.apply_bridge_event(
+        BridgeEvent::TextFileRead {
+            cwd: TEST_WORKSPACE_ROOT.into(),
+            path: "src\\main.rs".into(),
+            result: Err(RpcError::new("unavailable")),
+        },
+        None,
+        now,
+    );
+    assert_eq!(store.document_and_error(TEST_WORKSPACE_ROOT, "src/main.rs").1, Some("unavailable"));
     store.set_draft_text("wip".into());
     let draft_key = store.ui.drafts.attachment_target(TEST_SESSION_ID);
     store.backend.prefs.viewport_anchors.insert(
@@ -762,6 +772,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         now,
     );
     assert!(!store.backend.prefs.sidebar_view.collapsed.contains(&ws_key));
+    assert!(store.document_and_error(TEST_WORKSPACE_ROOT, "src/main.rs").1.is_none());
     assert!(!store.ui.drafts.get(TEST_SESSION_ID).has_content());
     assert!(!store.backend.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));
 }
