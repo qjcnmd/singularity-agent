@@ -50,16 +50,13 @@ fn changes_cache_respects_clear_seq_and_bounds() {
     let stale = cache.request_files("C:/repo", false).unwrap();
     let ws_alt = if cfg!(windows) { "c:\\repo" } else { "C:/repo" };
     cache.clear(Some("C:/repo"));
-    assert!(!cache.finish_files(
-        ws_alt,
-        stale,
-        Some(vec![ChangedFile {
-            path: "a.rs".into(),
-            added: 1,
-            deleted: 0,
-            status: ChangedFileStatus::Modified,
-        }]),
-    ));
+    let file = ChangedFile {
+        path: "a.rs".into(),
+        added: 1,
+        deleted: 0,
+        status: ChangedFileStatus::Modified,
+    };
+    assert!(!cache.finish_files(ws_alt, stale, Some(vec![file.clone()])));
     let first = cache.request_files(ws_alt, false).unwrap();
     assert_eq!(cache.request_files("C:/repo", false), None);
     let forced = cache.request_files(ws_alt, true).unwrap();
@@ -70,6 +67,11 @@ fn changes_cache_respects_clear_seq_and_bounds() {
     assert!(cache.finish_files(ws_alt, fresh, Some(Vec::new())));
     assert_eq!(cache.request_files(ws_alt, false), None);
     assert!(cache.latest_changed_files("C:/repo").is_some());
+    assert!(cache.file_candidates("C:/repo", "a").is_empty());
+    let refresh = cache.request_files(ws_alt, true).unwrap();
+    assert!(cache.finish_files(ws_alt, refresh, Some(vec![file])));
+    assert_eq!(cache.file_candidates("C:/repo", "a"), ["a.rs"]);
+    assert!(cache.file_candidates("C:/repo", "b").is_empty());
 }
 
 #[test]

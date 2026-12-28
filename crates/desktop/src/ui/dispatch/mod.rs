@@ -6,18 +6,15 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
-
 use protocol::{HistoryItem, HistoryMessageRole};
 use rune::TextEdit;
 
-use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
 use crate::state::prefs::ViewportAnchor;
 use crate::state::workspace::workspace_key;
 use crate::state::{PendingAction, TimelineItem, TimelineRow};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
-use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
+use super::composer::{ComposerAction, active_composer_trigger, replace_input_range};
 use super::conversation::QuestionCardEvent;
 use super::conversation::{ConversationAction, apply_conversation_action};
 use super::diagram_viewer::{DiagramViewerAction, apply_diagram_action};
@@ -169,7 +166,6 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         }
     }
 
-    refresh_composer_candidates(app);
     app.composer.close_empty_group_popover(&app.store, app.reduced_motion.get());
     sync_picker_effort(app, true);
 
@@ -223,33 +219,4 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
     app.store.ensure_workspace_data(bridge);
     app.store.ensure_file_tab(bridge);
     ensure_images_loaded(app);
-}
-
-pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {
-    let Some(trig) = active_composer_trigger(&app.composer) else {
-        app.composer.skill_candidates.clear();
-        app.composer.file_candidates.clear();
-        return;
-    };
-    let ws = app.store.active_workspace().map(str::to_owned);
-    let now = Instant::now();
-    match trig.kind {
-        InputTriggerKind::Skill => {
-            app.composer.file_candidates.clear();
-            let catalog = ws.as_deref().and_then(|r| app.store.backend.skills.get(r, now));
-            app.composer.skill_candidates = catalog
-                .map(|c| filter_skill_candidates(c, &trig.query).into_iter().cloned().collect())
-                .unwrap_or_default();
-        }
-        InputTriggerKind::File => {
-            app.composer.skill_candidates.clear();
-            let changed: Vec<String> = ws
-                .as_deref()
-                .and_then(|r| app.store.backend.workspace_changes.latest_changed_files(r))
-                .map(|files| files.iter().map(|f| f.path.clone()).collect())
-                .unwrap_or_default();
-            app.composer.file_candidates =
-                filter_file_candidates(&changed, &trig.query).into_iter().map(str::to_owned).collect();
-        }
-    }
 }

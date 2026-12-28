@@ -1,93 +1,109 @@
 use std::collections::BTreeMap;
 
-use crate::state::drafts::DraftImage;
-use protocol::{SkillCatalog, SkillMetadata};
+use protocol::SkillMetadata;
 use rune::{Color, Cursor, El, Pixels, ScrollSpec, SurfaceFit, col, el, row};
 
 use crate::icons;
 use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::AppStore;
 use crate::state::annotations::DraftAnnotation;
-use crate::state::drafts::{InputTrigger, InputTriggerKind, filter_file_candidates, filter_skill_candidates};
+use crate::state::drafts::{DraftImage, InputTrigger, InputTriggerKind, filter_skill_candidates};
 use crate::state::models::selected_model;
-use crate::state::workspace::{path_base_name, split_path_name_dir};
+use crate::state::workspace::{path_base_name, split_path_name_dir, workspace_key};
 use crate::theme::{FONT_SIZE_META, RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows};
-use crate::ui::primitives::{file_chip, inline_error_retry_row, lbl, skills_cache_read_instant};
+use crate::ui::primitives::{file_chip, inline_error_retry_row, lbl};
 
 use super::{CANDIDATE_ROW_HEIGHT, ComposerAction, ComposerUi, chevron, circle_x};
 
-pub(super) fn resolve_skill_fallback<'a>(store: &'a AppStore, ui: &ComposerUi) -> Option<&'a SkillCatalog> {
-    if !ui.skill_candidates.is_empty() {
-        return None;
-    }
-    store.backend.skills.get(store.active_workspace()?, skills_cache_read_instant())
+enum Candidates<'a> {
+    Skills(Vec<&'a SkillMetadata>),
+    Files(Vec<&'a str>),
+    Failed(&'a str),
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat view builder for composer candidate popup"
-)]
+fn candidates<'a>(store: &'a AppStore, trigger: &InputTrigger) -> Option<Candidates<'a>> {
+    let workspace = store.active_workspace();
+    match trigger.kind {
+        InputTriggerKind::Skill => {
+            let Some(root) = workspace else {
+                return Some(Candidates::Skills(Vec::new()));
+            };
+            if let Some(error) = store.pending.skills_errors.get(&workspace_key(root)) {
+                return Some(Candidates::Failed(error));
+            }
+            let catalog = store.backend.skills.latest(root)?;
+            Some(Candidates::Skills(filter_skill_candidates(catalog, &trigger.query)))
+        }
+        InputTriggerKind::File => {
+            let paths = workspace
+                .map(|ws| store.backend.workspace_changes.file_candidates(ws, &trigger.query))
+                .unwrap_or_default();
+            Some(Candidates::Files(paths))
+        }
+    }
+}
+
+fn select_candidate(trigger: &InputTrigger, value: &str) -> ComposerAction {
+    let prefix = match trigger.kind {
+        InputTriggerKind::Skill => '/',
+        InputTriggerKind::File => '@',
+    };
+    ComposerAction::SelectCandidate {
+        start: trigger.start,
+        end: trigger.end,
+        text: format!("{prefix}{value} "),
+    }
+}
+
+pub(crate) fn active_candidate(store: &AppStore, ui: &ComposerUi) -> Option<ComposerAction> {
+    let trigger = super::active_composer_trigger(ui)?;
+    let index = ui.suggestion_index;
+    let value = match candidates(store, &trigger)? {
+        Candidates::Skills(skills) => skills.get(index).or_else(|| skills.last())?.name.as_str(),
+        Candidates::Files(files) => *files.get(index).or_else(|| files.last())?,
+        Candidates::Failed(_) => return None,
+    };
+    Some(select_candidate(&trigger, value))
+}
+
 pub(super) fn build_candidate_popup<S: 'static>(
+    store: &AppStore,
     trigger: &InputTrigger,
-    explicit_skills: &[SkillMetadata],
-    cached: Option<&SkillCatalog>,
-    skills_loading: bool,
-    skills_error: Option<&str>,
-    file_paths: &[String],
     selected_idx: usize,
     max_height: f32,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
 ) -> Option<(El, f32, usize)> {
     let mut rows: Vec<El> = Vec::new();
-    let empty_label = match trigger.kind {
-        InputTriggerKind::Skill => {
-            if let Some(err) = skills_error {
-                let retry_act = on_action;
-                let content = inline_error_retry_row(
-                    &format!("Skills 读取失败：{err}"),
-                    12.0,
-                    16.0,
-                    true,
-                    "重试",
-                    tokens,
-                    move |s: &mut S| retry_act(s, ComposerAction::RetrySkills),
-                )
-                .px(10.0)
-                .py(6.0);
-                let shell = col()
-                    .w_full()
-                    .padding(5.0)
-                    .radius(RADIUS_PANEL)
-                    .fill(tokens.raised)
-                    .border(1.0, tokens.line_strong)
-                    .child(content);
-                return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
-            }
-            if skills_loading {
-                return None;
-            }
-            let owned;
-            let cat = if !explicit_skills.is_empty() {
-                owned = SkillCatalog {
-                    skills: explicit_skills.to_vec(),
-                    diagnostics: Vec::new(),
-                };
-                &owned
-            } else if let Some(c) = cached {
-                c
-            } else {
-                owned = SkillCatalog {
-                    skills: Vec::new(),
-                    diagnostics: Vec::new(),
-                };
-                &owned
-            };
-            let matches = filter_skill_candidates(cat, &trigger.query);
+    let empty_label = match candidates(store, trigger)? {
+        Candidates::Failed(err) => {
+            let retry_act = on_action;
+            let content = inline_error_retry_row(
+                &format!("Skills 读取失败：{err}"),
+                12.0,
+                16.0,
+                true,
+                "重试",
+                tokens,
+                move |s: &mut S| retry_act(s, ComposerAction::RetrySkills),
+            )
+            .px(10.0)
+            .py(6.0);
+            let shell = col()
+                .w_full()
+                .padding(5.0)
+                .radius(RADIUS_PANEL)
+                .fill(tokens.raised)
+                .border(1.0, tokens.line_strong)
+                .child(content);
+            return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
+        }
+        Candidates::Skills(matches) => {
             let active = selected_idx.min(matches.len().saturating_sub(1));
             for (idx, skill) in matches.iter().enumerate() {
-                let (sel, name, st, en, act) =
-                    (idx == active, skill.name.clone(), trigger.start, trigger.end, on_action.clone());
+                let sel = idx == active;
+                let action = select_candidate(trigger, &skill.name);
+                let act = on_action.clone();
                 let lead = row()
                     .gap(1.0)
                     .max_w(260.0)
@@ -103,12 +119,7 @@ pub(super) fn build_candidate_popup<S: 'static>(
                     sel,
                     12.0,
                     tokens,
-                    move |s| {
-                        act(
-                            s,
-                            ComposerAction::SelectSkillCandidate { name: name.clone(), start: st, end: en },
-                        );
-                    },
+                    move |s| act(s, action.clone()),
                 );
                 rows.push(
                     r.child(lead).child(
@@ -121,15 +132,15 @@ pub(super) fn build_candidate_popup<S: 'static>(
             }
             "没有匹配的 Skills"
         }
-        InputTriggerKind::File => {
-            let matches = filter_file_candidates(file_paths, &trigger.query);
+        Candidates::Files(matches) => {
             let active = selected_idx.min(matches.len().saturating_sub(1));
             for (idx, path) in matches.iter().enumerate() {
                 let (sel, (name, dir)) = (idx == active, split_path_name_dir(path));
-                let (fp, st, en, act) = ((*path).to_owned(), trigger.start, trigger.end, on_action.clone());
+                let action = select_candidate(trigger, path);
+                let act = on_action.clone();
                 let r =
                     cand_row(&format!("composer-candidate-file-{idx}"), path, sel, 10.0, tokens, move |s| {
-                        act(s, ComposerAction::SelectFileCandidate { path: fp.clone(), start: st, end: en });
+                        act(s, action.clone());
                     });
                 rows.push(
                     r.child(icons::file_type_icon(path, 14.0, tokens.dark))
@@ -565,12 +576,4 @@ pub(super) enum SendMode {
     Stop,
     Busy,
     Idle,
-}
-
-pub(super) fn clamp_char_boundary(text: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.min(text.len());
-    while i > 0 && !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }

@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
 use std::f32::consts::FRAC_PI_2;
-use std::sync::OnceLock;
-use std::time::Instant;
 
 use protocol::ChangedFileStatus;
 use rune::{Anim, Color, Cursor, Drag, El, IntoTextStr, Key, Phase, TextStyle, col, el, row, text};
@@ -46,12 +44,6 @@ pub(crate) fn toggle_set(set: &mut BTreeSet<String>, key: &str) {
     if !set.remove(key) {
         set.insert(key.to_owned());
     }
-}
-
-/// Stable instant for view-side skill cache reads so 30s TTL never flips empty queries to loading.
-pub(crate) fn skills_cache_read_instant() -> Instant {
-    static START: OnceLock<Instant> = OnceLock::new();
-    *START.get_or_init(Instant::now)
 }
 
 pub(crate) fn icon_button<S: 'static>(

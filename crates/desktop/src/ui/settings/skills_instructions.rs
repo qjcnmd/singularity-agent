@@ -8,7 +8,6 @@ use crate::state::copy::workspace_name;
 use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 use crate::ui::CachedTheme;
-use crate::ui::primitives::skills_cache_read_instant;
 
 use super::{SettingsAction, SettingsUi, lbl, primary_button, settings_card, settings_error_retry, text_btn};
 
@@ -27,7 +26,7 @@ pub(crate) fn skills_section_view<S: 'static>(
     if let Some(ref skill) = ui.selected_skill {
         return skill_detail_view(skill, root, store, theme, ui, on_action);
     }
-    let catalog = root.and_then(|r| store.backend.skills.get(r, skills_cache_read_instant()));
+    let catalog = root.and_then(|r| store.backend.skills.latest(r));
     let skill_loading = ui.skill_loading;
     let r_act = on_action.clone();
     let refresh_btn = el()

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{ChangedFile, SessionFileDiffResult, SessionPhase, TextDocument, ThreadSummary};
@@ -464,12 +464,31 @@ struct CachedDiff {
     last_access: Cell<u64>,
 }
 
+#[derive(Debug)]
+struct ChangedFiles {
+    files: Vec<ChangedFile>,
+    // Even a single visible match can require searching thousands of paths on every frame.
+    last_query: RefCell<Option<(String, Vec<usize>)>>,
+}
+
+impl ChangedFiles {
+    fn candidates(&self, query: &str) -> Vec<&str> {
+        let mut cache = self.last_query.borrow_mut();
+        cache.take_if(|(previous, _)| previous != query);
+        let (_, indices) = cache.get_or_insert_with(|| {
+            let paths = self.files.iter().map(|file| file.path.as_str());
+            (query.to_owned(), super::drafts::filter_file_candidates(paths, query))
+        });
+        indices.iter().map(|&i| self.files[i].path.as_str()).collect()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WorkspaceChangesCache {
     next_seq: u64,
     versions: BTreeMap<String, ChangesVersion>,
     pending_files: BTreeMap<String, u64>,
-    latest_files: BTreeMap<String, Vec<ChangedFile>>,
+    latest_files: BTreeMap<String, ChangedFiles>,
     expanded: BTreeMap<String, BTreeSet<String>>,
     diff_reads: BTreeMap<DiffKey, ReadStatus>,
     diffs: BTreeMap<DiffKey, CachedDiff>,
@@ -537,7 +556,7 @@ impl WorkspaceChangesCache {
         self.pending_files.remove(&key);
         // A failure must not trigger another scan from the same bridge event.
         let Some(files) = files else { return false };
-        self.latest_files.insert(key, files);
+        self.latest_files.insert(key, ChangedFiles { files, last_query: RefCell::default() });
         true
     }
 
@@ -669,7 +688,14 @@ impl WorkspaceChangesCache {
     }
 
     pub fn latest_changed_files(&self, workspace_root: &str) -> Option<&[ChangedFile]> {
-        self.latest_files.get(&workspace_key(workspace_root)).map(Vec::as_slice)
+        self.latest_files.get(&workspace_key(workspace_root)).map(|list| list.files.as_slice())
+    }
+
+    pub(crate) fn file_candidates(&self, root: &str, query: &str) -> Vec<&str> {
+        self.latest_files
+            .get(&workspace_key(root))
+            .map(|list| list.candidates(query))
+            .unwrap_or_default()
     }
 
     pub fn diff_error(&self, root: &str, path: &str) -> Option<&str> {

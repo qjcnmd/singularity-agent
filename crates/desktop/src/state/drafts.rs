@@ -199,12 +199,11 @@ pub fn filter_skill_candidates<'a>(catalog: &'a SkillCatalog, query: &str) -> Ve
                 return Some((0, skill));
             }
             let name = skill.name.to_ascii_lowercase();
-            let desc = skill.description.to_ascii_lowercase();
             if name.starts_with(&q) {
                 Some((0, skill))
             } else if name.contains(&q) {
                 Some((1, skill))
-            } else if desc.contains(&q) {
+            } else if skill.description.to_ascii_lowercase().contains(&q) {
                 Some((2, skill))
             } else {
                 None
@@ -215,29 +214,33 @@ pub fn filter_skill_candidates<'a>(catalog: &'a SkillCatalog, query: &str) -> Ve
     matches.into_iter().map(|(_, s)| s).collect()
 }
 
-pub fn filter_file_candidates<'a>(paths: &'a [String], query: &str) -> Vec<&'a str> {
-    let q = query.trim().replace('\\', "/").to_ascii_lowercase();
-    let mut matches: Vec<(u8, &'a str)> = paths
-        .iter()
-        .filter_map(|path| {
-            let norm = path.replace('\\', "/").to_ascii_lowercase();
-            if q.is_empty() {
-                return Some((0, path.as_str()));
+pub(crate) fn filter_file_candidates<'a>(paths: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+    let mut query = query.trim().replace('\\', "/");
+    query.make_ascii_lowercase();
+    let mut matches: Vec<_> = paths
+        .enumerate()
+        .filter_map(|(index, path)| {
+            if query.is_empty() {
+                return Some((0, path, index));
             }
-            let base = norm.rsplit('/').next().unwrap_or(norm.as_str());
-            if base.starts_with(&q) {
-                Some((0, path.as_str()))
-            } else if base.contains(&q) {
-                Some((1, path.as_str()))
-            } else if norm.contains(&q) {
-                Some((2, path.as_str()))
+            let mut normalized = path.replace('\\', "/");
+            normalized.make_ascii_lowercase();
+            if !normalized.contains(&query) {
+                return None;
+            }
+            let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+            let rank = if base.starts_with(&query) {
+                0
+            } else if base.contains(&query) {
+                1
             } else {
-                None
-            }
+                2
+            };
+            Some((rank, path, index))
         })
         .collect();
-    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    matches.into_iter().map(|(_, p)| p).collect()
+    matches.sort_unstable();
+    matches.into_iter().map(|(_, _, index)| index).collect()
 }
 
 #[derive(Debug, Default)]
@@ -246,6 +249,11 @@ pub struct SkillCandidateCache {
 }
 
 impl SkillCandidateCache {
+    // Views keep displaying the previous catalog while an expired entry is refreshed.
+    pub(crate) fn latest(&self, workspace_root: &str) -> Option<&SkillCatalog> {
+        self.entries.get(&workspace_key(workspace_root)).map(|(catalog, _)| catalog)
+    }
+
     pub fn get(&self, workspace_root: &str, now: Instant) -> Option<&SkillCatalog> {
         let key = workspace_key(workspace_root);
         let (catalog, fetched_at) = self.entries.get(&key)?;

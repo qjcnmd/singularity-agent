@@ -5,10 +5,10 @@ use rune::TextEdit;
 
 use crate::bridge::ImageDecodeKey;
 use crate::state::annotations::AnnotationJumpTarget;
-use crate::state::drafts::{DraftImage, InputTriggerKind, input_trigger};
+use crate::state::drafts::{DraftImage, InputTriggerKind};
 use crate::state::models::selected_model;
 use crate::state::workspace::workspace_key;
-use crate::ui::composer::CapsulePopover;
+use crate::ui::composer::{CapsulePopover, active_candidate};
 
 use super::DesktopApp;
 
@@ -16,33 +16,26 @@ use super::{
     AnnotationsAction, ComposerAction, ConversationAction, DiagramViewerAction, ModelPickerAction,
     QuestionCardEvent, SettingsSection, SidebarAction, active_composer_trigger, apply_annotations_action,
     apply_conversation_action, apply_diagram_action, ensure_data_loaded, handle_sidebar,
-    insert_trigger_candidate, open_settings_section, refresh_composer_candidates,
-    sync_active_draft_thumbnails, sync_after_state_change,
+    open_settings_section, replace_input_range, sync_active_draft_thumbnails, sync_after_state_change,
 };
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "flat sequential event/action router kept together for readability"
-)]
 pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
     let now = Instant::now();
     match action {
         ComposerAction::DraftChanged => {
             let text = app.composer.input.text.clone();
             app.store.set_draft_text(text);
-            app.composer.suggestions_open = active_composer_trigger(&app.composer).is_some();
+            let trigger = active_composer_trigger(&app.composer);
+            app.composer.suggestions_open = trigger.is_some();
             app.composer.suggestion_index = 0;
-            refresh_composer_candidates(app);
             sync_picker_effort(app, true);
-            if let Some(trig) = active_composer_trigger(&app.composer)
-                && trig.kind == InputTriggerKind::Skill
-                && let (Some(ws), Some(bridge)) =
-                    (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
-                && app.store.backend.skills.get(&ws, now).is_none()
+            if trigger.is_some_and(|t| t.kind == InputTriggerKind::Skill)
+                && let (Some(ws), Some(bridge)) = (app.store.active_workspace(), &app.bridge)
+                && app.store.backend.skills.get(ws, now).is_none()
             {
-                bridge.list_skills(ws, false);
+                bridge.list_skills(ws.to_owned(), false);
             }
         }
         ComposerAction::Submit => {
@@ -150,54 +143,20 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         ComposerAction::RemoveAnnotation(id) => {
             app.store.remove_annotation(&id);
         }
-        ComposerAction::SelectSkillCandidate { name, start, end } => {
-            insert_trigger_candidate(&mut app.composer.input, start, end, &format!("/{name} "));
+        ComposerAction::SelectCandidate { text, start, end } => {
+            replace_input_range(&mut app.composer.input, start, end, &text);
             app.store.set_draft_text(app.composer.input.text.clone());
             app.composer.suggestions_open = false;
         }
-        ComposerAction::SelectFileCandidate { path, start, end } => {
-            insert_trigger_candidate(&mut app.composer.input, start, end, &format!("@{path} "));
-            app.store.set_draft_text(app.composer.input.text.clone());
-            app.composer.suggestions_open = false;
-        }
-        ComposerAction::MoveSuggestion(delta) => {
-            let count = app.composer.skill_candidates.len().max(app.composer.file_candidates.len());
+        ComposerAction::MoveSuggestion { delta, count } => {
             if count > 0 {
                 let next = (app.composer.suggestion_index as isize + delta).rem_euclid(count as isize);
                 app.composer.suggestion_index = next as usize;
             }
         }
         ComposerAction::AcceptActiveSuggestion => {
-            if let Some(trig) = input_trigger(&app.composer.input.text, app.composer.input.focus) {
-                match trig.kind {
-                    InputTriggerKind::Skill => {
-                        if let Some(skill) = app.composer.skill_candidates.get(app.composer.suggestion_index)
-                        {
-                            let name = skill.name.clone();
-                            handle_composer(
-                                app,
-                                ComposerAction::SelectSkillCandidate {
-                                    name,
-                                    start: trig.start,
-                                    end: trig.end,
-                                },
-                            );
-                        }
-                    }
-                    InputTriggerKind::File => {
-                        if let Some(path) = app.composer.file_candidates.get(app.composer.suggestion_index) {
-                            let path = path.clone();
-                            handle_composer(
-                                app,
-                                ComposerAction::SelectFileCandidate {
-                                    path,
-                                    start: trig.start,
-                                    end: trig.end,
-                                },
-                            );
-                        }
-                    }
-                }
+            if let Some(action) = active_candidate(&app.store, &app.composer) {
+                handle_composer(app, action);
             }
         }
         ComposerAction::DismissSuggestions => app.composer.suggestions_open = false,

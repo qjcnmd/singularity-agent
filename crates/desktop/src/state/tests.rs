@@ -472,13 +472,15 @@ fn skill_and_file_input_candidate_filtering_and_tokenizer() {
     assert_eq!(skill_hits.len(), 1);
     assert_eq!(skill_hits[0].name, "rust-conventions");
 
-    let files = vec![
-        "crates/desktop/src/bridge.rs".into(),
-        "crates/desktop/src/state/mod.rs".into(),
-        "README.md".into(),
+    let files = [
+        "crates/desktop/src/bridge.rs",
+        "crates/desktop/src/state/mod.rs",
+        "README.md",
     ];
-    let file_hits = filter_file_candidates(&files, "bridge");
-    assert_eq!(file_hits, vec!["crates/desktop/src/bridge.rs"]);
+    let hits = filter_file_candidates(files.into_iter(), "bridge");
+    assert_eq!(hits.iter().map(|&i| files[i]).collect::<Vec<_>>(), vec!["crates/desktop/src/bridge.rs"]);
+    let paths = ["bridge/x.rs", "myBridge.rs", "Bridge.rs"];
+    assert_eq!(filter_file_candidates(paths.into_iter(), "bridge"), vec![2, 1, 0]);
 
     let trigger_skill = input_trigger("请运行 /rust", "请运行 /rust".len()).unwrap();
     assert_eq!(trigger_skill.kind, InputTriggerKind::Skill);
