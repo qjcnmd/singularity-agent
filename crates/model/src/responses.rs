@@ -10,14 +10,12 @@ use serde::Serialize;
 use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
 
-use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::error::{
     ModelErrorKind, ProviderError, bounded_provider_error_diagnostic, provider_embedded_error,
 };
 use crate::provider::{
-    finalize_provider_response, image_data_url, message_metadata_for, parse_tool_call_arguments,
-    provider_response_validation_error, reasoning_wire_decision, serialize_tool_call_arguments,
-    split_leading_instructions,
+    finalize_provider_response, image_data_url, parse_tool_call_arguments,
+    provider_response_validation_error, serialize_tool_call_arguments, split_leading_instructions,
 };
 use crate::types::{
     CompletedTurn, ContentBlock, Message, ModelStopKind, ModelToolCall, ModelTurnOutcome, ModelTurnRequest,
@@ -192,19 +190,14 @@ impl Serialize for WireResponsesItem<'_> {
 
 pub(crate) fn encode_openai_responses_stream_request(
     request: &ModelTurnRequest,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
+    reasoning: Option<&str>,
 ) -> Result<Vec<u8>, ProviderError> {
-    let (instructions, input) =
-        openai_responses_input(&request.messages, &request.images, selection, provider_name, endpoint)?;
-    let reasoning_decision = reasoning_wire_decision(selection);
-    let reasoning = match reasoning_decision.enabled {
-        Some(true) => reasoning_decision
-            .effort
-            .map(|effort| WireResponsesReasoning { effort, summary: Some("auto") }),
-        Some(false) => Some(WireResponsesReasoning { effort: "none", summary: None }),
-        None => None,
+    let (instructions, input) = openai_responses_input(&request.messages, &request.images, target)?;
+    let reasoning = match reasoning {
+        None | Some("on") => None,
+        Some("off") => Some(WireResponsesReasoning { effort: "none", summary: None }),
+        Some(effort) => Some(WireResponsesReasoning { effort, summary: Some("auto") }),
     };
     let tools = request
         .tools
@@ -218,7 +211,7 @@ pub(crate) fn encode_openai_responses_stream_request(
         })
         .collect();
     let payload = WireResponsesPayload {
-        model: &selection.model_name,
+        model: &target.model_name,
         stream: true,
         store: false,
         include: ["reasoning.encrypted_content"],
@@ -237,28 +230,22 @@ pub(crate) fn encode_openai_responses_stream_request(
 #[cfg(test)]
 pub(crate) fn openai_responses_stream_request_payload(
     request: &ModelTurnRequest,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
+    reasoning: Option<&str>,
 ) -> Result<Value, ProviderError> {
-    let bytes = encode_openai_responses_stream_request(request, selection, provider_name, endpoint)?;
+    let bytes = encode_openai_responses_stream_request(request, target, reasoning)?;
     serde_json::from_slice(&bytes).map_err(|error| {
         ProviderError::new(ModelErrorKind::Other, format!("failed to decode test payload: {error}"))
     })
 }
 
 pub(crate) fn parse_openai_responses_response(
-    config: &ProviderConfig,
     mut payload: Value,
-    model_name: &str,
-    endpoint: &str,
+    target: ProviderMessageMetadata,
+    api_key: &str,
 ) -> Result<ModelTurnOutcome, ProviderError> {
     if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
-        return Err(provider_embedded_error(
-            error,
-            "provider Responses payload contained an error",
-            &config.api_key,
-        ));
+        return Err(provider_embedded_error(error, "provider Responses payload contained an error", api_key));
     }
     let status = payload.get("status").and_then(Value::as_str);
     let incomplete_reason = payload
@@ -360,12 +347,6 @@ pub(crate) fn parse_openai_responses_response(
         };
         content.push(block);
     }
-    let provider_metadata = Some(ProviderMessageMetadata {
-        protocol: protocol::ProviderApiProtocol::Responses,
-        provider_name: config.provider_name.clone(),
-        model_name: model_name.into(),
-        endpoint: endpoint.into(),
-    });
     let stop = if length_truncated {
         ModelStopKind::Length
     } else if has_refusal {
@@ -374,7 +355,7 @@ pub(crate) fn parse_openai_responses_response(
         ModelStopKind::Stop
     };
     Ok(finalize_provider_response(CompletedTurn {
-        assistant_message: Message::Assistant { content, provider_metadata },
+        assistant_message: Message::Assistant { content, provider_metadata: Some(target) },
         usage: parse_responses_usage(payload.get("usage")),
         stop,
     }))
@@ -428,9 +409,7 @@ fn parse_responses_message_content(content: Option<Value>) -> Result<(String, bo
 fn openai_responses_input<'a>(
     messages: &'a [Message],
     images: &'a std::collections::HashMap<String, std::sync::Arc<str>>,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
 ) -> Result<(Option<String>, Vec<WireResponsesItem<'a>>), ProviderError> {
     let (instructions, rest) = split_leading_instructions(messages);
     let mut items = Vec::with_capacity(rest.len());
@@ -442,9 +421,8 @@ fn openai_responses_input<'a>(
                     output: responses_content(message, images, *is_error)?,
                 });
             }
-            Message::Assistant { content, .. } => {
-                let same_provider =
-                    message_metadata_for(message, selection, provider_name, endpoint).is_some();
+            Message::Assistant { content, provider_metadata } => {
+                let same_provider = provider_metadata.as_ref() == Some(target);
                 let dropped_reasoning = same_provider
                     && content.iter().any(|block| {
                         matches!(
@@ -521,17 +499,16 @@ fn responses_content<'a>(
     is_tool_error: bool,
 ) -> Result<WireResponsesContent<'a>, ProviderError> {
     let text = message.text_with_prefix(if is_tool_error { "[Tool error]" } else { "" });
-    let mut image_parts = Vec::new();
-    for image in message.images() {
-        let url = image_data_url(images, &image.id)?;
-        image_parts.push(WireInputPart::Image { image_url: url });
-    }
-    if image_parts.is_empty() {
+    let mut attachments = message.images().peekable();
+    if attachments.peek().is_none() {
         return Ok(WireResponsesContent::Text(text));
     }
-    let mut parts = Vec::with_capacity(1 + image_parts.len());
+    let mut parts = Vec::with_capacity(1 + message.content().len());
     parts.push(WireInputPart::Text { text });
-    parts.extend(image_parts);
+    for image in attachments {
+        let image_url = image_data_url(images, &image.id)?;
+        parts.push(WireInputPart::Image { image_url });
+    }
     Ok(WireResponsesContent::Parts(parts))
 }
 

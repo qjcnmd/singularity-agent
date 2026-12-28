@@ -7,13 +7,14 @@ use protocol::{
     RedactedModelCatalog, RedactedProvider, RedactedWebSearchConfig,
 };
 
-use super::selection::{ProviderConfig, SelectedModel, resolve_model_definition, resolve_model_selection};
+use super::selection::{resolve_model_definition, resolve_model_selection};
 use super::user::{
     UserConfigFile, UserConfigModel, UserConfigProvider, UserConfigWebSearch, read_model_config,
     read_user_config_file, write_user_config_file,
 };
 use super::{api_key_header, configuration_error, validate_base_url, validate_identifier};
 use crate::error::ProviderError;
+use crate::types::ProviderMessageMetadata;
 use crate::web::{DEFAULT_WEB_SEARCH_BASE_URL, WebSearchAccess};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,12 @@ impl ModelConfigurationSnapshot {
     }
 }
 
+pub(crate) struct ResolvedModel {
+    pub(crate) target: ProviderMessageMetadata,
+    pub(crate) limits: ModelConfigurationSnapshot,
+    pub(crate) api_key: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelConfigManager {
     directory: PathBuf,
@@ -35,18 +42,29 @@ pub struct ModelConfigManager {
 }
 
 impl ModelConfigManager {
-    pub(crate) fn resolve(
-        &self,
-        selection: &ModelSelection,
-    ) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
+    pub(crate) fn resolve(&self, selection: &ModelSelection) -> Result<ResolvedModel, ProviderError> {
         let config = read_model_config(&self.directory)?.ok_or_else(|| {
             configuration_error(format!("缺少提供方配置：{}", crate::USER_CONFIG_FILE_NAME))
         })?;
-        resolve_model_selection(&config, selection)
+        let (provider, limits) = resolve_model_selection(&config, selection)?;
+        let path = match provider.api_protocol {
+            ProviderApiProtocol::Messages => "/messages",
+            ProviderApiProtocol::Responses => "/responses",
+        };
+        Ok(ResolvedModel {
+            target: ProviderMessageMetadata {
+                protocol: provider.api_protocol,
+                provider_name: selection.provider.clone(),
+                model_name: selection.model.clone(),
+                endpoint: crate::provider::endpoint(&provider.base_url, path),
+            },
+            limits,
+            api_key: provider.api_key.clone(),
+        })
     }
 
     pub fn validate_selection(&self, selection: &ModelSelection) -> Result<u64, ProviderError> {
-        self.resolve(selection).map(|(_, selected)| u64::from(selected.max_context_tokens))
+        self.resolve(selection).map(|model| model.limits.context_window())
     }
 
     pub fn context_window(&self, selection: &ModelSelection) -> Option<u64> {

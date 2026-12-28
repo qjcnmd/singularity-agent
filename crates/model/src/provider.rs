@@ -5,9 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::config::selection::SelectedModel;
 use crate::error::{ModelErrorKind, ProviderError};
-use crate::types::{CompletedTurn, Message, ModelStopKind, ModelTurnOutcome, ProviderMessageMetadata};
+use crate::types::{CompletedTurn, Message, ModelStopKind, ModelTurnOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStreamEvent {
@@ -34,29 +33,6 @@ pub(crate) fn split_leading_instructions(messages: &[Message]) -> (Option<String
         .collect::<Vec<_>>()
         .join("\n\n");
     ((!instructions.is_empty()).then_some(instructions), &messages[instruction_count..])
-}
-
-pub(crate) fn message_metadata_for<'a>(
-    message: &'a Message,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
-) -> Option<&'a ProviderMessageMetadata> {
-    message.provider_metadata().filter(|replay| {
-        replay.is_for_model(provider_name, &selection.model_name, selection.protocol, endpoint)
-    })
-}
-
-pub(crate) struct ReasoningWireDecision<'a> {
-    pub(crate) enabled: Option<bool>,
-    pub(crate) effort: Option<&'a str>,
-}
-
-pub(crate) fn reasoning_wire_decision(selection: &SelectedModel) -> ReasoningWireDecision<'_> {
-    ReasoningWireDecision {
-        enabled: selection.reasoning_variant.as_ref().map(|variant| variant != "off"),
-        effort: selection.reasoning_variant.as_deref().filter(|variant| !matches!(*variant, "off" | "on")),
-    }
 }
 
 pub(crate) fn image_data_url<'a>(

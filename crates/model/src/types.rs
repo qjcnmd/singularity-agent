@@ -50,21 +50,6 @@ impl fmt::Debug for ProviderMessageMetadata {
     }
 }
 
-impl ProviderMessageMetadata {
-    pub(crate) fn is_for_model(
-        &self,
-        provider_name: &str,
-        model_name: &str,
-        protocol: ProviderApiProtocol,
-        endpoint: &str,
-    ) -> bool {
-        self.protocol == protocol
-            && self.provider_name == provider_name
-            && self.model_name == model_name
-            && self.endpoint == endpoint
-    }
-}
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderBlockMetadata(pub(crate) serde_json::Map<String, Value>);
@@ -247,13 +232,6 @@ impl Message {
             ContentBlock::ToolCall(call) => Some(call),
             _ => None,
         })
-    }
-
-    pub(crate) fn provider_metadata(&self) -> Option<&ProviderMessageMetadata> {
-        match self {
-            Self::Assistant { provider_metadata, .. } => provider_metadata.as_ref(),
-            _ => None,
-        }
     }
 
     pub fn user(text: impl Into<String>) -> Self {

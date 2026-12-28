@@ -11,12 +11,9 @@ use serde::Serialize;
 use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
 
-use crate::config::selection::SelectedModel;
 use crate::error::{ModelErrorKind, ProviderError};
-use crate::provider::{
-    image_data_url, message_metadata_for, reasoning_wire_decision, split_leading_instructions,
-};
-use crate::types::{ContentBlock, Message, ModelTurnRequest};
+use crate::provider::{image_data_url, split_leading_instructions};
+use crate::types::{ContentBlock, Message, ModelTurnRequest, ProviderMessageMetadata};
 
 #[derive(Clone, Copy, Serialize)]
 struct EphemeralCacheControl {
@@ -166,12 +163,11 @@ impl WireBlock<'_> {
 
 pub(crate) fn encode_messages_stream_request(
     request: &ModelTurnRequest,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
+    reasoning: Option<&str>,
 ) -> Result<Vec<u8>, ProviderError> {
     let (system_text, rest) = split_leading_instructions(&request.messages);
-    let mut messages = encode_messages(rest, &request.images, selection, provider_name, endpoint)?;
+    let mut messages = encode_messages(rest, &request.images, target)?;
     apply_rolling_message_cache_control(&mut messages);
     let system = system_text.map(|text| {
         [WireSystemBlock {
@@ -192,17 +188,16 @@ pub(crate) fn encode_messages_stream_request(
             cache_control: (Some(index) == last_tool).then_some(EPHEMERAL_CACHE),
         })
         .collect();
-    let reasoning = reasoning_wire_decision(selection);
-    let (thinking, output_config) = match reasoning.enabled {
-        Some(true) => (
-            Some(WireThinkingMode { kind: "adaptive" }),
-            reasoning.effort.map(|effort| WireOutputConfig { effort }),
-        ),
-        Some(false) => (Some(WireThinkingMode { kind: "disabled" }), None),
+    let (thinking, output_config) = match reasoning {
         None => (None, None),
+        Some("off") => (Some(WireThinkingMode { kind: "disabled" }), None),
+        Some(effort) => (
+            Some(WireThinkingMode { kind: "adaptive" }),
+            (effort != "on").then_some(WireOutputConfig { effort }),
+        ),
     };
     let payload = WireMessagesPayload {
-        model: &selection.model_name,
+        model: &target.model_name,
         max_tokens: request.max_output_tokens,
         stream: true,
         messages,
@@ -219,11 +214,10 @@ pub(crate) fn encode_messages_stream_request(
 #[cfg(test)]
 pub(crate) fn messages_stream_request_payload(
     request: &ModelTurnRequest,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
+    reasoning: Option<&str>,
 ) -> Result<Value, ProviderError> {
-    let bytes = encode_messages_stream_request(request, selection, provider_name, endpoint)?;
+    let bytes = encode_messages_stream_request(request, target, reasoning)?;
     serde_json::from_slice(&bytes).map_err(|error| {
         ProviderError::new(ModelErrorKind::Other, format!("failed to decode test payload: {error}"))
     })
@@ -232,25 +226,11 @@ pub(crate) fn messages_stream_request_payload(
 fn encode_messages<'a>(
     rest: &'a [Message],
     images: &'a HashMap<String, std::sync::Arc<str>>,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
 ) -> Result<Vec<WireMessage<'a>>, ProviderError> {
     let mut encoded: Vec<WireMessage<'a>> = Vec::with_capacity(rest.len());
-    let mut current_role: Option<&'static str> = None;
-    let mut current_blocks: Vec<WireBlock<'a>> = Vec::new();
+    let require_signature = requires_thinking_signature(target);
     let mut explicit_breakpoint_applied = false;
-
-    let flush_current = |encoded: &mut Vec<WireMessage<'a>>,
-                         current_role: &mut Option<&'static str>,
-                         current_blocks: &mut Vec<WireBlock<'a>>| {
-        if let Some(role) = current_role.take() {
-            encoded.push(WireMessage {
-                role,
-                content: std::mem::take(current_blocks),
-            });
-        }
-    };
 
     for message in rest {
         let next_role = match message {
@@ -267,12 +247,11 @@ fn encode_messages<'a>(
                 is_error: *is_error,
                 cache_control: None,
             }],
-            Message::Assistant { .. } => {
-                let same_provider =
-                    message_metadata_for(message, selection, provider_name, endpoint).is_some();
-                let require_signature = requires_thinking_signature(selection, endpoint);
-                encode_assistant_blocks(message.content(), same_provider, require_signature)
-            }
+            Message::Assistant { content, provider_metadata } => encode_assistant_blocks(
+                content,
+                provider_metadata.as_ref() == Some(target),
+                require_signature,
+            ),
             Message::Developer { .. } | Message::User { .. } | Message::Notification { .. } => {
                 let want_cache_breakpoint = !explicit_breakpoint_applied && has_cache_breakpoint(message);
                 let blocks = encode_user_blocks(message, images, want_cache_breakpoint)?;
@@ -285,13 +264,14 @@ fn encode_messages<'a>(
         if blocks.is_empty() {
             continue;
         }
-        if current_role.is_some_and(|prev| prev != next_role) {
-            flush_current(&mut encoded, &mut current_role, &mut current_blocks);
+        if let Some(last) = encoded.last_mut()
+            && last.role == next_role
+        {
+            last.content.extend(blocks);
+        } else {
+            encoded.push(WireMessage { role: next_role, content: blocks });
         }
-        current_role = Some(next_role);
-        current_blocks.extend(blocks);
     }
-    flush_current(&mut encoded, &mut current_role, &mut current_blocks);
     Ok(encoded)
 }
 
@@ -317,21 +297,17 @@ fn encode_user_blocks<'a>(
     cache_breakpoint: bool,
 ) -> Result<Vec<WireBlock<'a>>, ProviderError> {
     let text = message.text_with_prefix("");
-    let mut image_blocks = Vec::new();
-    for block in message.content() {
-        if let ContentBlock::Image(image) = block {
-            let url = image_data_url(images, &image.id)?;
-            image_blocks.push(encode_image_block(url, &image.id)?);
-        }
-    }
-    let mut blocks = Vec::with_capacity(usize::from(!text.is_empty()) + image_blocks.len());
+    let mut blocks = Vec::with_capacity(message.content().len());
     if !text.is_empty() {
         blocks.push(WireBlock::Text {
             text,
             cache_control: cache_breakpoint.then_some(EPHEMERAL_CACHE),
         });
     }
-    blocks.extend(image_blocks);
+    for image in message.images() {
+        let url = image_data_url(images, &image.id)?;
+        blocks.push(encode_image_block(url, &image.id)?);
+    }
     Ok(blocks)
 }
 
@@ -345,9 +321,9 @@ fn encode_tool_result_content<'a>(
     Ok(WireToolResultContent::Blocks(encode_user_blocks(message, images, false)?))
 }
 
-fn requires_thinking_signature(selection: &SelectedModel, endpoint: &str) -> bool {
-    endpoint.to_ascii_lowercase().contains("anthropic.com")
-        || selection.model_name.to_ascii_lowercase().contains("claude")
+fn requires_thinking_signature(target: &ProviderMessageMetadata) -> bool {
+    target.endpoint.to_ascii_lowercase().contains("anthropic.com")
+        || target.model_name.to_ascii_lowercase().contains("claude")
 }
 
 fn encode_assistant_blocks<'a>(

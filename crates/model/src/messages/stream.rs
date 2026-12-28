@@ -5,7 +5,6 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::selection::{ProviderConfig, SelectedModel};
 use crate::error::{ModelErrorKind, ProviderError, bounded_provider_error_diagnostic};
 use crate::provider::{
     ProviderStreamEvent, finalize_provider_response, parse_tool_arguments, provider_response_validation_error,
@@ -26,13 +25,12 @@ pub(crate) async fn read_messages_sse_stream(
     cancellation: &CancellationToken,
     response: reqwest::Response,
     on_event: &mut (dyn FnMut(ProviderStreamEvent) + Send),
-    config: &ProviderConfig,
-    selection: &SelectedModel,
-    endpoint: &str,
+    target: ProviderMessageMetadata,
+    api_key: &str,
 ) -> ModelTurnOutcome {
-    let mut decoder = MessagesSseDecoder::new(on_event, &config.api_key);
+    let mut decoder = MessagesSseDecoder::new(on_event, api_key);
     let result = read_sse_stream(cancellation, response, &mut decoder).await;
-    decoder.finish(result, config, selection, endpoint)
+    decoder.finish(result, target)
 }
 
 enum MessagesBlock {
@@ -349,13 +347,7 @@ impl<'a> MessagesSseDecoder<'a> {
         Ok(())
     }
 
-    fn finish(
-        self,
-        result: Result<(), ProviderError>,
-        config: &ProviderConfig,
-        selection: &SelectedModel,
-        endpoint: &str,
-    ) -> ModelTurnOutcome {
+    fn finish(self, result: Result<(), ProviderError>, target: ProviderMessageMetadata) -> ModelTurnOutcome {
         let stop = result.and_then(|()| {
             if !self.completed {
                 return Err(stream_premature_eof_error(
@@ -440,14 +432,8 @@ impl<'a> MessagesSseDecoder<'a> {
                 MessagesBlock::Text { .. } => {}
             }
         }
-        let provider_metadata = Some(ProviderMessageMetadata {
-            protocol: protocol::ProviderApiProtocol::Messages,
-            provider_name: config.provider_name.clone(),
-            model_name: selection.model_name.clone(),
-            endpoint: endpoint.into(),
-        });
         finalize_provider_response(CompletedTurn {
-            assistant_message: Message::Assistant { content, provider_metadata },
+            assistant_message: Message::Assistant { content, provider_metadata: Some(target) },
             usage: self.usage.into_model_usage(),
             stop,
         })
@@ -461,12 +447,11 @@ fn provider_messages_stream_malformed_error(reason: &'static str) -> ProviderErr
 #[cfg(test)]
 pub(crate) fn decode_messages_stream_chunks(
     chunks: &[&[u8]],
-    config: &ProviderConfig,
-    selection: &SelectedModel,
-    endpoint: &str,
+    target: ProviderMessageMetadata,
+    api_key: &str,
 ) -> ModelTurnOutcome {
     let mut noop = |_| {};
-    let mut decoder = MessagesSseDecoder::new(&mut noop, &config.api_key);
+    let mut decoder = MessagesSseDecoder::new(&mut noop, api_key);
     let result = crate::transport::stream::drive_sse_decoder_chunks(chunks, &mut decoder);
-    decoder.finish(result, config, selection, endpoint)
+    decoder.finish(result, target)
 }

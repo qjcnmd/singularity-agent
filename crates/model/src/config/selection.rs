@@ -1,29 +1,16 @@
 use protocol::{ModelSelection, ProviderApiProtocol};
 
-use super::user::{UserConfigFile, UserConfigModel};
+use super::user::{UserConfigFile, UserConfigModel, UserConfigProvider};
 use super::{
-    api_key_header, configuration_error, validate_base_url, validate_identifier, validate_reasoning_variants,
+    ModelConfigurationSnapshot, api_key_header, configuration_error, validate_base_url, validate_identifier,
+    validate_reasoning_variants,
 };
 use crate::error::ProviderError;
 
-pub(crate) struct ProviderConfig {
-    pub(crate) provider_name: String,
-    pub(crate) base_url: String,
-    pub(crate) api_key: String,
-}
-
-pub(crate) struct SelectedModel {
-    pub(crate) model_name: String,
-    pub(crate) protocol: ProviderApiProtocol,
-    pub(crate) max_context_tokens: u32,
-    pub(crate) max_output_tokens: u32,
-    pub(crate) reasoning_variant: Option<String>,
-}
-
-pub(super) fn resolve_model_selection(
-    data: &UserConfigFile,
+pub(super) fn resolve_model_selection<'a>(
+    data: &'a UserConfigFile,
     selected: &ModelSelection,
-) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
+) -> Result<(&'a UserConfigProvider, ModelConfigurationSnapshot), ProviderError> {
     let provider = data
         .providers
         .get(&selected.provider)
@@ -37,22 +24,14 @@ pub(super) fn resolve_model_selection(
     validate_identifier(&selected.provider, "提供方标识")?;
     validate_identifier(&selected.model, "模型标识")?;
     validate_base_url(&provider.base_url)?;
-    let key = provider.api_key.as_str();
-    api_key_header(key)?;
-    let model = resolve_model_definition(
+    api_key_header(&provider.api_key)?;
+    let limits = resolve_model_definition(
         model,
         provider.api_protocol,
         &selected.model,
         selected.reasoning.as_deref(),
     )?;
-    Ok((
-        ProviderConfig {
-            provider_name: selected.provider.clone(),
-            base_url: provider.base_url.clone(),
-            api_key: key.to_string(),
-        },
-        model,
-    ))
+    Ok((provider, limits))
 }
 
 pub(super) fn resolve_model_definition(
@@ -60,7 +39,7 @@ pub(super) fn resolve_model_definition(
     protocol: ProviderApiProtocol,
     model_name: &str,
     requested_variant: Option<&str>,
-) -> Result<SelectedModel, ProviderError> {
+) -> Result<ModelConfigurationSnapshot, ProviderError> {
     let max_context_tokens = model_file.max_context_tokens;
     let max_output_tokens = model_file.max_output_tokens;
     let reasoning_variants = model_file.reasoning_variants.as_deref().unwrap_or_default();
@@ -88,11 +67,5 @@ pub(super) fn resolve_model_definition(
             "模型选择器指定的推理档位未在模型 {model_name} 配置中声明：{value}"
         )));
     }
-    Ok(SelectedModel {
-        model_name: model_name.to_string(),
-        protocol,
-        max_context_tokens,
-        max_output_tokens,
-        reasoning_variant: requested_variant.map(str::to_string),
-    })
+    Ok(ModelConfigurationSnapshot { max_context_tokens, max_output_tokens })
 }

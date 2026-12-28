@@ -4,7 +4,6 @@ use proptest::prelude::*;
 use protocol::ProviderApiProtocol;
 use serde_json::{Map, Value, json};
 
-use crate::config::selection::SelectedModel;
 use crate::error::{ModelErrorKind, ProviderError};
 use crate::messages::messages_stream_request_payload;
 use crate::responses::openai_responses_stream_request_payload;
@@ -127,11 +126,9 @@ fn turn_step_strategy() -> impl Strategy<Value = TurnStep> {
 fn build_conversation(
     leading_devs: Vec<String>,
     steps: Vec<TurnStep>,
-    protocol: ProviderApiProtocol,
-    provider_name: &str,
-    model_name: &str,
-    endpoint: &str,
+    target: &ProviderMessageMetadata,
 ) -> Vec<Message> {
+    let protocol = target.protocol;
     let mut messages: Vec<Message> = leading_devs.into_iter().map(Message::developer).collect();
     let mut call_seq = 0usize;
     for step in steps {
@@ -197,12 +194,7 @@ fn build_conversation(
                     call_ids.push(id);
                 }
                 let provider_metadata = Some(if same_provider {
-                    ProviderMessageMetadata {
-                        protocol,
-                        provider_name: provider_name.into(),
-                        model_name: model_name.into(),
-                        endpoint: endpoint.into(),
-                    }
+                    target.clone()
                 } else {
                     let suffix = match protocol {
                         ProviderApiProtocol::Messages => "/v1/messages",
@@ -317,24 +309,13 @@ proptest! {
         leading_devs in prop::collection::vec(non_empty_text(), 0..=3),
         steps in prop::collection::vec(turn_step_strategy(), 0..=10),
     ) {
-        let provider_name = "primary";
-        let model_name = "demo";
-        let endpoint = "https://primary.example/v1/messages";
-        let selection = SelectedModel {
-            model_name: model_name.into(),
+        let target = ProviderMessageMetadata {
+            provider_name: "primary".into(),
+            model_name: "demo".into(),
             protocol: ProviderApiProtocol::Messages,
-            max_context_tokens: 64_000,
-            max_output_tokens: 4096,
-            reasoning_variant: Some("high".into()),
+            endpoint: "https://primary.example/v1/messages".into(),
         };
-        let messages = build_conversation(
-            leading_devs,
-            steps,
-            ProviderApiProtocol::Messages,
-            provider_name,
-            model_name,
-            endpoint,
-        );
+        let messages = build_conversation(leading_devs, steps, &target);
         let req = ModelTurnRequest {
             messages,
             images: HashMap::new(),
@@ -342,7 +323,7 @@ proptest! {
             max_output_tokens: 1024,
             prompt_cache_key: None,
         };
-        let payload = messages_stream_request_payload(&req, &selection, provider_name, endpoint)
+        let payload = messages_stream_request_payload(&req, &target, Some("high"))
             .expect("messages encoding succeeds");
         let serialized = payload.to_string();
         prop_assert!(!serialized.contains(OTHER_MSG_SIG), "leaked foreign Messages signature");
@@ -397,24 +378,13 @@ proptest! {
             non_empty_text(),
         ]),
     ) {
-        let provider_name = "primary";
-        let model_name = "demo";
-        let endpoint = "https://primary.example/v1/responses";
-        let selection = SelectedModel {
-            model_name: model_name.into(),
+        let target = ProviderMessageMetadata {
+            provider_name: "primary".into(),
+            model_name: "demo".into(),
             protocol: ProviderApiProtocol::Responses,
-            max_context_tokens: 64_000,
-            max_output_tokens: 4096,
-            reasoning_variant: Some("high".into()),
+            endpoint: "https://primary.example/v1/responses".into(),
         };
-        let messages = build_conversation(
-            leading_devs,
-            steps,
-            ProviderApiProtocol::Responses,
-            provider_name,
-            model_name,
-            endpoint,
-        );
+        let messages = build_conversation(leading_devs, steps, &target);
         let req = ModelTurnRequest {
             messages,
             images: HashMap::new(),
@@ -422,21 +392,17 @@ proptest! {
             max_output_tokens: 1024,
             prompt_cache_key,
         };
-        let payload = openai_responses_stream_request_payload(&req, &selection, provider_name, endpoint)
+        let payload = openai_responses_stream_request_payload(&req, &target, Some("high"))
             .expect("responses encoding succeeds");
         let serialized = payload.to_string();
         prop_assert!(!serialized.contains(OTHER_RESP_ENC), "leaked foreign Responses encrypted_content");
         let expected_cache_key = req.prompt_cache_key.as_deref().filter(|key| !key.trim().is_empty());
         prop_assert_eq!(payload.get("prompt_cache_key").and_then(Value::as_str), expected_cache_key);
-        if let Some(variant) = selection.reasoning_variant.as_deref()
-            && !matches!(variant, "off" | "on")
-        {
-            prop_assert_eq!(
-                payload.pointer("/reasoning/summary").and_then(Value::as_str),
-                Some("auto"),
-                "Responses reasoning effort must request auto summary"
-            );
-        }
+        prop_assert_eq!(
+            payload.pointer("/reasoning/summary").and_then(Value::as_str),
+            Some("auto"),
+            "Responses reasoning effort must request auto summary"
+        );
 
         let input = payload.get("input").and_then(Value::as_array).expect("input array");
         prop_assert!(!input.is_empty());
@@ -475,12 +441,11 @@ proptest! {
         } else {
             ("claude-sonnet-4", "https://api.anthropic.com/v1/messages")
         };
-        let msg_sel = SelectedModel {
+        let msg_target = ProviderMessageMetadata {
+            provider_name: "p".into(),
             model_name: model_name.into(),
             protocol: ProviderApiProtocol::Messages,
-            max_context_tokens: 64_000,
-            max_output_tokens: 4096,
-            reasoning_variant: Some("high".into()),
+            endpoint: endpoint.into(),
         };
         let mut content = Vec::new();
         if include_unsigned {
@@ -516,12 +481,7 @@ proptest! {
                 Message::user("hello"),
                 Message::Assistant {
                     content,
-                    provider_metadata: Some(ProviderMessageMetadata {
-                        protocol: ProviderApiProtocol::Messages,
-                        provider_name: "p".into(),
-                        model_name: model_name.into(),
-                        endpoint: endpoint.into(),
-                    }),
+                    provider_metadata: Some(msg_target.clone()),
                 },
                 Message::user("follow-up"),
             ],
@@ -534,17 +494,18 @@ proptest! {
             max_output_tokens: 1024,
             prompt_cache_key: None,
         };
-        let payload = messages_stream_request_payload(&msg_req, &msg_sel, "p", endpoint).expect("encode messages");
+        let payload = messages_stream_request_payload(&msg_req, &msg_target, Some("high")).expect("encode messages");
         let serialized = payload.to_string();
         prop_assert!(count_cache_control(&payload) <= 4);
         prop_assert_eq!(serialized.contains("UNSIG_ONLY_TOK"), include_unsigned && is_deepseek);
         prop_assert_eq!(serialized.contains("SIGNED_OK_TOK"), include_signed);
         prop_assert_eq!(serialized.contains("OPAQUE_REDACTED"), include_redacted_valid);
 
-        let resp_sel = SelectedModel {
+        let resp_target = ProviderMessageMetadata {
+            provider_name: "p".into(),
             model_name: "demo".into(),
             protocol: ProviderApiProtocol::Responses,
-            ..msg_sel
+            endpoint: "https://p.example/v1/responses".into(),
         };
         let resp_req = ModelTurnRequest {
             messages: vec![
@@ -566,12 +527,7 @@ proptest! {
                             metadata: None,
                         }),
                     ],
-                    provider_metadata: Some(ProviderMessageMetadata {
-                        protocol: ProviderApiProtocol::Responses,
-                        provider_name: "p".into(),
-                        model_name: "demo".into(),
-                        endpoint: "https://p.example/v1/responses".into(),
-                    }),
+                    provider_metadata: Some(resp_target.clone()),
                 },
                 Message::ToolResult {
                     content: vec![ContentBlock::text(tool_body.clone())],
@@ -585,10 +541,13 @@ proptest! {
             prompt_cache_key: None,
         };
         let resp_payload =
-            openai_responses_stream_request_payload(&resp_req, &resp_sel, "p", "https://p.example/v1/responses")
+            openai_responses_stream_request_payload(&resp_req, &resp_target, Some("high"))
                 .expect("encode responses");
         let resp_text = resp_payload.to_string();
         prop_assert!(!resp_text.contains("DROP_UNSIGNED_RESP") && resp_text.contains("ENC_OK"));
+        let moved = ProviderMessageMetadata { endpoint: "https://p.example/v2/responses".into(), ..resp_target };
+        let replay = openai_responses_stream_request_payload(&resp_req, &moved, Some("high")).expect("replay");
+        prop_assert!(!replay.to_string().contains("ENC_OK"));
         let output = resp_payload["input"].as_array().expect("input").last().expect("tool output")["output"]
             .as_str()
             .expect("output text");
@@ -607,23 +566,21 @@ proptest! {
         embedded_error in any::<bool>(),
         chunk_size in 1usize..=29,
     ) {
-        let cfg = crate::config::selection::ProviderConfig {
-            provider_name: "p".into(),
-            base_url: "https://api.anthropic.com".into(),
-            api_key: api_key.clone(),
+        let target = |protocol| ProviderMessageMetadata {
+            provider_name: "p".into(), model_name: "demo".into(), protocol,
+            endpoint: match protocol {
+                ProviderApiProtocol::Messages => "https://api.anthropic.com/v1/messages",
+                ProviderApiProtocol::Responses => "https://api.example/v1/responses",
+            }.into(),
         };
         let decode = |protocol, raw: &str| {
-            let selection = SelectedModel {
-                model_name: "demo".into(), protocol, max_context_tokens: 64_000,
-                max_output_tokens: 4096, reasoning_variant: None,
-            };
             let chunks: Vec<_> = raw.as_bytes().chunks(chunk_size).collect();
             match protocol {
                 ProviderApiProtocol::Messages => crate::messages::decode_messages_stream_chunks(
-                    &chunks, &cfg, &selection, "https://api.anthropic.com/v1/messages",
+                    &chunks, target(protocol), &api_key,
                 ),
                 ProviderApiProtocol::Responses => crate::responses::decode_responses_stream_chunks(
-                    &chunks, &cfg, &selection, "https://api.example/v1/responses",
+                    &chunks, target(protocol), &api_key,
                 ),
             }
         };
@@ -677,15 +634,19 @@ proptest! {
                 input_tokens: input_tokens + 10, output_tokens: 12,
                 total_tokens: input_tokens + 22, cached_input_tokens: Some(7),
             });
-            for outcome in [
-                decode(ProviderApiProtocol::Messages, &msg_raw),
-                decode(ProviderApiProtocol::Responses, &resp_raw),
+            for (protocol, raw) in [
+                (ProviderApiProtocol::Messages, &msg_raw),
+                (ProviderApiProtocol::Responses, &resp_raw),
             ] {
-                let ModelTurnOutcome::Completed(turn) = outcome else {
+                let ModelTurnOutcome::Completed(turn) = decode(protocol, raw) else {
                     return Err(TestCaseError::fail("terminal stream should report usage"));
                 };
                 prop_assert_eq!(turn.stop, ModelStopKind::Length);
                 prop_assert_eq!(&turn.usage, &expected);
+                let Message::Assistant { provider_metadata, .. } = turn.assistant_message else {
+                    return Err(TestCaseError::fail("expected assistant message"));
+                };
+                prop_assert_eq!(provider_metadata, Some(target(protocol)));
             }
         }
     }

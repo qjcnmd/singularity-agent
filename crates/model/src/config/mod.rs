@@ -1,8 +1,9 @@
 mod discovery;
 mod manager;
-pub(crate) mod selection;
+mod selection;
 mod user;
 
+pub(crate) use manager::ResolvedModel;
 pub use manager::{ModelConfigManager, ModelConfigurationSnapshot};
 
 use protocol::ProviderApiProtocol;
