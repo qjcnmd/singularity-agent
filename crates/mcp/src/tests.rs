@@ -648,6 +648,9 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let disk: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
             .expect("parse disk");
+    for id in ["broken", "badurl", "unparsed"] {
+        assert_eq!(disk["mcpServers"][id], raw["mcpServers"][id], "preserve invalid entry {id}");
+    }
     assert_eq!(
         disk.pointer("/mcpServers/remote/url").and_then(serde_json::Value::as_str),
         Some("https://alice:topsecret@mcp.example.com:443/v2?scope=read&api_key=querysecret&scope=write")

@@ -80,6 +80,23 @@ impl Slot {
         let _ = self.requests.send((signal, reply));
         response
     }
+
+    fn connection_state(&self) -> McpConnectionState {
+        match &*self.status.borrow() {
+            Status::Idle => McpConnectionState::NotConnected,
+            Status::Connecting => McpConnectionState::Connecting,
+            Status::Connected(connection, tools) => {
+                if connection.upgrade().is_some_and(|connection| !connection.is_closed()) {
+                    McpConnectionState::Connected { tools: tools.to_vec() }
+                } else {
+                    McpConnectionState::Failed {
+                        error: "连接已断开，下次执行任务时会重新连接。".into(),
+                    }
+                }
+            }
+            Status::Failed(error) => McpConnectionState::Failed { error: error.clone() },
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,8 +211,7 @@ impl McpActor {
                             }
                             Entry::Invalid { error, .. } => {
                                 let (reply, response) = oneshot::channel();
-                                let _ = reply
-                                    .send(Err((server_id, McpError::new(format!("MCP 配置无效：{error}")))));
+                                let _ = reply.send(Err((server_id, error)));
                                 replies.push(response);
                             }
                         }
@@ -211,9 +227,7 @@ impl McpActor {
                     }
                     let server = match config.servers.get(&id) {
                         Some(Entry::Valid(server)) => server.clone(),
-                        Some(Entry::Invalid { error, .. }) => {
-                            return Err(McpError::new(format!("MCP 配置无效：{error}")));
-                        }
+                        Some(Entry::Invalid { error, .. }) => return Err(error.clone()),
                         None => return Err(McpError::not_found()),
                     };
                     let key = SlotKey {
@@ -299,28 +313,14 @@ impl McpActor {
     }
 
     fn state(&self, workspace: WorkspaceKey, id: &str, entry: &Entry) -> McpServerState {
-        let key = SlotKey { workspace, server_id: id.to_owned() };
-        let connection = if let Some(error) = entry.error() {
-            McpConnectionState::Failed {
-                error: format!("MCP 配置无效：{error}")
-            }
-        } else {
-            match self.slots.get(&key).filter(|slot| entry.valid() == Some(&slot.config)) {
-                None => McpConnectionState::NotConnected,
-                Some(slot) => match &*slot.status.borrow() {
-                    Status::Idle => McpConnectionState::NotConnected,
-                    Status::Connecting => McpConnectionState::Connecting,
-                    Status::Connected(connection, tools) => {
-                        if connection.upgrade().is_some_and(|connection| !connection.is_closed()) {
-                            McpConnectionState::Connected { tools: tools.to_vec() }
-                        } else {
-                            McpConnectionState::Failed {
-                                error: "连接已断开，下次执行任务时会重新连接。".into(),
-                            }
-                        }
-                    }
-                    Status::Failed(error) => McpConnectionState::Failed { error: error.clone() },
-                },
+        let connection = match entry {
+            Entry::Invalid { error, .. } => McpConnectionState::Failed { error: error.to_string() },
+            Entry::Valid(config) => {
+                let key = SlotKey { workspace, server_id: id.to_owned() };
+                self.slots
+                    .get(&key)
+                    .filter(|slot| slot.config.as_ref() == config)
+                    .map_or(McpConnectionState::NotConnected, Slot::connection_state)
             }
         };
         McpServerState { server: entry.input(id), connection }

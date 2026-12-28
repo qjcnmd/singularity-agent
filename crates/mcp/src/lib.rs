@@ -50,8 +50,7 @@ impl McpManager {
     }
 
     pub async fn save(&self, input: McpServerInput, cwd: &Path) -> Result<Vec<McpServerState>, McpError> {
-        let id = input.server_id.clone();
-        let server = config::ServerConfig::from_input(input);
+        let (id, server) = config::ServerConfig::from_input(input);
         self.request(|reply| Command::Update {
             workspace: WorkspaceKey::from_path(cwd),
             id,
