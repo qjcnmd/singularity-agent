@@ -4,6 +4,10 @@
 
 ## 1. 本地启动与调试
 
+首次检出执行 `git config --local core.hooksPath .githooks`。提交前检查暂存区，`scripts/check.ps1` 各范围检查工作区。两者使用同一份 `scripts/prompts.lock`，每行依次为 SHA-256、源码路径及受保护的 Rust 函数或常量名。带 `!` 的项校验整个声明（忽略独立行注释），其余按声明提取字符串，涵盖其中的工具参数和错误文本。动态输入、外部指令文件及运行时拼装结果还需人工核查。
+
+按 `AGENTS.md` 取得本次提示改动授权后，只更新已批准条目的摘要，复核完整暂存差异。基线或门禁变更需将 `git write-tree` 输出的树 ID 写入 `git rev-parse --git-path prompt-approval` 指向的本地文件。暂存内容变化后重新核对，提交后移除该文件。禁止设置常驻豁免。
+
 前置环境见 `rust-toolchain.toml` 及[系统要求](INSTALL.md#系统要求)：Windows 桌面端需 Visual Studio Build Tools C++ 与 Git for Windows；Linux 构建需 Rust 1.99.1 + `bash` + `git`。
 
 ```powershell

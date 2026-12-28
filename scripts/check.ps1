@@ -664,6 +664,7 @@ function Test-CargoManifestOrLockChanged {
 
 Push-Location $repoRoot
 try {
+    Invoke-Step 'Verify built-in model prompts' { & (Join-Path $PSScriptRoot 'check-prompts.ps1') }
     if (($BaseRef -and $BaseRef.Trim()) -or ($HeadRef -and $HeadRef.Trim())) {
         $null = Get-GitChangeSet $BaseRef
     }
