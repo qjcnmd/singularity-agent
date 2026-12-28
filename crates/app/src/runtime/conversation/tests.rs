@@ -454,7 +454,7 @@ async fn history_projector_tracks_successful_todo_results_only() {
             title: None,
             status: None,
         };
-        let history = projector.snapshot(&summary);
+        let history = projector.snapshot(&summary).expect("valid history");
         history
             .turns
             .iter()
@@ -520,6 +520,11 @@ async fn history_projector_tracks_successful_todo_results_only() {
     assert!(projector.todos().is_empty(), "successful empty todo list clears the projection");
     let (cleared_todos, _) = snapshot(&projector);
     assert_eq!(cleared_todos, Some(Vec::new()));
+
+    let error = projector
+        .apply_committed_entry(&todo_result("orphan", false))
+        .expect_err("missing call invalidates the projection");
+    assert_eq!(projector.turns().expect_err("invalid history").to_string(), error.to_string());
 
     let selection = ModelSelection {
         provider: "local".into(),

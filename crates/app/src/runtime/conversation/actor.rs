@@ -229,9 +229,10 @@ impl SessionActor {
             let mut changed = false;
             let next_window = catalog.context_window(&self.state.model);
             if self.state.last_context_window != next_window {
-                let old_usage = self.view.context_usage(&self.state.model, self.state.last_context_window);
+                let old_usage =
+                    self.view.history.context_usage(&self.state.model, self.state.last_context_window);
                 self.state.last_context_window = next_window;
-                let next_usage = self.view.context_usage(&self.state.model, next_window);
+                let next_usage = self.view.history.context_usage(&self.state.model, next_window);
                 changed |= old_usage != next_usage;
             }
             if let Some(pending) = self.state.pending_model.as_mut() {
@@ -303,14 +304,9 @@ impl SessionActor {
                     Ok::<_, agent::session::SessionError>(writer.data().summary_snapshot())
                 })
             },
-            |actor, result| match result {
-                Ok((version, summary)) => {
-                    actor.publish_summary(version, summary);
-                    let _ = reply.send(Ok(()));
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error.into()));
-                }
+            |actor, result| {
+                let _ =
+                    reply.send(result.map(|snapshot| actor.publish_summary(snapshot)).map_err(Into::into));
             },
         );
     }

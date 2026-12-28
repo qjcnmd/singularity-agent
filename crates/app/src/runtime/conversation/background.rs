@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::actor::{SessionActor, WorkerKind};
 use super::{ConversationError, Reply, SubagentSnapshot};
+use crate::runtime::history::HistoryProjector;
 use protocol::{SessionFailure, SessionOperation, StreamEvent};
 
 impl SessionActor {
@@ -20,9 +21,8 @@ impl SessionActor {
                 let (dir, live) = target.map_err(ConversationError::Message)?;
                 let session =
                     agent::agent::child_session::history(&dir).map_err(ConversationError::Message)?;
-                let mut history = super::view::ConversationView::from_session(session.data(), 0)
-                    .snapshot_history()
-                    .map_err(ConversationError::Session)?;
+                let data = session.data();
+                let mut history = HistoryProjector::from_session(data).snapshot(data.summary())?;
                 let events = live.map(|live| {
                     live.activity.merge_turn(&mut history, &live.turn_id);
                     (live.turn_id, live.events)

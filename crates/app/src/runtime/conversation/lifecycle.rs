@@ -5,8 +5,24 @@ use super::state::TurnLifecycle;
 use super::turn::OperationSettlement;
 use super::{Command, ConversationError, Immediate, Operation, Reply};
 use crate::runtime::history::HistoryProjector;
-use agent::agent::{QueuedInput, UserInput};
+use agent::agent::{QueuedInput, SessionHandles, UserInput};
+use agent::session::SessionManager;
 use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnEvent};
+
+struct BranchSnapshot {
+    summary: (u64, protocol::ThreadSummary),
+    history: HistoryProjector,
+}
+
+impl BranchSnapshot {
+    fn reload(writer: &SessionManager, handles: &SessionHandles) -> Self {
+        let data = writer.data();
+        let summary = data.summary_snapshot();
+        let history = HistoryProjector::from_session(data);
+        handles.sync_after_branch_change(writer);
+        Self { summary, history }
+    }
+}
 
 impl SessionActor {
     pub(super) fn begin_operation(&mut self, operation: Operation) -> Arc<Operation> {
@@ -137,8 +153,7 @@ impl SessionActor {
         reply: Reply<Box<protocol::SessionReadResult>>,
     ) {
         if let Err(error) = self.check_branch_idle("编辑").and_then(|()| {
-            let history = self.view.snapshot_history()?;
-            if protocol::editable_message_ids(&history.turns)
+            if protocol::editable_message_ids(self.view.history.turns()?)
                 .any(|id| agent::session::is_streaming_item_of(id, &message_id))
             {
                 Ok(())
@@ -191,26 +206,21 @@ impl SessionActor {
                     !disabled.iter().any(|id| id == "project-instructions"),
                 )
                 .map_err(ConversationError::Message)?;
-                let (summary_snapshot, projector) =
+                let branch =
                     resources.handles.session.with_sync(|writer| -> Result<_, ConversationError> {
                         operation.started_at = Some(writer.rewind_before_message(
                             &message_id,
                             operation.turn_id.clone(),
                             input.into_rewind_message(),
                         )?);
-                        let data = writer.data();
-                        let summary_snapshot = data.summary_snapshot();
-                        let projector = HistoryProjector::from_session(data);
-                        resources.handles.sync_after_branch_change(writer);
-                        Ok((summary_snapshot, projector))
+                        Ok(BranchSnapshot::reload(writer, &resources.handles))
                     })?;
-                Ok((operation, summary_snapshot, projector))
+                Ok((operation, branch))
             },
             |actor, outcome| {
-                let result = outcome.and_then(|(operation, (version, summary), projector)| {
-                    let projector_error = actor.apply_branch_projector(projector);
-                    actor.publish_summary(version, summary);
-                    if let Some(error) = projector_error {
+                let result = outcome.and_then(|(operation, branch)| {
+                    actor.apply_branch(branch);
+                    if let Err(error) = actor.view.history.turns() {
                         actor.publish_changed();
                         return Err(error.into());
                     }
@@ -237,23 +247,19 @@ impl SessionActor {
                     if !switched {
                         return Ok::<_, agent::session::SessionError>(None);
                     }
-                    let data = writer.data();
-                    let selection = data.latest_selection().clone();
-                    let summary_snapshot = data.summary_snapshot();
+                    let selection = writer.data().latest_selection().clone();
                     let context_window = resources.handles.models.context_window(&selection);
-                    let projector = HistoryProjector::from_session(data);
-                    resources.handles.sync_after_branch_change(writer);
-                    Ok(Some((selection, summary_snapshot, context_window, projector)))
+                    let branch = BranchSnapshot::reload(writer, &resources.handles);
+                    Ok(Some((selection, context_window, branch)))
                 })
             },
             |actor, outcome| {
                 let result = outcome.and_then(|switched| {
-                    if let Some((selection, (version, summary), context_window, projector)) = switched {
+                    if let Some((selection, context_window, branch)) = switched {
                         actor.state.model = selection;
                         actor.state.last_context_window = context_window;
                         actor.state.auto_resume = true;
-                        let _ = actor.apply_branch_projector(projector);
-                        actor.publish_summary(version, summary);
+                        actor.apply_branch(branch);
                         actor.publish_changed();
                     }
                     actor.snapshot_read()
@@ -263,26 +269,12 @@ impl SessionActor {
         );
     }
 
-    fn apply_branch_projector(
-        &mut self,
-        projector: Result<HistoryProjector, agent::session::SessionError>,
-    ) -> Option<agent::session::SessionError> {
-        match projector {
-            Ok(projector) => {
-                self.reset_branch_runtime(projector);
-                None
-            }
-            Err(error) => {
-                self.reset_branch_runtime(HistoryProjector::default());
-                self.view.set_projector_error(error.to_string());
-                Some(error)
-            }
-        }
-    }
-
-    fn reset_branch_runtime(&mut self, projector: HistoryProjector) {
-        self.view.reset(projector);
+    fn apply_branch(&mut self, branch: BranchSnapshot) {
+        self.view.history = branch.history;
+        self.view.failure = None;
+        self.view.context = None;
         self.state.cancel_inspect();
+        self.publish_summary(branch.summary);
     }
 
     fn check_branch_idle(&self, operation: &str) -> Result<(), ConversationError> {
