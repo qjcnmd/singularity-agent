@@ -18,7 +18,7 @@ use crate::state::AppStore;
 use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
 use crate::state::prefs::{SIDEBAR_WIDTH_MIN, clamp_sidebar_width};
 use crate::state::workspace::{resolve_session_title, workspace_key};
-use crate::theme::{HEADER_HEIGHT, RADIUS_LG, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 
 pub(super) use rows::current_epoch_secs;
 use rows::{sidebar_footer, workspace_section};
@@ -200,7 +200,7 @@ pub enum SidebarAction {
 }
 
 pub(super) fn nav_row(key: &str, h: f32, label: &str, hover_bg: Color, press_bg: Color) -> El {
-    let base = row().key(key).w_full().h(h).px(10.0).gap(9.0).radius(RADIUS_LG);
+    let base = row().key(key).w_full().h(h).px(10.0).gap(9.0).radius(RADIUS_MD);
     base.center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(hover_bg)
@@ -265,13 +265,13 @@ pub fn sidebar_view<S: 'static>(
     let wordmark = text(SIDEBAR_WORDMARK)
         .font(TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.3))
         .color(tokens.ink);
-    let topbar = row().w_full().h(HEADER_HEIGHT).pl(18.0).pr(10.0).gap(8.0).center_y().child(wordmark);
+    let topbar = row().w_full().h(HEADER_HEIGHT).pl(20.0).pr(10.0).gap(8.0).center_y().child(wordmark);
 
     let new_act = on_action.clone();
     let new_btn = nav_row("sidebar-new-task", 32.0, "新建任务", tokens.soft_fill, tokens.soft_fill_hover)
         .on_press(move |s: &mut S| new_act(s, SidebarAction::NewTask { workspace_root: None }))
         .child(icons::square_pen(15.0, tokens.ink_soft, 1.65))
-        .child(lbl("新建任务", 13.0, 400.0, 18.0, tokens.ink));
+        .child(lbl("新建任务", 13.0, 500.0, 18.0, tokens.ink));
 
     let search = search_input_row(tokens, ui, on_action.clone(), on_search_edit);
     let middle = if !store.backend.search_query.is_empty() {
@@ -287,7 +287,7 @@ pub fn sidebar_view<S: 'static>(
         .px(10.0)
         .pb(10.0)
         .child(col().w_full().mb(6.0).child(new_btn))
-        .child(col().w_full().mb(8.0).child(search))
+        .child(col().w_full().mb(12.0).child(search))
         .child(middle)
         .child(sidebar_footer(tokens, on_action));
     let shell = col().key("sidebar-shell").w(width).min_w(SIDEBAR_WIDTH_MIN).h_full();
@@ -482,12 +482,12 @@ pub(super) fn search_input_row<S: 'static>(
         .key("sidebar-search-clear")
     });
     let ring = color_mix_srgb(tokens.accent, Color::TRANSPARENT, 0.65);
-    let box_el = row().key("sidebar-search").w_full().h(32.0).pl(10.0).pr(7.0).gap(7.0).radius(9.0);
+    let box_el = row().key("sidebar-search").w_full().h(32.0).pl(10.0).pr(7.0).gap(10.0).radius(RADIUS_MD);
     box_el
         .border(1.0, tokens.line)
         .on_hover_change(move |s: &mut S, over, _tx| hover(s, SidebarAction::HoverSearch(over)))
         .focus_within_ring(1.0, -1.0, ring)
-        .focus_ring_radius(9.0)
+        .focus_ring_radius(RADIUS_MD)
         .center_y()
         .child(search_hover_icon(14.0, tokens.ink_soft, ui.search_motion.progress()))
         .child(input)
@@ -541,14 +541,18 @@ pub(super) fn search_results_section<S: 'static>(
             .px(10.0)
             .py(8.0)
             .gap(4.0)
-            .radius(9.0);
+            .radius(RADIUS_MD);
         let item = card
             .fill(if active {
-                tokens.soft_fill
+                tokens.soft_fill_hover
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(tokens.soft_fill)
+            .hover_fill(if active {
+                tokens.soft_fill_hover
+            } else {
+                tokens.soft_fill
+            })
             .cursor(Cursor::Pointer)
             .focusable(true)
             .role("button")

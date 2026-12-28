@@ -39,8 +39,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::SelectSection(section) => {
             if app.settings.active_section != section {
                 app.settings.active_section = section;
-                app.settings.nav_slider.move_to(section.index() as f32 * 34.0);
-                app.settings.pane_enter.restart();
             }
             fetch_settings_section(app, section);
         }

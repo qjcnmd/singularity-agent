@@ -44,9 +44,6 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
         app.store.ui.settings_modal_open = true;
-        app.settings.nav_slider.snap(app.settings.active_section.index() as f32 * 34.0);
-        app.settings.modal_enter.snap_settled();
-        app.settings.pane_enter.snap_settled();
         app.settings.sync_from_store(&app.store);
     }
     if let Some(open) = app.pending_scene_rail_open.take() {

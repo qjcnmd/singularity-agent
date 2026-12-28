@@ -1,25 +1,25 @@
-use protocol::{BuiltinToolName, SubagentField as Field, SubagentOptions, SubagentSettings};
+use protocol::{SubagentField as Field, SubagentOptions, SubagentSettings};
 use rune::{Cursor, El, col, el, row};
 use std::collections::BTreeSet;
 
 use crate::icons::{CHECK, lucide};
 use crate::state::AppStore;
 use crate::theme::ThemeTokens;
+use crate::ui::primitives::switch;
 
 use super::widgets::{chevron, page_frame};
 use super::{
     SettingsAction, SettingsSection, SettingsUi, lbl, primary_button, settings_card, settings_error_retry,
-    text_btn,
 };
 
 const FOLLOW: &str = "跟随主代理";
 const ROWS: [(Field, &str); 6] = [
     (Field::Model, "模型"),
     (Field::ReasoningEffort, "思考程度"),
-    (Field::Instructions, "指令"),
-    (Field::Tools, "工具"),
-    (Field::Skills, "Skills"),
-    (Field::Mcp, "MCP"),
+    (Field::Instructions, "自定义指令"),
+    (Field::Tools, "内置工具"),
+    (Field::Skills, "技能"),
+    (Field::Mcp, "MCP 服务"),
 ];
 
 fn empty_label(field: Field) -> &'static str {
@@ -34,7 +34,7 @@ fn group_summary(field: Field, selection: &Option<BTreeSet<String>>) -> String {
     match selection {
         None => FOLLOW.to_owned(),
         Some(ids) if ids.is_empty() => empty_label(field).to_owned(),
-        Some(ids) => format!("已选 {} 项", ids.len()),
+        Some(ids) => ids.iter().map(|id| option_label(field, id)).collect::<Vec<_>>().join("、"),
     }
 }
 
@@ -62,14 +62,19 @@ fn summary(field: Field, s: &SubagentSettings) -> String {
     }
 }
 
-fn option_label(id: &str) -> &str {
-    if Some(id) == BuiltinToolName::CodeExec.module_id() {
-        return "code_exec";
-    }
-    if Some(id) == BuiltinToolName::WebSearch.module_id() {
-        return "web_*";
+fn option_label(field: Field, id: &str) -> &str {
+    if field == Field::Mcp {
+        return id;
     }
     match id {
+        "code-exec" => "执行代码",
+        "read" => "读取文件",
+        "edit" => "编辑文件",
+        "write" => "写入文件",
+        "grep" => "搜索内容",
+        "glob" => "查找文件",
+        "todo" => "任务清单",
+        "web" => "联网搜索与网页读取",
         "global-instructions" => "全局指令",
         "project-instructions" => "项目指令",
         _ => id,
@@ -160,7 +165,7 @@ fn choices(
                     let mut next = s.clone();
                     let selected = current.as_ref().is_some_and(|set| set.contains(id));
                     toggle(selector(&mut next).get_or_insert_default(), id.clone());
-                    let label = if field == Field::Mcp { id } else { option_label(id) };
+                    let label = option_label(field, id);
                     rows.push((label.to_owned(), selected, next));
                 }
             }
@@ -201,6 +206,33 @@ pub(super) fn view<S: 'static>(
     let button = primary_button("保存", store.subagent_settings_to_save().is_none(), tokens, move |s| {
         save(s, SettingsAction::SaveSubagents);
     });
+    const PERMISSION_WIDTH: f32 = 116.0;
+    content = content
+        .child(
+            lbl(
+                "仅对新建的子代理生效。关闭开关后，主代理创建子代理时必须使用该项默认值。",
+                13.0,
+                400.0,
+                19.0,
+                tokens.ink_soft,
+            )
+            .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .w_full()
+                .pt(12.0)
+                .px(8.0)
+                .child(lbl("设置项", 12.0, 500.0, 17.0, tokens.ink_faint).pl(8.0).grow(1.0))
+                .child(lbl("默认值", 12.0, 500.0, 17.0, tokens.ink_faint).pr(36.0))
+                .child(el().w(PERMISSION_WIDTH).center().child(lbl(
+                    "允许主代理更改",
+                    12.0,
+                    500.0,
+                    17.0,
+                    tokens.ink_faint,
+                ))),
+        );
     let mut rows = Vec::new();
     for (field, label) in ROWS {
         let act = on_action.clone();
@@ -209,6 +241,23 @@ pub(super) fn view<S: 'static>(
         let mut next = draft.clone();
         toggle(&mut next.locked, field);
         let lock = on_action.clone();
+        let permission = row()
+            .key(format!("subagent-lock-{field:?}"))
+            .role("switch")
+            .label(format!("允许主代理更改{label}"))
+            .checked(!locked)
+            .w(PERMISSION_WIDTH)
+            .h(38.0)
+            .center()
+            .shrink_by(0.0)
+            .child(switch(!locked, tokens));
+        let permission = if store.pending.subagent_settings_busy {
+            permission.opacity(0.45)
+        } else {
+            permission
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut S| lock(s, SettingsAction::EditSubagents(Box::new(next.clone()))))
+        };
         let head = row()
             .w_full()
             .center_y()
@@ -230,7 +279,10 @@ pub(super) fn view<S: 'static>(
                     .radius(9.0)
                     .cursor(Cursor::Pointer)
                     .hover_fill(tokens.surface_hover)
-                    .on_press(move |s: &mut S| act(s, SettingsAction::ToggleSubagentField(field)))
+                    .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+                        tx.instant();
+                        act(s, SettingsAction::ToggleSubagentField(field));
+                    })
                     .child(lbl(label, 13.5, 500.0, 18.0, tokens.ink).shrink_by(0.0))
                     .child(el().grow(1.0))
                     .child(
@@ -238,24 +290,18 @@ pub(super) fn view<S: 'static>(
                     )
                     .child(chevron(expanded, 15.0, tokens.ink_faint)),
             )
-            .child(
-                text_btn(
-                    if locked { "已锁定" } else { "可覆盖" },
-                    if locked {
-                        tokens.accent_ink
-                    } else {
-                        tokens.ink_soft
-                    },
-                    tokens.soft_fill,
-                    store.pending.subagent_settings_busy,
-                    move |s| lock(s, SettingsAction::EditSubagents(Box::new(next.clone()))),
-                )
-                .key(format!("subagent-lock-{field:?}"))
-                .shrink_by(0.0),
-            );
+            .child(permission);
         let mut block = col().w_full().child(head);
         if expanded {
-            let mut list = col().w_full().px(14.0).pb(10.0);
+            let mut list = col().w_full().px(16.0).pb(10.0);
+            if field == Field::Tools {
+                list = list.child(
+                    el().px(10.0).py(6.0).child(
+                        lbl("Bash 始终可用。以下工具可多选。", 12.0, 400.0, 17.0, tokens.ink_soft)
+                            .wrap_anywhere(),
+                    ),
+                );
+            }
             if field == Field::Mcp && options.mcp.is_empty() {
                 list = list.child(el().px(8.0).py(5.0).child(lbl(
                     "尚未配置 MCP 服务器",

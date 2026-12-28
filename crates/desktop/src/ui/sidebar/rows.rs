@@ -8,7 +8,7 @@ use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{LiveSessionState, session_state_badge};
 use crate::state::workspace::workspace_key;
-use crate::theme::{RADIUS_LG, RADIUS_MD, ThemeTokens, apply_shadows};
+use crate::theme::{RADIUS_MD, ThemeTokens};
 use crate::ui::primitives::lbl;
 
 use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row, smooth_anim};
@@ -38,7 +38,7 @@ pub(super) fn workspace_section<S: 'static>(
         .pr(2.0)
         .py(6.0)
         .center_y()
-        .child(lbl("项目", 12.0, 400.0, 16.0, tokens.ink_faint))
+        .child(lbl("项目", 12.0, 500.0, 16.0, tokens.ink_faint))
         .child(el().grow(1.0))
         .child(add_btn);
     let mut list = col()
@@ -128,7 +128,7 @@ pub(super) fn workspace_section<S: 'static>(
                 let more_btn = el()
                     .key(format!("sidebar-more-{ws_idx}"))
                     .self_start()
-                    .ml(17.0)
+                    .ml(25.0)
                     .h(28.0)
                     .px(9.0)
                     .radius(RADIUS_MD)
@@ -146,16 +146,13 @@ pub(super) fn workspace_section<S: 'static>(
                 sc = sc.child(more_btn);
             }
             let session_stack = if slider_active {
-                let pill = apply_shadows(
-                    el().key(format!("sidebar-session-slider-{ws_idx}"))
-                        .absolute(0.0, ui.session_slider.current_y())
-                        .w_full()
-                        .h(32.0)
-                        .radius(RADIUS_LG)
-                        .continuous_corners()
-                        .fill(tokens.selected),
-                    &tokens.shadows.selected,
-                );
+                let pill = el()
+                    .key(format!("sidebar-session-slider-{ws_idx}"))
+                    .absolute(0.0, ui.session_slider.current_y())
+                    .w_full()
+                    .h(32.0)
+                    .radius(RADIUS_MD)
+                    .fill(tokens.soft_fill_hover);
                 el().w_full().child(pill).child(sc)
             } else {
                 sc
@@ -195,9 +192,9 @@ pub(super) fn workspace_row<S: 'static>(
         tokens.ink_faint.alpha(0.68)
     };
     let folder = if has_sessions && expanded {
-        icons::folder_open(13.5, fc, 1.65)
+        icons::folder_open(15.0, fc, 1.65)
     } else {
-        icons::folder(13.5, fc, 1.65)
+        icons::folder(15.0, fc, 1.65)
     };
     let (rt, ta, rm, ma) = (root.to_owned(), on_action.clone(), root.to_owned(), on_action.clone());
     let main = row()
@@ -207,8 +204,8 @@ pub(super) fn workspace_row<S: 'static>(
         .h(32.0)
         .pl(10.0)
         .pr(4.0)
-        .gap(8.0)
-        .radius(RADIUS_LG)
+        .gap(9.0)
+        .radius(RADIUS_MD)
         .center_y()
         .cursor(Cursor::Pointer)
         .focusable(true)
@@ -226,7 +223,7 @@ pub(super) fn workspace_row<S: 'static>(
             );
         })
         .child(folder)
-        .child(lbl(&name, 13.0, 400.0, 20.0, tokens.ink).truncate().grow(1.0).min_w(0.0));
+        .child(lbl(&name, 13.0, 550.0, 20.0, tokens.ink).truncate().grow(1.0).min_w(0.0));
     let (rn, na) = (root.to_owned(), on_action.clone());
     let ic = icons::plus(14.0, tokens.ink_soft, 1.7);
     let new_btn = el().shrink_by(0.0).opacity(if hovered { 1.0 } else { 0.0 }).child(icon_btn(
@@ -258,7 +255,7 @@ pub(super) fn workspace_row<S: 'static>(
         .h(32.0)
         .pr(2.0)
         .gap(2.0)
-        .radius(RADIUS_LG)
+        .radius(RADIUS_MD)
         .fill(bg)
         .hover_fill(hover)
         .center_y()
@@ -310,27 +307,19 @@ pub(super) fn session_row<S: 'static>(
     let (sm, tm, ma) = (session.thread_id.clone(), title.to_owned(), on_action.clone());
     let (sh, ha) = (session.thread_id.clone(), on_action);
     let bg = if selected && !slider_active {
-        tokens.selected
+        tokens.soft_fill_hover
     } else {
         Color::TRANSPARENT
     };
-    let hover = if selected {
-        if slider_active {
-            Color::TRANSPARENT
-        } else {
-            tokens.selected
-        }
-    } else {
-        tokens.soft_fill
-    };
+    let hover = if selected { bg } else { tokens.soft_fill };
     let mut item = row()
         .key(format!("sidebar-session-{}", session.thread_id))
         .w_full()
         .h(32.0)
-        .pl(26.0)
+        .pl(34.0)
         .pr(10.0)
         .gap(6.0)
-        .radius(RADIUS_LG)
+        .radius(RADIUS_MD)
         .fill(bg)
         .hover_fill(hover)
         .center_y()
@@ -368,7 +357,7 @@ pub(super) fn session_row<S: 'static>(
             1.0
         };
         item =
-            item.child(el().absolute(11.0, 13.0).size(6.0, 6.0).radius(3.0).fill(color).opacity(dot_opacity));
+            item.child(el().absolute(14.0, 13.0).size(6.0, 6.0).radius(3.0).fill(color).opacity(dot_opacity));
     }
     if !rel.is_empty() {
         item =
@@ -378,11 +367,7 @@ pub(super) fn session_row<S: 'static>(
                 0.0
             }));
     }
-    if selected && !slider_active {
-        apply_shadows(item.continuous_corners(), &tokens.shadows.selected)
-    } else {
-        item
-    }
+    item
 }
 
 pub(super) fn sidebar_footer<S: 'static>(

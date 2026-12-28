@@ -220,7 +220,6 @@ pub struct ThemeShadows {
     pub card: Vec<Shadow>,
     pub soft: Vec<Shadow>,
     pub floating: Vec<Shadow>,
-    pub selected: Vec<Shadow>,
     pub glass_drop: Vec<Shadow>,
     pub glass_card_outer: Vec<Shadow>,
     pub glass_card_inset: Vec<Shadow>,
@@ -240,7 +239,6 @@ impl ThemeShadows {
                 sh(2.0, 6.0, -1.0, blk(0.05)),
                 sh(0.0, 0.0, 1.0, blk(0.075)),
             ],
-            selected: vec![sh(1.0, 2.0, 0.0, blk(0.055)), sh(0.0, 0.0, 1.0, blk(0.055))],
             glass_drop: vec![
                 sh(3.0, 12.0, -4.0, blk(0.07)),
                 sh(1.0, 2.0, 0.0, blk(0.03)),
@@ -271,11 +269,6 @@ impl ThemeShadows {
                 inset_sh(1.0, 0.0, wht(0.05)),
                 sh(0.0, 0.0, 1.0, wht(0.09)),
             ],
-            selected: vec![
-                inset_sh(1.0, 0.0, wht(0.05)),
-                sh(0.0, 0.0, 1.0, wht(0.08)),
-                sh(1.0, 3.0, 0.0, blk(0.28)),
-            ],
             glass_drop: vec![
                 sh(6.0, 18.0, -6.0, blk(0.42)),
                 inset_sh(1.0, 0.0, wht(0.05)),
@@ -304,7 +297,6 @@ pub struct ThemeTokens {
     pub fill_hover: Color,
     pub button_hover: Color,
     pub surface_hover: Color,
-    pub selected: Color,
     pub porcelain_bg: Color,
 
     pub ink: Color,
@@ -397,7 +389,6 @@ impl ThemeTokens {
             fill_hover: pick("#e4e4e8", "#303038"),
             button_hover: pick("#dfdfe4", "#35353e"),
             surface_hover: pick_a(Color::BLACK.alpha(0.04), Color::WHITE.alpha(0.048)),
-            selected: pick("#ffffff", "#232328"),
             porcelain_bg: pick_a(Color::srgba_u8(255, 255, 255, 201), Color::srgba_u8(26, 27, 30, 184)),
             ink: pick("#0d0d0d", "#f1f1f4"),
             message_ink,

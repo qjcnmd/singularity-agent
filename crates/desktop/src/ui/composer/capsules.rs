@@ -9,7 +9,7 @@ use crate::state::copy::{CONTEXT_GROUP_ORDER, context_group_label, workspace_nam
 use crate::state::workspace::workspace_key;
 use crate::theme::{ThemeTokens, apply_shadows};
 
-use crate::ui::primitives::lbl;
+use crate::ui::primitives::{lbl, switch};
 
 use super::{CapsulePopover, ComposerAction, ComposerUi, chevron};
 
@@ -195,20 +195,6 @@ pub(super) fn context_capsules_bar<S: 'static>(
         bar = bar.child(pill);
     }
     bar
-}
-
-fn switch(on: bool, tokens: &ThemeTokens) -> El {
-    let track = row().w(23.0).h(13.0).px(2.0).center_y().radius(6.5).fill(if on {
-        tokens.accent
-    } else {
-        tokens.line_strong
-    });
-    let track = if on { track.justify_end() } else { track };
-    track.child(
-        el().size(9.0, 9.0)
-            .radius(4.5)
-            .fill(if on { tokens.ink_on_accent } else { tokens.canvas }),
-    )
 }
 
 pub fn capsule_popover_view<S: 'static>(

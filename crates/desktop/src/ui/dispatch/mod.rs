@@ -440,9 +440,6 @@ pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {
 pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
     app.store.ui.settings_modal_open = true;
     app.settings.active_section = section;
-    app.settings.nav_slider.snap(section.index() as f32 * 34.0);
-    app.settings.modal_enter.restart();
-    app.settings.pane_enter.restart();
     app.settings.sync_from_store(&app.store);
     fetch_settings_section(app, section);
 }

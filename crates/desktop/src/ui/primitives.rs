@@ -22,6 +22,20 @@ pub(crate) fn txt(content: impl IntoTextStr, size: f32, weight: f32, color: Colo
     text(content).font(TextStyle::new(size, weight)).color(color)
 }
 
+pub(crate) fn switch(on: bool, tokens: &ThemeTokens) -> El {
+    let track = row().w(23.0).h(13.0).px(2.0).center_y().radius(6.5).fill(if on {
+        tokens.accent
+    } else {
+        tokens.line_strong
+    });
+    let track = if on { track.justify_end() } else { track };
+    track.child(
+        el().size(9.0, 9.0)
+            .radius(4.5)
+            .fill(if on { tokens.ink_on_accent } else { tokens.canvas }),
+    )
+}
+
 pub(crate) fn hline(color: Color) -> El {
     el().w_full().h(1.0).fill(color)
 }

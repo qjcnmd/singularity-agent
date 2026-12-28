@@ -19,12 +19,9 @@ use crate::state::copy::format_token_count;
 use crate::state::models::{format_capacity_input, sort_reasoning_variants};
 use crate::state::prefs::{AccentId, ModelPickerStyle, ThemeMode};
 use crate::state::{AppStore, PendingAction};
-use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
+use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
-use super::motion::{
-    DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, SlidingPill, apply_modal_enter, apply_slide_y_enter,
-    clamp_dt, fast_anim, next_expiry_delay,
-};
+use super::motion::{DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, clamp_dt, fast_anim, next_expiry_delay};
 use super::primitives::toggle_set;
 pub(crate) use super::primitives::{hline, lbl};
 
@@ -63,18 +60,6 @@ impl SettingsSection {
             Self::Skills => "Skills",
             Self::Mcp => "MCP",
             Self::Subagents => "子代理",
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Appearance => 0,
-            Self::Models => 1,
-            Self::WebSearch => 2,
-            Self::Instructions => 3,
-            Self::Skills => 4,
-            Self::Mcp => 5,
-            Self::Subagents => 6,
         }
     }
 }
@@ -400,9 +385,6 @@ pub struct SettingsUi {
     pub instructions_drafts: BTreeMap<String, InstructionDraft>,
     pub instructions_loading: bool,
     pub instructions_error: Option<String>,
-    pub nav_slider: SlidingPill,
-    pub modal_enter: EnterAnim,
-    pub pane_enter: EnterAnim,
     pub skill_detail_enter: EnterAnim,
     pub instructions_enter: EnterAnim,
     pub sub_dialog_enter: EnterAnim,
@@ -441,9 +423,6 @@ impl Default for SettingsUi {
             instructions_drafts: BTreeMap::new(),
             instructions_loading: false,
             instructions_error: None,
-            nav_slider: SlidingPill::new(DUR_SMOOTH),
-            modal_enter: EnterAnim::settled(DUR_SPRING),
-            pane_enter: EnterAnim::settled(DUR_SMOOTH),
             skill_detail_enter: EnterAnim::settled(DUR_SMOOTH),
             instructions_enter: EnterAnim::settled(DUR_FADE),
             sub_dialog_enter: EnterAnim::settled(DUR_SPRING),
@@ -460,10 +439,7 @@ impl SettingsUi {
         if !open {
             return false;
         }
-        let mut active = self.nav_slider.tick_with_reduced(dt, rm);
-        active |= self.modal_enter.tick_with_reduced(dt, rm);
-        active |= self.pane_enter.tick_with_reduced(dt, rm);
-        active |= self.skill_detail_enter.tick_with_reduced(dt, rm);
+        let mut active = self.skill_detail_enter.tick_with_reduced(dt, rm);
         active |= self.instructions_enter.tick_with_reduced(dt, rm);
         active |= self.sub_dialog_enter.tick_with_reduced(dt, rm);
         if self.skill_loading && !rm {
@@ -613,10 +589,7 @@ pub(crate) fn settings_card(rows: Vec<El>, tokens: &ThemeTokens) -> El {
         }
         card = card.child(r);
     }
-    apply_shadows(
-        card.radius(16.0).continuous_corners().clip_rounded(16.0).fill(tokens.card),
-        &tokens.shadows.card,
-    )
+    card
 }
 pub(crate) fn action_btn<S: 'static>(
     label: &'static str,

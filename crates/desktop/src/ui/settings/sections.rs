@@ -1,5 +1,5 @@
 use protocol::ProviderApiProtocol;
-use rune::{Color, Cursor, El, ScrollSpec, Shadow, col, el, row};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{MINUS, PLUS, lucide};
@@ -19,10 +19,14 @@ use super::models::{discovered_models_dialog, model_editor_dialog, models_sectio
 use super::skills_instructions::{instructions_section_view, skills_section_view};
 use super::widgets::{model_config_error_alert, page_frame};
 use super::{
-    SettingsAction, SettingsSection, SettingsUi, apply_modal_enter, apply_slide_y_enter, confirm_dialog_view,
-    fast_anim, field_col, has_pending_model_mutation, lbl, primary_button, settings_card, text_btn,
+    SettingsAction, SettingsSection, SettingsUi, confirm_dialog_view, fast_anim, field_col,
+    has_pending_model_mutation, lbl, primary_button, settings_card, text_btn,
 };
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Rune tweens take the shared subsecond durations as f32"
+)]
 pub fn settings_modal_view<S: 'static>(
     store: &AppStore,
     theme: &CachedTheme,
@@ -35,21 +39,7 @@ pub fn settings_modal_view<S: 'static>(
     let modal_w = SETTINGS_MODAL_WIDTH.min((viewport_size.0 - 48.0).max(360.0));
     let modal_h = SETTINGS_MODAL_HEIGHT.min((viewport_size.1 - 48.0).max(320.0));
     let busy = has_pending_model_mutation(store);
-    let slider_y = if ui.nav_slider.is_initialized() {
-        ui.nav_slider.current_y()
-    } else {
-        ui.active_section.index() as f32 * 34.0
-    };
-    let slider_pill = apply_shadows(
-        el().key("settings-nav-slider")
-            .absolute(0.0, slider_y)
-            .w_full()
-            .h(32.0)
-            .radius(RADIUS_MD)
-            .fill(tokens.selected),
-        &tokens.shadows.selected,
-    );
-    let mut nav = col().w_full().gap(2.0);
+    let mut nav = col().w_full().gap(4.0);
     for section in SettingsSection::ALL {
         let selected = ui.active_section == section;
         let act = on_action.clone();
@@ -62,7 +52,10 @@ pub fn settings_modal_view<S: 'static>(
             .radius(RADIUS_MD)
             .center_y()
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut S| act(s, SettingsAction::SelectSection(section)))
+            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+                tx.instant();
+                act(s, SettingsAction::SelectSection(section));
+            })
             .child(lbl(
                 section.label(),
                 13.0,
@@ -71,17 +64,12 @@ pub fn settings_modal_view<S: 'static>(
                 if selected { tokens.ink } else { tokens.ink_soft },
             ));
         nav = nav.child(if selected {
-            item_el
+            item_el.fill(tokens.soft_fill_hover)
         } else {
             item_el.hover_fill(tokens.soft_fill)
         });
     }
-    let nav_stack = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(el().w_full().child(slider_pill).child(nav));
+    let nav_stack = col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(nav);
     let sidebar = col()
         .w(SETTINGS_SIDEBAR_WIDTH)
         .h_full()
@@ -93,33 +81,29 @@ pub fn settings_modal_view<S: 'static>(
         .child(el().pl(10.0).child(lbl("设置", 15.0, 600.0, 20.0, tokens.ink)))
         .child(nav_stack);
 
-    let pane_body = apply_slide_y_enter(
-        col()
-            .key(format!("settings-pane-{}", ui.active_section.label()))
-            .w_full()
-            .min_w(0.0)
-            .child(match ui.active_section {
-                SettingsSection::Appearance => {
-                    appearance_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-                }
-                SettingsSection::Models => {
-                    models_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-                }
-                SettingsSection::WebSearch => {
-                    web_search_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-                }
-                SettingsSection::Instructions => {
-                    instructions_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
-                }
-                SettingsSection::Skills => {
-                    skills_section_view(store, theme, ui, on_action.clone(), on_ui.clone())
-                }
-                SettingsSection::Subagents => super::subagents::view(store, tokens, ui, on_action.clone()),
-                SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
-            }),
-        ui.pane_enter.progress(),
-        6.0,
-    );
+    let pane_body = col()
+        .key(format!("settings-pane-{}", ui.active_section.label()))
+        .w_full()
+        .min_w(0.0)
+        .child(match ui.active_section {
+            SettingsSection::Appearance => {
+                appearance_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+            }
+            SettingsSection::Models => {
+                models_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+            }
+            SettingsSection::WebSearch => {
+                web_search_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+            }
+            SettingsSection::Instructions => {
+                instructions_section_view(store, tokens, kit, ui, on_action.clone(), on_ui.clone())
+            }
+            SettingsSection::Skills => {
+                skills_section_view(store, theme, ui, on_action.clone(), on_ui.clone())
+            }
+            SettingsSection::Subagents => super::subagents::view(store, tokens, ui, on_action.clone()),
+            SettingsSection::Mcp => mcp_section_view(store, tokens, ui, on_action.clone()),
+        });
     let close_act = on_action.clone();
     let close_btn =
         close_button(30.0, 18.0, "关闭设置", tokens.ink_soft, tokens.soft_fill, move |s: &mut S| {
@@ -161,14 +145,17 @@ pub fn settings_modal_view<S: 'static>(
         &tokens.shadows.floating,
     );
 
-    let modal_p = ui.modal_enter.progress();
-    let card = apply_modal_enter(card, modal_p);
     let scrim_act = on_action.clone();
-    let mut overlay = blurred_scrim("settings-overlay", modal_p, 3.0, card, move |s: &mut S| {
+    let mut overlay = blurred_scrim("settings-overlay", 1.0, 3.0, card, move |s: &mut S| {
         if !busy {
             scrim_act(s, SettingsAction::Close);
         }
-    });
+    })
+    .transition(rune::Transition::opacity())
+    .transition_motion(
+        rune::Curve::tween(crate::ui::motion::DUR_FADE as f32, rune::Easing::EASE_OUT),
+        rune::Curve::tween(crate::ui::motion::DUR_MENU as f32, rune::Easing::EASE_IN),
+    );
 
     let sub_p = ui.sub_dialog_enter.progress();
     if let Some(ref mf) = ui.model_editor {
@@ -317,7 +304,6 @@ fn appearance_section_view<S: 'static>(
                 .checked(selected)
                 .label(accent.label())
                 .help(accent.label())
-                .hover_scale(1.1)
                 .hover_motion(fast_anim(), fast_anim())
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut S| act(s, SettingsAction::SetAccent(accent))),
@@ -509,14 +495,6 @@ fn segmented_row<S: 'static, T: Copy + PartialEq + 'static>(
                     Color::BLACK.alpha(0.06)
                 },
             )
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 2.0,
-                spread: 0.0,
-                color: Color::BLACK.alpha(if tokens.dark { 0.26 } else { 0.10 }),
-                inset: false,
-            })
         } else {
             pill
         });
