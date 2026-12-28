@@ -22,9 +22,14 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Connection {
     peer: Peer<RoleClient>,
-    service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
     stderr: Option<StderrCapture>,
-    config: ServerConfig,
+    config: Arc<ServerConfig>,
+}
+
+/// Only the slot worker owns shutdown. A tool snapshot can outlive that worker.
+pub(crate) struct RunningConnection {
+    pub(crate) connection: Arc<Connection>,
+    service: RunningService<RoleClient, Handler>,
 }
 
 struct Handler {
@@ -87,11 +92,13 @@ impl StderrCapture {
         }
     }
 
-    async fn read_tail(&self) -> String {
+    async fn append_tail(&self, message: &mut String) {
         self.finish().await;
         let logs = self.logs.lock().expect("MCP stderr lock poisoned");
-        let start = logs.iter().position(|byte| byte & 0xc0 != 0x80).unwrap_or(logs.len());
-        String::from_utf8_lossy(&logs[start..]).into_owned()
+        if let Some(start) = logs.iter().position(|byte| byte & 0xc0 != 0x80) {
+            message.push('\n');
+            message.push_str(&String::from_utf8_lossy(&logs[start..]));
+        }
     }
 }
 
@@ -112,10 +119,10 @@ impl Connection {
 
     pub(crate) async fn connect(
         cwd: &Path,
-        config: ServerConfig,
+        config: Arc<ServerConfig>,
         cancel: &CancellationToken,
         signal: &CancellationToken,
-    ) -> Result<Self, McpError> {
+    ) -> Result<RunningConnection, McpError> {
         if cancel.is_cancelled() || signal.is_cancelled() {
             return Err(McpError::new("MCP 连接已取消。"));
         }
@@ -152,40 +159,28 @@ impl Connection {
         let service = match result {
             Ok(service) => service,
             Err(error) => {
-                let logs = match stderr {
-                    Some(stderr) => stderr.read_tail().await,
-                    None => String::new(),
-                };
-                let message = error.to_string();
-                return Err(McpError::new(config.redact(if logs.is_empty() {
-                    message
-                } else {
-                    format!("{message}\n{logs}")
-                })));
+                let mut message = error.to_string();
+                if let Some(stderr) = stderr {
+                    stderr.append_tail(&mut message).await;
+                }
+                return Err(McpError::new(config.redact(message)));
             }
         };
         service.set_response_cache_config(rmcp::service::ClientCacheConfig::disabled()).await;
-        Ok(Self {
+        let connection = Arc::new(Self {
             peer: service.peer().clone(),
-            service: tokio::sync::Mutex::new(Some(service)),
             stderr,
             config,
-        })
+        });
+        Ok(RunningConnection { connection, service })
     }
 
-    async fn format_error(&self, message: String) -> McpError {
-        let message = if self.is_closed()
+    async fn format_error(&self, mut message: String) -> McpError {
+        if self.is_closed()
             && let Some(stderr) = &self.stderr
         {
-            let logs = stderr.read_tail().await;
-            if logs.is_empty() {
-                message
-            } else {
-                format!("{message}\n{logs}")
-            }
-        } else {
-            message
-        };
+            stderr.append_tail(&mut message).await;
+        }
         let message = self.config.redact(message);
         if self.is_closed() {
             McpError::retired(message)
@@ -231,17 +226,10 @@ impl Connection {
                 request_id = Some(request.id.clone());
                 request.await_response().await
             }) => match result {
-                Ok(result) => {
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            return Err(self.format_error(format!("MCP 调用失败：{error}")).await);
-                        }
-                    };
-                    return match result {
-                        ServerResult::CallToolResult(result) => Ok(result),
-                        _ => Err(McpError::new("MCP 服务器返回了不支持的工具结果。")),
-                    };
+                Ok(Ok(ServerResult::CallToolResult(result))) => return Ok(result),
+                Ok(Ok(_)) => return Err(McpError::new("MCP 服务器返回了不支持的工具结果。")),
+                Ok(Err(error)) => {
+                    return Err(self.format_error(format!("MCP 调用失败：{error}")).await);
                 }
                 Err(_) => format!("MCP 调用超过 {} 秒。", self.config.tool_timeout_sec),
             },
@@ -263,26 +251,25 @@ impl Connection {
         };
         Err(McpError::new(message))
     }
+}
 
-    pub(crate) async fn close(&self) {
-        let mut guard = self.service.lock().await;
-        if let Some(mut service) = guard.take() {
-            // rmcp 在 Windows 等待 1 轮 3s，在 Unix 依次等待 stdin EOF (3s) 与 SIGTERM (3s) 共 6s 后才执行 child.kill()；
-            // 预留额外时间确保超时后能走到进程组 killpg(SIGKILL) 并完成回收。
-            #[cfg(unix)]
-            const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
-            #[cfg(not(unix))]
-            const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-            match service.close_with_timeout(CLOSE_TIMEOUT).await {
-                Ok(Some(_)) => {}
-                Ok(None) => tracing::warn!(timeout_secs = CLOSE_TIMEOUT.as_secs(), "MCP shutdown timed out"),
-                Err(error) => {
-                    tracing::warn!(error = %self.config.redact(error.to_string()), "MCP shutdown failed");
-                }
+impl RunningConnection {
+    pub(crate) async fn close(mut self) {
+        // rmcp 在 Windows 等待 1 轮 3s，在 Unix 依次等待 stdin EOF (3s) 与 SIGTERM (3s) 共 6s 后才执行 child.kill()；
+        // 预留额外时间确保超时后能走到进程组 killpg(SIGKILL) 并完成回收。
+        #[cfg(unix)]
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
+        #[cfg(not(unix))]
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+        match self.service.close_with_timeout(CLOSE_TIMEOUT).await {
+            Ok(Some(_)) => {}
+            Ok(None) => tracing::warn!(timeout_secs = CLOSE_TIMEOUT.as_secs(), "MCP shutdown timed out"),
+            Err(error) => {
+                tracing::warn!(error = %self.connection.config.redact(error.to_string()), "MCP shutdown failed");
             }
         }
-        drop(guard);
-        if let Some(stderr) = &self.stderr {
+        drop(self.service);
+        if let Some(stderr) = &self.connection.stderr {
             stderr.finish().await;
         }
     }

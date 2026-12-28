@@ -332,47 +332,38 @@ impl StatefulMcpHarness {
         std::fs::write(&mode_file, initial_mode).expect("write initial mode");
         let script = write_stateful_mcp_script(&tmp.0);
 
-        let manager = crate::McpManager::open(home);
-        manager
-            .save(
-                protocol::McpServerInput {
-                    server_id: "stateful".into(),
-                    startup_timeout_sec: 15,
-                    tool_timeout_sec: 15,
-                    transport: McpTransportConfig::Stdio {
-                        command: "node".into(),
-                        args: vec![script.to_string_lossy().into_owned()],
-                        cwd: None,
-                        env: BTreeMap::from([
-                            ("MCP_MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
-                            ("MCP_CALLS_FILE".into(), calls_file.to_string_lossy().into_owned()),
-                            ("MCP_EXITED_FILE".into(), exited_file.to_string_lossy().into_owned()),
-                        ]),
-                    },
-                },
-                &ws,
-            )
-            .await
-            .expect("save stateful mcp server");
-
-        Self {
+        let harness = Self {
             _tmp: tmp,
             ws,
             script,
             mode_file,
             calls_file,
             exited_file,
-            manager,
+            manager: crate::McpManager::open(home),
             cancel: tokio_util::sync::CancellationToken::new(),
-        }
+        };
+        harness.save(15).await;
+        harness
     }
 
-    fn env(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+    async fn save(&self, tool_timeout_sec: u64) {
+        let env = BTreeMap::from([
             ("MCP_MODE_FILE".into(), self.mode_file.to_string_lossy().into_owned()),
             ("MCP_CALLS_FILE".into(), self.calls_file.to_string_lossy().into_owned()),
             ("MCP_EXITED_FILE".into(), self.exited_file.to_string_lossy().into_owned()),
-        ])
+        ]);
+        let server = protocol::McpServerInput {
+            server_id: "stateful".into(),
+            startup_timeout_sec: 15,
+            tool_timeout_sec,
+            transport: McpTransportConfig::Stdio {
+                command: "node".into(),
+                args: vec![self.script.to_string_lossy().into_owned()],
+                cwd: None,
+                env,
+            },
+        };
+        self.manager.save(server, &self.ws).await.expect("save stateful mcp server");
     }
 
     async fn discover(&self) -> Vec<crate::McpTool> {
@@ -553,23 +544,7 @@ async fn retired_slot_requires_prefix_invalidation_and_rediscovers() {
             .content,
         "OK:gen1:alpha"
     );
-    h.manager
-        .save(
-            protocol::McpServerInput {
-                server_id: "stateful".into(),
-                startup_timeout_sec: 15,
-                tool_timeout_sec: 16,
-                transport: McpTransportConfig::Stdio {
-                    command: "node".into(),
-                    args: vec![h.script.to_string_lossy().into_owned()],
-                    cwd: None,
-                    env: h.env(),
-                },
-            },
-            &h.ws,
-        )
-        .await
-        .expect("save changed server config");
+    h.save(16).await;
     let retired = find_tool(&tools, "alpha")
         .call(serde_json::Map::new(), &h.cancel)
         .await
