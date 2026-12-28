@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use agent::agent::{AgentEvent, PrefixCache, QueuedInput, UserInput};
 use agent::session::{SessionStore, SessionWriter};
@@ -10,13 +9,10 @@ use protocol::{
     TurnStatus,
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
-use super::activity::Activity;
 use super::actor::{LifecyclePhase, SessionActor, WorkerKind};
-use super::state::TurnLifecycle;
 use super::turn::OperationSettlement;
-use super::{AppServices, Command, SessionCommand};
+use super::{AppServices, Command, Operation, SessionCommand};
 use crate::desktop::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
 struct TempDir(PathBuf);
@@ -106,11 +102,7 @@ async fn failed_manual_compaction_keeps_queued_user_input() {
     let TestActor { mut actor, writer, .. } = build_actor("manual-compaction-failure", selection);
     queue_user_input(&actor, "queued during manual compaction");
     actor.state.auto_resume = true;
-    actor.state.turn = TurnLifecycle::ManualCompaction {
-        token: CancellationToken::new(),
-        user_stopped: Arc::new(AtomicBool::new(false)),
-        activity: Activity::default(),
-    };
+    actor.begin_operation(Operation::new(SessionOperation::Compaction, actor.state.model.clone()));
     // Keep the actor from immediately starting the next turn; this test observes the queue only.
     actor.lifecycle = LifecyclePhase::Quiesced;
     let summary_snapshot = writer.read_async(agent::session::SessionData::summary_snapshot).await;
@@ -139,35 +131,25 @@ async fn abort_keeps_queued_input_during_manual_compaction_and_pauses_resume_dur
     let TestActor { mut actor, .. } = build_actor("manual-compaction-abort", selection);
     queue_user_input(&actor, "queued while compacting");
     actor.state.auto_resume = true;
-    let token = CancellationToken::new();
-    actor.state.turn = TurnLifecycle::ManualCompaction {
-        token: token.clone(),
-        user_stopped: Arc::new(AtomicBool::new(false)),
-        activity: Activity::default(),
-    };
+    let operation =
+        actor.begin_operation(Operation::new(SessionOperation::Compaction, actor.state.model.clone()));
     actor.abort().expect("abort manual compaction");
-    assert!(token.is_cancelled());
+    assert!(operation.token.is_cancelled());
+    assert!(operation.user_stopped());
     assert!(
         actor.resources.handles.steering_inbox.has_user_input(),
         "aborting manual compaction must not discard queued user input"
     );
     assert!(actor.state.auto_resume);
 
-    actor.state.turn = TurnLifecycle::Turn {
-        turn_id: "turn".into(),
-        compacting: false,
-        token: CancellationToken::new(),
-        user_stopped: Arc::default(),
-        questions: Arc::default(),
-        activity: Activity::default(),
-    };
+    actor.begin_operation(Operation::new(SessionOperation::Turn, actor.state.model.clone()));
     actor.abort().expect("abort main turn");
     let inbox = &actor.resources.handles.steering_inbox;
     assert!(!inbox.has_user_input());
     inbox.enqueue(QueuedInput::background("late-result".into()));
-    actor.state.turn = TurnLifecycle::Idle;
+    actor.state.turn = None;
     actor.begin_pending_operation();
-    assert!(!actor.state.turn.is_busy());
+    assert!(actor.state.turn.is_none());
     assert!(!actor.resources.handles.steering_inbox.is_empty());
 }
 
@@ -320,14 +302,7 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     let (busy_tx, busy_rx) = oneshot::channel();
     mailbox
         .send(Command::Internal(Box::new(move |actor| {
-            actor.state.turn = TurnLifecycle::Turn {
-                turn_id: "turn-1".into(),
-                compacting: false,
-                token: CancellationToken::new(),
-                user_stopped: Arc::new(AtomicBool::new(false)),
-                questions: Arc::default(),
-                activity: Activity::default(),
-            };
+            actor.begin_operation(Operation::new(SessionOperation::Turn, actor.state.model.clone()));
             let _ = busy_tx.send(());
         })))
         .expect("mark busy");

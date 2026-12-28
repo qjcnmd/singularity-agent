@@ -9,9 +9,10 @@ mod turn;
 mod view;
 
 use self::actor::{ConversationResources, SessionActor};
+use self::state::Operation;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use agent::agent::UserInput;
 use agent::session::SessionError;
@@ -124,16 +125,6 @@ type Mailbox = mpsc::UnboundedSender<Command>;
 pub(crate) struct Conversation {
     mailbox: Mailbox,
     resources: Arc<ConversationResources>,
-}
-
-struct Operation {
-    source: protocol::SessionOperation,
-    turn_id: String,
-    started_at: Option<String>,
-    token: CancellationToken,
-    user_stopped: Arc<AtomicBool>,
-    questions: Arc<agent::agent::UserQuestions>,
-    selection: protocol::ModelSelection,
 }
 
 #[derive(Debug, thiserror::Error)]

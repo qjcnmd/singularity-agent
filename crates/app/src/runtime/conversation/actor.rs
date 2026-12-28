@@ -233,10 +233,10 @@ impl SessionActor {
                 // Validate the queue before a concurrent rename finishes and drains it,
                 // even when the turn has already settled.
                 SessionCommand::InvalidatePrefix { .. } => {
-                    self.state.pending_model.is_none() && !self.state.turn.is_busy()
+                    self.state.pending_model.is_none() && self.state.turn.is_none()
                 }
                 SessionCommand::UpdateSettings { .. } | SessionCommand::Submit { .. } => {
-                    !self.state.turn.is_busy() && self.lifecycle.is_active()
+                    self.state.turn.is_none() && self.lifecycle.is_active()
                 }
                 SessionCommand::Status { .. }
                 | SessionCommand::StartInitial { .. }
@@ -263,8 +263,13 @@ impl SessionActor {
             }
             SessionCommand::Read { reply } => self.read(reply),
             SessionCommand::AnswerQuestion { item_id, answers, reply } => {
-                let result =
-                    self.state.turn.answer_question(&item_id, answers).map_err(ConversationError::Message);
+                let result = self
+                    .state
+                    .questions()
+                    .ok_or_else(|| ConversationError::Message("该任务已停止等待回答。".into()))
+                    .and_then(|questions| {
+                        questions.answer(&item_id, answers).map_err(ConversationError::Message)
+                    });
                 let _ = reply.send(result);
             }
             SessionCommand::Abort { reply } => {
@@ -299,7 +304,7 @@ impl SessionActor {
             }
             SessionCommand::BeginInspect { shutdown, reply } => {
                 let result =
-                    if shutdown.is_cancelled() || self.state.turn.is_busy() || self.view.context.is_some() {
+                    if shutdown.is_cancelled() || self.state.turn.is_some() || self.view.context.is_some() {
                         Ok(None)
                     } else if !self.lifecycle.is_active() {
                         Err(ConversationError::Busy)
@@ -313,7 +318,7 @@ impl SessionActor {
             }
             SessionCommand::FinishInspect { shutdown, cancel, result, reply } => {
                 let outcome =
-                    if shutdown.is_cancelled() || self.state.turn.is_busy() || self.view.context.is_some() {
+                    if shutdown.is_cancelled() || self.state.turn.is_some() || self.view.context.is_some() {
                         Ok(())
                     } else if !self.lifecycle.is_active() || cancel.is_cancelled() {
                         Err(ConversationError::Busy)
@@ -410,7 +415,7 @@ impl SessionActor {
                 self.advance_idle_work();
             }
             Some(WorkerKind::Operation(source)) => {
-                self.state.turn.cancel();
+                self.state.cancel_operation();
                 let summary = self.view.summary.clone();
                 let summary_version = self.view.summary_version;
                 self.settle(
@@ -478,7 +483,7 @@ impl SessionActor {
         context_window: u64,
         reply: oneshot::Sender<Result<(), ConversationError>>,
     ) {
-        if self.state.turn.is_busy() {
+        if self.state.turn.is_some() {
             if self.state.model == selection {
                 if self.state.pending_model.take().is_some() {
                     self.publish_changed();
@@ -503,7 +508,7 @@ impl SessionActor {
     }
 
     pub(super) fn apply_pending_model(&mut self) {
-        if self.writing || self.state.turn.is_busy() {
+        if self.writing || self.state.turn.is_some() {
             return;
         }
         let Some(pending) = self.state.pending_model.take() else {
@@ -619,7 +624,7 @@ impl SessionActor {
     }
 
     fn advance_shutdown(&mut self) -> bool {
-        if self.state.turn.is_busy() || self.writing || self.has_auxiliary_workers() {
+        if self.state.turn.is_some() || self.writing || self.has_auxiliary_workers() {
             return false;
         }
         let Some(state) = self.lifecycle.shutdown_state_mut() else {

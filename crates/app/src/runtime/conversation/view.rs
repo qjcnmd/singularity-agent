@@ -118,7 +118,7 @@ impl SessionActor {
             pending_selection: self.state.pending_model.as_ref().map(|pending| pending.selection.clone()),
             context_usage: self.view.context_usage(&self.state.model, self.state.last_context_window),
             model_usage: usage.has_metrics().then(|| usage.clone()),
-            pending_question: self.state.turn.pending_question(),
+            pending_question: self.state.questions().and_then(agent::agent::UserQuestions::pending),
             pending_messages: self.resources.handles.steering_inbox.pending_messages(),
             failure: self.view.failure.clone(),
             todos: self.view.projector.todos().to_vec(),
@@ -140,7 +140,7 @@ impl SessionActor {
     fn finish_read(&self, mut history: ThreadHistory) -> SessionReadResult {
         let background_tasks = self.resources.handles.bash_tasks.list().into_iter().map(Into::into).collect();
         let runtime = self.runtime();
-        self.state.turn.merge_activity(&mut history);
+        self.state.merge_activity(&mut history);
         if let Some(failure) = &self.view.failure
             && let Some(item_id) = &failure.error.item_id
             && let Some(turn) = history.turns.last_mut()
@@ -229,7 +229,7 @@ impl SessionActor {
                 }
             }
             AgentEvent::CompactionStateChanged(compacting) => {
-                if self.state.turn.set_compacting(compacting) {
+                if self.state.set_compacting(compacting) {
                     self.publish_changed();
                 }
             }
@@ -271,8 +271,7 @@ impl SessionActor {
             | TurnEvent::ToolFinished { .. } => {}
         }
         let phase = self.state.phase();
-        self.state.turn.apply_event(&event);
-        let turn_id = self.state.turn.turn_id();
+        let turn_id = self.state.apply_event(&event);
         self.view.last_event_revision =
             self.hub.emit_turn_event(&self.resources.thread_id, turn_id, phase, event);
     }

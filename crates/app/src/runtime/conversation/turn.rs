@@ -1,8 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use agent::agent::{Agent, AgentError, AgentEvent, RequestContext, UserQuestions};
+use agent::agent::{Agent, AgentError, AgentEvent, RequestContext};
 use agent::session::{LedgerRecord, SessionEntry};
 use model::ModelClient;
 use protocol::{ModelSelection, ThreadSummary, TurnCompletionStatus, TurnErrorDetail, TurnEvent, TurnStatus};
@@ -31,26 +30,20 @@ impl OperationSettlement {
 impl ConversationResources {
     pub(super) async fn run_single_turn(
         self: &Arc<Self>,
-        operation: &Operation,
+        operation: &Arc<Operation>,
         mailbox: &Mailbox,
         sink: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> OperationSettlement {
         let resources = Arc::clone(self);
-        let prep_turn_id = operation.turn_id.clone();
-        let prep_token = operation.token.clone();
-        let prep_questions = Arc::clone(&operation.questions);
-        let saved_start = operation.started_at.clone();
-        let selection = operation.selection.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            resources.prepare_turn(prep_turn_id, &prep_token, &prep_questions, saved_start, &selection)
-        })
-        .await
-        .expect("turn preparation completes while the runtime is running");
+        let preparing = Arc::clone(operation);
+        let prepared = tokio::task::spawn_blocking(move || resources.prepare_turn(&preparing))
+            .await
+            .expect("turn preparation completes while the runtime is running");
         let ready = match prepared {
             Ok(PreparedTurn::Ready(ready)) => *ready,
             result => {
                 let error = result.err();
-                let user_stopped = operation.user_stopped.load(Ordering::Acquire);
+                let user_stopped = operation.user_stopped();
                 let outcome = match error {
                     Some(error) if !user_stopped => TurnOutcome::Failed(error),
                     _ if user_stopped => TurnOutcome::Completed(TurnCompletionStatus::Stopped),
@@ -71,9 +64,9 @@ impl ConversationResources {
             started_entry,
             context_window,
         } = ready;
-        let selection = operation.selection.clone();
+        let started = Arc::clone(operation);
         let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
-            if actor.state.model == selection {
+            if actor.state.model == started.selection {
                 actor.state.last_context_window = Some(context_window);
             }
             if let Some((entry, summary)) = started_entry {
@@ -83,7 +76,7 @@ impl ConversationResources {
         })));
 
         let run_result = agent.run(sink, &operation.token).await;
-        let cancel_accepted = operation.user_stopped.load(Ordering::Acquire);
+        let cancel_accepted = operation.user_stopped();
         let outcome = match run_result {
             Ok(()) if cancel_accepted => TurnOutcome::Completed(TurnCompletionStatus::Stopped),
             Ok(()) => TurnOutcome::Completed(TurnCompletionStatus::Completed),
@@ -155,13 +148,13 @@ impl ConversationResources {
             .expect("compaction preparation completes while the runtime is running");
         let mut requests = match prepared {
             Ok(requests) => requests,
-            Err(_) if operation.user_stopped.load(Ordering::Acquire) => {
+            Err(_) if operation.user_stopped() => {
                 return OperationSettlement::without_terminal(Ok(TurnStatus::Stopped));
             }
             Err(error) => return OperationSettlement::without_terminal(Err(error)),
         };
         let result = requests.compact_manual(sink, &operation.token).await;
-        let cancelled = operation.user_stopped.load(Ordering::Acquire);
+        let cancelled = operation.user_stopped();
         let outcome = match result {
             Ok(()) if cancelled => Ok(TurnStatus::Stopped),
             Ok(()) => Ok(TurnStatus::Completed),
@@ -174,30 +167,23 @@ impl ConversationResources {
         OperationSettlement::without_terminal(outcome)
     }
 
-    fn prepare_turn(
-        &self,
-        turn_id: String,
-        token: &CancellationToken,
-        questions: &Arc<UserQuestions>,
-        saved_start: Option<String>,
-        selection: &ModelSelection,
-    ) -> Result<PreparedTurn, TurnErrorDetail> {
-        if token.is_cancelled() {
+    fn prepare_turn(&self, operation: &Operation) -> Result<PreparedTurn, TurnErrorDetail> {
+        if operation.token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }
-        let context = self.prepare_request_context(selection)?;
+        let context = self.prepare_request_context(&operation.selection)?;
         let context_window = context.context_window();
-        let agent = Agent::new(context, Arc::clone(questions));
-        if token.is_cancelled() {
+        let agent = Agent::new(context, Arc::clone(&operation.questions));
+        if operation.token.is_cancelled() {
             return Ok(PreparedTurn::Cancelled);
         }
-        let (started_at, started_entry) = match saved_start {
-            Some(started_at) => (started_at, None),
+        let (started_at, started_entry) = match &operation.started_at {
+            Some(started_at) => (started_at.clone(), None),
             None => self
                 .handles
                 .session
                 .with_sync(|writer| {
-                    let entry = writer.append_operation_started(turn_id)?.clone();
+                    let entry = writer.append_operation_started(operation.turn_id.clone())?.clone();
                     let started_at = entry.timestamp().to_owned();
                     Ok::<_, agent::session::SessionError>((
                         started_at,

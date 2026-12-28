@@ -1,54 +1,25 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-use super::activity::Activity;
 use super::actor::{SessionActor, WorkerKind};
 use super::state::TurnLifecycle;
 use super::turn::OperationSettlement;
 use super::{Command, ConversationError, Operation};
 use crate::runtime::history::HistoryProjector;
-use agent::agent::{QueuedInput, UserInput, UserQuestions};
+use agent::agent::{QueuedInput, UserInput};
 use protocol::{SessionFailure, SessionOperation, SessionPhase, StreamEvent, TurnStatus};
 use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
-
-impl Operation {
-    fn new(source: SessionOperation, selection: protocol::ModelSelection) -> Self {
-        Self {
-            source,
-            turn_id: uuid::Uuid::new_v4().to_string(),
-            started_at: None,
-            token: CancellationToken::new(),
-            user_stopped: Arc::new(AtomicBool::new(false)),
-            questions: Arc::new(UserQuestions::default()),
-            selection,
-        }
-    }
-}
 
 impl SessionActor {
-    fn begin_operation(&mut self, operation: &Operation) {
+    pub(super) fn begin_operation(&mut self, operation: Operation) -> Arc<Operation> {
         self.state.cancel_inspect();
-        self.state.turn = match operation.source {
-            SessionOperation::Turn => TurnLifecycle::Turn {
-                turn_id: operation.turn_id.clone(),
-                compacting: false,
-                token: operation.token.clone(),
-                user_stopped: Arc::clone(&operation.user_stopped),
-                questions: Arc::clone(&operation.questions),
-                activity: Activity::default(),
-            },
-            SessionOperation::Compaction => TurnLifecycle::ManualCompaction {
-                token: operation.token.clone(),
-                user_stopped: Arc::clone(&operation.user_stopped),
-                activity: Activity::default(),
-            },
-        };
+        let operation = Arc::new(operation);
+        self.state.turn = Some(TurnLifecycle::new(Arc::clone(&operation)));
         self.view.failure = None;
         self.publish_changed();
         if self.lifecycle.is_shutting_down() {
             self.interrupt_for_shutdown();
         }
+        operation
     }
 
     pub(super) fn settle(
@@ -74,7 +45,7 @@ impl SessionActor {
         if !self.lifecycle.is_active() {
             self.state.pending_model = None;
         }
-        self.state.turn = TurnLifecycle::Idle;
+        self.state.turn = None;
         self.view.sync_summary(summary_snapshot);
         let summary = self.view.summary.clone();
         let payload = self.runtime();
@@ -104,7 +75,7 @@ impl SessionActor {
     }
 
     pub(super) fn compact(&mut self) -> Result<(), ConversationError> {
-        if self.state.turn.is_busy() {
+        if self.state.turn.is_some() {
             return Err(ConversationError::Busy);
         }
         self.start_operation(SessionOperation::Compaction);
@@ -117,10 +88,8 @@ impl SessionActor {
     }
 
     pub(super) fn abort(&mut self) -> Result<(), ConversationError> {
-        if !self.state.turn.abort() {
-            return Err(ConversationError::Busy);
-        }
-        if matches!(self.state.turn, TurnLifecycle::Turn { .. }) {
+        let source = self.state.abort().ok_or(ConversationError::Busy)?;
+        if source == SessionOperation::Turn {
             self.resources.handles.steering_inbox.cancel();
             self.state.auto_resume = false;
         }
@@ -130,11 +99,11 @@ impl SessionActor {
 
     fn start_operation(&mut self, source: SessionOperation) {
         let operation = Operation::new(source, self.state.model.clone());
-        self.begin_operation(&operation);
+        let operation = self.begin_operation(operation);
         self.spawn_operation(operation);
     }
 
-    fn spawn_operation(&mut self, operation: Operation) {
+    fn spawn_operation(&mut self, operation: Arc<Operation>) {
         let resources = Arc::clone(&self.resources);
         let mailbox = self.mailbox.clone();
         let source = operation.source;
@@ -161,7 +130,7 @@ impl SessionActor {
     pub(super) fn begin_pending_operation(&mut self) {
         if self.lifecycle.is_active()
             && !self.is_writing()
-            && !self.state.turn.is_busy()
+            && self.state.turn.is_none()
             && self.state.has_pending_resume(&self.resources.handles.steering_inbox)
         {
             self.start_operation(SessionOperation::Turn);
@@ -254,7 +223,7 @@ impl SessionActor {
                         return Err(error.into());
                     }
                     actor.state.auto_resume = true;
-                    actor.begin_operation(&operation);
+                    let operation = actor.begin_operation(operation);
                     let result = actor.snapshot_read()?;
                     actor.spawn_operation(operation);
                     Ok(Box::new(result))
@@ -329,7 +298,7 @@ impl SessionActor {
     }
 
     fn check_branch_idle(&self, operation: &str) -> Result<(), ConversationError> {
-        if self.state.turn.is_busy() {
+        if self.state.turn.is_some() {
             return Err(ConversationError::Message(format!("当前任务正在运行，请先停止后再{operation}。")));
         }
         if self.resources.handles.collaboration.busy() {
