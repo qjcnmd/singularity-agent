@@ -107,12 +107,7 @@ impl McpManager {
                 let mut servers = Vec::with_capacity(batch.replies.len());
                 for reply in batch.replies {
                     if let Ok(server) = reply.await {
-                        servers.push(server.unwrap_or_else(|(id, error)| McpServerDiscovery {
-                            prompt: Some(format!("Unavailable MCP server {id}:\n{error}")),
-                            id,
-                            tools: Vec::new(),
-                            error: Some(error.to_string()),
-                        }));
+                        servers.push(McpServerDiscovery::from_result(server));
                     }
                 }
                 Ok::<_, McpError>(McpDiscovery { servers, error: None, configured })

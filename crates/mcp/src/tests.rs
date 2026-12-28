@@ -496,6 +496,14 @@ async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_remov
         "sibling removal must block stale execution: {}",
         h.calls()
     );
+    let tools3 = h.discover().await;
+    h.exit_server_and_switch(&tools3, "empty").await;
+    let empty = find_tool(&tools3, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("empty list must invalidate every stale tool");
+    assert!(empty.is_contract_changed() && empty.to_string().contains("removed 'alpha'"));
+    assert!(!h.calls().contains("empty:"));
     h.shutdown().await;
 }
 

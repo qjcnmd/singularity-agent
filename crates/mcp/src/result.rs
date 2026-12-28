@@ -1,5 +1,5 @@
 use crate::client::Connection;
-use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+use rmcp::model::{CallToolResult, ContentBlock, ResourceContents, Tool};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -8,7 +8,7 @@ use std::{
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type DiscoveryResult = Result<McpServerDiscovery, (String, McpError)>;
+pub(crate) type DiscoveryResult = Result<DiscoveredServer, (String, McpError)>;
 pub(crate) type DiscoveryRequest = (CancellationToken, oneshot::Sender<DiscoveryResult>);
 pub(crate) type ReconnectSender = mpsc::UnboundedSender<DiscoveryRequest>;
 
@@ -70,30 +70,88 @@ impl fmt::Display for McpError {
 
 impl std::error::Error for McpError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ToolContract {
-    pub(crate) parameters_schema: Arc<serde_json::Map<String, serde_json::Value>>,
-    pub(crate) read_only: bool,
+#[derive(PartialEq, Eq)]
+struct ToolContract {
+    parameters_schema: Arc<serde_json::Map<String, serde_json::Value>>,
+    read_only: bool,
 }
 
-pub(crate) type ServerContract = BTreeMap<String, ToolContract>;
+type ServerContract = BTreeMap<String, ToolContract>;
+
+fn read_only_of(tool: &Tool) -> bool {
+    tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false)
+}
+
+pub(crate) struct DiscoveredServer {
+    id: String,
+    pub(crate) connection: Arc<Connection>,
+    pub(crate) tools: Vec<Tool>,
+    contract: ServerContract,
+    reconnect: ReconnectSender,
+}
+
+impl DiscoveredServer {
+    pub(crate) fn new(
+        id: &str,
+        connection: &Arc<Connection>,
+        mut tools: Vec<Tool>,
+        reconnect: &ReconnectSender,
+    ) -> Result<Self, McpError> {
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut contract = ServerContract::new();
+        for tool in &tools {
+            let definition = ToolContract {
+                parameters_schema: Arc::clone(&tool.input_schema),
+                read_only: read_only_of(tool),
+            };
+            // Lookup by name and the reconnect snapshot must agree on the same contract.
+            if let Some(previous) = contract.get(tool.name.as_ref())
+                && previous != &definition
+            {
+                return Err(McpError::contract_changed("MCP 服务器返回了定义冲突的同名工具。"));
+            }
+            contract.insert(tool.name.to_string(), definition);
+        }
+        Ok(Self {
+            id: id.into(),
+            connection: Arc::clone(connection),
+            tools,
+            contract,
+            reconnect: reconnect.clone(),
+        })
+    }
+
+    fn into_discovery(self) -> McpServerDiscovery {
+        let id = self.id;
+        let prompt = self.connection.instructions().map(|text| format!("MCP server {id}:\n{text}"));
+        let slot = Arc::new(SharedServerSlot {
+            server_id: id.clone(),
+            contract: self.contract,
+            reconnect: self.reconnect,
+            attempt: Mutex::new(Arc::new(OnceCell::new_with(Some(Ok(self.connection))))),
+        });
+        let tools = self
+            .tools
+            .into_iter()
+            .map(|tool| McpTool {
+                read_only: read_only_of(&tool),
+                name: tool.name.into_owned(),
+                description: tool.description.map(String::from).unwrap_or_default(),
+                parameters_schema: tool.input_schema,
+                slot: Arc::clone(&slot),
+            })
+            .collect();
+        McpServerDiscovery { id, tools, prompt, error: None }
+    }
+}
 
 type ConnectionAttempt = OnceCell<Result<Arc<Connection>, McpError>>;
 
-pub(crate) struct SharedServerSlot {
+struct SharedServerSlot {
     server_id: String,
     contract: ServerContract,
+    reconnect: ReconnectSender,
     attempt: Mutex<Arc<ConnectionAttempt>>,
-}
-
-impl SharedServerSlot {
-    pub(crate) fn new(server_id: String, contract: ServerContract, connection: Arc<Connection>) -> Self {
-        Self {
-            server_id,
-            contract,
-            attempt: Mutex::new(Arc::new(OnceCell::new_with(Some(Ok(connection))))),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -103,7 +161,6 @@ pub struct McpTool {
     pub parameters_schema: Arc<serde_json::Map<String, serde_json::Value>>,
     pub read_only: bool,
     slot: Arc<SharedServerSlot>,
-    reconnect: ReconnectSender,
 }
 
 impl fmt::Debug for McpTool {
@@ -123,18 +180,11 @@ fn describe_contract_diff(old: &ServerContract, new: &ServerContract) -> String 
         match new.get(name) {
             None => changes.push(format!("removed '{name}'")),
             Some(new_tool) => {
-                let ToolContract {
-                    parameters_schema: old_schema,
-                    read_only: old_read_only,
-                } = old_tool;
-                let ToolContract {
-                    parameters_schema: new_schema,
-                    read_only: new_read_only,
-                } = new_tool;
-                if old_read_only != new_read_only {
-                    changes.push(format!("'{name}' read_only {old_read_only} -> {new_read_only}"));
+                if old_tool.read_only != new_tool.read_only {
+                    changes
+                        .push(format!("'{name}' read_only {} -> {}", old_tool.read_only, new_tool.read_only));
                 }
-                if old_schema != new_schema {
+                if old_tool.parameters_schema != new_tool.parameters_schema {
                     changes.push(format!("'{name}' schema changed"));
                 }
             }
@@ -148,28 +198,10 @@ fn describe_contract_diff(old: &ServerContract, new: &ServerContract) -> String 
     changes.join(", ")
 }
 
-impl McpTool {
-    pub(crate) fn new(
-        name: String,
-        description: String,
-        parameters_schema: Arc<serde_json::Map<String, serde_json::Value>>,
-        read_only: bool,
-        slot: Arc<SharedServerSlot>,
-        reconnect: ReconnectSender,
-    ) -> Self {
-        Self {
-            name,
-            description,
-            parameters_schema,
-            read_only,
-            slot,
-            reconnect,
-        }
-    }
-
+impl SharedServerSlot {
     async fn connection(&self, signal: &CancellationToken) -> Result<Arc<Connection>, McpError> {
         let attempt = {
-            let mut current = self.slot.attempt.lock().expect("MCP tool slot lock poisoned");
+            let mut current = self.attempt.lock().expect("MCP tool slot lock poisoned");
             match current.get() {
                 Some(Ok(connection)) if !connection.is_closed() => return Ok(Arc::clone(connection)),
                 Some(Err(error)) if error.is_contract_changed() => return Err(error.clone()),
@@ -197,20 +229,18 @@ impl McpTool {
             .await
             .map_err(|_| McpError::retired("MCP server reconnect cancelled."))?
             .map_err(|(_, error)| error)?;
-        let empty_contract = ServerContract::new();
-        let refreshed_contract = discovery.tools.first().map_or(&empty_contract, |tool| &tool.slot.contract);
-        if *refreshed_contract != self.slot.contract {
-            let diff = describe_contract_diff(&self.slot.contract, refreshed_contract);
+        if discovery.contract != self.contract {
+            let diff = describe_contract_diff(&self.contract, &discovery.contract);
             return Err(McpError::contract_changed(format!(
                 "MCP server '{}' tool contract changed after reconnect ({diff}); tool snapshot invalidated, retry on the next turn.",
-                self.slot.server_id
+                self.server_id
             )));
         }
-        let refreshed = discovery.tools.first().expect("matching contract includes the requested tool");
-        let current = refreshed.slot.attempt.lock().expect("MCP tool slot lock poisoned");
-        current.get().expect("fresh discovery owns an initialized connection").clone()
+        Ok(discovery.connection)
     }
+}
 
+impl McpTool {
     pub fn has_no_args(&self) -> bool {
         let object = &self.parameters_schema;
         let required_empty =
@@ -234,7 +264,7 @@ impl McpTool {
         arguments: serde_json::Map<String, serde_json::Value>,
         signal: &CancellationToken,
     ) -> Result<McpToolResult, McpError> {
-        let connection = self.connection(signal).await?;
+        let connection = self.slot.connection(signal).await?;
         let result = connection.call(&self.name, arguments, signal).await?;
         Ok(convert(result))
     }
@@ -246,6 +276,20 @@ pub struct McpServerDiscovery {
     pub tools: Vec<McpTool>,
     pub prompt: Option<String>,
     pub error: Option<String>,
+}
+
+impl McpServerDiscovery {
+    pub(crate) fn from_result(result: DiscoveryResult) -> Self {
+        match result {
+            Ok(server) => server.into_discovery(),
+            Err((id, error)) => Self {
+                prompt: Some(format!("Unavailable MCP server {id}:\n{error}")),
+                id,
+                tools: Vec::new(),
+                error: Some(error.to_string()),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default)]
