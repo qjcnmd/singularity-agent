@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use super::drafts::{Draft, DraftStore, SkillCandidateCache};
 use super::pending::{
-    DecodedImageEvent, ModelDiscovery, PendingAction, RewindCompletion, SettingsCompletion,
+    DecodedImageEvent, ModelDiscovery, PendingAction, ReadStatus, RewindCompletion, SettingsCompletion,
 };
 use super::prefs::{PersistedView, PrefsDebouncer};
 use super::sync::SyncState;
@@ -93,10 +93,9 @@ pub(crate) struct PendingRequests {
     pub(crate) subagent_settings_error: Option<String>,
     pub(crate) discovery: Option<ModelDiscovery>,
     pub(crate) file_reads: BTreeMap<(String, String), LoadStatus>,
-    pub(crate) context_preview_errors: BTreeMap<String, String>,
+    pub(crate) context_previews: BTreeMap<String, ReadStatus>,
     pub(crate) skills_errors: BTreeMap<String, String>,
     pub(crate) instructions_errors: BTreeMap<Option<String>, String>,
-    pub(crate) context_preview_req_seq: BTreeMap<String, u64>,
     pub(crate) instructions_save_req_seq: BTreeMap<Option<String>, u64>,
     pub(crate) web_search_saving: Option<(u64, u64)>,
     pub(crate) instructions_save_seq: Option<u64>,

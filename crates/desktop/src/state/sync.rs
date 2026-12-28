@@ -31,6 +31,12 @@ pub struct SyncState {
     pub summary_revisions: BTreeMap<String, u64>,
 }
 
+impl SyncState {
+    pub(crate) fn user_home(&self) -> Option<&str> {
+        self.bootstrap.as_ref()?.user_home.as_deref()
+    }
+}
+
 pub(super) fn append_text_delta(
     pending: &mut StreamEnvelope,
     next_session: &str,

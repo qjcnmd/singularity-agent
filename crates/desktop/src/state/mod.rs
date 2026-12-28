@@ -183,6 +183,11 @@ impl AppStore {
         )
     }
 
+    pub(crate) fn context_preview_error(&self) -> Option<&str> {
+        let key = workspace_key(self.active_workspace()?);
+        self.pending.context_previews.get(&key)?.error()
+    }
+
     pub fn active_context_modules(&self) -> &[ContextModule] {
         if let Some(session) = self.backend.sync.session.as_ref()
             && let execution::SessionContext::Loaded(ctx) = &session.context
@@ -655,11 +660,12 @@ impl AppStore {
         self.ui.focus_seq
     }
 
-    pub fn trim_cold_caches(&mut self, keep_diff_ws: Option<&str>, aggressive: bool) {
-        let active_ws = self.active_workspace().map(str::to_owned);
-        self.backend.workspace_changes.trim_cold(keep_diff_ws, active_ws.as_deref(), aggressive);
+    pub fn trim_cold_caches(&mut self, aggressive: bool) {
+        let active_ws = self.backend.prefs.selected_workspace_root.as_deref();
+        let visible = self.backend.file_tabs.active_changes_cwd().filter(|_| !self.backend.file_panel_hidden);
+        self.backend.workspace_changes.trim_cold(visible, active_ws, aggressive);
         if aggressive {
-            let active_ws_key = active_ws.as_deref().map(workspace_key);
+            let active_ws_key = active_ws.map(workspace_key);
             self.backend.context_preview.retain(|k, _| active_ws_key.as_deref() == Some(k.as_str()));
             self.backend
                 .instructions

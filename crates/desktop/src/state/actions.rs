@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::time::Instant;
 
 use protocol::{
@@ -9,11 +10,13 @@ use crate::bridge::Bridge;
 use crate::state::annotations::{DraftAnnotation, active_message_annotations};
 use crate::state::copy::{SELECT_MODEL_FIRST, display_error};
 use crate::state::drafts::Draft;
+use crate::state::execution::SessionContext;
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::{
     AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
     normalize_message_font_size,
 };
-use crate::state::workspace::{FileTab, workspace_key};
+use crate::state::workspace::{DiffRequest, FileTab, workspace_doc_key, workspace_key};
 use crate::state::{AppStore, LoadStatus, PendingAction, ToastMessage};
 
 impl AppStore {
@@ -350,8 +353,79 @@ impl AppStore {
         self.ui.prefs_debouncer.schedule(now);
     }
 
+    pub(crate) fn ensure_session_context(&mut self, bridge: &Bridge) {
+        if self.status_panel_open()
+            && let Some(session) = self.backend.sync.session.as_mut()
+            && session.runtime.phase == protocol::SessionPhase::Idle
+            && session.context == SessionContext::Missing
+        {
+            let request_id = bridge.next_request_id();
+            session.context = SessionContext::Loading(request_id);
+            bridge.inspect_session_context(session.summary.thread_id.clone(), request_id);
+        }
+    }
+
+    pub(crate) fn ensure_workspace_data(&mut self, bridge: &Bridge) {
+        let Some(ws) = self.active_workspace().map(str::to_owned) else {
+            return;
+        };
+        let key = workspace_key(&ws);
+        if (self.status_panel_open() || self.active_session_id().is_none())
+            && !self.pending.context_previews.contains_key(&key)
+            && !self.backend.context_preview.contains_key(&key)
+        {
+            self.request_context_preview(&ws, Some(bridge));
+        }
+        let stale = self.update_changes_version(key);
+        self.backend.workspace_changes.load_files(bridge, &ws, stale);
+    }
+
+    pub(crate) fn ensure_file_tab(&mut self, bridge: &Bridge) {
+        let Some(tab) = self.backend.file_tabs.active_tab() else {
+            return;
+        };
+        match tab {
+            FileTab::Subagent { .. } => {}
+            FileTab::Changes { cwd, focus_path, .. } => {
+                let changes = &mut self.backend.workspace_changes;
+                changes.load_files(bridge, cwd, false);
+                if let Some(path) = focus_path {
+                    changes.set_expanded(cwd, path, true);
+                    changes.load_diff(bridge, cwd, path, DiffRequest::Automatic);
+                }
+            }
+            FileTab::File { cwd, path, .. } => {
+                let key = workspace_doc_key(cwd, path);
+                if !self.backend.open_documents.contains_key(&key)
+                    && let Entry::Vacant(read) = self.pending.file_reads.entry(key)
+                {
+                    read.insert(LoadStatus::Loading);
+                    bridge.read_text_file(cwd.clone(), path.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close_file_tab(&mut self, id: &str, selected_skill_path: Option<&str>) {
+        let tabs = &mut self.backend.file_tabs;
+        let document = tabs.tab(id).and_then(FileTab::document_key);
+        tabs.close(id);
+        if tabs.tabs.is_empty() {
+            self.backend.file_panel_hidden = true;
+        }
+        let Some(key) = document else { return };
+        if tabs.tabs.iter().filter_map(FileTab::document_key).any(|other| other == key) {
+            return;
+        }
+        let skill = selected_skill_path.zip(self.settings_workspace());
+        if skill.is_none_or(|(path, root)| workspace_doc_key(root, path) != key) {
+            self.backend.open_documents.remove(&key);
+            self.pending.file_reads.remove(&key);
+        }
+    }
+
     pub fn open_file_tab(&mut self, path: &str, cwd: &str, title: Option<&str>) {
-        let user_home = self.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+        let user_home = self.backend.sync.user_home();
         if self.backend.file_tabs.open_file(path, cwd, user_home, title) {
             self.backend.file_panel_hidden = false;
             self.ui.settings_modal_open = false;
@@ -382,25 +456,27 @@ impl AppStore {
         self.pending.rpc_seq
     }
 
-    pub fn begin_context_preview(&mut self, workspace_root: &str) -> u64 {
+    pub(crate) fn request_context_preview(&mut self, root: &str, bridge: Option<&Bridge>) -> u64 {
         let seq = self.next_rpc_seq();
-        self.pending.context_preview_req_seq.insert(workspace_key(workspace_root), seq);
+        self.pending.context_previews.insert(workspace_key(root), ReadStatus::Loading(seq));
+        if let Some(bridge) = bridge {
+            bridge.context_preview(root.to_owned(), seq);
+        }
         seq
     }
 
     pub fn refresh_context_preview(&mut self, bridge: Option<&Bridge>) {
         let Some(ws) = self.active_workspace().map(str::to_owned) else {
             self.backend.context_preview.clear();
-            self.pending.context_preview_req_seq.clear();
-            self.pending.context_preview_errors.clear();
+            self.pending.context_previews.clear();
             return;
         };
-        let ws_key = workspace_key(&ws);
-        self.backend.context_preview.retain(|k, _| k == &ws_key);
-        self.pending.context_preview_errors.remove(&ws_key);
-        if let Some(b) = bridge {
-            let seq = self.begin_context_preview(&ws);
-            b.context_preview(ws, seq);
+        let key = workspace_key(&ws);
+        self.backend.context_preview.retain(|k, _| k == &key);
+        if bridge.is_some() {
+            self.request_context_preview(&ws, bridge);
+        } else if matches!(self.pending.context_previews.get(&key), Some(ReadStatus::Failed(_))) {
+            self.pending.context_previews.remove(&key);
         }
     }
 

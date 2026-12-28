@@ -523,8 +523,8 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
         .sum();
     assert_eq!(mcp_tokens, 0);
 
-    let first = store.begin_context_preview(TEST_WORKSPACE_ROOT);
-    let latest = store.begin_context_preview(TEST_WORKSPACE_ROOT);
+    let first = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
+    let latest = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
     let loaded = |seq| BridgeEvent::ContextPreviewLoaded {
         workspace_root: TEST_WORKSPACE_ROOT.into(),
         seq,
@@ -533,6 +533,19 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
     assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
     assert!(store.apply_bridge_event(loaded(latest), None, Instant::now()));
     assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
+
+    let seq = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
+    let failure = BridgeEvent::ContextPreviewLoaded {
+        workspace_root: TEST_WORKSPACE_ROOT.into(),
+        seq,
+        result: Err(RpcError::new("unavailable")),
+    };
+    assert!(store.apply_bridge_event(failure, None, Instant::now()));
+    assert_eq!(store.context_preview_error(), Some("unavailable"));
+    assert!(!store.apply_bridge_event(loaded(seq), None, Instant::now()));
+    let retry = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
+    assert_eq!(store.context_preview_error(), None);
+    assert!(store.apply_bridge_event(loaded(retry), None, Instant::now()));
 
     let rev = store.backend.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
@@ -1048,7 +1061,7 @@ fn drafts_survive_session_switches_and_resync_only_in_the_current_app() {
     store.new_task(None, None);
     assert!(!store.input_draft().has_content());
     store.set_draft_text("new".into());
-    store.trim_cold_caches(None, true);
+    store.trim_cold_caches(true);
     store.apply_bootstrap_result(test_bootstrap());
     assert_eq!(store.input_draft().text, "new");
     store.backend.prefs.selected_session_id = Some(TEST_SESSION_ID.into());

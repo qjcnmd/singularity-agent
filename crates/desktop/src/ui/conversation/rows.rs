@@ -6,7 +6,7 @@ use rune::{Cursor, El, Key, KeyEvent, TextStyle, auto_grow, col, el, row, text, 
 use crate::icons;
 use crate::state::drafts::{SkillTextSegment, tokenize_skill_message};
 use crate::state::timeline::{TimelineItem, TimelineRow};
-use crate::state::workspace::{FileTab, workspace_key};
+use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_MD, RADIUS_PORCELAIN, ThemeTokens, apply_shadows, color_mix_srgb};
 
 use super::cards::{copy_button, icon_btn, turn_changes_card, txt};
@@ -33,16 +33,17 @@ pub(super) fn render_timeline_row<S: 'static>(
             )
         }
         TimelineItem::TurnChanges { edits } => {
-            let ws_key = workspace_key(ctx.cwd);
             let has_git = store
                 .backend
                 .workspace_changes
                 .latest_changed_files(ctx.cwd)
                 .is_some_and(|l| !l.is_empty());
             let visible = !store.backend.file_panel_hidden
-                && store.backend.file_tabs.active_tab().is_some_and(
-                    |t| matches!(t, FileTab::Changes { cwd: tc, .. } if workspace_key(tc) == ws_key),
-                );
+                && store
+                    .backend
+                    .file_tabs
+                    .active_changes_cwd()
+                    .is_some_and(|cwd| workspace_key(cwd) == workspace_key(ctx.cwd));
             let (cb_c, cb_f, hk, cb_h) = (
                 std::rc::Rc::clone(cb),
                 std::rc::Rc::clone(cb),

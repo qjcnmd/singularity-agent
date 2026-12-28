@@ -6,17 +6,15 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 
-use std::collections::btree_map::Entry;
 use std::time::Instant;
 
 use protocol::{HistoryItem, HistoryMessageRole};
 use rune::TextEdit;
 
 use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
-use crate::state::execution::SessionContext;
 use crate::state::prefs::ViewportAnchor;
-use crate::state::workspace::{FileTab, workspace_doc_key, workspace_key};
-use crate::state::{LoadStatus, PendingAction, TimelineItem, TimelineRow};
+use crate::state::workspace::workspace_key;
+use crate::state::{PendingAction, TimelineItem, TimelineRow};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
 use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
@@ -176,7 +174,7 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     sync_picker_effort(app, true);
 
     if settings::sync_settings_after_state_change(app) {
-        refresh_context_preview(app);
+        app.store.refresh_context_preview(app.bridge.as_ref());
     }
     if let Some(session) = app.store.backend.sync.session.as_mut()
         && std::mem::take(&mut session.compaction_committed)
@@ -193,15 +191,10 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     }
 }
 
-pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
-    app.store.refresh_context_preview(app.bridge.as_ref());
-}
-
 pub fn resync_all(app: &mut DesktopApp) {
     app.store.backend.workspace_changes.clear(None);
     app.store.backend.context_preview.clear();
-    app.store.pending.context_preview_req_seq.clear();
-    app.store.pending.context_preview_errors.clear();
+    app.store.pending.context_previews.clear();
     app.store.pending.file_reads.retain(|_, status| status.is_loading());
     app.images.clear_all_failures();
     if let Some(bridge) = app.bridge.as_ref() {
@@ -224,75 +217,12 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
         return;
     };
     app.store.sync_subagent_detail(bridge);
+    if app.right_rail.context_open {
+        app.store.ensure_session_context(bridge);
+    }
+    app.store.ensure_workspace_data(bridge);
+    app.store.ensure_file_tab(bridge);
     ensure_images_loaded(app);
-    ensure_session_context_loaded(app);
-    ensure_active_workspace_data_loaded(app);
-    ensure_active_file_tab_loaded(app);
-}
-
-fn ensure_session_context_loaded(app: &mut DesktopApp) {
-    if app.store.status_panel_open()
-        && app.right_rail.context_open
-        && let Some(session) = app.store.backend.sync.session.as_mut()
-        && session.runtime.phase == protocol::SessionPhase::Idle
-        && session.context == SessionContext::Missing
-        && let Some(bridge) = app.bridge.as_ref()
-    {
-        let sid = session.summary.thread_id.clone();
-        let request_id = bridge.next_request_id();
-        session.context = SessionContext::Loading(request_id);
-        bridge.inspect_session_context(sid, request_id);
-    }
-}
-
-fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
-    let Some(tab) = app.store.backend.file_tabs.active_tab() else {
-        return;
-    };
-    match tab {
-        FileTab::Subagent { .. } => {}
-        FileTab::Changes { cwd, focus_path, .. } => {
-            let (cwd, focus_path) = (cwd.clone(), focus_path.clone());
-            if app.store.active_workspace().is_none_or(|ws| workspace_key(ws) != workspace_key(&cwd)) {
-                panels::request_changes(app, &cwd, false);
-            }
-            if let Some(path) = focus_path {
-                app.store.backend.workspace_changes.set_expanded(&cwd, &path, true);
-                if app.store.backend.workspace_changes.diff_error(&cwd, &path).is_none() {
-                    panels::request_diff(app, cwd, path, false);
-                }
-            }
-        }
-        FileTab::File { cwd, path, .. } => {
-            let key = workspace_doc_key(cwd, path);
-            if let Some(bridge) = app.bridge.as_ref()
-                && !app.store.backend.open_documents.contains_key(&key)
-                && let Entry::Vacant(read) = app.store.pending.file_reads.entry(key)
-            {
-                read.insert(LoadStatus::Loading);
-                bridge.read_text_file(cwd.clone(), path.clone());
-            }
-        }
-    }
-}
-
-fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
-    let Some(ws) = app.store.active_workspace().map(str::to_owned) else {
-        return;
-    };
-    let ws_key = workspace_key(&ws);
-    if (app.store.status_panel_open() || app.store.active_session_id().is_none())
-        && !app.store.pending.context_preview_req_seq.contains_key(&ws_key)
-        && !app.store.backend.context_preview.contains_key(&ws_key)
-        && !app.store.pending.context_preview_errors.contains_key(&ws_key)
-    {
-        let seq = app.store.begin_context_preview(&ws);
-        if let Some(bridge) = app.bridge.as_ref() {
-            bridge.context_preview(ws.clone(), seq);
-        }
-    }
-    let stale = app.store.update_changes_version(ws_key);
-    panels::request_changes(app, &ws, stale);
 }
 
 pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {

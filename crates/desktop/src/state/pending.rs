@@ -20,6 +20,21 @@ pub enum PendingAction {
     SaveInstructions(Option<String>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadStatus {
+    Loading(u64),
+    Failed(String),
+}
+
+impl ReadStatus {
+    pub(crate) fn error(&self) -> Option<&str> {
+        match self {
+            Self::Loading(_) => None,
+            Self::Failed(message) => Some(message),
+        }
+    }
+}
+
 pub(crate) struct ModelDiscovery {
     pub(crate) seq: u64,
     pub(crate) provider_id: String,

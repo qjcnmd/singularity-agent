@@ -6,6 +6,7 @@ use protocol::{HistoryItem, ModelCatalogResult, RpcError, SessionReadResult, Str
 use crate::bridge::{Bridge, BridgeEvent};
 use crate::state::copy::{READ_MODELS_ERROR_MESSAGE, display_error};
 use crate::state::execution::SessionContext;
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{accept_model_catalog, accept_session_start};
 use crate::state::workspace::{self, workspace_key};
@@ -167,8 +168,7 @@ impl AppStore {
                     self.backend.open_documents.retain(|(ws, _), _| ws != &key);
                     self.pending.file_reads.retain(|(ws, _), _| ws != &key);
                     self.backend.context_preview.remove(&key);
-                    self.pending.context_preview_errors.remove(&key);
-                    self.pending.context_preview_req_seq.remove(&key);
+                    self.pending.context_previews.remove(&key);
                     for id in &removed_ids {
                         self.discard_session_data(id);
                     }
@@ -249,17 +249,16 @@ impl AppStore {
             }
             BridgeEvent::ContextPreviewLoaded { workspace_root, seq, result } => {
                 let key = workspace_key(&workspace_root);
-                if self.pending.context_preview_req_seq.get(&key) != Some(&seq) {
+                if self.pending.context_previews.get(&key) != Some(&ReadStatus::Loading(seq)) {
                     return false;
                 }
-                self.pending.context_preview_req_seq.remove(&key);
                 match result {
                     Ok(modules) => {
-                        self.pending.context_preview_errors.remove(&key);
+                        self.pending.context_previews.remove(&key);
                         self.backend.context_preview.insert(key, modules);
                     }
                     Err(err) => {
-                        self.pending.context_preview_errors.insert(key, err.message);
+                        self.pending.context_previews.insert(key, ReadStatus::Failed(err.message));
                     }
                 }
                 true

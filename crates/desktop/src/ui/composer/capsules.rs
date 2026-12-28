@@ -126,10 +126,7 @@ pub(super) fn context_capsules_bar<S: 'static>(
 
     let disabled: BTreeSet<&str> = store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
     let mods = store.active_context_modules();
-    let ctx_error = store
-        .active_workspace()
-        .and_then(|ws| store.pending.context_preview_errors.get(&workspace_key(ws)))
-        .map(String::as_str);
+    let ctx_error = store.context_preview_error();
     let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
         .into_iter()
         .filter(|&g| group_capsule_visible(store, g))

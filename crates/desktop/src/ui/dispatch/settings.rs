@@ -6,9 +6,7 @@ use crate::state::workspace::{normalize_path, workspace_doc_key, workspace_key};
 use crate::state::{PendingAction, SettingsCompletion};
 use crate::ui::settings::{DiscoveredModels, McpFormState, ModelFormState, ProviderFormState, optional_text};
 
-use super::{
-    DesktopApp, SettingsAction, SettingsSection, ensure_data_loaded, rect_close, refresh_context_preview,
-};
+use super::{DesktopApp, SettingsAction, SettingsSection, ensure_data_loaded, rect_close};
 
 pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
     app.store.open_settings();
@@ -86,7 +84,7 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
             close_provider_popups(app);
             app.store.ui.settings_modal_open = false;
-            refresh_context_preview(app);
+            app.store.refresh_context_preview(app.bridge.as_ref());
             ensure_data_loaded(app);
         }
         SettingsAction::SelectSection(section) => {

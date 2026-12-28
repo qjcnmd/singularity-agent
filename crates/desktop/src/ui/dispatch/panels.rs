@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crate::state::execution::SessionContext;
-use crate::state::workspace::{FileTab, workspace_doc_key};
+use crate::state::workspace::{DiffRequest, FileTab};
 
 use super::DesktopApp;
 
@@ -129,70 +129,19 @@ pub fn handle_right_rail(app: &mut DesktopApp, action: RightRailAction) {
     }
 }
 
-fn active_changes_cwd(app: &DesktopApp) -> Option<String> {
-    match app.store.backend.file_tabs.active_tab() {
-        Some(FileTab::Changes { cwd, .. }) => Some(cwd.clone()),
-        _ => app.store.active_workspace().map(str::to_owned),
-    }
-}
-
-pub(super) fn request_diff(app: &mut DesktopApp, cwd: String, path: String, refresh: bool) {
-    if let Some(bridge) = app.bridge.as_ref()
-        && let Some(seq) = app.store.backend.workspace_changes.request_diff(&cwd, &path, refresh)
-    {
-        bridge.file_diff(cwd, path, seq);
-    }
-}
-
-pub(super) fn request_changes(app: &mut DesktopApp, cwd: &str, refresh: bool) {
-    if let Some(bridge) = app.bridge.as_ref()
-        && let Some(seq) = app.store.backend.workspace_changes.request_files(cwd, refresh)
-    {
-        bridge.changed_files(cwd.to_owned(), seq);
-        if let Some(paths) = app.store.backend.workspace_changes.expanded_paths(cwd).cloned() {
-            for path in paths {
-                // Failed list and diff reads must not keep reissuing one another.
-                if app.store.backend.workspace_changes.diff_error(cwd, &path).is_none() {
-                    request_diff(app, cwd.to_owned(), path, refresh);
-                }
-            }
-        }
-    }
-}
-
 pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
-    let now = Instant::now();
+    let tabs = &app.store.backend.file_tabs;
+    let workspace = app.store.backend.prefs.selected_workspace_root.as_deref();
+    let changes = &mut app.store.backend.workspace_changes;
     match action {
         FilePanelAction::SelectTab(id) => {
             app.store.backend.file_tabs.select(&id);
             ensure_data_loaded(app);
         }
         FilePanelAction::CloseTab(id) => {
-            let tabs = &mut app.store.backend.file_tabs;
-            let closed_doc_key = tabs.tab(&id).and_then(FileTab::document_key);
-            tabs.close(&id);
+            let skill = app.settings.selected_skill.as_ref().map(|s| s.path.as_str());
+            app.store.close_file_tab(&id, skill);
             app.file_panel.markdown_source_tabs.remove(&id);
-            if let Some(doc_key) = closed_doc_key {
-                let skill_doc_key =
-                    app.settings.selected_skill.as_ref().and_then(|sk| {
-                        app.store.settings_workspace().map(|ws| workspace_doc_key(ws, &sk.path))
-                    });
-                let still_open = app
-                    .store
-                    .backend
-                    .file_tabs
-                    .tabs
-                    .iter()
-                    .filter_map(FileTab::document_key)
-                    .any(|key| key == doc_key);
-                if !still_open && skill_doc_key.as_ref() != Some(&doc_key) {
-                    app.store.backend.open_documents.remove(&doc_key);
-                    app.store.pending.file_reads.remove(&doc_key);
-                }
-            }
-            if app.store.backend.file_tabs.tabs.is_empty() {
-                app.store.backend.file_panel_hidden = true;
-            }
             ensure_data_loaded(app);
         }
         FilePanelAction::Subagent(action) => match action {
@@ -204,7 +153,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         },
         FilePanelAction::HidePanel => app.store.backend.file_panel_hidden = true,
         FilePanelAction::ResizeWidth(w) => {
-            app.store.set_file_panel_width(w, app.stage_width(), now);
+            app.store.set_file_panel_width(w, app.stage_width(), Instant::now());
         }
         FilePanelAction::SetResizing(r) => {
             app.file_panel.resizing = r;
@@ -213,26 +162,24 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             }
         }
         FilePanelAction::RefreshChanges => {
-            if let Some(cwd) = active_changes_cwd(app)
-                && app.bridge.is_some()
-            {
-                app.store.backend.workspace_changes.clear(Some(&cwd));
-                request_changes(app, &cwd, false);
+            if let (Some(cwd), Some(bridge)) = (tabs.active_changes_cwd().or(workspace), &app.bridge) {
+                changes.clear(Some(cwd));
+                changes.load_files(bridge, cwd, false);
             }
         }
-        FilePanelAction::PrefetchDiff(path) => {
-            if let Some(cwd) = active_changes_cwd(app) {
-                request_diff(app, cwd, path, false);
-            }
-        }
-        FilePanelAction::ToggleDiffFile(path) => {
-            if let Some(cwd) = active_changes_cwd(app) {
-                let changes = &mut app.store.backend.workspace_changes;
-                let open = !changes.is_expanded(&cwd, &path);
-                changes.set_expanded(&cwd, &path, open);
-                if open {
-                    request_diff(app, cwd, path, false);
+        FilePanelAction::PrefetchDiff(ref path) | FilePanelAction::ToggleDiffFile(ref path) => {
+            let Some(cwd) = tabs.active_changes_cwd().or(workspace) else {
+                return;
+            };
+            if matches!(action, FilePanelAction::ToggleDiffFile(_)) {
+                let open = !changes.is_expanded(cwd, path);
+                changes.set_expanded(cwd, path, open);
+                if !open {
+                    return;
                 }
+            }
+            if let Some(bridge) = &app.bridge {
+                changes.load_diff(bridge, cwd, path, DiffRequest::Explicit);
             }
         }
         FilePanelAction::ToggleMarkdownSource(id) => app.file_panel.toggle_markdown_source(&id),
@@ -248,10 +195,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
         {
             crate::state::workspace::MarkdownLinkTarget::External(href) => app.pending_open_urls.push(href),
             crate::state::workspace::MarkdownLinkTarget::File(path) => {
-                let cwd = match app.store.backend.file_tabs.active_tab() {
-                    Some(FileTab::File { cwd, .. }) => Some(cwd.clone()),
-                    _ => active_changes_cwd(app),
-                };
+                let cwd = tabs.active_tab().and_then(FileTab::cwd).or(workspace).map(str::to_owned);
                 if let Some(cwd) = cwd {
                     app.store.open_file_tab(&path, &cwd, None);
                     ensure_data_loaded(app);
@@ -273,13 +217,15 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             }
         }
         FilePanelAction::RetryTab(id) => {
-            if let Some(key) = app.store.backend.file_tabs.tab(&id).and_then(FileTab::document_key) {
+            if let Some(key) = tabs.tab(&id).and_then(FileTab::document_key) {
                 app.store.pending.file_reads.remove(&key);
             }
             ensure_data_loaded(app);
         }
         FilePanelAction::RetryDiff { cwd, path } => {
-            request_diff(app, cwd, path, false);
+            if let Some(bridge) = &app.bridge {
+                changes.load_diff(bridge, &cwd, &path, DiffRequest::Explicit);
+            }
         }
     }
 }

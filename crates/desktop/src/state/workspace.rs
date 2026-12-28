@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{ChangedFile, SessionFileDiffResult, SessionPhase, TextDocument, ThreadSummary};
 
+use crate::bridge::Bridge;
 use crate::state::copy::{CHANGED_FILES_TAB_TITLE, NEW_TASK_TITLE};
+use crate::state::pending::ReadStatus;
 
 const MAX_DIFF_CACHE_ENTRIES: usize = 80;
 const MAX_DIFF_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -281,11 +283,15 @@ impl FileTab {
         }
     }
 
-    pub fn belongs_to_workspace(&self, key: &str) -> bool {
+    pub(crate) fn cwd(&self) -> Option<&str> {
         match self {
-            Self::File { cwd, .. } | Self::Changes { cwd, .. } => workspace_key(cwd) == key,
-            Self::Subagent { .. } => false,
+            Self::File { cwd, .. } | Self::Changes { cwd, .. } => Some(cwd),
+            Self::Subagent { .. } => None,
         }
+    }
+
+    pub fn belongs_to_workspace(&self, key: &str) -> bool {
+        self.cwd().is_some_and(|cwd| workspace_key(cwd) == key)
     }
 
     pub fn is_changes(&self) -> bool {
@@ -359,6 +365,10 @@ impl FileTabState {
 
     pub fn active_tab(&self) -> Option<&FileTab> {
         self.tab(self.active_id.as_deref()?)
+    }
+
+    pub(crate) fn active_changes_cwd(&self) -> Option<&str> {
+        self.active_tab().filter(|tab| tab.is_changes())?.cwd()
     }
 
     pub(crate) fn tab(&self, id: &str) -> Option<&FileTab> {
@@ -441,6 +451,13 @@ impl super::AppStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffRequest {
+    Automatic,
+    Explicit,
+    Refresh,
+}
+
 #[derive(Debug)]
 struct CachedDiff {
     result: SessionFileDiffResult,
@@ -454,8 +471,7 @@ pub struct WorkspaceChangesCache {
     pending_files: BTreeMap<String, u64>,
     latest_files: BTreeMap<String, Vec<ChangedFile>>,
     expanded: BTreeMap<String, BTreeSet<String>>,
-    pending_diffs: BTreeMap<DiffKey, u64>,
-    diff_errors: BTreeMap<DiffKey, String>,
+    diff_reads: BTreeMap<DiffKey, ReadStatus>,
     diffs: BTreeMap<DiffKey, CachedDiff>,
     access_seq: Cell<u64>,
 }
@@ -473,8 +489,7 @@ impl WorkspaceChangesCache {
                 self.versions.clear();
                 self.pending_files.clear();
                 self.latest_files.clear();
-                self.pending_diffs.clear();
-                self.diff_errors.clear();
+                self.diff_reads.clear();
                 self.diffs.clear();
             }
             Some(root) => {
@@ -494,8 +509,7 @@ impl WorkspaceChangesCache {
     }
 
     fn invalidate_diffs(&mut self, ws: &str, keep_expanded: bool) {
-        self.pending_diffs.retain(|(w, _), _| w != ws);
-        self.diff_errors.retain(|(w, _), _| w != ws);
+        self.diff_reads.retain(|(w, _), _| w != ws);
         let expanded = self.expanded.get(ws);
         self.diffs.retain(|(w, path), _| {
             w != ws || (keep_expanded && expanded.is_some_and(|paths| paths.contains(path)))
@@ -544,14 +558,44 @@ impl WorkspaceChangesCache {
         }
     }
 
-    pub fn request_diff(&mut self, root: &str, path: &str, refresh: bool) -> Option<u64> {
+    pub(crate) fn load_files(&mut self, bridge: &Bridge, root: &str, refresh: bool) {
+        let Some(seq) = self.request_files(root, refresh) else {
+            return;
+        };
+        bridge.changed_files(root.to_owned(), seq);
+        if let Some(paths) = self.expanded_paths(root).cloned() {
+            let mode = if refresh {
+                DiffRequest::Refresh
+            } else {
+                DiffRequest::Automatic
+            };
+            for path in paths {
+                self.load_diff(bridge, root, &path, mode);
+            }
+        }
+    }
+
+    pub(crate) fn load_diff(&mut self, bridge: &Bridge, root: &str, path: &str, mode: DiffRequest) {
+        if let Some(seq) = self.request_diff(root, path, mode) {
+            bridge.file_diff(root.to_owned(), path.to_owned(), seq);
+        }
+    }
+
+    fn request_diff(&mut self, root: &str, path: &str, mode: DiffRequest) -> Option<u64> {
         let key = workspace_doc_key(root, path);
-        if !refresh && (self.pending_diffs.contains_key(&key) || self.diffs.contains_key(&key)) {
-            return None;
+        if mode != DiffRequest::Refresh {
+            // Automatic scans and failed diff reads must not keep retriggering each other.
+            let blocked = match self.diff_reads.get(&key) {
+                None => false,
+                Some(ReadStatus::Loading(_)) => true,
+                Some(ReadStatus::Failed(_)) => mode == DiffRequest::Automatic,
+            };
+            if blocked || self.diffs.contains_key(&key) {
+                return None;
+            }
         }
         let seq = self.begin_request();
-        self.diff_errors.remove(&key);
-        self.pending_diffs.insert(key, seq);
+        self.diff_reads.insert(key, ReadStatus::Loading(seq));
         Some(seq)
     }
 
@@ -563,19 +607,19 @@ impl WorkspaceChangesCache {
         result: Result<SessionFileDiffResult, String>,
     ) -> bool {
         let key = workspace_doc_key(root, path);
-        if self.pending_diffs.get(&key) != Some(&seq) {
+        if self.diff_reads.get(&key) != Some(&ReadStatus::Loading(seq)) {
             return false;
         }
-        self.pending_diffs.remove(&key);
         match result {
             Ok(diff) => {
+                self.diff_reads.remove(&key);
                 let last_access = Cell::new(self.next_access());
                 self.diffs.insert(key, CachedDiff { result: diff, last_access });
                 self.evict_diffs_to_budget(MAX_DIFF_CACHE_BYTES, true);
             }
             Err(message) => {
                 self.diffs.remove(&key);
-                self.diff_errors.insert(key, message);
+                self.diff_reads.insert(key, ReadStatus::Failed(message));
             }
         }
         true
@@ -585,8 +629,7 @@ impl WorkspaceChangesCache {
         let active = visible_ws.or(active_ws).map(workspace_key);
         let keep = |ws: &String| Some(ws) == active.as_ref();
         self.expanded.retain(|ws, _| keep(ws));
-        self.pending_diffs.retain(|(ws, _), _| keep(ws));
-        self.diff_errors.retain(|(ws, _), _| keep(ws));
+        self.diff_reads.retain(|(ws, _), _| keep(ws));
         self.diffs.retain(|(ws, _), _| keep(ws));
         let budget = if aggressive {
             TRIM_DIFF_CACHE_BYTES_WARNING
@@ -630,7 +673,7 @@ impl WorkspaceChangesCache {
     }
 
     pub fn diff_error(&self, root: &str, path: &str) -> Option<&str> {
-        self.diff_errors.get(&workspace_doc_key(root, path)).map(String::as_str)
+        self.diff_reads.get(&workspace_doc_key(root, path))?.error()
     }
 
     pub fn cached_diff(&self, root: &str, path: &str) -> Option<&SessionFileDiffResult> {

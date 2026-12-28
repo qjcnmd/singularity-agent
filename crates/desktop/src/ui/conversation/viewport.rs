@@ -167,7 +167,7 @@ fn context<'a, S: 'static>(
 ) -> ConvCtx<'a, S> {
     let session = store.backend.sync.session.as_ref().expect("loaded conversation");
     let (session_id, cwd) = (session.summary.thread_id.as_str(), session.summary.cwd.as_str());
-    let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+    let user_home = store.backend.sync.user_home();
     let (tasks, annotations) = (store.active_background_tasks(), store.active_annotations());
     let can_edit = session.runtime.phase == SessionPhase::Idle
         && !session.subagents.iter().any(|agent| agent.state.is_active())

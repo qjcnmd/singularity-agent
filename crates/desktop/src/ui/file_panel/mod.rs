@@ -389,7 +389,7 @@ fn toolbar_view<S: 'static>(
         }
         FileTab::File { id, path, cwd, .. } => {
             let shown_path = doc.map_or(path.as_str(), |d| d.path.as_str());
-            let user_home = store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+            let user_home = store.backend.sync.user_home();
             let display_rel = display_path(shown_path, cwd, user_home);
             let mut actions = row().gap(2.0).center_y();
             if is_markdown(path) && doc.is_some() {

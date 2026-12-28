@@ -43,7 +43,7 @@ pub(super) fn history<S: 'static>(
                 windowed: false,
                 session_id: &record.summary.thread_id,
                 cwd: &record.summary.cwd,
-                user_home: store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref()),
+                user_home: store.backend.sync.user_home(),
                 tasks: &[],
                 annotations: &[],
                 can_edit: false,

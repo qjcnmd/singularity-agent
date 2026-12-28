@@ -465,15 +465,7 @@ pub fn on_window_event(app: &mut DesktopApp, ev: &WindowEvent, _tx: &mut Tx) -> 
 }
 
 fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
-    let active_changes_cwd = (!app.store.backend.file_panel_hidden)
-        .then(|| app.store.backend.file_tabs.active_tab())
-        .flatten()
-        .and_then(|tab| match tab {
-            crate::state::workspace::FileTab::Changes { cwd, .. } => Some(cwd.clone()),
-            crate::state::workspace::FileTab::File { .. }
-            | crate::state::workspace::FileTab::Subagent { .. } => None,
-        });
-    app.store.trim_cold_caches(active_changes_cwd.as_deref(), aggressive);
+    app.store.trim_cold_caches(aggressive);
     app.images.trim_cold(
         app.store.active_session_id(),
         &app.store.input_draft().image_hashes(),

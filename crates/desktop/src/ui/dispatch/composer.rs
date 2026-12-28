@@ -115,11 +115,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::RetryContextPreview => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-                app.store.pending.context_preview_errors.remove(&workspace_key(&ws));
-                let seq = app.store.begin_context_preview(&ws);
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.context_preview(ws, seq);
-                }
+                app.store.request_context_preview(&ws, app.bridge.as_ref());
             }
         }
         ComposerAction::RemoveImage(idx) => {
