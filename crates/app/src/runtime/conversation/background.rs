@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 impl SessionActor {
     pub(super) fn on_subagents_updated(&mut self) {
         self.publish(StreamEvent::SubagentsUpdated {
-            session_id: self.thread_id.clone(),
+            session_id: self.resources.thread_id.clone(),
             phase: self.state.phase(),
             subagents: self.resources.handles.collaboration.list(),
         });
@@ -76,7 +76,7 @@ impl SessionActor {
     fn publish_background_task(&mut self, task: protocol::VisibleBackgroundTask) {
         let phase = self.state.phase();
         self.publish(StreamEvent::BackgroundTaskUpdated {
-            session_id: self.thread_id.clone(),
+            session_id: self.resources.thread_id.clone(),
             payload: Box::new(protocol::BackgroundTaskUpdate { phase, task }),
         });
     }
@@ -87,7 +87,7 @@ impl SessionActor {
     }
 
     fn set_background_failure(&mut self, message: String) {
-        self.state.pause_background_resume(&self.resources.steering_inbox);
+        self.state.pause_background_resume(&self.resources.handles.steering_inbox);
         self.view.failure = Some(SessionFailure {
             source: SessionOperation::Turn,
             error: protocol::TurnErrorDetail { message, item_id: None },

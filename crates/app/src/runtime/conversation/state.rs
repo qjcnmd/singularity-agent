@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent::agent::{SteeringInboxHandle, UserQuestions};
+use agent::agent::{SessionHandles, SteeringInboxHandle, UserQuestions};
 use protocol::{ModelSelection, PendingQuestion, SessionPhase, ThreadHistory, TurnEvent, UserQuestionAnswer};
 use tokio_util::sync::CancellationToken;
 
@@ -42,12 +42,8 @@ impl ConversationState {
         self.inspect_cancel = CancellationToken::new();
     }
 
-    pub(super) fn has_work(
-        &self,
-        bash_tasks: &agent::tools::BashTasks,
-        steering_inbox: &SteeringInboxHandle,
-    ) -> bool {
-        self.turn.is_busy() || bash_tasks.is_busy() || self.has_active_inbox(steering_inbox)
+    pub(super) fn has_work(&self, handles: &SessionHandles) -> bool {
+        self.turn.is_busy() || handles.bash_tasks.is_busy() || self.has_active_inbox(&handles.steering_inbox)
     }
 
     pub(super) fn has_active_inbox(&self, steering_inbox: &SteeringInboxHandle) -> bool {

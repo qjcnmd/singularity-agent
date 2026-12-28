@@ -54,7 +54,7 @@ impl AppServer {
                 message.images,
                 message.files,
                 message.annotations,
-                Path::new(&conversation.cwd),
+                Path::new(conversation.cwd()),
                 &app.inner.home,
             )
             .map_err(RpcError::new)?;

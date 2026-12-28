@@ -1,11 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use agent::agent::{SessionHandles, SteeringInboxHandle};
-use agent::session::SessionMetadata;
+use agent::agent::{AgentConfig, SessionHandles, SteeringInboxHandle};
+use agent::session::{SessionManager, SessionMetadata, SessionWriter};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -13,16 +12,16 @@ use tokio_util::sync::CancellationToken;
 use super::state::{ConversationState, PendingModelSelection};
 use super::turn::OperationSettlement;
 use super::view::ConversationView;
-use super::{Command, ConversationError, InspectPermit, Mailbox, SessionCommand};
+use super::{Command, ConversationContext, ConversationError, InspectPermit, Mailbox, SessionCommand};
 use crate::desktop::stream_hub::StreamHub;
 
 pub(super) struct ConversationResources {
+    pub(super) thread_id: String,
     pub(super) cwd: String,
-    pub(super) disabled_modules: Vec<String>,
-    pub(super) home: PathBuf,
+    pub(super) config: AgentConfig,
     pub(super) handles: SessionHandles,
-    pub(super) steering_inbox: SteeringInboxHandle,
-    pub(super) interactive_ui: bool,
+    pub(super) evictable: AtomicBool,
+    pub(super) retained_bytes: AtomicUsize,
 }
 
 pub(super) enum LifecyclePhase {
@@ -69,7 +68,6 @@ pub(super) enum WorkerKind {
 }
 
 pub(super) struct SessionActor {
-    pub(super) thread_id: String,
     pub(super) state: ConversationState,
     pub(super) view: ConversationView,
     pub(super) resources: Arc<ConversationResources>,
@@ -79,41 +77,76 @@ pub(super) struct SessionActor {
     worker_kinds: HashMap<tokio::task::Id, WorkerKind>,
     writing: bool,
     deferred: VecDeque<SessionCommand>,
-    evictable: Arc<AtomicBool>,
-    retained_bytes: Arc<AtomicUsize>,
     pub(super) lifecycle: LifecyclePhase,
 }
 
 impl SessionActor {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal actor constructor wiring explicit handles"
-    )]
-    pub(super) fn new(
-        thread_id: String,
-        hub: Arc<StreamHub>,
-        resources: Arc<ConversationResources>,
-        mailbox: Mailbox,
-        evictable: Arc<AtomicBool>,
-        retained_bytes: Arc<AtomicUsize>,
-        state: ConversationState,
-        view: ConversationView,
-    ) -> Self {
-        Self {
+    pub(super) fn prepare(
+        session: SessionManager,
+        context: ConversationContext,
+    ) -> (Self, mpsc::UnboundedReceiver<Command>) {
+        let initial_revision = context.hub.revision();
+        let data = session.data();
+        let model = data.latest_selection().clone();
+        let thread_id = data.session_id().to_owned();
+        let cwd = data.cwd_string();
+        let disabled_modules = data.disabled_modules();
+        let context_window = context.models.context_window(&model);
+        let view = ConversationView::from_session(data, initial_revision);
+        let writer = SessionWriter::new(session);
+        let steering_inbox = SteeringInboxHandle::default();
+        let (mailbox, receiver) = mpsc::unbounded_channel();
+        let updates = mailbox.downgrade();
+        let changes = mailbox.downgrade();
+        let collaboration =
+            agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
+                if let Some(mailbox) = changes.upgrade() {
+                    let _ = mailbox.send(Command::Internal(Box::new(|actor| {
+                        actor.on_subagents_updated();
+                        actor.begin_pending_operation();
+                    })));
+                }
+            });
+        let handles = SessionHandles::new(
+            writer,
+            context.models,
+            context.mcp,
+            context.config_epoch,
+            steering_inbox,
+            collaboration,
+            move |update| {
+                if let Some(mailbox) = updates.upgrade() {
+                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
+                        actor.on_background_update(update);
+                    })));
+                }
+            },
+        );
+        let resources = Arc::new(ConversationResources {
             thread_id,
-            state,
+            cwd,
+            config: AgentConfig {
+                instruction_home: context.home,
+                disabled_modules,
+                interactive_ui: context.interactive_ui,
+            },
+            handles,
+            evictable: AtomicBool::new(true),
+            retained_bytes: AtomicUsize::new(view.estimated_bytes()),
+        });
+        let actor = Self {
+            state: ConversationState::new(model, context_window),
             view,
             resources,
-            hub,
+            hub: context.hub,
             mailbox,
             workers: JoinSet::new(),
             worker_kinds: HashMap::new(),
-            evictable,
-            retained_bytes,
             writing: false,
             deferred: VecDeque::new(),
             lifecycle: LifecyclePhase::Active,
-        }
+        };
+        (actor, receiver)
     }
 
     pub(super) async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
@@ -146,7 +179,7 @@ impl SessionActor {
                     continue;
                 }
             };
-            self.evictable.store(false, Ordering::Release);
+            self.resources.evictable.store(false, Ordering::Release);
             match command {
                 Command::Domain(command) => self.handle_command(command),
                 Command::Internal(action) => action(&mut self),
@@ -159,7 +192,7 @@ impl SessionActor {
         }
         while let Some(worker) = self.workers.join_next().await {
             if let Err(error) = worker {
-                tracing::error!(thread_id = %self.thread_id, %error, "session worker failed during shutdown");
+                tracing::error!(thread_id = %self.resources.thread_id, %error, "session worker failed during shutdown");
             }
         }
     }
@@ -167,10 +200,10 @@ impl SessionActor {
     fn refresh_evictable(&self) {
         let can_evict = self.lifecycle.is_active() && !self.has_work();
         if can_evict {
-            self.retained_bytes.store(self.view.estimated_bytes(), Ordering::Release);
+            self.resources.retained_bytes.store(self.view.estimated_bytes(), Ordering::Release);
         }
         // Failure is transient status, not work: it must not pin a session past the LRU cap.
-        self.evictable.store(can_evict, Ordering::Release);
+        self.resources.evictable.store(can_evict, Ordering::Release);
     }
 
     fn advance_idle_work(&mut self) {
@@ -370,7 +403,7 @@ impl SessionActor {
     }
 
     fn recover_worker_failure(&mut self, kind: Option<WorkerKind>, error: &tokio::task::JoinError) {
-        tracing::error!(thread_id = %self.thread_id, %error, "session worker failed");
+        tracing::error!(thread_id = %self.resources.thread_id, %error, "session worker failed");
         match kind {
             Some(WorkerKind::Write) => {
                 self.writing = false;
@@ -511,7 +544,7 @@ impl SessionActor {
                     Err(error) => {
                         if reply.is_none() {
                             tracing::error!(
-                                thread_id = %actor.thread_id,
+                                thread_id = %actor.resources.thread_id,
                                 %error,
                                 "failed to apply queued model selection"
                             );
@@ -548,7 +581,7 @@ impl SessionActor {
             || self.has_auxiliary_workers()
             || self.resources.handles.collaboration.busy()
             || self.state.pending_model.is_some()
-            || self.state.has_work(&self.resources.handles.bash_tasks, &self.resources.steering_inbox)
+            || self.state.has_work(&self.resources.handles)
     }
 
     fn has_auxiliary_workers(&self) -> bool {

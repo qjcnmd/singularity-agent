@@ -12,10 +12,10 @@ use self::actor::{ConversationResources, SessionActor};
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent::agent::{SessionHandles, SteeringInboxHandle, UserInput};
-use agent::session::{SessionError, SessionWriter};
+use agent::agent::UserInput;
+use agent::session::SessionError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -123,11 +123,7 @@ enum Command {
 type Mailbox = mpsc::UnboundedSender<Command>;
 
 pub(crate) struct Conversation {
-    pub(crate) thread_id: String,
-    pub(crate) cwd: String,
     mailbox: Mailbox,
-    evictable: Arc<AtomicBool>,
-    retained_bytes: Arc<AtomicUsize>,
     resources: Arc<ConversationResources>,
 }
 
@@ -164,80 +160,29 @@ pub(crate) struct ConversationContext {
 
 impl Conversation {
     pub(crate) fn new(session: agent::session::SessionManager, context: ConversationContext) -> Arc<Self> {
-        let initial_revision = context.hub.revision();
-        let data = session.data();
-        let model = data.latest_selection().clone();
-        let thread_id = data.session_id().to_owned();
-        let cwd = data.cwd_string();
-        let disabled_modules = data.disabled_modules();
-        let context_window = context.models.context_window(&model);
-        let initial_view = view::ConversationView::from_session(data, initial_revision);
-        let writer = SessionWriter::new(session);
-        let steering_inbox = SteeringInboxHandle::default();
-        let (mailbox, receiver) = mpsc::unbounded_channel();
-        let updates = mailbox.downgrade();
-        let changes = mailbox.downgrade();
-        let collaboration =
-            agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
-                if let Some(mailbox) = changes.upgrade() {
-                    let _ = mailbox.send(Command::Internal(Box::new(|actor| {
-                        actor.on_subagents_updated();
-                        actor.begin_pending_operation();
-                    })));
-                }
-            });
-        let handles = SessionHandles::new(
-            writer,
-            context.models,
-            context.mcp,
-            context.config_epoch,
-            steering_inbox.clone(),
-            collaboration,
-            move |update| {
-                if let Some(mailbox) = updates.upgrade() {
-                    let _ = mailbox.send(Command::Internal(Box::new(move |actor| {
-                        actor.on_background_update(update);
-                    })));
-                }
-            },
-        );
-        let resources = Arc::new(ConversationResources {
-            cwd: cwd.clone(),
-            disabled_modules,
-            home: context.home,
-            handles,
-            steering_inbox,
-            interactive_ui: context.interactive_ui,
+        let (actor, receiver) = SessionActor::prepare(session, context);
+        let handle = Arc::new(Self {
+            mailbox: actor.mailbox.clone(),
+            resources: Arc::clone(&actor.resources),
         });
-        let evictable = Arc::new(AtomicBool::new(true));
-        let retained_bytes = Arc::new(AtomicUsize::new(initial_view.estimated_bytes()));
-        let actor = SessionActor::new(
-            thread_id.clone(),
-            context.hub,
-            Arc::clone(&resources),
-            mailbox.clone(),
-            Arc::clone(&evictable),
-            Arc::clone(&retained_bytes),
-            state::ConversationState::new(model, context_window),
-            initial_view,
-        );
         tokio::spawn(actor.run(receiver));
-        Arc::new(Self {
-            thread_id,
-            cwd,
-            mailbox,
-            evictable,
-            retained_bytes,
-            resources,
-        })
+        handle
+    }
+
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.resources.thread_id
+    }
+
+    pub(crate) fn cwd(&self) -> &str {
+        &self.resources.cwd
     }
 
     pub(crate) fn can_evict(&self) -> bool {
-        self.evictable.load(Ordering::Acquire)
+        self.resources.evictable.load(Ordering::Acquire)
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.retained_bytes.load(Ordering::Acquire)
+        self.resources.retained_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) async fn status(&self) -> Result<protocol::SessionStatus, ConversationError> {
@@ -260,7 +205,7 @@ impl Conversation {
     }
 
     pub(crate) async fn pending_image_data(&self, image_id: &str) -> Option<String> {
-        let image = self.resources.steering_inbox.pending_image(image_id)?;
+        let image = self.resources.handles.steering_inbox.pending_image(image_id)?;
         Some(
             tokio::task::spawn_blocking(move || image.data_url())
                 .await
@@ -269,7 +214,7 @@ impl Conversation {
     }
 
     pub(crate) fn pending_image_bytes(&self, image_id: &str) -> Option<Arc<[u8]>> {
-        let image = self.resources.steering_inbox.pending_image(image_id)?;
+        let image = self.resources.handles.steering_inbox.pending_image(image_id)?;
         Some(Arc::clone(image.bytes()))
     }
 

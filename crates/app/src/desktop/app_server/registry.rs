@@ -306,7 +306,7 @@ impl RegistryActor {
     }
 
     fn insert(&mut self, session: Arc<Conversation>) -> Arc<Conversation> {
-        let workspace_key = WorkspaceKey::from_path(Path::new(&session.cwd));
+        let workspace_key = WorkspaceKey::from_path(Path::new(session.cwd()));
         self.insert_with_key(session, workspace_key)
     }
 
@@ -332,7 +332,7 @@ impl RegistryActor {
             cached = cached.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(evicted_bytes);
         }
-        let id = session.thread_id.clone();
+        let id = session.thread_id().to_owned();
         let handle = Arc::clone(&session);
         let last_access = self.next_sequence();
         self.slots.insert(id, SessionSlot::Cached(Entry { session, workspace_key, last_access }));
@@ -468,7 +468,7 @@ impl RegistryActor {
                 }
             }
             Ok(OpenOutcome::Ready { session, registered }) => {
-                let ws_key = WorkspaceKey::from_path(Path::new(&session.cwd));
+                let ws_key = WorkspaceKey::from_path(Path::new(session.cwd()));
                 let removed = self.removing_workspaces.contains(&ws_key)
                     || self.workspace_removals.get(&ws_key).is_some_and(|&at| at > sequence);
                 if removed {

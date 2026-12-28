@@ -76,7 +76,7 @@ impl AppServer {
         .await?;
         for session in sessions {
             if let Ok(status) = session.status().await {
-                snapshot.session_states.insert(session.thread_id.clone(), status);
+                snapshot.session_states.insert(session.thread_id().to_owned(), status);
             }
         }
         Ok(snapshot)

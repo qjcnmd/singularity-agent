@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use agent::agent::{Agent, AgentConfig, AgentError, AgentEvent, RequestContext, UserQuestions};
+use agent::agent::{Agent, AgentError, AgentEvent, RequestContext, UserQuestions};
 use agent::session::{LedgerRecord, SessionEntry};
 use model::ModelClient;
 use protocol::{ModelSelection, ThreadSummary, TurnCompletionStatus, TurnErrorDetail, TurnEvent, TurnStatus};
@@ -214,17 +214,9 @@ impl ConversationResources {
         })))
     }
 
-    fn agent_config(&self) -> AgentConfig {
-        AgentConfig {
-            instruction_home: self.home.clone(),
-            disabled_modules: self.disabled_modules.clone(),
-            interactive_ui: self.interactive_ui,
-        }
-    }
-
     fn prepare_request_context(&self, selection: &ModelSelection) -> Result<RequestContext, TurnErrorDetail> {
         let provider = ModelClient::new(&self.handles.models, selection).map_err(preparation_error)?;
-        let mut requests = RequestContext::new(provider, self.agent_config(), self.handles.clone());
+        let mut requests = RequestContext::new(provider, self.config.clone(), self.handles.clone());
         requests.preload_instructions().map_err(preparation_error)?;
         Ok(requests)
     }
@@ -242,7 +234,6 @@ impl Conversation {
             return Ok(());
         };
 
-        let config = self.resources.agent_config();
         let parent = self.resources.handles.session.read_async(|data| data.latest_selection().clone()).await;
         let collaboration = self.resources.handles.collaboration.assembly_hint(parent);
         let result = tokio::select! {
@@ -251,7 +242,7 @@ impl Conversation {
             () = cancel.cancelled() => Err(ConversationError::Busy),
             result = agent::agent::modules::inspect(
                 Path::new(&self.resources.cwd),
-                &config,
+                &self.resources.config,
                 Arc::clone(&self.resources.handles.models),
                 &self.resources.handles.mcp,
                 collaboration,

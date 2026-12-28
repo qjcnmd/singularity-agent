@@ -119,7 +119,7 @@ impl SessionActor {
             context_usage: self.view.context_usage(&self.state.model, self.state.last_context_window),
             model_usage: usage.has_metrics().then(|| usage.clone()),
             pending_question: self.state.turn.pending_question(),
-            pending_messages: self.resources.steering_inbox.pending_messages(),
+            pending_messages: self.resources.handles.steering_inbox.pending_messages(),
             failure: self.view.failure.clone(),
             todos: self.view.projector.todos().to_vec(),
         }
@@ -175,7 +175,7 @@ impl SessionActor {
             Ok(false) => {}
             Err(error) => {
                 tracing::error!(
-                    thread_id = %self.thread_id,
+                    thread_id = %self.resources.thread_id,
                     %error,
                     "failed to project committed ledger entry"
                 );
@@ -191,7 +191,7 @@ impl SessionActor {
     pub(super) fn publish_changed(&mut self) {
         let payload = self.runtime();
         self.publish(StreamEvent::SessionChanged {
-            session_id: self.thread_id.clone(),
+            session_id: self.resources.thread_id.clone(),
             payload,
         });
     }
@@ -273,6 +273,7 @@ impl SessionActor {
         let phase = self.state.phase();
         self.state.turn.apply_event(&event);
         let turn_id = self.state.turn.turn_id();
-        self.view.last_event_revision = self.hub.emit_turn_event(&self.thread_id, turn_id, phase, event);
+        self.view.last_event_revision =
+            self.hub.emit_turn_event(&self.resources.thread_id, turn_id, phase, event);
     }
 }

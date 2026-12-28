@@ -66,7 +66,7 @@ impl SessionActor {
         // Input queued while a manual compaction runs belongs to the next turn. Only a failed
         // turn discards it; a failed compaction leaves the queue intact.
         if failed && source != SessionOperation::Compaction {
-            self.state.pause_background_resume(&self.resources.steering_inbox);
+            self.state.pause_background_resume(&self.resources.handles.steering_inbox);
         }
         if failure.is_some() {
             self.view.failure = failure;
@@ -79,7 +79,7 @@ impl SessionActor {
         let summary = self.view.summary.clone();
         let payload = self.runtime();
         self.publish(StreamEvent::SessionSettled {
-            session_id: self.thread_id.clone(),
+            session_id: self.resources.thread_id.clone(),
             payload,
             summary,
         });
@@ -93,7 +93,7 @@ impl SessionActor {
             SessionPhase::Running | SessionPhase::Compacting => false,
             SessionPhase::Stopping => return Err(ConversationError::Busy),
         };
-        self.resources.steering_inbox.enqueue(QueuedInput::new(input));
+        self.resources.handles.steering_inbox.enqueue(QueuedInput::new(input));
         self.state.auto_resume = true;
         if start {
             self.start_operation(SessionOperation::Turn);
@@ -112,7 +112,7 @@ impl SessionActor {
     }
 
     pub(super) fn interrupt_for_shutdown(&mut self) {
-        self.state.pause_background_resume(&self.resources.steering_inbox);
+        self.state.pause_background_resume(&self.resources.handles.steering_inbox);
         self.publish_changed();
     }
 
@@ -121,7 +121,7 @@ impl SessionActor {
             return Err(ConversationError::Busy);
         }
         if matches!(self.state.turn, TurnLifecycle::Turn { .. }) {
-            self.resources.steering_inbox.cancel();
+            self.resources.handles.steering_inbox.cancel();
             self.state.auto_resume = false;
         }
         self.publish_changed();
@@ -162,7 +162,7 @@ impl SessionActor {
         if self.lifecycle.is_active()
             && !self.is_writing()
             && !self.state.turn.is_busy()
-            && self.state.has_pending_resume(&self.resources.steering_inbox)
+            && self.state.has_pending_resume(&self.resources.handles.steering_inbox)
         {
             self.start_operation(SessionOperation::Turn);
         }
@@ -219,13 +219,13 @@ impl SessionActor {
                     message.files,
                     message.annotations,
                     std::path::Path::new(&resources.cwd),
-                    &resources.home,
+                    &resources.config.instruction_home,
                 )
                 .map_err(ConversationError::Message)?;
-                let disabled = &resources.disabled_modules;
+                let disabled = &resources.config.disabled_modules;
                 app_core::load_agent_instructions_selected(
                     std::path::Path::new(&resources.cwd),
-                    &resources.home,
+                    &resources.config.instruction_home,
                     !disabled.iter().any(|id| id == "global-instructions"),
                     !disabled.iter().any(|id| id == "project-instructions"),
                 )
@@ -340,7 +340,7 @@ impl SessionActor {
                 "当前任务仍有运行中的后台命令，请先停止后再{operation}。"
             )));
         }
-        if self.state.has_active_inbox(&self.resources.steering_inbox) {
+        if self.state.has_active_inbox(&self.resources.handles.steering_inbox) {
             return Err(ConversationError::Message(format!("当前任务还有待处理的输入，暂无法{operation}。")));
         }
         Ok(())

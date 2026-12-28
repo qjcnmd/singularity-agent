@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use agent::agent::{AgentEvent, PrefixCache, QueuedInput, SessionHandles, SteeringInboxHandle, UserInput};
+use agent::agent::{AgentEvent, PrefixCache, QueuedInput, UserInput};
 use agent::session::{SessionStore, SessionWriter};
 use mcp::McpManager;
 use model::ModelConfigManager;
@@ -15,11 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::activity::Activity;
-use super::actor::{ConversationResources, LifecyclePhase, SessionActor, WorkerKind};
-use super::state::{ConversationState, TurnLifecycle};
+use super::actor::{LifecyclePhase, SessionActor, WorkerKind};
+use super::state::TurnLifecycle;
 use super::turn::OperationSettlement;
-use super::view::ConversationView;
-use super::{Command, SessionCommand};
+use super::{Command, ConversationContext, SessionCommand};
 use crate::desktop::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
 struct TempDir(PathBuf);
@@ -68,53 +67,28 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
     std::fs::create_dir_all(&cwd).expect("create workspace");
 
     let store = SessionStore::open(&home).expect("open session store");
-    let session = store
-        .create(&cwd, uuid::Uuid::now_v7(), selection.clone(), Vec::new())
-        .expect("create session");
-    let data = session.data();
-    let thread_id = data.session_id().to_owned();
-    let cwd_string = data.cwd_string();
-    let view = ConversationView::from_session(data, 0);
-    let writer = SessionWriter::new(session);
-    let prefix_cache = Arc::new(PrefixCache::default());
-    let steering_inbox = SteeringInboxHandle::default();
-    let handles = SessionHandles {
-        collaboration: Default::default(),
-        bash_tasks: agent::tools::BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
-        session: writer.clone(),
-        models: Arc::new(ModelConfigManager::open(home.clone())),
-        mcp: Arc::new(McpManager::open(home.clone())),
-        prefix_cache: Arc::clone(&prefix_cache),
-        file_reads: Arc::new(agent::tools::FileReadTracker::default()),
-        steering_inbox: steering_inbox.clone(),
-    };
-    let resources = Arc::new(ConversationResources {
-        cwd: cwd_string,
-        disabled_modules: Vec::new(),
-        home: home.clone(),
-        handles,
-        steering_inbox,
-        interactive_ui: true,
-    });
+    let session = store.create(&cwd, uuid::Uuid::now_v7(), selection, Vec::new()).expect("create session");
     let (tx, stream_rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 32);
-    let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
-    let actor = SessionActor::new(
-        thread_id.clone(),
-        StreamHub::new(tx, None),
-        resources,
-        mailbox.clone(),
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        ConversationState::new(selection, Some(32_000)),
-        view,
+    let config_epoch = app_core::ConfigEpoch::default();
+    let (mut actor, mailbox_rx) = SessionActor::prepare(
+        session,
+        ConversationContext {
+            home: home.clone(),
+            models: Arc::new(ModelConfigManager::open(home.clone())),
+            mcp: Arc::new(McpManager::open_with_epoch(home.clone(), config_epoch.clone())),
+            config_epoch,
+            hub: StreamHub::new(tx, None),
+            interactive_ui: true,
+        },
     );
+    actor.state.last_context_window = Some(32_000);
     TestActor {
         _tmp: tmp,
         home,
-        thread_id,
-        writer,
-        prefix_cache,
-        mailbox,
+        thread_id: actor.resources.thread_id.clone(),
+        writer: actor.resources.handles.session.clone(),
+        prefix_cache: Arc::clone(&actor.resources.handles.prefix_cache),
+        mailbox: actor.mailbox.clone(),
         mailbox_rx,
         stream_rx,
         actor,
@@ -128,10 +102,10 @@ fn queue_user_input(actor: &SessionActor, text: &str) {
         Vec::new(),
         Vec::new(),
         std::path::Path::new(&actor.resources.cwd),
-        &actor.resources.home,
+        &actor.resources.config.instruction_home,
     )
     .expect("build queued input");
-    actor.resources.steering_inbox.enqueue(QueuedInput::new(input));
+    actor.resources.handles.steering_inbox.enqueue(QueuedInput::new(input));
 }
 
 #[tokio::test]
@@ -161,7 +135,7 @@ async fn failed_manual_compaction_keeps_queued_user_input() {
         summary_snapshot,
     );
     assert!(
-        actor.resources.steering_inbox.has_user_input(),
+        actor.resources.handles.steering_inbox.has_user_input(),
         "failed manual compaction must keep input queued during the operation"
     );
     assert!(actor.state.auto_resume, "queued input stays eligible to resume");
@@ -186,7 +160,7 @@ async fn abort_keeps_queued_input_during_manual_compaction_and_pauses_resume_dur
     actor.abort().expect("abort manual compaction");
     assert!(token.is_cancelled());
     assert!(
-        actor.resources.steering_inbox.has_user_input(),
+        actor.resources.handles.steering_inbox.has_user_input(),
         "aborting manual compaction must not discard queued user input"
     );
     assert!(actor.state.auto_resume);
@@ -200,13 +174,13 @@ async fn abort_keeps_queued_input_during_manual_compaction_and_pauses_resume_dur
         activity: Activity::default(),
     };
     actor.abort().expect("abort main turn");
-    let inbox = &actor.resources.steering_inbox;
+    let inbox = &actor.resources.handles.steering_inbox;
     assert!(!inbox.has_user_input());
     inbox.enqueue(QueuedInput::background("late-result".into()));
     actor.state.turn = TurnLifecycle::Idle;
     actor.begin_pending_operation();
     assert!(!actor.state.turn.is_busy());
-    assert!(!actor.resources.steering_inbox.is_empty());
+    assert!(!actor.resources.handles.steering_inbox.is_empty());
 }
 
 #[tokio::test]

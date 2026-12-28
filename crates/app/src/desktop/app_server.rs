@@ -341,7 +341,7 @@ impl AppServer {
             && workspace_check == WorkspaceCheck::NeedsCheck
         {
             let app = self.clone_handle();
-            let cwd = session.cwd.clone();
+            let cwd = session.cwd().to_owned();
             blocking(move || app.workspace(&cwd)).await?;
         }
         Ok(session)
