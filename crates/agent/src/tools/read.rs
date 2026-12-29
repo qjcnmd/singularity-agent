@@ -454,5 +454,5 @@ fn read_directory_listing(dir: &Path, display_path: &str, output_budget: OutputB
     }
     let trimmed_len = out.trim_end().len();
     out.truncate(trimmed_len);
-    ToolExecution::text(out.clone()).with_display(out, None)
+    ToolExecution::text(out)
 }
