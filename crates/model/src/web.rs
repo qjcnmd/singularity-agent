@@ -40,7 +40,7 @@ pub fn validate_fetch_url(raw: &str) -> Result<String, String> {
 #[derive(Clone)]
 pub struct WebSearchAccess {
     base_url: String,
-    api_key: String,
+    api_key: crate::config::ApiKey,
 }
 
 impl fmt::Debug for WebSearchAccess {
@@ -53,7 +53,7 @@ impl fmt::Debug for WebSearchAccess {
 }
 
 impl WebSearchAccess {
-    pub(crate) fn new(base_url: String, api_key: String) -> Self {
+    pub(crate) fn new(base_url: String, api_key: crate::config::ApiKey) -> Self {
         Self { base_url, api_key }
     }
 
@@ -67,7 +67,7 @@ impl WebSearchAccess {
         let url = crate::provider::endpoint(&self.base_url, path);
         let request = client
             .post(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(self.api_key.as_str())
             .header(reqwest::header::ACCEPT, "application/json")
             .json(body);
         let response = provider_future(cancellation, request.send()).await?;
@@ -80,7 +80,7 @@ impl WebSearchAccess {
         let bytes = read_bounded_body(response, limit, cancellation, provider_transport_error).await?;
         if !status.is_success() {
             let detail = String::from_utf8_lossy(&bytes);
-            let message = bounded_redacted_diagnostic(detail.trim(), &self.api_key);
+            let message = bounded_redacted_diagnostic(detail.trim(), self.api_key.as_str());
             let suffix = if message.is_empty() {
                 String::new()
             } else {

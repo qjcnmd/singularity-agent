@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{configuration_error, validate_identifier};
+use super::{ApiKey, configuration_error, validate_identifier};
 use crate::error::{
     ModelErrorKind, ProviderError, bounded_provider_error_diagnostic, provider_error_kind_for_http_status,
 };
@@ -28,16 +28,16 @@ fn discovery_client() -> Result<reqwest::Client, ProviderError> {
 
 pub(crate) async fn discover(
     base_url: &str,
-    api_key: &str,
+    api_key: &ApiKey,
     protocol: protocol::ProviderApiProtocol,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, ProviderError> {
     let client = discovery_client()?;
     let url = crate::provider::endpoint(base_url, "/models");
-    let request = apply_provider_auth(client.get(url), protocol, api_key)?;
+    let request = apply_provider_auth(client.get(url), protocol, api_key);
     let response = provider_future_with(cancellation, request.send(), discovery_transport_error).await?;
     if !response.status().is_success() {
-        return Err(discovery_http_error(response, api_key, cancellation).await);
+        return Err(discovery_http_error(response, api_key.as_str(), cancellation).await);
     }
     let bytes =
         read_bounded_body(response, MAX_DISCOVERY_BODY_BYTES + 1, cancellation, discovery_transport_error)

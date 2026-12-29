@@ -85,22 +85,23 @@ pub(crate) async fn read_http_error(
 pub(crate) fn apply_provider_auth(
     mut request: reqwest::RequestBuilder,
     protocol: protocol::ProviderApiProtocol,
-    api_key: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+    api_key: &crate::config::ApiKey,
+) -> reqwest::RequestBuilder {
+    let key = api_key.as_str();
     match protocol {
         protocol::ProviderApiProtocol::Messages => {
             request = request.header("anthropic-version", crate::ANTHROPIC_VERSION);
-            if !api_key.is_empty() {
-                request = request.header("x-api-key", crate::config::api_key_header(api_key)?);
+            if !key.is_empty() {
+                request = request.header("x-api-key", api_key.header());
             }
         }
         protocol::ProviderApiProtocol::Responses => {
-            if !api_key.is_empty() {
-                request = request.bearer_auth(api_key);
+            if !key.is_empty() {
+                request = request.bearer_auth(key);
             }
         }
     }
-    Ok(request)
+    request
 }
 
 pub(crate) fn transport_error_source(error: reqwest::Error) -> String {

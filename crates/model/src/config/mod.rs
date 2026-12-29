@@ -7,6 +7,7 @@ pub(crate) use manager::ResolvedModel;
 pub use manager::{ModelConfigManager, ModelConfigurationSnapshot};
 
 use protocol::ProviderApiProtocol;
+use reqwest::header::HeaderValue;
 
 use crate::error::{ModelErrorKind, ProviderError};
 
@@ -45,12 +46,25 @@ fn validate_provider_value(value: &str, name: &str) -> Result<(), ProviderError>
     Ok(())
 }
 
-pub(crate) fn api_key_header(value: &str) -> Result<reqwest::header::HeaderValue, ProviderError> {
-    validate_provider_value(value, "api_key")?;
-    let mut header = reqwest::header::HeaderValue::from_str(value)
-        .map_err(|_| configuration_error("模型配置无效：api_key 只能包含可见 ASCII 字符"))?;
-    header.set_sensitive(true);
-    Ok(header)
+#[derive(Clone)]
+pub(crate) struct ApiKey(HeaderValue);
+
+impl ApiKey {
+    fn parse(value: &str) -> Result<Self, ProviderError> {
+        validate_provider_value(value, "api_key")?;
+        let mut header = HeaderValue::from_str(value)
+            .map_err(|_| configuration_error("模型配置无效：api_key 只能包含可见 ASCII 字符"))?;
+        header.set_sensitive(true);
+        Ok(Self(header))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(self.0.as_bytes()).expect("API keys originate from UTF-8 configuration")
+    }
+
+    pub(crate) fn header(&self) -> HeaderValue {
+        self.0.clone()
+    }
 }
 
 fn validate_base_url(value: &str) -> Result<reqwest::Url, ProviderError> {

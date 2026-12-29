@@ -2,7 +2,7 @@ use protocol::{ModelSelection, ProviderApiProtocol};
 
 use super::user::{UserConfigFile, UserConfigModel, UserConfigProvider};
 use super::{
-    ModelConfigurationSnapshot, api_key_header, configuration_error, validate_base_url, validate_identifier,
+    ApiKey, ModelConfigurationSnapshot, configuration_error, validate_base_url, validate_identifier,
     validate_reasoning_variants,
 };
 use crate::error::ProviderError;
@@ -10,7 +10,7 @@ use crate::error::ProviderError;
 pub(super) fn resolve_model_selection<'a>(
     data: &'a UserConfigFile,
     selected: &ModelSelection,
-) -> Result<(&'a UserConfigProvider, ModelConfigurationSnapshot), ProviderError> {
+) -> Result<(&'a UserConfigProvider, ModelConfigurationSnapshot, ApiKey), ProviderError> {
     let provider = data
         .providers
         .get(&selected.provider)
@@ -24,14 +24,14 @@ pub(super) fn resolve_model_selection<'a>(
     validate_identifier(&selected.provider, "提供方标识")?;
     validate_identifier(&selected.model, "模型标识")?;
     validate_base_url(&provider.base_url)?;
-    api_key_header(&provider.api_key)?;
+    let api_key = ApiKey::parse(&provider.api_key)?;
     let limits = resolve_model_definition(
         model,
         provider.api_protocol,
         &selected.model,
         selected.reasoning.as_deref(),
     )?;
-    Ok((provider, limits))
+    Ok((provider, limits, api_key))
 }
 
 pub(super) fn resolve_model_definition(

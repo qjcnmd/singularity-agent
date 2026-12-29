@@ -12,7 +12,7 @@ use super::user::{
     UserConfigFile, UserConfigModel, UserConfigProvider, UserConfigWebSearch, read_model_config,
     read_user_config_file, write_user_config_file,
 };
-use super::{api_key_header, configuration_error, validate_base_url, validate_identifier};
+use super::{ApiKey, configuration_error, validate_base_url, validate_identifier};
 use crate::error::ProviderError;
 use crate::types::ProviderMessageMetadata;
 use crate::web::{DEFAULT_WEB_SEARCH_BASE_URL, WebSearchAccess};
@@ -32,7 +32,7 @@ impl ModelConfigurationSnapshot {
 pub(crate) struct ResolvedModel {
     pub(crate) target: ProviderMessageMetadata,
     pub(crate) limits: ModelConfigurationSnapshot,
-    pub(crate) api_key: String,
+    pub(crate) api_key: ApiKey,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +46,7 @@ impl ModelConfigManager {
         let config = read_model_config(&self.directory)?.ok_or_else(|| {
             configuration_error(format!("缺少提供方配置：{}", crate::USER_CONFIG_FILE_NAME))
         })?;
-        let (provider, limits) = resolve_model_selection(&config, selection)?;
+        let (provider, limits, api_key) = resolve_model_selection(&config, selection)?;
         let path = match provider.api_protocol {
             ProviderApiProtocol::Messages => "/messages",
             ProviderApiProtocol::Responses => "/responses",
@@ -59,7 +59,7 @@ impl ModelConfigManager {
                 endpoint: crate::provider::endpoint(&provider.base_url, path),
             },
             limits,
-            api_key: provider.api_key.clone(),
+            api_key,
         })
     }
 
@@ -124,10 +124,7 @@ impl ModelConfigManager {
 
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {
         match read_model_config(&self.directory) {
-            Ok(Some(data)) => {
-                warn_if_malformed_web_search(data.web_search.as_ref());
-                catalog_from_data(data)
-            }
+            Ok(Some(data)) => catalog_from_data(data),
             Ok(None) => catalog_from_data(UserConfigFile::default()),
             Err(error) => RedactedModelCatalog {
                 error: Some(error.to_string()),
@@ -159,7 +156,7 @@ impl ModelConfigManager {
         config.providers.insert(
             input.provider_id,
             UserConfigProvider {
-                api_key: key,
+                api_key: key.as_str().to_owned(),
                 api_protocol: input.api_protocol,
                 display_name: input.display_name.filter(|name| !name.trim().is_empty()),
                 base_url,
@@ -192,15 +189,18 @@ impl ModelConfigManager {
             &target_url,
             "更改联网搜索 API 地址时，请重新填写或清除 API 密钥。",
         )?;
-        config.web_search = Some(UserConfigWebSearch { base_url: normalized_url, api_key: key });
+        config.web_search = Some(UserConfigWebSearch {
+            base_url: normalized_url,
+            api_key: key.as_str().to_owned(),
+        });
         write_user_config_file(&self.directory, &config)?;
         Ok(catalog_from_data(config))
     }
 
     pub fn web_search_access(&self) -> Option<WebSearchAccess> {
         let web = read_user_config_file(&self.directory).ok()??.web_search?;
-        let base_url = validate_web_search(&web)?.to_string();
-        Some(WebSearchAccess::new(base_url, web.api_key))
+        let (base_url, api_key) = validate_web_search(&web).ok()??;
+        Some(WebSearchAccess::new(base_url.to_owned(), api_key))
     }
 
     fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -242,7 +242,7 @@ fn resolve_api_key(
     existing: Option<(&str, &str)>,
     target_url: &reqwest::Url,
     origin_change_error: &str,
-) -> Result<String, ProviderError> {
+) -> Result<ApiKey, ProviderError> {
     let key = match (api_key, existing) {
         (Some(value), _) => value,
         (None, Some((existing_url, existing_key))) if !existing_key.is_empty() => {
@@ -253,8 +253,7 @@ fn resolve_api_key(
         }
         _ => "",
     };
-    api_key_header(key)?;
-    Ok(key.to_owned())
+    ApiKey::parse(key)
 }
 
 fn web_search_base_url(raw: &str) -> &str {
@@ -270,32 +269,24 @@ fn same_url_origin(existing_url: &str, target_url: &reqwest::Url) -> bool {
     reqwest::Url::parse(existing_url).is_ok_and(|existing| existing.origin() == target_url.origin())
 }
 
-fn warn_if_malformed_web_search(web: Option<&UserConfigWebSearch>) {
-    let Some(web) = web else {
-        return;
-    };
-    if let Err(error) = api_key_header(&web.api_key) {
-        tracing::warn!(reason = %error, "ignoring malformed web_search api_key in config");
-    }
+fn validate_web_search(web: &UserConfigWebSearch) -> Result<Option<(&str, ApiKey)>, ProviderError> {
+    let api_key = ApiKey::parse(&web.api_key)?;
     let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
-    if let Err(error) = validate_base_url(base_url) {
-        tracing::warn!(reason = %error, "ignoring malformed web_search base_url in config");
-    }
-}
-
-fn validate_web_search(web: &UserConfigWebSearch) -> Option<&str> {
-    if web.api_key.is_empty() || api_key_header(&web.api_key).is_err() {
-        return None;
-    }
-    let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
-    validate_base_url(base_url).ok()?;
-    Some(base_url)
+    validate_base_url(base_url)?;
+    Ok((!web.api_key.is_empty()).then_some((base_url, api_key)))
 }
 
 fn redacted_web_search(web: Option<&UserConfigWebSearch>) -> RedactedWebSearchConfig {
+    let credential_configured = web.is_some_and(|web| match validate_web_search(web) {
+        Ok(access) => access.is_some(),
+        Err(error) => {
+            tracing::warn!(reason = %error, "ignoring malformed web_search in config");
+            false
+        }
+    });
     RedactedWebSearchConfig {
         base_url: web_search_base_url(web.map_or("", |w| w.base_url.as_str())).to_string(),
-        credential_configured: web.and_then(validate_web_search).is_some(),
+        credential_configured,
     }
 }
 

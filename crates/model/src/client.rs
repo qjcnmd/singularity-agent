@@ -77,13 +77,13 @@ impl ModelClient {
             Ok(response) => response,
             Err(error) => return failed(error),
         };
+        let api_key = model.api_key.as_str();
         match model.target.protocol {
             ProviderApiProtocol::Messages => {
-                read_messages_sse_stream(cancellation, response, on_event, model.target, &model.api_key).await
+                read_messages_sse_stream(cancellation, response, on_event, model.target, api_key).await
             }
             ProviderApiProtocol::Responses => {
-                read_responses_sse_stream(cancellation, response, on_event, model.target, &model.api_key)
-                    .await
+                read_responses_sse_stream(cancellation, response, on_event, model.target, api_key).await
             }
         }
     }
@@ -109,12 +109,12 @@ impl ModelClient {
                 .body(body),
             target.protocol,
             &model.api_key,
-        )?;
+        );
         let response = provider_future(cancellation, request.send()).await?;
         if response.status().is_success() {
             Ok(response)
         } else {
-            Err(Self::read_http_failure(response, &model.api_key, cancellation).await)
+            Err(Self::read_http_failure(response, model.api_key.as_str(), cancellation).await)
         }
     }
 
