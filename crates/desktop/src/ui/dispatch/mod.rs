@@ -192,7 +192,11 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.backend.workspace_changes.clear(None);
     app.store.backend.context_preview.clear();
     app.store.pending.context_previews.clear();
-    app.store.pending.file_reads.retain(|_, status| matches!(status, ReadStatus::Loading(_)));
+    let documents = &app.store.backend.open_documents;
+    app.store
+        .pending
+        .file_reads
+        .retain(|key, status| matches!(status, ReadStatus::Loading(_)) || documents.contains_key(key));
     app.images.clear_all_failures();
     if let Some(bridge) = app.bridge.as_ref() {
         app.store.resync(bridge);

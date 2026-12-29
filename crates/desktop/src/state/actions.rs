@@ -413,8 +413,9 @@ impl AppStore {
     pub(crate) fn select_skill(&mut self, skill: Option<protocol::SkillMetadata>) {
         if let Some(skill) = self.ui.selected_skill.take() {
             let key = (skill.workspace, skill.path);
-            if !self.backend.file_tabs.has_document(&key) {
-                // Keep the last successful preview in case the next read fails.
+            if matches!(self.pending.file_reads.get(&key), Some(ReadStatus::Loading(_)))
+                && !self.backend.file_tabs.has_document(&key)
+            {
                 self.pending.file_reads.remove(&key);
             }
         }
